@@ -27,6 +27,7 @@ Run directly: uv run python3 tests/tasks/test_ftf_h027_p4c_b3.py
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
@@ -75,7 +76,9 @@ def _stand_in() -> tuple[int, _Server]:
             state.paths.append(self.path)
             if self.path.startswith("/redir"):
                 self.send_response(302)
-                self.send_header("Location", "/health")
+                # /redir-out points at another destination (a public documentation address).
+                out = self.path.startswith("/redir-out")
+                self.send_header("Location", "http://203.0.113.9:80/x" if out else "/health")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -101,7 +104,9 @@ EP = {
     "port": PORT,
     "network": "127.0.0.1/32",
 }
-KINDS = {"mlflow": "registry", "argilla": "review"}
+KINDS = {"mlflow": "registry", "argilla": "review", "litellm": "gateway", "temporal": "history"}
+PB = ROOT / "packages" / "security" / "privacy_boundary.py"
+MANIFEST = ROOT / "infra" / "internal" / "boundary.json"
 
 
 def _boundary(**surfaces_in: list[dict[str, Any]]) -> pb.PrivateBoundary:
@@ -232,6 +237,31 @@ def test_http() -> None:
             f"{reached})",
             out == ("unhealthy", "http_302") and reached == 1,
         )
+        out, reached, events = _probe(
+            kind, f"http://127.0.0.1:{PORT}/redir-out", _boundary(**{surface: [EP]})
+        )
+        check(
+            cid,
+            f"{kind}: a redirect to another destination is not followed, no event ({out!r}, "
+            f"{reached}, {events})",
+            out == ("unhealthy", "http_302") and reached == 1 and events == (),
+        )
+        # The match is exact on the scheme too, both ways: never dialled, the boundary's refusal.
+        for declared, url in (
+            ("https", URL),
+            ("http", f"https://127.0.0.1:{PORT}/health"),
+        ):
+            out, reached, events = _probe(
+                kind, url, _boundary(**{surface: [dict(EP, scheme=declared)]})
+            )
+            check(
+                cid,
+                f"{kind}: declared {declared} on {surface}, probed as {url.split(':')[0]} -> the "
+                f"boundary's refusal with its event, never dialled ({out!r}, {reached}, {events})",
+                _refused(out)
+                and reached == 0
+                and events == ((surface, "security_profile_route_blocked"),),
+            )
         # A declared name whose resolution falls outside its declared network: the boundary's
         # refusal, with its event, never a reach.
         named = {
@@ -342,7 +372,7 @@ def _write(kind: str, endpoint: str, boundary: Any) -> Any:
                 schema.ComponentBinding,
                 organization_id=uuid.uuid4(),
                 component_key=kind,
-                deployment_mode="internal_service",
+                deployment_mode="existing_gateway" if kind == "litellm" else "internal_service",
                 approved_endpoint=endpoint,
                 security_zone_scope="org-default",
                 network_policy_identity=f"{kind}-net-policy",
@@ -618,7 +648,114 @@ def test_write_unchanged() -> None:
         )
 
 
+def _history_schemes(path: Path) -> list[str]:
+    """The schemes declared on `history` in one shipped manifest (JSON, YAML or a Helm template)."""
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".json":
+        return [str(e.get("scheme")) for e in json.loads(text)["surfaces"].get("history", [])]
+    lines = text.splitlines()
+    schemes: list[str] = []
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*)history:(.*)$", line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        schemes += re.findall(r"scheme:\s*([^,}\s]+)", m.group(2))
+        for nxt in lines[i + 1 :]:
+            if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent:
+                break
+            schemes += re.findall(r"scheme:\s*([^,}\s]+)", nxt)
+    return schemes
+
+
+def test_pins() -> None:
+    cid = "FTF-H027-P4C-B3-ENFORCED"
+    # Temporal's bare host:port is unchanged: never probed over HTTP, with or without a boundary.
+    for boundary in (None, _boundary(history=[EP])):
+        out, reached, events = _probe("temporal", "temporal.internal:7233", boundary)
+        check(
+            cid,
+            f"Temporal's bare host:port is not probed (boundary={boundary is not None}) "
+            f"({out!r}, {reached}, {events})",
+            out == ("unknown", "non_http_endpoint_not_probed") and reached == 0 and events == (),
+        )
+    # No shipped manifest declares plain http on `history`.
+    listed = subprocess.run(
+        ["git", "ls-files", "infra", "deploy", "charts"], cwd=ROOT, capture_output=True, text=True
+    ).stdout.split()
+    manifests = sorted(
+        ROOT / f
+        for f in listed
+        if f.endswith((".json", ".yaml", ".yml"))
+        and "boundary_id" in (ROOT / f).read_text(encoding="utf-8", errors="replace")
+    )
+    names = {m.relative_to(ROOT).as_posix() for m in manifests}
+    check(
+        cid,
+        f"the shipped manifests are found ({sorted(names)})",
+        {
+            "infra/internal/boundary.json",
+            "infra/internal/helm/templates/boundary.yaml",
+            "infra/policies/private_data_plane.yaml",
+        }
+        <= names,
+    )
+    for manifest in manifests:
+        schemes = _history_schemes(manifest)
+        check(
+            cid,
+            f"{manifest.relative_to(ROOT)} declares no http on history ({schemes})",
+            "http" not in schemes,
+        )
+
+
 FAULTS: list[tuple[Path, str, str, str]] = [
+    (
+        PB,
+        "the boundary's match ignores the scheme",
+        r"if \(endpoint\.scheme, endpoint\.host, endpoint\.port\) == parts:",
+        "if (endpoint.host, endpoint.port) == parts[1:]:",
+    ),
+    (
+        CRUD,
+        "a redirect followed after the probe",
+        r'    if 200 <= response\.status < 300:\n        return "healthy"',
+        "    if 300 <= response.status < 400:\n"
+        "        response = probe(\n"
+        "            __import__('urllib.parse', fromlist=['u']).urljoin(\n"
+        "                approved_endpoint, response.headers.get('Location', '')\n"
+        "            ),\n"
+        "            policy,\n"
+        "            method='GET',\n"
+        "            timeout=_HEALTH_CHECK_TIMEOUT_SECONDS,\n"
+        "        )\n"
+        '    if 200 <= response.status < 300:\n        return "healthy"',
+    ),
+    (
+        CRUD,
+        "http widened for an unmapped kind",
+        r"if boundary is None or surface is None:",
+        "if boundary is None:",
+    ),
+    (
+        CRUD,
+        "Temporal's bare host:port probed over HTTP",
+        r"    if not is_http_endpoint\(approved_endpoint\):\n",
+        "    if False:\n",
+    ),
+    (
+        SCHEMA,
+        "Temporal's bare host:port refused at write time",
+        r"    if _HOST_PORT_PATTERN\.match\(value\):",
+        "    if False:",
+    ),
+    (
+        MANIFEST,
+        "the compact manifest declares http on history",
+        r'"history": \[',
+        '"history": [\n      {"name": "temporal-http", "scheme": "http", "host": "temporal", '
+        '"port": 7243, "network": "10.231.0.0/23"},',
+    ),
     (
         SCHEMA,
         "write: http admitted with no boundary",
@@ -735,6 +872,7 @@ def main() -> int:
     test_enforced()
     test_write()
     test_write_unchanged()
+    test_pins()
     if (
         os.environ.get("FTFH027P4CB3_SUITE_FAULT") != "1"
         and not FAILURES
