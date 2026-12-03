@@ -37,7 +37,7 @@ import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -229,13 +229,27 @@ def main() -> None:
         flags.update({f"--{k.replace('_', '-')}": v for k, v in over.items()})
         return cli("training-job", "run", *[x for p in flags.items() for x in p])
 
+    class SimulatedGpuHost:
+        """FTF-0802-F1: the reap's local termination verifies the device free on THIS host. The
+        simulated GPU (as tests/integration/test_ftf_0802_heartbeat.py): nvidia-smi lists the
+        leased simulated devices and no compute process on them."""
+
+        def run(self, argv: Any, timeout: float) -> Any:
+            from workers.training.nvidia_environment_validation import CommandResult
+
+            if "--query-gpu=uuid" in argv:
+                return CommandResult(0, "".join(f"{device(n).uuid}\n" for n in range(2)), "")
+            if "--query-compute-apps=gpu_uuid,pid" in argv:
+                return CommandResult(0, "", "")
+            return CommandResult(None, "", "unexpected")
+
     def cli(*argv: str) -> tuple[int, dict[str, Any]]:
         out, err = io.StringIO(), io.StringIO()
         saved = cli_module.BYOC_IDENTITY_KEY
         cli_module.BYOC_IDENTITY_KEY = lambda environ: server_key  # the secret manager, swapped
         try:
             with redirect_stdout(out), redirect_stderr(err):
-                rc = cli_module.main(list(argv), cli_env)
+                rc = cli_module.main(list(argv), cli_env, host=cast(Any, SimulatedGpuHost()))
         finally:
             cli_module.BYOC_IDENTITY_KEY = saved
         try:
@@ -334,7 +348,7 @@ def main() -> None:
     never, _ = leases.acquire("holder-r003p4-b", 10 * GIB, (device(1),))
     rc, _r = run(lease_id=never.lease_id, holder_ref="holder-r003p4-b", inputs_sha256="1" * 64)
     check("a second lease refused on its inputs is never beaten", beats_of(never.lease_id) == [])
-    time.sleep(11)  # past the 10-second expiry
+    time.sleep(16)  # past the 10-second expiry plus the 5-second reap grace (FTF-0802-F1, 0058)
     store = SqlHeartbeatStore(
         factory,
         org_a,
