@@ -751,6 +751,7 @@ def part_c_store() -> None:
         ("cost_ledger_lease_not_found", "lease_not_found"),
         ("cost_ledger_binding_mismatch", "cost_binding_mismatch"),
         ("cost_ledger_lease_settled", "cost_ledger_lease_settled"),
+        ("cost_ledger_accrual_lowered", "cost_ledger_accrual_lowered"),
     ):
         with world() as (s, ctx, state):
             s.fail_with = message
@@ -1671,6 +1672,7 @@ def part_f_migration() -> None:
         "cost_ledger_lease_not_found",
         "cost_ledger_binding_mismatch",
         "cost_ledger_lease_settled",
+        "cost_ledger_accrual_lowered",
     ):
         check("F6", f"the guard raises {code}", f"RAISE EXCEPTION '{code}'" in up)
     check(

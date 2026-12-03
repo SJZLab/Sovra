@@ -468,6 +468,105 @@ def check_ledger(
         and "cost_ledger_lease_settled" in (outcome.get("err") or "")
         and [r["settled_cost"] for r in settled] == [Decimal("7")],
     )
+    # --- the floor holds even for a writer that read a stale one ---------------------------------
+    pend_params = {
+        "lease": open_id,
+        "project": uuid.UUID(int=9),
+        "job": "job-open",
+        "provider": "local_nvidia",
+        "settled": None,
+        "reasons": ["lifetime_open"],
+    }
+    floor_row = env.rows(
+        "SELECT max(accrued_cost) AS m FROM compute_cost_ledger WHERE lease_id = :l", l=open_id
+    )[0]["m"]
+    low = env.app_fails(
+        org_a,
+        LEDGER_INSERT,
+        oid=org_a,
+        **{
+            **pend_params,
+            "status": "PENDING",
+            "key": "c3" * 32,
+            "accrued": floor_row - Decimal("1"),
+            "outstanding": floor_row - Decimal("1"),
+        },
+    )
+    check(
+        f"floor: direct SQL cannot append a LOWER accrual to a lease ({(low or '')[:60]})",
+        low is not None and "cost_ledger_accrual_lowered" in low,
+    )
+    big_row = floor_row + Decimal("1000")
+    holder = factory()
+    holder.execute(
+        text("SELECT set_config('app.current_organization_id', :o, true)"), {"o": str(org_a)}
+    )
+    holder.execute(
+        text(LEDGER_INSERT),
+        {
+            **pend_params,
+            "oid": org_a,
+            "status": "PENDING",
+            "key": "d4" * 32,
+            "accrued": big_row,
+            "outstanding": big_row,
+        },
+    )
+    outcome2: dict[str, Any] = {}
+
+    def stale_writer() -> None:
+        # read the (old) floor, then append a SETTLED row below the row the holder is committing
+        outcome2["err"] = env.app_fails(
+            org_a,
+            LEDGER_INSERT,
+            oid=org_a,
+            **{
+                **pend_params,
+                "status": "SETTLED",
+                "key": "e5" * 32,
+                "accrued": floor_row,
+                "settled": floor_row,
+                "outstanding": Decimal("0"),
+                "reasons": [],
+            },
+        )
+        outcome2["done"] = True
+
+    thread2 = threading.Thread(target=stale_writer)
+    thread2.start()
+    thread2.join(timeout=3)
+    waited = thread2.is_alive()
+    holder.commit()
+    holder.close()
+    thread2.join(timeout=20)
+    check(
+        f"floor race: a stale writer waits for the committing one, then is refused "
+        f"cost_ledger_accrual_lowered ({outcome2.get('err')!r:.80})",
+        waited
+        and outcome2.get("done") is True
+        and "cost_ledger_accrual_lowered" in (outcome2.get("err") or "")
+        and env.rows(
+            "SELECT count(*) AS n FROM compute_cost_ledger WHERE lease_id = :l AND status = 'SETTLED'",
+            l=open_id,
+        )[0]["n"]
+        == 0,
+    )
+    code_cur = env.app_fails(
+        org_a,
+        LEDGER_INSERT.replace("'USD'", "'EUR'"),
+        oid=org_a,
+        **{
+            **pend_params,
+            "status": "PENDING",
+            "key": "f6" * 32,
+            "accrued": big_row + 1,
+            "outstanding": big_row + 1,
+        },
+    )
+    check(
+        "floor: a row in another currency than the lease's recorded one is refused",
+        code_cur is not None and "cost_ledger_accrual_lowered" in code_cur,
+    )
     check(
         "race: the database also holds one SETTLED row per lease by a partial unique index",
         env.rows(

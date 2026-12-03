@@ -74,6 +74,7 @@ ERROR_CODES: Final = (
     "cost_profile_not_found",
     "cost_binding_mismatch",
     "cost_ledger_lease_settled",
+    "cost_ledger_accrual_lowered",
 )
 # The migration's own RAISE codes, mapped to the store's.
 _DATABASE_CODES: Final = {
@@ -81,6 +82,7 @@ _DATABASE_CODES: Final = {
     "cost_ledger_lease_not_found": "lease_not_found",
     "cost_ledger_binding_mismatch": "cost_binding_mismatch",
     "cost_ledger_lease_settled": "cost_ledger_lease_settled",
+    "cost_ledger_accrual_lowered": "cost_ledger_accrual_lowered",
 }
 _DATABASE_CODE = re.compile("|".join(_DATABASE_CODES))
 _JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")

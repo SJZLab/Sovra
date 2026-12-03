@@ -25,8 +25,10 @@ cost is its latest row and appending the same reconciliation twice can never add
 - A SETTLED row is final: the trigger refuses UPDATE and DELETE of any row (the application role
   also has no UPDATE or DELETE grant), and refuses a new row for a lease that already has a
   SETTLED one (`cost_ledger_lease_settled`), after taking a per-lease advisory lock so two
-  concurrent writers are serialised; a partial unique index on SETTLED rows is the backstop. A
-  PENDING row keeps its `outstanding` until a later row of the same lease settles it.
+  concurrent writers are serialised; a partial unique index on SETTLED rows is the backstop. The
+  same guard refuses a row whose `accrued_cost` is below an earlier row's of the lease, or whose
+  currency differs (`cost_ledger_accrual_lowered`): the recorded charge is a floor even for a
+  writer that read a stale one. A PENDING row keeps its `outstanding` until a later row of the same lease settles it.
 - A row's shape is CHECKed: SETTLED has `settled_cost = accrued_cost` and `outstanding = 0`, PENDING
   has no `settled_cost` and at least one reason, every amount is non-negative, a 3-letter currency.
 - Only a lease of the row's organization and provider can be written to
@@ -100,6 +102,14 @@ LEDGER_GUARD_SQL = (
     f"IF EXISTS (SELECT 1 FROM {LEDGER} WHERE lease_id = NEW.lease_id "
     "AND status = 'SETTLED' AND record_key <> NEW.record_key) THEN "
     + _raise("cost_ledger_lease_settled")
+    + " END IF; "
+    # The floor, enforced where writers are serialised (the application reads it in an earlier
+    # transaction, so a concurrent writer may have read a stale one): a lease's recorded accrual
+    # never goes down and never changes currency.
+    f"IF EXISTS (SELECT 1 FROM {LEDGER} WHERE lease_id = NEW.lease_id "
+    "AND record_key <> NEW.record_key AND (accrued_cost > NEW.accrued_cost "
+    "OR (currency IS NOT NULL AND currency IS DISTINCT FROM NEW.currency))) THEN "
+    + _raise("cost_ledger_accrual_lowered")
     + " END IF; "
     "NEW.recorded_at := now(); RETURN NEW; END; $$ LANGUAGE plpgsql"
 )
