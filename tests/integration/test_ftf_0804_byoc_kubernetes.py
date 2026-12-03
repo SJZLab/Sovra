@@ -1915,7 +1915,7 @@ def run_0808_f2(owner: Any) -> None:
         f2_epoch = str(
             conn.execute(
                 text("SELECT fencing_epoch FROM compute_device_leases WHERE id = CAST(:l AS uuid)"),
-                {"l": lease},
+                {"l": str(ran.get("record"))},  # the lease row's id (`lease` is the Job's)
             ).scalar_one()
         )
     rc, cleared = worker("0808-f2", "reconcile", "--key", key, "--fencing-epoch", f2_epoch)
