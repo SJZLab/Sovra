@@ -806,6 +806,9 @@ def part_assistant() -> None:
         is None
         and rb.assistant_response_identity({"output": [{"type": "function_call", "name": "f"}]})
         is None
+        and rb.assistant_response_identity({"output": [{"type": "custom_tool_call", "name": "f"}]})
+        is None
+        and rb.assistant_response_identity({"output": [{"type": "mcp_call", "name": "f"}]}) is None
         and rb.assistant_response_identity(
             {"choices": [{"message": {**call_message, "tool_calls": []}}]}
         )

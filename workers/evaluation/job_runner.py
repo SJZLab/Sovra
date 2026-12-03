@@ -38,7 +38,8 @@ code=...)`, never a run and never a partial record:
        raised (the unauthorized attempt wins over `adapter_exception`); no later case runs
        (`halted_after_policy_violation`) and the run is refused (`tool_policy_violation`);
      - call `max_steps + 1` of a case -> refused (`max_steps`); the case is
-       `max_steps_exceeded` (`cancelled`), never a pass;
+       `max_steps_exceeded` (`error` / refusal -> `model_fail`, FTF-0615: a runaway is a
+       scored failure, never cancelled), never a pass;
      - a call after the case's deadline (a hung worker) -> refused (`case_deadline`);
      - a call no live case's worker made (a thread the adapter started, a case already judged)
        -> refused (`unattributed`) and the run is refused (`unattributed_tool_call`).
