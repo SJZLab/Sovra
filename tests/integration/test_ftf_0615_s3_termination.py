@@ -16,7 +16,9 @@ security). Proves:
   - the database refuses, as the migration owner (bypassing the store): three of four values,
     an unknown reason, an unknown detection, retries over steps, a negative count, a loop or a
     step-limit end stored as anything but `model_fail`; `sovra_app` cannot UPDATE a termination;
-    organization 2 reads none of organization 1's case rows (row-level security);
+  - Law 18: organization 2 reads none of organization 1's case rows (row-level security) and
+    cannot insert or change one; a run read under another project or by another organization's
+    principal is `not_found`;
   - an owner-level relabel of a stored loop is `evaluation_run_integrity_failed` on read.
 
 Requires `SOVRA_DATABASE_URL` (migration owner) and `SOVRA_APP_DB_PASSWORD`.
@@ -269,6 +271,55 @@ def main() -> None:
             )
         ).all()
     check("organization 2 reads none of organization 1's case rows", seen == [])
+
+    def view_as(ctx: TenantContext, project: Any) -> Any:
+        def go() -> Any:
+            with tenant_scoped_session_for(factory, ctx) as s:
+                return store.get_evaluation_engine_evidence(s, ctx, project, run_id)
+
+        return go
+
+    check(
+        "another project's principal reads no termination: the run under another project id is not_found",
+        p1.code_of(view_as(ctx1, uuid.uuid4())) == "not_found"
+        and p1.code_of(view_as(ctx1, w["p2"])) == "not_found",
+    )
+    check(
+        "another organization's principal reads no termination: org 2 asking for org 1's run is not_found",
+        p1.code_of(view_as(ctx2, w["p1"])) == "not_found"
+        and p1.code_of(view_as(ctx2, w["p2"])) == "not_found",
+    )
+
+    def foreign_insert() -> None:
+        with tenant_scoped_session_for(factory, ctx2) as s:
+            s.execute(
+                text(
+                    "INSERT INTO evaluation_case_results (id, organization_id, project_id, evaluation_run_id, case_id, status, score, failure_reason, termination_reason, tool_loop_detection, steps_used, retries, created_at) "
+                    "VALUES (:id, :o, :p, :r, :c, 'pass', 1, NULL, 'completed', 'active', 1, 0, now())"
+                ),
+                {"id": uuid.uuid4(), "o": org1, "p": w["p1"], "r": run_id, "c": uuid.uuid4()},
+            )
+
+    got = p1.code_of(foreign_insert)
+    check(
+        f"organization 2's principal cannot write a termination row into organization 1 (row-level security, {got})",
+        got == "db:InsufficientPrivilege",
+    )
+
+    def foreign_update() -> None:
+        with tenant_scoped_session_for(factory, ctx2) as s:
+            s.execute(
+                text(
+                    "UPDATE evaluation_case_results SET termination_reason = 'completed' WHERE evaluation_run_id = :r"
+                ),
+                {"r": run_id},
+            )
+
+    got = p1.code_of(foreign_update)
+    check(
+        f"... nor change one ({got})",
+        got == "db:InsufficientPrivilege",
+    )
 
     # ---- the database itself (migration owner, bypassing the store) --------------------------------
     row = stored[c2]["id"]
