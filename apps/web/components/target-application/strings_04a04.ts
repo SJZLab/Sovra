@@ -26,6 +26,16 @@ export const STRINGS_04A04 = {
   resolvedPrefix: { en: "Resolved", ar: "تم تحليل" },
   resolvedTo: { en: "to", ar: "إلى" },
   selectedMark: { en: "Selected", ar: "محدد" },
+  // FTF-UX07: results announced at any speed ("label: N" needs no number agreement).
+  branchesResult: { en: "Branches loaded: {count}.", ar: "تم تحميل الفروع، عددها: {count}." },
+  moreBranchesResult: {
+    en: "More branches loaded: {count}.",
+    ar: "تم تحميل فروع إضافية، عددها: {count}.",
+  },
+  resolvedResult: {
+    en: "Ref resolved to an exact commit.",
+    ar: "تم تحليل المرجع إلى إيداع محدد.",
+  },
 } as const;
 
 export const t04a04 = makeT(STRINGS_04A04);

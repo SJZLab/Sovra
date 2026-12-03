@@ -266,6 +266,11 @@ class ScriptedHost:
             rows = [f"{dev}, {pid}\n" for dev, pid, ticks in self.apps if alive(pid, ticks)]
             self.calls.append(("query-compute-apps", time.time(), bool(rows)))
             return CommandResult(0, "".join(rows), "")
+        if args[:2] == ("nvidia-smi", "--query-compute-apps=gpu_uuid"):
+            # FTF-0809-P3's GPU check: the devices live compute processes run on (UUIDs only).
+            rows = sorted({f"{dev}\n" for dev, pid, ticks in self.apps if alive(pid, ticks)})
+            self.calls.append(("query-gpu-processes", time.time(), bool(rows)))
+            return CommandResult(0, "".join(rows), "")
         self.calls.append((" ".join(args), time.time(), False))
         return CommandResult(None, "", f"{args[0]} not scripted")
 
@@ -1121,7 +1126,7 @@ def main() -> None:
         factory, org_s, request_id="req-f1-s", first_beat_seconds=FAST.expiry_seconds
     )
 
-    def sweep(host: ScriptedHost) -> tuple[int, dict[str, str]]:
+    def sweep(host: ScriptedHost) -> tuple[int, dict[str, str], dict[str, Any]]:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             rc = cli.main(
@@ -1130,12 +1135,21 @@ def main() -> None:
                 host=cast(Any, host),
             )
         found: dict[str, str] = {}
+        last: dict[str, Any] = {}
         for line in out.getvalue().splitlines():
             if line.startswith("{"):
-                for org_entry in json.loads(line).get("organizations") or []:
+                parsed = json.loads(line)
+                last = parsed.get("last", parsed)  # the run summary carries the last pass
+                for org_entry in last.get("organizations") or []:
                     for f in org_entry.get("findings", []):
                         found[f["lease_id"]] = f["classification"]
-        return rc, found
+        # the alert events (content-free, one JSON line each on stderr)
+        last["_events"] = [
+            json.loads(line)
+            for line in err.getvalue().splitlines()
+            if line.startswith("{") and "alert" in line
+        ]
+        return rc, found, last
 
     def records(lease_id: str) -> list[str]:
         return [
@@ -1157,7 +1171,8 @@ def main() -> None:
         return proc, identity
 
     try:
-        s_dev1, s_dev2 = dev_id("s1"), dev_id("s2")
+        # hex-only UUIDs: FTF-0809-P3's GPU check reads them as nvidia-smi prints them
+        s_dev1, s_dev2 = f"GPU-{uuid.uuid4()}", f"GPU-{uuid.uuid4()}"
         s1 = acquire(leases_s, "s-live", s_dev1)
         trainer, s1_identity = child()
         s1_rec = code_of(
@@ -1167,7 +1182,7 @@ def main() -> None:
         host1 = ScriptedHost(
             [s_dev1, s_dev2], [(s_dev1, trainer.pid, s1_identity.leader_start_ticks)]
         )
-        rc, found = sweep(host1)
+        rc, found, line1 = sweep(host1)
         wait_for(lambda: trainer.poll() is not None, 15)
         check(
             "S1",
@@ -1191,7 +1206,7 @@ def main() -> None:
         host2 = ScriptedHost(
             [s_dev1, s_dev2], [(s_dev2, stray.pid, stray_identity.leader_start_ticks)]
         )
-        rc, found = sweep(host2)
+        rc, found, line2 = sweep(host2)
         wait_for(lambda: recorded.poll() is not None, 15)
         check(
             "S2",
@@ -1205,9 +1220,17 @@ def main() -> None:
             and lease_row(s2.lease_id)["state"] == "active"
             and records(s2.lease_id)[-1:] == ["RECONCILIATION_REQUIRED"],
         )
+        alerts2 = line2.get("_events") or []
+        check(
+            "S2b",
+            f"...the unresolved lease alerts, and the GPU check counts its still-leased device as "
+            f"attributed ({line2.get('gpu_processes')} {[(a.get('event'), a.get('lease_id')) for a in alerts2]})",
+            any(a.get("lease_id") == s2.lease_id for a in alerts2)
+            and line2.get("gpu_processes") == {"check": "checked", "unattributed_devices": 0},
+        )
         stray.kill()
         stray.wait(15)
-        rc, found = sweep(host2)
+        rc, found, line3 = sweep(host2)
         check(
             "S3",
             f"...once that process is gone, the next sweep releases it ({rc} {found.get(s2.lease_id)} "
@@ -1215,6 +1238,31 @@ def main() -> None:
             found.get(s2.lease_id) == "unbeaten_cleared"
             and lease_row(s2.lease_id)["state"] == "released"
             and records(s2.lease_id)[-1:] == ["CLEARED"],
+        )
+        check(
+            "S1b",
+            f"the periodic sweep's GPU check (FTF-0809-P3) after each verified release: no "
+            f"unattributed process ({line1.get('gpu_processes')} {line3.get('gpu_processes')})",
+            line1.get("gpu_processes") == {"check": "checked", "unattributed_devices": 0}
+            and line3.get("gpu_processes") == {"check": "checked", "unattributed_devices": 0},
+        )
+        late, late_identity = child()  # a process on a device whose lease was just released
+        host4 = ScriptedHost(
+            [s_dev1, s_dev2], [(s_dev1, late.pid, late_identity.leader_start_ticks)]
+        )
+        rc, found, line4 = sweep(host4)
+        unattributed = [
+            a
+            for a in line4.get("_events") or []
+            if a.get("event") == "sweeper_alert" and a.get("code") == "unattributed_gpu_process"
+        ]
+        check(
+            "S4",
+            f"a live process on a device no active lease holds is alerted unattributed_gpu_process "
+            f"(its UUID only) and never killed ({line4.get('gpu_processes')} {unattributed})",
+            [a.get("device_uuid") for a in unattributed] == [s_dev1]
+            and line4.get("gpu_processes") == {"check": "checked", "unattributed_devices": 1}
+            and late.poll() is None,
         )
     finally:
         for proc in s_children:

@@ -33,7 +33,7 @@ def heartbeat_row(owner: Any, record: str) -> dict[str, Any] | None:
         row = (
             conn.execute(
                 text(
-                    "SELECT provider, seq, last_state, worker_id, expiry_seconds, reaped_at, expires_at FROM compute_lease_heartbeats WHERE lease_id = CAST(:i AS uuid)"
+                    "SELECT provider, seq, last_state, worker_id, expiry_seconds, interval_seconds, reaped_at, expires_at FROM compute_lease_heartbeats WHERE lease_id = CAST(:i AS uuid)"
                 ),
                 {"i": record},
             )
@@ -51,9 +51,12 @@ def db_now(owner: Any) -> Any:
 
 
 def wait_expired(owner: Any, record: str) -> None:
+    """Until the lease is reapable: past its expiry plus the reap grace of one interval (FTF-0802-F1,
+    0058: the reaper claims only then)."""
     row = heartbeat_row(owner, record)
     if row is not None:
-        time.sleep(max(0.0, (row["expires_at"] - db_now(owner)).total_seconds()) + 1.5)
+        due = (row["expires_at"] - db_now(owner)).total_seconds() + row["interval_seconds"]
+        time.sleep(max(0.0, due) + 1.5)
 
 
 def run_0802(t: Any, owner: Any) -> None:

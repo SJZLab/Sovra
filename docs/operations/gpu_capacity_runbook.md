@@ -104,7 +104,14 @@ FTF-H018 lands.
 - **Clean up.** `device-lease terminate-verified` or `byoc-kubernetes terminate-verified` stops the
   compute, verifies nothing remains, and keeps a durable record (FTF-0808). A cleanup that cannot be
   verified stays RECONCILIATION_REQUIRED with its pending charge open. Re-drive it with
-  `reconcile`; never close it by hand.
+  `reconcile`; never close it by hand. Every cleanup names the lease's fencing epoch
+  (`--fencing-epoch`, FTF-0802-F1): a local lease's is the `fencing_epoch` that `device-lease
+  status` reads (or that `provision` reported); a BYOC Job's is the `fencing_epoch` its `submit`
+  reported. A cleanup at any other epoch, or by another holder, is refused (`stale_epoch`,
+  `lease_holder_mismatch`) and stops nothing: a newer lease on that device or Job is never
+  touched. A local cleanup also kills and verifies the lease's trainer and needs this host's
+  `nvidia-smi` to list the device with no compute process on it; anything it cannot verify stays
+  RECONCILIATION_REQUIRED.
 - **Orphan sweeper.** The `orphan-sweeper` service sweeps local leases on a fixed interval. Each
   pass releases never-beaten leases and re-drives the open local records of the organizations it is
   configured with (TERMINATING or RECONCILIATION_REQUIRED, for example left by a pass or a cleanup
@@ -243,21 +250,21 @@ steps:
     reads: [status, pending_reasons, settled_cost, outstanding, variance_to_estimate, code]
   - id: local_cleanup
     kind: cli
-    argv: [device-lease, terminate-verified, --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --holder-ref, "<HOLDER>"]
+    argv: [device-lease, terminate-verified, --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --holder-ref, "<HOLDER>", --fencing-epoch, "<EPOCH>"]
     source: workers/training/verified_termination.py::terminate_and_verify
     results:
       - workers/training/verified_termination.py::TerminationResult
     reads: [status, code, pending_charges_open, record]
   - id: byoc_cleanup
     kind: cli
-    argv: [byoc-kubernetes, terminate-verified, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>"]
+    argv: [byoc-kubernetes, terminate-verified, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --fencing-epoch, "<EPOCH>"]
     source: workers/training/verified_termination.py::terminate_and_verify
     results:
       - workers/training/verified_termination.py::TerminationResult
     reads: [status, code, pending_charges_open, record]
   - id: reconcile
     kind: cli
-    argv: [byoc-kubernetes, reconcile, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --key, "<RECORD_KEY>"]
+    argv: [byoc-kubernetes, reconcile, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --key, "<RECORD_KEY>", --fencing-epoch, "<EPOCH>"]
     source: workers/training/verified_termination.py::terminate_and_verify
     results:
       - workers/training/verified_termination.py::TerminationResult

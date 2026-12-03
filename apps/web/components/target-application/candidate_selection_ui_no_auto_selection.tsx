@@ -60,7 +60,7 @@
  * to the candidate and snapshot that were asked for (`bindSelection`, `bindListing`).
  */
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import {
   Banner,
@@ -71,6 +71,8 @@ import {
   phrase,
   resolveLocale,
   type Locale,
+  useFocusNext,
+  useRequestAnnouncer,
 } from "../ui";
 import {
   MALFORMED_FAILURE,
@@ -274,11 +276,21 @@ function CandidateSelection({
   const [confirmed, setConfirmed] = useState<CandidateSelectionConfirmation | null>(null);
 
   const lang = resolveLocale(locale);
+  // FTF-UX07: buttons stay focusable while busy; focus moves to the new content (or the error)
+  // when a request settles; one polite announcer says start (after 1 s) and the result.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("candidate-status");
+  const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
+  const errorBox = () => find('[data-testid="candidate-selection-error"]');
 
   async function handleLoadCandidates() {
     setLoading(true);
     setFailure(null);
     setFailureRoute("candidates");
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
+    let count: number | null = null;
     try {
       const response = await fetch(
         candidatesListUrl(apiBaseUrl, organizationId, projectId, connectionId, snapshotId),
@@ -303,11 +315,21 @@ function CandidateSelection({
       }
       setCandidates(body.items);
       setLoaded(true);
+      count = body.items.length;
     } catch {
       // A network failure is surfaced, never turned into an empty or "successful" listing.
       setFailure(NETWORK_FAILURE);
     } finally {
       setLoading(false);
+      const done = count;
+      announcer.finish(done === null ? null : t04a18("candidatesResult", locale, { count: done }));
+      focusNext(() =>
+        done === null
+          ? errorBox()
+          : done === 0
+            ? find('[data-testid="candidate-empty"]')
+            : find('[data-testid="candidate-list"]'),
+      );
     }
   }
 
@@ -315,6 +337,9 @@ function CandidateSelection({
     setSelectingId(candidateId);
     setFailure(null);
     setFailureRoute("select");
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
+    let recorded = false;
     try {
       const response = await fetch(
         candidateSelectUrl(
@@ -346,10 +371,15 @@ function CandidateSelection({
       }
       setConfirmed(body);
       onSelected?.(body);
+      recorded = true;
     } catch {
       setFailure(NETWORK_FAILURE);
     } finally {
       setSelectingId(null);
+      announcer.finish(recorded ? t04a18("selectionResult", locale) : null);
+      focusNext(() =>
+        recorded ? find('[data-testid="candidate-selection-confirmation"]') : errorBox(),
+      );
     }
   }
 
@@ -359,18 +389,19 @@ function CandidateSelection({
     candidates.find((candidate) => candidate.id === confirmed.candidate_id)?.display_name;
 
   return (
-    <div data-testid="candidate-selection-ui" lang={lang} dir={dirFor(locale)}>
+    <div ref={rootRef} data-testid="candidate-selection-ui" lang={lang} dir={dirFor(locale)}>
+      {announcer.region}
       <Button
         variant="secondary"
         data-testid="candidate-load-button"
-        disabled={loading}
+        busy={loading}
         onClick={handleLoadCandidates}
       >
         {t04a18("loadCandidates", locale)}
       </Button>
 
       {failure && (
-        <div data-testid="candidate-selection-error">
+        <div data-testid="candidate-selection-error" tabIndex={-1}>
           <Banner kind="error" locale={locale}>
             {selectorFailureMessage(failure, locale, failureRoute)}
           </Banner>
@@ -384,22 +415,29 @@ function CandidateSelection({
         )}
 
         {showEmpty && (
-          <EmptyState
-            title={t04a18("noCandidatesTitle", locale)}
-            why={t04a18("noCandidatesWhy", locale)}
-            action={
-              <Button
-                variant="secondary"
-                data-testid="candidate-reload-button"
-                onClick={handleLoadCandidates}
-              >
-                {t04a18("reloadCandidates", locale)}
-              </Button>
-            }
-          />
+          <div data-testid="candidate-empty" tabIndex={-1}>
+            <EmptyState
+              title={t04a18("noCandidatesTitle", locale)}
+              why={t04a18("noCandidatesWhy", locale)}
+              action={
+                <Button
+                  variant="secondary"
+                  data-testid="candidate-reload-button"
+                  onClick={() => {
+                    // The empty state (and this button) gives way to the loading state: the busy
+                    // Load button above takes focus until the reload settles.
+                    focusNext(() => find('[data-testid="candidate-load-button"]'));
+                    void handleLoadCandidates();
+                  }}
+                >
+                  {t04a18("reloadCandidates", locale)}
+                </Button>
+              }
+            />
+          </div>
         )}
 
-        <ul data-testid="candidate-list" aria-label={t04a18("listLabel", locale)}>
+        <ul data-testid="candidate-list" tabIndex={-1} aria-label={t04a18("listLabel", locale)}>
           {candidates.map((candidate) => {
             const isConfirmed = confirmed?.candidate_id === candidate.id;
             const label = t04a18("selectCandidate", locale);
@@ -427,7 +465,8 @@ function CandidateSelection({
                   variant={isConfirmed ? "primary" : "secondary"}
                   data-testid={`candidate-select-button-${candidate.id}`}
                   aria-label={`${label}: ${candidate.display_name}`}
-                  disabled={selectingId !== null}
+                  busy={selectingId === candidate.id}
+                  disabled={selectingId !== null && selectingId !== candidate.id}
                   onClick={() => handleSelect(candidate.id)}
                 >
                   {label}
@@ -442,6 +481,7 @@ function CandidateSelection({
         <div
           role="status"
           data-testid="candidate-selection-confirmation"
+          tabIndex={-1}
           style={{ overflowWrap: "anywhere" }}
         >
           <span aria-hidden="true">✓</span> {t04a18("selectedPrefix", locale)}{" "}

@@ -5,6 +5,8 @@ const S = {
   title: { en: "Agent manifest review", ar: "مراجعة بيان الوكيل" },
   loading: { en: "Loading manifest…", ar: "جارٍ تحميل البيان…" },
   retry: { en: "Try again", ar: "حاول مرة أخرى" },
+  // FTF-UX07: a retried load's result, announced at any speed.
+  loadedResult: { en: "Manifest loaded.", ar: "تم تحميل البيان." },
   statusLabel: { en: "Status", ar: "الحالة" },
   versionLabel: { en: "Version", ar: "الإصدار" },
   hashLabel: { en: "Locked hash", ar: "بصمة القفل" },
