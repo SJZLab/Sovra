@@ -32,6 +32,9 @@ MIGRATION_OWNER = "factory_migrate"
 # PostgreSQL in INTERNAL_PRODUCTION (SOVRA_DB_HOST). TLS comes from libpq's own PGSSLMODE /
 # PGSSLROOTCERT, which both alembic (psycopg) and the connection below read.
 HOST = os.environ.get("SOVRA_DB_HOST", "postgres")
+if not HOST:
+    # Set but empty is a misconfiguration, never "use the default" (fail closed).
+    raise SystemExit("SOVRA_DB_HOST is set but empty")
 
 
 def _secret(name: str) -> str:

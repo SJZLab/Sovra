@@ -307,10 +307,21 @@ def check_rendered(docs: Docs) -> list[str]:
         '-s3.cert.file="$cert"' in start and '-s3.key.file="$pkey"' in start and s3,
         "the object store does not serve S3 over TLS",
     )
+    # Control-plane condition (2026-12-03): every PostgreSQL client is verify-full with a root
+    # certificate, wherever an sslmode could be set (PGSSLMODE, or a URL / argument naming one),
+    # and every S3 client uses HTTPS with a CA bundle. Anything weaker is RED.
+    db_clients = {"factory-api", "factory-migrate", "training-worker"}
     for name, c in containers.items():
         e = env_of(c)
-        if "PGSSLMODE" in e or "SOVRA_DATABASE_URL" in e or name in ("factory-migrate",):
-            check("R04", e.get("PGSSLMODE") == "verify-full", f"{name}: PostgreSQL not verify-full")
+        if name in db_clients or "PGSSLMODE" in e or "SOVRA_DATABASE_URL" in e:
+            check(
+                "R04",
+                e.get("PGSSLMODE") == "verify-full" and e.get("PGSSLROOTCERT"),
+                f"{name}: PostgreSQL not verify-full against a root certificate",
+            )
+        for text in [*e.values(), *(c.get("args") or []), *(c.get("command") or [])]:
+            for mode in re.findall(r"sslmode=([a-z-]+)", str(text)):
+                check("R04", mode == "verify-full", f"{name}: sslmode={mode} in a setting")
         if any(k.startswith("SOVRA_STORAGE_S3_") for k in e):
             check(
                 "R04",
@@ -821,6 +832,27 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         "R04",
         "a client not verify-full",
         lambda d: _set_env(d, "Job", "factory-migrate", "PGSSLMODE", "require"),
+    ),
+    (
+        "R04",
+        "verify-full without a root certificate",
+        lambda d: _drop_env(d, "Deployment", "factory-api", "PGSSLROOTCERT"),
+    ),
+    (
+        "R04",
+        "a weaker sslmode in the database URL",
+        lambda d: _set_env(
+            d,
+            "Deployment",
+            "factory-api",
+            "SOVRA_DATABASE_URL",
+            "postgresql+psycopg://sovra_app@postgres:5432/factory?sslmode=prefer",
+        ),
+    ),
+    (
+        "R04",
+        "the object store without a CA bundle",
+        lambda d: _drop_env(d, "Job", "factory-buckets", "AWS_CA_BUNDLE"),
     ),
     (
         "R04",
@@ -1384,6 +1416,25 @@ except pb.PrivacyBoundaryError as e:
     live_check(
         "L08",
         "the API with a certificate but no key refuses to start",
+        "must both name non-empty files" in proc.stdout + proc.stderr,
+        proc.stdout[-500:] + proc.stderr[-500:],
+    )
+    proc = kube(
+        "run",
+        "api-unreadable-tls",
+        "--rm",
+        "-i",
+        "--restart=Never",
+        f"--image={BUILT['factory']}:{os.environ['SOVRA_TAG']}",
+        "--image-pull-policy=Never",
+        "--env=SOVRA_FACTORY_ROLE=api",
+        "--env=SOVRA_API_TLS_CERT_FILE=/etc/hostname",
+        "--env=SOVRA_API_TLS_KEY_FILE=/etc/shadow",
+        timeout=180,
+    )
+    live_check(
+        "L08",
+        "the API with a key file it cannot read refuses to start",
         "must both name non-empty files" in proc.stdout + proc.stderr,
         proc.stdout[-500:] + proc.stderr[-500:],
     )
