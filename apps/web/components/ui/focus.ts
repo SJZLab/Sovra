@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 /**
  * A control that disables itself while its request is in flight loses keyboard focus to `<body>`
@@ -25,4 +25,57 @@ export function useRefocusAfter(busy: boolean) {
     target.current = active instanceof HTMLElement && active !== document.body ? active : null;
     fallback.current = backupFocus ?? null;
   };
+}
+
+/**
+ * FTF-0516-F2: move focus to what a finished request produced (new content, an outcome, an error).
+ *
+ * Only when the user is still where the request left them (NN/g H3, WCAG 3.2). When the new content
+ * renders, focus moves if the focused element is <body> or was removed (the action replaced what
+ * was focused), or if it is still the element that was focused when the request settled and that
+ * element was the busy trigger (or a field of the form whose submit is busy). Anywhere else the user
+ * has gone since, focus stays with them.
+ */
+export function useFocusNext() {
+  const pending = useRef<{
+    resolve: () => HTMLElement | null;
+    from: Element | null;
+    atTrigger: boolean;
+    tries: number;
+  } | null>(null);
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const next = pending.current;
+    if (!next) return;
+    const now = document.activeElement;
+    const lost = !now || now === document.body || !now.isConnected;
+    if (!lost && !(next.atTrigger && now === next.from)) {
+      // The user moved on: leave focus with them.
+      pending.current = null;
+      return;
+    }
+    const el = next.resolve();
+    if (el) {
+      pending.current = null;
+      if (document.activeElement !== el) el.focus();
+    } else if (next.tries < 5) {
+      next.tries += 1;
+      setTick((t) => t + 1);
+    } else {
+      pending.current = null;
+    }
+  });
+  return (resolve: () => HTMLElement | null) => {
+    const from = document.activeElement;
+    pending.current = { resolve, from, atTrigger: stillAtTrigger(from), tries: 0 };
+    setTick((t) => t + 1);
+  };
+}
+
+function stillAtTrigger(el: Element | null): boolean {
+  if (!el || el === document.body || !el.isConnected) return true;
+  if (el.getAttribute("aria-busy") === "true") return true;
+  // Enter in a field submits its form: the field is still "at the trigger" while the submit is busy.
+  const form = el.closest("form");
+  return !!form?.querySelector('[type="submit"][aria-busy="true"]');
 }

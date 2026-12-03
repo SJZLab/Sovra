@@ -1044,7 +1044,11 @@ function ReportInner({
             q.detectors_reported.length ? <bdi>{q.detectors_reported.join(", ")}</bdi> : tr("none"),
             "quality-detectors",
           )}
-          {fact("residualRisk", <bdi>{q.residual_risk_disclosure}</bdi>, "quality-residual")}
+          {fact(
+            "residualRisk",
+            <bdi lang="en">{q.residual_risk_disclosure}</bdi>,
+            "quality-residual",
+          )}
         </dl>
         <p>
           <a href={journeyHref("dataset-issues", params, locale)} data-testid="link-issues">

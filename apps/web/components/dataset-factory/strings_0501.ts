@@ -59,6 +59,15 @@ export const M0501 = {
     ar: "فشل الطلب ({status})؛ يمكن إعادة المحاولة",
   },
   rejected: { en: "rejected", ar: "مرفوض" },
+  // FTF-0501-F3: a rejection for a reason this screen does not know names the next step; the
+  // reason code is the reference, shown once as data.
+  rejectedUnknown: {
+    en: "The upload was rejected for a reason this screen does not recognise ({code}). Start a new upload; if this happens again, give this reference to an administrator.",
+    ar: "رُفض الرفع لسبب لا تتعرّف عليه هذه الشاشة ({code}). ابدأ رفعًا جديدًا؛ وإن تكرر ذلك فأعطِ هذا المرجع لمسؤول النظام.",
+  },
+  // FTF-0501-F3: no final state is a dead end.
+  newUpload: { en: "Start a new upload", ar: "بدء رفع جديد" },
+  openReport: { en: "Open the dataset report", ar: "فتح تقرير مجموعة البيانات" },
   unexpectedAnswer: {
     en: "The server gave an answer this screen does not recognise.",
     ar: "أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.",

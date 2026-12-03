@@ -6,6 +6,12 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: "primary" | "secondary" | "danger";
   /** NN/g H5: an impossible action stays visible but disabled WITH the reason shown. */
   disabledReason?: string;
+  /**
+   * FTF-0516-F2: the action is running. The button stays focusable (never native-disabled, which
+   * would drop keyboard focus to <body>): aria-disabled + aria-busy, activation suppressed, the
+   * disabled look. `disabled` keeps its meaning for an impossible action.
+   */
+  busy?: boolean;
 }
 
 /** Each variant is visibly distinct (NN/g H4): primary fills with the action colour, danger
@@ -50,15 +56,17 @@ export function Button({
   variant = "secondary",
   disabledReason,
   disabled,
+  busy = false,
   children,
   id,
   "aria-describedby": callerDescribedBy,
   style,
+  onClick,
   ...rest
 }: ButtonProps) {
   const autoId = useId();
   const reason = cleanText(disabledReason);
-  const isDisabled = Boolean(disabled || reason);
+  const isDisabled = Boolean(disabled || reason) && !busy;
   const reasonId = reason ? `${id ?? autoId}-reason` : undefined;
   const describedBy = [callerDescribedBy, reasonId].filter(Boolean).join(" ") || undefined;
   return (
@@ -69,12 +77,23 @@ export function Button({
         id={id}
         data-variant={variant}
         disabled={isDisabled}
+        // A caller's own aria-busy / aria-disabled stand unless `busy` is set.
+        aria-disabled={busy ? true : rest["aria-disabled"]}
+        aria-busy={busy ? true : rest["aria-busy"]}
         aria-describedby={describedBy}
+        onClick={(event) => {
+          // A busy button keeps focus but does nothing (a form's implicit submit included).
+          if (busy) {
+            event.preventDefault();
+            return;
+          }
+          onClick?.(event);
+        }}
         style={{
           minBlockSize: "var(--target-min)",
           minInlineSize: "var(--target-min)",
           ...VARIANT_STYLE[variant],
-          ...(isDisabled ? DISABLED_STYLE : null),
+          ...(isDisabled || busy ? DISABLED_STYLE : null),
           ...style,
         }}
       >
