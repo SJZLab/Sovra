@@ -3604,6 +3604,8 @@ jobs:
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py
       - name: Prove the QLoRA eligibility gate and the in-trainer 4-bit probe (FTF-0709-P1)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0709_p1.py
+      - name: Prove the preflight step's peak memory against the qualified headroom (FTF-0710-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0710_p1.py
 
   axolotl-network-denied-training-integration:
     # FTF-R003-P3: the same real supervised Axolotl CPU run with every trainer child inside a
