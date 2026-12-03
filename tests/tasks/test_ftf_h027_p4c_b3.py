@@ -464,6 +464,40 @@ def test_write() -> None:
                 f"update to http, {label} -> refused, the binding untouched ({out!r})",
                 _not_declared(out) and stored.approved_endpoint == f"https://127.0.0.1:{PORT}",
             )
+    # The version check still comes first: a stale row_version is a conflict, even for a
+    # declared http endpoint, and the binding is untouched.
+    stored = schema.ComponentBinding(
+        organization_id=uuid.uuid4(),
+        component_key="mlflow",
+        deployment_mode="internal_service",
+        approved_endpoint=f"https://127.0.0.1:{PORT}",
+        security_zone_scope="org-default",
+        network_policy_identity="mlflow-net-policy",
+        compatibility_lock_reference="mlflow",
+    )
+    stored.row_version = 2
+    with (
+        unittest.mock.patch.object(crud, "_fetch_or_raise", return_value=stored),
+        unittest.mock.patch.object(crud, "write_audit_event"),
+        _ProcessBoundary(_boundary(registry=[EP])),
+    ):
+        out = _outcome(
+            partial(
+                crud.update_component_binding,
+                unittest.mock.MagicMock(),
+                unittest.mock.MagicMock(),
+                uuid.uuid4(),
+                expected_row_version=1,
+                approved_endpoint=http,
+                actor=crud.ActorInfo("user", "u", "r"),
+            )
+        )
+    check(
+        cid,
+        f"update with a stale row_version -> a version conflict, the binding untouched ({out!r})",
+        type(out) is crud.ComponentBindingVersionConflictError
+        and stored.approved_endpoint == f"https://127.0.0.1:{PORT}",
+    )
 
 
 FAULTS: list[tuple[Path, str, str, str]] = [

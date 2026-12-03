@@ -81,6 +81,8 @@ These are the organization's own services, so the committed file cannot name the
    "gateway": [{"name": "litellm", "scheme": "https", "host": "litellm.corp.internal", "port": 443, "network": "10.20.40.0/24"}]
    ```
 
+   **Write every port explicitly in the URLs too.** The boundary matches the URL's own scheme, host and port against the declaration, and a URL without a port does not match even when the default port is declared: `https://litellm.corp.internal` is refused with `:443` declared, `https://litellm.corp.internal:443` is admitted. The same applies to `SOVRA_OIDC_TOKEN_ENDPOINT` and `SOVRA_OIDC_JWKS_URI`. A URL without its port stops the API at start with the same typed reason as an undeclared one (`identity provider host is not permitted by the private boundary`, or `the LiteLLM gateway host is not permitted by the private boundary`).
+
 3. Start with `SOVRA_BOUNDARY_MANIFEST=/path/to/your/boundary.json`.
 
 **When this file changes in a release,** for example to add a component, merge the change into your copy. A copy that lacks a newly declared service fails closed: a typed refusal at start, or at the first call to that service. It never fails open.
