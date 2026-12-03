@@ -34,7 +34,13 @@ from packages.security.outbound_guard import (
 )
 from packages.security.url_policy import ConnectionPolicy
 
-__all__ = ["GATEWAY_SURFACE", "gateway_fetch", "gateway_stream_fetch"]
+__all__ = [
+    "GATEWAY_SURFACE",
+    "GatewayNotPermittedError",
+    "gateway_fetch",
+    "gateway_stream_fetch",
+    "require_gateway_in_boundary",
+]
 
 GATEWAY_SURFACE = "gateway"
 _BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
@@ -62,3 +68,26 @@ def gateway_stream_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> A
     from packages.security.privacy_boundary import guarded_stream_fetch_in_boundary
 
     return guarded_stream_fetch_in_boundary(url, policy, surface=GATEWAY_SURFACE, **kwargs)
+
+
+class GatewayNotPermittedError(RuntimeError):
+    """The configured LiteLLM gateway is not a declared `gateway` endpoint of the enforced
+    private boundary (FTF-H027-P3b). Raised at start, so an operator learns it at boot rather
+    than at the first model call. Content-free: it names no host."""
+
+    code = "gateway_not_permitted_by_private_boundary"
+
+    def __init__(self) -> None:
+        super().__init__("the LiteLLM gateway host is not permitted by the private boundary")
+
+
+def require_gateway_in_boundary(url: str | None, boundary: Any) -> None:
+    """Raise `GatewayNotPermittedError` when a private boundary is enforced and the configured
+    gateway `url` is not a declared `gateway` endpoint (exact scheme, host and port). No
+    boundary, or no gateway configured, checks nothing. Pure: no DNS lookup, no socket."""
+    if boundary is None or not url:
+        return
+    from packages.security.privacy_boundary import classify_destination
+
+    if classify_destination(boundary, GATEWAY_SURFACE, f"{url.rstrip('/')}/").endpoint is None:
+        raise GatewayNotPermittedError()
