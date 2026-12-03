@@ -1683,7 +1683,7 @@ def part_f_hook() -> None:
     def attempt(h: rb.BridgeHook, body: Any) -> str | None:
         try:
             h.model_request(body)
-        except Exception as exc:  # noqa: BLE001 -- the code is the evidence
+        except BaseException as exc:  # noqa: BLE001 -- the code is the evidence
             return str(getattr(exc, "code", type(exc).__name__))
         return None
 
@@ -1702,6 +1702,7 @@ def part_f_hook() -> None:
         (RuntimeError("boom"), "model_transport_failed", "an error with no code"),
         (_CodedError(5), "model_transport_failed", "an error whose code is not a string"),
         (_CodedError(""), "model_transport_failed", "an error whose code is empty"),
+        (KeyboardInterrupt(), "model_transport_failed", "an interrupt in the transport"),
         ({"choices": "x"}, "provider_boundary_denied", "a response the P2 capture refuses"),
     ):
         told.clear()
@@ -2001,6 +2002,12 @@ def part_f_target() -> None:
             "TARGET",
             "a baseline catalog entry's route: its connection and public model name",
             route_of(session, eid=eid) == gr.TargetRoute(CONN, "public-model"),
+        )
+        check(
+            "TARGET",
+            "the alias is the entry's own public model name",
+            route_of(session, eid=entry(session, name="second-model"))
+            == gr.TargetRoute(CONN, "second-model"),
         )
         check(
             "TARGET",

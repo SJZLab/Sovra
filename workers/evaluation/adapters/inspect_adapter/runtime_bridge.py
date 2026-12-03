@@ -382,7 +382,7 @@ class BridgeHook:
         sent: list[bool] = []
         try:
             outcome = self._model_request(body, sent)
-        except Exception as exc:
+        except BaseException as exc:  # noqa: BLE001 -- counted, then re-raised unchanged
             code = getattr(exc, "code", None)
             if type(code) is not str or not code:
                 code = CODE_MODEL_TRANSPORT_FAILED
