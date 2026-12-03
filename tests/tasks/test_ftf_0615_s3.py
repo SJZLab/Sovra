@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="assignment,method-assign,index,attr-defined,arg-type"
+# mypy: disable-error-code="assignment,method-assign,index,attr-defined,arg-type,name-defined,misc"
 # ruff: noqa: E501
 """FTF-0615 S3 -- the durable, queryable termination reason of every evaluated case.
 
