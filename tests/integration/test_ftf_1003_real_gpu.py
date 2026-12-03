@@ -39,6 +39,11 @@ sys.modules["ftf1003p2i"] = p2i
 _spec.loader.exec_module(p2i)
 
 
+FTF_1005_MUST_NOT_SHOW = frozenset(
+    {"inference_probe_failed", "inference_probe_cached", "native_health_not_discriminating"}
+)
+
+
 def blocked(reason: str) -> None:
     print(f"BLOCKED_EXTERNAL: {reason}")
     sys.exit(2)
@@ -224,10 +229,12 @@ def main() -> None:
     )
     deadline = time.monotonic() + 1200
     deployment_id = None
+    events: list[dict[str, Any]] = []  # every JSON line of the run: its events, spans and logs
     while time.monotonic() < deadline and start.poll() is None:
         line = start.stdout.readline() if start.stdout else ""
         if line.startswith("{"):
             doc = json.loads(line)
+            events.append(doc)
             print(line.strip())
             deployment_id = doc.get("deployment", {}).get("id", deployment_id)
             if doc.get("event") == "ready":
@@ -262,6 +269,21 @@ def main() -> None:
         rc, out = p2i.run_cli(["serving", "stop", *args], env)
         p2i.check(f"stop -> TERMINATED ({out})", rc == 0 and out[-1]["status"] == "TERMINATED")
     start.wait(120)
+    rest = start.stdout.read() if start.stdout else ""
+    events += [json.loads(line) for line in rest.splitlines() if line.startswith("{")]
+    # FTF-1005's row: the real engine is discriminated and every inference is fresh
+    flagged = sorted(
+        {
+            str(e.get(field))
+            for e in events
+            for field in ("message_code", "error_code", "code")
+            if e.get(field) in FTF_1005_MUST_NOT_SHOW
+        }
+    )
+    p2i.check(
+        f"FTF-1005: no {sorted(FTF_1005_MUST_NOT_SHOW)} in the run's events ({flagged})",
+        bool(events) and flagged == [],
+    )
     if p2i.FAILURES:
         print("\n".join(p2i.FAILURES))
         sys.exit(1)
