@@ -355,6 +355,35 @@ services:
     networks: [data, control]
     restart: "no"
 
+  # FTF-0809-P3: the orphan sweeper, an independent periodic process (Section 70.3, every 60 s):
+  # the never-beaten local device leases of SOVRA_SWEEP_ORGANIZATIONS are claimed, released through
+  # FTF-0808's verified path and recorded, as sovra_app. It holds no device and sees no trainer
+  # process (GPU-host co-location is FTF-R008-P2), so its GPU-process check answers BLOCKED_EXTERNAL
+  # here. With no organization configured every pass is BLOCKED and the service reports unhealthy
+  # (nothing depends on its health). A frozen process is unhealthy, not restarted; a pass that
+  # overruns five intervals exits, and the restart policy starts a new one.
+  orphan-sweeper:
+    build: *factory-build
+    user: "10001:10001"
+    environment:
+      SOVRA_FACTORY_ROLE: sweeper
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
+      SOVRA_SWEEP_ORGANIZATIONS: ${SOVRA_SWEEP_ORGANIZATIONS:-}
+      SOVRA_SWEEP_EVERY_SECONDS: ${SOVRA_SWEEP_EVERY_SECONDS:-60}
+      SOVRA_SWEEP_LIVENESS_FILE: /run/sovra-sweeper/liveness.json
+    secrets: [sovra_db_sovra_app]
+    tmpfs: ["/run/sovra-sweeper:size=64k,mode=0700,uid=10001,gid=10001"]
+    depends_on:
+      factory-migrate: {condition: service_completed_successfully}
+    networks: [data]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "/srv/sovra/infra/internal/factory/sweeper_health.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 2
+      start_period: 60s
+
   evaluation-worker:
     build: *factory-build
     profiles: [jobs]

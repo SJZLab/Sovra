@@ -140,6 +140,7 @@ SOURCES = {
     "factory_migrate": INTERNAL / "factory/migrate.py",
     "factory_api": INTERNAL / "factory/api.sh",
     "factory_worker": INTERNAL / "factory/worker.sh",
+    "factory_sweeper": INTERNAL / "factory/sweeper.sh",
     "vllm": INTERNAL / "vllm/start.sh",
     "route_policy": INTERNAL / "mlflow/gate/route-policy.json",
     "gate_entry_points": INTERNAL / "mlflow/gate/sovra_mlflow_gate-1.0.dist-info/entry_points.txt",
@@ -293,7 +294,8 @@ def check_static(t: Texts) -> list[str]:
     processes = {e["id"] for e in entries if e["kind"] == "factory_process"}
     check(
         "S03",
-        {"factory-api", "factory-web", "training-worker", "evaluation-worker"} <= processes,
+        {"factory-api", "factory-web", "training-worker", "evaluation-worker", "orphan-sweeper"}
+        <= processes,
         "a Factory process is missing",
     )
     check(
@@ -821,7 +823,7 @@ def check_static(t: Texts) -> list[str]:
     runtime = runtime_roles[0] if len(runtime_roles) == 1 else None
     check("S09", runtime is not None, "factory-api has no single runtime role")
     db_secrets = {n for n in (compose.get("secrets") or {}) if n.startswith("sovra_db_")}
-    for name in ("factory-api", "training-worker", "evaluation-worker"):
+    for name in ("factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"):
         svc = services.get(name) or {}
         url = str((svc.get("environment") or {}).get("SOVRA_DATABASE_URL", ""))
         own = {str(x) for x in svc.get("secrets") or []} & db_secrets
@@ -831,7 +833,7 @@ def check_static(t: Texts) -> list[str]:
             and own == {f"sovra_db_{runtime}"},
             f"{name} does not connect as {runtime} with only its secret (url {url!r}, {sorted(own)})",
         )
-    for key in ("factory_api", "factory_worker"):
+    for key in ("factory_api", "factory_worker", "factory_sweeper"):
         check(
             "S09",
             f"PGPASSWORD=$(secret sovra_db_{runtime})\n" in t[key]
@@ -1854,6 +1856,10 @@ SETTINGS = {
     "SOVRA_PUBLIC_WEB_ORIGIN": "http://127.0.0.1:3000",
     "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "openbao://sovra/session-signing",
     "SOVRA_PUBLIC_API_URL": "http://127.0.0.1:8080",
+    # FTF-0809-P3: the orphan sweeper is configured (one organization), so it is healthy and
+    # `up --wait` waits for it like every other service; unconfigured it reports unhealthy
+    # (tests/integration/test_ftf_0809_p3_sweeper_service.py proves both).
+    "SOVRA_SWEEP_ORGANIZATIONS": "0b0c0d0e-1111-4111-8111-0809c3c3c3c3",
 }
 _live_failures: list[str] = []
 
@@ -3355,7 +3361,13 @@ def run_live() -> int:
             if b.returncode != 0:
                 print(b.stdout[-2000:], b.stderr[-2000:])
                 return 1
-        for name in ("factory-migrate", "factory-buckets", "training-worker", "evaluation-worker"):
+        for name in (
+            "factory-migrate",
+            "factory-buckets",
+            "training-worker",
+            "evaluation-worker",
+            "orphan-sweeper",
+        ):
             sh(["docker", "tag", f"{PROJECT}-factory-api", f"{PROJECT}-{name}"])
         print("+ docker compose up --wait", flush=True)
         up = compose(env, "up", "-d", "--no-build", "--wait", "--wait-timeout", "900")

@@ -89,6 +89,13 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   - the API's flows are the ones drawn below;
   - the workers run as command-line jobs (`docker compose run`), with their entry points as listed
     in section 6;
+  - one worker entry point runs as a long-lived service: `orphan-sweeper` (FTF-0809-P3) runs
+    `workers.training device-lease sweep` every `SOVRA_SWEEP_EVERY_SECONDS` (default 60) for the
+    organizations in `SOVRA_SWEEP_ORGANIZATIONS`. Its only flow is F17 to Postgres as `sovra_app`
+    (claims, the verified release, the reconciliation record, and the active local leases it
+    compares with the host's GPU compute processes). The process list comes from the local
+    `nvidia-smi` (device UUIDs only), so it is not a network flow. The service publishes no port
+    and joins only the `data` network;
   - the Factory reaches MLflow with HTTP Basic as `sovra-factory` (the same `mlflow` call site,
     which now has a second authentication mode).
 
@@ -345,7 +352,7 @@ flows:
   F14: {category: model, from: trainw, to: mlflow, surface: registry, trust_boundary: TB3, crosses: content, summary: "MLflow tracking and registry client (library-only today)"}
   F15: {category: model, from: api, to: objstore, surface: registry, trust_boundary: TB3, crosses: content, summary: "Private S3 model artifact resolution and digest verification"}
   F16: {category: model, from: trainw, to: objstore, surface: training, trust_boundary: TB3, crosses: content, summary: "Base artifact loading and the training object-store probe"}
-  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records (verified termination, and a BYOC provision's own unverified cleanup), estimates and AUTO inputs"}
+  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records (verified termination, and a BYOC provision's own unverified cleanup), the deployed orphan-sweeper service's reads of the active local leases (FTF-0809-P3), estimates and AUTO inputs"}
   F18: {category: model, from: trainw, to: cluster, surface: null, trust_boundary: TB6, crosses: content, summary: "Kubernetes jobs, network policy and admission through kubectl"}
   F19: {category: data, from: evalw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Evaluation runs and cases recorded by the evaluation worker"}
   F20: {category: data, from: evalw, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Encrypted case outputs and step traces"}
