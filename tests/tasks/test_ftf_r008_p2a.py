@@ -383,6 +383,16 @@ CI = ROOT / ".github/workflows/ci.yml"
 LIVE_CONFIG = "vitest.live-build.config.ts"
 
 
+# The suite's own guards, pinned by their exact text (a substring elsewhere in the file is not one).
+MODE_GUARD = 'if (SERVER_MODE !== undefined && SERVER_MODE !== "https") {\n' "  throw new Error(\n"
+MODE_FLAG = "const SERVER_MODE = process.env.LIVE_BUILD_SERVER;"
+HTTPS_FLAG = 'const HTTPS = SERVER_MODE === "https";'
+BASE_GUARD = (
+    'if (process.env.LIVE_BUILD_SERVER === "https" && !base.startsWith("https://")) {\n'
+    '    throw new Error("the HTTPS run is not on https://");\n'
+)
+
+
 def https_step_errors(ci_text: str, suite_text: str) -> list[str]:
     """The HTTPS real-build run cannot silently become HTTP: the CI job runs the live-build
     config with LIVE_BUILD_SERVER exactly "https", and the suite refuses any other set value."""
@@ -399,10 +409,14 @@ def https_step_errors(ci_text: str, suite_text: str) -> list[str]:
         errors.append("no web-live-build step runs the suite with LIVE_BUILD_SERVER=https")
     if not any("LIVE_BUILD_SERVER" not in (st.get("env") or {}) for st in runs):
         errors.append("no web-live-build step runs the suite as the compact placement (unset)")
-    if 'SERVER_MODE !== "https"' not in suite_text or "throw new Error" not in suite_text:
-        errors.append("the suite does not refuse a LIVE_BUILD_SERVER other than https")
-    if 'HTTPS && !base.startsWith("https://")' not in suite_text:
-        errors.append("the suite does not assert its base URL is https:// in HTTPS mode")
+    for snippet, what in (
+        (MODE_GUARD, "the suite does not refuse a LIVE_BUILD_SERVER other than https"),
+        (MODE_FLAG, "the suite's HTTPS mode is not read from LIVE_BUILD_SERVER"),
+        (HTTPS_FLAG, "the suite's HTTPS switch is not LIVE_BUILD_SERVER == https"),
+        (BASE_GUARD, "the suite does not assert, from the environment, that its base is https://"),
+    ):
+        if snippet not in suite_text:
+            errors.append(what)
     return errors
 
 
@@ -442,12 +456,23 @@ def c6_https_run_pinned() -> None:
         (
             "the suite's mode refusal removed",
             ci_text,
-            suite.replace('SERVER_MODE !== "https"', "false", 1),
+            suite.replace(
+                'SERVER_MODE !== "https") {\n  throw new Error(',
+                'SERVER_MODE !== "https") {\n  console.warn(',
+                1,
+            ),
         ),
         (
             "the suite's https base assertion removed",
             ci_text,
-            suite.replace('HTTPS && !base.startsWith("https://")', "false", 1),
+            suite.replace(
+                'if (process.env.LIVE_BUILD_SERVER === "https" && !base', "if (HTTPS && !base", 1
+            ),
+        ),
+        (
+            "the suite's HTTPS switch forced off",
+            ci_text,
+            suite.replace(HTTPS_FLAG, "const HTTPS = false;", 1),
         ),
     ):
         check("C6", f"fault: {label} is caught", bool(https_step_errors(ci_f, suite_f)))

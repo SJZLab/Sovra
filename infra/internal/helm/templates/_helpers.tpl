@@ -163,8 +163,9 @@ sovra.network.
 sovra.productionGuards: what the static proof checks on the CI values, enforced for any values.
 - the API and the web run at least two replicas (Section 71.1);
 - every third-party image is pinned by digest;
-- without the stand-ins, the provided stores' network overlaps neither the cluster's Service
-  network nor its pod network (an ipBlock egress there would reach in-cluster pods).
+- without the stand-ins, none of the provided networks (stores, identity provider, gateway)
+  overlaps the cluster's Service or pod network (an ipBlock egress there would reach in-cluster
+  pods).
 */ -}}
 {{- define "sovra.productionGuards" -}}
 {{- if or (lt (int .Values.replicas.api) 2) (lt (int .Values.replicas.web) 2) -}}
@@ -176,13 +177,17 @@ sovra.productionGuards: what the static proof checks on the CI values, enforced 
 {{- end -}}
 {{- end -}}
 {{- if not .Values.providedStandIn.enabled -}}
-{{- $store := include "sovra.cidrBounds" (include "sovra.network" (dict "cidr" .Values.provided.network "what" "provided.network")) | splitList " " -}}
-{{- range $net := list (dict "cidr" .Values.clusterServiceNetwork "what" "clusterServiceNetwork") (dict "cidr" .Values.clusterPodNetwork "what" "clusterPodNetwork") -}}
-{{- $other := include "sovra.cidrBounds" (include "sovra.network" $net) | splitList " " -}}
-{{- $s1 := atoi (index $store 0) -}}{{- $e1 := add $s1 (atoi (index $store 1)) -}}
-{{- $s2 := atoi (index $other 0) -}}{{- $e2 := add $s2 (atoi (index $other 1)) -}}
+{{- $outside := list (dict "cidr" .Values.provided.network "what" "provided.network") (dict "cidr" .Values.provided.identityProvider.network "what" "provided.identityProvider.network") (dict "cidr" .Values.provided.modelGateway.network "what" "provided.modelGateway.network") -}}
+{{- $inside := list (dict "cidr" .Values.clusterServiceNetwork "what" "clusterServiceNetwork") (dict "cidr" .Values.clusterPodNetwork "what" "clusterPodNetwork") -}}
+{{- range $out := $outside -}}
+{{- $a := include "sovra.cidrBounds" (include "sovra.network" $out) | splitList " " -}}
+{{- range $net := $inside -}}
+{{- $b := include "sovra.cidrBounds" (include "sovra.network" $net) | splitList " " -}}
+{{- $s1 := atoi (index $a 0) -}}{{- $e1 := add $s1 (atoi (index $a 1)) -}}
+{{- $s2 := atoi (index $b 0) -}}{{- $e2 := add $s2 (atoi (index $b 1)) -}}
 {{- if and (lt $s1 $e2) (lt $s2 $e1) -}}
-{{- fail (printf "provided.network overlaps %s: the stores' egress would reach in-cluster addresses" $net.what) -}}
+{{- fail (printf "%s overlaps %s: the API's egress there would reach in-cluster addresses" $out.what $net.what) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

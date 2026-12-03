@@ -569,6 +569,11 @@ def check_network_policies(
                         )
                     target = "cidr:" + cidr
                 if (peer.get("podSelector") or {}).get("matchLabels") == {"k8s-app": "kube-dns"}:
+                    ns = (peer.get("namespaceSelector") or {}).get("matchLabels") or {}
+                    if ns != {"kubernetes.io/metadata.name": "kube-system"}:
+                        errors.append(
+                            "R08: DNS rule reaches the resolver label outside kube-system"
+                        )
                     if ports != {53} or name is not None:
                         errors.append("R08: DNS rule is wider than the cluster resolver")
                     continue
@@ -801,12 +806,27 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
     (
         "the store network inside the Service network",
         ["--set", "provided.network=10.100.0.0/16"],
-        "provided.network overlaps clusterServiceNetwork",
+        "provided.network overlaps clusterServiceNetwork:",
     ),
     (
         "the store network covering the pod network",
         ["--set", "provided.network=10.240.0.0/12"],
-        "provided.network overlaps clusterPodNetwork",
+        "provided.network overlaps clusterPodNetwork:",
+    ),
+    (
+        "a seaweedfs image by tag",
+        ["--set", "images.seaweedfs=chrislusf/seaweedfs:3.80"],
+        "images.seaweedfs must be pinned by digest",
+    ),
+    (
+        "the identity provider's network inside the pod network",
+        ["--set", "provided.identityProvider.network=10.244.3.0/24"],
+        "provided.identityProvider.network overlaps clusterPodNetwork:",
+    ),
+    (
+        "the gateway's network covering the Service network",
+        ["--set", "provided.modelGateway.network=10.64.0.0/10"],
+        "provided.modelGateway.network overlaps clusterServiceNetwork:",
     ),
     (
         "no pod network declared",
@@ -971,6 +991,11 @@ def _cross_namespace(docs: Docs) -> None:
 def _unprefixed_policy(docs: Docs) -> None:
     p = _first(docs, "NetworkPolicy", f"{RELEASE}-factory-api-to-postgres")
     p["metadata"]["name"] = "factory-api-to-postgres"
+
+
+def _dns_any_namespace(docs: Docs) -> None:
+    p = _first(docs, "NetworkPolicy", f"{RELEASE}-dns")
+    p["spec"]["egress"][0]["to"][0]["namespaceSelector"] = {}
 
 
 def _no_deny(docs: Docs) -> None:
@@ -1175,6 +1200,7 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     ("R08", "an ingress rule from a listed source on every port", _ingress_all_ports),
     ("R08", "a link peer widened to another namespace", _cross_namespace),
     ("R08", "a policy not named for its release", _unprefixed_policy),
+    ("R08", "the DNS peer in every namespace", _dns_any_namespace),
     ("R09", "the boundary admitting every network", _boundary_public),
     ("R09", "the identity provider not declared on the boundary", _idp_undeclared),
     (

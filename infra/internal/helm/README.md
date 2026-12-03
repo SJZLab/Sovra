@@ -38,7 +38,7 @@ NetworkPolicies allow exactly those links:
 | `provided.identityProvider` (`host`, `port`, `network`) | `identity` | the API only, an ipBlock of its network on its port |
 | `provided.modelGateway` (`host`, `port`, `network`) | `gateway` | the API only, an ipBlock of its network on its port |
 | `clusterServiceNetwork` | `preview`, `browser` (the API itself) | none |
-| `clusterPodNetwork` | none | none; without the stand-ins, `provided.network` may overlap neither this nor `clusterServiceNetwork` |
+| `clusterPodNetwork` | none | none; required without the stand-ins, when no provided network (stores, identity provider, gateway) may overlap it or `clusterServiceNetwork` |
 
 `provided.network` must be the network the stores' addresses are actually in: an egress ipBlock
 matches the address a pod connects to after any Service translation, so a store fronted by an

@@ -237,7 +237,10 @@ beforeAll(async () => {
   if (build.status !== 0) throw new Error(`next build failed:\n${build.stdout}\n${build.stderr}`);
   const port = await freePort();
   base = `${tls ? "https" : "http"}://127.0.0.1:${port}`;
-  if (HTTPS && !base.startsWith("https://")) throw new Error("the HTTPS run is not on https://");
+  // Read from the environment itself, not from HTTPS: a run CI starts as https must be https.
+  if (process.env.LIVE_BUILD_SERVER === "https" && !base.startsWith("https://")) {
+    throw new Error("the HTTPS run is not on https://");
+  }
   web = tls
     ? spawn(process.execPath, [HTTPS_SERVER], {
         cwd: WEB,
