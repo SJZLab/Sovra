@@ -29,8 +29,9 @@ code and nothing launched:
   6. a complete publication is not run again (`ALREADY_PUBLISHED`, exit 0: the caller may
      retry); one whose later files are gone resumes from its latest intact published checkpoint
      (`resume_axolotl_run`); none runs the job (`supervise_axolotl_run`), inside
-     `worker_heartbeat.beating`: every supervised child beats on the interval and a lost lease
-     kills it (`lease_lost`).
+     `worker_heartbeat.beating`: every supervised child's process group is recorded for the lease
+     before it may start (FTF-0802-F1's trainer store; an unrecorded child never starts), beats
+     on the interval, and a lost lease kills it (`lease_lost`).
 
 Every refusal is BLOCKED with nothing launched. A refusal before step 5 sends no beat: the lease is
 left exactly as it was. After step 5 the command sends no further beat once it returns (a complete
@@ -129,6 +130,10 @@ class LeaseFactsPort(Protocol):
     def lease(self, lease_id: uuid.UUID) -> Any: ...
 
     def binding(self, lease_id: uuid.UUID) -> tuple[str, str, str] | None: ...
+
+    def recorder(
+        self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> Callable[[Any], None]: ...
 
     def beat(self, token: str) -> Any: ...
 
@@ -299,7 +304,14 @@ def run_compiled_job(
             receipt={"publication_generation": state.generation},
         )
     try:
-        with wh.beating(beater):
+        # FTF-0802-F1: every supervised child's process group is recorded for the lease (holder,
+        # fencing epoch) before it may start, so a reap can find, kill and verify an orphan.
+        record = store.recorder(
+            uuid.UUID(request.lease_id),
+            holder_ref=facts.holder_ref,
+            fencing_epoch=facts.fencing_epoch,
+        )
+        with wh.beating(beater, record_trainer=record):
             if state is None:
                 receipt = supervise_axolotl_run(
                     compiled,

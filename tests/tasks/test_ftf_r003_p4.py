@@ -111,6 +111,7 @@ class Store:
         bound: tuple[str, str, str] | None = None,
         refuse: str | None = None,
         fail_after: int | None = None,
+        refuse_record: str | None = None,
     ) -> None:
         self.facts = facts or SimpleNamespace(
             provider="local_nvidia",
@@ -125,6 +126,18 @@ class Store:
         self.fail_after = fail_after
         self.beats: list[Any] = []
         self.asked: list[uuid.UUID] = []
+        self.refuse_record = refuse_record
+        self.recorded: list[tuple[uuid.UUID, str, int, Any]] = []
+
+    def recorder(
+        self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> Callable[[Any], None]:
+        def record(identity: Any) -> None:
+            if self.refuse_record is not None:
+                raise wh.HeartbeatRefused(self.refuse_record)
+            self.recorded.append((lease_id, holder_ref, fencing_epoch, identity))
+
+        return record
 
     def lease(self, lease_id: uuid.UUID) -> Any:
         self.asked.append(lease_id)
@@ -638,6 +651,16 @@ def run_suite() -> None:
         receipt.get("publication_sha256") == t2.sha(publication),
     )
     check("the trainer was launched once", len(launches(record)) == 1)
+    check(
+        "every supervised child's process group was recorded for this lease, holder and epoch "
+        "before it started (FTF-0802-F1)",
+        len(store.recorded) >= 3
+        and all(
+            (lease, holder, epoch) == (uuid.UUID(LEASE), HOLDER, 7)
+            and identity.pgid == identity.leader_pid
+            for lease, holder, epoch, identity in store.recorded
+        ),
+    )
     beat = store.beats[0] if store.beats else None
     check(
         "the beats are signed for this organization, project, job, lease, holder, epoch and worker",
@@ -724,6 +747,25 @@ def run_suite() -> None:
         and gone.get("code") == "resume_incompatible",
     )
     check("...nothing launched", len(launches(record)) == count)
+
+    # A child whose identity cannot be recorded for the lease never starts.
+    record = t3.scratch("rec")
+    _c, job, digest = compiled()
+    refusing = Store(refuse_record="lease_not_active")
+    source = t2.synthetic_output(t3.scratch("syn") / "output")
+    exit_code, unrecorded = run_command(
+        job, digest, store=refusing, interpreter=t3.trainer(source, job / "output", record)
+    )
+    check(
+        f"an unrecordable child: FAILED trainer_identity_unrecorded (got {unrecorded})",
+        exit_code == cli.EXIT_BLOCKED
+        and unrecorded.get("status") == "FAILED"
+        and unrecorded.get("code") == "trainer_identity_unrecorded",
+    )
+    check(
+        "...no trainer launched, nothing published",
+        launches(record) == [] and not (job / "publication.json").exists(),
+    )
 
     # A lease lost while the trainer runs: killed, FAILED lease_lost, nothing published.
     record = t3.scratch("rec")
