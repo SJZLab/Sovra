@@ -3667,6 +3667,10 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0708_p1.py
       - name: Prove the metrics series and frozen base on a real CPU training run (FTF-0708-P1)
         run: uv run --no-sync python3 tests/integration/test_ftf_0708_real_run.py
+      - name: Prove every compiled config logs the real step loss (FTF-0708-P2)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0708_p2.py
+      - name: Prove a real run with a non-finite step loss ends as non_finite_loss (FTF-0708-P2)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0708_p2_nonfinite_run.py
 
   axolotl-network-denied-training-integration:
     # FTF-R003-P3: the same real supervised Axolotl CPU run with every trainer child inside a

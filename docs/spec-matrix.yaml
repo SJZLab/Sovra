@@ -14006,6 +14006,10 @@ FTF-1808:
     the exit codes and the GPU-check states; the proof checks every prose flag against its command's
     real parser, the sweeper words and GPU-check states against the real code, forbids unbacked
     real-hardware or cloud claims and "immediately", and shows each certifier fault RED.
+    FTF-1808-F2 (PROVISIONAL, certifier return): the page's "nothing is proven on real hardware"
+    sentence is pinned and a gpu-owed.md citation excuses only a negated or owed claim; the
+    local-cleanup row and sentences say what the CLI really shows (`termination_blocked`, never the
+    provider's reason; driven); every backticked symbol in the prose resolves in the code.
   proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1808.py
