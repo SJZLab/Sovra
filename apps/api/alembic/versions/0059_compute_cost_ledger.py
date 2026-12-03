@@ -28,7 +28,8 @@ cost is its latest row and appending the same reconciliation twice can never add
   concurrent writers are serialised; a partial unique index on SETTLED rows is the backstop. The
   same guard refuses a row whose `accrued_cost` is below an earlier row's of the lease, or whose
   currency differs (`cost_ledger_accrual_lowered`): the recorded charge is a floor even for a
-  writer that read a stale one. A PENDING row keeps its `outstanding` until a later row of the same lease settles it.
+  writer that read a stale one. A PENDING row keeps its `outstanding` until a later row of the same
+  lease settles it.
 - A row's shape is CHECKed: SETTLED has `settled_cost = accrued_cost` and `outstanding = 0`, PENDING
   has no `settled_cost` and at least one reason, every amount is non-negative, a 3-letter currency.
 - Only a lease of the row's organization and provider can be written to
