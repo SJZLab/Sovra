@@ -61,14 +61,20 @@ before FTF-0203 existed.
 
 from __future__ import annotations
 
+import os
 import socket
 import ssl
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import MappingProxyType
+from typing import Any
 
 from packages.component_contracts.job_identity import ALLOWED_COMPONENT_KEYS
-from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
+from packages.security import privacy_boundary as pb
+from packages.security.boundary_refusal import unless_boundary_enforced
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -89,7 +95,9 @@ from app.db.tenant_context import TenantContext
 
 __all__ = [
     "ActorInfo",
+    "COMPONENT_HEALTH_SURFACES",
     "ComponentBindingNotFoundError",
+    "ComponentBindingNotPermittedError",
     "ComponentBindingVersionConflictError",
     "ComponentStatusEntry",
     "SyncOutboxConflictError",
@@ -114,6 +122,67 @@ _OUTBOX_ID_COLUMN = _OUTBOX_TABLE.c.id
 _OUTBOX_ORG_COLUMN = _OUTBOX_TABLE.c.organization_id
 
 _HEALTH_CHECK_TIMEOUT_SECONDS = 10.0
+
+# FTF-H027-P4c-B2 (Control-plane ruling): a binding's health probe goes through the declared
+# private boundary on the surface its component kind uses. Any other kind with an endpoint
+# (vLLM today) is refused while the boundary is enforced.
+COMPONENT_HEALTH_SURFACES: Mapping[str, str] = MappingProxyType(
+    {"mlflow": "registry", "argilla": "review", "litellm": "gateway", "temporal": "history"}
+)
+
+HealthFetch = Callable[..., GuardedResponse]
+
+
+class ComponentBindingNotPermittedError(PermissionError):
+    """FTF-H027-P4c-B2: the private boundary does not permit this binding's health probe -- its
+    component kind has no boundary surface, or its stored endpoint is not declared on that
+    surface. Refused before any connection; never reported as unhealthy or down, and the
+    binding's health state is left as it was. Content-free: names no host or endpoint."""
+
+    code = "component_not_permitted_by_private_boundary"
+
+    def __init__(self) -> None:
+        super().__init__("the component endpoint is not permitted by the private boundary")
+
+
+def _registry_health_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> GuardedResponse:
+    return pb.guarded_fetch_in_boundary(url, policy, surface="registry", **kwargs)
+
+
+def _review_health_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> GuardedResponse:
+    return pb.guarded_fetch_in_boundary(url, policy, surface="review", **kwargs)
+
+
+def _gateway_health_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> GuardedResponse:
+    return pb.guarded_fetch_in_boundary(url, policy, surface="gateway", **kwargs)
+
+
+def _history_health_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> GuardedResponse:
+    return pb.guarded_fetch_in_boundary(url, policy, surface="history", **kwargs)
+
+
+def _unmapped_health_fetch(url: str, policy: ConnectionPolicy, **kwargs: Any) -> GuardedResponse:
+    """A kind with no boundary surface (vLLM today): refused before any socket while a private
+    boundary is enforced -- its health is unavailable in a private deployment (follow-up
+    FTF-H027-F2: a `serving` surface) -- and the FTF-H006 probe otherwise, unchanged."""
+    return unless_boundary_enforced(ComponentBindingNotPermittedError)(url, policy, **kwargs)
+
+
+_HEALTH_FETCH_BY_SURFACE: Mapping[str, HealthFetch] = MappingProxyType[str, HealthFetch](
+    {
+        "registry": _registry_health_fetch,
+        "review": _review_health_fetch,
+        "gateway": _gateway_health_fetch,
+        "history": _history_health_fetch,
+    }
+)
+
+
+def component_health_fetch(component_key: object) -> HealthFetch:
+    """The health probe transport for a binding of `component_key`."""
+    if not isinstance(component_key, str) or component_key not in COMPONENT_HEALTH_SURFACES:
+        return _unmapped_health_fetch
+    return _HEALTH_FETCH_BY_SURFACE[COMPONENT_HEALTH_SURFACES[component_key]]
 
 
 class ComponentBindingNotFoundError(LookupError):
@@ -364,7 +433,8 @@ def compute_health(
     deployment_mode: str,
     approved_endpoint: str | None,
     policy: ConnectionPolicy,
-    fetch=guarded_fetch,
+    fetch: HealthFetch | None = None,
+    component_key: str | None = None,
 ) -> tuple[str, str]:
     """The pure, DB-free core of `validate_component_binding`: given a
     binding's own `deployment_mode`/`approved_endpoint`, returns the real
@@ -386,7 +456,13 @@ def compute_health(
     observed 2xx response in hand. `health_detail` (a real, additive
     column beyond the frozen enum) always carries the specific, real
     reason.
+
+    FTF-H027-P4c-B2: with no `fetch` given, the probe goes through the transport for the
+    binding's `component_key` (`component_health_fetch`). While the private boundary is
+    enforced, a destination it does not permit raises `ComponentBindingNotPermittedError`
+    instead of returning a health pair, so a refusal is never recorded as `unhealthy`.
     """
+    probe = fetch if fetch is not None else component_health_fetch(component_key)
     if deployment_mode == "worker_package":
         return "unknown", "worker_package_no_endpoint"
 
@@ -397,10 +473,16 @@ def compute_health(
         return "unknown", "non_http_endpoint_not_probed"
 
     try:
-        response: GuardedResponse = fetch(
+        response: GuardedResponse = probe(
             approved_endpoint, policy, method="GET", timeout=_HEALTH_CHECK_TIMEOUT_SECONDS
         )
+    except pb.PrivacyBoundaryError:
+        # A configured boundary that does not load: enforcement that refuses (fail closed).
+        raise ComponentBindingNotPermittedError() from None
     except OutboundPolicyError:
+        # The variable is set exactly when a boundary is enforced (or configured and broken).
+        if pb.BOUNDARY_ENV_VAR in os.environ:
+            raise ComponentBindingNotPermittedError() from None
         return "unhealthy", "destination_denied"
     except OutboundGuardError as exc:
         return "unhealthy", _classify_health_detail(exc)
@@ -416,7 +498,7 @@ def validate_component_binding(
     binding_id: uuid.UUID,
     *,
     policy: ConnectionPolicy | None = None,
-    fetch=guarded_fetch,
+    fetch: HealthFetch | None = None,
     actor: ActorInfo,
 ) -> ComponentBinding:
     """Real health check (this task's own first acceptance bullet) --
@@ -435,6 +517,7 @@ def validate_component_binding(
         approved_endpoint=binding.approved_endpoint,
         policy=effective_policy,
         fetch=fetch,
+        component_key=binding.component_key,
     )
     binding.health_result = health_result
     binding.health_detail = health_detail

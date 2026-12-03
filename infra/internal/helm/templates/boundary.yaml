@@ -7,6 +7,7 @@ their in-cluster names on the network they resolve in; so are the organisation's
 is given must name exactly those endpoints or the chart refuses to render. Nothing else is internal.
 */ -}}
 {{- include "sovra.standInGuard" . }}
+{{- include "sovra.productionGuards" . }}
 {{- $ns := .Release.Namespace }}
 {{- $net := include "sovra.network" (dict "cidr" .Values.provided.network "what" "provided.network") }}
 {{- $pg := .Values.provided.postgres }}

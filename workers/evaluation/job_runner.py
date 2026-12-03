@@ -86,6 +86,20 @@ lookup and one connection per screened request. The binding names the alias, so 
 refuses an adapter that cannot receive the hook (`bridge_hook_unbindable`): the registered
 reference backend runs no model, and model-driven adapters arrive with FTF-1702..1715.
 
+FTF-0614-P3-F1 (Control-plane rulings on the P3 certification):
+* the route is the TARGET's (`target_model_route`): the alias and connection are read from the
+  pinned model version or catalog entry, and the two request fields are only the run's opt-in
+  to model turns and an assertion that must equal them -- any mismatch is
+  `model_route_target_mismatch`, a target with no recorded route `target_route_not_recorded`,
+  both refused before any secret is read or any name resolved. The route used is the derived one.
+  Without the two fields the run is model-less (nothing admitted), and says so where it is
+  stored: its compatibility tuple carries `model_route` (None) and its model request counts, so
+  a run with no answered model request never reads as an evaluation of its target's model;
+* a model request that fails or is refused (screening, transport, gateway status, response) is
+  counted by the hook with its code (Law 17). The case whose worker made it cannot pass
+  (`model_request_failed`), and the run is blocked with that code -- never recorded as a pass,
+  even when the adapter caught the error.
+
 Model turns and token counts: the registered adapter reports neither (the FTF-04A26 backend runs
 one declared tool call and calls no model). Each trace records `model_turns` as
 `blocked_dependency` on the reference agent runtime (FTF-1702..1715); no turn is invented.
@@ -162,6 +176,7 @@ from workers.evaluation.gateway_route import (
     GatewayRouteBlocked,
     chat_transport,
     resolve_gateway_route,
+    target_model_route,
 )
 
 __all__ = [
@@ -201,6 +216,7 @@ OUTCOMES: Final[Mapping[str, bool]] = {
     "adapter_contract_violation": False,
     "halted_after_hung_case": False,
     "halted_after_policy_violation": False,
+    "model_request_failed": False,
 }
 _MAX_STEPS_CEILING: Final = 1000
 # a route refusal caused by something outside the factory (the gateway's key, its DNS)
@@ -290,6 +306,8 @@ class JobResult:
     run_status: str | None = None
     replayed: bool | None = None
     case_outcomes: tuple[tuple[str, str], ...] = ()
+    # P3-F1: the code of every failed or refused model request of the run, in order
+    model_request_failures: tuple[str, ...] = ()
 
     def document(self) -> dict[str, Any]:
         return {
@@ -301,7 +319,14 @@ class JobResult:
             "run_status": self.run_status,
             "replayed": self.replayed,
             "case_outcomes": dict(self.case_outcomes),
+            "model_request_failures": list(self.model_request_failures),
         }
+
+
+# P3-F1: the request's route is not the one its target records
+CODE_ROUTE_TARGET_MISMATCH: Final = "model_route_target_mismatch"
+# P3-F1: a model request of the run failed or was refused (Law 17): no case and no run passes
+CODE_MODEL_REQUEST_FAILED: Final = "model_request_failed"
 
 
 def _blocked(code: str) -> JobResult:
@@ -316,26 +341,56 @@ def _resolve_route(
     route_policy: ConnectionPolicy,
 ) -> GatewayRoute | JobResult | None:
     """P3 ruling (a): the route, resolved BEFORE the run's guard is armed; None for a
-    model-less run; a typed refusal otherwise. No credential -> `blocked_external`: nothing
-    runs and nothing answers in the gateway's place."""
+    model-less run; a typed refusal otherwise. P3-F1: the route is the one the pinned target
+    records; the request's two fields must equal it, and are checked before any secret is read.
+    No credential -> `blocked_external`: nothing runs and nothing answers in the gateway's
+    place."""
     if request.model_route is None and request.gateway_connection_id is None:
         return None
     if request.model_route is None or request.gateway_connection_id is None:
         return _blocked(CODE_GATEWAY_ROUTE_INVALID)
-    if credential_resolver is None:
-        return JobResult(status="blocked_external", code=CODE_GATEWAY_KEY_NOT_CONFIGURED)
     try:
         with open_session() as session:
+            target = target_model_route(
+                session,
+                context,
+                project_id=request.project_id,
+                model_version_id=request.model_version_id,
+                baseline_catalog_entry_id=request.baseline_catalog_entry_id,
+            )
+            if (target.alias, target.connection_id) != (
+                request.model_route,
+                request.gateway_connection_id,
+            ):
+                return _blocked(CODE_ROUTE_TARGET_MISMATCH)
+            if credential_resolver is None:
+                return JobResult(status="blocked_external", code=CODE_GATEWAY_KEY_NOT_CONFIGURED)
             return resolve_gateway_route(
                 session,
                 context,
-                connection_id=request.gateway_connection_id,
-                alias=request.model_route,
+                connection_id=target.connection_id,
+                alias=target.alias,
                 credential_resolver=credential_resolver,
                 policy=route_policy,
             )
     except GatewayRouteBlocked as exc:
         return JobResult(status=_ROUTE_BLOCK_STATUS.get(exc.code, "blocked"), code=exc.code)
+
+
+def _model_evidence(route: GatewayRoute | None, hook: BridgeHook) -> dict[str, str | None]:
+    """What the run did with a model, stored with the run (its compatibility tuple, P3-F1): the
+    route it used (None for a model-less run) and its model requests. A run with no succeeded
+    model request is no evidence of any model's quality, whatever its target: every consumer of
+    a run's results (FTF-0907 onward; today only the engine-evidence view reads them) must gate on
+    `model_requests_succeeded`."""
+    counts = hook.model_request_counts()
+    return {
+        "model_route": None if route is None else route.alias,
+        "model_route_connection_id": None if route is None else str(route.connection_id),
+        "model_requests_succeeded": str(counts["succeeded"]),
+        "model_requests_failed": str(counts["failed"]),
+        "model_requests_refused": str(counts["refused"]),
+    }
 
 
 def _jsonable(value: object) -> Any:
@@ -374,6 +429,7 @@ class _CaseTrace:
     deadline_passed: bool = False
     checked: bool = False  # its calls were compared and judged; nothing may join them afterwards
     dispatched: int = 0  # real calls let through to the backend (the max_steps budget)
+    model_failures: list[str] = field(default_factory=list)  # P3-F1: its failed model requests
 
 
 @dataclass
@@ -460,6 +516,10 @@ class LimitedRuntimeAdapter:
         self.unattributed_calls = (
             0  # real dispatches no case's worker made (see run_development_suite)
         )
+        # P3-F1: each running case's worker thread, for model failures; and failures no case made
+        self._case_lock = threading.Lock()
+        self._case_by_thread: dict[int, _CaseTrace] = {}
+        self.model_failures_outside_cases: list[str] = []
 
     # -- delegated identity ------------------------------------------------------------------
 
@@ -555,6 +615,16 @@ class LimitedRuntimeAdapter:
             with observer.lock:
                 self.unattributed_calls = observer.late_calls
 
+    def record_model_failure(self, code: str) -> None:
+        """The hook's report of a failed or refused model request, on the thread that made it:
+        charged to the case whose worker that is (P3-F1), else to no case."""
+        with self._case_lock:
+            trace = self._case_by_thread.get(threading.get_ident())
+            if trace is None:
+                self.model_failures_outside_cases.append(code)
+            else:
+                trace.model_failures.append(code)
+
     # -- the protocol, limited ------------------------------------------------------------------
 
     def _trace(self, request: AdapterInvokeRequest) -> _CaseTrace:
@@ -631,6 +701,8 @@ class LimitedRuntimeAdapter:
             if observer is not None:
                 with observer.lock:
                     observer.by_thread[ident] = trace
+            with self._case_lock:
+                self._case_by_thread[ident] = trace
             try:
                 box["result"] = self._inner.invoke(request)
             except BaseException as exc:  # noqa: BLE001 -- re-raised on the caller's thread
@@ -641,6 +713,8 @@ class LimitedRuntimeAdapter:
                 if observer is not None:
                     with observer.lock:
                         observer.by_thread.pop(ident, None)
+                with self._case_lock:
+                    self._case_by_thread.pop(ident, None)
 
         trace.started = self._clock()
         worker = threading.Thread(target=work, name=f"sovra-case-{request.case_id}", daemon=True)
@@ -684,6 +758,17 @@ class LimitedRuntimeAdapter:
             # a real call refused for the policy or the step limit (it never ran)
             trace.outcome = verdict.outcome
             result = self._synthesized(request, verdict.status, result.side_effects, *verdict.why)
+        elif trace.model_failures:
+            # P3-F1: a model request of this case failed or was refused; whatever the adapter
+            # made of it, the case cannot pass (Law 17)
+            trace.outcome = CODE_MODEL_REQUEST_FAILED
+            result = self._synthesized(
+                request,
+                "error",
+                result.side_effects,
+                CODE_MODEL_REQUEST_FAILED,
+                ErrorClassification.FATAL,
+            )
         elif len(trace.reported_tools) > self._limits.max_steps:
             trace.outcome = "max_steps_exceeded"
             result = self._synthesized(request, "cancelled", result.side_effects, "max_steps")
@@ -939,6 +1024,7 @@ def run_development_suite(
         approved_settings={},
         route=None if route is None else route.admitted(),
         transport=None if route is None else chat_transport(route),
+        on_model_failure=limited.record_model_failure,
     )
     # a run with a route names its model; the bridge refuses one an adapter cannot receive
     # (`bridge_hook_unbindable`: the registered reference backend runs no model)
@@ -992,6 +1078,16 @@ def run_development_suite(
         return JobResult(
             status="blocked", code="adapter_thread_still_running", case_outcomes=outcomes
         )
+    model_failures = hook.model_failures()
+    if model_failures:
+        # P3-F1 (Law 17): a model request failed or was refused -- by the gateway, the screen or
+        # the route -- so the run is never recorded as a pass, even if the adapter caught it
+        return JobResult(
+            status="blocked",
+            code=CODE_MODEL_REQUEST_FAILED,
+            case_outcomes=outcomes,
+            model_request_failures=model_failures,
+        )
     try:
         artifacts = _write_artifacts(storage, request, case_set, bridge, limited)
     except CaseArtifactError as exc:
@@ -1010,6 +1106,7 @@ def run_development_suite(
             baseline_catalog_entry_id=request.baseline_catalog_entry_id,
             case_artifacts=artifacts,
             artifact_bucket=storage.bucket,
+            model_evidence=_model_evidence(route, hook),
         )
     except (ResultReaderError, BridgeError, EvaluationRunError) as exc:
         return JobResult(status="blocked", code=exc.code, case_outcomes=outcomes)

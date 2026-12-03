@@ -19,6 +19,8 @@ fail by a fault applied to the rendered documents:
   R08 NetworkPolicy: a default deny for every pod of the release (ingress and egress), DNS to the
       cluster resolver only, and exactly the enumerated links: the stores by pod label (stand-ins)
       and the API's links to the identity provider and gateway as an ipBlock of each one's network.
+      Every rule names its ports, no peer reaches another namespace (DNS excepted), and every
+      policy is named for its release.
   R09 the private boundary rendered for the API and workers loads through the product's loader,
       SOVRA_PRIVATE_BOUNDARY is set on every Factory process that reaches a store, and the API's
       OIDC token/JWKS URLs and LiteLLM URL are declared on `identity` / `gateway` (the API refuses
@@ -34,7 +36,9 @@ fail by a fault applied to the rendered documents:
       stand-in, every link is an ipBlock of its declared network, and its boundary and inventory
       hold; the chart refuses to render with a store or identity network missing or 0.0.0.0/0, an
       identity or gateway URL off its declared endpoint (user info, case, no port), a plaintext
-      gateway, or the stand-ins in a production install.
+      gateway, the stand-ins in a production install, fewer than two API or web replicas, a
+      third-party image by tag, a store network overlapping the cluster's Service or pod network,
+      or no pod network declared.
   The FTF-1804 strict-privacy verdict is computed for the rendered boundary and printed for
   information: it is blocked, because docs/operations/data_flow_diagrams.md documents the local
   stack's manifest, not this one; no strict-privacy claim is made for the chart.
@@ -565,11 +569,26 @@ def check_network_policies(
                         )
                     target = "cidr:" + cidr
                 if (peer.get("podSelector") or {}).get("matchLabels") == {"k8s-app": "kube-dns"}:
+                    ns = (peer.get("namespaceSelector") or {}).get("matchLabels") or {}
+                    if ns != {"kubernetes.io/metadata.name": "kube-system"}:
+                        errors.append(
+                            "R08: DNS rule reaches the resolver label outside kube-system"
+                        )
                     if ports != {53} or name is not None:
                         errors.append("R08: DNS rule is wider than the cluster resolver")
                     continue
                 for port in ports:
                     links.add((name, target, port))
+        if not p["metadata"]["name"].startswith(f"{RELEASE}-"):
+            errors.append(f"R08: {p['metadata']['name']} is not named for its release")
+        for rule in (p["spec"].get("egress") or []) + (p["spec"].get("ingress") or []):
+            if not rule.get("ports"):
+                errors.append(f"R08: {p['metadata']['name']} has a rule open on every port")
+            for peer in (rule.get("to") or []) + (rule.get("from") or []):
+                selector = peer.get("podSelector") or {}
+                is_dns = selector.get("matchLabels") == {"k8s-app": "kube-dns"}
+                if "namespaceSelector" in peer and not is_dns:
+                    errors.append(f"R08: {p['metadata']['name']} reaches pods in another namespace")
         for rule in p["spec"].get("ingress") or []:
             ports = {x["port"] for x in rule.get("ports") or []}
             if not rule.get("from"):
@@ -770,6 +789,51 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         "clusterDns.podLabels must name the cluster resolver's pods",
     ),
     (
+        "one API replica",
+        ["--set", "replicas.api=1"],
+        "replicas.api and replicas.web must each be at least 2",
+    ),
+    (
+        "one web replica",
+        ["--set", "replicas.web=1"],
+        "replicas.api and replicas.web must each be at least 2",
+    ),
+    (
+        "a third-party image by tag",
+        ["--set", "images.postgres=postgres:16"],
+        "images.postgres must be pinned by digest",
+    ),
+    (
+        "the store network inside the Service network",
+        ["--set", "provided.network=10.100.0.0/16"],
+        "provided.network overlaps clusterServiceNetwork:",
+    ),
+    (
+        "the store network covering the pod network",
+        ["--set", "provided.network=10.240.0.0/12"],
+        "provided.network overlaps clusterPodNetwork:",
+    ),
+    (
+        "a seaweedfs image by tag",
+        ["--set", "images.seaweedfs=chrislusf/seaweedfs:3.80"],
+        "images.seaweedfs must be pinned by digest",
+    ),
+    (
+        "the identity provider's network inside the pod network",
+        ["--set", "provided.identityProvider.network=10.244.3.0/24"],
+        "provided.identityProvider.network overlaps clusterPodNetwork:",
+    ),
+    (
+        "the gateway's network covering the Service network",
+        ["--set", "provided.modelGateway.network=10.64.0.0/10"],
+        "provided.modelGateway.network overlaps clusterServiceNetwork:",
+    ),
+    (
+        "no pod network declared",
+        ["--set", "clusterPodNetwork="],
+        "clusterPodNetwork is required",
+    ),
+    (
         "the stand-ins in a production install",
         ["--set", "providedStandIn.enabled=true"],
         "providedStandIn.enabled is refused",
@@ -896,7 +960,7 @@ def _open_policy(docs: Docs) -> None:
     p = next(
         d
         for d in by_kind(docs, "NetworkPolicy")
-        if d["metadata"]["name"] == "factory-api-to-postgres"
+        if d["metadata"]["name"] == f"{RELEASE}-factory-api-to-postgres"
     )
     p["spec"]["egress"][0]["to"] = []
 
@@ -906,12 +970,32 @@ def _extra_link(docs: Docs) -> None:
         next(
             d
             for d in by_kind(docs, "NetworkPolicy")
-            if d["metadata"]["name"] == "factory-migrate-to-postgres"
+            if d["metadata"]["name"] == f"{RELEASE}-factory-migrate-to-postgres"
         )
     )
-    p["metadata"]["name"] = "factory-buckets-to-postgres"
+    p["metadata"]["name"] = f"{RELEASE}-factory-buckets-to-postgres"
     p["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/name"] = "factory-buckets"
     docs.append(p)
+
+
+def _ingress_all_ports(docs: Docs) -> None:
+    p = _first(docs, "NetworkPolicy", f"{RELEASE}-postgres-from-factory-api")
+    p["spec"]["ingress"][0].pop("ports")
+
+
+def _cross_namespace(docs: Docs) -> None:
+    p = _first(docs, "NetworkPolicy", f"{RELEASE}-factory-api-to-postgres")
+    p["spec"]["egress"][0]["to"][0]["namespaceSelector"] = {}
+
+
+def _unprefixed_policy(docs: Docs) -> None:
+    p = _first(docs, "NetworkPolicy", f"{RELEASE}-factory-api-to-postgres")
+    p["metadata"]["name"] = "factory-api-to-postgres"
+
+
+def _dns_any_namespace(docs: Docs) -> None:
+    p = _first(docs, "NetworkPolicy", f"{RELEASE}-dns")
+    p["spec"]["egress"][0]["to"][0]["namespaceSelector"] = {}
 
 
 def _no_deny(docs: Docs) -> None:
@@ -1113,6 +1197,10 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     ("R08", "no default deny", _no_deny),
     ("R08", "a link open to anywhere", _open_policy),
     ("R08", "a link not enumerated", _extra_link),
+    ("R08", "an ingress rule from a listed source on every port", _ingress_all_ports),
+    ("R08", "a link peer widened to another namespace", _cross_namespace),
+    ("R08", "a policy not named for its release", _unprefixed_policy),
+    ("R08", "the DNS peer in every namespace", _dns_any_namespace),
     ("R09", "the boundary admitting every network", _boundary_public),
     ("R09", "the identity provider not declared on the boundary", _idp_undeclared),
     (
@@ -1135,19 +1223,19 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
 
 
 def _widen_idp(docs: Docs) -> None:
-    p = _first(docs, "NetworkPolicy", "factory-api-to-identity-provider")
+    p = _first(docs, "NetworkPolicy", f"{RELEASE}-factory-api-to-identity-provider")
     p["spec"]["egress"][0]["to"][0]["ipBlock"]["cidr"] = "10.0.0.0/8"
 
 
 def _store_by_label(docs: Docs) -> None:
-    p = _first(docs, "NetworkPolicy", "factory-api-to-postgres")
+    p = _first(docs, "NetworkPolicy", f"{RELEASE}-factory-api-to-postgres")
     p["spec"]["egress"][0]["to"] = [
         {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "postgres"}}}
     ]
 
 
 def _store_port_default(docs: Docs) -> None:
-    p = _first(docs, "NetworkPolicy", "factory-buckets-to-seaweedfs-factory")
+    p = _first(docs, "NetworkPolicy", f"{RELEASE}-factory-buckets-to-seaweedfs-factory")
     p["spec"]["egress"][0]["ports"][0]["port"] = 8333
 
 
@@ -1271,13 +1359,6 @@ def run_static() -> int:
         f"{'ok  ' if rolled else 'FAIL'} R07 a fresh render reissues the whole set and every TLS pod rolls"
     )
     missed += 0 if rolled else 1
-    # R02 / R04 through values: the chart refuses what the rendered checks would catch.
-    one = render(["--set", "replicas.api=1"])
-    hit = any(e.startswith("R02:") for e in check_rendered(one))
-    print(
-        f"{'ok  ' if hit else 'FAIL'} values fault 'replicas.api=1' -> {'RED' if hit else 'not detected'}"
-    )
-    missed += 0 if hit else 1
     # R12 the production shape: renders, holds, and refuses what it must
     production = render(values=VALUES_PROVIDED)
     perrors = check_production(production, inventory)
@@ -1332,7 +1413,7 @@ def run_static() -> int:
     if missed:
         print(f"FTF-R008-P2a static: {missed} fault(s) not detected")
         return 1
-    total = len(FAULTS) + len(INVENTORY_FAULTS) + len(PRODUCTION_FAULTS) + len(RENDER_REFUSALS) + 4
+    total = len(FAULTS) + len(INVENTORY_FAULTS) + len(PRODUCTION_FAULTS) + len(RENDER_REFUSALS) + 3
     print(f"ok   static: {total} faults RED")
     return 0
 
@@ -1365,24 +1446,12 @@ def exec_py(target: str, code: str, timeout: float = 120) -> str:
     return (out.stdout + out.stderr).strip()
 
 
-def probe_pod(name: str, code: str) -> str:
-    """Run `code` in a fresh pod outside the release (no release labels: no policy selects it, so
-    it is an outside client: the front doors admit it, the stores do not). The output is read with
-    `kubectl logs` once the pod has finished: an attached `run -i` loses the output of a pod that
-    exits before the attach (a fast refusal)."""
+def run_to_end(name: str, run_args: list[str]) -> tuple[str, str]:
+    """`kubectl run <name> <run_args>` (no attach), wait until the pod has finished, and return
+    (its phase, its logs). An attached `run -i` loses the output of a pod that exits before the
+    attach (a fast refusal), so the logs are read once it has ended."""
     kube("delete", "pod", name, "--ignore-not-found", "--wait=true", timeout=120)
-    kube(
-        "run",
-        name,
-        "--restart=Never",
-        f"--image={PY}",
-        "--command",
-        "--",
-        "python3",
-        "-c",
-        code,
-        timeout=120,
-    )
+    kube("run", name, "--restart=Never", *run_args, timeout=120)
     phase = ""
     deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
@@ -1394,9 +1463,14 @@ def probe_pod(name: str, code: str) -> str:
         time.sleep(2)
     logs = kube("logs", name, timeout=60)
     kube("delete", "pod", name, "--ignore-not-found", "--wait=false", timeout=60)
-    return (logs.stdout + logs.stderr).strip() + (
-        "" if phase == "Succeeded" else f"\nphase={phase}"
-    )
+    return phase, (logs.stdout + logs.stderr).strip()
+
+
+def probe_pod(name: str, code: str) -> str:
+    """Run `code` in a fresh pod outside the release (no release labels: no policy selects it, so
+    it is an outside client: the front doors admit it, the stores do not)."""
+    phase, logs = run_to_end(name, [f"--image={PY}", "--command", "--", "python3", "-c", code])
+    return logs + ("" if phase == "Succeeded" else f"\nphase={phase}")
 
 
 def create_cluster() -> None:
@@ -1909,62 +1983,53 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
     )
 
     # L08 refusals at start
-    proc = kube(
-        "run",
+    phase, out = run_to_end(
         "api-half-tls",
-        "--rm",
-        "-i",
-        "--restart=Never",
-        f"--image={BUILT['factory']}:{os.environ['SOVRA_TAG']}",
-        "--image-pull-policy=Never",
-        "--env=SOVRA_FACTORY_ROLE=api",
-        "--env=SOVRA_API_TLS_CERT_FILE=/etc/hostname",
-        timeout=180,
+        [
+            f"--image={BUILT['factory']}:{os.environ['SOVRA_TAG']}",
+            "--image-pull-policy=Never",
+            "--env=SOVRA_FACTORY_ROLE=api",
+            "--env=SOVRA_API_TLS_CERT_FILE=/etc/hostname",
+        ],
     )
     live_check(
         "L08",
         "the API with a certificate but no key refuses to start",
-        "must both name non-empty files" in proc.stdout + proc.stderr,
-        proc.stdout[-500:] + proc.stderr[-500:],
+        phase == "Failed" and "must both name non-empty files" in out,
+        f"phase={phase} {out[-800:]}",
     )
-    proc = kube(
-        "run",
+    phase, out = run_to_end(
         "api-unreadable-tls",
-        "--rm",
-        "-i",
-        "--restart=Never",
-        f"--image={BUILT['factory']}:{os.environ['SOVRA_TAG']}",
-        "--image-pull-policy=Never",
-        "--env=SOVRA_FACTORY_ROLE=api",
-        "--env=SOVRA_API_TLS_CERT_FILE=/etc/hostname",
-        "--env=SOVRA_API_TLS_KEY_FILE=/etc/shadow",
-        timeout=180,
+        [
+            f"--image={BUILT['factory']}:{os.environ['SOVRA_TAG']}",
+            "--image-pull-policy=Never",
+            "--env=SOVRA_FACTORY_ROLE=api",
+            "--env=SOVRA_API_TLS_CERT_FILE=/etc/hostname",
+            "--env=SOVRA_API_TLS_KEY_FILE=/etc/shadow",
+        ],
     )
     live_check(
         "L08",
         "the API with a key file it cannot read refuses to start",
-        "must both name non-empty files" in proc.stdout + proc.stderr,
-        proc.stdout[-500:] + proc.stderr[-500:],
+        phase == "Failed" and "must both name non-empty files" in out,
+        f"phase={phase} {out[-800:]}",
     )
-    proc = kube(
-        "run",
+    phase, out = run_to_end(
         "web-no-tls",
-        "--rm",
-        "-i",
-        "--restart=Never",
-        f"--image={BUILT['web']}:{os.environ['SOVRA_TAG']}",
-        "--image-pull-policy=Never",
-        "--command",
-        "--",
-        "node",
-        "/srv/sovra/apps/web/server/https.mjs",
-        timeout=180,
+        [
+            f"--image={BUILT['web']}:{os.environ['SOVRA_TAG']}",
+            "--image-pull-policy=Never",
+            "--command",
+            "--",
+            "node",
+            "/srv/sovra/apps/web/server/https.mjs",
+        ],
     )
     live_check(
         "L08",
         "the web without its certificate refuses to start",
-        "SOVRA_WEB_TLS_CERT_FILE" in proc.stdout + proc.stderr,
-        proc.stdout[-500:] + proc.stderr[-500:],
+        phase == "Failed" and "SOVRA_WEB_TLS_CERT_FILE" in out,
+        f"phase={phase} {out[-800:]}",
     )
 
 

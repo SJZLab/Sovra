@@ -141,3 +141,6 @@ clusterDns:
 # The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
 # `preview` and `browser` endpoints (the API itself) are declared on it. Required.
 clusterServiceNetwork: ""
+# The cluster's pod network (CIDR). Without the stand-ins, provided.network may overlap neither this
+# nor clusterServiceNetwork. Required.
+clusterPodNetwork: ""

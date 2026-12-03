@@ -428,16 +428,20 @@
       "blockers": []
     },
     "FTF-04A03": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "0feb1c2e4526d7ba5571991647d52badafb25172"
+      ],
       "independent_review": null,
       "blockers": []
     },
     "FTF-04A04": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "0feb1c2e4526d7ba5571991647d52badafb25172"
+      ],
       "independent_review": null,
       "blockers": []
     },
@@ -559,9 +563,11 @@
       "blockers": []
     },
     "FTF-04A18": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "0feb1c2e4526d7ba5571991647d52badafb25172"
+      ],
       "independent_review": null,
       "blockers": []
     },
@@ -584,9 +590,11 @@
       "blockers": []
     },
     "FTF-04A21": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "0feb1c2e4526d7ba5571991647d52badafb25172"
+      ],
       "independent_review": null,
       "blockers": []
     },
@@ -933,16 +941,20 @@
       "blockers": []
     },
     "FTF-0602": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "0feb1c2e4526d7ba5571991647d52badafb25172"
+      ],
       "independent_review": null,
       "blockers": []
     },
     "FTF-0603": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "0feb1c2e4526d7ba5571991647d52badafb25172"
+      ],
       "independent_review": null,
       "blockers": []
     },
@@ -1235,9 +1247,11 @@
       "blockers": []
     },
     "FTF-0802": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "22d934a3f2605feef4d248039e86357e0a9c35e2"
+      ],
       "independent_review": null,
       "blockers": []
     },
@@ -1283,9 +1297,11 @@
       "blockers": []
     },
     "FTF-0808": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "22d934a3f2605feef4d248039e86357e0a9c35e2"
+      ],
       "independent_review": null,
       "blockers": []
     },
@@ -2111,9 +2127,11 @@
       "blockers": []
     },
     "FTF-H011": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "0feb1c2e4526d7ba5571991647d52badafb25172"
+      ],
       "independent_review": null,
       "blockers": []
     },

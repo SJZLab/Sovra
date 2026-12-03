@@ -21,6 +21,11 @@
   inventory (owner rule 2026-12-02; the real-GPU command is in docs/certifications/gpu-owed.md):
   CLEARED with the lease released, a replayed reconcile, another organization's key answering
   exactly like an unknown key, another holder refused before any write;
+- FTF-0802-F1: the local terminate kills and verifies the lease's trainer (a REAL process group
+  recorded in compute_lease_trainers) and probes the device free with a SIMULATED nvidia-smi on
+  the CLI's PATH before it releases; with no readable nvidia-smi, the device not on this host, or
+  a compute process left on it, the CLI is RECONCILIATION_REQUIRED with the charge open and the
+  lease still held (the trainer untouched where it was not verified);
 - the downgrade is refused while a record exists, and FORCE row-level security is still on after.
 
 Needs SOVRA_DATABASE_URL (the migration role) and SOVRA_APP_DB_PASSWORD. Run as CI does:
@@ -34,9 +39,12 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import uuid
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -62,8 +70,10 @@ p2 = _load("ftf0803p2_real_for_0808", "tests/integration/test_ftf_0803_p2_device
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from workers.training import local_nvidia_provider as lp  # noqa: E402
+from workers.training import process_identity as pi  # noqa: E402
 from workers.training import verified_termination as vt  # noqa: E402
 from workers.training.device_lease_binding import SqlLeaseStore  # noqa: E402
+from workers.training.heartbeat_binding import SqlTrainerFacts  # noqa: E402
 from workers.training.reconciliation_binding import (  # noqa: E402
     ScopeMismatchError,
     SqlReconciliationStore,
@@ -462,13 +472,54 @@ def main() -> None:
         True,
     )
     held, _ = leases.acquire("holder-0808", 10 << 30, (device,))
+    epoch = str(held.fencing_epoch)
     project, job3 = str(uuid.uuid4()), str(uuid.uuid4())
+    # FTF-0802-F1 (CLAUDE.md "GPU evidence until release"): the CLI's local terminate kills and
+    # verifies the lease's trainer, then probes the device free with nvidia-smi, before it
+    # releases. nvidia-smi is SIMULATED by a scripted executable put on the CLI's PATH (scenario
+    # in SIM_GPUS / SIM_APPS); the trainer facts are the REAL compute_lease_trainers rows (0058)
+    # read by the CLI as sovra_app; the trainer is a REAL process group on this host recorded
+    # there, and the real kill_group_and_verify kills it. Production never fakes a GPU.
+    sim_dir = tempfile.mkdtemp(prefix="sim-nvidia-smi-")
+    sim = Path(sim_dir) / "nvidia-smi"
+    sim.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  --query-gpu=uuid) printf '%s\\n' \"$SIM_GPUS\" ;;\n"
+        "  --query-compute-apps=gpu_uuid,pid) printf '%s\\n' \"$SIM_APPS\" ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n"
+    )
+    sim.chmod(0o755)
+    base_path = os.environ.get("PATH", "")
     cli_env = {**os.environ, "SOVRA_DATABASE_URL": app_url, "PYTHONPATH": str(ROOT)}
+    facts = SqlTrainerFacts.from_environment(
+        {"SOVRA_DATABASE_URL": app_url}, org_a, request_id="req-trainer-0808"
+    )
+    record_trainer = facts.recorder(
+        uuid.UUID(held.lease_id), holder_ref="holder-0808", fencing_epoch=held.fencing_epoch
+    )
 
-    def cli(*argv: str) -> tuple[int, dict[str, Any], str]:
+    def spawn_trainer() -> tuple[subprocess.Popen[bytes], Any]:
+        proc = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        identity = None
+        for _ in range(200):
+            identity = pi.identity_of(proc.pid)
+            if identity is not None:
+                break
+            time.sleep(0.01)
+        return proc, identity
+
+    def cli(*argv: str, gpus: str | None = None, apps: str = "") -> tuple[int, dict[str, Any], str]:
+        run_env = dict(cli_env)
+        if gpus is None:
+            run_env["PATH"] = base_path  # no simulated nvidia-smi on this PATH
+        else:
+            run_env["PATH"] = f"{sim_dir}{os.pathsep}{base_path}"
+            run_env["SIM_GPUS"], run_env["SIM_APPS"] = gpus, apps
         done = subprocess.run(
             [sys.executable, "-m", "workers.training", "device-lease", *argv],
-            env=cli_env,
+            env=run_env,
             capture_output=True,
             text=True,
             cwd=str(ROOT),
@@ -479,41 +530,120 @@ def main() -> None:
             payload = {}
         return done.returncode, payload, done.stderr
 
-    mismatch = cli(
-        "terminate-verified",
-        "--organization-id",
-        str(org_a),
-        "--project-id",
-        project,
-        "--job-id",
-        job3,
-        "--lease-id",
-        held.lease_id,
-        "--holder-ref",
-        "someone-else",
-    )
+    def lease_state() -> str | None:
+        found = env.rows(
+            "SELECT state FROM compute_device_leases WHERE id = CAST(:i AS uuid)", i=held.lease_id
+        )
+        return found[0]["state"] if found else None
+
+    def terminate_args(job_id: str, holder: str = "holder-0808") -> list[str]:
+        return [
+            "terminate-verified",
+            "--organization-id",
+            str(org_a),
+            "--project-id",
+            project,
+            "--job-id",
+            job_id,
+            "--lease-id",
+            held.lease_id,
+            "--holder-ref",
+            holder,
+            "--fencing-epoch",
+            epoch,
+            "--max-attempts",
+            "1",
+        ]
+
+    mismatch = cli(*terminate_args(job3, holder="someone-else"), gpus=device.uuid)
     check(
         f"CLI: another holder is refused before any write ({mismatch[1].get('code')})",
         mismatch[0] == 3
         and mismatch[1].get("code") == "cleanup_owner_mismatch"
         and env.rows(f"SELECT count(*) AS n FROM {TABLE} WHERE job_id = :j", j=job3)[0]["n"] == 0,
     )
-    rc, out, err = cli(
-        "terminate-verified",
-        "--organization-id",
-        str(org_a),
-        "--project-id",
-        project,
-        "--job-id",
-        job3,
-        "--lease-id",
-        held.lease_id,
-        "--holder-ref",
-        "holder-0808",
-    )
+    # FTF-0802-F1 (the decertifying fault: a local terminate-verified cleared while the trainer
+    # ran). While the device cannot be verified free, the real CLI is RECONCILIATION_REQUIRED
+    # with the charge open and the lease still held -- each case under its own job key.
+    trainer, identity = spawn_trainer()
+    try:
+        check(f"a real trainer group is recorded for the lease ({identity})", identity is not None)
+        record_trainer(identity)
+        recorded = env.rows(
+            "SELECT pgid FROM compute_lease_trainers WHERE lease_id = CAST(:i AS uuid)",
+            i=held.lease_id,
+        )
+        check(
+            "...in compute_lease_trainers",
+            [r["pgid"] for r in recorded] == [identity.pgid],
+        )
+        for label, sim_args in (
+            ("no readable nvidia-smi on this host", {"gpus": None}),
+            ("this host's nvidia-smi does not list the lease's device", {"gpus": "GPU-other"}),
+        ):
+            job_b = str(uuid.uuid4())
+            rc, out, err = cli(*terminate_args(job_b), **sim_args)
+            rows_b = env.rows(
+                f"SELECT state, pending_charges_open, last_code FROM {TABLE} WHERE job_id = :j",
+                j=job_b,
+            )
+            check(
+                f"CLI terminate-verified, {label}: RECONCILIATION_REQUIRED termination_blocked, "
+                f"exit 3, the charge open, the lease still active, the trainer still running "
+                f"({rc} {out.get('status')} {out.get('code')} {err[-200:]})",
+                rc == 3
+                and out.get("status") == "RECONCILIATION_REQUIRED"
+                and out.get("code") == "termination_blocked"
+                and out.get("pending_charges_open") is True
+                and rows_b
+                == [
+                    {
+                        "state": "RECONCILIATION_REQUIRED",
+                        "pending_charges_open": True,
+                        "last_code": "termination_blocked",
+                    }
+                ]
+                and lease_state() == "active"
+                and trainer.poll() is None,
+            )
+        # A compute process still on the device after the trainer is killed: never released.
+        job_b = str(uuid.uuid4())
+        rc, out, _ = cli(*terminate_args(job_b), gpus=device.uuid, apps=f"{device.uuid}, 4242")
+        check(
+            f"CLI terminate-verified, a compute process still on the device: "
+            f"RECONCILIATION_REQUIRED, the charge open, the lease still active ({rc} {out.get('code')})",
+            rc == 3
+            and out.get("status") == "RECONCILIATION_REQUIRED"
+            and out.get("code") == "termination_blocked"
+            and out.get("pending_charges_open") is True
+            and lease_state() == "active",
+        )
+    finally:
+        if trainer.poll() is None:
+            trainer.kill()
+        trainer.wait()
+    # A second trainer, running, for the clearing run: kill-and-verify must take it down.
+    trainer2, identity2 = spawn_trainer()
+    try:
+        record_trainer(identity2)
+        rc, out, err = cli(*terminate_args(job3), gpus=f"GPU-other\n{device.uuid}", apps="")
+        try:
+            trainer2.wait(timeout=10)
+            trainer2_gone = True
+        except subprocess.TimeoutExpired:
+            trainer2_gone = False
+    finally:
+        if trainer2.poll() is None:
+            trainer2.kill()
+        trainer2.wait()
     check(
         f"CLI terminate-verified on the real lease: CLEARED, exit 0 ({rc} {out.get('code')} {err[-300:]})",
         rc == 0 and out.get("status") == "CLEARED" and out.get("attempts") == 1,
+    )
+    check(
+        "...only after the recorded trainers were killed and verified gone (the running one "
+        "was killed by the CLI) and the simulated nvidia-smi showed the device free",
+        trainer2_gone and identity2 is not None,
     )
     lease_row = env.rows(
         "SELECT state, released_at FROM compute_device_leases WHERE id = CAST(:i AS uuid)",
@@ -543,7 +673,16 @@ def main() -> None:
         ],
     )
     rc, out, _ = cli(
-        "reconcile", "--organization-id", str(org_a), "--key", key3, "--holder-ref", "holder-0808"
+        "reconcile",
+        "--organization-id",
+        str(org_a),
+        "--key",
+        key3,
+        "--holder-ref",
+        "holder-0808",
+        "--fencing-epoch",
+        epoch,
+        gpus=device.uuid,
     )
     check(
         "CLI reconcile of the CLEARED key: replay, exit 0, record untouched",
@@ -562,9 +701,21 @@ def main() -> None:
         f"{org_b}/{job3}/{uuid.uuid4()}",
         "--holder-ref",
         "holder-0808",
+        "--fencing-epoch",
+        epoch,
+        gpus=device.uuid,
     )
     foreign = cli(
-        "reconcile", "--organization-id", str(org_b), "--key", key3, "--holder-ref", "holder-0808"
+        "reconcile",
+        "--organization-id",
+        str(org_b),
+        "--key",
+        key3,
+        "--holder-ref",
+        "holder-0808",
+        "--fencing-epoch",
+        epoch,
+        gpus=device.uuid,
     )
     check(
         f"CLI: another organization's key answers exactly like an unknown key ({foreign[1].get('code')})",
@@ -572,6 +723,8 @@ def main() -> None:
         and foreign[0] == 3
         and foreign[1].get("code") == "reconciliation_record_not_found",
     )
+
+    shutil.rmtree(sim_dir, ignore_errors=True)
 
     # --- the downgrade is refused while a record exists ---
     before = p2._alembic(["current"], migration_url).stdout
@@ -721,7 +874,9 @@ def lease_scope_0054(
         f"CHECK: a local_nvidia lease can never carry a scope digest ({refused})",
         refused is not None and "ck_compute_device_leases_scope_digest" in refused,
     )
-    released = jobs.release(uuid.UUID(row.lease_record_id))
+    released = jobs.release(
+        uuid.UUID(row.lease_record_id), holder_ref=row.holder_ref, fencing_epoch=row.fencing_epoch
+    )
     check(
         "the lease releases as before and keeps its digest",
         released[0].state == "released" and released[0].scope_digest == right,
