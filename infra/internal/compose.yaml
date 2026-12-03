@@ -308,6 +308,9 @@ services:
       # The only origin the API grants CORS and accepts at login: the web front door's own.
       SOVRA_OIDC_ALLOWED_ORIGIN: ${SOVRA_PUBLIC_WEB_ORIGIN:?set the web UI origin browsers use}
       SOVRA_SESSION_SIGNING_KEY_SECRET_REF: ${SOVRA_SESSION_SIGNING_KEY_SECRET_REF:?}
+      SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
+    volumes:
+      - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
     secrets: [sovra_db_sovra_app, sovra_oidc_client_secret, sovra_session_signing_key]
     depends_on:
       factory-migrate: {condition: service_completed_successfully}
@@ -351,6 +354,9 @@ services:
       SOVRA_STORAGE_S3_HOST: seaweedfs-factory
       SOVRA_STORAGE_S3_PORT: "8333"
       SOVRA_STORAGE_S3_REGION: us-east-1
+      SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
+    volumes:
+      - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
     secrets: [sovra_db_sovra_app, sovra_s3_factory_access_key, sovra_s3_factory_secret_key]
     networks: [data, control]
     restart: "no"
@@ -371,6 +377,9 @@ services:
       SOVRA_SWEEP_ORGANIZATIONS: ${SOVRA_SWEEP_ORGANIZATIONS:-}
       SOVRA_SWEEP_EVERY_SECONDS: ${SOVRA_SWEEP_EVERY_SECONDS:-60}
       SOVRA_SWEEP_LIVENESS_FILE: /run/sovra-sweeper/liveness.json
+      SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
+    volumes:
+      - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
     secrets: [sovra_db_sovra_app]
     tmpfs: ["/run/sovra-sweeper:size=64k,mode=0700,uid=10001,gid=10001"]
     depends_on:
@@ -395,6 +404,9 @@ services:
       SOVRA_EVALUATION_S3_ENDPOINT: http://seaweedfs-factory:8333
       SOVRA_EVALUATION_S3_BUCKET: sovra-evaluation
       SOVRA_EVALUATION_S3_REGION: us-east-1
+      SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
+    volumes:
+      - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
     secrets:
       - sovra_db_sovra_app
       - sovra_s3_factory_access_key
@@ -434,10 +446,12 @@ networks:
   # later; an older engine refuses the option) gives the bridge no host address. IPv6 is not
   # enabled on any of them, so there is no IPv6 gateway to isolate.
   edge: {}
-  data: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
-  control: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
-  review: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
-  secrets: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
+  # FTF-H027-P3b: each internal network has a fixed subnet, so the boundary manifest
+  # (boundary.json) declares every component's DNS name on exactly the networks it is reached on.
+  data: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}, ipam: {config: [{subnet: 10.231.0.0/24}]}}
+  control: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}, ipam: {config: [{subnet: 10.231.1.0/24}]}}
+  review: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}, ipam: {config: [{subnet: 10.231.2.0/24}]}}
+  secrets: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}, ipam: {config: [{subnet: 10.231.4.0/24}]}}
 
 volumes:
   postgres_data:

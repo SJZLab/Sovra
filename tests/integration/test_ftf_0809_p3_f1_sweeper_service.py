@@ -232,26 +232,24 @@ def listing(name: str, text: str) -> None:
     os.replace(tmp, LISTINGS[0] / name)
 
 
-def seed_lease(env: dict[str, str], org: str, n: int, *, released: bool = False) -> str:
+def seed_lease(
+    env: dict[str, str], org: str, n: int, *, released: bool = False, lease: str | None = None
+) -> str:
     """One never-beaten local lease on simulated device n, acquired an hour ago (superuser, past
-    the one-way triggers: the clock moved); `released` releases it as a killed pass would have."""
-    lease = str(uuid.uuid4())
+    the one-way triggers: the clock moved); `released` inserts it already released, as a killed
+    pass left it (in the one statement: the running sweeper never sees it active)."""
+    lease = lease or str(uuid.uuid4())
+    state = "'released', now()" if released else "'active', NULL"
     psql(
         env,
         "SET session_replication_role = replica; "
         "INSERT INTO compute_device_leases (id, organization_id, provider, device_uuid, "
         "device_index, device_name, device_memory_total_bytes, holder_ref, min_vram_bytes, "
-        "state, acquired_at, created_by) VALUES "
+        "state, released_at, acquired_at, created_by) VALUES "
         f"('{lease}', '{org}', 'local_nvidia', '{device(n)}', {n}, "
-        f"'SIMULATED GPU (FTF-0809-P3-F1)', 85899345920, 'holder-f1-{n}', 1073741824, 'active', "
+        f"'SIMULATED GPU (FTF-0809-P3-F1)', 85899345920, 'holder-f1-{n}', 1073741824, {state}, "
         "now() - interval '1 hour', 'ftf-0809-p3-f1-test')",
     )
-    if released:
-        psql(
-            env,
-            "UPDATE compute_device_leases SET state = 'released', released_at = now() "
-            f"WHERE id = '{lease}'",
-        )
     return lease
 
 
@@ -392,10 +390,13 @@ def run(base: dict[str, str]) -> None:
 
     # --- phase 1: every device free ---
     l1 = seed_lease(env, org, 1)
-    k1 = seed_lease(env, org, 2)
+    # The killed pass's record is written BEFORE its lease is visible: the running sweeper never
+    # writes a record for a lease it cannot see, so it cannot race the seed for the key.
+    k1, k2 = str(uuid.uuid4()), str(uuid.uuid4())
     seed_record(env, org, k1)
-    k2 = seed_lease(env, org, 3, released=True)
+    seed_lease(env, org, 2, lease=k1)
     seed_record(env, org, k2)
+    seed_lease(env, org, 3, released=True, lease=k2)
     seeded_at = time.monotonic()
     done = wait_for(
         lambda: all(record_state(env, x) == "CLEARED:false" for x in (l1, k1, k2)),

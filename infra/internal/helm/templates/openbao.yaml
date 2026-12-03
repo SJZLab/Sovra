@@ -1,0 +1,119 @@
+{{- /*
+FTF-R008-P2a2a -- OpenBao, the secret backend (inventory: secret_store, deployed), from the same image
+as the compact placement (infra/internal/openbao: a pinned source build, server mode only, no dev
+mode). Raft storage on its own volume; TLS at the pod from the placement CA.
+
+Fail closed by construction (Control-plane ruling, 2026-12-03):
+- the chart never initialises or unseals it, has no init or unseal Job, and keeps no unseal key or
+  root token in a Secret, in values or in the release record;
+- its readiness is "initialised and unsealed" (sys/health 200), so a sealed or uninitialised
+  OpenBao shows NotReady with the reason in its probe output, and is out of its Service;
+- only the API pods may reach port 8200 (NetworkPolicy); the operator initialises and unseals it
+  with `kubectl exec` against the pod's own loopback (README.md, "OpenBao").
+The API stays up while OpenBao is sealed: every route that needs a secret answers its typed refusal.
+*/ -}}
+{{- $image := include "sovra.factoryImage" (dict "Values" .Values "image" "openbao") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-openbao-config
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "openbao") | nindent 4 }}
+data:
+  config.hcl: |-
+{{ .Files.Get "files/openbao/config.hcl" | indent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openbao
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "openbao") | nindent 4 }}
+spec:
+  selector:
+    {{- include "sovra.selector" (dict "root" . "name" "openbao") | nindent 4 }}
+  ports:
+    - {name: https, port: 8200, targetPort: 8200}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: openbao
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "openbao") | nindent 4 }}
+spec:
+  serviceName: openbao
+  replicas: 1
+  # A chart upgrade never restarts (and so re-seals) OpenBao by itself: a changed pod spec waits
+  # until the operator deletes the pod deliberately and unseals it again (README.md, "Upgrade").
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "openbao") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "openbao") | nindent 8 }}
+      annotations:
+        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "openbao") }}
+        checksum/config: {{ .Files.Get "files/openbao/config.hcl" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: openbao
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          # The whole command, not appended args: OpenBao merges every -config it is given, and the
+          # image's own config (the compact placement's plaintext listener) must not be one of them.
+          command: [/usr/local/bin/bao, server, -config=/etc/sovra/openbao/config.hcl]
+          ports:
+            - {name: https, containerPort: 8200}
+          readinessProbe:
+            # Ready only when initialised and unsealed; the reason is printed otherwise.
+            exec:
+              command:
+                - python3
+                - -c
+                - |
+                  import ssl, sys, urllib.error, urllib.request
+                  ctx = ssl.create_default_context(cafile="/etc/sovra/placement-ca/ca.crt")
+                  ctx.check_hostname = False
+                  reasons = {501: "openbao_uninitialized", 503: "openbao_sealed", 429: "openbao_standby"}
+                  try:
+                      urllib.request.urlopen("https://127.0.0.1:8200/v1/sys/health", timeout=3, context=ctx)
+                  except urllib.error.HTTPError as e:
+                      sys.exit(reasons.get(e.code, "openbao_health_%d" % e.code))
+                  except OSError as e:
+                      sys.exit("openbao_unreachable: " + type(e).__name__)
+            periodSeconds: 5
+            timeoutSeconds: 5
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /openbao/data}
+            - {name: tmp, mountPath: /tmp}
+            - {name: config, mountPath: /etc/sovra/openbao, readOnly: true}
+            - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
+            - {name: placement-ca, mountPath: /etc/sovra/placement-ca, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-openbao-config
+        {{- include "sovra.tlsVolume" (dict "root" . "service" "openbao") | nindent 8 }}
+        {{- include "sovra.caVolume" . | nindent 8 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
