@@ -749,7 +749,8 @@ def lifecycle(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
     # 3. FTF-0802-F1: the release is a kill-and-verify terminate bound to the lease's holder and
     # epoch. A compute process still on the leased device (simulated nvidia-smi) keeps the lease
     # held on this database: the engine is stopped, the outcome is FAILED lease_release_failed.
-    # (Last: the lease it leaves active holds the simulated GPU.)
+    # Once the device is free the operator's bound release frees it, so nothing stays leased for
+    # the next proof in this job.
     busy_env = {"FTF1003_COMPUTE_APPS": "GPU-5f1c2d3e-aaaa-bbbb-cccc-0123456789ab, 4242\n"}
     proc = start("integration-busy", [sys.executable, str(STAND_IN), "exit"], **busy_env)
     output, _ = proc.communicate(timeout=120)
@@ -779,6 +780,23 @@ def lifecycle(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
             and lease[1] == f"serving:{p1_}:integration-busy"
             and isinstance(lease[2], int)
             and lease[2] >= 1,
+        )
+        # The device is free again: the operator's bound release (holder + epoch) frees it, so
+        # the next proof in this job (the OpenBao key) finds the simulated GPU unleased.
+        from sqlalchemy.orm import sessionmaker
+        from workers.training.device_lease_binding import SqlLeaseStore
+
+        leases = SqlLeaseStore(
+            sessionmaker(bind=create_engine(env["SOVRA_DATABASE_URL"])),
+            ids["org1"],
+            request_id="req-1003-busy-cleanup",
+        )
+        released, _ = leases.release(
+            uuid.UUID(str(row[3])), holder_ref=lease[1], fencing_epoch=lease[2]
+        )
+        check(
+            f"busy device: once free, the bound release frees the lease ({released.state})",
+            released.state == "released",
         )
 
 
