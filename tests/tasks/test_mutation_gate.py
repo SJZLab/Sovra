@@ -959,8 +959,29 @@ def test_mutation_roots_cover_every_production_python_tree() -> None:
         "scripts/task_claim.py",
         "apps/api/app/main.py",
         "workers/data/record_schema_validator.py",
+        "infra/internal/mlflow/gate/sovra_mlflow_gate.py",
+        "infra/internal/factory/migrate.py",
     ):
         check(CID, f"{rel} is in mutation scope", mg.under_source_roots(rel))
+    # 2026-12-03: the MLflow gate shipped outside the roots and was never mutated in CI. Every
+    # tracked Python file is a test, inside the roots, the gate itself, a package marker directly
+    # under a top-level directory, or under a prefix named as not product code.
+    tracked = _git(ROOT, "ls-files", "*.py").split()
+    stray = [
+        f
+        for f in tracked
+        if not mg.is_test_path(f)
+        and not mg.under_source_roots(f)
+        and f != "scripts/mutation_gate.py"
+        and not f.startswith(mg.NOT_PRODUCT_PREFIXES)
+        and not (f.count("/") == 1 and f.endswith("/__init__.py"))
+    ]
+    check(CID, f"no production Python outside the mutation roots (found {stray})", not stray)
+    check(
+        CID,
+        "the not-product prefixes are exactly tooling, editor skills and documentation",
+        mg.NOT_PRODUCT_PREFIXES == ("tools/", ".claude/", "docs/"),
+    )
     check(
         CID, "the gate never mutates itself", not mg.under_source_roots("scripts/mutation_gate.py")
     )
