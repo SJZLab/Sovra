@@ -1019,6 +1019,26 @@ def recorded_rows(factory: Any) -> int:
         return int(session.execute(text("SELECT count(*) FROM serving_deployments")).scalar())
 
 
+def start_help() -> None:
+    """`serving start --help`, where an operator reads how to start serving, carries the
+    ruling's two operator-facing sentences."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            cli.main(["serving", "start", "--help"], {})
+        except SystemExit:
+            pass
+    text = " ".join(out.getvalue().split())
+    check(
+        f"cli: serving start --help tells the operator to restrict ingress and where the bounds hold ({text[:160]!r})",
+        "Restrict ingress to the serving address to your declared clients with a network policy"
+        in text
+        and "hold at the serving address only: a local process on the host that holds the key "
+        "can reach the engine directly on loopback"
+        in text,
+    )
+
+
 def ftf_1005_row_helper() -> None:
     """The real-GPU proof's FTF-1005 assertion can fail: a cached or failed inference, a native
     health that does not discriminate (the step missing), or an unsafe engine are each problems."""
@@ -1946,6 +1966,7 @@ def main() -> None:
     controller_never_writes_front_port()
     health_answer_split()
     serving_port_held()
+    start_help()
     ftf_1005_row_helper()
     listeners_close_promptly()
     deadline_edge()
