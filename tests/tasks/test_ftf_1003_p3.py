@@ -192,11 +192,32 @@ def lifecycle_evidence() -> None:
         content_free("lifecycle", sink, fx, case)
 
 
+def start_bounded(
+    case: Any, key: str, serving: dict[str, object] | None = None, timeout: float = 20.0
+) -> Any:
+    """`start` for an outcome that must come back at once (a refusal or a block). One that
+    launches and supervises instead would block for good; it is stopped and reported HUNG after
+    `timeout`, so the proof fails in seconds, not at the mutation gate's per-mutant limit."""
+    import threading
+
+    box: dict[str, Any] = {}
+    thread = threading.Thread(
+        target=lambda: box.update(result=case.start(key, serving)), daemon=True
+    )
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        case.controller.request_stop()
+        thread.join(30)
+        return vc.ServingOutcome("HUNG", "start_did_not_return")
+    return box["result"]
+
+
 def refusal_evidence() -> None:
     with world() as (fx, gate, factory):
         case = p2.Case(fx, gate, factory)
         sink = instrumented(case)
-        refused = case.start("flagged", {**p2.SERVING, "host": "0.0.0.0"})
+        refused = start_bounded(case, "flagged", {**p2.SERVING, "host": "0.0.0.0"})
         check(f"refusal: refused ({refused.to_dict()})", refused.status == "REFUSED")
         spans = sink.spans("vllm_serving_start")
         check(
@@ -226,7 +247,7 @@ def refusal_evidence() -> None:
 
         case = p2.Case(fx, gate, factory, secret=NoSecret())
         sink = instrumented(case)
-        blocked = case.start("blocked")
+        blocked = start_bounded(case, "blocked")
         logs = sink.logs("secret_unavailable")
         check(
             f"blocked: an error log secret_unavailable ({blocked.to_dict()} {logs})",
