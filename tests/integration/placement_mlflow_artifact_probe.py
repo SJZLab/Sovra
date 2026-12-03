@@ -25,6 +25,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from typing import Any
 
 BASE = os.environ.get("MLFLOW_URL", "http://mlflow:5000")
 ADMIN = ("sovra-admin", os.environ["ADMIN_PW"])
@@ -175,7 +176,7 @@ def main() -> int:
     upload(own, "mine.txt", FACTORY, b"factory-own-bytes")
 
     # 3. every artifact route, keyed by the rule and method it exercises
-    table = []
+    table: list[tuple[Any, ...]] = []
     for pre in ("/api", "/ajax-api"):
         ma = f"{pre}/2.0/mlflow-artifacts"
         ml = f"{pre}/2.0/mlflow"
