@@ -616,7 +616,12 @@ test("FTF-0516-F2 real build: Load report, Load more and Record decision keep fo
     await expect
       .poll(active, { message: where("Load: done"), timeout: 5000 })
       .toBe("report-heading");
-    expect(await said()).toBe(M0516.reportLoaded[locale]);
+    expect(await said()).toBe(
+      M0516.reportLoaded[locale].replace(
+        "{n}",
+        locale === "ar" ? new Intl.NumberFormat("ar").format(1) : "1",
+      ),
+    );
     // Load more: focus stays, then the first appended issue takes it.
     await page.getByRole("button", { name: M0516.loadMore[locale] }).focus();
     await page.keyboard.press("Enter");
@@ -624,7 +629,12 @@ test("FTF-0516-F2 real build: Load report, Load more and Record decision keep fo
     await expect
       .poll(active, { message: where("Load more: done"), timeout: 5000 })
       .toBe(`issue-${ISSUE_B}`);
-    expect(await said()).toContain(locale === "en" ? "1 more issues loaded." : "تم تحميل");
+    expect(await said()).toBe(
+      M0516.moreLoaded[locale].replace(
+        "{n}",
+        locale === "ar" ? new Intl.NumberFormat("ar").format(1) : "1",
+      ),
+    );
     // Record decision: focus stays on the busy submit, then the recorded outcome takes it.
     await page.locator(`[data-testid="issue-${ISSUE_A}"] button`).click();
     await page.locator("form textarea").fill("removed the leaked row");

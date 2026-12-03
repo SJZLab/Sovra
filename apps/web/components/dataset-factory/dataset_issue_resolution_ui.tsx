@@ -629,6 +629,7 @@ export function DatasetIssueResolutionUI({
     setError(null);
     if (focusReport) announcer.start(tr("loading"));
     let outcome: "report" | "error" | null = null;
+    let shownCount = 0;
     try {
       const [reportReply, issuesReply, resolutionsReply] = await Promise.all([
         fetchJson(qualityReportUrl(base)),
@@ -661,6 +662,7 @@ export function DatasetIssueResolutionUI({
         return false;
       }
       setLoaded({ report, issues: page.items, next: page.next, resolutions });
+      shownCount = page.items.length;
       outcome = "report";
       return true;
     } catch (caught) {
@@ -675,7 +677,9 @@ export function DatasetIssueResolutionUI({
         // FTF-0516-F2: focus to the loaded report's heading, or to the failure.
         if (outcome === null) outcome = "error";
         if (focusReport || outcome === "error") {
-          announcer.finish(outcome === "report" ? tr("reportLoaded") : null);
+          announcer.finish(
+            outcome === "report" ? tr("reportLoaded").replace("{n}", num(shownCount)) : null,
+          );
           focusNext(
             () =>
               rootRef.current?.querySelector<HTMLElement>(

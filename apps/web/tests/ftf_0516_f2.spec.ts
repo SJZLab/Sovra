@@ -285,7 +285,10 @@ test("F2-1 Load keeps focus on the busy button, then moves it to the report head
   });
   release();
   await waitFor(() => expect(active()).toBe("report-heading"));
-  expect(screen.getByTestId("issues-status").textContent).toBe(M0516.reportLoaded.en);
+  // The success is said with its result, at any speed.
+  expect(screen.getByTestId("issues-status").textContent).toBe(
+    "Quality report loaded. Issues shown: 4.",
+  );
 });
 
 test("F2-2 a failed load moves focus to its alert; nothing is announced as loaded", async () => {
@@ -314,7 +317,7 @@ test("F2-3 Load more moves focus to the first appended issue and says how many",
   more.focus();
   fireEvent.click(more);
   await waitFor(() => expect(active()).toBe(`issue-${ISSUE_WARN}`));
-  expect(screen.getByTestId("issues-status").textContent).toBe("1 more issues loaded.");
+  expect(screen.getByTestId("issues-status").textContent).toBe("More issues loaded: 1.");
 });
 
 test("F2-4 Record decision keeps focus while busy, then moves it to the recorded outcome (role=status, I11); a refusal to its alert", async () => {
@@ -416,4 +419,20 @@ test("B2 without `busy` a caller's own aria-busy / aria-disabled stand", () => {
   const button = screen.getByRole("button", { name: "Load" });
   expect(button.getAttribute("aria-busy")).toBe("true");
   expect(button.getAttribute("aria-disabled")).toBe("true");
+});
+
+test("F2-9 a fast load (well under 1 s) is still announced with its result, en and ar", async () => {
+  for (const [locale, want] of [
+    ["en", "Quality report loaded. Issues shown: 4."],
+    [
+      "ar",
+      `تم تحميل تقرير الجودة. عدد المشكلات المعروضة: ${new Intl.NumberFormat("ar").format(4)}.`,
+    ],
+  ] as const) {
+    cleanup();
+    replies = defaults();
+    mount({ locale });
+    fireEvent.click(screen.getByRole("button", { name: M0516.loadReport[locale] }));
+    await waitFor(() => expect(screen.getByTestId("issues-status").textContent).toBe(want));
+  }
 });

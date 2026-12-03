@@ -123,8 +123,16 @@ export const M0516 = {
   // FTF-0516-F2: the report heading (focus lands here after a load), the outcome announcements,
   // the residual-risk label and the empty list.
   reportHeading: { en: "Quality report", ar: "تقرير الجودة" },
-  reportLoaded: { en: "Quality report loaded.", ar: "تم تحميل تقرير الجودة." },
-  moreLoaded: { en: "{n} more issues loaded.", ar: "تم تحميل {n} من المشكلات الإضافية." },
+  // A load's success is announced with its result. "Issues: {n}" reads correctly for any count
+  // in both languages (no singular/plural agreement on the number).
+  reportLoaded: {
+    en: "Quality report loaded. Issues shown: {n}.",
+    ar: "تم تحميل تقرير الجودة. عدد المشكلات المعروضة: {n}.",
+  },
+  moreLoaded: {
+    en: "More issues loaded: {n}.",
+    ar: "تم تحميل مشكلات إضافية، عددها: {n}.",
+  },
   residualRiskLabel: {
     en: "Residual-risk disclosure (server text):",
     ar: "إفصاح المخاطر المتبقية (نص الخادم بالإنجليزية):",
