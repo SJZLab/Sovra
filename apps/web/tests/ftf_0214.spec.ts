@@ -472,7 +472,8 @@ test("UX05: error paragraphs carry role=alert", async () => {
 test("UX05: load buttons carry aria-busy while their own request is in flight", async () => {
   renderCatalogUI();
   const loadProjectsButton = screen.getByTestId("load-projects-button") as HTMLButtonElement;
-  expect(loadProjectsButton.getAttribute("aria-busy")).toBe("false");
+  // FTF-UX07: idle, aria-busy is absent (not "true").
+  expect(loadProjectsButton.getAttribute("aria-busy")).not.toBe("true");
   let resolveFetch: (value: unknown) => void = () => {};
   (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(
     () => new Promise((resolve) => (resolveFetch = resolve)),
@@ -480,7 +481,7 @@ test("UX05: load buttons carry aria-busy while their own request is in flight", 
   fireEvent.click(loadProjectsButton);
   await waitFor(() => expect(loadProjectsButton.getAttribute("aria-busy")).toBe("true"));
   resolveFetch({ ok: true, json: async () => [] });
-  await waitFor(() => expect(loadProjectsButton.getAttribute("aria-busy")).toBe("false"));
+  await waitFor(() => expect(loadProjectsButton.getAttribute("aria-busy")).not.toBe("true"));
 });
 
 test("UX05: locale='ar' renders the confirm dialog in Arabic with dir=rtl, and the container lang/dir follow it", async () => {
@@ -518,7 +519,8 @@ test("UX05: locale='ar' renders the confirm dialog in Arabic with dir=rtl, and t
 test("UX05 round 2: load-catalog-button's aria-busy reflects loadingCatalog while the request is in flight", async () => {
   await loadAndSelectProject();
   const loadCatalogButton = screen.getByTestId("load-catalog-button") as HTMLButtonElement;
-  expect(loadCatalogButton.getAttribute("aria-busy")).toBe("false");
+  // FTF-UX07: idle, aria-busy is absent (not "true").
+  expect(loadCatalogButton.getAttribute("aria-busy")).not.toBe("true");
   let resolveFetch: (value: unknown) => void = () => {};
   (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(
     () => new Promise((resolve) => (resolveFetch = resolve)),
@@ -538,7 +540,7 @@ test("UX05 round 2: load-catalog-button's aria-busy reflects loadingCatalog whil
       entries: [],
     }),
   });
-  await waitFor(() => expect(loadCatalogButton.getAttribute("aria-busy")).toBe("false"));
+  await waitFor(() => expect(loadCatalogButton.getAttribute("aria-busy")).not.toBe("true"));
 });
 
 test("UX05 round 2: catalog-error carries role=alert", async () => {

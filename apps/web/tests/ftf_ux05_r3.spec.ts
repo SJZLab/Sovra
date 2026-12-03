@@ -603,11 +603,16 @@ describe("0214 empty / loading states", () => {
     stub({ method: "GET", path: PROJECTS_PATH, pending: true });
     renderCatalog();
     fireEvent.click(screen.getByTestId("load-projects-button"));
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryAllByRole("status").filter((el) => el.textContent)).toEqual([]);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1300);
     });
-    expect(screen.getByRole("status").textContent).toContain("Load projects");
+    expect(
+      screen
+        .getAllByRole("status")
+        .map((el) => el.textContent)
+        .join(" "),
+    ).toContain("Load projects");
     expect(screen.getByTestId("load-projects-button").getAttribute("aria-busy")).toBe("true");
   });
 
@@ -625,7 +630,12 @@ describe("0214 empty / loading states", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1300);
     });
-    expect(screen.getByRole("status").textContent).toContain("Load catalog");
+    expect(
+      screen
+        .getAllByRole("status")
+        .map((el) => el.textContent)
+        .join(" "),
+    ).toContain("Load catalog");
   });
 
   test("R3-N30 an empty catalog under ar shows the Arabic empty-state title", async () => {
@@ -1483,7 +1493,7 @@ describe("pins for faults the final fault run found GREEN", () => {
     fireEvent.click(screen.getByTestId("load-catalog-button"));
     await waitFor(() => expect(screen.getByTestId("catalog-error")).toBeTruthy());
     expect(screen.getByTestId("catalog-error").textContent).toBe("network error: boom");
-    expect(screen.getByTestId("load-catalog-button").getAttribute("aria-busy")).toBe("false");
+    expect(screen.getByTestId("load-catalog-button").getAttribute("aria-busy")).not.toBe("true");
   });
 
   test("R3-E02/E03 a rejected artifacts / change-history fetch is announced and the trigger recovers", async () => {

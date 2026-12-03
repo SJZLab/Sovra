@@ -294,6 +294,14 @@ export const PHRASES = {
   mappingLoadMapping: { en: "Load mapping", ar: "تحميل الربط" },
   // FTF-UX07: results announced at any speed ("label: N" needs no number agreement).
   mappingLoadedResult: { en: "Mapping loaded.", ar: "تم تحميل الربط." },
+  catalogProjectsResult: {
+    en: "Projects loaded: {n}.",
+    ar: "تم تحميل المشاريع، عددها: {n}.",
+  },
+  catalogEntriesResult: {
+    en: "Catalog loaded. Models: {n}.",
+    ar: "تم تحميل الفهرس. عدد النماذج: {n}.",
+  },
   mappingArtifactsResult: {
     en: "Artifacts loaded: {n}.",
     ar: "تم تحميل المصنفات، عددها: {n}.",
