@@ -85,6 +85,11 @@ CONFIG_SHA = "b" * 64
 def check(description: str, condition: object) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            # the mutation gate's marker (set only for a mutant run, never a baseline): the
+            # first failed check already kills the mutant, so stop here instead of timing out
+            print(f"FAIL [{CID}] {description}", flush=True)
+            sys.exit(1)
 
 
 def code_of(action: Callable[[], object]) -> str | None:
@@ -901,6 +906,18 @@ class Case:
         )
         thread.start()
         return thread
+
+    def start_bounded(self, key: str, timeout: float = 20.0) -> Any:
+        """`start` for an outcome that must come back at once (a refusal): one that launches and
+        supervises instead would block for good, so it is stopped and reported HUNG after
+        `timeout` -- the proof fails in seconds, not at the mutation gate's per-mutant limit."""
+        thread = self.start_async(key)
+        thread.join(timeout)
+        if thread.is_alive():
+            self.controller.request_stop()
+            thread.join(30)
+            return vc.ServingOutcome("HUNG", "start_did_not_return")
+        return self.result
 
     def wait_event(self, name: str, timeout: float = 15.0) -> bool:
         deadline = time.monotonic() + timeout
@@ -1782,7 +1799,7 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
     replaying = t803.FakeLeaseStore()
     replaying.acquire_result = (t803.lease_row(), True)
     case = Case(fx, gate, factory, lease_store=replaying)
-    result = case.start("replayed")
+    result = case.start_bounded("replayed")
     check(
         f"replayed lease: REFUSED deployment_key_in_use (got {result.status} {result.code})",
         result.status == "REFUSED" and result.code == "deployment_key_in_use",
