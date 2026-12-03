@@ -20,6 +20,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
 import { browserLaunchOptions } from "../support/browser_launch";
+import { CREATED_DATASET, FLOW_CONNECTION, handleUpload } from "../support/upload_stub";
 import { issuesRoutes } from "../support/ftf_0516_fixtures";
 import {
   DATASET,
@@ -91,22 +92,26 @@ beforeAll(async () => {
       { detail: LONG_CODE },
     ],
   };
-  api = createServer((req, res) => {
+  let apiBase = "";
+  api = createServer(async (req, res) => {
     const origin = req.headers.origin ?? "*";
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
     res.setHeader("Access-Control-Allow-Headers", "content-type, idempotency-key");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
     res.setHeader("Vary", "Origin");
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
       return;
     }
+    // FTF-0501-F3: a whole upload, for sessions created on the flow's own connection.
+    if (await handleUpload(req, res, apiBase)) return;
     const hit = (req.method === "GET" ? routes : postRoutes)[req.url ?? ""];
     const [status, body] = hit ?? [404, { detail: "not_found" }];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   });
   const apiPort = await listen(api);
+  apiBase = `http://127.0.0.1:${apiPort}`;
   const env = {
     ...process.env,
     NEXT_PUBLIC_API_BASE_URL: `http://127.0.0.1:${apiPort}`,
@@ -576,3 +581,110 @@ test("FTF-0516-F1 dataset-issues loaded on the real build: no sideways scroll at
     }
   }
 }, 300_000);
+
+test("FTF-0501-F3 real build: every upload step takes focus and is announced; the end offers a way on (en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    await page.goto(
+      `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${FLOW_CONNECTION}&lang=${locale}`,
+      { waitUntil: "networkidle" },
+    );
+    // Record what the progress live region says, as a screen reader would hear it.
+    await page.evaluate(() => {
+      const w = window as unknown as { __said: string[] };
+      w.__said = [];
+      new MutationObserver(() => {
+        const el = document.querySelector('[data-testid="upload-progress-announce"]');
+        const text = el?.getAttribute("role") === "status" ? (el.textContent ?? "") : "";
+        if (text && w.__said[w.__said.length - 1] !== text) w.__said.push(text);
+      }).observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    const active = () =>
+      page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? "BODY");
+    const where = (step: string) => `${locale}: ${step}`;
+    await page.getByTestId("upload-file-input").setInputFiles({
+      name: "data.jsonl",
+      mimeType: "application/jsonl",
+      // 66 bytes: 17 parts of 4 -- enough that announcing every part (17) breaks the <= 5 rule.
+      buffer: Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRST"),
+    });
+    await page.getByTestId("upload-start-button").focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Start") }).toBe("upload-progress-text");
+    expect(await page.getByTestId("upload-progress").getAttribute("aria-busy")).toBe("true");
+    await expect
+      .poll(active, { message: where("all parts"), timeout: 10_000 })
+      .toBe("upload-all-parts-uploaded");
+    expect(await page.getByTestId("upload-all-parts-uploaded").getAttribute("role")).toBe("status");
+    const said = await page.evaluate(() => (window as unknown as { __said: string[] }).__said);
+    expect(said.length, where(said.join(" | "))).toBeGreaterThanOrEqual(2);
+    expect(said.length, where(said.join(" | "))).toBeLessThanOrEqual(5);
+    await page.getByTestId("upload-dataset-name-input").fill("my-dataset");
+    await page.getByTestId("upload-finalize-button").focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Finalize") }).toBe("upload-finalizing-text");
+    expect(await page.getByTestId("upload-finalizing-text").getAttribute("role")).toBe("status");
+    await expect.poll(active, { message: where("accepted") }).toBe("upload-accepted-text");
+    // Not a dead end: the report link (keeping the language) and a new upload, by keyboard.
+    const href = await page.getByTestId("upload-open-report").getAttribute("href");
+    expect(href, where("report link")).toContain(`datasetId=${CREATED_DATASET}`);
+    if (locale === "ar") expect(href).toContain("lang=ar");
+    await page.keyboard.press("Tab");
+    expect(await active(), where("Tab after accepted")).toBe("upload-open-report");
+    await page.keyboard.press("Tab");
+    expect(await active()).toBe("upload-new-button");
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("new upload") }).toBe("upload-purpose-select");
+    expect(await axeOn(page), where("axe")).toEqual([]);
+    await context.close();
+  }
+}, 120_000);
+
+test("FTF-0501-F3 real build: a refused create, a finalize retry, Check status, a malformed reply, Back and the resume file each move focus to their outcome", async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  const active = () =>
+    page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? "BODY");
+  const file = {
+    name: "data.jsonl",
+    mimeType: "application/jsonl",
+    buffer: Buffer.from("0123456789abcdefghij"),
+  };
+  const press = async (testId: string) => {
+    await page.getByTestId(testId).focus();
+    await page.keyboard.press("Enter");
+  };
+  // A refused create (another connection: the stub answers 422 with an unknown code).
+  await page.goto(
+    `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${QUEUE}`,
+    { waitUntil: "networkidle" },
+  );
+  await page.getByTestId("upload-file-input").setInputFiles(file);
+  await press("upload-start-button");
+  await expect.poll(active, { message: "refused create" }).toBe("upload-error-text");
+  // The flow: all parts, then a finalize that fails (5xx) and Check status.
+  await page.goto(
+    `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${FLOW_CONNECTION}`,
+    { waitUntil: "networkidle" },
+  );
+  await page.getByTestId("upload-file-input").setInputFiles(file);
+  await press("upload-start-button");
+  await expect.poll(active, { timeout: 10_000 }).toBe("upload-all-parts-uploaded");
+  await page.getByTestId("upload-dataset-name-input").fill("retry");
+  await press("upload-finalize-button");
+  await expect.poll(active, { message: "finalize 5xx" }).toBe("upload-finalize-retry-text");
+  await press("upload-check-status-button");
+  await expect.poll(active, { message: "Check status" }).toBe("upload-all-parts-uploaded");
+  // An unreadable reply: the malformed alert; Back to the resume banner; the resume file.
+  await page.getByTestId("upload-dataset-name-input").fill("malformed");
+  await press("upload-finalize-button");
+  await expect.poll(active, { message: "malformed" }).toBe("upload-malformed-text");
+  await press("upload-malformed-back-button");
+  await expect.poll(active, { message: "Back" }).toBe("upload-resume-text");
+  await page.getByTestId("upload-resume-file-input").setInputFiles(file);
+  await expect
+    .poll(active, { message: "resume file (the session is verified by now)" })
+    .toBe("upload-already-verified-text");
+  await context.close();
+}, 120_000);

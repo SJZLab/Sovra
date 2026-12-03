@@ -230,6 +230,8 @@ interface UiState {
   /** A selector that is visible once the state has settled. */
   ready: string;
   storageItems?: Record<string, string>;
+  /** FTF-04A22-F1: a modal dialog is open; the keyboard walk stays inside it (a trap is required). */
+  modal?: boolean;
 }
 
 const ROOT_TESTID: Record<UiState["component"], string> = {
@@ -674,6 +676,7 @@ const STATES: UiState[] = [
       { click: "mandate-discard-button" },
     ],
     ready: '[data-testid="mandate-discard-confirm"]',
+    modal: true,
   },
   {
     id: "04A22 locked read-only",
@@ -885,16 +888,18 @@ interface Stop {
 async function keyboardProblems(
   page: Page,
   noControlsExpected: boolean,
+  modal = false,
 ): Promise<{ problems: string[]; stops: number }> {
-  const count = await page.evaluate(() => {
+  const count = await page.evaluate((inDialog) => {
+    const scope: ParentNode = inDialog
+      ? (document.querySelector('[role="alertdialog"], [role="dialog"]') ?? document)
+      : document;
     const visible = (el: Element) => {
       const cs = getComputedStyle(el);
       return el.getClientRects().length > 0 && cs.visibility !== "hidden" && cs.display !== "none";
     };
     const list = Array.from(
-      document.querySelectorAll<HTMLElement>(
-        "button, a[href], input, textarea, select, [tabindex]",
-      ),
+      scope.querySelectorAll<HTMLElement>("button, a[href], input, textarea, select, [tabindex]"),
     ).filter((el) => {
       if ((el as HTMLButtonElement).disabled || !visible(el)) return false;
       // A native control must be reachable by Tab even if a stray tabindex="-1" removed it from the
@@ -905,7 +910,7 @@ async function keyboardProblems(
     });
     (window as unknown as { __tabList: HTMLElement[] }).__tabList = list;
     return list.length;
-  });
+  }, modal);
   const problems: string[] = [];
   if (count === 0) {
     // A loading state offers nothing to operate; any other state with no control is a dead end.
@@ -915,12 +920,16 @@ async function keyboardProblems(
     };
   }
   // Reset the sequential-focus starting point: a click in the state setup leaves it on that control.
-  await page.evaluate(() => {
-    (document.activeElement as HTMLElement | null)?.blur();
-    document.body.setAttribute("tabindex", "-1");
-    document.body.focus();
-    document.body.removeAttribute("tabindex");
-  });
+  // A modal dialog instead starts on its own initial focus (control 0, set by script, so not
+  // :focus-visible): each Tab moves to the next control and the last wraps back to control 0.
+  if (!modal) {
+    await page.evaluate(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      document.body.setAttribute("tabindex", "-1");
+      document.body.focus();
+      document.body.removeAttribute("tabindex");
+    });
+  }
   const stops: (Stop | null)[] = [];
   for (let i = 0; i < count; i++) {
     await page.keyboard.press("Tab");
@@ -962,9 +971,10 @@ async function keyboardProblems(
     );
   }
   stops.forEach((stop, i) => {
-    if (!stop || stop.index !== i) {
+    const want = modal ? (i + 1) % count : i;
+    if (!stop || stop.index !== want) {
       problems.push(
-        `keyboard: Tab stop ${i} landed on ${stop ? `${stop.label} (list index ${stop.index})` : "nothing"}, want control ${i} in DOM order`,
+        `keyboard: Tab stop ${i} landed on ${stop ? `${stop.label} (list index ${stop.index})` : "nothing"}, want control ${want} in DOM order${modal ? " (inside the dialog)" : ""}`,
       );
       return;
     }
@@ -976,8 +986,9 @@ async function keyboardProblems(
       );
     }
   });
-  // No focus trap: one more Tab leaves the last control.
-  if (count > 1) {
+  // No focus trap: one more Tab leaves the last control (a modal dialog must trap instead; its
+  // wrap is checked above).
+  if (count > 1 && !modal) {
     await page.keyboard.press("Tab");
     const trapped = await page.evaluate(() => {
       const list = (window as unknown as { __tabList: HTMLElement[] }).__tabList;
@@ -1034,7 +1045,11 @@ describe.concurrent(
               const problems: string[] = [];
               problems.push(...(await axeProblems(page)));
               problems.push(...(await rtlProblems(page, state, locale)));
-              const keyboard = await keyboardProblems(page, state.id.includes("loading"));
+              const keyboard = await keyboardProblems(
+                page,
+                state.id.includes("loading"),
+                state.modal ?? false,
+              );
               problems.push(...keyboard.problems);
               problems.push(...(await overflowProblems(page)));
               SUMMARY.push({ state: state.id, locale, scheme, stops: keyboard.stops });
@@ -1063,3 +1078,46 @@ test("[UX03-BROWSER] every one of the five components is exercised in at least f
     }
   }
 });
+
+test("FTF-04A22-F1 the discard confirm is modal: it opens on Keep, Tab never leaves it, the page behind is hidden, Escape returns focus to Discard", async () => {
+  const state = STATES.find((s) => s.id === "04A22 dirty + discard confirm")!;
+  const page = await openState(state, "en", "light");
+  try {
+    const active = () => page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
+    await expect.poll(active).toBe("mandate-discard-keep");
+    const inside = () =>
+      page.evaluate(
+        () => !!document.activeElement?.closest('[data-testid="mandate-discard-confirm"]'),
+      );
+    for (let i = 0; i < 8; i++) {
+      await page.keyboard.press(i % 2 ? "Shift+Tab" : "Tab");
+      await page.keyboard.press("Tab");
+      expect(await inside(), `Tab ${i}`).toBe(true);
+    }
+    // The controls behind are hidden from assistive technology (the page's own live regions stay
+    // exposed so announcements still reach the user).
+    expect(
+      await page.evaluate(
+        () =>
+          document
+            .querySelector('[data-testid="mandate-discard-button"]')
+            ?.closest('[aria-hidden="true"]') !== null,
+      ),
+    ).toBe(true);
+    // Every focusable control outside the dialog is hidden from assistive technology.
+    expect(
+      await page.evaluate(() =>
+        Array.from(
+          document.querySelectorAll<HTMLElement>("button, a[href], input, textarea, select"),
+        )
+          .filter((el) => !el.closest('[role="alertdialog"], [role="dialog"]'))
+          .filter((el) => !el.closest('[aria-hidden="true"]'))
+          .map((el) => el.getAttribute("data-testid") ?? el.tagName),
+      ),
+    ).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect.poll(active).toBe("mandate-discard-button");
+  } finally {
+    await page.close();
+  }
+}, 60_000);

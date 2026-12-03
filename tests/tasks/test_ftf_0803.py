@@ -783,7 +783,8 @@ INFRA_KEYS: dict[tuple[str, str], frozenset[str]] = {
 # FTF-R008 (Control-plane rulings, 2026-12-02): the internal compact placement. The same default-deny
 # rules, extended for THIS file only and by exact enumeration:
 #   * networks: each service joins exactly its listed networks (no default network, so a service with
-#     no `networks` key is RED); every top-level network is exactly `{internal: true}` except `edge`,
+#     no `networks` key is RED); every top-level network is exactly `{internal: true, driver_opts:
+#     {gateway_mode_ipv4: isolated}}` (P1-F1) except `edge`,
 #     the one front-door network, whose members are exactly the two declared front doors;
 #   * `network_mode`: only "none", only on the three certificate one-shots (then no networks, ports
 #     or expose);
@@ -1124,6 +1125,89 @@ NETWORK_MODE_NONE = frozenset(
         (INTERNAL_COMPOSE, "temporal-tls"),
     }
 )
+# FTF-R008-P1-F1 (P1a-2): every infrastructure service of the internal placement -> its exact Docker
+# secret set, raw (short syntax, the name only) and resolved (source and /run/secrets/<source>, no
+# renamed target). A service not listed holds none. Postgres holds the role passwords its init
+# script sets; each store and component only its own credentials.
+INFRA_SECRETS: dict[tuple[str, str], frozenset[str]] = {
+    (INTERNAL_COMPOSE, "postgres"): frozenset(
+        {
+            "sovra_db_superuser",
+            "sovra_db_factory_migrate",
+            "sovra_db_temporal",
+            "sovra_db_mlflow",
+            "sovra_db_argilla",
+        }
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-mlflow"): frozenset(
+        {"sovra_s3_mlflow_access_key", "sovra_s3_mlflow_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-factory"): frozenset(
+        {"sovra_s3_factory_access_key", "sovra_s3_factory_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "mlflow-bucket"): frozenset(
+        {"sovra_s3_mlflow_access_key", "sovra_s3_mlflow_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "mlflow"): frozenset(
+        {
+            "sovra_db_mlflow",
+            "sovra_s3_mlflow_access_key",
+            "sovra_s3_mlflow_secret_key",
+            "sovra_mlflow_admin_password",
+            "sovra_mlflow_factory_password",
+            "sovra_mlflow_flask_secret_key",
+        }
+    ),
+    (INTERNAL_COMPOSE, "redis"): frozenset({"sovra_redis_argilla"}),
+    (INTERNAL_COMPOSE, "opensearch"): frozenset(
+        {"sovra_opensearch_admin", "sovra_opensearch_argilla"}
+    ),
+    (INTERNAL_COMPOSE, "argilla-server"): frozenset(
+        {
+            "sovra_argilla_auth_secret_key",
+            "sovra_argilla_owner_api_key",
+            "sovra_argilla_owner_password",
+            "sovra_db_argilla",
+            "sovra_opensearch_argilla",
+            "sovra_redis_argilla",
+        }
+    ),
+    (INTERNAL_COMPOSE, "argilla-worker"): frozenset(
+        {
+            "sovra_argilla_auth_secret_key",
+            "sovra_argilla_owner_api_key",
+            "sovra_argilla_owner_password",
+            "sovra_db_argilla",
+            "sovra_opensearch_argilla",
+            "sovra_redis_argilla",
+        }
+    ),
+    (INTERNAL_COMPOSE, "temporal-schema"): frozenset({"sovra_db_temporal"}),
+    (INTERNAL_COMPOSE, "temporal"): frozenset({"sovra_db_temporal"}),
+    (INTERNAL_COMPOSE, "factory-migrate"): frozenset(
+        {"sovra_db_factory_migrate", "sovra_db_sovra_app"}
+    ),
+    (INTERNAL_COMPOSE, "factory-buckets"): frozenset(
+        {"sovra_s3_factory_access_key", "sovra_s3_factory_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "vllm"): frozenset({"sovra_vllm_api_key"}),
+}
+# FTF-R008-P1-F1 (A3): every infrastructure `build:` of the internal placement, exactly. Raw as
+# written; resolved with the context relative to the repository root (made absolute to compare).
+INFRA_BUILDS_RAW: dict[str, object] = {
+    "openbao": "./openbao",
+    "mlflow": "./mlflow",
+    "mlflow-bucket": "./mlflow",
+    "factory-migrate": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "factory-buckets": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+}
+INFRA_BUILDS_RESOLVED: dict[str, dict[str, str]] = {
+    "openbao": {"context": "infra/internal/openbao", "dockerfile": "Dockerfile"},
+    "mlflow": {"context": "infra/internal/mlflow", "dockerfile": "Dockerfile"},
+    "mlflow-bucket": {"context": "infra/internal/mlflow", "dockerfile": "Dockerfile"},
+    "factory-migrate": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "factory-buckets": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+}
 # product service -> its only secrets (its own credentials, nothing else)
 PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "factory-api"): frozenset(
@@ -1244,12 +1328,19 @@ INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
     "evaluation-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
     "orphan-sweeper": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
+# FTF-R008-P1-F1 (P1a-1): an internal network of this file is exactly internal AND gateway-isolated,
+# so the host has no address on the bridge and cannot reach a store directly; no IPv6 (enable_ipv6
+# absent), so there is no IPv6 gateway. The other compose files keep `{internal: true}`.
+INTERNAL_ISOLATED: dict[str, object] = {
+    "internal": True,
+    "driver_opts": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
+}
 INTERNAL_TOP_NETWORKS = {
     "edge": {},
-    "data": {"internal": True},
-    "control": {"internal": True},
-    "review": {"internal": True},
-    "secrets": {"internal": True},
+    "data": INTERNAL_ISOLATED,
+    "control": INTERNAL_ISOLATED,
+    "review": INTERNAL_ISOLATED,
+    "secrets": INTERNAL_ISOLATED,
 }
 INTERNAL_TOP_VOLUMES = {
     "postgres_data": None,
@@ -1320,8 +1411,8 @@ INTERNAL_RESOLVE_PROFILES = ["gpu", "jobs"]
 
 INTERNAL_TOP_RESOLVED_NETWORKS = {
     n: (
-        {"name": f"sovra-internal_{n}", "ipam": {}, "internal": True}
-        if v == {"internal": True}
+        {"name": f"sovra-internal_{n}", "ipam": {}, **v}
+        if v == INTERNAL_ISOLATED
         else {"name": f"sovra-internal_{n}", "ipam": {}}
     )
     for n, v in INTERNAL_TOP_NETWORKS.items()
@@ -1379,6 +1470,57 @@ def internal_network_violations(rel: str, name: str, keys: dict[str, Any]) -> li
     for net, members in FRONT_DOOR_NETWORKS.items():
         if names is not None and (net in names) != (name in members):
             found.append(f"{name}: {net} membership differs from the front doors {sorted(members)}")
+    return found
+
+
+def _secret_violations(
+    name: str, held: object, expected: frozenset[str], *, resolved: bool
+) -> list[str]:
+    entries = held or []
+    if not isinstance(entries, list):
+        return [f"{name}: secrets {entries!r} are not a list"]
+    found = []
+    names = set()
+    for x in entries:
+        if resolved:
+            ok = (
+                isinstance(x, dict)
+                and set(x) == {"source", "target"}
+                and x["target"] == f"/run/secrets/{x['source']}"
+            )
+            names.add(x.get("source") if isinstance(x, dict) else x)
+        else:
+            ok = isinstance(x, str)
+            names.add(x if isinstance(x, str) else (x or {}).get("source"))
+        if not ok:
+            found.append(f"{name}: secret entry {x!r} is not the plain short form")
+    if names != expected or len(entries) != len(names):
+        found.append(
+            f"{name}: secrets {sorted(map(str, names))} are not exactly {sorted(expected)}"
+        )
+    return found
+
+
+def internal_infra_violations(
+    rel: str, name: str, keys: dict[str, Any], *, resolved: bool, repo: Path
+) -> list[str]:
+    """P1-F1: an infrastructure service's exact secret set and exact build (A3)."""
+    if rel != INTERNAL_COMPOSE:
+        return []
+    found = _secret_violations(
+        name, keys.get("secrets"), INFRA_SECRETS.get((rel, name), frozenset()), resolved=resolved
+    )
+    if resolved:
+        want = INFRA_BUILDS_RESOLVED.get(name)
+        expected: object = (
+            None
+            if want is None
+            else {**want, "context": str(repo / want["context"]) if want["context"] else str(repo)}
+        )
+    else:
+        expected = INFRA_BUILDS_RAW.get(name)
+    if keys.get("build") != expected:
+        found.append(f"{name}: build {keys.get('build')!r} is not {expected!r}")
     return found
 
 
@@ -1550,6 +1692,7 @@ def service_violations(
         networks = keys.get("networks")
         if rel in ENUMERATED_NETWORK_FILES:
             found.extend(internal_network_violations(rel, name, keys))
+            found.extend(internal_infra_violations(rel, name, keys, resolved=resolved, repo=repo))
             if keys.get("profiles") != SERVICE_PROFILES.get((rel, name)):
                 found.append(f"{name}: profiles {keys.get('profiles')!r} are not its profiles")
             if "deploy" in keys and (
@@ -1735,6 +1878,30 @@ def docker_compose_available() -> bool:
         ["docker", "compose", "version"], capture_output=True, text=True, timeout=60, check=False
     )
     return done.returncode == 0
+
+
+def resolved_internal_doc(repo: Path) -> dict[str, Any] | None:
+    """The internal placement as `docker compose config` resolves it (both profiles)."""
+    env = {**os.environ, **RESOLVE_ENV, **INTERNAL_RESOLVE_ENV}
+    profiles = [arg for p in INTERNAL_RESOLVE_PROFILES for arg in ("--profile", p)]
+    done = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(repo / INTERNAL_COMPOSE),
+            *profiles,
+            "config",
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env=env,
+    )
+    return json.loads(done.stdout) if done.returncode == 0 else None
 
 
 def resolved_violations(repo: Path) -> list[str]:
@@ -1993,6 +2160,21 @@ def part_d_isolation() -> None:
         ("D127", lambda c: c["services"]["seaweedfs-tls"].update(ports=["9333:9333"])),
         ("D128", _nets("mlflow", {"data": None, "control": {"aliases": ["x"]}})),
         ("D129", lambda c: c["networks"].update(data={"internal": True, "driver": "macvlan"})),
+        # P1-F1 (P1a-1): the gateway isolation removed, IPv6 turned on, or the mode changed
+        ("D190", lambda c: c["networks"].update(data={"internal": True})),
+        (
+            "D191",
+            lambda c: c["networks"]["control"].__setitem__("enable_ipv6", True),
+        ),
+        (
+            "D192",
+            lambda c: c["networks"].update(
+                review={
+                    "internal": True,
+                    "driver_opts": {"com.docker.network.bridge.gateway_mode_ipv4": "nat"},
+                }
+            ),
+        ),
         ("D130", lambda c: c["services"]["temporal-tls"].update(networks=["data"])),
         (
             "D131",
@@ -2011,7 +2193,7 @@ def part_d_isolation() -> None:
         "D134",
         "every enumerated top-level network is internal except the front-door network",
         all(
-            v == {"internal": True} or (n in FRONT_DOOR_NETWORKS and v == {})
+            v == INTERNAL_ISOLATED or (n in FRONT_DOOR_NETWORKS and v == {})
             for n, v in INTERNAL_TOP_NETWORKS.items()
         )
         and FRONT_DOOR_NETWORKS == {"edge": frozenset({"factory-api", "factory-web"})},
@@ -2132,6 +2314,65 @@ def part_d_isolation() -> None:
             "injected P1b fault turns the checker RED",
             compose_violations(faulty, INTERNAL_COMPOSE) != [],
         )
+    # P1-F1 (P1a-2, A3): one fault per infrastructure service -- a secret it does not own -- and
+    # one per infrastructure build, each RED; the same on the resolved form below.
+    infra_services = sorted(
+        n for n in internal_doc["services"] if (INTERNAL_COMPOSE, n) not in PRODUCT_SECRETS
+    )
+    check(
+        "D193",
+        "every infrastructure service of the placement has an exact secret entry or holds none",
+        set(n for _, n in INFRA_SECRETS) <= set(infra_services)
+        and all(
+            (INTERNAL_COMPOSE, n) in INFRA_SECRETS or not internal_doc["services"][n].get("secrets")
+            for n in infra_services
+        ),
+    )
+    for svc in infra_services:
+        foreign = "sovra_vllm_api_key" if svc != "vllm" else "sovra_db_superuser"  # never its own
+        faulty = copy.deepcopy(internal_doc)
+        faulty["services"][svc].setdefault("secrets", []).append(foreign)
+        check(
+            "D193",
+            f"{svc} given another service's secret turns RED",
+            any(
+                v.startswith(f"{INTERNAL_COMPOSE}: {svc}: secrets") or f"{svc}: secrets" in v
+                for v in compose_violations(faulty, INTERNAL_COMPOSE)
+            ),
+        )
+    for svc in sorted(INFRA_BUILDS_RAW):
+        faulty = copy.deepcopy(internal_doc)
+        faulty["services"][svc]["build"] = {"context": "../..", "dockerfile": "Dockerfile.evil"}
+        check(
+            "D194",
+            f"{svc} built from another context or Dockerfile turns RED",
+            any(f"{svc}: build" in v for v in compose_violations(faulty, INTERNAL_COMPOSE)),
+        )
+    faulty = copy.deepcopy(internal_doc)
+    faulty["services"]["redis"]["build"] = "./redis"
+    check(
+        "D194",
+        "an infrastructure service that pulls an image gaining a build turns RED",
+        any("redis: build" in v for v in compose_violations(faulty, INTERNAL_COMPOSE)),
+    )
+    # (c) only OpenBao is on the `secrets` network, so before the init one-shot nothing else can
+    # reach /v1/sys/init.
+    check(
+        "D198",
+        "the secrets network has exactly one member, OpenBao",
+        sorted(
+            n
+            for (r, n), nets in INTERNAL_SERVICE_NETWORKS.items()
+            if r == INTERNAL_COMPOSE and "secrets" in nets
+        )
+        == ["openbao"]
+        and sorted(
+            n
+            for n, svc in internal_doc["services"].items()
+            if "secrets" in (_network_names(svc.get("networks")) or ())
+        )
+        == ["openbao"],
+    )
     saved_entry = ALLOWED_COMPOSE_FILES.pop(INTERNAL_COMPOSE)
     try:
         check(
@@ -2240,6 +2481,49 @@ def part_d_isolation() -> None:
             f"docker compose config of every allowed file passes the same allow-list: {got}",
             got == [],
         )
+        resolved_internal = resolved_internal_doc(ROOT)
+        check("D195", "the internal placement resolves", resolved_internal is not None)
+        if resolved_internal is not None:
+            for svc in sorted(resolved_internal["services"]):
+                if (INTERNAL_COMPOSE, svc) in PRODUCT_SECRETS:
+                    continue
+                foreign = "sovra_vllm_api_key" if svc != "vllm" else "sovra_db_superuser"
+                faulty = copy.deepcopy(resolved_internal)
+                faulty["services"][svc].setdefault("secrets", []).append(
+                    {"source": foreign, "target": f"/run/secrets/{foreign}"}
+                )
+                check(
+                    "D195",
+                    f"resolved: {svc} given another service's secret turns RED",
+                    any(
+                        f"{svc}: secrets" in v
+                        for v in compose_violations(faulty, INTERNAL_COMPOSE, ROOT, resolved=True)
+                    ),
+                )
+            for svc in sorted(INFRA_BUILDS_RESOLVED):
+                faulty = copy.deepcopy(resolved_internal)
+                faulty["services"][svc]["build"] = {
+                    "context": str(ROOT),
+                    "dockerfile": "x/Dockerfile",
+                }
+                check(
+                    "D196",
+                    f"resolved: {svc} built from another Dockerfile turns RED",
+                    any(
+                        f"{svc}: build" in v
+                        for v in compose_violations(faulty, INTERNAL_COMPOSE, ROOT, resolved=True)
+                    ),
+                )
+            faulty = copy.deepcopy(resolved_internal)
+            faulty["services"]["mlflow"]["secrets"][0]["target"] = "/run/secrets/sovra_db_superuser"
+            check(
+                "D197",
+                "resolved: a secret mounted under another secret's name turns RED",
+                any(
+                    "mlflow: secret entry" in v
+                    for v in compose_violations(faulty, INTERNAL_COMPOSE, ROOT, resolved=True)
+                ),
+            )
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw)
             shutil.copytree(ROOT / "infra", repo / "infra")

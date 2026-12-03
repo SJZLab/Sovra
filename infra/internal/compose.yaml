@@ -341,7 +341,7 @@ services:
       SOVRA_FACTORY_ROLE: training
       SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
       SOVRA_TRAINING_WORKER_ID: ${SOVRA_TRAINING_WORKER_ID:-training-worker}
-      SOVRA_TRAINING_WORK_DIR: /tmp/work
+      SOVRA_TRAINING_WORK_DIR: /var/lib/sovra/training-work
       SOVRA_TRAINING_OBJECT_STORE_BUCKET: sovra-training
       SOVRA_STORAGE_S3_SCHEME: http
       SOVRA_STORAGE_S3_HOST: seaweedfs-factory
@@ -425,11 +425,15 @@ services:
 networks:
   # Every network is internal: no route off the host. Only `edge`, which only the front door
   # joins, is not (its egress to the organization's IdP and LiteLLM is restricted in P2).
+  # FTF-R008-P1-F1: `internal` alone still gives the host an address on each bridge, so a process
+  # on the host reaches every store directly. Gateway mode `isolated` (Docker Engine 28.0 or
+  # later; an older engine refuses the option) gives the bridge no host address. IPv6 is not
+  # enabled on any of them, so there is no IPv6 gateway to isolate.
   edge: {}
-  data: {internal: true}
-  control: {internal: true}
-  review: {internal: true}
-  secrets: {internal: true}
+  data: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
+  control: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
+  review: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
+  secrets: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}
 
 volumes:
   postgres_data:

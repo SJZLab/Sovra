@@ -376,7 +376,10 @@ test("AR-5 an unknown code: the Arabic retry line and the unexpected answer, the
   await finalizeWith("my-dataset", fail(400, "brand_new_code"));
   await waitFor(() => expect(screen.getByTestId("upload-finalize-retry-text")).toBeTruthy());
   const alert = screen.getByTestId("upload-finalize-retry-text");
-  expect(alert.textContent).toContain(M0501.unexpectedAnswer.ar);
+  // FTF-0501-F3: two sentences, the code inside the second before its full stop.
+  expect(alert.textContent).toBe(
+    `${M0501.requestFailed.ar.replace("{status}", new Intl.NumberFormat("ar").format(400))}. ${M0501.unexpectedAnswer.ar.replace(/\.$/, "")} (brand_new_code).`,
+  );
   expect(alert.textContent!.split("brand_new_code")).toHaveLength(2);
   expect(alert.querySelector("bdi")?.textContent).toBe("brand_new_code");
   expect(latinOutsideData()).toEqual([]);
@@ -421,7 +424,8 @@ test("EN-2 English network failures are the certified text, the raw reason as be
   });
   await waitFor(() => expect(screen.getByTestId("upload-finalize-retry-text")).toBeTruthy());
   expect(screen.getByTestId("upload-finalize-retry-text").textContent).toBe(
-    "network error: Failed to fetch",
+    // FTF-0501-F3: English names the cause, never the browser's raw text.
+    "network error: could not reach the server",
   );
 });
 
@@ -459,9 +463,8 @@ test("AR-8 rejected: a known reason is its Arabic text; an unknown one says reje
   await resumeArWith(ok(session({ status: "rejected", rejection_reason: "brand_new_reason" })));
   await waitFor(() => expect(screen.getByTestId("upload-rejected-text")).toBeTruthy());
   const alert = screen.getByTestId("upload-rejected-text");
-  expect(alert.textContent).toBe(
-    `${M0501.rejected.ar}: ${M0501.unexpectedAnswer.ar} (brand_new_reason)`,
-  );
+  // FTF-0501-F3: the next step, with the code once as the reference.
+  expect(alert.textContent).toBe(M0501.rejectedUnknown.ar.replace("{code}", "brand_new_reason"));
   expect(alert.querySelector("bdi")?.textContent).toBe("brand_new_reason");
   expect(latinOutsideData()).toEqual([]);
   cleanup();

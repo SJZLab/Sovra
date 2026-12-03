@@ -103,6 +103,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertMessage,
   Button,
+  Dialog,
   EmptyState,
   Pending,
   kindForStatus,
@@ -439,6 +440,12 @@ export function ModelToArtifactMappingUI({
   const focusWriteError = useRef(false);
   function failWrite(error: UiError) {
     focusWriteError.current = true;
+    // FTF-0308-F1: a refused or failed write closes the (modal) confirm, so its error -- rendered
+    // behind it -- can take focus.
+    if (pending) {
+      closeFocus.current = "write-error";
+      setPending(null);
+    }
     setWriteError(error);
   }
 
@@ -484,11 +491,9 @@ export function ModelToArtifactMappingUI({
               phrase("mappingNoticeChangedSuffix", locale, { prev: previousVersion })
           : phrase("mappingNoticeNoChange", locale),
       );
-      // The confirm dialog (and its own confirm/cancel buttons) just unmounted -- keep the
-      // keyboard user on the state that just changed, rather than dropping focus to <body>.
-      queueMicrotask(() =>
-        rootRef.current?.querySelector<HTMLElement>('[data-testid="mapping-state"]')?.focus(),
-      );
+      // The confirm dialog closes on this change: the Dialog then hands focus to the state that
+      // just changed (closeFocus), never to <body>.
+      closeFocus.current = "mapping-state";
     } catch (caught) {
       // Nothing is shown as mapped unless the route genuinely answered.
       failWrite(networkError(caught, locale, { write: true }));
@@ -521,19 +526,17 @@ export function ModelToArtifactMappingUI({
   // `mandate_editor_and_conflict_resolution_ui.tsx`'s own discard-confirm already established):
   // opening it moves focus to its own Cancel button; Cancel returns focus to whichever trigger
   // opened it.
+  // FTF-0308-F1: the confirm is the shared modal Dialog (focus trap, Escape, initial focus on
+  // Cancel, rendered first). `closeFocus` names where focus goes when it closes: the trigger that
+  // opened it on cancel, the mapping state after a change, the error after a refused write.
+  const closeFocus = useRef<string | null>(null);
   function openConfirm(which: "map" | "unmap") {
+    closeFocus.current = which === "map" ? "map-button" : "unmap-button";
     setPending(which);
-    queueMicrotask(() =>
-      rootRef.current?.querySelector<HTMLElement>('[data-testid="cancel-change-button"]')?.focus(),
-    );
   }
 
   function closeConfirm() {
-    const opener = pending === "map" ? "map-button" : "unmap-button";
     setPending(null);
-    queueMicrotask(() =>
-      rootRef.current?.querySelector<HTMLElement>(`[data-testid="${opener}"]`)?.focus(),
-    );
   }
 
   function requestMap() {
@@ -667,25 +670,38 @@ export function ModelToArtifactMappingUI({
           {phrase("mappingRemoveButton", locale)}
         </Button>
 
-        {pending && mapping && (
-          <div
-            role="alertdialog"
-            aria-labelledby="confirm-change-text"
-            data-testid="confirm-change"
-            lang={resolveLocale(locale)}
-            dir={dirFor(locale)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") closeConfirm();
-            }}
-          >
-            <p id="confirm-change-text" data-testid="confirm-change-text">
-              {pending === "unmap"
-                ? phrase("mappingConfirmRemoving", locale)
-                : phrase("mappingConfirmChanging", locale)}{" "}
-              {phrase("mappingConfirmInvalidatesSuffix", locale, {
-                version: mapping.catalog_version,
-              })}
-            </p>
+        <Dialog
+          open={pending !== null && mapping !== null}
+          onOpenChange={(open) => {
+            if (!open) closeConfirm();
+          }}
+          // The title names the consequence; the body below gives it in full.
+          title={phrase(
+            pending === "unmap" ? "mappingConfirmRemoving" : "mappingConfirmChanging",
+            locale,
+          )}
+          description={
+            mapping ? (
+              <span data-testid="confirm-change-text">
+                {pending === "unmap"
+                  ? phrase("mappingConfirmRemoving", locale)
+                  : phrase("mappingConfirmChanging", locale)}{" "}
+                {phrase("mappingConfirmInvalidatesSuffix", locale, {
+                  version: mapping.catalog_version,
+                })}
+              </span>
+            ) : (
+              ""
+            )
+          }
+          locale={locale}
+          data-testid="confirm-change"
+          restoreFocusTo={() => (closeFocus.current ? triggerOf(closeFocus.current) : null)}
+        >
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+            <Button data-testid="cancel-change-button" onClick={closeConfirm}>
+              {phrase("cancel", locale)}
+            </Button>
             <Button
               variant="danger"
               data-testid="confirm-change-button"
@@ -694,11 +710,8 @@ export function ModelToArtifactMappingUI({
             >
               {phrase("mappingConfirmButton", locale)}
             </Button>
-            <Button data-testid="cancel-change-button" onClick={closeConfirm}>
-              {phrase("cancel", locale)}
-            </Button>
           </div>
-        )}
+        </Dialog>
 
         {writeError && (
           <AlertMessage error={writeError} locale={locale} testId="write-error" focusable />
