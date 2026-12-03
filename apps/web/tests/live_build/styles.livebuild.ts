@@ -20,6 +20,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
 import { browserLaunchOptions } from "../support/browser_launch";
+import { issuesRoutes } from "../support/ftf_0516_fixtures";
 import {
   DATASET,
   ITEM_A,
@@ -81,6 +82,7 @@ beforeAll(async () => {
     ...fullRoutes(),
     [ITEMS(QUEUE)]: [200, { items: [item(ITEM_A, 1)], next_after_position: null }],
     [MY_ROLE]: [200, { role: "organization_admin" }],
+    ...issuesRoutes(),
   };
   // FTF-0501-F1: creating an upload session is refused with a long, unknown, unbroken code.
   const postRoutes: Record<string, [number, unknown]> = {
@@ -511,6 +513,65 @@ test("FTF-0501-F1 dataset-upload with long unbroken data (resume banner file nam
       if (locale === "ar")
         expect(await page.getByTestId("upload-error-text").innerText(), where).toContain(LONG_CODE);
       expect(await sideways(page), `${where} unknown-code alert`).toBeLessThanOrEqual(0);
+      await context.close();
+    }
+  }
+}, 300_000);
+
+test("FTF-0516-F1 dataset-issues loaded on the real build: no sideways scroll at 320/390/768/1280 or 200 % zoom, Review buttons >= 24 px, axe clean, en and ar", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const [width, zoom] of [
+      [1280, 1],
+      [768, 1],
+      [390, 1],
+      [320, 1],
+      [640, 2],
+    ] as const) {
+      const context = await browser.newContext({
+        viewport: { width, height: 900 },
+        deviceScaleFactor: zoom,
+      });
+      const page = await context.newPage();
+      await page.goto(`${base}/dataset-issues?${q(DATASET, `&lang=${locale}`)}`, {
+        waitUntil: "networkidle",
+      });
+      if (zoom !== 1)
+        await page.evaluate(
+          (z) => ((document.body.style as unknown as { zoom: string }).zoom = String(z)),
+          zoom,
+        );
+      await page
+        .getByRole("button", {
+          name: locale === "ar" ? "تحميل تقرير الجودة" : "Load quality report",
+        })
+        .click();
+      await page.waitForFunction(() => document.querySelectorAll("main li").length >= 5);
+      const where = `${locale} ${width}px x${zoom}`;
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      );
+      expect(overflow, `${where} sideways scroll`).toBeLessThanOrEqual(0);
+      const heights = await page
+        // Every native button on the screen: Load report, Review (one per issue), Load more.
+        .locator("main button")
+        .evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
+      expect(heights.length, where).toBeGreaterThanOrEqual(5);
+      for (const h of heights)
+        expect(h, `${where} Review button height`).toBeGreaterThanOrEqual(24);
+      expect(await axeOn(page), where).toEqual([]);
+      // The decision form's Record decision button too.
+      await page.locator("main ul li button").first().click();
+      await page.waitForSelector('main button[type="submit"]');
+      const submit = await page
+        .locator('main button[type="submit"]')
+        .evaluate((e) => e.getBoundingClientRect().height);
+      expect(submit, `${where} Record decision height`).toBeGreaterThanOrEqual(24);
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        ),
+        `${where} sideways scroll with the form open`,
+      ).toBeLessThanOrEqual(0);
       await context.close();
     }
   }
