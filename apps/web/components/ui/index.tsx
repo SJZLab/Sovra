@@ -1,4 +1,5 @@
 export * from "./AlertMessage";
+export * from "./Announcer";
 export * from "./Banner";
 export * from "./Breadcrumbs";
 export * from "./Button";

@@ -102,7 +102,12 @@ export const M0520 = {
   blocksSplit: { en: "Blocks splitting", ar: "تمنع التقسيم" },
   blocksTraining: { en: "Blocks training", ar: "تمنع التدريب" },
   detectors: { en: "Detectors that reported", ar: "الكواشف التي أبلغت" },
-  residualRisk: { en: "Residual risk", ar: "المخاطر المتبقية" },
+  // FTF-0516-F2 (WCAG 3.1.2): the server's disclosure stays in English (owner item); its label
+  // says so in the page's language.
+  residualRisk: {
+    en: "Residual-risk disclosure (server text)",
+    ar: "إفصاح المخاطر المتبقية (نص الخادم بالإنجليزية)",
+  },
   blockingReason: { en: "blocking quality issues are open", ar: "توجد مشكلات جودة مانعة مفتوحة" },
   qualityClear: {
     en: "No open issue blocks splitting or training.",

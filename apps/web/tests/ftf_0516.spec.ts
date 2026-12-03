@@ -412,7 +412,7 @@ test("FTF-0516-B a network failure on submit is an error, not a success", async 
   fireEvent.click(screen.getByLabelText("position 0"));
   replies["POST resolve-issue"] = "network";
   await submit();
-  expect(screen.getByRole("alert").textContent).toContain("network error: connection reset");
+  expect(screen.getByRole("alert").textContent).toBe("network error: unknown error");
   expect(screen.queryByTestId("recorded-decision")).toBeNull();
 });
 
@@ -675,7 +675,7 @@ test("FTF-0516-E load network failure is an error", async () => {
   replies["GET issues"] = "network";
   mount();
   await load();
-  expect(screen.getByRole("alert").textContent).toContain("network error: connection reset");
+  expect(screen.getByRole("alert").textContent).toBe("network error: unknown error");
   expect(screen.queryByTestId("report")).toBeNull();
 });
 
@@ -817,7 +817,9 @@ test("FTF-0516-H double submit while in flight sends one request", async () => {
   await act(async () => {
     fireEvent.click(submitButton());
   });
-  expect(submitButton().disabled).toBe(true);
+  // FTF-0516-F2: in flight the button is busy -- focusable but inert (aria-disabled), never
+  // native-disabled (which dropped keyboard focus to <body>).
+  expect(submitButton().getAttribute("aria-disabled")).toBe("true");
   fireEvent.submit(screen.getByRole("form", { name: "Resolve issue" }));
   fireEvent.click(submitButton());
   release?.();
@@ -1246,7 +1248,10 @@ test("FTF-0516-O a reload that fails clears the screen instead of leaving stale 
   replies["GET issues"] = { ok: false, status: 500, body: { detail: "down" } };
   fireEvent.click(screen.getByRole("button", { name: "Load quality report" }));
   await waitFor(() => expect(screen.queryByText("Loading...")).toBeNull());
-  expect(screen.getByRole("alert").textContent).toBe("down");
+  // FTF-0516-F2: an unknown code gets a lead sentence, the code once as data.
+  expect(screen.getByRole("alert").textContent).toBe(
+    "The server gave an answer this screen does not recognise (down).",
+  );
   expect(screen.queryByTestId("report")).toBeNull();
   expect(screen.queryByRole("button", { name: /^Review / })).toBeNull();
   replies["GET issues"] = "network";
@@ -1270,7 +1275,10 @@ test("FTF-0516-O when the reload after a recorded decision fails the screen is c
   replies["GET quality-report"] = { ok: false, status: 500, body: { detail: "down" } };
   await submit();
   await waitFor(() => expect(screen.queryByText("Loading...")).toBeNull());
-  expect(screen.getByRole("alert").textContent).toBe("down");
+  // FTF-0516-F2: an unknown code gets a lead sentence, the code once as data.
+  expect(screen.getByRole("alert").textContent).toBe(
+    "The server gave an answer this screen does not recognise (down).",
+  );
   expect(screen.queryByTestId("report")).toBeNull();
   expect(screen.queryByRole("list", { name: "Issues" })).toBeNull();
 });
@@ -1297,7 +1305,7 @@ test("FTF-0516-P paging: a page of another report, a bad body, an error and a ne
       /^malformed quality response$/,
     ],
     ["http error", { ok: false, status: 404, body: { detail: "not_found" } }, /was not found/],
-    ["network", "network", /network error: connection reset/],
+    ["network", "network", /^network error: unknown error$/],
   ];
   for (const [label, reply, text] of cases) {
     cleanup();
@@ -1387,7 +1395,7 @@ test("FTF-0516-O2 a reload that is malformed, for another dataset, or a network 
       },
       /^quality response does not match the request$/,
     ],
-    ["network", "GET issue-resolutions", "network", /network error: connection reset/],
+    ["network", "GET issue-resolutions", "network", /^network error: unknown error$/],
   ];
   for (const [label, route, reply, text] of failures) {
     cleanup();
