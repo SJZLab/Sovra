@@ -115,6 +115,11 @@ TRANSPORT_SOURCES: Mapping[str, str] = {
     "HTTPSConnection": "http.client",
     "create_connection": "socket",
     "create_engine": "sqlalchemy",
+    # FTF-H027-P4c-B: the platform engine factory -- refused before connecting unless its
+    # host:port is declared on `data`, then pinned to the validated address.
+    "create_platform_engine": "packages.security.boundary_database",
+    # FTF-H027-P4c-C: the acquisition-stage profile check in front of the FTF-H006 guard.
+    "acquisition_fetch": "packages.security.acquisition_egress",
 }
 BOUNDARY_TRANSPORTS = frozenset(
     {
@@ -128,14 +133,24 @@ BOUNDARY_TRANSPORTS = frozenset(
 )
 GATEWAY_TRANSPORTS = frozenset({"gateway_fetch", "gateway_stream_fetch"})
 GUARD_TRANSPORTS = frozenset({"guarded_fetch", "guarded_stream_fetch"})
+PROFILE_TRANSPORTS = frozenset({"acquisition_fetch"})
 RAW_TRANSPORTS = frozenset(
     {"urlopen", "build_opener", "HTTPConnection", "HTTPSConnection", "create_connection"}
 )
 TRANSPORT_MODULES = frozenset(
-    {"packages.security.outbound_guard", "packages.security.privacy_boundary"}
+    {
+        "packages.security.outbound_guard",
+        "packages.security.privacy_boundary",
+        "packages.security.boundary_database",
+        "packages.security.acquisition_egress",
+    }
 )
 UNBOUNDED_ROUTES = frozenset({"guard", "raw"})
-ROUTES = frozenset({"boundary", "boundary_or_guard", "guard", "raw", "database", "transport"})
+# Routes whose destination can be outside the deployment under a non-strict profile.
+LEAVING_ROUTES = UNBOUNDED_ROUTES | {"profile_checked"}
+ROUTES = frozenset(
+    {"boundary", "boundary_or_guard", "guard", "profile_checked", "raw", "database", "transport"}
+)
 CATEGORIES = ("source", "browser", "control", "data", "history", "model", "telemetry")
 CROSSES = frozenset(
     {
@@ -461,7 +476,7 @@ def loopback_statement(gaps: list[str]) -> str:
 def derive_route(module: str, transports: set[str]) -> str:
     if module in TRANSPORT_MODULES:
         return "transport"
-    if transports <= {"create_engine"}:
+    if transports <= {"create_engine", "create_platform_engine"}:
         return "database"
     bounded = transports & (BOUNDARY_TRANSPORTS | GATEWAY_TRANSPORTS)
     if bounded:
@@ -469,6 +484,8 @@ def derive_route(module: str, transports: set[str]) -> str:
         if unbounded or transports & GATEWAY_TRANSPORTS:
             return "boundary_or_guard"
         return "boundary"
+    if transports & PROFILE_TRANSPORTS and not transports & RAW_TRANSPORTS:
+        return "profile_checked"
     if transports & GUARD_TRANSPORTS:
         return "guard"
     return "raw"
@@ -794,7 +811,7 @@ def derive_public_sites(
                 public.add(module_name(rel))
     out: set[tuple[str, str]] = set()
     for key, site in sites.items():
-        if derive_route(key[0], site.transports) not in UNBOUNDED_ROUTES:
+        if derive_route(key[0], site.transports) not in LEAVING_ROUTES:
             continue
         seen: set[str] = set()
         stack = [key[0]]
@@ -1372,8 +1389,8 @@ FAULTS: list[Fault] = [
         "a content flow relabelled telemetry",
         lambda t: _mutate(
             t,
-            "to: argilla, surface: null, trust_boundary: TB8, crosses: content",
-            "to: argilla, surface: null, trust_boundary: TB8, crosses: telemetry_only",
+            "from: api, to: pg, surface: null, trust_boundary: TB2, crosses: content",
+            "from: api, to: pg, surface: null, trust_boundary: TB2, crosses: telemetry_only",
         ),
         None,
         None,
@@ -1418,8 +1435,8 @@ FAULTS: list[Fault] = [
         "an internal flow claimed to leave the deployment",
         lambda t: _mutate(
             t,
-            "to: argilla, surface: null, trust_boundary: TB8",
-            "to: argilla, surface: null, trust_boundary: TB5",
+            "from: api, to: pg, surface: null, trust_boundary: TB2",
+            "from: api, to: pg, surface: null, trust_boundary: TB5",
         ),
         None,
         None,
@@ -1431,8 +1448,8 @@ FAULTS: list[Fault] = [
         "a call site whose route is overstated",
         lambda t: _mutate(
             t,
-            "symbol: MlflowClient, transports: [guarded_fetch], route: guard",
-            "symbol: MlflowClient, transports: [guarded_fetch], route: boundary",
+            "symbol: compute_health, transports: [guarded_fetch], route: guard",
+            "symbol: compute_health, transports: [guarded_fetch], route: boundary",
         ),
         None,
         None,
@@ -1450,6 +1467,21 @@ FAULTS: list[Fault] = [
         None,
         None,
         "M08",
+    ),
+    (
+        "an acquisition resolver's profile check removed in code",
+        None,
+        _code(
+            "apps/api/app/target_connectors/github_branch_ref_resolver.py",
+            lambda s: _mutate(
+                s,
+                "fetch = acquisition_fetch(fetch, security_profile, GitHubDestinationRefusedError)",
+                "pass",
+            ),
+        ),
+        None,
+        None,
+        "M11",
     ),
     (
         "the judge routed off the boundary in code",
@@ -1478,7 +1510,7 @@ FAULTS: list[Fault] = [
     ),
     (
         "an unbounded site with no follow-up",
-        lambda t: _mutate(t, "follow_up: FTF-H027-P4c-B (MLflow)", "follow_up: ''"),
+        lambda t: _mutate(t, "follow_up: FTF-H027-P4c-B2 (component bindings)", "follow_up: ''"),
         None,
         None,
         None,
@@ -1511,7 +1543,9 @@ FAULTS: list[Fault] = [
     (
         "a blocker dropped from the statement",
         lambda t: re.sub(
-            r"    - outside_boundary:packages\.integrations\.mlflow\.client::MlflowClient\n", "", t
+            r"    - outside_boundary:app\.component_bindings\.component_binding_crud::compute_health\n",
+            "",
+            t,
         ),
         None,
         None,

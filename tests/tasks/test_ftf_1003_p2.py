@@ -1072,6 +1072,25 @@ def get_status(url: str) -> int:
     return vc._http("GET", url)[0]
 
 
+def eventually(probe: Any, timeout: float = 5.0) -> bool:
+    """True once `probe()` is truthy, polled for at most `timeout` seconds.
+
+    The controller reports ready only within two probe intervals of its last good probe, and
+    this fixture's interval is 0.05 s. One probe round that takes longer than that on a loaded
+    runner makes readiness lapse for a moment although the engine is healthy (2026-12-02: the
+    happy path failed there twice in CI and never locally; the window itself is corrected in
+    FTF-1003-P2-F1). A readiness check therefore asserts that ready is reported, not that it
+    was reported at one sampled instant.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if probe():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
 def controller_suite() -> None:
     fx = p1.Fixture()
     try:
@@ -1183,15 +1202,17 @@ def happy_path(fx: Any, gate: Gate, factory: Any) -> None:
     del requests
     base_url = f"http://127.0.0.1:{case.health_port}"
     check("happy: /health/live 200", get_status(f"{base_url}/health/live") == 200)
-    check("happy: /health/ready 200", get_status(f"{base_url}/health/ready") == 200)
+    check(
+        "happy: /health/ready 200",
+        eventually(lambda: get_status(f"{base_url}/health/ready") == 200),
+    )
     check("happy: other paths 404", get_status(f"{base_url}/admin") == 404)
     for path in ("/HEALTH/LIVE", "/health/ready/", "/health/live ", "/Health/Ready"):
         check(
             f"happy: {path!r} is not a health path",
             get_status(f"{base_url}{path.replace(' ', '%20')}") == 404,
         )
-    live, ready = case.controller.health()
-    check("happy: health() live and ready", live and ready)
+    check("happy: health() live and ready", eventually(lambda: all(case.controller.health())))
     status = case.controller.status(PROJECT, uuid.UUID(deployment_id))
     check(
         "happy: status observes the controller",

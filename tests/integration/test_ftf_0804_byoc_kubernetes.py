@@ -1763,6 +1763,165 @@ def run_0808_f1(owner: Any) -> None:
     )
 
 
+def run_0808_f2(owner: Any) -> None:
+    """FTF-0808-F2 on the real cluster and the real record table: provision's own cleanup cannot
+    be verified (a finalizer holds the Job it created and must remove) and leaves the lease's
+    durable record RECONCILIATION_REQUIRED with the charge open and one alert; once the finalizer
+    is lifted, the real `reconcile` clears it. Forced from the test side, with no production seam:
+    provision runs in-process with the real Postgres job-lease store wrapped so that the
+    post-create fence's read (`get`) first holds the new Job with a finalizer and releases the
+    lease (FTF-0808-F1's "released during the create")."""
+    import contextlib
+    import io
+    import uuid as uuidlib
+
+    import workers.training.__main__ as entry
+
+    allowed = POLICY[POLICY.index("--allowed-egress") + 1]
+    denied = POLICY[POLICY.index("--denied-egress") + 1]
+    real_factory = entry.BYOC_JOB_LEASES
+    ran: dict[str, Any] = {}
+
+    class Hooked:
+        def __init__(self, store: Any) -> None:
+            self._store = store
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._store, name)
+
+        def acquire(self, holder_ref: str, resource_id: str, scope_digest: str) -> Any:
+            row = self._store.acquire(holder_ref, resource_id, scope_digest)
+            ran["lease"], ran["record"] = resource_id, row[0].lease_record_id
+            return row
+
+        def get(self, record_id: Any) -> Any:
+            lease = ran.get("lease")
+            if not lease or ran.get("held"):
+                return self._store.get(record_id)
+            # The kubectl helper echoes its command line; keep it out of provision's captured
+            # stdout, which must hold only provision's own JSON result (as in run_0808_f1).
+            with contextlib.redirect_stdout(sys.__stdout__):
+                listed = jobs_for(str(lease))
+                if listed:
+                    ran["held"] = True
+                    name = next(n for n in listed if n.startswith("job"))
+                    ran["job"] = name.split("/", 1)[1]
+                    k(
+                        "-n",
+                        NS,
+                        "patch",
+                        "job",
+                        ran["job"],
+                        "--type",
+                        "merge",
+                        "-p",
+                        '{"metadata":{"finalizers":["sovra.io/ftf-0808-f2-hold"]}}',
+                    )
+            if ran.get("held"):
+                self._store.release(uuidlib.UUID(str(record_id)))
+            return self._store.get(record_id)
+
+    entry.BYOC_JOB_LEASES = lambda environ, org: Hooked(real_factory(environ, org))
+    argv = [
+        "byoc-kubernetes",
+        "submit",
+        "--context",
+        f"kind-{CLUSTER}",
+        "--namespace",
+        NS,
+        "--organization-id",
+        ORG,
+        "--project-id",
+        PROJ,
+        "--holder-ref",
+        "holder-0808-f2",
+        "--image",
+        IMAGE,
+        "--command-json",
+        json.dumps(["sh", "-c", "sleep 600"]),
+        "--cpu-millicores",
+        "100",
+        "--memory-mib",
+        "64",
+        "--ephemeral-storage-mib",
+        "32",
+        "--gpu-count",
+        "0",
+        "--active-deadline-seconds",
+        "900",
+        *policy_flags(allowed, denied),
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = entry.main(argv, env={**os.environ, **BACKEND_ENV})
+    finally:
+        entry.BYOC_JOB_LEASES = real_factory
+    try:
+        result = json.loads(out.getvalue())
+    except ValueError:
+        result = {"unparsed_stdout": out.getvalue()[-400:]}
+    alerts = []
+    for line in err.getvalue().splitlines():
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and parsed.get("event") == "reconciliation_alert":
+            alerts.append(parsed)
+    lease = str(ran.get("lease"))
+    key = f"{ORG}/{lease}/{lease}"
+    stored = reconciliation_record(owner, lease)
+    check(
+        "0808-f2",
+        "provision's cleanup held by a finalizer: BLOCKED termination_unverified (exit 3), the "
+        "Job still there, the record named in the evidence",
+        rc == 3
+        and result.get("code") == "termination_unverified"
+        and (result.get("evidence") or {}).get("reconciliation_record")
+        == {"key": key, "state": "RECONCILIATION_REQUIRED", "path": "lease_fence"}
+        and jobs_named(str(ran.get("job"))),
+        result,
+    )
+    check(
+        "0808-f2",
+        "the durable record RECONCILIATION_REQUIRED with the charge open, and one "
+        "reconciliation_alert termination_blocked for the lease",
+        stored is not None
+        and (stored["record_key"], stored["state"], stored["pending_charges_open"])
+        == (key, "RECONCILIATION_REQUIRED", True)
+        and [(a.get("code"), a.get("lease_id")) for a in alerts]
+        == [("termination_blocked", lease)],
+        {"stored": stored, "alerts": alerts},
+    )
+    k(
+        "-n",
+        NS,
+        "patch",
+        "job",
+        str(ran.get("job")),
+        "--type",
+        "json",
+        "-p",
+        '[{"op":"remove","path":"/metadata/finalizers"}]',
+        check_rc=False,
+    )
+    deadline = time.monotonic() + 180
+    while jobs_named(str(ran.get("job"))) and time.monotonic() < deadline:
+        time.sleep(3)
+    rc, cleared = worker("0808-f2", "reconcile", "--key", key)
+    after = reconciliation_record(owner, lease)
+    check(
+        "0808-f2",
+        "once the finalizer is lifted, the real reconcile clears the record (exit 0, closed)",
+        rc == 0
+        and cleared.get("status") == "CLEARED"
+        and after is not None
+        and (after["state"], after["pending_charges_open"]) == ("CLEARED", False),
+        cleared,
+    )
+
+
 def main() -> int:
     import tempfile
 
@@ -1777,6 +1936,7 @@ def main() -> int:
         )
         run_f1()
         run_0808_f1(owner)
+        run_0808_f2(owner)
     finally:
         npt.delete_cluster(CLUSTER)
         bao.terminate()

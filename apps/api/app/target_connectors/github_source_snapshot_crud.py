@@ -44,6 +44,7 @@ from sqlalchemy.orm import Session
 from app.auth.audit_event_writer import write_audit_event
 from app.auth.resource_authorization import ResourceAuthorizationError, authorize_resource_ownership
 from app.db.tenant_context import TenantContext
+from app.projects.project_crud import get_project
 from app.projects.project_schema import Project
 from app.target_connectors.github_app_token_read_only_secret_integration import (
     DEFAULT_GITHUB_API_BASE_URL,
@@ -133,6 +134,8 @@ def capture_and_create_github_source_snapshot(
     connector's own `GitHubConnectionError` subclasses -- never silently
     persists a partial or fabricated snapshot."""
     _authorize_project_or_raise(session, context, project_id)
+    # FTF-H027-P4c-C: the resolver is refused under a strict profile unless its host is declared.
+    security_profile = get_project(session, context, project_id).security_profile
 
     try:
         capture = capture_github_source_snapshot(
@@ -141,6 +144,7 @@ def capture_and_create_github_source_snapshot(
             ref=ref,
             base_url=base_url,
             policy=policy,
+            security_profile=security_profile,
         )
     except GitHubConnectionError as exc:
         write_audit_event(

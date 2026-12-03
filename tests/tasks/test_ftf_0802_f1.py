@@ -2307,7 +2307,7 @@ def part_kb(hb: Any) -> None:
         "trainers_for",
         "lease_reap_due",
         "record_trainer",
-        "create_engine",
+        "create_platform_engine",
         "install_tenant_pool_reset_guard",
         "sessionmaker",
     )
@@ -2400,7 +2400,7 @@ def part_kb(hb: Any) -> None:
             isinstance(refused, wh.HeartbeatRefused) and refused.code == "stale_epoch",
         )
         built: list[Any] = []
-        hb.create_engine = lambda url, **kw: note(built, ("engine", url, kw), "ENGINE")
+        hb.create_platform_engine = lambda url, **kw: note(built, ("engine", url, kw), "ENGINE")
         hb.install_tenant_pool_reset_guard = lambda engine: built.append(("guard", engine))
         hb.sessionmaker = lambda **kw: note(built, ("maker", kw), "MAKER")
         for env, expect in (
@@ -2701,10 +2701,10 @@ def part_w() -> None:
     from workers.training import device_lease_binding as _dlb
 
     dlb: Any = _dlb
-    names = ("create_engine", "install_tenant_pool_reset_guard", "sessionmaker")
+    names = ("create_platform_engine", "install_tenant_pool_reset_guard", "sessionmaker")
     saved = {n: getattr(dlb, n) for n in names}
     try:
-        dlb.create_engine = lambda url, **kw: "ENGINE"
+        dlb.create_platform_engine = lambda url, **kw: "ENGINE"
         dlb.install_tenant_pool_reset_guard = lambda engine: None
         dlb.sessionmaker = lambda **kw: "MAKER"
         for store_cls in (dlb.SqlLeaseStore, dlb.SqlJobLeaseStore):

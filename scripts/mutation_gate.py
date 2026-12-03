@@ -43,7 +43,10 @@ own fault injection uses -- stays byte-identical):
                           keyword from a returned constructor call
   M9 normalization bypass `a == b` -> `a.strip().lower() == b`, and
                           `a in S` -> `a.strip().lower() in S` (Name/Attribute
-                          operand), modelling a case/whitespace-tolerant match
+                          operand), modelling a case/whitespace-tolerant match;
+                          not generated for a module constant bound once to an
+                          already-normalized string literal (equivalent by
+                          construction, see normalized_constants)
   M10 normalizer swap     `.strip()` -> `.lstrip()` / `.rstrip()`, `.lstrip()` /
                           `.rstrip()` -> `.strip()`, `.casefold()` -> `.lower()`;
                           also bare `str.strip` / `str.casefold` references
@@ -68,9 +71,11 @@ minutes). `--all-tests-per-mutant` restores the old behaviour.
 `--also-test` names an unchanged proof (CI passes every tests/tasks and tests/reference file the
 pull request did not change but which references a changed module). It judges only the mutants
 of the modules its file references, with no fallback and only after the --test commands left
-the mutant green, and it is dropped with a notice when it is
-not green on the unmutated tree: it is not this change's proof, and a red test would "kill"
-every mutant. Before this, only the tests a pull request changed counted, so a line already
+the mutant green. One that references no mutated module is dropped. One that references a mutated
+module and is not green on the unmutated tree FAILS the gate (exit 1): the change broke an
+existing proof. With `--drop-red-also-tests` (only for a machine that cannot run that proof; CI
+never passes it) such a proof is dropped and listed instead, because a red test would "kill"
+every mutant. Before `--also-test`, only the tests a pull request changed counted, so a line already
 proven by a merged task test had to be proven a second time (2026-12-02: four pull requests each
 lost a CI round to that).
 
@@ -116,6 +121,12 @@ from scripts.product_truth_check import SOURCE_ROOTS  # noqa: E402
 # scripts/ are production code too. A narrower root set made the gate pass vacuously
 # ("targets=[]") on PRs that only touched them (FTF-0902 round 4, 2026-10-06).
 # The gate never mutates itself.
+# Set to "1" in the environment of a test command only while it runs against a mutant (never
+# for a baseline run). A slow proof may read it to exit non-zero at its first failed check: a
+# mutant is killed by any failure, so the rest of the run adds nothing. It must never change a
+# passing run or turn a failure into success.
+MUTANT_ENV = "MUTATION_GATE_MUTANT"
+
 MUTATION_ROOTS = sorted(set(SOURCE_ROOTS) | {"packages", "scripts"})
 _SELF = "scripts/mutation_gate.py"
 
@@ -477,10 +488,65 @@ def _func_lines(fn: _Scope) -> range:
     return range(first, (fn.end_lineno or fn.lineno) + 1)
 
 
+def normalized_constants(tree: ast.Module) -> frozenset[str]:
+    """Module-level names bound exactly once, to a string literal that is already normalized.
+
+    For such a name N, `N.strip().lower()` is the same string as `N`, so the M9 mutant on that
+    operand cannot change behaviour: it is equivalent by construction and is not generated. The
+    rule is deliberately narrow. The name must have one binding in the whole module (no second
+    assignment, parameter, loop target, import, `global` or `nonlocal` of the same name anywhere)
+    and that binding must be a plain top-level assignment of a `str` literal S with
+    `S.strip().lower() == S`. An imported constant, an attribute, a local or a rebound name
+    still gets the mutant.
+    """
+    bindings: dict[str, int] = {}
+
+    def bind(name: str | None) -> None:
+        if name:
+            bindings[name] = bindings.get(name, 0) + 1
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            bind(node.id)
+        elif isinstance(node, ast.arg):
+            bind(node.arg)
+        elif isinstance(node, ast.alias):
+            bind((node.asname or node.name).split(".")[0])
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            bind(node.name)
+        elif isinstance(node, ast.ExceptHandler):
+            bind(node.name)
+        elif isinstance(node, ast.Global | ast.Nonlocal):
+            for name in node.names:
+                bind(name)
+        elif isinstance(node, ast.MatchAs | ast.MatchStar):
+            bind(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            bind(node.rest)
+    found: set[str] = set()
+    for stmt in tree.body:
+        target: ast.expr | None = None
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            target, value = stmt.target, stmt.value
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+            and value.value.strip().lower() == value.value
+            and bindings.get(target.id) == 1
+        ):
+            found.add(target.id)
+    return frozenset(found)
+
+
 def generate_mutants(
     rel: str, source: bytes, lines: set[int] | None, operators: tuple[str, ...] = OPERATORS
 ) -> list[Mutant]:
     tree = ast.parse(source, filename=rel)
+    normalized = normalized_constants(tree)
     baseline_dump = ast.dump(tree)
     starts = _line_starts(source)
     col = _Collector(tree)
@@ -602,6 +668,8 @@ def generate_mutants(
                     operand, peer = operands[j], operands[k]
                     if not isinstance(operand, ast.Name | ast.Attribute):
                         continue
+                    if isinstance(operand, ast.Name) and operand.id in normalized:
+                        continue  # equivalent by construction, see normalized_constants
                     if isinstance(peer, ast.Constant) and not isinstance(peer.value, str):
                         continue
                     wrapped = ast.Call(
@@ -942,8 +1010,16 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         metavar="CMD",
         help="an unchanged proof (shell command naming its test file); repeatable. It judges "
-        "only the mutants of modules its file references, and is dropped with a notice when it "
-        "references no mutated module or is not green on the unmutated tree",
+        "only the mutants of modules its file references and is dropped when it references no "
+        "mutated module. One that references a mutated module and is not green on the unmutated "
+        "tree fails the gate: the change broke an existing proof",
+    )
+    ap.add_argument(
+        "--drop-red-also-tests",
+        action="store_true",
+        help="do not fail on an --also-test that is red on the unmutated tree; drop it, list it "
+        "at the end, and judge mutants without it. Only for a local environment that cannot run "
+        "that proof (say so in the pull request); CI never passes this",
     )
     ap.add_argument(
         "--files",
@@ -1038,6 +1114,8 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
 
     with tempfile.TemporaryDirectory(prefix="mutation-gate-pyc-") as pyc_dir:
         env = dict(os.environ, PYTHONPYCACHEPREFIX=pyc_dir)
+        env.pop(MUTANT_ENV, None)  # a baseline is always a complete run
+        mutant_env = dict(env, **{MUTANT_ENV: "1"})
         stems = {Path(rel).stem for rel in targets}
         baseline = []
         for cmd in args.test:
@@ -1052,6 +1130,7 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                 _write_json(args, root, targets, baseline, mutants, generated, t_start)
                 return 1
         also_texts: dict[str, str | None] = {}
+        red_also: list[tuple[str, str]] = []
         seconds_also: dict[str, float] = {}
         for cmd in dict.fromkeys(c for c in args.also_test if c not in args.test):
             test_file = test_file_of(cmd)
@@ -1072,9 +1151,29 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
             if verdict != "PASS":
                 # Not this change's proof: its own CI step judges it. It cannot judge mutants.
                 print(f"also-test  DROPPED (baseline {verdict}) {secs:6.1f}s  {cmd}")
+                red_also.append((cmd, verdict))
                 continue
             print(f"also-test  {verdict:<7} {secs:6.1f}s  {cmd}")
             also_texts[cmd] = text
+        if red_also:
+            # An unchanged proof that names a changed module and fails before any mutation is an
+            # existing proof this change broke (or one this machine cannot run). Dropping it with
+            # one line let exactly that through a local run (2026-12-02: a changed CLI signature
+            # broke another task's proof, the gate reported 18 of 18 killed, CI's gate was red).
+            print(
+                f"mutation_gate: {len(red_also)} ALSO-TEST(S) RED ON THE UNMUTATED TREE -- each "
+                "references a module this change touches and fails before any mutation:"
+            )
+            for cmd, verdict in red_also:
+                print(f"  {verdict:<7} {cmd}")
+            if not args.drop_red_also_tests:
+                print(
+                    "mutation_gate: run them and fix the break. Only if this machine cannot run "
+                    "one of them, pass --drop-red-also-tests and say so in the pull request."
+                )
+                _write_json(args, root, targets, baseline, mutants, generated, t_start)
+                return 1
+            print("mutation_gate: --drop-red-also-tests given: they judge no mutant in this run.")
         texts: dict[str, str | None] = {}
         for cmd in args.test:
             test_file = None if args.all_tests_per_mutant else test_file_of(cmd)
@@ -1107,7 +1206,7 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                 m.status = "SURVIVED"
                 for cmd in per_file[m.file]:
                     _clear_pyc(Path(pyc_dir), stems)
-                    verdict, _, tail = run_command(cmd, root, env, args.timeout)
+                    verdict, _, tail = run_command(cmd, root, mutant_env, args.timeout)
                     if verdict != "PASS":
                         m.status = "KILLED" if verdict == "FAIL" else "TIMEOUT"
                         m.killed_by, m.output_tail = cmd, tail

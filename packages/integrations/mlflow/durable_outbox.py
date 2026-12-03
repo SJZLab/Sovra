@@ -34,6 +34,8 @@ Law 17: a row whose result cannot be loaded is resolved `failed`
 
 from __future__ import annotations
 
+import json
+import re
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -291,18 +293,66 @@ def client_from_binding(
 ) -> MlflowClient:
     """Builds the adapter from the tenant's own MLflow `ComponentBinding`
     (Section 77.1/77.5): the endpoint and secret reference come from the
-    binding, never from a caller-supplied URL. The bearer token is resolved
-    only here, handed to the client and never stored or logged."""
+    binding, never from a caller-supplied URL. The credential is resolved
+    only here, handed to the client and never stored or logged.
+
+    The deployment chooses the mode through the secret it stores (FTF-R008-P1b): a JSON object
+    with exactly `auth: "basic"`, `username` and `password` selects HTTP Basic (MLflow's
+    built-in auth app); any other value is a Bearer token. A value shaped as JSON (an object,
+    array or string, after any whitespace or byte-order mark) that is not exactly that object is
+    refused, never guessed at and never sent as a Bearer token."""
     if binding.component_key != "mlflow":
         raise TrackingRejectedError("binding is not the MLflow component")
     if binding.deployment_mode != "internal_service" or not binding.approved_endpoint:
         raise TrackingRejectedError("MLflow binding has no approved internal service endpoint")
-    token = None
+    token: str | None = None
+    basic: tuple[str, str] | None = None
     if binding.secret_reference:
         if resolve_secret is None:
             raise TrackingRejectedError("binding has a secret reference but no resolver was given")
-        token = resolve_secret(binding.secret_reference)
+        value = resolve_secret(binding.secret_reference)
+        if isinstance(value, str) and _JSON_SHAPED.match(value):
+            basic = _basic_credentials(value)
+        else:
+            token = value
     try:
-        return MlflowClient(binding.approved_endpoint, policy, token=token, timeout=timeout)
+        return MlflowClient(
+            binding.approved_endpoint, policy, token=token, basic=basic, timeout=timeout
+        )
     except ValueError as exc:
         raise TrackingRejectedError(f"binding endpoint is not usable: {exc}") from None
+
+
+# A secret that starts as a JSON object, array or string (after any leading whitespace, a
+# byte-order mark, a zero-width space or a word joiner) is a structured credential, never a
+# Bearer token: such a prefix or a `["user", "pass"]` pair must not send the password inside a
+# Bearer header. Only the exact basic object is accepted; every other such value is refused
+# (FTF-R008-P1-F1, A5).
+_JSON_SHAPED = re.compile(r'[\s\ufeff\u200b\u2060]*[{\["]')
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _basic_credentials(value: str) -> tuple[str, str]:
+    """The (username, password) a deployment stored for HTTP Basic. Refused unless the value is
+    exactly {"auth": "basic", "username": str, "password": str}; the message never echoes it."""
+    try:
+        parsed = json.loads(value, object_pairs_hook=_no_duplicate_keys)
+    except ValueError:
+        raise TrackingRejectedError("MLflow credential is not valid JSON") from None
+    if (
+        not isinstance(parsed, dict)
+        or set(parsed) != {"auth", "username", "password"}
+        or parsed["auth"] != "basic"
+        or not isinstance(parsed["username"], str)
+        or not isinstance(parsed["password"], str)
+        or not parsed["username"]
+        or not parsed["password"]
+    ):
+        raise TrackingRejectedError("MLflow credential is not a basic username/password")
+    return parsed["username"], parsed["password"]

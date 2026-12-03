@@ -353,7 +353,11 @@ async def sweep_once(
         return await blocked("reconciliation_store_unavailable")
 
     async def terminate(
-        job_id: str, lease_id: str, cleared: str, guard: vt.ProviderPort
+        job_id: str,
+        lease_id: str,
+        cleared: str,
+        guard: vt.ProviderPort,
+        job_name: str | None = None,
     ) -> SweepFinding:
         return await _terminate(
             scope,
@@ -368,6 +372,7 @@ async def sweep_once(
             on_event,
             alert,
             terminations,
+            job_name,
         )
 
     findings: list[SweepFinding] = []
@@ -393,7 +398,8 @@ async def sweep_once(
             findings.append(SweepFinding(job.lease_id, authority))
             continue
         guard = _AuthorityGuard(port, leases, job.lease_record_id, live)
-        findings.append(await terminate(job.lease_id, job.lease_id, "orphan_cleared", guard))
+        name = getattr(job, "job_name", None)
+        findings.append(await terminate(job.lease_id, job.lease_id, "orphan_cleared", guard, name))
 
     # Active leases of THIS scope whose Job is gone (Section 70.3: a lease still charged and
     # reserved with nothing running). Seen absent on two consecutive passes and older than the
@@ -488,8 +494,14 @@ async def _terminate(
     on_event: Callable[[Mapping[str, object]], None],
     alert: Callable[[str, str | None], Awaitable[None]],
     terminations: list[Mapping[str, object]],
+    job_name: str | None = None,
 ) -> SweepFinding:
-    """FTF-0808's verified termination of one resource, and the class its outcome gives."""
+    """FTF-0808's verified termination of one resource, and the class its outcome gives.
+
+    FTF-0808-F2: when the lease's own record replays CLEARED yet its Job is listed, a provision
+    that created the Job again and could not verify its own cleanup has left ONE open record under
+    the distinct key `org/<Job name>/<lease>`. That record is worked here, with the same guard,
+    until CLEARED; never a third key (the recursion passes no name)."""
     request = vt.TerminationRequest(
         organization_id=scope.organization_id,
         project_id=scope.project_id,
@@ -510,6 +522,21 @@ async def _terminate(
     )
     terminations.append(result.to_dict())
     if result.status == vt.CLEARED and result.replayed:
+        if job_name is not None and await _distinct_open(store, scope, job_name, lease_id):
+            return await _terminate(
+                scope,
+                job_name,
+                lease_id,
+                cleared,
+                port,
+                store,
+                termination_alerts,
+                sleep,
+                monotonic,
+                on_event,
+                alert,
+                terminations,
+            )
         # The record says gone, the cluster shows the Job: never believed, never re-driven.
         await alert("cleared_resource_present", lease_id)
         return SweepFinding(lease_id, "cleared_but_present", "replayed_cleared")
@@ -525,6 +552,22 @@ async def _terminate(
     )
     await alert(code, lease_id)
     return SweepFinding(lease_id, "orphan_unresolved", result.code)
+
+
+async def _distinct_open(
+    store: vt.ReconciliationStore, scope: SweepScope, job_name: str, lease_id: str
+) -> bool:
+    """FTF-0808-F2: whether the provision's distinct-key record of this Job and lease is open.
+    Unreadable is not open: the Job then stays `cleared_but_present`, alerted, never deleted."""
+    try:
+        record = await store.read(f"{scope.organization_id}/{job_name}/{lease_id}")
+    except Exception:  # noqa: BLE001
+        return False
+    return (
+        isinstance(record, vt.ReconciliationRecord)
+        and record.state != vt.CLEARED
+        and (record.project_id, record.provider) == (scope.project_id, PROVIDER)
+    )
 
 
 class _AuthorityGuard:
@@ -770,6 +813,8 @@ async def sweep_clusters(
     stores: dict[str, SweepLeases | None] = {}
     absent: dict[str, frozenset[str]] = {}
     unbound_scopes = 0
+    # FTF-0808-F2: organizations bound to a context whose cluster could not be read this pass.
+    unread_orgs: frozenset[str] = frozenset()
     for index, cluster in enumerate(clusters):
         allowed = getattr(cluster, "organizations", None)
         if not isinstance(allowed, frozenset) or not allowed:
@@ -782,6 +827,8 @@ async def sweep_clusters(
             found = None
         if not _is_discovery(found):
             blocked += 1
+            # Its organizations' leases may live in this unread cluster: none is "unknown" here.
+            unread_orgs |= allowed
             code = getattr(found, "code", None)
             await alert(_INVENTORY_ALERTS.get(str(code), "inventory_unreadable"))
             continue
@@ -828,28 +875,29 @@ async def sweep_clusters(
             absent[_memory_key(org, digest)] = result.absent_leases
             outcomes.append(ScopeOutcome(index, org, binding.project_id, digest, result))
     unknown: list[str] = []
-    if not blocked:
-        # Only with every configured cluster read is "matches no live scope" meaningful.
-        for org, leases in sorted(stores.items()):
-            if leases is None:
-                continue
-            try:
-                rows = await asyncio.to_thread(leases.list_active)
-            except Exception:  # noqa: BLE001
+    # "Matches no live scope" is meaningful only for an organization whose every bound context
+    # was read this pass. A blocked or unbound context elsewhere does not silence the others:
+    # the pass stays BLOCKED (exit 3, its alert), and their unknown-scope leases still alert.
+    for org, leases in sorted(stores.items()):
+        if leases is None or unread_orgs.issuperset((org,)):
+            continue
+        try:
+            rows = await asyncio.to_thread(leases.list_active)
+        except Exception:  # noqa: BLE001
+            await alert("lease_store_unavailable", org)
+            continue
+        if not isinstance(rows, list) or len(rows) > MAX_ACTIVE_LEASES:
+            await alert("lease_store_unavailable", org)
+            continue
+        for row in rows:
+            fields = _lease_fields(row)
+            if fields is None:
                 await alert("lease_store_unavailable", org)
-                continue
-            if not isinstance(rows, list) or len(rows) > MAX_ACTIVE_LEASES:
-                await alert("lease_store_unavailable", org)
-                continue
-            for row in rows:
-                fields = _lease_fields(row)
-                if fields is None:
-                    await alert("lease_store_unavailable", org)
-                    break
-                digest = fields[3]
-                if digest is not None and (org, digest) not in live_scopes:
-                    unknown.append(str(fields[1]))
-                    await alert("lease_scope_unknown", org, str(fields[1]))
+                break
+            digest = fields[3]
+            if digest is not None and (org, digest) not in live_scopes:
+                unknown.append(str(fields[1]))
+                await alert("lease_scope_unknown", org, str(fields[1]))
     return ClusterSweepResult(
         scopes=tuple(outcomes),
         blocked_clusters=blocked,

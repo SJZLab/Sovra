@@ -427,6 +427,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p1.py
       - name: FTF-H012-P2 negative-test proof (PostgreSQL source connector -- exact grant, FTF-H006 / private-boundary tcp address, generated parameterized read-only statements, SQLSTATE verdicts, the pin and its fingerprint, keyset pages and resume, drift verifier, the runner end to end on the P1 harness; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p2.py
+      - name: FTF-H012-P3 negative-test proof (REST JSON / agent-trace source connector -- exact grant and approved fields, requests built from the grant only, status verdicts, 429 backoff, bounded and length-checked pages, the declared snapshot id on every page, cursor pages and resume, loops, the runner end to end on the P1 harness; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p3.py
       - name: FTF-0206 negative-test proof (`/model_group/info` enrichment, no DB required)
         # Same watchdog finding as FTF-0205 above -- this is the FTF-0206
         # half of that gap, now closeable since this task's test file
@@ -482,6 +484,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p5a.py
       - name: "FTF-R006-P5b negative-test proof (Section 78.4 quality revalidation at export - pre-claim refusal writes nothing, in-run re-check ends the export failed, no network beyond loopback or DB required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r006_p5b.py
+      - name: "FTF-R008-P1b negative-test proof (MLflow client HTTP Basic, binding selection and redaction, API CORS pinned to the web front door, FTF-R005 requalification; no network beyond loopback or DB required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p1b.py
       - name: FTF-1506 negative-test proof (Dependency scanning, no network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1506.py
       - name: FTF-04A17 negative-test proof (DiscoveredAgentCandidate schema/API, no DB required)
@@ -626,6 +630,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p2.py
       - name: FTF-1004 negative-test proof (LoRA loading -- wrong rank/base/template, tokenizer additions and cross-tenant adapters refused before launch; readiness needs each adapter route answering with the approved output; simulated engine, no GPU)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1004.py
+      - name: FTF-1005 negative-test proof (Serving health checks -- liveness and readiness split, native endpoint only from the pinned release, a catch-all front is not live, strict loaded-model inference smoke; simulated engine, no GPU)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1005.py
       - name: FTF-1206 negative-test proof (Organization gateway policy control -- no widening, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1206.py
       - name: FTF-1206A negative-test proof (Organization gateway policy persistence -- RLS/GRANT migration shape + fault injection, no DB required)
@@ -703,6 +709,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c1.py
       - name: FTF-H027-P4c-A negative-test proof (every LiteLLM gateway call family through the boundary's gateway surface -- one routed-against-refused proof per family against a local OpenAI-compatible stand-in, the committed manifest's empty gateway surface refuses every call before a request, gateway and judge surfaces kept apart, a cut-off stream is a failed fetch, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_gateway.py
+      - name: FTF-H027-P4c-B negative-test proof (the remaining product transports through the boundary -- secret reads on secrets, Argilla identity and review on review, MLflow on registry, the S3/MinIO preview on preview, the REST/trace and Postgres sources on source, every platform database engine on data pinned to its declared address; one routed-against-refused proof per surface against local stand-ins, typed content-free refusals with one refusal event and no request, secret-backend and platform-database start-up refusals, the total deadline kept through the boundary, a sweep guard over every raw transport in product code, fault-injected module copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_b.py
+      - name: FTF-H027-P4c-C negative-test proof (acquisition-stage reads under the project's security profile -- every GitHub and Hugging Face resolver and the digest resolver refused under zero_egress or air_gapped unless the host is declared on source, refused with no profile, an unknown one or a boundary that does not load, the boundary's profile as the floor, a standard profile unchanged, no redirect followed under a strict profile; typed content-free refusals with one refusal event and no request, the CRUD passing the project's profile, 403 at the routes, fault-injected module copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_c.py
       - name: FTF-H010-P1 negative-test proof (model import fields + import-validation jobs -- migration SQL + RLS/GRANT shape + fault injection, store on SQLite, route seams, mounted app, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h010_p1.py
       - name: FTF-H010-P2 negative-test proof (import-validation activity -- outcome tables, resolved-model echo match, terminal-transaction connection re-check, claim/fencing, route seams, 97 fault-injected module copies; no DB required)
@@ -769,6 +779,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0804_f1.py
       - name: FTF-0808-F1 negative-test proof (a verified termination between provision's lease acquire and its Job create -- the create fenced on the lease still active at the same record, scope and epoch, a lease released during the create caught at the read-back and its Job deleted, the real CLI terminate-verified in the window, RED without the fence, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0808_f1.py
+      - name: FTF-0808-F2 negative-test proof (provision's own unverified cleanup leaves the lease's reconciliation record RECONCILIATION_REQUIRED with the charge open and an alert, a CLEARED record is never rewritten and one distinct key org/<Job name>/<lease> carries the charge, the sweeper clears it under the authority guard, the unknown-scope scan runs for organizations whose contexts were read, each RED on its mutant, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0808_f2.py
       - name: FTF-0805 negative-test proof (provisioning security policies -- live-object validator decisions over a scripted kubectl, probes with positive controls, cleanup, CLI exit codes, 08 contract parity; the real-cluster half is the provisioning-security-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0805.py
       - name: FTF-0806 negative-test proof (compute estimation -- memory fit by FTF-0702's rule on a selected real inventory device, duration and cost ranges priced by the dated FTF-1301 rate with its id and effective date, missing/zero/expired/not-yet-effective rates BLOCKED, unknown model/throughput/budget/currency never zero or within, budget headroom exceeded and not clipped, estimates refused at the settlement boundary, the provider and worker entry wiring, 08 contract parity, injected faults RED)
@@ -827,7 +839,8 @@ jobs:
     # `[relay]` PR changes (under product_truth_check.SOURCE_ROOTS) is broken one
     # small way at a time (scripts/mutation_gate.py, operators M1-M10) and the PR's
     # own tests/tasks tests are re-run, then the unchanged task proofs that reference
-    # the mutated module; any mutant they all leave GREEN fails this job
+    # the mutated module; any mutant they all leave GREEN fails this job, and so does an
+    # unchanged proof that references a changed module and is red before any mutation
     # and is listed, so the relay sees every surviving mutant before L2 review
     # instead of one returned round at a time. Unit tests only for now: no
     # services, so only tests/tasks/test_*.py (all no-DB by convention) are used.
@@ -1695,8 +1708,9 @@ jobs:
     # forged-tag/alias refusal and tenant isolation against a live
     # `mlflow server` (SQLite backend, loopback only). MLflow is installed
     # only inside this job (the reused component itself, never a runtime
-    # dependency of the Factory); SQLAlchemy is held below 2.1 because
-    # mlflow 3.1.1 imports a symbol 2.1 removed.
+    # dependency of the Factory); SQLAlchemy is held below 2.1 to match the
+    # placement image's hash-locked set (infra/internal/mlflow). mlflow 3.18.0
+    # is the pin since FTF-R008-P1-F1 (3.1.1 served foreign artifacts).
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' mlflow-projection-integration ')
     runs-on: ubuntu-24.04
@@ -1706,7 +1720,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install the pinned MLflow server
-        run: pip install --quiet 'mlflow==3.1.1' 'sqlalchemy>=2.0,<2.1'
+        run: pip install --quiet 'mlflow==3.18.0' 'sqlalchemy>=2.0,<2.1'
       - name: Prove the real MLflow projection against a live server
         run: python3 tests/integration/test_mlflow_projection.py
 
@@ -1718,7 +1732,9 @@ jobs:
     # `mlflow server`, and 205 model versions page correctly. MLflow is
     # installed only inside this job into the uv environment (the reused
     # component, never a runtime dependency of the Factory); SQLAlchemy is
-    # held below 2.1 because mlflow 3.1.1 imports a symbol 2.1 removed.
+    # held below 2.1 to match the placement image's hash-locked set
+    # (infra/internal/mlflow). mlflow 3.18.0 is the pin since FTF-R008-P1-F1
+    # (3.1.1 served foreign artifacts).
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' mlflow-durable-outbox-integration ')
     runs-on: ubuntu-24.04
@@ -1746,7 +1762,7 @@ jobs:
       - name: Install Python dependencies (apps/api workspace member)
         run: uv sync --all-packages
       - name: Install the pinned MLflow server into the uv environment
-        run: uv pip install --quiet 'mlflow==3.1.1' 'sqlalchemy>=2.0,<2.1'
+        run: uv pip install --quiet 'mlflow==3.18.0' 'sqlalchemy>=2.0,<2.1'
       - name: Prove the durable outbox, drift and registry status against a live server and database
         run: MLFLOW_BIN="$PWD/.venv/bin/mlflow" .venv/bin/python tests/integration/test_mlflow_durable_outbox.py
 
@@ -2055,6 +2071,8 @@ jobs:
           echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5433/sovra_ftf0808p2" >> "$GITHUB_ENV"
       - name: Prove the FTF-0808-P2 reconciliation record and the verified-termination CLI (Postgres; simulated GPU inventory)
         run: uv run python3 tests/integration/test_ftf_0808_p2_reconciliation.py
+      - name: Prove FTF-0808-F2 provision's reconciliation record on the real store (Postgres; after the 0808-P2 proof on the same database -- the 0052 trigger, the distinct key's CHECK and row-level security as sovra_app)
+        run: uv run python3 tests/integration/test_ftf_0808_f2_records.py
       - name: Install kind
         run: |
           curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
@@ -2481,6 +2499,54 @@ jobs:
           bao version
       - name: Prove PostgreSQL source ingestion against PostgreSQL 16, SeaweedFS and OpenBao
         run: uv run python3 tests/integration/test_ftf_h012_p2_postgres_ingestion.py
+
+  dataset-rest-ingestion-integration:
+    # FTF-H012-P3: REST JSON / agent-trace source ingestion on real services -- a controlled, real
+    # paginated HTTP API started in-process (declared snapshot id, bearer credential, real 429s, a
+    # page dropped mid-body), the Factory's PostgreSQL 16 as sovra_app, SeaweedFS as dataset storage,
+    # a real OpenBao dev server, behind a real uvicorn server running the connection and ingestion
+    # routes: exact approved-field bytes over 1-part steps, a changed snapshot id refused, cut / 429 /
+    # 500 blocked then resumed exactly, refusals that store nothing, api and production-conversation
+    # exports, a declared private-boundary endpoint, isolation and no leak --
+    # tests/integration/test_ftf_h012_p3_rest_ingestion.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' dataset-rest-ingestion-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftfh012p3
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftfh012p3"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftfh012p3
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Prove REST / agent-trace source ingestion against a real HTTP API, PostgreSQL 16, SeaweedFS and OpenBao
+        run: uv run python3 tests/integration/test_ftf_h012_p3_rest_ingestion.py
 
   target-application-connection-integration:
     # FTF-04A01: real Postgres + real OpenBao TargetApplicationConnection
@@ -3015,6 +3081,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real GitHub accessible-repository listing evidence against the live database
         run: uv run python3 tests/integration/test_ftf_04a03_github_repository_listing.py
+      - name: FTF-H027-P4c-C -- the GitHub CRUD passes each project's own security profile (standard reaches the stand-in; zero_egress is refused before any request and audited) against the live database
+        run: uv run python3 tests/integration/test_ftf_h027_p4c_c_project_profile.py
 
   github-branch-ref-integration:
     # FTF-04A04: real Postgres GitHub branch listing/ref-resolution
@@ -4323,6 +4391,36 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Prove the real dataset report against the real read routers and PostgreSQL 16
         run: uv run python3 tests/integration/test_ftf_0520_ui_real_api.py
+
+  web-live-build-integration:
+    # FTF-H029-P0-F1 (LIVE-APP-UNSTYLED): the REAL production build of apps/web -- `next build` +
+    # `next start`, exactly as deployed -- driven in real Chromium, light and dark, on "/",
+    # dataset-report and dataset-review: body font and colours from apps/web/styles/tokens.css
+    # (imported by apps/web/pages/_app.tsx), primary and danger fills from the tokens and distinct
+    # from the secondary, the token focus ring (>= 2 px, >= 3:1), the pre-rendered <html lang>
+    # (apps/web/pages/_document.tsx), and "/" -> report (ar) -> review -> report staying Arabic.
+    # A stub API on 127.0.0.1 serves the FTF-0520 fixtures (no service container needed).
+    # Spec: apps/web/tests/live_build/styles.livebuild.ts (vitest.live-build.config.ts).
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' web-live-build-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - name: Install JS/TS dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Prove the styles, focus ring, dark mode and language on the real build
+        run: pnpm exec vitest run -c vitest.live-build.config.ts
 
   my-role-integration:
     # FTF-0520-P2a: GET .../projects/{project_id}/my-role (apps/api/app/auth/my_role_routes.py) on
@@ -5786,6 +5884,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the durable exclusive device lease against the live database
         run: uv run python3 tests/integration/test_ftf_0803_p2_device_leases.py
+      - name: FTF-H027-P4c-B -- the platform database engine and the Postgres trace source through the private boundary against the live database (pinned when declared, refused before any connection when not)
+        run: uv run python3 tests/integration/test_ftf_h027_p4c_b_database.py
 
   worker-heartbeat-integration:
     # FTF-0802: the heartbeat migration (compute_lease_heartbeats) on real Postgres -- upgrade,
@@ -6056,6 +6156,7 @@ jobs:
       - resumable-upload-ui-real-api-integration
       - dataset-quality-ui-real-api-integration
       - dataset-report-ui-real-api-integration
+      - web-live-build-integration
       - project-mandate-ui-real-api-integration
       - oidc-provider-integration
       - license-acceptance-workflow-integration
@@ -6072,6 +6173,7 @@ jobs:
       - dataset-source-connection-integration
       - dataset-source-ingestion-integration
       - dataset-postgres-ingestion-integration
+      - dataset-rest-ingestion-integration
       - argilla-identity-scope-integration
       - argilla-real-server-integration
       - argilla-review-export-integration

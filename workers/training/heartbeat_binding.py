@@ -16,7 +16,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Mapping
 
-from sqlalchemy import create_engine
+from packages.security.boundary_database import create_platform_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
@@ -93,7 +93,7 @@ class SqlHeartbeatStore:
             settings = HeartbeatSettings.from_environment(env)
         except LeaseHeartbeatError as refused:
             raise ValueError(refused.code) from None
-        engine = create_engine(url, connect_args=STORE_CONNECT_ARGS)
+        engine = create_platform_engine(url, connect_args=STORE_CONNECT_ARGS)
         install_tenant_pool_reset_guard(engine)
         return cls(
             sessionmaker(bind=engine),
@@ -177,7 +177,7 @@ class SqlTrainerFacts:
             settings = HeartbeatSettings.from_environment(env)
         except LeaseHeartbeatError as refused:
             raise ValueError(refused.code) from None
-        engine = create_engine(url, connect_args=STORE_CONNECT_ARGS)
+        engine = create_platform_engine(url, connect_args=STORE_CONNECT_ARGS)
         install_tenant_pool_reset_guard(engine)
         return cls(
             sessionmaker(bind=engine), organization_id, settings=settings, request_id=request_id
