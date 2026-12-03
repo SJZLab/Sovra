@@ -1574,7 +1574,7 @@ test("FTF-UX07 sweep: an access refusal shows the shared access text on every jo
   expect(red, `no shared access text on: ${red.join(", ")}`).toEqual([]);
 }, 1_200_000);
 
-test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the visited screen's live regions, none stale", async () => {
+test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the visited screen's live regions, none stale and none duplicated", async () => {
   const context = await newContext({ viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   ux07.mode = "fast";
@@ -1589,9 +1589,14 @@ test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the 
     await page.goto(sweepUrl(journey.slug, "en"), { waitUntil: "networkidle" });
     fresh[journey.slug] = (await regions()).sort();
   }
-  // Client-side: from one journey to the next through the app's own links.
+  // Client-side: from one journey to the next through the app's own links, then back again in
+  // reverse, so every journey is also re-entered after it was left: a region the previous journey
+  // left behind is stale, and a second copy on returning is a duplicate. Both are RED.
   await page.goto(`${base}/`, { waitUntil: "networkidle" });
-  for (const journey of JOURNEYS) {
+  for (const [leg, journey] of [
+    ...JOURNEYS.map((j) => ["forward", j] as const),
+    ...[...JOURNEYS].reverse().map((j) => ["return", j] as const),
+  ]) {
     await page.evaluate(
       (href) => {
         // Next's router, as the app's own links use it.
@@ -1604,10 +1609,14 @@ test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the 
     await page.waitForURL((u) => u.pathname === `/${journey.slug}`, { timeout: 10_000 });
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(150);
-    expect((await regions()).sort(), journey.slug).toEqual(fresh[journey.slug]);
+    const now = (await regions()).sort();
+    expect(new Set(now).size, `${leg} ${journey.slug}: duplicated ${now.join(",")}`).toBe(
+      now.length,
+    );
+    expect(now, `${leg} ${journey.slug}: stale or missing`).toEqual(fresh[journey.slug]);
   }
   await context.close();
-}, 300_000);
+}, 600_000);
 
 test("FTF-UX07 PR B1 04A22 real build: mandate Save and Refresh enforcement stay focused and busy while running, then hand focus to their outcome (en and ar)", async () => {
   const active = (page: Page) =>
