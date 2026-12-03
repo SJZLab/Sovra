@@ -963,6 +963,28 @@ def part_b() -> None:
             f"({type(got).__name__}, {took:.2f} s)",
             type(got) is pb.BoundaryDeadlineError and took < 2.0,
         )
+    # A stand-in response with no read1 (its body in memory) is read with read.
+    class _NoRead1:
+        length = 5
+
+        def __init__(self) -> None:
+            self._left = b"hello"
+
+        def read(self, amt: int | None = None) -> bytes:
+            out, self._left = self._left[: amt or None], self._left[amt or len(self._left) :]
+            self.length -= len(out)
+            return out
+
+    plain_stream = object.__new__(pb.BoundaryStream)
+    plain_stream._response = _NoRead1()  # type: ignore[assignment]
+    plain_stream._meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=60.0))
+    no_read1 = outcome(plain_stream.read)
+    plain_stream._meter.stop()
+    check(
+        cid,
+        f"a stand-in response without read1 is read with read ({no_read1!r})",
+        no_read1 == b"hello",
+    )
     # A boundary stream read broken after the watchdog fired is a deadline; before, a failure.
     stream_kinds = []
     for expire in (True, False):
