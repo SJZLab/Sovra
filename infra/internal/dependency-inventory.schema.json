@@ -132,6 +132,12 @@
           "enum": ["organisation", "placement"],
           "description": "Who owns replication and failover. A provided store is the organisation's (Control-plane ruling D3); the placement makes no HA claim for it."
         },
+        "listens": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[a-z][a-z0-9-]{1,62}$"},
+          "additionalProperties": {"type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+          "description": "FTF-R008-P1-F1: for each long-running compose service of this entry, every TCP port it listens on beyond its own loopback, exactly. The live placement test reads them inside each container's network namespace and compares; the host must reach none of them but a front door's own port on `edge`."
+        },
         "factory_reachable": {
           "type": "boolean",
           "description": "For a component the Factory calls: whether the Factory's own client can authenticate to it as deployed here. False is stated, never hidden."
