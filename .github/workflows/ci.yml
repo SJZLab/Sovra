@@ -3624,6 +3624,18 @@ jobs:
           echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
       - name: Prove the serving record, the controller entry and the real engine exit on live Postgres (FTF-1003-P2)
         run: uv run --no-sync python3 tests/integration/test_ftf_1003_p2_serving.py
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend; FTF-1003-P2-F1)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Prove the serving endpoint key resolved from live OpenBao on the live path (FTF-1003-P2-F1)
+        run: uv run --no-sync python3 tests/integration/test_ftf_1003_p2f1_openbao_key.py
 
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live
