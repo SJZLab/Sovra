@@ -260,6 +260,26 @@ def training_suite() -> None:
     )
     check("the preflight scratch directory is removed", not (job / "preflight").exists())
 
+    # FTF-0710-P1: the real child's peak memory. On this CPU run it is the process's peak
+    # resident set, carried into the receipt exactly as the child reported it; the model was
+    # loaded, so it is at least the base model's weight bytes.
+    memory = receipt.preflight_memory
+    weights = sum(
+        f.stat().st_size
+        for f in Path(json.loads(compiled.config_path.read_text())["base_model"]).glob(
+            "*.safetensors"
+        )
+    )
+    check(
+        f"FTF-0710-P1: the receipt carries the real child's CPU peak resident set "
+        f"({memory}, weights {weights} bytes)",
+        memory.device == "cpu"
+        and len(memory.peak_bytes) == 1
+        and report["memory"] == {"device": "cpu", "peak_bytes": list(memory.peak_bytes)}
+        and weights > 0
+        and memory.peak_bytes[0] >= weights,
+    )
+
     # Real updates: both LoRA factors moved from their initialisation.
     final = load_file(job / "output" / "adapter_model.safetensors")
     early = load_file(job / "output" / "checkpoint-4" / "adapter_model.safetensors")
