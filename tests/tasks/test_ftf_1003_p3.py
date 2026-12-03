@@ -473,6 +473,13 @@ def front_allow_list_and_bounds() -> None:
         )
         status, payload = call(port, "POST", "/v1/chat/completions", chat(pad="x" * 70000))
         check(f"front: an oversized body -> 413 ({status})", status == 413)
+        # the bound is inclusive: a body of exactly the bound (65536 bytes) is relayed
+        exact = chat(pad="x" * (65536 - len(json.dumps(chat(pad="")))))
+        status, payload = call(port, "POST", "/v1/chat/completions", exact)
+        check(
+            f"front: a body of exactly the bound is relayed ({len(json.dumps(exact))} bytes, {status})",
+            len(json.dumps(exact)) == 65536 and status == 200,
+        )
         answer = raw(
             port,
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
