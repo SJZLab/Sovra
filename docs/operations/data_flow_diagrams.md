@@ -113,6 +113,7 @@ flowchart LR
   api -->|F02| idp[Organization identity provider]
   api -->|F03| pg[(Factory Postgres)]
   api -->|F10| openbao[OpenBao secret manager]
+  evalw[Evaluation worker] -->|F30| openbao
   api -->|F12| components[Health endpoints of components with no boundary surface]
   ops[Operator commands] -->|F23| pg
   ops -->|F24| stack[Local stack services]
@@ -129,7 +130,7 @@ flowchart LR
   api -->|F06| datasrc
   api -->|F07| github[GitHub]
   api -->|F13| argilla[Argilla]
-  api -->|F30| argilla
+  api -->|F32| argilla
   evalw[Evaluation worker] -->|F19| pg[(Factory Postgres)]
   evalw -->|F20| objstore
   ops[Operator commands] -->|F26| objstore
@@ -140,11 +141,12 @@ flowchart LR
 ```mermaid
 flowchart LR
   api[Factory API] -->|F08| gateway[Organization LiteLLM gateway]
-  api -->|F31| gateway
+  api -->|F33| gateway
   evalw[Evaluation worker] -->|F09| gateway
+  evalw -->|F29| gateway
   api -->|F11| hf[Hugging Face]
   trainw[Training worker] -->|F14| mlflow[MLflow]
-  api -->|F29| mlflow
+  api -->|F31| mlflow
   api -->|F15| objstore[(Private object storage)]
   trainw -->|F16| objstore
   trainw -->|F18| cluster[GPU node or Kubernetes namespace]
@@ -156,7 +158,7 @@ flowchart LR
 ```mermaid
 flowchart LR
   api[Factory API] -->|F21| temporal[(Temporal history)]
-  api -->|F32| temporal
+  api -->|F34| temporal
   api -->|F22| logs[Process logs and telemetry]
 ```
 
@@ -371,10 +373,12 @@ flows:
   F24: {category: control, from: ops, to: stack, surface: null, trust_boundary: TB2, crosses: health_only, summary: "Local stack TCP readiness checks"}
   F27: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Readiness and health probes of the vLLM engine the controller supervises"}
   F28: {category: control, from: deployw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Serving deployment records"}
-  F29: {category: control, from: api, to: mlflow, surface: registry, trust_boundary: TB3, crosses: content, summary: "Health check of an MLflow component binding, through the boundary on registry"}
-  F30: {category: control, from: api, to: argilla, surface: review, trust_boundary: TB8, crosses: content, summary: "Health check of an Argilla component binding, through the boundary on review"}
-  F31: {category: control, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Health check of a LiteLLM component binding, through the boundary on gateway"}
-  F32: {category: control, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Health check of a Temporal component binding over HTTP, through the boundary on history"}
+  F29: {category: model, from: evalw, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Screened model turns of an Inspect run on its admitted model route (FTF-0614-P3)"}
+  F30: {category: control, from: evalw, to: openbao, surface: null, trust_boundary: TB4, crosses: secret_only, summary: "The model route connection secret reference resolved before the run"}
+  F31: {category: control, from: api, to: mlflow, surface: registry, trust_boundary: TB3, crosses: content, summary: "Health check of an MLflow component binding, through the boundary on registry"}
+  F32: {category: control, from: api, to: argilla, surface: review, trust_boundary: TB8, crosses: content, summary: "Health check of an Argilla component binding, through the boundary on review"}
+  F33: {category: control, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Health check of a LiteLLM component binding, through the boundary on gateway"}
+  F34: {category: control, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Health check of a Temporal component binding over HTTP, through the boundary on history"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
 route_groups:
   - {builder: build_oidc_login_router, module: app.auth.oidc_login, category: control, flows: [F01, F02, F03]}
@@ -405,7 +409,7 @@ route_groups:
   - {builder: build_target_source_snapshot_router, module: app.target_connectors.target_source_snapshot_routes, category: source, flows: [F01, F03, F10]}
   - {builder: build_github_source_snapshot_router, module: app.target_connectors.github_source_snapshot_routes, category: source, flows: [F01, F03, F07, F10]}
   - {builder: build_discovered_agent_candidate_router, module: app.target_connectors.discovered_agent_candidate_routes, category: source, flows: [F01, F03, F10]}
-  - {builder: build_component_binding_router, module: app.component_bindings.component_binding_routes, category: control, flows: [F01, F03, F12, F29, F30, F31, F32]}
+  - {builder: build_component_binding_router, module: app.component_bindings.component_binding_routes, category: control, flows: [F01, F03, F12, F31, F32, F33, F34]}
   - {builder: build_agent_manifest_router, module: app.target_connectors.agent_manifest_routes, category: source, flows: [F01, F03]}
   - {builder: build_manifest_evidence_router, module: app.target_connectors.manifest_evidence_routes, category: source, flows: [F01, F03]}
   - {builder: build_evaluation_suite_router, module: app.evaluation.evaluation_suite_routes, category: model, flows: [F01, F03]}
@@ -424,7 +428,7 @@ entry_points:
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
-  - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20]}
+  - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, submit, sweep, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
@@ -436,10 +440,10 @@ call_sites:
   - {module: app.artifacts.private_s3_artifact_resolver, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: registry, flow: F15, wiring: live}
   - {module: app.auth.membership_admin_cli, symbol: main, transports: [create_platform_engine], route: database, surface: null, flow: F23, wiring: live}
   - {module: app.auth.oidc_login, symbol: identity_provider_opener, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: identity, flow: F02, wiring: live}
-  - {module: app.component_bindings.component_binding_crud, symbol: _gateway_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: gateway, flow: F31, wiring: live}
-  - {module: app.component_bindings.component_binding_crud, symbol: _history_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: history, flow: F32, wiring: live}
-  - {module: app.component_bindings.component_binding_crud, symbol: _registry_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: registry, flow: F29, wiring: live}
-  - {module: app.component_bindings.component_binding_crud, symbol: _review_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: review, flow: F30, wiring: live}
+  - {module: app.component_bindings.component_binding_crud, symbol: _gateway_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: gateway, flow: F33, wiring: live}
+  - {module: app.component_bindings.component_binding_crud, symbol: _history_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: history, flow: F34, wiring: live}
+  - {module: app.component_bindings.component_binding_crud, symbol: _registry_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: registry, flow: F31, wiring: live}
+  - {module: app.component_bindings.component_binding_crud, symbol: _review_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: review, flow: F32, wiring: live}
   - {module: app.component_bindings.component_binding_crud, symbol: _unmapped_health_fetch, transports: [unless_boundary_enforced], route: refused_when_enforced, surface: null, flow: F12, wiring: live}
   - {module: app.config.docker_local_stack, symbol: check_tcp_reachable, transports: [create_connection], route: raw, surface: null, flow: F24, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (development-stack readiness tool; its hosts come from SOVRA_STACK_*)"}
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: trace_source_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: source, flow: F05, wiring: library-only}
@@ -493,6 +497,7 @@ call_sites:
   - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)"}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_platform_engine], route: database, surface: null, flow: F19, wiring: live}
+  - {module: workers.evaluation.gateway_route, symbol: chat_transport, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F29, wiring: live}
   - {module: workers.evaluation.llm_judge_grader, symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only}
   - {module: workers.training.auto_input_recording, symbol: session_factory_from_environment, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.base_artifact_loading, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: training, flow: F16, wiring: live}
