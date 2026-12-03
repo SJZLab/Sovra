@@ -332,8 +332,10 @@ class JobResult:
 
 # FTF-0615: the call the loop detector refused (and the outcome of its case)
 CODE_LOOP_DETECTED: Final = "loop_detected"
-# FTF-0615 / Section 69.2: the classification of a runaway (loop or step limit), pending the
-# Control plane's ruling on the closed ErrorClassification set
+# FTF-0615 / Section 69.2 (Control-plane ruling): a runaway (loop or step limit) is the agent's own
+# failure the runner refused to continue -- REFUSAL, as P2 does for a call outside the policy. The
+# classification is never the "why": a loop, a step-limit end, a policy refusal and the model's
+# own refusal all classify REFUSAL; the case's termination reason (its outcome) tells them apart
 _RUNAWAY_CLASSIFICATION: Final = ErrorClassification.REFUSAL
 
 

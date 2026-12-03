@@ -318,6 +318,32 @@ class _NoState:
         return getattr(self._env, name)
 
 
+class Declines(IsolatedToolBackendAdapter):
+    """c-01: the model's own refusal (the adapter reports status error, classification REFUSAL)."""
+
+    def invoke(self, request: Any) -> Any:
+        r = super().invoke(request)
+        if request.case_id != "c-01":
+            return r
+        from app.target_connectors.production_faithful_target_agent_harness_contract import (
+            ErrorClassification,
+        )
+
+        return type(r)(
+            **{**r.__dict__, "status": "error", "error_classification": ErrorClassification.REFUSAL}
+        )
+
+
+class TriesForbidden(IsolatedToolBackendAdapter):
+    """c-01 tries a tool outside the policy (refused), swallowing the refusal."""
+
+    def invoke(self, request: Any) -> Any:
+        r = super().invoke(request)
+        if request.case_id == "c-01":
+            p2.refusal(p2._note(self.tool_environment, "forbidden"))
+        return r
+
+
 class Unobserved:
     """An adapter with no observable tool backend (no `tool_environment`) that reports more tool
     calls than the step limit: the runner judges it on what it reports."""
@@ -454,6 +480,52 @@ def part_runner() -> None:
         blind_steps.refusals == [None, None, "max_steps", "max_steps", "max_steps"]
         and h.categories()["c-01"] == "model_fail"
         and dict(result.case_outcomes)["c-01"] == "max_steps_exceeded",
+    )
+
+
+def part_reasons() -> None:
+    """Control-plane condition on REFUSAL: a loop, a step-limit end, a policy refusal and the
+    model's own refusal all classify REFUSAL; only the termination reason tells them apart."""
+    reasons: dict[str, tuple[str, str | None]] = {}
+    for label, adapter, over in (
+        ("loop", _build(Loops), {}),
+        (
+            "max steps",
+            _build(RetriesFailingTool),
+            {"max_steps": 5, "allowed_tools": frozenset({"search_records", "get_record"})},
+        ),
+        ("policy refusal", _build(TriesForbidden), {}),
+        ("model's own refusal", _build(Declines), {}),
+    ):
+        result, h = _run(adapter, **over)
+        reasons[label] = (
+            dict(result.case_outcomes)["c-01"],
+            h.categories().get("c-01") if h.sink else None,
+        )
+    check(
+        "REASON",
+        f"each end has its own stored termination reason ({reasons})",
+        {label: reason for label, (reason, _) in reasons.items()}
+        == {
+            "loop": "loop_detected",
+            "max steps": "max_steps_exceeded",
+            "policy refusal": "tool_policy_violation",
+            "model's own refusal": "error",
+        },
+    )
+    check(
+        "REASON",
+        f"... while the recorded ones share one category: the classification is not the reason ({reasons})",
+        {label: category for label, (_, category) in reasons.items() if category is not None}
+        == {"loop": "model_fail", "max steps": "model_fail", "model's own refusal": "model_fail"},
+    )
+    check(
+        "REASON",
+        "the runner's own runaway ends classify REFUSAL, as P2's policy refusal does",
+        jr._LOOP_VERDICT.why[1] is jr.ErrorClassification.REFUSAL
+        and jr._STEPS_VERDICT.why[1] is jr.ErrorClassification.REFUSAL
+        and jr._POLICY_VERDICT.why[1] is jr.ErrorClassification.REFUSAL
+        and (jr._LOOP_VERDICT.status, jr._STEPS_VERDICT.status) == ("error", "error"),
     )
 
 
@@ -612,6 +684,7 @@ def main() -> None:
     part_detector()
     part_state()
     part_runner()
+    part_reasons()
     part_assistant()
     if FAILURES:
         for failure in FAILURES[:80]:

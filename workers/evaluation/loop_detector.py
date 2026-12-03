@@ -22,6 +22,12 @@ Tool repetition, per case:
 A backend that cannot report its state (`state_unobservable`) is never assumed unchanged: tool
 repetition does not block there (no false block), max steps still bounds the case, and the case
 records that tool loop detection was not active.
+
+A loop and a step-limit end are a scored failure (`model_fail`, Section 69.2) classified
+`REFUSAL`, like a call refused for the policy and like the model's own refusal. The case's
+termination reason (`loop_detected`, `max_steps_exceeded`, `tool_policy_violation`, ...) is the
+only source of truth for why it ended: no rate of "model refusals" may be computed from the
+classification alone.
 """
 
 from __future__ import annotations
