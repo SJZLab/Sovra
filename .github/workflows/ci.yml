@@ -3582,6 +3582,34 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p2.py
       - name: Prove the Axolotl supervisor with a real CPU training run
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p2_real_run.py
+      - name: Prove the in-trainer preflight, resume and simulated-GPU clauses (FTF-R003-P3)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p3.py
+      - name: Prove real CPU training (tensors, gradients, artifact, full-state resume) (FTF-R003-P3)
+        run: uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py
+
+  axolotl-network-denied-training-integration:
+    # FTF-R003-P3: the same real supervised Axolotl CPU run with every trainer child inside a
+    # network namespace that has only loopback (`unshare -rn`). Its own job: the AppArmor sysctl
+    # that allows an unprivileged user namespace on ubuntu-24.04 is set here and nowhere else.
+    # `--require-network-denied` makes a host that still refuses the namespace FAIL (exit 1),
+    # never a skip.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' axolotl-network-denied-training-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies with the axolotl extra
+        run: uv sync --all-packages --frozen --extra axolotl
+      - name: Allow an unprivileged network namespace (this job only)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Prove real CPU training with no network (FTF-R003-P3)
+        run: uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py --network-denied --require-network-denied
 
   vllm-serving-adapter-integration:
     # FTF-1003-P1: the serving configuration compiler against the INSTALLED pinned vLLM release
@@ -6190,6 +6218,7 @@ jobs:
       - agent-manifest-integration
       - manifest-evidence-integration
       - axolotl-training-adapter-integration
+      - axolotl-network-denied-training-integration
       - vllm-serving-adapter-integration
       - base-artifact-loading-integration
       - base-model-revision-digest-resolver-integration
