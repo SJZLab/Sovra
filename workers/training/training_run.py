@@ -11,6 +11,10 @@ job with a typed reason (Control-plane ruling 5):
      and it never touches a GPU. The environment result is still recorded on the run;
   2. `prepare_training_job` (FTF-0706 `load_base_artifact`, then FTF-0707 `validate_chat_template`
      before any data is mounted, then every training conversation through the one renderer);
+  2a. for a QLoRA job, `qlora_eligibility_of` (FTF-0709-P1): the qualified GPUs, the compute dtype,
+     the verified base artifact's facts and FTF-0702's memory rule must allow a 4-bit NF4 run, or
+     the job stops with a typed `qlora_*` code before anything is compiled or launched (the
+     in-trainer probe that the weights really are 4-bit is the supervisor's preflight);
   3. `compile_axolotl_inputs` (FTF-R003-P1): a held-out split (`final_qualification`, ...) is
      refused there before any of its conversations is read (Law 12);
   4. `supervise_axolotl_run` (FTF-R003-P2): the pinned release, launched and supervised.
@@ -63,6 +67,11 @@ from workers.training.nvidia_environment_validation import (
     SupportedNvidiaProfile,
     validate_nvidia_environment,
 )
+from workers.training.qlora_eligibility import (
+    QloraEligibility,
+    QloraIneligible,
+    qlora_eligibility_of,
+)
 from workers.training.training_config_schema import ResolvedTrainingConfig
 from workers.training.training_job_preparation import prepare_training_job
 
@@ -96,6 +105,8 @@ class TrainingRun:
     environment_status: str
     environment_code: str
     receipt: EngineRunReceipt
+    # FTF-0709-P1: the facts a QLoRA launch was allowed on (None for a LoRA job)
+    qlora: QloraEligibility | None = None
 
 
 def _train_conversations(splits: Sequence[DatasetSplit]) -> Iterable[TrainingConversation]:
@@ -171,6 +182,18 @@ def run_training_job(
                 raise TrainingRunError(
                     "cpu_proof_not_eligible", "base_model_too_large_for_cpu_proof"
                 )
+        qlora: QloraEligibility | None = None
+        if config.method == "qlora":
+            # Only a GPU job reaches here (the CPU proof refuses QLoRA above), so `probed` is the
+            # SUPPORTED profile whose qualified GPUs the supervisor will launch on.
+            if not isinstance(probed, SupportedNvidiaProfile):
+                raise TrainingRunError(
+                    "gpu_unavailable", "no_supported_nvidia_profile", state="blocked"
+                )
+            try:
+                qlora = qlora_eligibility_of(config.doc, prepared.base, probed)
+            except QloraIneligible as refused:
+                raise TrainingRunError(refused.code, refused.reason, state=refused.state) from None
         compiled = compile_axolotl_inputs(
             config,
             job_directory=prepared.job_directory,
@@ -197,4 +220,5 @@ def run_training_job(
         environment_status="SUPPORTED" if supported else "BLOCKED",
         environment_code=environment_code,
         receipt=receipt,
+        qlora=qlora,
     )

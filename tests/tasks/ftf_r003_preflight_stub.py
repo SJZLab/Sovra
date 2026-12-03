@@ -30,6 +30,23 @@ def report(config_path: str) -> dict[str, Any]:
         batch["labels"].append(row["labels"] + [-100] * pad)
         batch["attention_mask"].append([1] * len(row["input_ids"]) + [0] * pad)
     layer = "base_model.model.model.layers.0.self_attn"
+    # FTF-0709-P1: the adapted module's base layer as a correct trainer loads it -- a plain Linear
+    # for LoRA, and for a 4-bit config the bitsandbytes NF4 layer on the GPU (a SIMULATED GPU: no
+    # real device is involved; the real-GPU answer is owed, docs/certifications/gpu-owed.md).
+    if config.get("load_in_4bit") is True:
+        base = {
+            "base_class": "bitsandbytes.nn.modules.Linear4bit",
+            "quant_type": "nf4",
+            "compute_dtype": "torch.bfloat16" if config.get("bf16") else "torch.float16",
+            "weight_device": "cuda",
+        }
+    else:
+        base = {
+            "base_class": "torch.nn.modules.linear.Linear",
+            "quant_type": None,
+            "compute_dtype": None,
+            "weight_device": "cpu",
+        }
     return {
         "train_rows": [[row["input_ids"], row["labels"]] for row in rows],
         "batch": batch,
@@ -39,6 +56,7 @@ def report(config_path: str) -> dict[str, Any]:
             f"{layer}.q_proj.lora_A.default.weight": {"requires_grad": True, "grad_norm": 0.0},
             f"{layer}.q_proj.lora_B.default.weight": {"requires_grad": True, "grad_norm": 0.5},
         },
+        "quantization": {f"{layer}.q_proj": base},
     }
 
 
