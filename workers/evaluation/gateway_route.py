@@ -24,6 +24,17 @@ A DNS answer that differs from the address pinned here is refused by the guard a
 the run fails closed (disclosed: a round-robin gateway can be refused).
 
 Errors carry a stable code only; no host, URL or key reaches a message or a repr.
+
+FTF-0614-P3-F1 (Control-plane ruling on BLOCKING 1: derive, do not compare-and-trust). The route
+belongs to the run's pinned target, never to the caller: `target_model_route` reads it from the
+target's own records, tenant-scoped, before any secret or DNS is touched --
+
+* a baseline catalog entry: its `litellm_connection_id` and `public_model_name`;
+* a model version: its `external_provider_model_ref` and the `litellm_connection_id` of the
+  import job whose result it is (only an external-endpoint import records a connection).
+
+A target with no route recorded is refused (`target_route_not_recorded`), never defaulted; a
+target that is not the organization's (or not in the run's project) is `target_not_found`.
 """
 
 from __future__ import annotations
@@ -44,10 +55,15 @@ from packages.litellm_client.secret_manager_integration import (
 )
 from packages.security.outbound_guard import OutboundGuardError, resolve_and_validate
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
 from app.db.tenant_context import TenantContext
 from app.litellm.connection_crud import ConnectionNotFoundError, get_connection
+from app.litellm.model_catalog_mapping_store import ModelCatalogEntryRecord
+from app.model_versions.model_import_schema import ModelImportJob
+from app.model_versions.model_version_schema import ModelVersion
 from workers.evaluation.adapters.inspect_adapter.runtime_bridge import AdmittedRoute
 
 __all__ = [
@@ -55,6 +71,8 @@ __all__ = [
     "CODE_GATEWAY_NOT_FOUND",
     "CODE_GATEWAY_ROUTE_INVALID",
     "CODE_GATEWAY_UNRESOLVED",
+    "CODE_TARGET_NOT_FOUND",
+    "CODE_TARGET_ROUTE_NOT_RECORDED",
     "DEFAULT_ROUTE_POLICY",
     "GatewayCallError",
     "GatewayRoute",
@@ -62,12 +80,16 @@ __all__ = [
     "GatewayRouteBlocked",
     "openbao_credential_resolver",
     "resolve_gateway_route",
+    "TargetRoute",
+    "target_model_route",
 ]
 
 CODE_GATEWAY_KEY_NOT_CONFIGURED: Final = "gateway_key_not_configured"
 CODE_GATEWAY_NOT_FOUND: Final = "gateway_connection_not_found"
 CODE_GATEWAY_ROUTE_INVALID: Final = "gateway_route_invalid"
 CODE_GATEWAY_UNRESOLVED: Final = "gateway_unresolved"
+CODE_TARGET_NOT_FOUND: Final = "target_not_found"
+CODE_TARGET_ROUTE_NOT_RECORDED: Final = "target_route_not_recorded"
 # A LiteLLM model alias: what the gateway routes, never a URL or a path.
 _ALIAS: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 # https only, no private range, no redirects (FTF-0201's own default). An organization's
@@ -199,6 +221,77 @@ def resolve_gateway_route(
         credential=credential,
         policy=policy,
     )
+
+
+@dataclass(frozen=True)
+class TargetRoute:
+    """The model route the run's target itself records: one gateway connection and one alias."""
+
+    connection_id: uuid.UUID
+    alias: str
+
+
+def target_model_route(
+    session: Session,
+    context: TenantContext,
+    *,
+    project_id: uuid.UUID,
+    model_version_id: uuid.UUID | None,
+    baseline_catalog_entry_id: uuid.UUID | None,
+) -> TargetRoute:
+    """The route recorded by the run's one pinned target (see the module docstring), or
+    `GatewayRouteBlocked`. Every read is scoped to the organization (and a model version also to
+    the run's project), so another tenant's row is never seen."""
+    org = context.organization_id
+    if model_version_id is None:
+        entry = (
+            execute_tenant_scoped(
+                session,
+                org,
+                select(ModelCatalogEntryRecord).where(
+                    ModelCatalogEntryRecord.organization_id == org,
+                    ModelCatalogEntryRecord.id == baseline_catalog_entry_id,
+                ),
+            )
+            .scalars()
+            .one_or_none()
+        )
+        if entry is None:
+            raise GatewayRouteBlocked(CODE_TARGET_NOT_FOUND)
+        return TargetRoute(entry.litellm_connection_id, entry.public_model_name)
+    version = (
+        execute_tenant_scoped(
+            session,
+            org,
+            select(ModelVersion).where(
+                ModelVersion.organization_id == org,
+                ModelVersion.project_id == project_id,
+                ModelVersion.id == model_version_id,
+            ),
+        )
+        .scalars()
+        .one_or_none()
+    )
+    if version is None:
+        raise GatewayRouteBlocked(CODE_TARGET_NOT_FOUND)
+    # the connection of the import whose result this version is: one external-endpoint import
+    # records exactly one; a version with none (or with disagreeing records) has no route
+    connections = set(
+        execute_tenant_scoped(
+            session,
+            org,
+            select(ModelImportJob.litellm_connection_id).where(
+                ModelImportJob.organization_id == org,
+                ModelImportJob.project_id == project_id,
+                ModelImportJob.result_model_version_id == version.id,
+            ),
+        ).scalars()
+    )
+    alias = version.external_provider_model_ref
+    if alias is None or len(connections) != 1 or None in connections:
+        raise GatewayRouteBlocked(CODE_TARGET_ROUTE_NOT_RECORDED)
+    (connection_id,) = connections
+    return TargetRoute(connection_id, alias)
 
 
 def chat_transport(

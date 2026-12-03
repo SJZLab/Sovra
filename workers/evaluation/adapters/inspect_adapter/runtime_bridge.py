@@ -155,6 +155,10 @@ CODE_ADAPTER_MISMATCH = "adapter_case_mismatch"
 CODE_HOOK_UNBINDABLE = "bridge_hook_unbindable"
 CODE_ADAPTER_CONTRACT = "adapter_contract_violation"
 CODE_ROUTE_NOT_ADMITTED = "model_route_not_admitted"
+# FTF-0614-P3-F1: a model request failed in the transport without a stable code of its own
+CODE_MODEL_TRANSPORT_FAILED = "model_transport_failed"
+# FTF-0614-P3-F1: request keys never sent on a gateway route (LiteLLM routes on them)
+_GATEWAY_STEERING_KEYS = frozenset({"metadata"})
 CODE_COMPONENT_LOCK_MISMATCH = component_lock.CODE_COMPONENT_LOCK_MISMATCH
 STATUS_DEADLINE_EXCEEDED = "deadline_exceeded"
 STATUS_OUTCOME_MISMATCH = "outcome_mismatch"
@@ -276,12 +280,16 @@ class BridgeHook:
     transport: Callable[[AdmittedRoute, dict[str, object]], object] | None = field(
         default=None, repr=False
     )
+    # FTF-0614-P3-F1: told the code of every failed or refused model request, on the thread that
+    # made it (the runner attributes it to that thread's case); set by the runner, never the adapter
+    on_model_failure: Callable[[str], None] | None = field(default=None, repr=False)
     requests_screened: int = 0
     requests_denied: int = 0
     attempts_captured: int = 0
     responses_filtered: int = 0
     parity_checks: int = 0
     _evidence: list[AttemptEvidence] = field(default_factory=list)
+    _model_failures: list[str] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def screen_request(self, body: object) -> None:
@@ -345,11 +353,31 @@ class BridgeHook:
         with self._lock:
             return tuple(self._evidence)
 
+    def model_failures(self) -> tuple[str, ...]:
+        """The code of every model request of the run that failed or was refused (Law 17)."""
+        with self._lock:
+            return tuple(self._model_failures)
+
     def model_request(self, body: Mapping[str, object]) -> FilterOutcome:
         """FTF-0614-P3: the only way a bridged adapter reaches its model. The request is screened
         (P2) first; only then, and only for the duration of `transport`, does the run's guard
         admit one DNS lookup of the route's host and one connection to the address resolved
-        before the run. The response's attempted calls are captured and filtered (P2)."""
+        before the run. The response's attempted calls are captured and filtered (P2).
+        P3-F1: a request that fails or is refused, at any step, is counted with its code before
+        the error reaches the adapter -- an adapter that catches it cannot make the run pass."""
+        try:
+            return self._model_request(body)
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if type(code) is not str or not code:
+                code = CODE_MODEL_TRANSPORT_FAILED
+            with self._lock:
+                self._model_failures.append(code)
+            if self.on_model_failure is not None:
+                self.on_model_failure(code)
+            raise
+
+    def _model_request(self, body: Mapping[str, object]) -> FilterOutcome:
         route, transport = self.route, self.transport
         if route is None or transport is None:
             raise BridgeError(CODE_ROUTE_NOT_ADMITTED)
@@ -358,6 +386,11 @@ class BridgeHook:
         if getattr(_IN_FLIGHT, "request", None) is not None:
             raise BridgeError(CODE_ROUTE_NOT_ADMITTED, "nested model request")
         request = dict(body)
+        steering = sorted(_GATEWAY_STEERING_KEYS.intersection(request))
+        if steering:
+            with self._lock:
+                self.requests_denied += 1
+            raise BridgeError(CODE_PROVIDER_DENIED, ",".join(steering))
         self.screen_request(request)
         _IN_FLIGHT.request = _InFlight(route)
         try:

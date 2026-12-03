@@ -61,6 +61,7 @@ from app.litellm.connection_crud import ConnectionNotFoundError  # noqa: E402
 CID = "FTF-0614-P3"
 ORG = uuid.UUID("aaaaaaaa-0000-4000-8000-00000000a001")  # the P2 harness organization
 CONN = uuid.UUID("00000000-0000-4000-8000-0000000000c1")
+OTHER = uuid.UUID("00000000-0000-4000-8000-0000000000c2")
 FAILURES: list[str] = []
 CHECKS = [0]
 STAND_IN = ROOT / "tests" / "support" / "openai_compatible_stand_in.py"
@@ -1112,6 +1113,9 @@ def part_e() -> None:
     model_fp = build_model_turn_adapter().attest().source_fingerprint
     credential = f"cred-{uuid.uuid4().hex}"
 
+    targets_asked: list[dict[str, Any]] = []
+    secrets_read: list[str] = []
+
     def run(
         req: Any,
         adapter_factory: Any,
@@ -1119,8 +1123,25 @@ def part_e() -> None:
         resolver: Any = "default",
         policy: Any = None,
         conn: Any = None,
+        target: Any = None,
     ) -> tuple[Any, Any, list[Any]]:
+        """P3-F1: the target's recorded route is the stub `target` (default: CONN and
+        `eval-route`, the route every routed request below asserts); a code raises it."""
         built: list[Any] = []
+        recorded = gr.TargetRoute(CONN, "eval-route") if target is None else target
+
+        def fake_target(session: Any, context: Any, **kw: Any) -> Any:
+            targets_asked.append({"org": context.organization_id, **kw})
+            if isinstance(recorded, str):
+                raise gr.GatewayRouteBlocked(recorded)
+            return recorded
+
+        if callable(resolver):
+            inner_resolver = resolver
+
+            def resolver(ref: str) -> Any:
+                secrets_read.append(ref)
+                return inner_resolver(ref)
 
         def build() -> Any:
             built.append(adapter_factory())
@@ -1138,6 +1159,8 @@ def part_e() -> None:
         if policy is not None:
             kwargs["route_policy"] = policy
         saved = (jr._load_suite, jr.record_bridge_run, p2.CaseArtifactStorage.client)
+        saved_target = jr.target_model_route
+        jr.target_model_route = fake_target
         jr._load_suite = lambda *a, **k: h.cs
         jr.record_bridge_run = lambda *a, **k: saved[1](*a, recorder=h.recorder, **k)
         p2.CaseArtifactStorage.client = lambda _self: h.s3
@@ -1153,6 +1176,7 @@ def part_e() -> None:
                 )
         finally:
             jr._load_suite, jr.record_bridge_run, p2.CaseArtifactStorage.client = saved
+            jr.target_model_route = saved_target
         return result, h, built
 
     routed = {"model_route": "eval-route", "gateway_connection_id": CONN}
@@ -1187,6 +1211,63 @@ def part_e() -> None:
             "RUNNER",
             f"half a route {sorted(half)} -> blocked gateway_route_invalid",
             (result.status, result.code) == ("blocked", "gateway_route_invalid") and built == [],
+        )
+    # P3-F1 (BLOCKING 1): the route is the target's; the request only asserts it
+    targets_asked.clear()
+    result, h, built = run(p2.request(**routed), build_model_turn_adapter)
+    check(
+        "TARGET",
+        "the run asks for the route of its own pinned target (organization, project, version)",
+        targets_asked
+        == [
+            {
+                "org": p2.ORG,
+                "project_id": p2.PROJECT,
+                "model_version_id": p2.VERSION,
+                "baseline_catalog_entry_id": None,
+            }
+        ],
+    )
+    for label, over in (
+        ("another alias", {"model_route": "other-route", "gateway_connection_id": CONN}),
+        ("another connection", {"model_route": "eval-route", "gateway_connection_id": OTHER}),
+        ("both", {"model_route": "other-route", "gateway_connection_id": OTHER}),
+    ):
+        secrets_read.clear()
+        result, h, built = run(
+            p2.request(**over), build_model_turn_adapter, resolver=lambda ref: credential
+        )
+        check(
+            "TARGET",
+            f"a requested route that is not the target's ({label}) -> blocked model_route_target_mismatch, no secret read, nothing run ({result.status}, {result.code})",
+            (result.status, result.code) == ("blocked", "model_route_target_mismatch")
+            and secrets_read == []
+            and built == []
+            and h.sink == [],
+        )
+    result, h, built = run(
+        p2.request(model_route="other-route", gateway_connection_id=CONN),
+        build_model_turn_adapter,
+    )
+    check(
+        "TARGET",
+        f"the mismatch is refused before the missing secret manager is reported ({result.code})",
+        (result.status, result.code) == ("blocked", "model_route_target_mismatch"),
+    )
+    for code in ("target_route_not_recorded", "target_not_found"):
+        secrets_read.clear()
+        result, h, built = run(
+            p2.request(**routed),
+            build_model_turn_adapter,
+            resolver=lambda ref: credential,
+            target=code,
+        )
+        check(
+            "TARGET",
+            f"a target that records no route ({code}) is refused, never defaulted ({result.status}, {result.code})",
+            (result.status, result.code) == ("blocked", code)
+            and secrets_read == []
+            and built == [],
         )
     result, h, built = run(
         p2.request(**routed),
@@ -1270,13 +1351,50 @@ def part_e() -> None:
             p2.request(expected_source_fingerprint=model_fp), build_model_turn_adapter
         )
         turns = built[-1].turns if built else []
+        # P3-F1 (BLOCKING 2) reverses what the first version asserted here ("recorded"): a refused
+        # model request is a failed run (Law 17), even though the adapter caught it
         check(
-            "RUNNER",
-            "without a route the same adapter's model request is refused (model-less run), nothing sent",
-            result.status == "recorded"
+            "FAILURE",
+            f"without a route the adapter's model request is refused, nothing sent, and the run is blocked with the code, never recorded ({result.status}, {result.code}, {result.model_request_failures})",
+            (result.status, result.code) == ("blocked", "model_request_failed")
+            and result.model_request_failures == ("model_route_not_admitted",) * 3
             and [t for _, t in turns] == ["model_route_not_admitted"] * 3
+            and dict(result.case_outcomes)
+            == dict.fromkeys(("c-01", "c-02", "c-03"), "model_request_failed")
+            and h.sink == []
+            and h.s3.objects == {}
             and len(log.read_text().splitlines()) == 3,
         )
+
+    # P3-F1 (BLOCKING 2): a gateway that fails (500) or rejects the key (401): no case passes and
+    # the run is never recorded, though the adapter catches every error
+    for status, code in (("500", "gateway_call_failed"), ("401", "gateway_credential_rejected")):
+        with stand_in("--status", status) as (port, log):
+            result, h, built = run(
+                p2.request(expected_source_fingerprint=model_fp, **routed),
+                build_model_turn_adapter,
+                resolver=lambda ref: credential,
+                policy=loopback_policy(port),
+                conn=connection(f"http://127.0.0.1:{port}"),
+            )
+            turns = built[-1].turns if built else []
+            check(
+                "FAILURE",
+                f"a gateway answering {status} -> blocked model_request_failed with {code} per request, cases failed, nothing recorded ({result.status}, {result.code}, {result.model_request_failures})",
+                (result.status, result.code) == ("blocked", "model_request_failed")
+                and result.model_request_failures == (code,) * 3
+                and [t for _, t in turns] == [code] * 3
+                and dict(result.case_outcomes)
+                == dict.fromkeys(("c-01", "c-02", "c-03"), "model_request_failed")
+                and h.sink == []
+                and h.s3.objects == {}
+                and requests_seen(log) == 3,
+            )
+            check(
+                "FAILURE",
+                f"the {status} run's document states each failed request's code",
+                result.document()["model_request_failures"] == [code] * 3,
+            )
 
     # A5: a call that reaches the backend after the run ended (a thread that existed before it)
     # is refused; the recorded artifact states its count, reason and tool -- never silently
@@ -1292,9 +1410,8 @@ def part_e() -> None:
 
     jr._write_artifacts = write_after_late_call
     try:
-        result, h, built = run(
-            p2.request(expected_source_fingerprint=model_fp), build_model_turn_adapter
-        )
+        # the model-less reference backend: a refused model request would block the run (P3-F1)
+        result, h, built = run(p2.request(), p2.build_isolated_tool_backend_adapter)
     finally:
         jr._write_artifacts = real_write
     stated = {
@@ -1441,6 +1558,476 @@ def part_c() -> None:
         jr.run_development_suite = saved
 
 
+# ---------------------------------------------- F: P3-F1, the target's route and failed requests
+
+_OK_COMPLETION = {
+    "id": "chatcmpl-f1",
+    "object": "chat.completion",
+    "model": "m",
+    "choices": [
+        {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}
+    ],
+}
+
+
+class _CodedError(Exception):
+    def __init__(self, code: Any) -> None:
+        super().__init__("x")
+        self.code = code
+
+
+def part_f_hook() -> None:
+    """BLOCKING 2: every failed or refused model request is counted by the hook with its code,
+    and reported on the thread that made it; the `metadata` routing key is never sent."""
+    route = rb.AdmittedRoute(host="localhost", port=1, address="127.0.0.1")
+    told: list[str] = []
+    sent: list[dict[str, object]] = []
+
+    def answering(answer: Any) -> Any:
+        def send(_route: Any, body: dict[str, object]) -> object:
+            sent.append(body)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        return send
+
+    def attempt(h: rb.BridgeHook, body: Any) -> str | None:
+        try:
+            h.model_request(body)
+        except Exception as exc:  # noqa: BLE001 -- the code is the evidence
+            return str(getattr(exc, "code", type(exc).__name__))
+        return None
+
+    h = hook(None)
+    h.on_model_failure = told.append
+    got = attempt(h, {"messages": [{"role": "user", "content": "x"}]})
+    check(
+        "FAILURE",
+        "a request with no admitted route is refused and counted with its code",
+        got == "model_route_not_admitted"
+        and h.model_failures() == ("model_route_not_admitted",)
+        and told == ["model_route_not_admitted"],
+    )
+    for answer, expected, label in (
+        (gr.GatewayCallError("gateway_call_failed"), "gateway_call_failed", "a gateway error"),
+        (RuntimeError("boom"), "model_transport_failed", "an error with no code"),
+        (_CodedError(5), "model_transport_failed", "an error whose code is not a string"),
+        (_CodedError(""), "model_transport_failed", "an error whose code is empty"),
+        ({"choices": "x"}, "provider_boundary_denied", "a response the P2 capture refuses"),
+    ):
+        told.clear()
+        h = hook(route, answering(answer))
+        h.on_model_failure = told.append
+        got = attempt(h, {"messages": [{"role": "user", "content": "x"}]})
+        check(
+            "FAILURE",
+            f"{label} -> counted as {expected} and reported ({h.model_failures()}, {told})",
+            h.model_failures() == (expected,) and told == [expected],
+        )
+    told.clear()
+    sent.clear()
+    h = hook(route, answering(_OK_COMPLETION))
+    h.on_model_failure = told.append
+    got = attempt(h, {"messages": [{"role": "user", "content": "x"}]})
+    check(
+        "FAILURE",
+        "a request that succeeds counts no failure and reports nothing",
+        got is None and h.model_failures() == () and told == [] and len(sent) == 1,
+    )
+    h = hook(route, answering(gr.GatewayCallError("gateway_call_failed")))
+    for body in ({"messages": [{"role": "user", "content": "x"}]}, {"api_key": "x"}, "not a body"):
+        attempt(h, body)
+    check(
+        "FAILURE",
+        f"failures accumulate in order, without a listener too ({h.model_failures()})",
+        h.model_failures()
+        == ("gateway_call_failed", "provider_boundary_denied", "bridge_invalid_request"),
+    )
+    for body, label in (
+        ({"messages": [{"role": "user", "content": "x"}], "metadata": {"tags": ["x"]}}, "tags"),
+        ({"messages": [{"role": "user", "content": "x"}], "metadata": {}}, "empty"),
+    ):
+        sent.clear()
+        h = hook(route, answering(_OK_COMPLETION))
+        got = attempt(h, body)
+        check(
+            "SCREEN",
+            f"a request carrying `metadata` ({label}) is refused before the transport and counted",
+            got == "provider_boundary_denied"
+            and sent == []
+            and h.model_failures() == ("provider_boundary_denied",)
+            and h.requests_denied == 1
+            and h.requests_screened == 0,
+        )
+
+    limited = jr.LimitedRuntimeAdapter(
+        jr.build_isolated_tool_backend_adapter(),
+        jr.RunLimits(
+            max_steps=1, case_seconds=5.0, run_seconds=60.0, allowed_tools=frozenset({"x"})
+        ),
+    )
+    limited.record_model_failure("gateway_call_failed")
+    check(
+        "FAILURE",
+        "a failure reported on a thread that runs no case is charged to no case",
+        limited.model_failures_outside_cases == ["gateway_call_failed"]
+        and all(not t.model_failures for t in limited._traces.values()),
+    )
+
+
+@contextlib.contextmanager
+def _target_db() -> Any:
+    """A real SQLite session over the real ORM tables; only the Postgres tenant guard is
+    replaced (every query of `target_model_route` states the organization itself)."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session as _Session
+
+    engine = create_engine("sqlite://")
+    for table in (gr.ModelVersion, gr.ModelImportJob, gr.ModelCatalogEntryRecord):
+        table.__table__.create(engine)
+    saved = gr.execute_tenant_scoped
+    gr.execute_tenant_scoped = lambda session, _org, statement: session.execute(statement)
+    try:
+        with _Session(engine) as session:
+            yield session
+    finally:
+        gr.execute_tenant_scoped = saved
+        engine.dispose()
+
+
+def part_f_target() -> None:
+    """BLOCKING 1: `target_model_route` reads the route from the target's own records."""
+    import datetime as _dt
+
+    now = _dt.datetime(2026, 1, 1, tzinfo=_dt.UTC)
+    project, other_org, other_project = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    ctx = TenantContext(ORG)
+    numbers: list[int] = []
+
+    def version(
+        session: Any, *, org: Any = ORG, proj: Any = None, ref: Any = "vendor/model"
+    ) -> Any:
+        vid = uuid.uuid4()
+        numbers.append(len(numbers) + 1)
+        row: dict[str, Any] = {
+            "id": vid,
+            "organization_id": org,
+            "project_id": proj or project,
+            "version_number": numbers[-1],
+            "created_by": "u",
+            "created_at": now,
+            "lineage_completeness": "complete",
+            "adapter_only": False,
+        }
+        if ref is not None:
+            row |= {
+                "import_kind": "endpoint",
+                "endpoint_reference": "https://models.example/x",
+                "origin": "external_endpoint",
+                "external_provider_model_ref": ref,
+            }
+        else:
+            row |= {
+                "import_kind": "full_weight",
+                "trainable_artifact_id": uuid.uuid4(),
+                "weights_digest": "sha256:" + "0" * 64,
+                "base_model_revision": "r1",
+                "origin": "imported_weights",
+            }
+        session.execute(gr.ModelVersion.__table__.insert().values(**row))
+        return vid
+
+    def job(
+        session: Any,
+        vid: Any,
+        conn: Any,
+        *,
+        org: Any = ORG,
+        proj: Any = None,
+        state: str = "succeeded",
+    ) -> None:
+        session.execute(
+            gr.ModelImportJob.__table__.insert().values(
+                id=uuid.uuid4(),
+                organization_id=org,
+                project_id=proj or project,
+                requested_origin="external_endpoint" if conn is not None else "imported_weights",
+                trainable_artifact_id=None if conn is not None else uuid.uuid4(),
+                external_provider_model_ref="vendor/model" if conn is not None else None,
+                litellm_connection_id=conn,
+                result_model_version_id=vid,
+                claim_epoch=1,
+                state=state,
+                created_by="u",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    def entry(session: Any, *, org: Any = ORG, name: str = "public-model") -> Any:
+        eid = uuid.uuid4()
+        session.execute(
+            gr.ModelCatalogEntryRecord.__table__.insert().values(
+                id=eid,
+                organization_id=org,
+                litellm_connection_id=CONN,
+                public_model_name=name,
+                catalog_version=1,
+                first_seen_at=now,
+                last_verified_accessible_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        return eid
+
+    def route_of(session: Any, *, vid: Any = None, eid: Any = None, proj: Any = None) -> Any:
+        try:
+            return gr.target_model_route(
+                session,
+                ctx,
+                project_id=proj or project,
+                model_version_id=vid,
+                baseline_catalog_entry_id=eid,
+            )
+        except gr.GatewayRouteBlocked as exc:
+            return exc.code
+
+    with _target_db() as session:
+        vid = version(session)
+        job(session, vid, CONN)
+        check(
+            "TARGET",
+            "an endpoint model version's route: its model ref and its import's connection",
+            route_of(session, vid=vid) == gr.TargetRoute(CONN, "vendor/model"),
+        )
+        check(
+            "TARGET",
+            "the same version read from another project is not found",
+            route_of(session, vid=vid, proj=other_project) == "target_not_found",
+        )
+        check(
+            "TARGET",
+            "an unknown version is not found",
+            route_of(session, vid=uuid.uuid4()) == "target_not_found",
+        )
+        foreign = version(session, org=other_org)
+        job(session, foreign, CONN, org=other_org)
+        check(
+            "TARGET",
+            "another organization's version is not found",
+            route_of(session, vid=foreign) == "target_not_found",
+        )
+        bare = version(session)
+        check(
+            "TARGET",
+            "an endpoint version with no import recording a connection has no route",
+            route_of(session, vid=bare) == "target_route_not_recorded",
+        )
+        weights = version(session, ref=None)
+        job(session, weights, CONN)
+        check(
+            "TARGET",
+            "a version with no model ref has no route, whatever its imports record",
+            route_of(session, vid=weights) == "target_route_not_recorded",
+        )
+        null_conn = version(session)
+        job(session, null_conn, None)
+        check(
+            "TARGET",
+            "an import of the version that records no connection is no route",
+            route_of(session, vid=null_conn) == "target_route_not_recorded",
+        )
+        two = version(session)
+        job(session, two, CONN)
+        job(session, two, OTHER)
+        check(
+            "TARGET",
+            "two imports recording different connections are no route (never one of them)",
+            route_of(session, vid=two) == "target_route_not_recorded",
+        )
+        same = version(session)
+        job(session, same, CONN)
+        job(session, same, CONN)
+        check(
+            "TARGET",
+            "two imports recording the same connection are that connection",
+            route_of(session, vid=same) == gr.TargetRoute(CONN, "vendor/model"),
+        )
+        for label, kw in (
+            ("another organization", {"org": other_org}),
+            ("another project", {"proj": other_project}),
+        ):
+            mixed = version(session)
+            job(session, mixed, CONN)
+            job(session, mixed, OTHER, **kw)
+            check(
+                "TARGET",
+                f"an import row of {label} naming the version is never read",
+                route_of(session, vid=mixed) == gr.TargetRoute(CONN, "vendor/model"),
+            )
+        eid = entry(session)
+        check(
+            "TARGET",
+            "a baseline catalog entry's route: its connection and public model name",
+            route_of(session, eid=eid) == gr.TargetRoute(CONN, "public-model"),
+        )
+        check(
+            "TARGET",
+            "another organization's catalog entry is not found",
+            route_of(session, eid=entry(session, org=other_org)) == "target_not_found",
+        )
+        check(
+            "TARGET",
+            "an unknown catalog entry is not found",
+            route_of(session, eid=uuid.uuid4()) == "target_not_found",
+        )
+
+
+def part_f_entry() -> None:
+    """BLOCKING 1 through the real entry point: `run-development-suite` with a route flag that
+    is not the target's is refused before any secret or connection; the matching flags pass the
+    check (and stop at the connection lookup: none is stored here)."""
+    from packages.security import boundary_database
+    from sqlalchemy import create_engine
+    from workers.evaluation import __main__ as entry
+    from workers.evaluation import case_artifact_writer
+
+    from app.auth import tenant_isolation_query_guards as guards
+    from app.db import tenant_context
+
+    p2 = _p2()
+    # a file database: the command disposes its engine (and so its connections) after each run
+    db_file = Path(tempfile.mkdtemp(prefix="sovra-p3f1-")) / "targets.db"
+    engine = create_engine(f"sqlite:///{db_file}")
+    for table in (gr.ModelVersion, gr.ModelImportJob, gr.ModelCatalogEntryRecord):
+        table.__table__.create(engine)
+    import datetime as _dt
+
+    now = _dt.datetime(2026, 1, 1, tzinfo=_dt.UTC)
+    with engine.begin() as conn:
+        conn.execute(
+            gr.ModelVersion.__table__.insert().values(
+                id=p2.VERSION,
+                organization_id=p2.ORG,
+                project_id=p2.PROJECT,
+                version_number=1,
+                import_kind="endpoint",
+                endpoint_reference="https://models.example/x",
+                origin="external_endpoint",
+                external_provider_model_ref="vendor/model",
+                created_by="u",
+                created_at=now,
+                lineage_completeness="complete",
+                adapter_only=False,
+            )
+        )
+        conn.execute(
+            gr.ModelImportJob.__table__.insert().values(
+                id=uuid.uuid4(),
+                organization_id=p2.ORG,
+                project_id=p2.PROJECT,
+                requested_origin="external_endpoint",
+                external_provider_model_ref="vendor/model",
+                litellm_connection_id=CONN,
+                result_model_version_id=p2.VERSION,
+                claim_epoch=1,
+                state="succeeded",
+                created_by="u",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    @contextlib.contextmanager
+    def session_for(factory: Any, _context: Any) -> Any:
+        with factory() as session:
+            yield session
+
+    built: list[Any] = []
+    saved = (
+        boundary_database.create_platform_engine,
+        guards.install_tenant_pool_reset_guard,
+        tenant_context.tenant_scoped_session_for,
+        gr.execute_tenant_scoped,
+        jr._load_suite,
+        case_artifact_writer.CaseArtifactStorage.from_env,
+    )
+    h = p2.Harness()
+    storage = p2.storage()
+    boundary_database.create_platform_engine = lambda *_a, **_k: engine
+    guards.install_tenant_pool_reset_guard = lambda _engine: None
+    tenant_context.tenant_scoped_session_for = session_for
+    gr.execute_tenant_scoped = lambda session, _org, statement: session.execute(statement)
+    jr._load_suite = lambda *a, **k: h.cs
+    case_artifact_writer.CaseArtifactStorage.from_env = staticmethod(lambda _env: storage)  # type: ignore[method-assign, assignment]
+
+    def build() -> Any:
+        built.append(1)
+        return p2.build_isolated_tool_backend_adapter()
+
+    # the runner's own registry (its default argument), entry swapped for one that records a build
+    registry: Any = jr.ADAPTERS
+    real_entry = registry["reference_tool_backend"]
+    registry["reference_tool_backend"] = jr.RegisteredAdapter(
+        build=build, entry_kind="signed_container"
+    )
+    argv = [
+        "run-development-suite",
+        "--organization-id", str(p2.ORG),
+        "--project-id", str(p2.PROJECT),
+        "--suite-id", str(p2.SUITE),
+        "--model-version-id", str(p2.VERSION),
+        "--adapter", "reference_tool_backend",
+        "--expected-source-fingerprint", p2.FINGERPRINT,
+        "--tenant-namespace", "tenant-a",
+        "--bridge-run-id", "r1",
+        "--max-steps", "1",
+        "--case-seconds", "5",
+        "--run-seconds", "60",
+        "--allowed-tool", "search_records",
+    ]  # fmt: skip
+    env = {"SOVRA_DATABASE_URL": "sqlite://", "SOVRA_EVALUATION_WORKER_ID": "w1"}
+    try:
+        outcomes = []
+        for flags in (
+            ["--model-route", "other/model", "--gateway-connection-id", str(CONN)],
+            ["--model-route", "vendor/model", "--gateway-connection-id", str(OTHER)],
+            ["--model-route", "vendor/model", "--gateway-connection-id", str(CONN)],
+        ):
+            # no connection stored: a run that passes the target check stops at the lookup
+            with connections(), contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = entry.main([*argv, *flags], env)
+            outcomes.append((rc, json.loads(out.getvalue() or "{}")))
+    finally:
+        (
+            boundary_database.create_platform_engine,
+            guards.install_tenant_pool_reset_guard,
+            tenant_context.tenant_scoped_session_for,
+            gr.execute_tenant_scoped,
+            jr._load_suite,
+            case_artifact_writer.CaseArtifactStorage.from_env,
+        ) = saved
+        registry["reference_tool_backend"] = real_entry
+        engine.dispose()
+    for (rc, doc), label in zip(outcomes[:2], ("alias", "connection"), strict=True):
+        check(
+            "ENTRY",
+            f"the real entry point with a mismatching {label} flag -> exit 3, blocked model_route_target_mismatch ({rc}, {doc.get('status')}, {doc.get('code')})",
+            rc == 3
+            and (doc.get("status"), doc.get("code")) == ("blocked", "model_route_target_mismatch"),
+        )
+    rc, doc = outcomes[2]
+    check(
+        "ENTRY",
+        f"the target's own route passes the check and reaches the connection lookup ({rc}, {doc.get('code')})",
+        rc == 3
+        and (doc.get("status"), doc.get("code")) == ("blocked", "gateway_connection_not_found"),
+    )
+    check("ENTRY", "nothing was built or recorded on any of them", built == [] and h.sink == [])
+
+
 def main() -> None:
     part_g()
     part_g_names()
@@ -1449,6 +2036,9 @@ def main() -> None:
     part_b()
     part_e()
     part_c()
+    part_f_hook()
+    part_f_target()
+    part_f_entry()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
