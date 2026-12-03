@@ -580,7 +580,7 @@ def main() -> None:
     }
 
     # Every device this proof acquires (0-6) is listed on the simulated host.
-    host = ScriptedHost(gpus="".join(f"{device(n).uuid}\n" for n in range(7)))
+    host = ScriptedHost(gpus="".join(f"{device(n).uuid}\n" for n in range(10)))
     facts = NoTrainerFacts(reap_due=True)
 
     def cli(
@@ -775,6 +775,87 @@ def main() -> None:
         "F1: B's own pass clears B's record",
         by_lease.get(b_lease.lease_id) == "record_cleared"
         and [r["state"] for r in record_of(b_lease.lease_id)] == ["CLEARED"],
+    )
+
+    def write_record(org: Any, lease_id: str, state: str, attempts: int, code: str) -> None:
+        store = SqlReconciliationStore(
+            factory, org, scope=vt.scope_digest("local_nvidia"), request_id="req-f1-prior"
+        )
+        key = f"{org}/{lease_id}/{lease_id}"
+        asyncio.run(store.read(key))
+        asyncio.run(
+            store.write(
+                vt.ReconciliationRecord(
+                    key=key,
+                    organization_id=str(org),
+                    project_id="unbound",
+                    job_id=lease_id,
+                    lease_id=lease_id,
+                    provider="local_nvidia",
+                    state=state,
+                    attempts=attempts,
+                    last_code=code,
+                    pending_charges_open=True,
+                    request_id="req-f1-prior",
+                )
+            )
+        )
+
+    def stored(lease_id: str) -> list[tuple[Any, ...]]:
+        return [
+            (str(r["organization_id"]), r["state"], r["attempts"], r["last_code"], r["request_id"])
+            for r in env.rows(
+                "SELECT organization_id, state, attempts, last_code, request_id FROM "
+                "compute_reconciliation_records WHERE lease_id = :l",
+                l=lease_id,
+            )
+        ]
+
+    # An earlier RECONCILIATION_REQUIRED record (attempts 3) of a released lease: the generation-
+    # fenced store takes the re-drive's CLEARED as an update of the stored generation.
+    rr = acquire(leases_a, "holder-f1-rr", 7)
+    leases_a.release(
+        uuid.UUID(rr.lease_id), holder_ref="holder-f1-rr", fencing_epoch=rr.fencing_epoch
+    )
+    write_record(org_a, rr.lease_id, "RECONCILIATION_REQUIRED", 3, "attempts_exhausted")
+    rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_lease = {f["lease_id"]: f["classification"] for f in org_result.get("findings", [])}
+    check(
+        f"F1: an earlier RECONCILIATION_REQUIRED record is re-driven to CLEARED on Postgres "
+        f"({rc} {by_lease} {stored(rr.lease_id)})",
+        rc == 0
+        and by_lease.get(rr.lease_id) == "record_cleared"
+        and [s[:2] for s in stored(rr.lease_id)] == [(str(org_a), "CLEARED")],
+    )
+
+    # A record in A's tenant naming B's lease: as sovra_app, A's lease store cannot see B's
+    # lease, so there is no holder to bind a terminate to. Alerted, needs attention, nothing
+    # terminated, the record left exactly as it was (Control-plane ruling 2026-12-03).
+    b_live = acquire(leases_b, "holder-f1-b-live", 8)
+    write_record(org_a, b_live.lease_id, "RECONCILIATION_REQUIRED", 2, "attempts_exhausted")
+    before = stored(b_live.lease_id)
+    rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_code = {
+        f["lease_id"]: (f["classification"], f["code"]) for f in org_result.get("findings", [])
+    }
+    refused = [
+        e.get("lease_id")
+        for e in events
+        if e.get("event") == "sweeper_alert" and e.get("code") == "orphan_termination_refused"
+    ]
+    check(
+        f"F1: a record naming another organization's lease: that lease looks absent, "
+        f"orphan_termination_refused, exit 3, B's lease still active, the record unchanged "
+        f"({rc} {by_code} {refused} {stored(b_live.lease_id)})",
+        rc == 3
+        and by_code.get(b_live.lease_id) == ("orphan_unresolved", "lease_record_missing")
+        and refused == [b_live.lease_id]
+        and lease_state(b_live.lease_id) == "active"
+        and stored(b_live.lease_id) == before
+        and before
+        == [(str(org_a), "RECONCILIATION_REQUIRED", 2, "attempts_exhausted", "req-f1-prior")],
     )
 
     # --- downgrade: refused while a claim row exists, then exact ---

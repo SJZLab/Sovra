@@ -31,6 +31,7 @@ Run: `uv run python3 tests/tasks/test_ftf_0809_p3_f1.py`
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib.util
 import io
 import json
@@ -346,7 +347,9 @@ def section_kr(module: Any = sw) -> list[bool]:
         "the re-drive terminates under the lease's own holder and fencing epoch",
         port.terminated == [lease] and findings(result).get(lease, ("",))[0] == "record_cleared",
     )
-    # Cannot be cleared: alerted, the pass needs attention, the record stays open.
+    # Cannot be cleared: no holder to bind the terminate to (the lease row is gone, unreadable,
+    # or another organization's, which the tenant-scoped store reports as not found). Alerted
+    # orphan_termination_refused every pass, needs attention, never terminated, never cleared.
     for why, setup, code in (
         ("the lease is not in the store", "missing", "lease_record_missing"),
         ("the lease store fails", "down", "lease_store_unavailable"),
@@ -354,17 +357,23 @@ def section_kr(module: Any = sw) -> list[bool]:
         lease = lease_id(5)
         store, leases = Store(), Leases()
         leases.add(lease, "holder-5", 45, state="released")
-        store.rows[f"{ORG}/{lease}/{lease}"] = record(lease)
+        key = f"{ORG}/{lease}/{lease}"
+        store.rows[key] = before = record(lease)
         leases.fail = setup
-        result, alerts, _ = run_pass(module, store, leases, Claims(leases), Port(leases))
+        port = Port(leases)
+        ok = True
+        for _ in range(2):
+            result, alerts, _ = run_pass(module, store, leases, Claims(leases), port)
+            ok = ok and (
+                [(a.code, a.lease_id) for a in alerts.raised]
+                == [("orphan_termination_refused", lease)]
+                and findings(result).get(lease) == ("orphan_unresolved", code)
+                and result.needs_attention
+            )
         pin(
             f"R3 {why}",
-            f"{why}: alerted {code}, the pass needs attention, the record stays open",
-            [a.code for a in alerts.raised] == [code]
-            and alerts.raised[0].lease_id == lease
-            and findings(result).get(lease) == ("orphan_unresolved", code)
-            and result.needs_attention
-            and store.rows[f"{ORG}/{lease}/{lease}"].state == vt.TERMINATING,
+            f"{why}: orphan_termination_refused on every pass, needs attention, not terminated, the record unchanged",
+            ok and port.terminated == [] and store.rows[key] == before,
         )
     lease = lease_id(6)
     store, leases = Store(), Leases()
@@ -375,8 +384,9 @@ def section_kr(module: Any = sw) -> list[bool]:
     )
     pin(
         "R3b",
-        "no lease store wired: lease_store_unavailable, needs attention, never cleared",
-        [a.code for a in alerts.raised] == ["lease_store_unavailable"]
+        "no lease store wired: the same (lease_store_unavailable), never cleared",
+        [a.code for a in alerts.raised] == ["orphan_termination_refused"]
+        and findings(result).get(lease) == ("orphan_unresolved", "lease_store_unavailable")
         and result.needs_attention
         and store.rows[f"{ORG}/{lease}/{lease}"].state == vt.TERMINATING,
     )
@@ -391,22 +401,48 @@ def section_kr(module: Any = sw) -> list[bool]:
     pin(
         "R3c",
         "a lease store that cannot be built: the same",
-        [a.code for a in alerts.raised] == ["lease_store_unavailable"] and result.needs_attention,
+        findings(result).get(lease) == ("orphan_unresolved", "lease_store_unavailable")
+        and result.needs_attention,
     )
-    lease = lease_id(7)
+    # An attempt that cannot verify writes nothing: the earlier record keeps its request id, code
+    # and attempt count (TERMINATING and RECONCILIATION_REQUIRED alike).
+    for tag, state in (("R4", vt.TERMINATING), ("R4a", vt.RECONCILIATION_REQUIRED)):
+        lease = lease_id(7)
+        store, leases = Store(), Leases()
+        leases.add(lease, "holder-7", 47, state="active")
+        key = f"{ORG}/{lease}/{lease}"
+        prior = record(lease, state=state)
+        if state == vt.RECONCILIATION_REQUIRED:
+            prior = dataclasses.replace(prior, attempts=3)
+        store.rows[key] = prior
+        port = Port(leases, refuse=True)
+        result, alerts, term = run_pass(module, store, leases, Claims(leases), port)
+        line = result.organizations[0][1].terminations
+        pin(
+            tag,
+            f"a {state} re-drive that cannot verify: alerted, needs attention, the record exactly as it was ({store.rows[key]})",
+            port.terminated == [lease]
+            and [a.code for a in term.raised] == ["termination_refused"]
+            and findings(result).get(lease) == ("orphan_unresolved", "termination_refused")
+            and result.needs_attention
+            and store.rows[key] == prior
+            and len(line) == 1
+            and line[0]["record"] == prior.to_dict(),
+        )
+    lease = lease_id(14)
     store, leases = Store(), Leases()
-    leases.add(lease, "holder-7", 47, state="active")
-    store.rows[f"{ORG}/{lease}/{lease}"] = record(lease)
-    result, alerts, term = run_pass(
-        module, store, leases, Claims(leases), Port(leases, refuse=True)
+    leases.add(lease, "holder-14", 54, state="released")
+    key = f"{ORG}/{lease}/{lease}"
+    store.rows[key] = dataclasses.replace(
+        record(lease, state=vt.RECONCILIATION_REQUIRED), attempts=4
     )
+    result, _, _ = run_pass(module, store, leases, Claims(leases), Port(leases))
     pin(
-        "R4",
-        "a re-drive the port refuses: RECONCILIATION_REQUIRED with FTF-0808's alert, needs attention",
-        [a.code for a in term.raised] == ["termination_refused"]
-        and findings(result).get(lease) == ("orphan_unresolved", "termination_refused")
-        and result.needs_attention
-        and store.rows[f"{ORG}/{lease}/{lease}"].state == vt.RECONCILIATION_REQUIRED,
+        "R4c",
+        "...and a RECONCILIATION_REQUIRED re-drive that verifies clears it (the charge closed)",
+        findings(result).get(lease, ("",))[0] == "record_cleared"
+        and store.rows[key].state == vt.CLEARED
+        and not store.rows[key].pending_charges_open,
     )
     lease = lease_id(13)
     store, leases = Store(), Leases()
@@ -702,8 +738,28 @@ def section_m() -> None:
         ),
         (
             "M2 the re-drive alerts nothing",
-            "            await alert(row, lease_id)\n            findings.append",
-            "            findings.append",
+            '            await alert("orphan_termination_refused", lease_id)\n            findings.append(SweepFinding(lease_id, "orphan_unresolved", row))',
+            '            findings.append(SweepFinding(lease_id, "orphan_unresolved", row))',
+        ),
+        (
+            "M12 a lease without a holder terminated anyway",
+            '            findings.append(SweepFinding(lease_id, "orphan_unresolved", row))\n            continue\n        holder, epoch = row\n',
+            '            row = ("holder-5", 45)\n        holder, epoch = row\n',
+        ),
+        (
+            "M13 an unverified re-drive overwrites the record",
+            "            store=_KeepOpenEvidence(cast(vt.ReconciliationStore, store)),\n",
+            "            store=cast(vt.ReconciliationStore, store),\n",
+        ),
+        (
+            "M13b the evidence store drops the CLEARED write",
+            "        if (record.state,) == (vt.CLEARED,):\n            await self._store.write(record)\n",
+            "        return None\n",
+        ),
+        (
+            "M14 the stored record not reported",
+            '            line["record"] = record.to_dict()\n',
+            "            pass\n",
         ),
         (
             "M3 an unclearable record not marked unresolved",

@@ -1123,6 +1123,23 @@ async def sweep_local(
     )
 
 
+class _KeepOpenEvidence:
+    """FTF-0809-P3-F1: the store a re-driven open record is worked through. Only CLEARED is
+    written; the intent and an unverified attempt's RECONCILIATION_REQUIRED are dropped, so a
+    re-drive that cannot verify never overwrites the earlier record's request id, code or attempt
+    count (Control-plane ruling 2026-12-03). The record stays open as it was."""
+
+    def __init__(self, store: vt.ReconciliationStore) -> None:
+        self._store = store
+
+    async def read(self, key: str) -> vt.ReconciliationRecord | None:
+        return await self._store.read(key)
+
+    async def write(self, record: vt.ReconciliationRecord) -> None:
+        if (record.state,) == (vt.CLEARED,):
+            await self._store.write(record)
+
+
 async def _local_lease_row(leases: LocalLeases | None, lease_id: str) -> tuple[str, int] | str:
     """FTF-0809-P3-F1: the holder and fencing epoch a re-driven local record is terminated under
     (FTF-0802-F1: a local terminate names both). No store or a store fault is
@@ -1318,7 +1335,9 @@ async def _sweep_local_org(
         lease_id = record.lease_id
         row = await _local_lease_row(leases, lease_id)
         if isinstance(row, str):
-            await alert(row, lease_id)
+            # No holder to bind the terminate to: never cleared, alerted every pass, left open
+            # for an operator's reconcile (Control-plane ruling 2026-12-03).
+            await alert("orphan_termination_refused", lease_id)
             findings.append(SweepFinding(lease_id, "orphan_unresolved", row))
             continue
         holder, epoch = row
@@ -1336,13 +1355,17 @@ async def _sweep_local_org(
         result = await vt.terminate_and_verify(
             request,
             provider=cast(vt.ProviderPort, port),
-            store=cast(vt.ReconciliationStore, store),
+            store=_KeepOpenEvidence(cast(vt.ReconciliationStore, store)),
             alerts=termination_alerts,
             sleep=sleep,
             monotonic=monotonic,
             on_event=on_event,
         )
-        terminations.append(result.to_dict())
+        line = dict(result.to_dict())
+        if (result.status,) != (vt.CLEARED,):
+            # Nothing was written: the record stored is still the earlier one.
+            line["record"] = record.to_dict()
+        terminations.append(line)
         if (result.status,) == (vt.CLEARED,):
             findings.append(SweepFinding(lease_id, "record_cleared", result.code))
             continue
