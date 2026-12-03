@@ -180,3 +180,61 @@ export async function walkMovedOn(
   if (!a.elsewhere)
     await page.evaluate(() => document.querySelector('[data-testid="ux07-elsewhere"]')?.remove());
 }
+
+/**
+ * FTF-UX07 PR B (F1, F2, A5): the refusal path of the moved-on case. The user presses the action,
+ * moves into a field while it runs, and the request is refused: the error is announced (it is or
+ * holds a role=alert) and focus stays in the field. With no `elsewhere`, a text field is added
+ * outside the screen for the move.
+ */
+export async function walkMovedOnRefused(
+  page: Page,
+  a: { where: string; trigger: Locator; alert: string; elsewhere?: Locator; busyOn?: string },
+): Promise<void> {
+  ux07.mode = "slowrefuse";
+  const where = (step: string) => `${a.where} [moved on, refused]: ${step}`;
+  let target = a.elsewhere;
+  if (!target) {
+    await page.evaluate(() => {
+      if (document.querySelector('[data-testid="ux07-elsewhere-field"]')) return;
+      const input = document.createElement("input");
+      input.setAttribute("aria-label", "elsewhere");
+      input.setAttribute("data-testid", "ux07-elsewhere-field");
+      document.body.appendChild(input);
+    });
+    target = page.getByTestId("ux07-elsewhere-field");
+  }
+  await a.trigger.focus();
+  await page.keyboard.press("Enter");
+  const busy = a.busyOn ? page.getByTestId(a.busyOn) : a.trigger;
+  await expect
+    .poll(() => busy.getAttribute("aria-busy"), {
+      message: where("busy"),
+      timeout: 1000,
+      interval: 25,
+    })
+    .toBe("true");
+  await target.focus();
+  await target.evaluate((el) => el.setAttribute("data-ux07-moved", "1"));
+  await expect
+    .poll(() => page.getByTestId(a.alert).count(), { message: where("refused"), timeout: 5000 })
+    .toBeGreaterThan(0);
+  await page.waitForTimeout(300);
+  expect(
+    await page
+      .getByTestId(a.alert)
+      .first()
+      .evaluate((el) => el.matches('[role="alert"]') || !!el.querySelector('[role="alert"]')),
+    where("the error is an alert"),
+  ).toBe(true);
+  expect(
+    await page.evaluate(() => document.activeElement?.getAttribute("data-ux07-moved") ?? "OTHER"),
+    where("focus stays in the field the user moved into"),
+  ).toBe("1");
+  await target.evaluate((el) => el.removeAttribute("data-ux07-moved"));
+  if (!a.elsewhere) {
+    await page.evaluate(() =>
+      document.querySelector('[data-testid="ux07-elsewhere-field"]')?.remove(),
+    );
+  }
+}

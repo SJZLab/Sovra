@@ -231,7 +231,7 @@ describe("FTF-0401 project form against the real router", () => {
     type("project-name-input", "ux04-r6-should-not-land");
     click("project-submit-button");
     await waitFor(() => expect(screen.getByTestId("project-form-error")).toBeTruthy());
-    expect(text("project-form-error")).toContain("do not have access");
+    expect(text("project-form-error")).toContain("do not have permission for this action");
     expect(calls).toEqual([
       { method: "PATCH", path: itemPath(SEEDS.org1, SEEDS.role), status: 403 },
     ]);
@@ -364,7 +364,7 @@ describe("FTF-0408 requirements panel against the real routers", () => {
     click("budget-scope-training");
     click("budget-policy-submit-button");
     await waitFor(() => expect(screen.getByTestId("budget-policy-error")).toBeTruthy());
-    expect(text("budget-policy-error")).toContain("do not have access");
+    expect(text("budget-policy-error")).toContain("do not have permission for this action");
     expect(writes().map((c) => c.status)).toEqual([403]);
   });
 

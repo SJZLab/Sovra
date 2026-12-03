@@ -61,6 +61,11 @@ export const M0501 = {
   rejected: { en: "rejected", ar: "مرفوض" },
   // FTF-0501-F3: a rejection for a reason this screen does not know names the next step; the
   // reason code is the reference, shown once as data.
+  // FTF-0501-F4: a rejection with no reason still names the next step.
+  rejectedNoReason: {
+    en: "The upload was rejected. Start a new upload; if this happens again, ask an administrator.",
+    ar: "رُفض الرفع. ابدأ رفعًا جديدًا؛ وإن تكرر ذلك فاطلب المساعدة من مسؤول النظام.",
+  },
   rejectedUnknown: {
     en: "The upload was rejected for a reason this screen does not recognise ({code}). Start a new upload; if this happens again, give this reference to an administrator.",
     ar: "رُفض الرفع لسبب لا تتعرّف عليه هذه الشاشة ({code}). ابدأ رفعًا جديدًا؛ وإن تكرر ذلك فأعطِ هذا المرجع لمسؤول النظام.",

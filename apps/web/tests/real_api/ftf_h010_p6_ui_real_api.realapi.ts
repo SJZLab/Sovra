@@ -231,7 +231,9 @@ test("R6 ml_engineer assigning judge -> the server's 403 is shown", async () => 
   await ready();
   await assign("judge");
   await waitFor(() => screen.getByTestId("role-error"), { timeout: 15_000 });
-  expect(screen.getByTestId("role-error").textContent).toContain("(forbidden)");
+  const roleError = screen.getByTestId("role-error").textContent ?? "";
+  expect(roleError).toContain("do not have permission for this action");
+  expect(roleError).not.toContain("forbidden");
   expect(screen.getByTestId("role-error-recovery").textContent).not.toBe("");
 });
 

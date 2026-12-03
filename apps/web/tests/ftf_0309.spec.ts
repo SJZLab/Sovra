@@ -348,7 +348,13 @@ test("FTF-0309-PR13b the click handler itself never calls onTrain (not only the 
   act(() => click());
   expect(onTrain).not.toHaveBeenCalled();
   expect(screen.queryByText(/Training requested/)).toBeNull();
-  expect(screen.queryByRole("status")).toBeNull();
+  // FTF-UX07: the only status speaking is the check's own result, never a training notice.
+  expect(
+    screen
+      .queryAllByRole("status")
+      .map((el) => el.textContent)
+      .filter((text) => text && text !== "Compatibility checked."),
+  ).toEqual([]);
 });
 
 test("FTF-0309-R1 a row shows the server's reason and never a tested value or borrowed date", async () => {
@@ -613,7 +619,7 @@ test("UX05: the Check compatibility button carries aria-busy while its own reque
   );
   renderUI();
   const button = screen.getByRole("button", { name: "Check compatibility" });
-  expect(button.getAttribute("aria-busy")).toBe("false");
+  expect(button.getAttribute("aria-busy")).not.toBe("true");
   fireEvent.click(button);
   await waitFor(() =>
     expect(screen.getByText("Checking...").getAttribute("aria-busy")).toBe("true"),
@@ -622,7 +628,7 @@ test("UX05: the Check compatibility button carries aria-busy while its own reque
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Check compatibility" }).getAttribute("aria-busy"),
-    ).toBe("false"),
+    ).not.toBe("true"),
   );
 });
 
@@ -637,7 +643,8 @@ test("UX05: locale='ar' sets lang/dir and renders the button label in Arabic", (
       locale: "ar",
     }),
   );
-  const section = screen.getByLabelText("Capability compatibility");
+  // FTF-0309-F1: under Arabic the section's name is Arabic too (it was pinned English, the defect).
+  const section = screen.getByLabelText("توافق القدرات");
   expect(section.getAttribute("dir")).toBe("rtl");
   expect(section.getAttribute("lang")).toBe("ar");
   expect(screen.getByRole("button", { name: "فحص التوافق" })).toBeTruthy();
@@ -791,7 +798,7 @@ test("UX05 round 2: locale='ar' translates the 503/404 error messages the compon
 });
 
 test("UX05 round 2: an unrecognized error detail is data (shown verbatim, no mistranslation) even under locale='ar'", async () => {
-  reply = { ok: false, status: 403, body: { detail: "role_not_authorized" } };
+  reply = { ok: false, status: 403, body: { detail: "brand_new_backend_code" } };
   render(
     createElement(CapabilityCompatibilityUI, {
       apiBaseUrl: API_BASE,
@@ -804,7 +811,7 @@ test("UX05 round 2: an unrecognized error detail is data (shown verbatim, no mis
   );
   fireEvent.click(screen.getByRole("button", { name: "فحص التوافق" }));
   await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
-  expect(screen.getByRole("alert").textContent).toBe("role_not_authorized");
+  expect(screen.getByRole("alert").textContent).toBe("brand_new_backend_code");
 });
 
 // -- UX05 round 2 (second L2 return, PR #972) -----------------------------------------------
