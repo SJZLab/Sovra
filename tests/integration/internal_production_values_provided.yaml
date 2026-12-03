@@ -4,6 +4,7 @@
 # have their own. Every name is a reserved `.invalid` name and every network a private CIDR: nothing
 # here describes a real installation.
 clusterServiceNetwork: 10.96.0.0/12
+clusterPodNetwork: 10.244.0.0/16
 provided:
   # Non-default ports on purpose: every link, setting and boundary entry must follow them.
   postgres:
