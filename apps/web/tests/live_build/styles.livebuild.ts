@@ -45,6 +45,8 @@ import { t0602 } from "../../components/evaluation-factory/strings_0602";
 import { STRINGS_0603 } from "../../components/evaluation-factory/suite_validation_locking";
 import { STRINGS_H011 } from "../../components/dataset-factory/dataset_mapping_wizard_ui";
 import { walkAction, walkMovedOn } from "./ux07_walk";
+import { UX07_REGISTRY, sweepParams } from "./ux07_registry";
+import { rbacParts } from "../../components/ui/rbac";
 import {
   DATASET_F2,
   ISSUE_A,
@@ -1383,3 +1385,142 @@ test("FTF-0501-F3 real build: a refused create, a finalize retry, Check status, 
     .toBe("upload-already-verified-text");
   await context.close();
 }, 120_000);
+
+// ---------------------------------------------------------------------------------------------
+// FTF-UX07 PR B: the all-journey sweep (fail-closed registry, no exempt list).
+
+test("FTF-UX07 sweep registry: exactly the journeys, at least one action each (fail-closed)", () => {
+  expect(Object.keys(UX07_REGISTRY).sort()).toEqual(JOURNEYS.map((j) => j.slug).sort());
+  for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
+    expect(actions.length, slug).toBeGreaterThan(0);
+  }
+});
+
+const sweepUrl = (slug: string, locale: "en" | "ar") => {
+  const journey = JOURNEYS.find((j) => j.slug === slug)!;
+  return `${base}/${slug}?${sweepParams(journey.params.map((p) => p.name))}&lang=${locale}`;
+};
+const focusState = (page: Page) =>
+  page.evaluate(() => {
+    const el = document.activeElement;
+    if (!el || el === document.body) return "BODY";
+    if (!el.isConnected) return "DETACHED";
+    return el.getAttribute("data-testid") ?? el.tagName;
+  });
+
+test("FTF-UX07 sweep: every registered action keeps focus off <body> while busy (slow) and after it settles (refused), en and ar", async () => {
+  const red: string[] = [];
+  for (const locale of ["en", "ar"] as const) {
+    for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
+      for (const action of actions) {
+        const where = `${locale} ${slug} :: ${action.name}`;
+        const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+        const page = await context.newPage();
+        try {
+          ux07.mode = "slow";
+          await page.goto(sweepUrl(slug, locale), { waitUntil: "networkidle" });
+          const trigger = page.locator(action.trigger).first();
+          try {
+            await trigger.waitFor({ state: "visible", timeout: 10_000 });
+          } catch {
+            red.push(`${where}: trigger not found (${action.trigger})`);
+            continue;
+          }
+          await action.setup?.(page);
+          await trigger.focus();
+          await page.keyboard.press("Enter");
+          await page.waitForTimeout(1200);
+          const during = await focusState(page);
+          await expect
+            .poll(() => page.locator('main [aria-busy="true"]').count(), { timeout: 6000 })
+            .toBe(0)
+            .catch(() => undefined);
+          await page.waitForTimeout(150);
+          const after = await focusState(page);
+          if (
+            during === "BODY" ||
+            during === "DETACHED" ||
+            after === "BODY" ||
+            after === "DETACHED"
+          ) {
+            red.push(`${where}: during=${during} after=${after}`);
+          }
+        } finally {
+          await context.close();
+        }
+      }
+    }
+  }
+  expect(red, red.join("\n")).toEqual([]);
+}, 900_000);
+
+test("FTF-UX07 sweep: a 403 role_not_authorized shows the shared access text on every journey (en and ar)", async () => {
+  const red: string[] = [];
+  for (const locale of ["en", "ar"] as const) {
+    // Both parts of the shared text: what happened, and what to do (a screen may put the code
+    // between them, as the review screen does).
+    const want = rbacParts("role_not_authorized", locale)!;
+    for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      try {
+        ux07.mode = "rbac";
+        await page.goto(sweepUrl(slug, locale), { waitUntil: "networkidle" });
+        // Whitespace-normalised: a screen may show the reason and the next step as two elements.
+        const shows = () =>
+          page.evaluate(({ reason, next }) => {
+            const all = document.body.innerText.replace(/\s+/g, " ");
+            return all.includes(reason) && all.includes(next);
+          }, want);
+        if (!(await shows())) {
+          const action = actions[0]!;
+          const trigger = page.locator(action.trigger).first();
+          if (await trigger.isVisible()) {
+            await action.setup?.(page);
+            await trigger.click();
+            await page.waitForTimeout(800);
+          }
+        }
+        if (!(await shows())) red.push(`${locale} ${slug}`);
+      } finally {
+        await context.close();
+      }
+    }
+  }
+  expect(red, `no shared access text on: ${red.join(", ")}`).toEqual([]);
+}, 600_000);
+
+test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the visited screen's live regions, none stale", async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  ux07.mode = "fast";
+  const regions = () =>
+    page.evaluate(() =>
+      Array.from(document.body.children)
+        .filter((el) => el.getAttribute("role") === "status" && el.getAttribute("aria-live"))
+        .map((el) => el.getAttribute("data-testid") ?? "?"),
+    );
+  const fresh: Record<string, string[]> = {};
+  for (const journey of JOURNEYS) {
+    await page.goto(sweepUrl(journey.slug, "en"), { waitUntil: "networkidle" });
+    fresh[journey.slug] = (await regions()).sort();
+  }
+  // Client-side: from one journey to the next through the app's own links.
+  await page.goto(`${base}/`, { waitUntil: "networkidle" });
+  for (const journey of JOURNEYS) {
+    await page.evaluate(
+      (href) => {
+        // Next's router, as the app's own links use it.
+        const next = (window as unknown as { next?: { router?: { push: (u: string) => unknown } } })
+          .next;
+        void next?.router?.push(href);
+      },
+      sweepUrl(journey.slug, "en").replace(base, ""),
+    );
+    await page.waitForURL((u) => u.pathname === `/${journey.slug}`, { timeout: 10_000 });
+    await page.waitForLoadState("networkidle");
+    await page.waitForTimeout(150);
+    expect((await regions()).sort(), journey.slug).toEqual(fresh[journey.slug]);
+  }
+  await context.close();
+}, 300_000);

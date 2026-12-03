@@ -199,7 +199,10 @@ test("a plain role_not_authorized listing is an error, not an empty list", async
   enqueue("GET", LIST_URL, fail(403, { detail: "role_not_authorized" }));
   fireEvent.click(screen.getByTestId("load-cases-button"));
   await waitFor(() => expect(screen.getByTestId("list-error")).toBeTruthy());
-  expect(screen.getByTestId("list-error").textContent).toContain("role may not");
+  // FTF-UX07 (N1): the shared access text (was this screen's own wording).
+  expect(screen.getByTestId("list-error").textContent).toContain(
+    "You do not have permission for this action. Ask an administrator for access.",
+  );
   expect(screen.queryByTestId("case-list")).toBeNull();
 });
 

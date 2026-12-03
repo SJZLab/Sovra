@@ -114,6 +114,7 @@ import {
   Pending,
   useFocusNext,
   useRequestAnnouncer,
+  rbacText,
 } from "../ui";
 import { dirFor, resolveLocale, t0602, type Locale } from "./strings_0602";
 
@@ -373,11 +374,15 @@ async function readFailure(response: Response, locale: Locale | string = "en"): 
   // FTF-UX06 round 2 (NOT-BILINGUAL): an unmapped server `detail` code keeps the exact raw text
   // round 1 shipped at the default English locale, but is never shown raw under Arabic -- a code
   // this build does not recognize degrades to the generic, already-localized `errGeneric` message.
-  const message = key
-    ? t0602(key, locale)
-    : detail && resolveLocale(locale) === "en"
-      ? detail
-      : t0602("errGeneric", locale, { status: response.status });
+  // FTF-UX07 (N1): an access refusal names its recovery from the shared map.
+  const access = rbacText(detail, locale);
+  const message = access
+    ? access
+    : key
+      ? t0602(key, locale)
+      : detail && resolveLocale(locale) === "en"
+        ? detail
+        : t0602("errGeneric", locale, { status: response.status });
   return {
     message,
     fieldErrors,

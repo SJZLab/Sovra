@@ -1042,7 +1042,12 @@ describe("[UX04-E] project form: typed errors keep state and never become succes
       "Could not reach the server",
     ],
     ["401", () => refused(401), "session has ended"],
-    ["403", () => refused(403, { detail: "role_not_authorized" }), "do not have access"],
+    // FTF-UX07 (N1): role_not_authorized is the shared access text.
+    [
+      "403",
+      () => refused(403, { detail: "role_not_authorized" }),
+      "You do not have permission for this action. Ask an administrator for access.",
+    ],
     ["404", () => refused(404, { detail: "not_found" }), "no longer exists"],
     [
       "409",

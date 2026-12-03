@@ -4,6 +4,7 @@
  * (`x-review-queue-error-status`) plus the RBAC codes. `tests/tasks/test_ftf_0520_p2.py` reads
  * REVIEW_ERRORS from this file and fails on any contract code without both languages.
  */
+import { rbacParts } from "../ui/rbac";
 import type { Locale } from "../ui/phrases";
 
 type Msg = { en: string; ar: string };
@@ -633,6 +634,9 @@ export const BLOCKING_CODES = new Set([
 ]);
 
 export function reviewError(code: string, locale: Locale): { reason: string; next: string } | null {
+  // FTF-UX07 (N1): an access refusal is the shared text, as its reason and its next step.
+  const access = rbacParts(code, locale);
+  if (access !== null) return access;
   if (!Object.hasOwn(REVIEW_ERRORS, code)) return null;
   const m = REVIEW_ERRORS[code]!;
   return locale === "ar" ? { reason: m.ar, next: m.next_ar } : { reason: m.en, next: m.next_en };

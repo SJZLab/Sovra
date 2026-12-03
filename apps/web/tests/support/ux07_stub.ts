@@ -6,10 +6,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { JSON_FIELDS } from "../../components/target-application/manifest_review_edit_ui_with_per_field_evidence";
 
-export type Ux07Mode = "fast" | "slow" | "refuse";
+// "rbac" (FTF-UX07 PR B sweep): every route under the organization refuses with 403
+// role_not_authorized. Under the other modes a route this stub does not script answers 404
+// not_found after the mode's delay (the sweep's "slow, then refused" case).
+export type Ux07Mode = "fast" | "slow" | "refuse" | "rbac";
 export const UX07_MODES: readonly Ux07Mode[] = ["fast", "slow", "refuse"];
 export const ux07 = { mode: "fast" as Ux07Mode };
-const DELAY: Record<Ux07Mode, number> = { fast: 300, slow: 1500, refuse: 300 };
+const DELAY: Record<Ux07Mode, number> = { fast: 300, slow: 1500, refuse: 300, rbac: 300 };
+const ORG_PATH_PREFIX = () => `/api/v1/organizations/${ORG_UX}`;
 
 export const ORG_UX = "70000000-0000-4000-8000-000000000001";
 export const PROJECT_UX = "70000000-0000-4000-8000-000000000002";
@@ -355,16 +359,19 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
 
 export async function handleUx07(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://stub");
-  if (!url.pathname.startsWith(PROJECT_PATH)) return false;
+  if (!url.pathname.startsWith(ORG_PATH_PREFIX())) return false;
   const route = routes.find((r) => r.method === req.method && r.path.test(url.pathname));
   const body = req.method === "GET" ? {} : await readJson(req);
   const mode = ux07.mode;
   await new Promise((ok) => setTimeout(ok, DELAY[mode]));
-  const [status, reply]: Reply = !route
-    ? [404, { detail: "not_found" }]
-    : mode === "refuse"
-      ? route.refuse
-      : route.ok(url, body);
+  const [status, reply]: Reply =
+    mode === "rbac"
+      ? [403, { detail: "role_not_authorized" }]
+      : !route
+        ? [404, { detail: "not_found" }]
+        : mode === "refuse"
+          ? route.refuse
+          : route.ok(url, body);
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(reply));
   return true;
 }

@@ -31,3 +31,19 @@ export function isRbacCode(code: string | null | undefined): code is string {
 export function rbacText(code: string | null | undefined, locale: Locale | string): string | null {
   return isRbacCode(code) ? phrase(RBAC_RECOVERY[code]!, resolveLocale(locale)) : null;
 }
+
+/**
+ * The same text in two parts, for screens that show the reason and the next step apart: every
+ * shared phrase is "<what happened>. <what to do>." (en and ar).
+ */
+export function rbacParts(
+  code: string | null | undefined,
+  locale: Locale | string,
+): { reason: string; next: string } | null {
+  const text = rbacText(code, locale);
+  if (text === null) return null;
+  const cut = text.indexOf(". ");
+  return cut < 0
+    ? { reason: text, next: "" }
+    : { reason: text.slice(0, cut + 1), next: text.slice(cut + 2) };
+}

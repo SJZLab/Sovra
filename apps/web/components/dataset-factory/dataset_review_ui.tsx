@@ -705,7 +705,9 @@ function ReviewInner({
           />
         )}
         {text ? (
-          <p data-testid={`${testId}-next`}>{text.next}</p>
+          text.next ? (
+            <p data-testid={`${testId}-next`}>{text.next}</p>
+          ) : null
         ) : r.code ? (
           refLine(`${testId}-next`, "unexpectedNext", r.code)
         ) : null}

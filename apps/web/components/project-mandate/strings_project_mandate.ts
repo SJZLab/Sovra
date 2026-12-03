@@ -4,6 +4,7 @@
  * Standard system phrases only (CLAUDE.md "Do without asking"): labels, helper text, validation and
  * error messages, empty-state and loading text. Nothing here is brand, pricing or legal copy.
  */
+import { rbacText } from "../ui/rbac";
 import {
   failureMessage,
   makeT,
@@ -234,6 +235,11 @@ export function mandateFailureMessage(
   area: MandateArea,
   locale: Locale | string = "en",
 ): string {
+  // FTF-UX07 (N1): an access refusal names its recovery from the shared map, never "retry".
+  if (failure.kind === "http") {
+    const access = rbacText(failure.detail, locale);
+    if (access !== null) return access;
+  }
   if (failure.kind !== "http") return failureMessage(failure, locale);
   switch (failure.status) {
     case 401:
