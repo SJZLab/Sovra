@@ -12,7 +12,10 @@ RUN --mount=type=secret,id=build_ca,required=false \
     && pip install --no-cache-dir --no-deps --require-hashes -r /opt/mlflow/requirements.txt \
     && pip check
 COPY entrypoint.sh bucket.py /opt/mlflow/
+# FTF-R008-P1-F2: the deployment's default-deny gate in front of every MLflow route, registered as
+# the `sovra-gate` MLflow app through its own entry-point metadata (no package installed).
+COPY gate /opt/mlflow/gate
 # Unprivileged: no root, no writable image layer needed (state lives in Postgres and object storage).
 USER 65534:65534
-ENV HOME=/tmp MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true
+ENV HOME=/tmp MLFLOW_DISABLE_TELEMETRY=true DO_NOT_TRACK=true PYTHONPATH=/opt/mlflow/gate
 ENTRYPOINT ["/bin/sh", "/opt/mlflow/entrypoint.sh"]

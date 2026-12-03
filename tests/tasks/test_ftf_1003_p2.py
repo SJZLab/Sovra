@@ -86,6 +86,11 @@ CONFIG_SHA = "b" * 64
 def check(description: str, condition: object) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            # the mutation gate's marker (set only for a mutant run, never a baseline): the
+            # first failed check already kills the mutant, so stop here instead of timing out
+            print(f"FAIL [{CID}] {description}", flush=True)
+            sys.exit(1)
 
 
 def code_of(action: Callable[[], object]) -> str | None:
@@ -903,6 +908,11 @@ class MemoryStore:
 
         binding.tenant_scoped_session_for = scoped
         self.inner = binding.SqlServingStore(factory, ORG, request_id="req-c")
+        # the fixture's database is ONE in-memory SQLite connection (StaticPool) shared by every
+        # thread: two sessions interleaving their transactions on it can miss committed rows (a
+        # CI flake: a test thread's transition read deployment_not_found while the controller
+        # polled). Postgres gives each session its own connection; here calls take turns.
+        self._lock = threading.RLock()
         self.approve_error: str | None = None
         self.create_error: str | None = None
         # the database becoming unreachable, per call kind
@@ -913,22 +923,26 @@ class MemoryStore:
             raise vc.StoreUnavailable
         if self.approve_error:
             raise store.ServingDeploymentError(self.approve_error)
-        return self.inner.approve(project_id, version_id)
+        with self._lock:
+            return self.inner.approve(project_id, version_id)
 
     def create(self, **kw: Any) -> vc.DeploymentRow:
         if "create" in self.unreachable:
             raise vc.StoreUnavailable
         if self.create_error:
             raise store.ServingDeploymentError(self.create_error)
-        return self.inner.create(**kw)
+        with self._lock:
+            return self.inner.create(**kw)
 
     def get(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> vc.DeploymentRow:
-        return self.inner.get(project_id, deployment_id)
+        with self._lock:
+            return self.inner.get(project_id, deployment_id)
 
     def transition(self, *a: Any, **kw: Any) -> vc.DeploymentRow:
         if "transition" in self.unreachable:
             raise vc.StoreUnavailable
-        return self.inner.transition(*a, **kw)
+        with self._lock:
+            return self.inner.transition(*a, **kw)
 
 
 class Secret:
@@ -1055,6 +1069,18 @@ class Case:
         )
         thread.start()
         return thread
+
+    def start_bounded(self, key: str, timeout: float = 20.0) -> Any:
+        """`start` for an outcome that must come back at once (a refusal): one that launches and
+        supervises instead would block for good, so it is stopped and reported HUNG after
+        `timeout` -- the proof fails in seconds, not at the mutation gate's per-mutant limit."""
+        thread = self.start_async(key)
+        thread.join(timeout)
+        if thread.is_alive():
+            self.controller.request_stop()
+            thread.join(30)
+            return vc.ServingOutcome("HUNG", "start_did_not_return")
+        return self.result
 
     def wait_event(self, name: str, timeout: float = 15.0) -> bool:
         deadline = time.monotonic() + timeout
@@ -1968,7 +1994,7 @@ def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
     result = case.controller.stop(PROJECT, uuid.UUID(row3.id), wait_s=20)
     closer.join(20)
     check(
-        "live controller: SIGTERM, then TERMINATED from the record",
+        f"live controller: SIGTERM, then TERMINATED from the record ({controller.returncode} {result.status} {result.code} {result.deployment and result.deployment.state})",
         controller.returncode == -signal.SIGTERM
         and result.status == "TERMINATED"
         and result.deployment.state == "terminated",
@@ -2046,7 +2072,7 @@ def review_fixes(fx: Any, gate: Gate, factory: Any) -> None:
     replaying = t803.FakeLeaseStore()
     replaying.acquire_result = (t803.lease_row(), True)
     case = Case(fx, gate, factory, lease_store=replaying)
-    result = case.start("replayed")
+    result = case.start_bounded("replayed")
     check(
         f"replayed lease: REFUSED deployment_key_in_use (got {result.status} {result.code})",
         result.status == "REFUSED" and result.code == "deployment_key_in_use",

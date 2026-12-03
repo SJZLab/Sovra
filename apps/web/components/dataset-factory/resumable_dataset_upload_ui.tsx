@@ -74,10 +74,11 @@
  * FTF-H029.
  */
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 import { Button, Dialog } from "../ui";
 import { dirFor, type Locale, phrase, resolveLocale } from "../ui/phrases";
+import { journeyHref } from "./journey_href";
 import { ERRORS_0501, M0501, purposeLabel0501, type M0501Key } from "./strings_0501";
 
 // Redeclared from the server's own closed vocabularies (no shared TS/Python
@@ -621,7 +622,7 @@ interface Failure {
 
 /** FTF-0501-F1: a message in both languages. English is a plain string, exactly as certified;
  * Arabic may hold nodes (server data isolated in <bdi>). */
-export type Txt = { en: string; ar: ReactNode };
+export type Txt = { en: ReactNode; ar: ReactNode };
 
 const arNumber = (n: number): string => new Intl.NumberFormat("ar").format(n);
 
@@ -650,11 +651,25 @@ function codeText(detail: string): Txt | null {
 /** An unrecognised server code under Arabic: the localized "unexpected answer", the code once, as
  * data. (English keeps the certified wording, which never named the code.) */
 function unexpected(code: string): ReactNode {
+  // FTF-0501-F3: the code sits inside the sentence, before its full stop.
   return (
     <>
-      {M0501.unexpectedAnswer.ar} (<bdi>{code}</bdi>)
+      {M0501.unexpectedAnswer.ar.replace(/\.$/, "")} (<bdi>{code}</bdi>).
     </>
   );
+}
+
+/** `{name}` placeholders filled with data isolated in <bdi>, in both languages. */
+function txtData(key: M0501Key, vars: Record<string, string>): Txt {
+  const fill = (template: string): ReactNode => (
+    <>
+      {template.split(/(\{\w+\})/).map((piece, i) => {
+        const m = /^\{(\w+)\}$/.exec(piece);
+        return m && Object.hasOwn(vars, m[1]!) ? <bdi key={i}>{vars[m[1]!]}</bdi> : piece;
+      })}
+    </>
+  );
+  return { en: fill(M0501[key].en), ar: fill(M0501[key].ar) };
 }
 
 function describeText(status: number, detail: string | null): Txt {
@@ -665,9 +680,10 @@ function describeText(status: number, detail: string | null): Txt {
     ? base
     : {
         en: base.en,
+        // FTF-0501-F3: two sentences, not run together.
         ar: (
           <>
-            {base.ar} {unexpected(detail)}
+            {base.ar}. {unexpected(detail)}
           </>
         ),
       };
@@ -730,7 +746,15 @@ function networkErrorMessage(caught: unknown, write: boolean): Txt {
           "{reason}",
           caught instanceof TypeError ? M0501.unreachable.ar : M0501.unknownError.ar,
         );
-  return { en: `network error: ${reason}`, ar };
+  // FTF-0501-F3: English names the cause too (it showed the browser's raw text); any other
+  // thrown error keeps its own message in English.
+  const en =
+    caught instanceof SyntaxError
+      ? M0501[write ? "unreadableWrite" : "unreadableRead"].en
+      : caught instanceof TypeError
+        ? `network error: ${M0501.unreachable.en}`
+        : `network error: ${reason}`;
+  return { en, ar };
 }
 
 const MALFORMED_MESSAGE: Txt = { en: M0501.malformed.en, ar: M0501.malformed.ar };
@@ -752,6 +776,53 @@ type Phase =
   | "rejected"
   | "storage_unavailable"
   | "malformed";
+
+/** FTF-0501-F3: visually hidden, still read by assistive technology. */
+const SR_ONLY: CSSProperties = {
+  position: "absolute",
+  inlineSize: "1px",
+  blockSize: "1px",
+  overflow: "hidden",
+  clipPath: "inset(50%)",
+  whiteSpace: "nowrap",
+};
+
+/** FTF-0501-F3: after an action, focus goes to the new step's outcome (never <body>). */
+function stepFocusTarget(phase: Phase, hasError: boolean): string {
+  switch (phase) {
+    case "idle":
+      return hasError ? "upload-error-text" : "upload-purpose-select";
+    case "resumable":
+      return hasError ? "upload-resume-error" : "upload-resume-text";
+    case "creating":
+    case "uploading":
+      return "upload-progress-text";
+    case "interrupted":
+      return "upload-interrupted-text";
+    case "ready_to_finalize":
+      return "upload-all-parts-uploaded";
+    case "finalizing":
+      return "upload-finalizing-text";
+    case "accepted":
+      return "upload-accepted-text";
+    case "already_verified":
+      return "upload-already-verified-text";
+    case "incomplete":
+      return "upload-incomplete-text";
+    case "conflict":
+      return "upload-conflict-text";
+    case "finalize_retry":
+      return "upload-finalize-retry-text";
+    case "expired":
+      return "upload-expired-text";
+    case "rejected":
+      return "upload-rejected-text";
+    case "storage_unavailable":
+      return "upload-storage-unavailable-text";
+    case "malformed":
+      return "upload-malformed-text";
+  }
+}
 
 const FINALIZE_PHASES: readonly Phase[] = [
   "ready_to_finalize",
@@ -845,8 +916,40 @@ function UploadInner({
     document.querySelector<HTMLElement>('[data-testid="upload-purpose-select"]')?.focus();
   }, [needsFocusOnIdle, phase]);
 
+  // FTF-0501-F3 (WCAG 2.4.3): every action unmounts the control it was started from, so focus
+  // follows the step. A user action arms it; then each new phase -- and each new error in the same
+  // phase -- moves focus to that step's outcome (stepFocusTarget). Nothing moves before the user
+  // has acted (the first render keeps the page's own focus).
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusArmed = useRef(false);
+  const lastFocused = useRef<{ phase: Phase; error: Txt | null } | null>(null);
+  useEffect(() => {
+    if (!focusArmed.current) return;
+    const previous = lastFocused.current;
+    const newError = errorMessage !== null && errorMessage !== previous?.error;
+    if (previous && previous.phase === phase && !newError) return;
+    lastFocused.current = { phase, error: errorMessage };
+    const target =
+      rootRef.current?.querySelector<HTMLElement>(
+        `[data-testid="${stepFocusTarget(phase, errorMessage !== null)}"]`,
+      ) ??
+      (phase === "ready_to_finalize"
+        ? rootRef.current?.querySelector<HTMLElement>('[data-testid="upload-dataset-name-input"]')
+        : null);
+    // Never take focus from somewhere else on the page: only from <body> (a control that just
+    // unmounted) or from inside this component.
+    const active = document.activeElement;
+    const ours = !active || active === document.body || !!rootRef.current?.contains(active);
+    if (target && ours && active !== target) target.focus();
+  }, [phase, errorMessage]);
+
+  // FTF-0501-F3 (WCAG 4.1.3): the progress is announced politely and throttled -- at the start,
+  // each time another quarter of the parts is done, and at the end -- never once per part.
+  const [announcedDone, setAnnouncedDone] = useState<number | null>(null);
+
   async function exclusive(run: () => Promise<void>) {
     if (busyRef.current) return;
+    focusArmed.current = true;
     busyRef.current = true;
     try {
       await run();
@@ -1122,15 +1225,7 @@ function UploadInner({
       setErrorMessage(
         reason === null
           ? txt("rejected")
-          : (codeText(reason) ?? {
-              en: `rejected: ${reason}`,
-              // The upload was rejected for a reason this screen does not know: say both.
-              ar: (
-                <>
-                  {M0501.rejected.ar}: {unexpected(reason)}
-                </>
-              ),
-            }),
+          : (codeText(reason) ?? txtData("rejectedUnknown", { code: reason })),
       );
       setPhase("rejected");
       return;
@@ -1284,9 +1379,34 @@ function UploadInner({
   const uploadedCount = uploadedParts.length;
   const allPartsUploaded = partCount > 0 && uploadedCount >= partCount;
   const isFinalizing = phase === "finalizing";
+  const running = phase === "creating" || phase === "uploading";
+  useEffect(() => {
+    if (!running) {
+      setAnnouncedDone(null);
+      return;
+    }
+    if (!partCount) return;
+    const quarter = (n: number) => Math.floor((n * 4) / partCount);
+    setAnnouncedDone((prev) =>
+      prev === null || quarter(uploadedCount) > quarter(prev) || uploadedCount === partCount
+        ? uploadedCount
+        : prev,
+    );
+  }, [running, uploadedCount, partCount]);
+
+  function startNewUpload() {
+    focusArmed.current = true;
+    resetToIdle();
+  }
+  const newUploadButton = (
+    <Button data-testid="upload-new-button" onClick={startNewUpload}>
+      {t("newUpload")}
+    </Button>
+  );
 
   return (
     <div
+      ref={rootRef}
       data-testid="resumable-dataset-upload-ui"
       aria-label={M0501.region[lang]}
       lang={lang}
@@ -1296,12 +1416,12 @@ function UploadInner({
     >
       {phase === "resumable" && resumableDraft && (
         <section data-testid="upload-resume-banner">
-          <p data-testid="upload-resume-text">
+          <p data-testid="upload-resume-text" tabIndex={-1}>
             {phrase("resumeBannerBeforeName", locale)} &quot;
             <bdi>{resumableDraft.fileName}</bdi>&quot; {phrase("resumeBannerAfterName", locale)}
           </p>
           {errorMessage && (
-            <p role="alert" data-testid="upload-resume-error">
+            <p role="alert" data-testid="upload-resume-error" tabIndex={-1}>
               {errorMessage && say(errorMessage)}
             </p>
           )}
@@ -1368,7 +1488,7 @@ function UploadInner({
       {phase === "idle" && (
         <section data-testid="upload-form">
           {errorMessage && (
-            <p role="alert" data-testid="upload-error-text">
+            <p role="alert" data-testid="upload-error-text" tabIndex={-1}>
               {errorMessage && say(errorMessage)}
             </p>
           )}
@@ -1425,8 +1545,8 @@ function UploadInner({
       )}
 
       {(phase === "creating" || phase === "uploading") && (
-        <section data-testid="upload-progress">
-          <p data-testid="upload-progress-text">
+        <section data-testid="upload-progress" aria-busy="true">
+          <p data-testid="upload-progress-text" tabIndex={-1}>
             {partCount
               ? t("progress", { done: uploadedCount, total: partCount })
               : lang === "ar"
@@ -1444,10 +1564,19 @@ function UploadInner({
           />
         </section>
       )}
+      {/* FTF-0501-F3: the progress announcer sits outside the aria-busy section, so assistive
+          technology does not hold its updates back. */}
+      {(phase === "creating" || phase === "uploading") && (
+        <p role="status" data-testid="upload-progress-announce" style={SR_ONLY}>
+          {announcedDone !== null && partCount
+            ? t("progress", { done: announcedDone, total: partCount })
+            : ""}
+        </p>
+      )}
 
       {phase === "interrupted" && session && (
         <section data-testid="upload-interrupted">
-          <p data-testid="upload-interrupted-text">
+          <p data-testid="upload-interrupted-text" tabIndex={-1}>
             {t("interrupted", { done: uploadedCount, total: partCount })}
           </p>
           {errorMessage && (
@@ -1468,7 +1597,9 @@ function UploadInner({
       {FINALIZE_PHASES.includes(phase) ? (
         <section data-testid="upload-finalize">
           {allPartsUploaded && phase !== "incomplete" && (
-            <p data-testid="upload-all-parts-uploaded">{t("allUploaded")}</p>
+            <p role="status" data-testid="upload-all-parts-uploaded" tabIndex={-1}>
+              {t("allUploaded")}
+            </p>
           )}
           {(!allPartsUploaded || phase === "incomplete") && session && (
             <button
@@ -1499,26 +1630,48 @@ function UploadInner({
         </section>
       ) : null}
 
-      {phase === "finalizing" && <p data-testid="upload-finalizing-text">{t("finalizing")}</p>}
+      {phase === "finalizing" && (
+        <p role="status" data-testid="upload-finalizing-text" tabIndex={-1}>
+          {t("finalizing")}
+        </p>
+      )}
 
       {phase === "accepted" && dataset && (
         <section data-testid="upload-accepted" role="status">
-          <p data-testid="upload-accepted-text">{t("created")}</p>
+          <p data-testid="upload-accepted-text" tabIndex={-1}>
+            {t("created")}
+          </p>
           <p data-testid="upload-accepted-dataset-id">
             <bdi>{dataset.id}</bdi>
           </p>
+          <p>
+            <a
+              data-testid="upload-open-report"
+              href={journeyHref(
+                "dataset-report",
+                { organizationId, projectId, datasetId: dataset.id },
+                locale,
+              )}
+            >
+              {t("openReport")}
+            </a>
+          </p>
+          {newUploadButton}
         </section>
       )}
 
       {phase === "already_verified" && (
-        <p role="status" data-testid="upload-already-verified-text">
-          {t("alreadyVerified")}
-        </p>
+        <>
+          <p role="status" data-testid="upload-already-verified-text" tabIndex={-1}>
+            {t("alreadyVerified")}
+          </p>
+          {newUploadButton}
+        </>
       )}
 
       {phase === "malformed" && (
         <section data-testid="upload-malformed">
-          <p role="alert" data-testid="upload-malformed-text">
+          <p role="alert" data-testid="upload-malformed-text" tabIndex={-1}>
             {errorMessage && say(errorMessage)}
           </p>
           {session && (
@@ -1530,25 +1683,31 @@ function UploadInner({
               {t("checkStatus")}
             </button>
           )}
-          <button type="button" data-testid="upload-malformed-back-button" onClick={leaveMalformed}>
+          <Button
+            data-testid="upload-malformed-back-button"
+            onClick={() => {
+              focusArmed.current = true;
+              leaveMalformed();
+            }}
+          >
             {t("back")}
-          </button>
+          </Button>
         </section>
       )}
 
       {phase === "incomplete" && (
-        <p role="alert" data-testid="upload-incomplete-text">
+        <p role="alert" data-testid="upload-incomplete-text" tabIndex={-1}>
           {errorMessage && say(errorMessage)}
         </p>
       )}
       {phase === "conflict" && (
-        <p role="alert" data-testid="upload-conflict-text">
+        <p role="alert" data-testid="upload-conflict-text" tabIndex={-1}>
           {errorMessage && say(errorMessage)}
         </p>
       )}
       {phase === "finalize_retry" && (
         <>
-          <p role="alert" data-testid="upload-finalize-retry-text">
+          <p role="alert" data-testid="upload-finalize-retry-text" tabIndex={-1}>
             {errorMessage && say(errorMessage)}
           </p>
           <button
@@ -1561,17 +1720,23 @@ function UploadInner({
         </>
       )}
       {phase === "expired" && (
-        <p role="alert" data-testid="upload-expired-text">
-          {errorMessage ? say(errorMessage) : t("expiredFallback")}
-        </p>
+        <>
+          <p role="alert" data-testid="upload-expired-text" tabIndex={-1}>
+            {errorMessage ? say(errorMessage) : t("expiredFallback")}
+          </p>
+          {newUploadButton}
+        </>
       )}
       {phase === "rejected" && (
-        <p role="alert" data-testid="upload-rejected-text">
-          {errorMessage && say(errorMessage)}
-        </p>
+        <>
+          <p role="alert" data-testid="upload-rejected-text" tabIndex={-1}>
+            {errorMessage && say(errorMessage)}
+          </p>
+          {newUploadButton}
+        </>
       )}
       {phase === "storage_unavailable" && (
-        <p role="alert" data-testid="upload-storage-unavailable-text">
+        <p role="alert" data-testid="upload-storage-unavailable-text" tabIndex={-1}>
           {errorMessage && say(errorMessage)}
         </p>
       )}
