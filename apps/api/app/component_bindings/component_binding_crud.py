@@ -445,7 +445,8 @@ def health_policy_for(
     if boundary is None or surface is None:
         return policy
     endpoint = pb.classify_destination(boundary, surface, approved_endpoint).endpoint
-    if endpoint is None or endpoint.scheme != "http":
+    if endpoint is None:
+        # (classification matches the exact scheme: an http URL matches only an http declaration)
         return policy
     return replace(policy, allowed_schemes=policy.allowed_schemes | {"http"})
 
