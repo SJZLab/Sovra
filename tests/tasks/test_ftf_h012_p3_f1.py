@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501 -- check labels carry the measured outcome on one line
 """FTF-H012-P3-F1 -- no source read, and no guarded call, is unbounded in time.
 
 The certifier's finding (FTF-H012-P3, BLOCKING 1): `timeout` bounds one socket operation only, so
