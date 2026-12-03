@@ -304,6 +304,11 @@ def manifest_suite() -> None:
             lambda p: p["spec"]["containers"][0].pop("terminationMessagePolicy"),
             "termination_message",
         ),
+        (
+            "no container serves a port (so none carries the message)",
+            lambda p: p["spec"]["containers"][0].pop("ports"),
+            "termination_message",
+        ),
         ("hostNetwork", lambda p: p["spec"].__setitem__("hostNetwork", True), "hostNetwork"),
         (
             "hostPort",
@@ -1242,6 +1247,24 @@ def termination_message_writer(fx: Any) -> None:
     )
 
 
+def pod_codes_closed() -> None:
+    """Every literal code the pod can end with -- run_pod's own endings, _supervise's returns and
+    the engine probe's unsafe failures, the only ones that end it -- is in the closed set the controller accepts, so
+    a new ending is never silently read as engine_exited."""
+    pod_source = Path(sp.__file__).read_text(encoding="utf-8")
+    probe_source = Path(vc.__file__).read_text(encoding="utf-8")
+    ended = (
+        set(re.findall(r'end\(\s*"[A-Z]+",\s*"([a-z_]+)"', pod_source))
+        | set(re.findall(r'return "([a-z_]+)"', pod_source))
+        | set(re.findall(r'ProbeResult\(\s*False,\s*"([a-z_]+)",\s*unsafe=True', probe_source))
+    )
+    check(
+        f"termination message: every code the pod ends with is in the closed set ({sorted(ended)})",
+        {"startup_timeout", "authentication_not_enforced", "termination_unverified"} <= ended
+        and ended <= sp.POD_OUTCOME_CODES,
+    )
+
+
 def _load_entry() -> Any:
     import importlib.util
 
@@ -1263,6 +1286,7 @@ def main() -> None:
         pod_group_termination(fx)
         pod_fail_closed(fx)
         termination_message_writer(fx)
+        pod_codes_closed()
     finally:
         fx.close()
     failures = FAILURES + p1.FAILURES

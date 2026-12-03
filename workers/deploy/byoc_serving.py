@@ -673,8 +673,9 @@ class ByocServingController:
         if isinstance(message, str):
             try:
                 document = json.loads(message)
-            # at most 4096 bytes nest at most ~2048 deep, which the parser reads without
-            # recursing out (proven: a message nested past that falls back like any malformed one)
+            # at most 4096 bytes nest at most ~2048 deep, which the supported runtime's parser
+            # (Python 3.12+, CI and the Factory image) reads without recursing out (proven: a
+            # message nested 4000 deep falls back like any malformed one)
             except ValueError:
                 document = None
             outcome = document.get("outcome") if isinstance(document, dict) else None

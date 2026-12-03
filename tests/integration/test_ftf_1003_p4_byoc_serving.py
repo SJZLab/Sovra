@@ -687,7 +687,12 @@ def weights_drift(owner: Any, env: dict[str, str], image: str, allowed: str, den
         and row.state in ("terminated", "failed"),
     )
     check("drift", "never ready", not any(e.get("event") == "ready" for e in events))
-    recorded = [json.loads(m) for m in messages if m]
+    recorded = []
+    for m in messages:
+        try:
+            recorded.append(json.loads(m or ""))
+        except ValueError:
+            recorded.append(m)
     check(
         "drift",
         f"the kubelet recorded the final answer as the termination message ({messages})",
