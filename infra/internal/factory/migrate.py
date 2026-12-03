@@ -28,7 +28,17 @@ APP_ROLE = "sovra_app"
 APP_ROLE_CONNECTION_LIMIT = 40
 DATABASE = "factory"
 MIGRATION_OWNER = "factory_migrate"
-HOST = "postgres"
+# The database host: the compact placement's `postgres` service, or the organisation's provided
+# PostgreSQL in INTERNAL_PRODUCTION (SOVRA_DB_HOST). TLS comes from libpq's own PGSSLMODE /
+# PGSSLROOTCERT, which both alembic (psycopg) and the connection below read.
+HOST = os.environ.get("SOVRA_DB_HOST", "postgres")
+if not HOST:
+    # Set but empty is a misconfiguration, never "use the default" (fail closed).
+    raise SystemExit("SOVRA_DB_HOST is set but empty")
+# Its port (SOVRA_DB_PORT): 5432 when unset; set but empty or not a number is refused.
+PORT = os.environ.get("SOVRA_DB_PORT", "5432")
+if not PORT.isdigit() or not 1 <= int(PORT) <= 65535:
+    raise SystemExit("SOVRA_DB_PORT must be a port number")
 
 
 def _secret(name: str) -> str:
@@ -42,7 +52,7 @@ def main() -> int:
     env = dict(os.environ)
     env["PGPASSWORD"] = _secret("sovra_db_factory_migrate")
     env["SOVRA_APP_DB_PASSWORD"] = _secret("sovra_db_sovra_app")
-    env["SOVRA_DATABASE_URL"] = f"postgresql+psycopg://{MIGRATION_OWNER}@{HOST}:5432/{DATABASE}"
+    env["SOVRA_DATABASE_URL"] = f"postgresql+psycopg://{MIGRATION_OWNER}@{HOST}:{PORT}/{DATABASE}"
     api = Path(__file__).resolve().parents[3] / "apps/api"
     done = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"], cwd=api, env=env, check=False
@@ -52,6 +62,7 @@ def main() -> int:
         return 1
     with psycopg.connect(
         host=HOST,
+        port=int(PORT),
         dbname=DATABASE,
         user=MIGRATION_OWNER,
         password=env["PGPASSWORD"],
