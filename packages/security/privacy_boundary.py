@@ -858,8 +858,8 @@ def _open(
     # sent) and its watchdog fires at once.
     if not _valid_deadline(deadline):
         raise InvalidBoundaryRequestError("deadline must be a positive finite number")
-    remaining: float | None = deadline - (time.monotonic() - started)
-    if remaining is not None and remaining <= 0:
+    remaining: float = deadline - (time.monotonic() - started)
+    if remaining <= 0:
         # Spent before any socket: a failed call, with no request sent.
         raise BoundaryTransportError("in-boundary call exceeded its deadline")
     conn: HTTPConnection = _build_connection(
@@ -867,7 +867,7 @@ def _open(
         endpoint.host,
         pinned_ip,
         endpoint.port,
-        timeout if remaining is None else min(timeout, remaining),
+        min(timeout, remaining),
     )
     watchdog = None if remaining is None else _Watchdog(conn, remaining)
     try:
@@ -1034,8 +1034,7 @@ def _fetch(
         timeout=timeout,
         allow_telemetry=allow_telemetry,
     )
-    if not _valid_deadline(deadline):
-        raise InvalidBoundaryRequestError("deadline must be a positive finite number")
+    # The deadline is checked by _open, before any socket.
     if type(body_budget) is not BodyBudget:
         raise InvalidBoundaryRequestError("body_budget must be a BodyBudget")
     status, response_headers, raw = _perform(
@@ -1215,8 +1214,7 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
     def _metered(self, data: bytes) -> bytes:
         """Accounts one read; a read the meter cut short is never a quiet end of data."""
         try:
-            if self._meter.expired:
-                raise BodyTooSlowError("the response body exceeded its time budget")
+            # check() refuses every read once the watchdog has fired.
             self._meter.check(len(data))
         except BodyTooSlowError:
             raise BoundaryDeadlineError("in-boundary response exceeded its time budget") from None
@@ -1228,8 +1226,6 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
         """Reads `amt` bytes (all, for None) one socket read at a time, metering each, so a
         rate floor binds inside one large read and not only between reads. Returns the data
         and whether the body ended."""
-        if amt == 0:
-            return b"", False
         parts: list[bytes] = []
         got = 0
         while amt is None or got < amt:
@@ -1343,8 +1339,7 @@ def _open_stream(
         raise InvalidBoundaryRequestError("body must be bytes")
     if caller_policy is not None and type(caller_policy) is not ConnectionPolicy:
         raise InvalidBoundaryRequestError("caller_policy must be a ConnectionPolicy")
-    if not _valid_deadline(deadline):
-        raise InvalidBoundaryRequestError("deadline must be a positive finite number")
+    # The deadline is checked by _open, before any socket.
     if type(body_budget) is not BodyBudget:
         raise InvalidBoundaryRequestError("body_budget must be a BodyBudget")
     name, endpoint, decision, request_headers = _admit(
@@ -1552,9 +1547,8 @@ class BoundaryGuardedStream(AbstractContextManager["BoundaryGuardedStream"]):
             if meter.expired:
                 raise BodyTooSlowError("the response body exceeded its time budget") from None
             raise StreamCutError("in-boundary stream read failed") from None
-        # A read the meter cut short is never a quiet end of data (FTF-H012-P3-F1).
-        if meter.expired:
-            raise BodyTooSlowError("the response body exceeded its time budget")
+        # A read the meter cut short is never a quiet end of data: check() refuses every read
+        # once the watchdog has fired (FTF-H012-P3-F1).
         meter.check(len(data))
         if not data and size != 0 and (response.length or 0) > 0:
             raise StreamCutError("in-boundary stream ended before its declared length")
@@ -1639,7 +1633,9 @@ def guarded_fetch_in_boundary(
     caller's policy must also admit the address the boundary pinned. A refusal
     maps to H006's `OutboundPolicyError` (a policy denial, never an outage) and a
     transport failure to `OutboundGuardError`, so callers keep their handling."""
-    if type(body_budget) is BodyBudget and body_budget.min_rate_bps is not None:
+    if type(body_budget) is not BodyBudget:
+        raise OutboundGuardError("body_budget must be a BodyBudget")
+    if body_budget.min_rate_bps is not None:
         raise OutboundGuardError("a non-stream fetch takes a total only (size it from the body)")
     check_max_bytes(max_bytes)
     boundary = runtime_private_boundary()

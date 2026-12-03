@@ -504,9 +504,8 @@ class GuardedStreamResponse:
                 raise BodyTooSlowError("the response body exceeded its time budget") from None
             raise
         if meter is not None:
-            # A read the watchdog cut short is never a quiet end of the body.
-            if meter.expired:
-                raise BodyTooSlowError("the response body exceeded its time budget")
+            # A read the watchdog cut short is never a quiet end of the body: check() refuses
+            # every read once the watchdog has fired.
             meter.check(len(data))
             if not data:
                 meter.stop()

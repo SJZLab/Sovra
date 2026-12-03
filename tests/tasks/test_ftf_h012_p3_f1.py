@@ -49,7 +49,7 @@ import urllib.request
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 for _p in (ROOT, ROOT / "apps/api"):
@@ -108,6 +108,17 @@ class _Drip(socketserver.BaseRequestHandler):
             if not chunk:
                 return
             data += chunk
+        head_end = data.index(b"\r\n\r\n") + 4
+        sent_length = 0
+        for line in data[:head_end].split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                sent_length = int(line.split(b":", 1)[1])
+        # Read a request body whole before answering, so a large upload is not reset.
+        while len(data) - head_end < sent_length:
+            chunk = self.request.recv(65536)
+            if not chunk:
+                return
+            data += chunk
         path = data.split(b" ", 2)[1].decode().split("?")[0]
         page = path.startswith("/rest/")
         body = PAGE if page else BODY
@@ -134,6 +145,32 @@ class _Drip(socketserver.BaseRequestHandler):
                 for byte in body:
                     self.request.sendall(bytes([byte]))
                     time.sleep(0.1)
+            elif mode == "rstbody":
+                self.request.sendall(head + body[:1000])
+                time.sleep(0.1)
+                # An abortive close (linger on, 0 s): the peer sees a reset mid-body.
+                self.request.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, (1).to_bytes(4, "little") + bytes(4)
+                )
+                # Closed here, so no orderly shutdown (FIN) goes out first.
+                self.request.close()
+                return
+            elif mode == "loc200":
+                self.request.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nLocation: /fast\r\n"
+                    b"Connection: close\r\n\r\nhere"
+                )
+            elif mode in ("r1", "r2"):
+                target = b"/fast" if mode == "r1" else b"/r1"
+                self.request.sendall(
+                    b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: "
+                    + target
+                    + b"\r\nConnection: close\r\n\r\n"
+                )
+            elif mode == "pause":
+                self.request.sendall(head)
+                time.sleep(1.0)
+                self.request.sendall(body)
             elif mode == "reset":
                 self.request.setsockopt(
                     socket.SOL_SOCKET, socket.SO_LINGER, (1).to_bytes(4, "little") * 2
@@ -176,10 +213,20 @@ def _header_deadline(got: object) -> bool:
     return type(got) is og.OutboundGuardError and got.deadline_expired is True
 
 
-def timed(call: Callable[[], Any]) -> tuple[Any, float]:
+class Hung(Exception):
+    """A call still running at timed()'s limit: a bound that did not hold."""
+
+
+def timed(call: Callable[[], Any], limit: float = 45.0) -> tuple[Any, float]:
+    """(outcome, seconds). The call runs in a daemon thread, so a bound that fails makes the
+    check RED at `limit` instead of hanging the proof."""
+    box: list[Any] = []
     started = time.monotonic()
-    got = outcome(call)
-    return got, time.monotonic() - started
+    worker = threading.Thread(target=lambda: box.append(outcome(call)), daemon=True)
+    worker.start()
+    worker.join(limit)
+    took = time.monotonic() - started
+    return (box[0] if box else Hung(f"still running after {limit:g} s")), took
 
 
 def drain(stream: Any) -> bytes:
@@ -244,6 +291,224 @@ def part_g() -> None:
         f"a buffered close-delimited body past its total is BodyTooSlowError, never a short body "
         f"({type(got).__name__}, {took:.2f} s)",
         isinstance(got, og.BodyTooSlowError) and took < 2.0,
+    )
+    not_budget = outcome(lambda: og.BodyMeter(lambda: None, (60.0, None, 20.0)))  # type: ignore[arg-type]
+    check(
+        cid,
+        f"a meter refuses anything but a BodyBudget ({type(not_budget).__name__})",
+        type(not_budget) is og.OutboundGuardError,
+    )
+    # The watchdog's mark alone refuses the next read (the clock is held back so only the
+    # mark can be what refuses it).
+    fired_meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=0.05))
+    deadline_at = time.monotonic() + 2.0
+    while not fired_meter.expired and time.monotonic() < deadline_at:
+        time.sleep(0.01)
+    held = og.time.monotonic
+    og.time.monotonic = lambda: held() - 1000.0
+    try:
+        got = outcome(lambda: fired_meter.check(1))
+    finally:
+        og.time.monotonic = held
+    check(
+        cid,
+        f"after the watchdog fired, the next read is BodyTooSlowError ({type(got).__name__})",
+        fired_meter.expired and isinstance(got, og.BodyTooSlowError),
+    )
+    # The total is inclusive: a read exactly at it is refused.
+    fake = [1000.0]
+    saved_monotonic = og.time.monotonic
+    og.time.monotonic = lambda: fake[0]
+    try:
+        edge = og.BodyMeter(lambda: None, og.BodyBudget(total_s=60.0))
+        fake[0] = 1060.0
+        got = outcome(lambda: edge.check(1))
+    finally:
+        og.time.monotonic = saved_monotonic
+        edge.stop()
+    check(
+        cid,
+        f"a read exactly at the total is BodyTooSlowError ({type(got).__name__})",
+        isinstance(got, og.BodyTooSlowError),
+    )
+    # The end of a body (a read of 0 bytes) is never judged by the rate floor.
+    fake = [1000.0]
+    og.time.monotonic = lambda: fake[0]
+    try:
+        ending = og.BodyMeter(
+            lambda: None, og.BodyBudget(total_s=60.0, min_rate_bps=1000, window_s=1.0)
+        )
+        fake[0] = 1000.5
+        ending.check(10_000)
+        fake[0] = 1003.0
+        got = outcome(lambda: ending.check(0))
+    finally:
+        og.time.monotonic = saved_monotonic
+        ending.stop()
+    check(
+        cid,
+        f"the end of a body after a pause is not under the floor ({got!r})",
+        got is None,
+    )
+    # The window is exactly the last window_s: a sample at its start leaves it.
+    fake = [1000.0]
+    og.time.monotonic = lambda: fake[0]
+    try:
+        windowed = og.BodyMeter(
+            lambda: None, og.BodyBudget(total_s=60.0, min_rate_bps=1000, window_s=1.0)
+        )
+        fake[0] = 1000.5
+        windowed.check(600)
+        fake[0] = 1001.5
+        got = outcome(lambda: windowed.check(600))
+    finally:
+        og.time.monotonic = saved_monotonic
+        windowed.stop()
+    check(
+        cid,
+        f"600 bytes in the last 1 s window is under a 1000 B/s floor ({type(got).__name__})",
+        isinstance(got, og.BodyTooSlowError),
+    )
+    # The floor is judged from the first full window on, inclusive.
+    fake = [1000.0]
+    og.time.monotonic = lambda: fake[0]
+    try:
+        first = og.BodyMeter(
+            lambda: None, og.BodyBudget(total_s=60.0, min_rate_bps=1000, window_s=1.0)
+        )
+        fake[0] = 1001.0
+        got = outcome(lambda: first.check(500))
+    finally:
+        og.time.monotonic = saved_monotonic
+        first.stop()
+    check(
+        cid,
+        f"500 bytes over exactly the first 1 s window is under a 1000 B/s floor ({type(got).__name__})",
+        isinstance(got, og.BodyTooSlowError),
+    )
+    # A stopped meter (the body ended in time) never aborts later.
+    late: list[bool] = []
+    stopped = og.BodyMeter(lambda: late.append(True), og.BodyBudget(total_s=0.2))
+    stopped.stop()
+    time.sleep(0.4)
+    check(
+        cid,
+        f"a meter stopped before its total never fires ({late}, expired={stopped.expired})",
+        late == [] and not stopped.expired,
+    )
+
+    # A read the watchdog broke with a socket error is BodyTooSlowError, never a raw OSError;
+    # the same error before the budget stays the socket's own failure.
+    class _Broken:
+        def read1(self, _size: int) -> bytes:
+            raise ConnectionResetError("reset by the watchdog's shutdown")
+
+    for expire, want in ((True, og.BodyTooSlowError), (False, ConnectionResetError)):
+        broken_meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=60.0))
+        if expire:
+            broken_meter._expired = True
+        streamed = og.GuardedStreamResponse(
+            status=200,
+            headers={},
+            final_url="x",
+            _connection=None,  # type: ignore[arg-type]
+            _response=_Broken(),  # type: ignore[arg-type]
+            _meter=broken_meter,
+        )
+        got = outcome(partial(streamed.read_chunk, 10))
+        broken_meter.stop()
+        check(
+            cid,
+            f"a socket error on a stream read {'after' if expire else 'before'} the watchdog "
+            f"fired is {want.__name__} ({type(got).__name__})",
+            type(got) is want,
+        )
+    # close() stops the meter and releases the connection once, however often it is called.
+    closes: list[str] = []
+
+    class _Conn:
+        def close(self) -> None:
+            closes.append("conn")
+
+    closing_meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=0.2))
+    twice = og.GuardedStreamResponse(
+        status=200,
+        headers={},
+        final_url="x",
+        _connection=_Conn(),  # type: ignore[arg-type]
+        _response=None,  # type: ignore[arg-type]
+        _meter=closing_meter,
+    )
+    twice.close()
+    twice.close()
+    time.sleep(0.3)
+    check(
+        cid,
+        f"a stream closed twice releases its connection once and its meter never fires "
+        f"({closes}, expired={closing_meter.expired})",
+        closes == ["conn"] and not closing_meter.expired and twice.read_chunk(10) == b"",
+    )
+    # The header deadline does not shorten the body's reads: after the headers, each read
+    # waits up to the caller's own timeout again (here a 1 s pause under a 0.6 s deadline).
+    got = outcome(
+        lambda: drain(
+            og.guarded_stream_fetch(
+                f"{BASE}/pause", POLICY, method="GET", timeout=3.0, deadline=0.6
+            )
+        )
+    )
+    check(
+        cid,
+        f"a body that pauses past the header deadline but within the read timeout is read "
+        f"whole ({type(got).__name__})",
+        got == BODY,
+    )
+    got = outcome(lambda: og.guarded_fetch(f"{BASE}/pause", POLICY, timeout=3.0, deadline=0.6).body)
+    check(
+        cid,
+        f"a buffered body that pauses past the header deadline but within the read timeout "
+        f"is read whole ({type(got).__name__})",
+        got == BODY,
+    )
+    # A deadline spent before the first socket (here by the address check alone) is a plain
+    # failed call: no request is sent.
+    for spent_name, spent_call in (
+        ("guarded_fetch", partial(og.guarded_fetch, f"{BASE}/fast", POLICY, deadline=1e-9)),
+        (
+            "guarded_stream_fetch",
+            partial(og.guarded_stream_fetch, f"{BASE}/fast", POLICY, method="GET", deadline=1e-9),
+        ),
+    ):
+        before_spent = SERVER_STATS["connections"]
+        got = outcome(spent_call)
+        check(
+            cid,
+            f"{spent_name}: a deadline spent before any socket is an OutboundGuardError with no "
+            f"request sent ({type(got).__name__})",
+            type(got) is og.OutboundGuardError
+            and "exceeded the call deadline" in str(got)
+            and SERVER_STATS["connections"] == before_spent,
+        )
+    # A body cut by the peer (not by the budget) is the plain connection failure.
+    got = outcome(lambda: og.guarded_fetch(f"{BASE}/rstbody", POLICY))
+    check(
+        cid,
+        f"a buffered body the peer resets is a plain connection failure, not too slow "
+        f"({type(got).__name__}: {got})",
+        type(got) is og.OutboundGuardError and "failed" in str(got) and not got.deadline_expired,
+    )
+    # Only a redirect status is followed: a 200 that carries a Location is the answer itself.
+    following = dataclasses.replace(POLICY, allow_redirects=True)
+    got = outcome(lambda: og.guarded_fetch(f"{BASE}/loc200", following).body)
+    check(cid, f"a 200 with a Location header is not followed ({str(got)[:20]!r})", got == b"here")
+    one_hop = dataclasses.replace(POLICY, allow_redirects=True, max_redirects=1)
+    hop = outcome(lambda: og.guarded_fetch(f"{BASE}/r1", one_hop).body)
+    hops = outcome(lambda: og.guarded_fetch(f"{BASE}/r2", one_hop))
+    check(
+        cid,
+        f"max_redirects=1 follows one redirect and refuses the second "
+        f"({type(hop).__name__}, {type(hops).__name__})",
+        hop == BODY and type(hops).__name__ == "OutboundPolicyError",
     )
     # The read-side total: a read after the total is refused even when the watchdog has not
     # run yet (a 60 s timer cannot be what fires here; the clock is moved past it).
@@ -395,6 +660,236 @@ PROFILES: dict[str, Any] = {"organization_profile": "zero_egress", "project_prof
 def part_b() -> None:
     cid = "FTF-H012-P3-F1 B"
     declared = _boundary()
+    # A budget spent exactly at the connect step (remaining == 0) builds no connection. The
+    # clock is moved only for _open's own two readings: its start, then the deadline later.
+    real_clock = pb.time.monotonic
+    opened: list[float] = []
+
+    def open_clock() -> float:
+        if sys._getframe(1).f_code.co_name != "_open":
+            return real_clock()
+        opened.append(1000.0 if not opened else 1000.5)
+        return opened[-1]
+
+    built: list[str] = []
+    real_build = pb._build_connection
+
+    def build(*a: Any, **k: Any) -> Any:
+        built.append("conn")
+        return real_build(*a, **k)
+
+    pb.time.monotonic = open_clock
+    pb._build_connection = build
+    try:
+        got = outcome(
+            lambda: pb.boundary_fetch(declared, "source", f"{BASE}/fast", deadline=0.5, **PROFILES)
+        )
+    finally:
+        pb.time.monotonic = real_clock
+        pb._build_connection = real_build
+    check(
+        cid,
+        f"a deadline spent exactly at the connect step builds no connection "
+        f"({type(got).__name__}, {built})",
+        isinstance(got, pb.BoundaryTransportError) and built == [] and len(opened) == 2,
+    )
+    # A whole body is returned whole; a body cut short of its Content-Length is a failure.
+    whole = outcome(lambda: pb.boundary_fetch(declared, "source", f"{BASE}/fast", **PROFILES))
+    cut = outcome(lambda: pb.boundary_fetch(declared, "source", f"{BASE}/short", **PROFILES))
+    check(
+        cid,
+        f"boundary_fetch returns a complete body and refuses a truncated one "
+        f"({type(whole).__name__}, {type(cut).__name__})",
+        getattr(whole, "body", None) == BODY
+        and getattr(whole, "status", None) == 200
+        and type(cut) is pb.BoundaryTransportError,
+    )
+    # The request body bound: bytes up to _MAX_BODY_BYTES go out; anything else is refused
+    # before any socket.
+    before_body = SERVER_STATS["connections"]
+    bodies = [
+        outcome(
+            partial(
+                pb.boundary_fetch,
+                declared,
+                "source",
+                f"{BASE}/fast",
+                method="POST",
+                body=sent,
+                **PROFILES,
+            )
+        )
+        for sent in cast(tuple[Any, ...], ("text", b"x" * (pb._MAX_BODY_BYTES + 1)))
+    ]
+    refused_before_socket = SERVER_STATS["connections"] == before_body
+    at_bound = outcome(
+        partial(
+            pb.boundary_fetch,
+            declared,
+            "source",
+            f"{BASE}/fast",
+            method="POST",
+            body=b"x" * pb._MAX_BODY_BYTES,
+            **PROFILES,
+        )
+    )
+    check(
+        cid,
+        f"boundary_fetch sends a body of exactly the bound and refuses a str or a larger one "
+        f"before any socket ({[type(b).__name__ for b in bodies]}, {type(at_bound).__name__})",
+        all(type(b) is pb.InvalidBoundaryRequestError for b in bodies)
+        and refused_before_socket
+        and getattr(at_bound, "status", None) == 200,
+    )
+
+    # Reads that each fill their request exactly stay metered to the end.
+    def one_byte_reads() -> int:
+        with pb.open_boundary_stream(
+            declared, "source", f"{BASE}/bdrip", body_budget=og.BodyBudget(total_s=0.5), **PROFILES
+        ) as exact:
+            n = 0
+            while exact.read(1):
+                n += 1
+            return n
+
+    got, took = timed(one_byte_reads)
+    check(
+        cid,
+        f"open_boundary_stream: one-byte reads past the total are BoundaryDeadlineError "
+        f"({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, pb.BoundaryDeadlineError) and took < 2.0,
+    )
+
+    # The in-boundary guarded stream classifies a broken read by the meter: after the
+    # watchdog fired it is BodyTooSlowError; before, the read's own failure.
+    class _Raising:
+        length = None
+
+        def __init__(self, exc: BaseException) -> None:
+            self.exc = exc
+
+        def read1(self, _size: int) -> bytes:
+            raise self.exc
+
+    class _FakeStream:
+        def __init__(self, exc: BaseException, expired: bool) -> None:
+            self._conn = None
+            self.status = 200
+            self.headers: dict[str, str] = {}
+            self._response = _Raising(exc)
+            self._meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=60.0))
+            self._meter._expired = expired
+
+    seen_kinds = []
+    for exc, expired in (
+        (ConnectionResetError("x"), True),
+        (og.IncompleteRead(b""), True),
+        (ConnectionResetError("x"), False),
+        (og.IncompleteRead(b""), False),
+    ):
+        fake_stream = _FakeStream(exc, expired)
+        got = outcome(partial(pb.BoundaryGuardedStream(fake_stream, "x").read_chunk, 10))  # type: ignore[arg-type]
+        fake_stream._meter.stop()
+        seen_kinds.append(type(got).__name__)
+    check(
+        cid,
+        f"in-boundary guarded stream: a broken read is BodyTooSlowError after the watchdog, "
+        f"else its own failure ({seen_kinds})",
+        seen_kinds
+        == ["BodyTooSlowError", "BodyTooSlowError", "ConnectionResetError", "StreamCutError"],
+    )
+    # Every entry point refuses a body budget that is not a BodyBudget, before any socket.
+    not_a_budget: Any = (1.0, None, 20.0)
+    refusers: tuple[tuple[str, Callable[[], Any]], ...] = (
+        (
+            "guarded_stream_fetch",
+            partial(
+                og.guarded_stream_fetch,
+                f"{BASE}/fast",
+                POLICY,
+                method="GET",
+                body_budget=not_a_budget,
+            ),
+        ),
+        (
+            "guarded_fetch",
+            partial(og.guarded_fetch, f"{BASE}/fast", POLICY, body_budget=not_a_budget),
+        ),
+        (
+            "boundary_fetch",
+            partial(
+                pb.boundary_fetch,
+                declared,
+                "source",
+                f"{BASE}/fast",
+                body_budget=not_a_budget,
+                **PROFILES,
+            ),
+        ),
+        (
+            "open_boundary_stream",
+            partial(
+                pb.open_boundary_stream,
+                declared,
+                "source",
+                f"{BASE}/fast",
+                body_budget=not_a_budget,
+                **PROFILES,
+            ),
+        ),
+    )
+    with _Installed(declared):
+        refusers += (
+            (
+                "guarded_stream_fetch_in_boundary",
+                partial(
+                    pb.guarded_stream_fetch_in_boundary,
+                    f"{BASE}/fast",
+                    POLICY,
+                    surface="source",
+                    method="GET",
+                    body_budget=not_a_budget,
+                ),
+            ),
+            (
+                "guarded_fetch_in_boundary",
+                partial(
+                    pb.guarded_fetch_in_boundary,
+                    f"{BASE}/fast",
+                    POLICY,
+                    surface="source",
+                    body_budget=not_a_budget,
+                ),
+            ),
+        )
+        before_floor = SERVER_STATS["connections"]
+        floored = outcome(
+            lambda: pb.guarded_fetch_in_boundary(
+                f"{BASE}/fast",
+                POLICY,
+                surface="source",
+                body_budget=og.BodyBudget(total_s=30.0, min_rate_bps=1000, window_s=0.5),
+            )
+        )
+        check(
+            cid,
+            f"guarded_fetch_in_boundary refuses a rate floor (its body is one read) before any "
+            f"socket ({type(floored).__name__})",
+            type(floored) is og.OutboundGuardError
+            and "total only" in str(floored)
+            and SERVER_STATS["connections"] == before_floor,
+        )
+        for name, call in refusers:
+            before_refusal = SERVER_STATS["connections"]
+            got = outcome(call)
+            check(
+                cid,
+                f"{name} refuses a body budget that is not a BodyBudget before any socket "
+                f"({type(got).__name__})",
+                isinstance(got, og.OutboundGuardError | pb.InvalidBoundaryRequestError)
+                and "BodyBudget" in str(got)
+                and SERVER_STATS["connections"] == before_refusal,
+            )
     with _Installed(declared):
         got, took = timed(
             lambda: pb.guarded_stream_fetch_in_boundary(
@@ -642,6 +1137,63 @@ def part_s() -> None:
         f"({getattr(got, 'code', got)!r})",
         isinstance(got, si.SourceIngestionError) and got.code == "source_too_slow",
     )
+
+    # A mid-body failure that is not a deadline stays that failure, never a quiet end.
+    class _Failing:
+        status = 200
+        headers: dict[str, str] = {}
+
+        def read_chunk(self, _size: int) -> bytes:
+            raise og.OutboundGuardError("connection reset mid-body")
+
+    got = outcome(lambda: s3._GuardedStream(_Failing()).read(4096))
+    check(
+        cid,
+        f"a stream read that fails for another reason raises that failure, not source_too_slow "
+        f"and not an empty read ({type(got).__name__})",
+        type(got) is og.OutboundGuardError,
+    )
+    # The in-boundary stream: headers or a body dripped past the step are source_too_slow.
+    for path, label in (("hdrip", "headers"), ("bdrip", "a body")):
+        inside = s3.SourceTransport(POLICY, _boundary(), si.StepClock(0.6))
+
+        def pull(path: str = path, inside: Any = inside) -> bytes:
+            stream = inside.open(f"{BASE}/{path}", {})
+            try:
+                out = b""
+                while True:
+                    data = stream.read(4096)
+                    if not data:
+                        return out
+                    out += data
+            finally:
+                stream.close()
+
+        got, took = timed(pull)
+        check(
+            cid,
+            f"an in-boundary stream whose {label} drip past the step is source_too_slow "
+            f"({getattr(got, 'code', got)!r}, {took:.2f} s)",
+            getattr(got, "code", None) == "source_too_slow" and took < 2.0,
+        )
+    marked = og.OutboundGuardError("deadline")
+    marked.deadline_expired = True
+    verdicts = [
+        s3._refusal(e).code
+        for e in (
+            pb.BoundaryDeadlineError("x"),
+            marked,
+            og.BodyTooSlowError("x"),
+            og.OutboundGuardError("reset"),
+            pb.BoundaryTransportError("reset"),
+        )
+    ]
+    check(
+        cid,
+        f"a request that never got an answer: each deadline kind is source_too_slow, any other "
+        f"failure source_unavailable ({verdicts})",
+        verdicts == ["source_too_slow"] * 3 + ["source_unavailable"] * 2,
+    )
     before = SERVER_STATS["connections"]
     spent = s3.SourceTransport(POLICY, None, si.StepClock(0.0))
     got = outcome(lambda: spent.open(f"{BASE}/fast", {}))
@@ -719,6 +1271,35 @@ def part_r() -> None:
 
 def part_e() -> None:
     cid = "FTF-H012-P3-F1 E"
+    # The runtime hands each transport the step's own clock, or a fresh one on its budget.
+    from app.datasets import dataset_source_ingestion_service as svc
+
+    runtime = svc.IngestionRuntime(storage=None, secret_config=None, step_budget_s=7.0)
+    s3_grant = s3.parse_s3_source_grant(
+        {
+            "endpoint": "https://s3.customer.example:9443",
+            "region": "eu-west-1",
+            "bucket": "corp-data",
+            "prefix": "teams/a/",
+        },
+        '{"access_key_id": "AKIDEXAMPLE", "secret_access_key": "SECRETEXAMPLE"}',
+    )
+    given = si.StepClock(3.0)
+    makers: tuple[tuple[Callable[..., Any], Any], ...] = (
+        (runtime.transport, s3_grant),
+        (runtime.rest_transport, _rest_grant("clock")),
+    )
+    for make, grant in makers:
+        own, passed = make(grant), make(grant, given)
+        check(
+            cid,
+            f"{make.__name__}: a passed clock is used as is; none gets a fresh one on the "
+            f"runtime's budget ({own.clock.remaining():.2f} s)",
+            passed.clock is given
+            and isinstance(own.clock, si.StepClock)
+            and own.clock is not given
+            and 6.0 < own.clock.remaining() <= 7.0,
+        )
     part = si.MIN_PART_BYTES
 
     def chunks(_position: object) -> Any:
@@ -919,6 +1500,51 @@ def part_p() -> None:
         cid,
         f"a spent step budget stops before the next page ({getattr(got, 'code', got)!r})",
         getattr(got, "code", None) == "source_too_slow",
+    )
+
+    # The read-only check is bounded too: a failure there after the watchdog fired is
+    # source_too_slow; without a watchdog it is the driver's own verdict.
+    class _StallCursor(_Cursor):
+        def execute(self, query: Any, params: Any = None) -> None:
+            time.sleep(0.3)
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    class _Stalled(_Conn):
+        def cursor(self) -> Any:
+            return _StallCursor()
+
+    fired = pg._SocketWatchdog(si.StepClock(0.05))
+    got = outcome(
+        lambda: pg.connect_source(
+            grant, "10.0.0.1", timeout_ms=1000, connect=lambda **k: _Stalled(), watchdog=fired
+        )
+    )
+    fired.stop()
+    plain = outcome(
+        lambda: pg.connect_source(
+            grant, "10.0.0.1", timeout_ms=1000, connect=lambda **k: _Stalled()
+        )
+    )
+    check(
+        cid,
+        f"a read-only check cut by the watchdog is source_too_slow; without one it is the "
+        f"driver's verdict ({getattr(got, 'code', got)!r}, {getattr(plain, 'code', plain)!r})",
+        getattr(got, "code", None) == "source_too_slow"
+        and isinstance(plain, si.SourceIngestionError)
+        and plain.code != "source_too_slow",
+    )
+    refused = outcome(
+        lambda: next(
+            pg.postgres_extract_chunks(
+                grant, snapshot, "10.0.0.1", None, connect=connect, step=si.StepClock(5.0)
+            )
+        )
+    )
+    check(
+        cid,
+        f"an extract whose connection fails is the driver's typed verdict "
+        f"({type(refused).__name__}: {getattr(refused, 'code', refused)!r})",
+        isinstance(refused, si.SourceIngestionError),
     )
 
 
