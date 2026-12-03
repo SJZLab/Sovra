@@ -830,6 +830,23 @@ def part_assistant() -> None:
         and rb.assistant_response_identity({"choices": [{"message": {" id": "a"}}]})
         != rb.assistant_response_identity({"choices": [{"message": {" id": "b"}}]}),
     )
+
+    def identity_or_error(body: Any) -> Any:
+        try:
+            return rb.assistant_response_identity(body)
+        except Exception as exc:  # noqa: BLE001 -- the type is the evidence
+            return type(exc).__name__
+
+    odd_shapes = [
+        identity_or_error({"choices": [{"message": "plain text"}]}),
+        identity_or_error({"choices": ["not a choice"]}),
+        identity_or_error({"output": ["not an item", None]}),
+    ]
+    check(
+        "ASSISTANT",
+        f"an answer whose parts are not mappings still has an identity, never an error ({odd_shapes})",
+        all(type(v) is str and len(v) == 64 for v in odd_shapes),
+    )
     responses_api = {"id": "r1", "output": [{"id": "o1", "type": "message", "content": "a"}]}
     check(
         "ASSISTANT",
