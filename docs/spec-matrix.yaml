@@ -10194,6 +10194,16 @@ FTF-0809:
     cluster's labels and UID among them, recorded as a deployment decision in C-GPU-04; a listed
     orphan whose record replays CLEARED is cleared under provision's open distinct-key record
     (tests/tasks/test_ftf_0808_f2.py).
+    FTF-0809-P3 (PROVISIONAL, Control-plane rulings 2026-12-02): the local sweep is deployed as the
+    `orphan-sweeper` service of the internal compact placement (role `sweeper`, every
+    SOVRA_SWEEP_EVERY_SECONDS, default 60, for SOVRA_SWEEP_ORGANIZATIONS, as sovra_app only); a
+    tmpfs liveness file (time and status) feeds its healthcheck; a pass that overruns five intervals
+    exits for the restart policy; each pass alerts `unattributed_gpu_process` for a device with a
+    GPU compute process and no lease in the swept organizations (alert only). Proven in
+    tests/tasks/test_ftf_0809_p3.py (18 mutants RED) and live with compose
+    (tests/integration/test_ftf_0809_p3_sweeper_service.py: a never-beaten lease released with
+    nobody invoking a CLI; unconfigured = unhealthy, lease untouched; frozen = unhealthy). Limits:
+    the BYOC sweep and GPU-host co-location are FTF-R008-P2. Not self-certified (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: sweep_once
   proving_test: tests/tasks/test_ftf_0809.py
