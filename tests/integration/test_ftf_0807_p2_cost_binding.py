@@ -106,7 +106,7 @@ LEDGER_INSERT = (
 )
 
 
-def _profile(factory: Any, ctx: TenantContext, label: str) -> uuid.UUID:
+def _profile(factory: Any, ctx: TenantContext, label: str, rate: str = "1.10") -> uuid.UUID:
     with tenant_scoped_session_for(factory, ctx) as session:
         return create_cost_profile(
             session,
@@ -114,7 +114,7 @@ def _profile(factory: Any, ctx: TenantContext, label: str) -> uuid.UUID:
             profile_type="local_hardware",
             label=label,
             rate_unit="per_gpu_hour",
-            rate_amount=Decimal("1.10"),
+            rate_amount=Decimal(rate),
             currency="USD",
             source="proof worksheet",
             rate_recorded_at=datetime.now(UTC) - timedelta(days=1),
@@ -341,6 +341,45 @@ def check_ledger(
         and cancelled[0]["accrued_cost"] > 0
         and cancelled[0]["status"] == "PENDING"
         and "lifetime_open" in cancelled[0]["pending_reasons"],
+    )
+
+    # --- the "rounded up" money rule, through the CLI, the ledger and the database ---------------
+    # A rate of 0.0001 per GPU hour makes any lifetime up to an hour cost far less than 0.0001:
+    # rounded UP it is exactly 0.0001, half-even or floor would print and store 0.0000.
+    tiny_profile = _profile(factory, ctx_a, "tiny rate", "0.0001")
+    tiny_device = leases.DeviceCandidate(0, "NVIDIA TINY", f"GPU-tiny-{suffix}", 80 * GIB, 79 * GIB)
+    actor_t = leases.DeviceLeaseActor("worker", "cost-proof", "req-tiny")
+    with tenant_scoped_session_for(factory, ctx_a) as session:
+        acquired = leases.acquire_device_lease(
+            session,
+            ctx_a,
+            actor_t,
+            holder_ref="job-tiny",
+            min_vram_bytes=10 * GIB,
+            candidates=(tiny_device,),
+        ).lease
+        tiny_id, tiny_epoch = acquired.id, acquired.fencing_epoch
+    with tenant_scoped_session_for(factory, ctx_a) as session:
+        leases.release_device_lease(
+            session, ctx_a, actor_t, tiny_id, holder_ref="job-tiny", fencing_epoch=tiny_epoch
+        )
+    code, tiny_body, tiny_err = entry(
+        "local_nvidia", org_a, "job-tiny", tiny_id, tiny_profile, "--record"
+    )
+    tiny_rows = rows("compute_cost_ledger", tiny_id)
+    check(
+        f"rounding: a started instance at a tiny rate is PRINTED as 0.0001, never 0.0000 "
+        f"({tiny_body} {tiny_err})",
+        code == 0
+        and tiny_body["accrued_cost"] == "0.0001"
+        and tiny_body["components"]["lifetime"] == "0.0001",
+    )
+    check(
+        "rounding: the amount RECORDED in the ledger (numeric(24,4)) is the printed, rounded-up one",
+        len(tiny_rows) == 1
+        and tiny_rows[0]["accrued_cost"] == Decimal("0.0001")
+        and tiny_rows[0]["outstanding"] == Decimal("0.0001")
+        and str(tiny_rows[0]["accrued_cost"]) == "0.0001",
     )
 
     # --- BLOCKED writes nothing, stays visible with its code ------------------------------------
