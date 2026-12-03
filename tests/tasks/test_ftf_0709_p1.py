@@ -575,6 +575,14 @@ def quant_suite() -> None:
             "compute_dtype_differs_from_config",
         ),
         (
+            # certifier E2: a bf16 job whose 4-bit layers compute in fp16 is a silent
+            # compute-dtype change against the config, never accepted as bf16
+            "Q4d computed in fp16 for a bf16 config",
+            {**FOUR_BIT, "compute_dtype": "torch.float16"},
+            QLORA_BF16,
+            "compute_dtype_differs_from_config",
+        ),
+        (
             "Q4c a 4-bit config with neither bf16 nor fp16",
             {**FOUR_BIT, "compute_dtype": None},
             {"load_in_4bit": True},
