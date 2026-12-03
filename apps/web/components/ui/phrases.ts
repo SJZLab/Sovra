@@ -178,6 +178,10 @@ export const PHRASES = {
     ar: "يتم تحميل الربط الحالي والمصنفات المتاحة وسجل التغييرات كل على حدة. استخدم الأزرار الثلاثة أدناه لتحميل كل منها.",
   },
   checkCompatibility: { en: "Check compatibility", ar: "فحص التوافق" },
+  // FTF-0309-F1: the section's accessible name, in the page's language.
+  capabilityCompatibilityLabel: { en: "Capability compatibility", ar: "توافق القدرات" },
+  // FTF-UX07: the check's result, announced at any speed.
+  compatCheckedResult: { en: "Compatibility checked.", ar: "تم فحص التوافق." },
   // "..." (three literal periods), byte-for-byte unchanged from the pre-UX05 English text, so the
   // certified FTF-0309 tests' exact-text queries (`getByText("Checking...")`) keep matching.
   checkingCompatibility: { en: "Checking...", ar: "جارٍ الفحص..." },

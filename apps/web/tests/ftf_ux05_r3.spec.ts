@@ -1458,7 +1458,12 @@ describe("a failed reload does not leave the previous result beside the error", 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1300);
     });
-    expect(screen.getByRole("status").textContent).toContain("Checking");
+    expect(
+      screen
+        .getAllByRole("status")
+        .map((el) => el.textContent)
+        .join(" "),
+    ).toContain("Checking");
   });
 });
 

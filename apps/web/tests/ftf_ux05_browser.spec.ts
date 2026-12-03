@@ -704,7 +704,7 @@ const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const ROOT_SELECTOR: Record<Kind, string> = {
   catalog: '[data-testid="model-catalog-ui"]',
   mapping: '[data-testid="model-to-artifact-mapping-ui"]',
-  compat: 'section[aria-label="Capability compatibility"]',
+  compat: '[data-testid="capability-compatibility-ui"]',
   cost: '[data-testid="cost-profile-panel"]',
 };
 
