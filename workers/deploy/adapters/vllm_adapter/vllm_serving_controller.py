@@ -138,6 +138,7 @@ _CONTROLLER_KEYS: Final = frozenset(
     {"organization_id", "project_id", "model_version_id", "deployment_id", "host", "port"}
 )
 _PROBE_TIMEOUT_S: Final = 10.0
+_HEALTH_POLL_S: Final = 0.05
 
 
 def readiness_window_s(probe_interval_s: float) -> float:
@@ -1192,7 +1193,10 @@ class ServingController:
         host = self._settings.bind_host
         server_class = _V6Server if _is_v6(host) else ThreadingHTTPServer
         server = server_class((host, self._settings.health_port), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        # a short poll: closing the health endpoint returns within one poll, not 0.5 s
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": _HEALTH_POLL_S}, daemon=True
+        )
         thread.start()
         return server
 

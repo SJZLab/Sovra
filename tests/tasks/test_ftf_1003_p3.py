@@ -975,6 +975,9 @@ def health_answer_split() -> None:
         f"live but not ready: /health/live 200, /health/ready 503 ({live[0]} {ready[0]})",
         live[0] == 200 and ready[0] == 503 and b'"unavailable"' in ready[1],
     )
+    # only the exact route name selects liveness (the front passes "live" / "ready" verbatim)
+    near = [controller._health_answer(which)[0] for which in ("LIVE", " live", "live ")]
+    check(f"only the exact name 'live' selects liveness ({near})", near == [503, 503, 503])
     controller._supervision.ready = True
     both = controller._health_answer("live")[0], controller._health_answer("ready")[0]
     check(f"live and ready: both 200 ({both})", both == (200, 200))
@@ -1117,6 +1120,33 @@ def controller_never_writes_front_port() -> None:
         and writes(source + "\nfront._engine_port = 8001\n") != []
         and writes(source + "\nsetattr(front, '_engine_port', 1)\n") != []
         and writes(source + "\nfront.__dict__.update(_engine_port=1)\n") != [],
+    )
+
+
+def listeners_close_promptly() -> None:
+    """The front and the controller's health endpoint poll their listeners every 0.05 s, so
+    closing either returns within one short poll (socketserver's default is 0.5 s)."""
+    import socketserver
+    from unittest import mock
+
+    original = socketserver.BaseServer.serve_forever
+    polls: list[tuple[str, float]] = []
+
+    def recording(server: Any, poll_interval: float = 0.5) -> None:
+        polls.append((type(server).__name__, poll_interval))
+        original(server, poll_interval)
+
+    with mock.patch.object(socketserver.BaseServer, "serve_forever", recording):
+        front, _events, _port = standalone(p2.free_port())
+        front.close()
+        with world() as (fx, gate, factory):
+            case = p2.Case(fx, gate, factory)
+            health = case.controller._serve_health()
+            health.shutdown()
+            health.server_close()
+    check(
+        f"the front and the health endpoint poll every 0.05 s ({polls})",
+        sorted(interval for _, interval in polls) == [0.05, 0.05],
     )
 
 
@@ -1679,6 +1709,7 @@ def main() -> None:
     # check, so the sections that cost under a second run before the deadline-bound front proofs.
     controller_never_writes_front_port()
     health_answer_split()
+    listeners_close_promptly()
     deadline_edge()
     health_checks_through_front()
     refusal_evidence()

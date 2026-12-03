@@ -2665,9 +2665,18 @@ def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
         return [pgid]
 
     case.provider.terminate_now = terminate  # type: ignore[method-assign]
+    # the kill-and-verify wait (10 s) passes on a virtual clock: each controller sleep advances
+    # it, so the group is still checked many times but the proof does not wait out real seconds
+    skew = [0.0]
+
+    def advance(seconds: float) -> None:
+        skew[0] += seconds
+
     with (
         mock.patch.object(vc, "process_start_time", unreadable),
         mock.patch.object(vc, "group_members", stuck),
+        mock.patch.object(case.controller, "_clock", lambda: time.monotonic() + skew[0]),
+        mock.patch.object(case.controller, "_sleep", advance),
     ):
         result = case.start(key="identity-unreadable-stuck")
     check(

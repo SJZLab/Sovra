@@ -174,7 +174,10 @@ class ServingFront:
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # a short poll: close() (socketserver.shutdown) returns within one poll, not 0.5 s
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": _POLL_S}, daemon=True
+        )
         self._thread.start()
 
     def close(self) -> None:
