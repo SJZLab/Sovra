@@ -17,7 +17,8 @@ within that bound. The other commands print one JSON object. Exit codes: 0 ok
 that cannot be reached is BLOCKED `store_unavailable`), 2 usage.
 
 Configuration (environment): `SOVRA_DATABASE_URL` (app role), `SOVRA_SERVING_BIND_HOST`,
-`SOVRA_SERVING_PORT`, `SOVRA_SERVING_HEALTH_PORT`, `SOVRA_SERVING_API_KEY_REF`
+`SOVRA_SERVING_PORT` (the bounded front), `SOVRA_SERVING_HEALTH_PORT`,
+`SOVRA_SERVING_ENGINE_PORT` (the engine, loopback only), `SOVRA_SERVING_API_KEY_REF`
 (`openbao://...`), `SOVRA_SERVING_APPROVED_ROOTS`, `SOVRA_SERVING_RUN_DIR`,
 `SOVRA_SERVING_MIN_VRAM_GB`, `SOVRA_OPENBAO_ADDR` / `SOVRA_OPENBAO_TOKEN`, and the local provider's
 own `SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS` (the run directory must lie under one).
@@ -39,6 +40,8 @@ from typing import Any
 _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT / "apps" / "api") not in sys.path:
     sys.path.insert(0, str(_ROOT / "apps" / "api"))
+
+from packages.security.content_free_telemetry import TelemetryEvent  # noqa: E402
 
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (  # noqa: E402
     ServingController,
@@ -104,6 +107,11 @@ def _parser() -> argparse.ArgumentParser:
 
 def _print(document: Mapping[str, object]) -> None:
     print(json.dumps(document, sort_keys=True), flush=True)
+
+
+def _event_to_stderr(event: TelemetryEvent) -> None:
+    """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
+    print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
 
 
 def main(
@@ -215,6 +223,7 @@ def _main(
         secrets_source=secrets_source or OpenBaoSecretSource(environ),
         provider=provider,
         emit=_print,
+        events=_event_to_stderr,
         **dict(controller_options or {}),
     )
     result: ServingOutcome | ServingStatus | ServingHealth
