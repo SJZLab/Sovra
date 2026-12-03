@@ -260,6 +260,7 @@ NETWORK_LIBRARIES = (
     "torch.distributed",
     "torch.utils.model_zoo",
     "xml.sax",
+    "xml.dom.xmlbuilder",
     "logging.config",
     "tokenizers",
     "nntplib",
@@ -340,16 +341,16 @@ LOCAL_MODULES: Mapping[str, str] = {
     "urllib.parse": "parses URLs; opens nothing",
     "urllib.error": "exception types",
     "http": "status codes (http.HTTPStatus); `http.client` and `http.server` are network libraries",
-    "xml": "parses XML text (xml.etree, xml.parsers); `xml.sax`, which can open a system ID "
-    "by URL, is a network library",
+    "xml": "parses XML text (xml.etree, xml.parsers, xml.dom); `xml.sax` and "
+    "`xml.dom.xmlbuilder`, which can open a system ID by URL, are network libraries",
     "yaml": "parses YAML text; opens nothing",
     "jinja2": "renders templates; opens nothing",
     "itsdangerous": "signs and verifies tokens; opens nothing",
     "authlib.jose": "JOSE / JWT cryptography; the OIDC calls go through urlopen_in_boundary",
     "fastapi": "the inbound API framework; this map documents outbound paths",
     "safetensors": "reads and writes tensor files; opens nothing",
-    "torch": "tensors on the local device; its network paths (`torch.hub`, "
-    "`torch.distributed`, `torch.utils.model_zoo`) are network libraries",
+    "torch": "tensors on the local device; the network paths it has that this code could "
+    "reach (`torch.hub`, `torch.distributed`, `torch.utils.model_zoo`) are network libraries",
 }
 # Libraries that make network calls of their own (a model hub download, an evaluation
 # provider, an inbound server) which this map does not inventory: listed so each is a
@@ -1285,11 +1286,9 @@ def check_document(
 
     # A merge conflict: inside the generated block --write resolves it, so say so (M14);
     # anywhere else a person resolves it (M01).
-    # Only a page with a conflict's opening marker counts, so a seven-`=` setext underline
-    # on its own is not a conflict.
-    markers = (
-        [m.start() for m in CONFLICT_MARKER.finditer(text)] if CONFLICT_START.search(text) else []
-    )
+    markers = [m.start() for m in CONFLICT_MARKER.finditer(text)]
+    if markers:
+        markers += [m.start() for m in CONFLICT_SEPARATOR.finditer(text)]
     if markers:
         span = generated_span(text)
         inside = span is not None and all(span[0] <= at < span[1] for at in markers)
@@ -1653,8 +1652,10 @@ WRITE_FIX = (
     "run `python3 tests/documentation/test_ftf_1804.py --write` "
     "(it also resolves a merge conflict in the block)"
 )
-CONFLICT_MARKER = re.compile(r"^(?:<{7}|\|{7}|={7}|>{7})(?: |$)", re.M)
-CONFLICT_START = re.compile(r"^<{7}(?: |$)", re.M)
+# A conflict's own markers; a bare `=======` counts only beside one of them, since alone it is
+# a setext heading underline.
+CONFLICT_MARKER = re.compile(r"^(?:<{7}|\|{7}|>{7})(?: |$)", re.M)
+CONFLICT_SEPARATOR = re.compile(r"^={7}$", re.M)
 GEN_SECTIONS = ("route_groups", "entry_points", "call_sites", "cluster_clients")
 HAND_FIELDS: Mapping[str, tuple[str, ...]] = {
     "route_groups": ("category", "flows"),
@@ -2350,6 +2351,18 @@ FAULTS: list[Fault] = [
         "M15",
     ),
     (
+        "an XML document builder that opens a URI",
+        None,
+        _add_file(
+            "workers/data/xml_pull.py",
+            "from xml.dom.xmlbuilder import DOMBuilder\n\n\ndef pull(uri):\n"
+            "    return DOMBuilder().parseURI(uri)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
         "a torch distributed rendezvous",
         None,
         _add_file(
@@ -2785,6 +2798,24 @@ def generated_block_shown_both_ways(text: str, d: Derived, manifest: str) -> lis
     )
     told = check_document(prose, d, manifest)
     said = len(told) == 1 and told[0].startswith("M01: merge conflict markers outside")
+    # A partly resolved conflict (its opening marker deleted) is still one; a lone setext
+    # underline is not.
+    for leftover in ([">>>>>>> theirs"], ["|||||||", "=======", lines[j]]):
+        half = "\n".join([*lines[: j + 1], *leftover, *lines[j + 1 :]])
+        got = check_document(half, d, manifest)
+        ok_half = len(got) == 1 and got[0].startswith("M01: merge conflict markers outside")
+        print(
+            f"{'ok  ' if ok_half else 'FAIL'} leftover markers {leftover[:2]} with no opening marker are RED (M01)"
+        )
+        if not ok_half:
+            out.append(f"leftover conflict markers {leftover[:2]} were not M01: {got[:2]}")
+    setext = "\n".join([*lines[: j + 1], "", "Heading", "=======", *lines[j + 1 :]])
+    got = check_document(setext, d, manifest)
+    print(
+        f"{'ok  ' if not got else 'FAIL'} a setext heading underline is not a conflict ({got[:1]})"
+    )
+    if got:
+        out.append(f"a setext underline was read as a conflict: {got[:2]}")
     print(
         f"{'ok  ' if said else 'FAIL'} a conflict outside the block is RED (M01) to resolve by hand"
     )
