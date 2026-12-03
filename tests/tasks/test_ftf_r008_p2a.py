@@ -10,6 +10,8 @@ C1 infra/internal/factory/buckets.py: unset parts give the compact endpoint
 C2 infra/internal/factory/migrate.py: SOVRA_DB_HOST / SOVRA_DB_PORT unset keep `postgres` / 5432;
    set, they are used; a host set but empty, or a port set but empty or not a number, stops the
    job before any connection.
+C5 apps/web/tests/live_build/styles.livebuild.ts: every browser context comes from its
+   newContext helper (the suite also runs against the HTTPS front door).
 C4 migrate.main with alembic and the connection faked: both use the configured host and port.
 C3 buckets.main with a fake S3 client and clock: only a missing bucket is created (names compared
    exactly); a not-ready store is retried; a final refusal stops at once; the wait is bounded, to
@@ -336,12 +338,51 @@ def c4_migrate_main() -> None:
     )
 
 
+LIVE_BUILD = ROOT / "apps/web/tests/live_build/styles.livebuild.ts"
+
+
+def raw_contexts(text: str) -> list[int]:
+    """Lines of `text` that open a browser context other than inside `newContext` itself."""
+    lines = text.splitlines()
+    helper = next((i for i, ln in enumerate(lines) if ln.startswith("function newContext(")), None)
+    found = []
+    for i, ln in enumerate(lines):
+        if "browser.newContext(" in ln or ".newContext(" in ln and "await newContext(" not in ln:
+            inside = helper is not None and helper < i <= helper + 2
+            if not inside:
+                found.append(i + 1)
+    return found
+
+
+def c5_live_build_contexts() -> None:
+    """The live-build suite runs over HTTPS too (CI: LIVE_BUILD_SERVER=https). Every browser context
+    must come from its newContext helper, which sets ignoreHTTPSErrors for that run's throwaway
+    certificate; a test opening its own context fails there with ERR_CERT_AUTHORITY_INVALID."""
+    text = LIVE_BUILD.read_text(encoding="utf-8")
+    raw = raw_contexts(text)
+    check(
+        "C5",
+        "every browser context in the live-build suite comes from its newContext helper",
+        "function newContext(" in text and not raw,
+        raw,
+    )
+    fault = (
+        text + "\nconst late = await browser.newContext({ viewport: { width: 1, height: 1 } });\n"
+    )
+    check(
+        "C5",
+        "a test opening its own context is caught (fault)",
+        bool(raw_contexts(fault)),
+    )
+
+
 def main() -> int:
     sys.path.insert(0, str(ROOT))
     c1_buckets()
     c2_migrate()
     c3_buckets_main()
     c4_migrate_main()
+    c5_live_build_contexts()
     if FAILURES:
         print(f"\nFTF-R008-P2a jobs: {len(FAILURES)} FAILED")
         return 1
