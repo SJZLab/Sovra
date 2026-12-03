@@ -11422,12 +11422,17 @@ FTF-1004A:
   proving_symbol: ''
   proving_test: ''
 FTF-1005:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Serving health checks
-  evidence_hash: ''
+  evidence_hash: ef7ffd3a4d54a362cda7a9337d83e028f1d6954b
   implementation_state: IMPLEMENTED
   notes: >-
+    CERTIFIED 2026-12-03 (L2, certifier session_01TEaAUyKM91Js4Fk17U4Hqk; PR #1237, merge 75fcbd89;
+    evidence at main ef7ffd3a, where the controller slice it runs through, FTF-1003-P2 with F1 and
+    F2, was certified too; 10 of the certifier's own faults RED). The real engine's native /health
+    and inference answers are owed on real hardware before the release gate
+    (docs/certifications/gpu-owed.md). Not self-certified (Law 4).
     kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1003.
     workers/deploy/adapters/vllm_adapter/serving_health_checks.py: ServingHealthChecks, the default
     probe of ServingController (live caller). Liveness (the pinned release's own native /health,
@@ -11440,7 +11445,7 @@ FTF-1005:
     GPU are proven against a simulated engine and owed on real hardware (the Control plane records
     the gpu-owed row at certification). LoraEngineProbe (FTF-1004) keeps its own /health literal;
     it is not routed through NATIVE_HEALTH_PATHS in this slice.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: ServingHealthChecks
   proving_test: tests/tasks/test_ftf_1005.py
 FTF-1006:

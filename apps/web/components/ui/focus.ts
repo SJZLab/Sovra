@@ -72,10 +72,27 @@ export function useFocusNext() {
   };
 }
 
+// FTF-UX07: the elements that had focus when a busy Button started its request (the button itself,
+// or the field Enter was pressed in). Only these count as "still at the trigger" -- a field the
+// user moved into after the request started does not, even inside the same form.
+const requestStartedFrom = new Set<Element>();
+
+/** Called by `Button` while `busy`: remembers where focus was when the request started. */
+export function useNoteRequestStart(busy: boolean) {
+  useEffect(() => {
+    if (!busy) return;
+    const el = document.activeElement;
+    if (!el || el === document.body) return;
+    requestStartedFrom.add(el);
+    return () => {
+      requestStartedFrom.delete(el);
+    };
+  }, [busy]);
+}
+
 function stillAtTrigger(el: Element | null): boolean {
   if (!el || el === document.body || !el.isConnected) return true;
   if (el.getAttribute("aria-busy") === "true") return true;
-  // Enter in a field submits its form: the field is still "at the trigger" while the submit is busy.
-  const form = el.closest("form");
-  return !!form?.querySelector('[type="submit"][aria-busy="true"]');
+  // Enter in a field submits its form: that field is where the request started.
+  return requestStartedFrom.has(el);
 }

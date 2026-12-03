@@ -1417,9 +1417,11 @@
       "blockers": []
     },
     "FTF-1005": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "ef7ffd3a4d54a362cda7a9337d83e028f1d6954b"
+      ],
       "independent_review": null,
       "blockers": []
     },
