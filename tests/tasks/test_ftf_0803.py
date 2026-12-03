@@ -1138,6 +1138,7 @@ INFRA_SECRETS: dict[tuple[str, str], frozenset[str]] = {
             "sovra_mlflow_admin_password",
             "sovra_mlflow_factory_password",
             "sovra_mlflow_flask_secret_key",
+            "sovra_mlflow_kek_passphrase",
         }
     ),
     (INTERNAL_COMPOSE, "redis"): frozenset({"sovra_redis_argilla"}),
@@ -1345,6 +1346,7 @@ INTERNAL_TOP_SECRETS = {
     "sovra_mlflow_admin_password": {"environment": "SOVRA_MLFLOW_ADMIN_PASSWORD"},
     "sovra_mlflow_factory_password": {"environment": "SOVRA_MLFLOW_FACTORY_PASSWORD"},
     "sovra_mlflow_flask_secret_key": {"environment": "SOVRA_MLFLOW_FLASK_SECRET_KEY"},
+    "sovra_mlflow_kek_passphrase": {"environment": "SOVRA_MLFLOW_KEK_PASSPHRASE"},
     "sovra_redis_argilla": {"environment": "SOVRA_REDIS_ARGILLA_PASSWORD"},
     "sovra_opensearch_admin": {"environment": "SOVRA_OPENSEARCH_ADMIN_PASSWORD"},
     "sovra_opensearch_argilla": {"environment": "SOVRA_OPENSEARCH_ARGILLA_PASSWORD"},
