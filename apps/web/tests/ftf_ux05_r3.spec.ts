@@ -603,11 +603,16 @@ describe("0214 empty / loading states", () => {
     stub({ method: "GET", path: PROJECTS_PATH, pending: true });
     renderCatalog();
     fireEvent.click(screen.getByTestId("load-projects-button"));
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryAllByRole("status").filter((el) => el.textContent)).toEqual([]);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1300);
     });
-    expect(screen.getByRole("status").textContent).toContain("Load projects");
+    expect(
+      screen
+        .getAllByRole("status")
+        .map((el) => el.textContent)
+        .join(" "),
+    ).toContain("Load projects");
     expect(screen.getByTestId("load-projects-button").getAttribute("aria-busy")).toBe("true");
   });
 
@@ -625,7 +630,12 @@ describe("0214 empty / loading states", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1300);
     });
-    expect(screen.getByRole("status").textContent).toContain("Load catalog");
+    expect(
+      screen
+        .getAllByRole("status")
+        .map((el) => el.textContent)
+        .join(" "),
+    ).toContain("Load catalog");
   });
 
   test("R3-N30 an empty catalog under ar shows the Arabic empty-state title", async () => {
@@ -671,11 +681,19 @@ describe("0308 empty / loading states", () => {
       renderMapping();
       fireEvent.click(screen.getByTestId(testId));
       expect(screen.getByTestId(testId).getAttribute("aria-busy")).toBe("true");
-      expect((screen.getByTestId(testId) as HTMLButtonElement).disabled).toBe(true);
+      // FTF-UX07: busy, not natively disabled (focus stays on it).
+      expect((screen.getByTestId(testId) as HTMLButtonElement).disabled).toBe(false);
+      expect(screen.getByTestId(testId).getAttribute("aria-disabled")).toBe("true");
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1300);
       });
-      expect(screen.getByRole("status").textContent).toContain(label);
+      // Pending says it; the screen's announcer region is a second (empty) status.
+      expect(
+        screen
+          .getAllByRole("status")
+          .map((el) => el.textContent)
+          .join(" "),
+      ).toContain(label);
     },
   );
 });
@@ -998,7 +1016,7 @@ describe("named faults now pinned", () => {
     fireEvent.click(screen.getByTestId("confirm-change-button"));
     await waitFor(() => expect(screen.getByTestId("mapping-notice")).toBeTruthy());
     expect(screen.getByTestId("mapping-notice").getAttribute("role")).toBe("status");
-    expect(screen.getByRole("status").textContent).toContain("2 -> 3");
+    expect(screen.getByTestId("mapping-notice").textContent).toContain("2 -> 3");
   });
 
   test("R3-focus 0308: a failed write puts focus on the announced write-error (the Confirm button disables while writing); success lands on the changed state", async () => {
@@ -1218,7 +1236,9 @@ describe("the recovery step fits the failure", () => {
         method: "POST",
         path: PROBE_PATH,
         status: 403,
-        body: { detail: "role_not_authorized" },
+        // FTF-UX07: role_not_authorized now has the shared access text (pinned in the sweep); a
+        // 403 with a code the map does not know keeps the status-based recovery tested here.
+        body: { detail: "probe_denied" },
       });
       fireEvent.click(screen.getByTestId(`probe-button-${MODEL_A}`));
       fireEvent.click(screen.getByTestId(`confirm-probe-button-${MODEL_A}`));
@@ -1440,7 +1460,12 @@ describe("a failed reload does not leave the previous result beside the error", 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1300);
     });
-    expect(screen.getByRole("status").textContent).toContain("Checking");
+    expect(
+      screen
+        .getAllByRole("status")
+        .map((el) => el.textContent)
+        .join(" "),
+    ).toContain("Checking");
   });
 });
 
@@ -1475,7 +1500,7 @@ describe("pins for faults the final fault run found GREEN", () => {
     fireEvent.click(screen.getByTestId("load-catalog-button"));
     await waitFor(() => expect(screen.getByTestId("catalog-error")).toBeTruthy());
     expect(screen.getByTestId("catalog-error").textContent).toBe("network error: boom");
-    expect(screen.getByTestId("load-catalog-button").getAttribute("aria-busy")).toBe("false");
+    expect(screen.getByTestId("load-catalog-button").getAttribute("aria-busy")).not.toBe("true");
   });
 
   test("R3-E02/E03 a rejected artifacts / change-history fetch is announced and the trigger recovers", async () => {

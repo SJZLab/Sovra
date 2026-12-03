@@ -51,6 +51,7 @@ import {
   uiError,
   type Locale,
   type UiError,
+  accessError,
 } from "../ui";
 
 /** The reference final suite floors (Section 69.3), the same numbers the server enforces. */
@@ -758,6 +759,9 @@ async function readFailure(
   }
   const status = response.status;
   const kind = kindForStatus(status);
+  // FTF-UX07 (N1): an access refusal is the shared text (reason, then its next step).
+  const access = accessError(typeof detail === "string" ? detail : null, resolveLocale(locale));
+  if (access) return { error: access, restricted: false };
   if (detail === "final_suite_content_restricted") {
     return { error: uiError(t("restricted", locale), "permission"), restricted: true };
   }
