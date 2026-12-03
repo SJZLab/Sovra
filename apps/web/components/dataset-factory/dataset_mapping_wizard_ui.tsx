@@ -1669,6 +1669,13 @@ function Inner({
   const noticeRef = useRef<HTMLParagraphElement | null>(null);
   const errorRef = useRef<HTMLDivElement | null>(null);
   const rejectOpener = useRef<HTMLElement | null>(null);
+  // FTF-UX07 PR B1: where the reject dialog hands focus on close. A cancel returns to Reject; a
+  // refused Confirm reject lands on the decision alert; a recorded rejection (Reject is gone) on
+  // the notice.
+  const rejectDialogCloseTarget = () =>
+    rejectOpener.current?.isConnected
+      ? rejectOpener.current
+      : (errorRef.current?.querySelector<HTMLElement>("[role=alert]") ?? noticeRef.current);
   const flight = useSingleFlight();
   // One Idempotency-Key per distinct write: a retry of the same write reuses it (the server then
   // replays the stored outcome); a different write gets a new one.
@@ -2062,11 +2069,13 @@ function Inner({
       }
       const { error, code } = replyError(r, locale, r.ok);
       setDecisionError(error);
+      rejectOpener.current = null;
       setRejectOpen(false);
       blockFrom(code, error);
     } catch (caught) {
       if (alive.current) {
         setDecisionError(networkError(caught, locale, { write: true }));
+        rejectOpener.current = null;
         setRejectOpen(false);
       }
     } finally {
@@ -3794,7 +3803,7 @@ function Inner({
               description={tr("rejectBody", locale)}
               locale={locale}
               data-testid="reject-dialog"
-              restoreFocusTo={rejectOpener.current}
+              restoreFocusTo={rejectDialogCloseTarget}
             >
               <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
                 <Button onClick={() => setRejectOpen(false)}>{tr("cancel", locale)}</Button>

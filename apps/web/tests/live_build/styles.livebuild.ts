@@ -37,6 +37,7 @@ import {
   SUITE_UX,
   UX07_MODES,
   handleUx07,
+  resetUx07Mappings,
   ux07,
 } from "../support/ux07_stub";
 import { t04a03 } from "../../components/target-application/strings_04a03";
@@ -1663,6 +1664,143 @@ test("FTF-UX07 PR B1 04A22 real build: mandate Save and Refresh enforcement stay
     await context.close();
   }
 }, 120_000);
+
+test("FTF-UX07 PR B1 H011 real build: worksheet Try again, Preview version, Approve and Confirm reject stay focused and busy while running and never drop focus; a success notice never pulls focus from elsewhere (en and ar)", async () => {
+  const active = (page: Page) =>
+    page.evaluate(() => {
+      const el = document.activeElement;
+      if (!el || el === document.body) return "BODY";
+      if (!el.isConnected) return "DETACHED";
+      return el.getAttribute("data-testid") ?? el.getAttribute("role") ?? el.tagName;
+    });
+  const inAlert = (page: Page, testId: string) =>
+    page.evaluate(
+      (id) =>
+        !!document.activeElement?.closest(`[data-testid="${id}"]`) &&
+        !!document.activeElement?.closest('[role="alert"]'),
+      testId,
+    );
+  for (const locale of ["en", "ar"] as const) {
+    resetUx07Mappings();
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    const where = (step: string) => `H011 ${locale}: ${step}`;
+    const m = (key: keyof typeof STRINGS_H011, n?: number) =>
+      STRINGS_H011[key][locale].replace("{n}", String(n ?? ""));
+    const label = (text: string) =>
+      page.getByLabel(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    /** Press `testId` with the keyboard in `mode`; while it runs focus stays on it and it is busy. */
+    const pressBusy = async (testId: string, mode: "slow" | "slowrefuse") => {
+      ux07.mode = mode;
+      await page.getByTestId(testId).focus();
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(700);
+      expect(await active(page), where(`${testId} ${mode}: focus while running`)).toBe(testId);
+      expect(
+        await page.getByTestId(testId).getAttribute("aria-busy"),
+        where(`${testId} ${mode}: busy`),
+      ).toBe("true");
+      await page.waitForTimeout(1300);
+    };
+    ux07.mode = "fast";
+    await page.goto(`${base}/dataset-mapping?${uxQuery(locale)}&datasetId=${DATASET_MAP}`, {
+      waitUntil: "networkidle",
+    });
+    // Worksheets: the listing is refused, Try again stays focused and busy, then lands on the alert.
+    ux07.mode = "refuse";
+    await page.getByRole("radio", { name: m("fmtXlsx") }).check();
+    await page.waitForSelector('[data-testid="sheets-retry"]');
+    await pressBusy("sheets-retry", "slowrefuse");
+    await expect
+      .poll(() => active(page), { message: where("sheets retry: focus after"), timeout: 5000 })
+      .not.toMatch(/^(BODY|DETACHED)$/);
+    // Steps 1-4 (fast), then Save mapping creates version 1.
+    ux07.mode = "fast";
+    await page.getByRole("radio", { name: m("fmtJsonl") }).check();
+    await page.getByTestId("probe-button").click();
+    await page.waitForSelector('[data-testid="mapping-step-map"]');
+    await page.getByRole("radio", { name: m("shapeMessages") }).check();
+    await label(m("messagesPointerLabel")).fill("/conversation");
+    await label(m("roleKeyLabel")).fill("role");
+    await label(m("contentKeyLabel")).fill("content");
+    await label(m("rawRoleLabel", 1)).fill("human");
+    await label(m("roleTargetLabel", 1)).selectOption("user");
+    await page.getByTestId("add-role").click();
+    await label(m("rawRoleLabel", 2)).fill("bot");
+    await label(m("roleTargetLabel", 2)).selectOption("assistant");
+    await page.getByTestId("preview-button").click();
+    await page.waitForSelector('[data-testid="preview-result"]');
+    await page.getByTestId("to-propose").click();
+    await page.getByTestId("save-mapping").click();
+    await page.waitForSelector('[data-testid="mapping-step-approve"]');
+    // Resume version 1 from the list: its preview must be run again (Preview version).
+    await page.waitForSelector('[data-testid="review-version-1"]');
+    await page.getByTestId("review-version-1").click();
+    await page.waitForSelector('[data-testid="preview-version"]');
+    await pressBusy("preview-version", "slow");
+    await expect
+      .poll(() => active(page), { message: where("preview version: focus after"), timeout: 5000 })
+      .not.toMatch(/^(BODY|DETACHED)$/);
+    const approve = page.locator('[data-testid="mapping-step-approve"]');
+    await approve.locator("textarea").fill("Sweep rationale");
+    await page.getByTestId("approve-confirm").check();
+    // Approve refused: busy in place, then focus on the decision alert.
+    await pressBusy("approve-button", "slowrefuse");
+    await expect
+      .poll(() => inAlert(page, "decision-error"), {
+        message: where("approve refused: focus on the alert"),
+        timeout: 5000,
+      })
+      .toBe(true);
+    // Reject -> Confirm reject refused: the dialog closes and focus lands on the decision alert.
+    ux07.mode = "fast";
+    await page.getByTestId("reject-button").click();
+    await page.waitForSelector('[data-testid="confirm-reject"]');
+    await pressBusy("confirm-reject", "slowrefuse");
+    await expect
+      .poll(() => inAlert(page, "decision-error"), {
+        message: where("confirm reject refused: focus on the alert"),
+        timeout: 5000,
+      })
+      .toBe(true);
+    // Approve succeeds after the user moved to a control outside the wizard step: the notice is
+    // shown and announced (role=status) but focus stays where the user went.
+    await page.evaluate(() => {
+      const b = document.createElement("button");
+      b.textContent = "elsewhere";
+      b.setAttribute("data-testid", "ux07-elsewhere-button");
+      document.body.appendChild(b);
+    });
+    ux07.mode = "slow";
+    await page.getByTestId("approve-button").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(500);
+    await page.getByTestId("ux07-elsewhere-button").focus();
+    await expect
+      .poll(() => page.getByTestId("mapping-notice").textContent(), {
+        message: where("approve: notice shown"),
+        timeout: 5000,
+      })
+      .not.toBe("");
+    await page.waitForTimeout(300);
+    expect(await active(page), where("approve notice: focus stays where the user went")).toBe(
+      "ux07-elsewhere-button",
+    );
+    // A recorded rejection: the dialog closes, Reject is gone, focus lands on the notice.
+    ux07.mode = "fast";
+    await page.getByTestId("review-version-1").click();
+    await page.getByTestId("preview-version").click();
+    await page.waitForSelector('[data-testid="preview-version"]', { state: "detached" });
+    await approve.locator("textarea").fill("Sweep rationale");
+    await page.getByTestId("reject-button").click();
+    await page.getByTestId("confirm-reject").click();
+    await expect
+      .poll(() => active(page), { message: where("reject recorded: focus after"), timeout: 5000 })
+      .toBe("mapping-notice");
+    await context.close();
+  }
+  resetUx07Mappings();
+}, 240_000);
 
 test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user moved into a field or to another control is announced and never pulls focus (0602 Save and Import, H011 Save mapping; en and ar)", async () => {
   const row = {
