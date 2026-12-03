@@ -1,0 +1,140 @@
+{{- /*
+FTF-R008-P2a2a -- MLflow, the tracking and registry service (REFERENCE_REPOSITORIES.md: self-hosted),
+from the same image as the compact placement (infra/internal/mlflow): MLflow 3.18.0 behind the
+deployment's default-deny gate (`--app-name sovra-gate`), its built-in authentication on, the AI
+Gateway off with its key passphrase from a Secret. Here it serves TLS at the pod, reaches the
+provided PostgreSQL with verify-full (its own role and databases) and its own object store over
+HTTPS (its own identity and bucket, never the Factory's). Every credential is a Secret file.
+*/ -}}
+{{- $root := . }}
+{{- $image := include "sovra.factoryImage" (dict "Values" .Values "image" "mlflow") }}
+{{- $pg := .Values.provided.postgres }}
+{{- $s3 := .Values.provided.objectStore.mlflow }}
+{{- $env := list
+      (dict "name" "SOVRA_MLFLOW_DB_HOST" "value" $pg.host)
+      (dict "name" "SOVRA_MLFLOW_DB_PORT" "value" (toString (int $pg.port)))
+      (dict "name" "PGSSLMODE" "value" "verify-full")
+      (dict "name" "PGSSLROOTCERT" "value" "/etc/sovra/provided-ca/ca.crt")
+      (dict "name" "SOVRA_MLFLOW_S3_ENDPOINT" "value" (printf "https://%s:%d" $s3.host (int $s3.port)))
+      (dict "name" "AWS_CA_BUNDLE" "value" "/etc/sovra/provided-ca/ca.crt") }}
+{{- $s3Secrets := list
+      (dict "secret" "objectStoreMlflow" "key" "access_key" "file" "sovra_s3_mlflow_access_key")
+      (dict "secret" "objectStoreMlflow" "key" "secret_key" "file" "sovra_s3_mlflow_secret_key") }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mlflow-bucket
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "mlflow-bucket") | nindent 4 }}
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "mlflow-bucket") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: bucket
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          args: [bucket]
+          env:
+            {{- range $env }}
+            - {name: {{ .name }}, value: {{ .value | quote }}}
+            {{- end }}
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" $s3Secrets) | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "mlflow") | nindent 4 }}
+spec:
+  selector:
+    {{- include "sovra.selector" (dict "root" . "name" "mlflow") | nindent 4 }}
+  ports:
+    - {name: https, port: 5443, targetPort: 5443}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlflow
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "mlflow") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "mlflow") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "mlflow") | nindent 8 }}
+      annotations:
+        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "mlflow") }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: mlflow
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          env:
+            {{- range $env }}
+            - {name: {{ .name }}, value: {{ .value | quote }}}
+            {{- end }}
+            # The one Host the Factory reaches it by (MLflow's DNS-rebinding guard), and TLS at the pod.
+            - {name: SOVRA_MLFLOW_ALLOWED_HOST, value: "mlflow:5443"}
+            - {name: SOVRA_MLFLOW_PORT, value: "5443"}
+            - {name: SOVRA_MLFLOW_TLS_CERT_FILE, value: /etc/sovra/tls/tls.crt}
+            - {name: SOVRA_MLFLOW_TLS_KEY_FILE, value: /etc/sovra/tls/tls.key}
+          ports:
+            - {name: https, containerPort: 5443}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5443
+              scheme: HTTPS
+              # MLflow refuses any Host but the one it is reached by.
+              httpHeaders: [{name: Host, value: "mlflow:5443"}]
+            periodSeconds: 5
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        {{- include "sovra.tlsVolume" (dict "root" . "service" "mlflow") | nindent 8 }}
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (concat $s3Secrets (list
+              (dict "secret" "database" "key" "mlflow" "file" "sovra_db_mlflow")
+              (dict "secret" "mlflow" "key" "admin_password" "file" "sovra_mlflow_admin_password")
+              (dict "secret" "mlflow" "key" "factory_password" "file" "sovra_mlflow_factory_password")
+              (dict "secret" "mlflow" "key" "flask_secret_key" "file" "sovra_mlflow_flask_secret_key")
+              (dict "secret" "mlflow" "key" "kek_passphrase" "file" "sovra_mlflow_kek_passphrase")))) | nindent 8 }}

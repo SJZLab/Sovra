@@ -49,7 +49,9 @@ configured every lease operation is `lease_store_not_configured`, never a fabric
 FTF-0806 adds `estimate(request)`: the machine is probed again (`validate_now`), and the pure
 `compute_estimation.estimate_compute` estimates the job on the selected real device with the dated
 rate profile; a BLOCKED machine gives a typed `BlockedEstimate`, never a guessed one.
-`get_cost` is FTF-0807 and is not declared here because it is not built (no placeholder).
+FTF-0807 adds `get_cost(query)`: the lease's actual cost reconciled from the stores behind the
+`CostReader` port (`actual_compute_cost.read_cost`), or a typed BLOCKED; with no reader it is
+`cost_store_not_configured`, never a guessed cost.
 """
 
 from __future__ import annotations
@@ -62,6 +64,13 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
+from workers.training.actual_compute_cost import (
+    ActualCost,
+    BlockedCost,
+    CostQuery,
+    CostReader,
+    read_cost,
+)
 from workers.training.compute_estimation import (
     BlockedEstimate,
     ComputeEstimate,
@@ -375,6 +384,26 @@ class ComputeRequest:
     min_vram_bytes: int
 
 
+# The one GPU compute-process query of this host (FTF-0802-F1's free-device check and
+# FTF-0809-P3's per-pass sweeper check share it, with `compute_app_devices` as the one parser).
+COMPUTE_APPS_QUERY: Final = (
+    "nvidia-smi",
+    "--query-compute-apps=gpu_uuid,pid",
+    "--format=csv,noheader",
+)
+
+
+def compute_app_devices(stdout: str) -> tuple[str, ...] | None:
+    """The device UUID of each compute process in `COMPUTE_APPS_QUERY`'s answer, one per process.
+    The pid is read only to check the row's shape and is never returned. None when any line is
+    not exactly `<device>, <pid>`."""
+    # Blank lines carry no process (`line.split()` is empty for a whitespace-only line).
+    rows = [line.split(",") for line in stdout.splitlines() if line.split()]
+    if any(len(row) != 2 for row in rows):
+        return None
+    return tuple(row[0].strip() for row in rows)
+
+
 @dataclass(frozen=True)
 class LeaseRow:
     """One stored lease as plain values (the `LeaseStore` port's currency)."""
@@ -637,6 +666,7 @@ class LocalNvidiaProvider:
         allow_development_host: bool = False,
         host: HostAccess | None = None,
         lease_store: LeaseStore | None = None,
+        cost_reader: CostReader | None = None,
         termination_facts: TerminationFacts | None = None,
         kill_and_verify: Callable[[TrainerIdentity], str] = kill_group_and_verify,
     ) -> None:
@@ -649,8 +679,16 @@ class LocalNvidiaProvider:
         self._allow_development_host = allow_development_host
         self._host = host
         self._lease_store = lease_store
+        self._cost_reader = cost_reader
         self._facts = termination_facts
         self._kill_and_verify = kill_and_verify
+
+    async def get_cost(self, query: CostQuery) -> ActualCost | BlockedCost:
+        """Section 18 `get_cost` (FTF-0807): the lease's reconciled actual cost, not an estimate."""
+        return await asyncio.to_thread(self.get_cost_now, query)
+
+    def get_cost_now(self, query: CostQuery) -> ActualCost | BlockedCost:
+        return read_cost(self._cost_reader, PROVIDER_KIND, query)
 
     async def validate(self) -> ProviderValidation:
         """Section 18 `validate`: the machine's real inventory, or BLOCKED. The probes block on
@@ -791,16 +829,13 @@ class LocalNvidiaProvider:
 
     def _device_busy(self, device_uuid: str) -> bool | None:
         host = self._host or RealHostAccess()
-        done = host.run(
-            ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"),
-            NVIDIA_SMI_SECONDS,
-        )
+        done = host.run(COMPUTE_APPS_QUERY, NVIDIA_SMI_SECONDS)
         if done.returncode != 0:
             return None
-        rows = [line.split(",") for line in done.stdout.splitlines() if line.strip()]
-        if any(len(row) != 2 for row in rows):
+        devices = compute_app_devices(done.stdout)
+        if devices is None:
             return None
-        return any(row[0].strip() == device_uuid for row in rows)
+        return device_uuid in devices
 
     def _verify_free(
         self,

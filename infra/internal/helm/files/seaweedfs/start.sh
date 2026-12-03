@@ -1,5 +1,5 @@
 #!/bin/sh
-# FTF-R008-P2a -- the object-store stand-in (INTERNAL_PRODUCTION; usage: start.sh factory).
+# FTF-R008-P2a -- the object-store stand-in (INTERNAL_PRODUCTION; usage: start.sh factory|mlflow).
 #
 # The compact placement's isolation (infra/internal/seaweedfs/start.sh): one instance per storage
 # owner holding exactly that owner's identity, the master, volume server and filer bound to the
@@ -11,8 +11,9 @@ set -eu
 owner=${1:-}
 case "$owner" in
 factory) buckets="sovra-*" ;;
+mlflow) buckets="mlflow-artifacts" ;;
 *)
-	echo "usage: start.sh factory" >&2
+	echo "usage: start.sh factory|mlflow" >&2
 	exit 2
 	;;
 esac

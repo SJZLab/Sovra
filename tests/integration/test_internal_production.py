@@ -99,7 +99,11 @@ CHART = ROOT / "infra/internal/helm"
 INVENTORY = CHART / "dependency-inventory.yaml"
 SCHEMA = ROOT / "infra/internal/dependency-inventory.schema.json"
 # A stand-in workload and the provided entry it stands in for.
-STAND_INS = {"postgres": "postgres", "seaweedfs-factory": "object-store-factory"}
+STAND_INS = {
+    "postgres": "postgres",
+    "seaweedfs-factory": "object-store-factory",
+    "seaweedfs-mlflow": "object-store-mlflow",
+}
 VALUES = Path(__file__).with_name("internal_production_values.yaml")
 # The production shape (no stand-ins), rendered by R12 only.
 VALUES_PROVIDED = Path(__file__).with_name("internal_production_values_provided.yaml")
@@ -112,9 +116,22 @@ CALICO_MANIFEST_URL = (
 )
 # The probe image: the pinned Python base the compact placement already uses.
 PY = "python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72"
-BUILT = {"factory": "sovra-internal-factory-api", "web": "sovra-internal-factory-web"}
+BUILT = {
+    "factory": "sovra-internal-factory-api",
+    "web": "sovra-internal-factory-web",
+    "mlflow": "sovra-internal-mlflow",
+    "openbao": "sovra-internal-openbao",
+}
 DIGEST = re.compile(r"^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$")
-TLS_PODS = {"factory-api", "factory-web", "postgres", "seaweedfs-factory"}
+TLS_PODS = {
+    "factory-api",
+    "factory-web",
+    "postgres",
+    "seaweedfs-factory",
+    "seaweedfs-mlflow",
+    "mlflow",
+    "openbao",
+}
 # The links the chart allows, (from, to, port): nothing else.
 LINKS = {
     ("factory-api", "postgres", 5432),
@@ -123,6 +140,12 @@ LINKS = {
     ("factory-buckets", "seaweedfs-factory", 8333),
     ("training-worker", "postgres", 5432),
     ("training-worker", "seaweedfs-factory", 8333),
+    ("mlflow", "postgres", 5432),
+    ("mlflow", "seaweedfs-mlflow", 8333),
+    ("mlflow-bucket", "seaweedfs-mlflow", 8333),
+    # Component links: always by pod label, both ways (the component is this chart's own).
+    ("factory-api", "mlflow", 5443),
+    ("factory-api", "openbao", 8200),
 }
 # The API's links to the organisation's identity provider and LiteLLM gateway: an ipBlock of each
 # one's declared network, its port only. In CI both are one stub outside the release.
@@ -135,11 +158,15 @@ CI_PROVIDED_LINKS = {
 _P = yaml.safe_load(VALUES_PROVIDED.read_text(encoding="utf-8"))["provided"]
 PROVIDED_PG_PORT = int(_P["postgres"]["port"])
 PROVIDED_S3_PORT = int(_P["objectStore"]["factory"]["port"])
+PROVIDED_ML_S3_PORT = int(_P["objectStore"]["mlflow"]["port"])
 PROVIDED_LINKS = {
     *(
         (src, "cidr:" + _P["network"], PROVIDED_PG_PORT)
-        for src in ("factory-api", "factory-migrate", "training-worker")
+        for src in ("factory-api", "factory-migrate", "training-worker", "mlflow")
     ),
+    *((src, "cidr:" + _P["network"], PROVIDED_ML_S3_PORT) for src in ("mlflow", "mlflow-bucket")),
+    ("factory-api", "mlflow", 5443),
+    ("factory-api", "openbao", 8200),
     *(
         (src, "cidr:" + _P["network"], PROVIDED_S3_PORT)
         for src in ("factory-api", "factory-buckets", "training-worker")
@@ -199,6 +226,10 @@ def render_cmd(extra: list[str] | None, tag: str, values: Path) -> list[str]:
         f"images.factory.tag={tag}",
         "--set",
         f"images.web.tag={tag}",
+        "--set",
+        f"images.mlflow.tag={tag}",
+        "--set",
+        f"images.openbao.tag={tag}",
         *(extra or []),
     ]
 
@@ -395,6 +426,58 @@ def check_rendered(docs: Docs) -> list[str]:
         '-s3.cert.file="$cert"' in start and '-s3.key.file="$pkey"' in start and s3,
         "the object store does not serve S3 over TLS",
     )
+    # FTF-R008-P2a2a: MLflow serves TLS at the pod and reaches its own store over verified HTTPS;
+    # OpenBao's only configuration is the chart's TLS listener (never the image's plaintext one).
+    ml = containers.get("mlflow") or {}
+    ml_env = env_of(ml)
+    check(
+        "R04",
+        bool(ml_env.get("SOVRA_MLFLOW_TLS_CERT_FILE"))
+        and bool(ml_env.get("SOVRA_MLFLOW_TLS_KEY_FILE"))
+        and (ml.get("readinessProbe") or {}).get("httpGet", {}).get("scheme") == "HTTPS",
+        "MLflow does not serve TLS with its certificate",
+    )
+    for name, c in containers.items():
+        e = env_of(c)
+        if "SOVRA_MLFLOW_S3_ENDPOINT" in e:
+            check(
+                "R04",
+                e["SOVRA_MLFLOW_S3_ENDPOINT"].startswith("https://")
+                and bool(e.get("AWS_CA_BUNDLE")),
+                f"{name}: MLflow's object store not over verified HTTPS",
+            )
+    bao = containers.get("openbao") or {}
+    bao_config = next(
+        (
+            d["data"].get("config.hcl", "")
+            for d in by_kind(docs, "ConfigMap")
+            if d["metadata"]["name"].endswith("-openbao-config")
+        ),
+        "",
+    )
+    bao_set = next(
+        (d for d in by_kind(docs, "StatefulSet") if d["metadata"]["name"] == "openbao"), {}
+    )
+    bao_svc = next((d for d in by_kind(docs, "Service") if d["metadata"]["name"] == "openbao"), {})
+    check(
+        "R04",
+        bool(bao_svc) and not (bao_svc.get("spec") or {}).get("publishNotReadyAddresses"),
+        "OpenBao's Service publishes a pod that is not Ready (uninitialised or sealed)",
+    )
+    check(
+        "R04",
+        (bao_set.get("spec") or {}).get("updateStrategy", {}).get("type") == "OnDelete",
+        "OpenBao can be restarted (and re-sealed) by a chart upgrade: its update strategy is not OnDelete",
+    )
+    check(
+        "R04",
+        bao.get("command")
+        == ["/usr/local/bin/bao", "server", "-config=/etc/sovra/openbao/config.hcl"]
+        and not bao.get("args")
+        and 'tls_cert_file   = "/etc/sovra/tls/tls.crt"' in bao_config
+        and "tls_disable" not in bao_config,
+        "OpenBao does not serve only its chart's TLS listener",
+    )
     # Control-plane condition (2026-12-03): every PostgreSQL client is verify-full with a root
     # certificate, wherever an sslmode could be set (PGSSLMODE, or a URL / argument naming one),
     # and every S3 client uses HTTPS with a CA bundle. Anything weaker is RED.
@@ -516,7 +599,7 @@ def check_certificates(docs: Docs) -> list[str]:
             f"{svc}.{NAMESPACE}.svc",
             f"{svc}.{NAMESPACE}.svc.cluster.local",
         }
-        loopback = svc == "seaweedfs-factory"
+        loopback = svc.startswith("seaweedfs-")
         want_names = own | ({"localhost"} if loopback else set())
         want_ips = {"127.0.0.1"} if loopback else set()
         if names != want_names or ips != want_ips:
@@ -643,6 +726,7 @@ def check_boundary(docs: Docs) -> list[str]:
             ("identity", "SOVRA_OIDC_TOKEN_ENDPOINT"),
             ("identity", "SOVRA_OIDC_JWKS_URI"),
             ("gateway", "SOVRA_LITELLM_GATEWAY_URL"),
+            ("secrets", "SOVRA_OPENBAO_ADDR"),
         ):
             url = e.get(var, "")
             if not url or pb.classify_destination(boundary, surface, url).endpoint is None:
@@ -998,6 +1082,15 @@ def _dns_any_namespace(docs: Docs) -> None:
     p["spec"]["egress"][0]["to"][0]["namespaceSelector"] = {}
 
 
+def _bao_plaintext(docs: Docs) -> None:
+    cm = next(
+        d for d in by_kind(docs, "ConfigMap") if d["metadata"]["name"].endswith("-openbao-config")
+    )
+    cm["data"]["config.hcl"] = cm["data"]["config.hcl"].replace(
+        "  tls_min_version", "  tls_disable     = true\n  tls_min_version", 1
+    )
+
+
 def _no_deny(docs: Docs) -> None:
     docs[:] = [
         d
@@ -1183,6 +1276,38 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         lambda d: _first(d, "Deployment", "factory-web")["spec"]["template"]["spec"][
             "topologySpreadConstraints"
         ][0].pop("matchLabelKeys"),
+    ),
+    (
+        "R04",
+        "MLflow's object store over plain HTTP",
+        lambda d: _set_env(
+            d, "Job", "mlflow-bucket", "SOVRA_MLFLOW_S3_ENDPOINT", "http://seaweedfs-mlflow:8333"
+        ),
+    ),
+    (
+        "R04",
+        "MLflow without its certificate",
+        lambda d: _drop_env(d, "Deployment", "mlflow", "SOVRA_MLFLOW_TLS_CERT_FILE"),
+    ),
+    ("R04", "OpenBao with a plaintext listener", _bao_plaintext),
+    (
+        "R04",
+        "OpenBao's Service publishing a pod that is not Ready",
+        lambda d: _first(d, "Service", "openbao")["spec"].update(publishNotReadyAddresses=True),
+    ),
+    (
+        "R04",
+        "OpenBao rolled by a chart upgrade",
+        lambda d: _first(d, "StatefulSet", "openbao")["spec"].update(
+            updateStrategy={"type": "RollingUpdate"}
+        ),
+    ),
+    (
+        "R04",
+        "OpenBao also loading the image's own config",
+        lambda d: _container(d, "StatefulSet", "openbao").update(
+            command=None, args=["-config=/etc/sovra/openbao/config.hcl"]
+        ),
     ),
     ("R05", "a private key in a ConfigMap", _cm_key),
     ("R06", "a certificate from another CA", _foreign_cert),
@@ -1511,6 +1636,8 @@ def build_and_load(tag: str) -> None:
             "infra/internal/web/Dockerfile",
             ["--build-arg", f"NEXT_PUBLIC_API_BASE_URL={values['settings']['publicApiUrl']}"],
         ),
+        ("mlflow", "infra/internal/mlflow/Dockerfile", []),
+        ("openbao", "infra/internal/openbao/Dockerfile", []),
     ):
         image = f"{BUILT[key]}:{tag}"
         print(f"+ docker build {image}", flush=True)
@@ -1525,7 +1652,10 @@ def build_and_load(tag: str) -> None:
                 str(ROOT / dockerfile),
                 "-t",
                 image,
-                str(ROOT),
+                # The components' Dockerfiles copy from their own directory (as compose builds them).
+                str(ROOT / dockerfile).rsplit("/", 1)[0]
+                if key in ("mlflow", "openbao")
+                else str(ROOT),
             ],
             timeout=3600,
         )
@@ -1544,6 +1674,16 @@ def create_secrets() -> dict[str, dict[str, str]]:
         "sovra-object-store-factory": {
             "access_key": "AK" + secrets.token_hex(8),
             "secret_key": pw(),
+        },
+        "sovra-object-store-mlflow": {
+            "access_key": "AK" + secrets.token_hex(8),
+            "secret_key": pw(),
+        },
+        "sovra-mlflow": {
+            "admin_password": pw(),
+            "factory_password": pw(),
+            "flask_secret_key": secrets.token_hex(32),
+            "kek_passphrase": secrets.token_hex(32),
         },
         "sovra-api": {"oidc_client_secret": pw(), "session_signing_key": secrets.token_hex(32)},
         "sovra-evaluation": {"sse_c_key": base64.b64encode(secrets.token_bytes(32)).decode()},
@@ -1638,13 +1778,18 @@ def helm(action: str, tag: str, extra: list[str]) -> None:
             f"images.factory.tag={tag}",
             "--set",
             f"images.web.tag={tag}",
+            "--set",
+            f"images.mlflow.tag={tag}",
+            "--set",
+            f"images.openbao.tag={tag}",
             *extra,
-            "--wait",
-            "--timeout",
-            "15m",
         ],
         timeout=1200,
     )
+    # No `--wait`: OpenBao is NotReady by design until the operator unseals it (README), so the
+    # release is waited for workload by workload, everything but OpenBao.
+    if out.returncode == 0:
+        out = wait_release()
     if out.returncode != 0:
         print(out.stdout[-3000:], out.stderr[-3000:])
         print(kube("get", "pods", "-o", "wide").stdout)
@@ -1652,6 +1797,31 @@ def helm(action: str, tag: str, extra: list[str]) -> None:
             logs = kube("logs", pod, "--all-containers", "--tail", "60").stdout
             print(f"--- {pod}\n{logs[-3000:]}")
         raise SystemExit(f"helm {action} failed")
+
+
+def wait_release() -> subprocess.CompletedProcess[str]:
+    """Every Deployment available, every StatefulSet but OpenBao rolled out, every Job complete."""
+    steps = [
+        ["wait", "--for=condition=Available", "deployment", "--all", "--timeout=900s"],
+        *(
+            ["rollout", "status", f"statefulset/{name}", "--timeout=900s"]
+            for name in ("postgres", "seaweedfs-factory", "seaweedfs-mlflow")
+        ),
+        [
+            "wait",
+            "--for=condition=complete",
+            "job/factory-migrate",
+            "job/factory-buckets",
+            "job/mlflow-bucket",
+            "--timeout=900s",
+        ],
+    ]
+    out = kube("get", "ns", NAMESPACE)
+    for step in steps:
+        out = kube(*step, timeout=960)
+        if out.returncode != 0:
+            break
+    return out
 
 
 def stub_values(net: str) -> list[str]:
@@ -1952,6 +2122,10 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
             "--set",
             f"images.web.tag={os.environ['SOVRA_TAG']}",
             "--set",
+            f"images.mlflow.tag={os.environ['SOVRA_TAG']}",
+            "--set",
+            f"images.openbao.tag={os.environ['SOVRA_TAG']}",
+            "--set",
             "probes.trainingWorker=true",
             "--show-only",
             "templates/worker-probe.yaml",
@@ -2072,9 +2246,257 @@ print('gateway_declared=' + str(pb.classify_destination(b, 'gateway', 'https://s
     )
 
 
+def mlflow_live(creds: dict[str, dict[str, str]]) -> None:
+    """L11: the Factory API reaches MLflow over TLS (its trust bundle) through the product's own
+    MLflow client as sovra-factory, behind the deployment's gate; the gate refuses an anonymous
+    call, an operator route to the Factory and the AI Gateway to the admin."""
+    ml = creds["sovra-mlflow"]
+    tag = secrets.token_hex(4)
+    out = exec_py(
+        "factory-api",
+        f"""
+import base64, ipaddress, json, urllib.error, urllib.request
+from packages.integrations.mlflow.client import MlflowClient
+from packages.security.url_policy import ConnectionPolicy
+policy = ConnectionPolicy(name="mlflow-binding", allowed_schemes=frozenset({{"https"}}), allowed_ports=frozenset({{5443}}), explicit_private_allowlist=(ipaddress.ip_network("10.96.0.0/12"),))
+c = MlflowClient("https://mlflow:5443", policy, basic=("sovra-factory", {ml["factory_password"]!r}))
+try:
+    eid = c.get_or_create_experiment("chart-proof-{tag}")
+    rid = c.create_run(eid, run_name="chart-proof", tags={{"proof": "{tag}"}})
+    c.ensure_registered_model("chart-proof-{tag}", tags={{}})
+    c.create_model_version("chart-proof-{tag}", source="s3://sovra-training/models/{tag}", run_id=rid, tags={{}}, approved_source_prefixes=("s3://sovra-training/models/",))
+    print("client=ok")
+except Exception as e:
+    print("client=error:" + type(e).__name__ + ":" + str(e)[:200])
+def call(method, path, user=None, password=None, body=None):
+    req = urllib.request.Request("https://mlflow:5443" + path, method=method, data=None if body is None else json.dumps(body).encode(), headers={{"Content-Type": "application/json"}})
+    if user:
+        req.add_header("Authorization", "Basic " + base64.b64encode((user + ":" + password).encode()).decode())
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return str(r.status) + ":" + r.headers.get("x-sovra-gate", "")
+    except urllib.error.HTTPError as e:
+        return str(e.code) + ":" + e.headers.get("x-sovra-gate", "")
+    except Exception as e:
+        return "error:" + type(e).__name__
+print("anonymous=" + call("GET", "/api/2.0/mlflow/experiments/search?max_results=1"))
+print("factory_admin_route=" + call("GET", "/api/2.0/mlflow/experiments/search?max_results=1", "sovra-factory", {ml["factory_password"]!r}))
+print("admin_gateway=" + call("POST", "/api/3.0/mlflow/gateway/secrets/create", "sovra-admin", {ml["admin_password"]!r}, {{"secret_name": "x", "secret_value": "y", "provider": "openai"}}))
+""",
+    )
+    lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    live_check(
+        "L11",
+        "the Factory API's MLflow client reaches MLflow over verified TLS as sovra-factory (experiment, run, model, version)",
+        lines.get("client") == "ok",
+        out,
+    )
+    live_check(
+        "L11",
+        "MLflow's gate: anonymous 401, an operator route 403 to the Factory, the AI Gateway 403 to the admin",
+        lines.get("anonymous") == "401:unauthenticated"
+        and lines.get("factory_admin_route") == "403:denied"
+        and lines.get("admin_gateway") == "403:denied",
+        out,
+    )
+    outside = probe_pod(
+        "mlflow-outside-probe",
+        "import socket\ntry:\n    socket.create_connection(('mlflow', 5443), timeout=5).close()\n    print('mlflow=reached')\nexcept OSError as e:\n    print('mlflow=blocked:' + type(e).__name__)",
+    )
+    live_check(
+        "L11",
+        "a pod outside the release cannot reach MLflow (policy timeout)",
+        "mlflow=blocked:TimeoutError" in outside,
+        outside,
+    )
+
+
+BAO_ENV = [
+    "env",
+    "BAO_ADDR=https://127.0.0.1:8200",
+    "BAO_CACERT=/etc/sovra/placement-ca/ca.crt",
+    "BAO_TLS_SERVER_NAME=openbao",
+]
+OPENBAO_HEALTH = """
+import ssl, sys, urllib.error, urllib.request
+ctx = ssl.create_default_context(cafile="/etc/sovra/placement-ca/ca.crt")
+ctx.check_hostname = False
+try:
+    urllib.request.urlopen("https://127.0.0.1:8200/v1/sys/health", timeout=3, context=ctx)
+    print("health=200")
+except urllib.error.HTTPError as e:
+    print("health=%d" % e.code)
+"""
+
+
+def bao(
+    *args: str, token: str | None = None, inp: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """The operator's path: the bao CLI inside the OpenBao pod, against its own loopback."""
+    env = [*BAO_ENV, *([f"BAO_TOKEN={token}"] if token else [])]
+    return kube("exec", "-i", "openbao-0", "--", *env, "bao", *args, inp=inp, timeout=180)
+
+
+def openbao_ready() -> str:
+    return kube(
+        "get", "pod", "openbao-0", "-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}"
+    ).stdout.strip()
+
+
+def resolve_in_api(ref: str, expect: str = "", token: str = "") -> str:
+    """The product's own resolution, inside the API pod: the function the LiteLLM connection
+    routes call (_resolve_inference_key), with the routes' own configuration from the pod's
+    environment (_default_secret_manager_config). Prints the typed state and whether the value
+    is `expect`, and the resolver's fixed, content-free detail; never the value. With `token`,
+    the routes' configuration is read with that token in place of the pod's (none is mounted
+    before the operator creates the token Secret)."""
+    override = f"os.environ['SOVRA_OPENBAO_TOKEN'] = {token!r}\n" if token else ""
+    return exec_py(
+        "factory-api",
+        f"import os\nos.environ['PROBE_EXPECT'] = {expect!r}\n"
+        + override
+        + _RESOLVE_CODE.format(ref=ref),
+    )
+
+
+def openbao_live() -> None:
+    """L12: OpenBao starts uninitialised and stays NotReady; secret-needing calls are refused with
+    their typed state; the operator's init and unseal (inside the pod) and a scoped policy token
+    make them work; a restart reseals it and they are refused again until it is unsealed. The
+    API's token reads only its own paths and no sys endpoint; nothing outside the release reaches
+    8200; the Factory code never calls sys/init."""
+    ref = "openbao://secret/sovra/chart-proof/value"
+    health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
+    first = resolve_in_api(ref)
+    # Before the operator's token Secret exists the call is refused as not configured; with a
+    # token configured, the uninitialised OpenBao itself refuses it (the request fails).
+    tokened = resolve_in_api(ref, token="uninitialised-probe")
+    live_check(
+        "L12",
+        "uninitialised: OpenBao NotReady (sys/health 501), a secret-needing call refused with its typed state (no token yet: not configured; a token: the request fails)",
+        "health=501" in health
+        and openbao_ready() == "False"
+        and "state=secret_backend_error" in first
+        and "detail=secret backend is not configured in this environment" in first
+        and "state=secret_backend_error" in tokened
+        and "detail=secret backend request failed" in tokened,
+        health + first + tokened,
+    )
+    init = bao("operator", "init", "-key-shares=1", "-key-threshold=1", "-format=json")
+    try:
+        material = json.loads(init.stdout)
+        unseal_key, root = material["unseal_keys_b64"][0], material["root_token"]
+    except (ValueError, KeyError, IndexError):
+        live_check(
+            "L12", "the operator initialises OpenBao from inside its pod", False, init.stderr[-500:]
+        )
+        return
+    bao("operator", "unseal", unseal_key)
+    kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
+    secret_value = secrets.token_hex(16)
+    bao("secrets", "enable", "-path=secret", "kv-v2", token=root)
+    bao("kv", "put", "secret/sovra/chart-proof", f"value={secret_value}", token=root)
+    bao("kv", "put", "secret/other/chart-proof", "value=not-for-the-api", token=root)
+    policy = (
+        'path "secret/data/sovra/*" { capabilities = ["read"] }\n'
+        'path "secret/metadata/sovra/*" { capabilities = ["read"] }\n'
+    )
+    bao("policy", "write", "sovra-api", "-", token=root, inp=policy)
+    created = bao(
+        "token", "create", "-policy=sovra-api", "-no-default-policy", "-format=json", token=root
+    )
+    api_token = json.loads(created.stdout or "{}").get("auth", {}).get("client_token", "")
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "sovra-openbao-api-token"},
+        "type": "Opaque",
+        "stringData": {"token": api_token},
+    }
+    kube("apply", "-f", "-", inp=json.dumps(manifest))
+    kube("rollout", "restart", "deploy/factory-api", timeout=60)
+    kube("rollout", "status", "deploy/factory-api", "--timeout=300s", timeout=330)
+    ok = resolve_in_api(ref, secret_value)
+    other = resolve_in_api("openbao://secret/other/chart-proof/value")
+    sys_call = exec_py(
+        "factory-api",
+        """
+import os, urllib.error, urllib.request
+req = urllib.request.Request("https://openbao:8200/v1/sys/policies/acl", headers={"X-Vault-Token": os.environ["SOVRA_OPENBAO_TOKEN"]})
+try:
+    urllib.request.urlopen(req, timeout=5)
+    print("sys=200")
+except urllib.error.HTTPError as e:
+    print("sys=%d" % e.code)
+""",
+    )
+    live_check(
+        "L12",
+        "after the operator's init, unseal and a scoped token: the call resolves the secret",
+        "state=ok" in ok and "match=True" in ok,
+        ok,
+    )
+    live_check(
+        "L12",
+        "the API's token is scoped: another path is denied, a sys endpoint is 403",
+        "state=secret_access_denied" in other and "sys=403" in sys_call,
+        other + sys_call,
+    )
+    kube("delete", "pod", "openbao-0", "--wait=true", timeout=180)
+    for _ in range(60):
+        if (
+            kube("get", "pod", "openbao-0", "-o", "jsonpath={.status.phase}").stdout.strip()
+            == "Running"
+        ):
+            break
+        time.sleep(2)
+    time.sleep(10)
+    health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
+    sealed = resolve_in_api(ref)
+    live_check(
+        "L12",
+        "after an OpenBao restart: sealed (sys/health 503), NotReady, the call refused with its typed state",
+        "health=503" in health
+        and openbao_ready() == "False"
+        and "state=secret_backend_error" in sealed
+        and "detail=secret backend request failed" in sealed,
+        health + sealed,
+    )
+    bao("operator", "unseal", unseal_key)
+    kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
+    again = resolve_in_api(ref, secret_value)
+    live_check(
+        "L12",
+        "unsealed again: the call resolves the secret",
+        "state=ok" in again and "match=True" in again,
+        again,
+    )
+    outside = probe_pod(
+        "openbao-outside-probe",
+        "import socket\ntry:\n    socket.create_connection(('openbao', 8200), timeout=5).close()\n    print('openbao=reached')\nexcept OSError as e:\n    print('openbao=blocked:' + type(e).__name__)",
+    )
+    live_check(
+        "L12",
+        "a pod outside the release cannot reach OpenBao's port (policy timeout)",
+        "openbao=blocked:TimeoutError" in outside,
+        outside,
+    )
+
+
+_RESOLVE_CODE = """
+from datetime import datetime, timezone
+from app.litellm.connection_routes import _default_secret_manager_config
+from packages.litellm_client.connection_validation import _resolve_inference_key
+value, state, detail = _resolve_inference_key({ref!r}, secret_config=_default_secret_manager_config(), now=datetime.now(timezone.utc))
+print("state=" + ("ok" if state is None else state.value))
+print("match=" + str(value == os.environ.get("PROBE_EXPECT", "")))
+print("detail=" + detail)
+"""
+
+
 def tls_upgrade(tag: str, extra: list[str]) -> None:
     """L10: an upgrade with every TLS Secret present keeps the set; with one deleted, the whole
-    set is regenerated under a new CA and every TLS pod rolls (templates/_tls.tpl)."""
+    set is regenerated under a new CA and every TLS template's checksum changes: each Deployment rolls, and OpenBao (OnDelete) waits for the operator (templates/_tls.tpl)."""
     before = tls_state()
     helm("upgrade", tag, extra)
     kept = tls_state()
@@ -2089,7 +2511,7 @@ def tls_upgrade(tag: str, extra: list[str]) -> None:
     after = tls_state()
     live_check(
         "L10",
-        "with one TLS Secret deleted, the upgrade regenerates every Secret (new CA) and every TLS pod rolls",
+        "with one TLS Secret deleted, the upgrade regenerates every Secret (new CA) and every TLS template's checksum changes (each Deployment rolls; OpenBao's change waits, OnDelete)",
         set(after[0]) == set(kept[0])
         and all(after[0][n] != kept[0][n] for n in kept[0])
         and set(after[1]) == set(kept[1])
@@ -2110,6 +2532,8 @@ def run_live() -> int:
         install(tag, extra)
         live(creds)
         provided_links()
+        mlflow_live(creds)
+        openbao_live()
         tls_upgrade(tag, extra)
     finally:
         if "--keep" not in sys.argv:
