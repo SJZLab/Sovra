@@ -42,6 +42,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -337,7 +338,7 @@ class _Installed:
         pb._RUNTIME.clear()
 
 
-PROFILES = {"organization_profile": "zero_egress", "project_profile": "zero_egress"}
+PROFILES: dict[str, Any] = {"organization_profile": "zero_egress", "project_profile": "zero_egress"}
 
 
 def part_b() -> None:
@@ -451,10 +452,16 @@ def part_b() -> None:
         isinstance(got, TimeoutError) and took < 2.0,
     )
     before = SERVER_STATS["connections"]
-    for bad in (None, math.nan, 0, True):
+    bads: tuple[Any, ...] = (None, math.nan, 0, True)
+    for bad in bads:
         got = outcome(
-            lambda b=bad: pb.open_boundary_stream(
-                declared, "source", f"{BASE}/fast", deadline=b, **PROFILES
+            partial(
+                pb.open_boundary_stream,
+                declared,
+                "source",
+                f"{BASE}/fast",
+                deadline=bad,
+                **PROFILES,
             )
         )
         check(
@@ -537,6 +544,10 @@ def part_s() -> None:
     )
 
 
+def _no_sleep(_seconds: float) -> None:
+    return None
+
+
 def _rest_grant(path: str) -> rest.RestSourceGrant:
     grant = rest.parse_rest_source_grant(
         {
@@ -565,9 +576,7 @@ def part_r() -> None:
     for path, label in (("hdrip", "headers"), ("bdrip", "body")):
         grant = _rest_grant(path)
         transport = s3.SourceTransport(POLICY, None, si.StepClock(0.6))
-        got, took = timed(
-            lambda g=grant, t=transport: rest.snapshot_rest_source(g, t, sleep=lambda s: None)
-        )
+        got, took = timed(partial(rest.snapshot_rest_source, grant, transport, sleep=_no_sleep))
         check(
             cid,
             f"a REST page whose {label} drip is source_too_slow ({getattr(got, 'code', got)!r}, {took:.2f} s)",
@@ -592,12 +601,17 @@ def part_e() -> None:
             yield si.ExtractChunk(b"a" * part, n)
 
     stored: list[int] = []
+
+    def upload(number: int, _data: bytes) -> str:
+        stored.append(number)
+        return f"e{number}"
+
     progress = si.advance_extract(
         chunks,
         si.ExtractProgress(position=None),
         part_bytes=part,
         max_parts=4,
-        upload_part=lambda n, d: stored.append(n) or f"e{n}",
+        upload_part=upload,
         commit=lambda p: None,
         should_stop=lambda: True,
     )
