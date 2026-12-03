@@ -458,6 +458,12 @@ def check_rendered(docs: Docs) -> list[str]:
     bao_set = next(
         (d for d in by_kind(docs, "StatefulSet") if d["metadata"]["name"] == "openbao"), {}
     )
+    bao_svc = next((d for d in by_kind(docs, "Service") if d["metadata"]["name"] == "openbao"), {})
+    check(
+        "R04",
+        bool(bao_svc) and not (bao_svc.get("spec") or {}).get("publishNotReadyAddresses"),
+        "OpenBao's Service publishes a pod that is not Ready (uninitialised or sealed)",
+    )
     check(
         "R04",
         (bao_set.get("spec") or {}).get("updateStrategy", {}).get("type") == "OnDelete",
@@ -1284,6 +1290,11 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         lambda d: _drop_env(d, "Deployment", "mlflow", "SOVRA_MLFLOW_TLS_CERT_FILE"),
     ),
     ("R04", "OpenBao with a plaintext listener", _bao_plaintext),
+    (
+        "R04",
+        "OpenBao's Service publishing a pod that is not Ready",
+        lambda d: _first(d, "Service", "openbao")["spec"].update(publishNotReadyAddresses=True),
+    ),
     (
         "R04",
         "OpenBao rolled by a chart upgrade",
@@ -2332,14 +2343,19 @@ def openbao_ready() -> str:
     ).stdout.strip()
 
 
-def resolve_in_api(ref: str, expect: str = "") -> str:
+def resolve_in_api(ref: str, expect: str = "", token: str = "") -> str:
     """The product's own resolution, inside the API pod: the function the LiteLLM connection
     routes call (_resolve_inference_key), with the routes' own configuration from the pod's
     environment (_default_secret_manager_config). Prints the typed state and whether the value
-    is `expect`; never the value."""
+    is `expect`, and the resolver's fixed, content-free detail; never the value. With `token`,
+    the routes' configuration is read with that token in place of the pod's (none is mounted
+    before the operator creates the token Secret)."""
+    override = f"os.environ['SOVRA_OPENBAO_TOKEN'] = {token!r}\n" if token else ""
     return exec_py(
         "factory-api",
-        f"import os\nos.environ['PROBE_EXPECT'] = {expect!r}\n" + _RESOLVE_CODE.format(ref=ref),
+        f"import os\nos.environ['PROBE_EXPECT'] = {expect!r}\n"
+        + override
+        + _RESOLVE_CODE.format(ref=ref),
     )
 
 
@@ -2352,13 +2368,19 @@ def openbao_live() -> None:
     ref = "openbao://secret/sovra/chart-proof/value"
     health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
     first = resolve_in_api(ref)
+    # Before the operator's token Secret exists the call is refused as not configured; with a
+    # token configured, the uninitialised OpenBao itself refuses it (the request fails).
+    tokened = resolve_in_api(ref, token="uninitialised-probe")
     live_check(
         "L12",
-        "uninitialised: OpenBao NotReady (sys/health 501), a secret-needing call refused with its typed state",
+        "uninitialised: OpenBao NotReady (sys/health 501), a secret-needing call refused with its typed state (no token yet: not configured; a token: the request fails)",
         "health=501" in health
         and openbao_ready() == "False"
-        and "state=secret_backend_error" in first,
-        health + first,
+        and "state=secret_backend_error" in first
+        and "detail=secret backend is not configured in this environment" in first
+        and "state=secret_backend_error" in tokened
+        and "detail=secret backend request failed" in tokened,
+        health + first + tokened,
     )
     init = bao("operator", "init", "-key-shares=1", "-key-threshold=1", "-format=json")
     try:
@@ -2436,7 +2458,8 @@ except urllib.error.HTTPError as e:
         "after an OpenBao restart: sealed (sys/health 503), NotReady, the call refused with its typed state",
         "health=503" in health
         and openbao_ready() == "False"
-        and "state=secret_backend_error" in sealed,
+        and "state=secret_backend_error" in sealed
+        and "detail=secret backend request failed" in sealed,
         health + sealed,
     )
     bao("operator", "unseal", unseal_key)
@@ -2467,12 +2490,13 @@ from packages.litellm_client.connection_validation import _resolve_inference_key
 value, state, detail = _resolve_inference_key({ref!r}, secret_config=_default_secret_manager_config(), now=datetime.now(timezone.utc))
 print("state=" + ("ok" if state is None else state.value))
 print("match=" + str(value == os.environ.get("PROBE_EXPECT", "")))
+print("detail=" + detail)
 """
 
 
 def tls_upgrade(tag: str, extra: list[str]) -> None:
     """L10: an upgrade with every TLS Secret present keeps the set; with one deleted, the whole
-    set is regenerated under a new CA and every TLS pod rolls (templates/_tls.tpl)."""
+    set is regenerated under a new CA and every TLS template's checksum changes: each Deployment rolls, and OpenBao (OnDelete) waits for the operator (templates/_tls.tpl)."""
     before = tls_state()
     helm("upgrade", tag, extra)
     kept = tls_state()
@@ -2487,7 +2511,7 @@ def tls_upgrade(tag: str, extra: list[str]) -> None:
     after = tls_state()
     live_check(
         "L10",
-        "with one TLS Secret deleted, the upgrade regenerates every Secret (new CA) and every TLS pod rolls",
+        "with one TLS Secret deleted, the upgrade regenerates every Secret (new CA) and every TLS template's checksum changes (each Deployment rolls; OpenBao's change waits, OnDelete)",
         set(after[0]) == set(kept[0])
         and all(after[0][n] != kept[0][n] for n in kept[0])
         and set(after[1]) == set(kept[1])

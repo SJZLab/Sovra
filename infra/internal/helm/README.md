@@ -112,7 +112,7 @@ Only the Factory API pods may reach port 8200 (NetworkPolicy). The operator work
 
 1. `helm upgrade` without `--wait`, then wait for the other workloads as in step 2 above.
 2. OpenBao's StatefulSet uses `updateStrategy: OnDelete`, so an upgrade never restarts it, and so never re-seals it. If the upgrade changed its pod spec, the change waits:
-   - `kubectl get statefulset openbao` shows `UP-TO-DATE 0`, and its `currentRevision` differs from its `updateRevision`.
+   - `kubectl get statefulset openbao -o jsonpath='{.status.updatedReplicas} {.status.currentRevision} {.status.updateRevision}'` shows `0` updated replicas, and the two revisions differ.
    - The pod keeps running, unsealed, on the old spec.
 3. Apply a pending change at a time you choose: `kubectl delete pod openbao-0`, wait for it to start, then unseal it again (step 4 above, without `init`).
 
