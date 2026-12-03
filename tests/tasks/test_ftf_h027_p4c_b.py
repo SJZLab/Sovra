@@ -639,6 +639,18 @@ def test_platform_database() -> None:
         ("a service in the query", _boundary(data=[pg]), f"{url}?service=elsewhere"),
         ("a host list", _boundary(data=[pg]), url.replace("127.0.0.1:5432", "127.0.0.1,10.0.0.1")),
         ("another backend", _boundary(data=[pg]), "mysql://app@127.0.0.1:5432/x"),
+        (
+            "a host list with ports",
+            _boundary(data=[pg]),
+            url.replace("127.0.0.1:5432", "127.0.0.1:5432,10.0.0.1:5432"),
+        ),
+        (
+            "a driver that takes no hostaddr",
+            _boundary(data=[pg]),
+            url.replace("+psycopg", "+asyncpg"),
+        ),
+        ("libpq's default driver", _boundary(data=[pg]), url.replace("+psycopg", "")),
+        ("an unparseable URL", _boundary(data=[pg]), "::not a url::"),
     ):
         with _ProcessBoundary(boundary):
             events_before = len(pb.refusal_events())
@@ -695,7 +707,10 @@ def test_platform_database() -> None:
         "workers/training/device_lease_binding.py": "create_platform_engine(url)",
         "workers/training/auto_input_recording.py": "create_platform_engine(url)",
         "workers/training/reconciliation_binding.py": "create_platform_engine(url)",
-        "workers/training/heartbeat_binding.py": "create_platform_engine(url)",
+        # FTF-0802-F1 (A4): the heartbeat stores also bound connect and statement time.
+        "workers/training/heartbeat_binding.py": (
+            "create_platform_engine(url, connect_args=STORE_CONNECT_ARGS)"
+        ),
         "workers/deploy/serving_store_binding.py": "create_platform_engine(url)",
         "workers/evaluation/__main__.py": "create_platform_engine(url, poolclass=NullPool)",
         "apps/api/alembic/env.py": (
@@ -1389,8 +1404,8 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
 SWEEP_EXCLUDED_MODULES: dict[str, str] = {
     "packages/security/outbound_guard.py": "the FTF-H006 transport itself",
     "packages/security/privacy_boundary.py": "the boundary transport itself",
-    "apps/api/app/component_bindings/component_binding_crud.py": (
-        "health checks: P4c-B2 (second PR, named in this one)"
+    "packages/security/boundary_refusal.py": (
+        "P4c-B2: the H006 guard only where no boundary is enforced, refused otherwise"
     ),
     "apps/api/app/target_connectors/github_source_snapshot_resolver.py": (
         "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
@@ -1496,6 +1511,18 @@ TARGETS = {
 
 FAULTS: list[tuple[str, str, str, str]] = [
     (
+        "database",
+        "a host list's unparseable ports escape as an uncoded ValueError",
+        r"except \(ArgumentError, ValueError\):",
+        "except ArgumentError:",
+    ),
+    (
+        "database",
+        "a driver that takes no hostaddr admitted unpinned",
+        r'        or url\.get_driver_name\(\) != "psycopg"\n',
+        "",
+    ),
+    (
         "secrets",
         "the secret read on the wrong surface",
         r'surface="secrets", timeout',
@@ -1504,9 +1531,9 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the boundary gate skipped for secrets",
-        r'    if \(\n        "packages\.security\.privacy_boundary" not in sys\.modules\n'
-        r"        and _BOUNDARY_ENV_VAR not in os\.environ\n    \):\n        return urllib",
-        "    if True:\n        return urllib",
+        r'    if "packages\.security\.privacy_boundary" in sys\.modules'
+        r" or _BOUNDARY_ENV_VAR in os\.environ:\n        from packages",
+        "    if False:\n        from packages",
     ),
     (
         "secrets",
@@ -1517,8 +1544,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the refusal leaking into the retry loop",
-        r"    except BOUNDARY_REFUSALS:\n        raise SecretBackendRefusedError",
-        "    except ():\n        raise SecretBackendRefusedError",
+        r"        except BOUNDARY_REFUSALS:\n            raise SecretBackendRefusedError",
+        "        except ():\n            raise SecretBackendRefusedError",
     ),
     (
         "secrets",
@@ -1635,8 +1662,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the secret gate ignoring SOVRA_PRIVATE_BOUNDARY",
-        r" and _BOUNDARY_ENV_VAR not in os\.environ",
-        "",
+        r" or _BOUNDARY_ENV_VAR in os\.environ:",
+        ":",
     ),
     (
         "argilla",

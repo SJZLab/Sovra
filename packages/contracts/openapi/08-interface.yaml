@@ -37,6 +37,11 @@ x-compute-provider:
       lease_worker_entry: python -m workers.training device-lease
       estimate_worker_entry: python -m workers.training compute-estimate
       estimate_module: workers/training/compute_estimation.py
+      cost_worker_entry: python -m workers.training compute-cost
+      cost_module: workers/training/actual_compute_cost.py
+      cost_ledger: apps/api/app/compute/cost_ledger_store.py
+      cost_ledger_table: compute_cost_ledger
+      cost_binding_table: compute_cost_bindings
       lease_store: apps/api/app/compute/device_lease_store.py
       lease_table: compute_device_leases
       approved_roots_env: SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS
@@ -62,6 +67,11 @@ x-compute-provider:
       signature: 'async def terminate(self, lease_id: str) -> TerminationResult | LeaseRefused'
       result: '#/components/schemas/TerminateResult'
       owner: FTF-0803
+    get_cost:
+      signature: 'async def get_cost(self, query: CostQuery) -> ActualCost | BlockedCost'
+      request: '#/components/schemas/CostQuery'
+      result: '#/components/schemas/CostResult'
+      owner: FTF-0807
 x-provisioning-security:
   # FTF-0805 (Section 20 "Required controls"): the job-admission stage for a Kubernetes namespace.
   # Validates the live namespace / Pod Security Admission / ResourceQuota / NetworkPolicy /
@@ -154,6 +164,9 @@ x-byoc-kubernetes:
   operations: [validate, estimate, provision, get_status, get_logs, terminate]
   estimate_result: './../jsonschema/08-domain.schema.json#/$defs/EstimateResult'
   estimate_module: workers/training/compute_estimation.py#estimate_on_device
+  # FTF-0807-P2: get_cost on the same Section 18 surface, delegating to the cost ledger binding.
+  cost_result: './../jsonschema/08-domain.schema.json#/$defs/CostResult'
+  cost_module: workers/training/actual_compute_cost.py#read_cost
   gpu_device_labels: [nvidia.com/gpu.product, nvidia.com/gpu.memory]
   # P3b: validate runs FTF-0805's read-only validate_cluster_controls with the same admission
   # policy submit uses, so it is never AVAILABLE for a namespace admission would block.
@@ -187,6 +200,7 @@ x-byoc-kubernetes:
     - job_not_found
     - logs_not_available
     - lease_not_active
+    - stale_epoch
   blocked_codes:
     - admission_not_configured
     - admission_blocked
@@ -232,3 +246,11 @@ components:
       $ref: './../jsonschema/08-domain.schema.json#/$defs/BlockedEstimate'
     EstimateResult:
       $ref: './../jsonschema/08-domain.schema.json#/$defs/EstimateResult'
+    CostQuery:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/CostQuery'
+    ActualCost:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/ActualCost'
+    BlockedCost:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/BlockedCost'
+    CostResult:
+      $ref: './../jsonschema/08-domain.schema.json#/$defs/CostResult'

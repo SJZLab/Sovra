@@ -9,8 +9,12 @@ NEVER beat and was acquired an hour ago (past any first-beat window).
 
 - R (RED): SOVRA_SWEEP_ORGANIZATIONS unset -> every pass BLOCKED (`organizations_not_configured`),
   the container reports unhealthy, and the lease is left exactly as it was.
-- C (configured, --every 10): with nobody invoking anything, the lease is claimed and released and
-  its reconciliation record is CLEARED within two intervals plus margin; the container is healthy;
+- U (FTF-0802-F1, unverifiable): this placement has no NVIDIA tool, so with nobody invoking
+  anything a never-beaten lease is claimed but never released: RECONCILIATION_REQUIRED with the
+  charge open, a reconciliation_alert naming the reason (`termination_blocked`); today the pass
+  line still says SWEPT and the service stays healthy (FTF-0809-P3-F1 turns it unhealthy). A local
+  lease is released only once this host's nvidia-smi lists its device free.
+- C (configured, --every 10, nothing to sweep): the container is healthy;
   the liveness file holds the time and status only (tmpfs); the pass reports the GPU-process check
   BLOCKED_EXTERNAL (no NVIDIA tool in this placement) and SWEPT.
 - F (frozen): the process stopped with SIGSTOP from outside -> unhealthy within three intervals
@@ -272,26 +276,106 @@ def red_case(base: dict[str, str]) -> None:
     )
 
 
-def configured_case(base: dict[str, str]) -> None:
+def event_lines(env: dict[str, str], event: str) -> list[dict[str, Any]]:
+    out = compose(env, "logs", "--no-log-prefix", "orphan-sweeper").stdout
+    found = []
+    for line in out.splitlines():
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and parsed.get("event") == event:
+            found.append(parsed)
+    return found
+
+
+def unverifiable_case(base: dict[str, str]) -> None:
+    """FTF-0802-F1 (Control-plane ruling): this placement has no NVIDIA tool, so the local
+    terminate cannot verify the seeded lease's device free on this host. With nobody invoking
+    anything, the never-beaten lease is CLAIMED but never released: its record is
+    RECONCILIATION_REQUIRED with the charge open, it alerts, and the pass says BLOCKED."""
     org = str(uuid.uuid4())
     env = {**base, "SOVRA_SWEEP_ORGANIZATIONS": org}
     start(env)
     lease = seed(env, org)
     seeded_at = time.monotonic()
-    released = wait_for(lambda: lease_state(env, lease) == "released", 2 * EVERY + 60)
+    held = wait_for(lambda: record_state(env, lease) == "RECONCILIATION_REQUIRED", 2 * EVERY + 60)
     took = time.monotonic() - seeded_at
     check(
         "C1",
-        f"with nobody invoking anything, the never-beaten lease is released ({took:.0f} s)",
-        released,
-        lease_state(env, lease),
+        f"with nobody invoking anything, the never-beaten lease is claimed ({took:.0f} s) but NOT "
+        "released: its device cannot be verified free on a host without an NVIDIA tool",
+        held and lease_state(env, lease) == "active",
+        (lease_state(env, lease), record_state(env, lease)),
     )
+    charge = psql(
+        env,
+        "SELECT pending_charges_open FROM compute_reconciliation_records "
+        f"WHERE lease_id = '{lease}'",
+    )
+    alerts = [a for a in event_lines(env, "reconciliation_alert") if a.get("lease_id") == lease]
     check(
         "C2",
-        "...its reconciliation record is CLEARED (the charge closed)",
-        record_state(env, lease) == "CLEARED",
-        record_state(env, lease),
+        "...its reconciliation record is RECONCILIATION_REQUIRED with the charge open; it alerts",
+        charge == "t" and bool(alerts),
+        (charge, alerts[-1:]),
     )
+    lines = pass_lines(env)
+    last = lines[-1] if lines else {}
+    org_line = (last.get("organizations") or [{}])[0]
+    # Today's deployed behaviour; FTF-0809-P3-F1 makes an unresolved orphan turn the pass BLOCKED.
+    check(
+        "C2b",
+        "...the pass line says SWEPT with the organization's finding orphan_unresolved / "
+        "termination_blocked and the termination RECONCILIATION_REQUIRED (GPU check "
+        "BLOCKED_EXTERNAL)",
+        last.get("status") == "SWEPT"
+        and {
+            (f.get("classification"), f.get("code"), f.get("lease_id"))
+            for f in org_line.get("findings", [])
+        }
+        == {("orphan_unresolved", "termination_blocked", lease)}
+        and [t.get("status") for t in org_line.get("terminations", [])]
+        == ["RECONCILIATION_REQUIRED"]
+        and last.get("gpu_processes") == {"check": "BLOCKED_EXTERNAL", "unattributed_devices": 0},
+        last,
+    )
+    cid = container(env, "orphan-sweeper")
+    # Today's deployed behaviour; FTF-0809-P3-F1 makes an unresolved orphan turn it unhealthy.
+    healthy = wait_for(lambda: health(cid) == "healthy", 150)
+    check(
+        "C2c",
+        "...and the container stays healthy (the alert on stderr below is what names the orphan)",
+        healthy,
+        health(cid),
+    )
+    reasons = {a.get("code") for a in alerts}
+    broken = {
+        a.get("code")
+        for a in event_lines(env, "sweeper_alert")
+        if a.get("code")
+        in ("organizations_not_configured", "inventory_unreadable", "lease_store_unavailable")
+    }
+    check(
+        "C2d",
+        "...and names its reason on stderr: the lease's reconciliation_alert says "
+        "termination_blocked (an unresolved orphan), with no sweeper-broken alert",
+        reasons == {"termination_blocked"} and not broken,
+        (reasons, broken),
+    )
+
+
+def configured_case(base: dict[str, str]) -> None:
+    """A configured organization with nothing to sweep: the deployed service is healthy."""
+    org = str(uuid.uuid4())
+    env = {**base, "SOVRA_SWEEP_ORGANIZATIONS": org}
+    start(env)
+    psql(
+        env,
+        "INSERT INTO organizations (id, name, slug) VALUES "
+        f"('{org}', 'P3 {org[-12:]}', 'p3-{org[-12:]}') ON CONFLICT (id) DO NOTHING",
+    )
+    lease = org  # this organization has no lease; the liveness file must not name it either
     cid = container(env, "orphan-sweeper")
     check(
         "C3",
@@ -350,6 +434,7 @@ def main() -> int:
     try:
         image()
         red_case(base)
+        unverifiable_case(base)
         configured_case(base)
     except Exception as exc:  # noqa: BLE001 -- reported, then the stack is removed
         check("SETUP", "the stack could be started and seeded", False, exc)

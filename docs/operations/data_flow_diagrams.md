@@ -63,7 +63,8 @@ A call site's `route` is computed from the transports it uses:
 | `boundary` | Always through the private boundary (`*_in_boundary`, `boundary_fetch`, `open_boundary_stream`). |
 | `boundary_or_guard` | Through the boundary when `SOVRA_PRIVATE_BOUNDARY` names a manifest. Otherwise through the FTF-H006 guard only (risk R15 in the security architecture). |
 | `guard` | Through the FTF-H006 guard only. The boundary never sees it. |
-| `profile_checked` | Through the FTF-H006 guard after the project's security-profile check (FTF-H027-P4c-C, `acquisition_fetch`). Under `zero_egress` or `air_gapped` (the stricter of the project's and the boundary's profile) the read is refused before any DNS lookup or socket unless its exact scheme, host and port are declared on `source`; a declared read goes through the private boundary on `source` (FTF-H027-P4c-C-F1), so every resolved address must lie in the declared network before a socket opens, and it follows no redirect. With no profile known, it is refused. A `standard` profile reads as before. |
+| `profile_checked` | Gated by the project's security-profile check (FTF-H027-P4c-C, `acquisition_fetch`); the effective profile is the stricter of the project's and the boundary's. Under `zero_egress` or `air_gapped` the read is refused before any DNS lookup or socket unless its exact scheme, host and port are declared on `source`, and a declared read goes **through the private boundary** on `source` (FTF-H027-P4c-C-F1): every resolved address must lie in the declared network before a socket opens, a policy the caller passes explicitly can only narrow it, and it follows no redirect. With no profile known, it is refused. Under a `standard` profile it goes through the FTF-H006 guard as before. |
+| `refused_when_enforced` | Its only transport is `unless_boundary_enforced` (FTF-H027-P4c-B2): the FTF-H006 guard when no private boundary is configured. Under an enforced boundary, or one that does not load, the call is refused before any transport exists. It is never a path out of a private deployment; such sites are listed in section 4. |
 | `raw` | A raw socket or `urlopen` with neither guard nor boundary. |
 | `database` | A SQLAlchemy engine to Postgres. The manifest declares Postgres on the `data` surface (FTF-H027-P3a). Through `create_platform_engine` (FTF-H027-P4c-B), with the boundary enforced, the engine is refused before connecting unless its host and port are declared on `data`, and is then pinned to the validated address; a bare `create_engine` is not policed. |
 | `transport` | The implementation of a transport itself. It has no flow of its own. |
@@ -102,6 +103,20 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   The placement starts with `SOVRA_PRIVATE_BOUNDARY` unset, so the API logs that the boundary is
   not enforced. Its own manifest, network policies and egress limits are FTF-R008-P2 (FTF-0902
   templates). Until then this map's strict-privacy verdict does not describe that placement.
+- **Production placement (FTF-R008-P2a).** `infra/internal/helm/` runs the same API and web front
+  doors with TLS at the pod (the API on 8443, the web's https server on 3443), two replicas each:
+  - the API, the migration and bucket jobs and the training worker reach the provided PostgreSQL
+    (verify-full) and object store (HTTPS); the API also reaches the organisation's identity
+    provider (F02) and LiteLLM gateway, each on its own declared network and port; a default-deny
+    NetworkPolicy admits exactly those links and DNS;
+  - the API and the training worker run with `SOVRA_PRIVATE_BOUNDARY` naming the chart's rendered
+    manifest, which declares those stores, the identity provider (`identity`), the gateway
+    (`gateway`) and the API itself on their surfaces;
+  - `tests/integration/test_internal_production.py` computes this map's strict-privacy verdict
+    for that manifest with the same function as this page (`strict_privacy_blockers`). It is
+    blocked at least by `map_not_for_this_manifest`, because this map is bound to the committed
+    manifest, and by the chart's identity and gateway endpoints this map does not document; no
+    strict-privacy claim is made for the chart.
 - **Customer deployments.** A customer deployment ships its own manifest. This map is bound to the
   committed manifest's digest, so a different manifest makes the strict-privacy statement blocked
   (`map_not_for_this_manifest`) until the map is rewritten for it.
@@ -120,7 +135,7 @@ flowchart LR
   api -->|F03| pg[(Factory Postgres)]
   api -->|F10| openbao[OpenBao secret manager]
   evalw[Evaluation worker] -->|F30| openbao
-  api -->|F12| components[MLflow and Argilla health endpoints]
+  api -->|F12| components[Health endpoints of components with no boundary surface]
   ops[Operator commands] -->|F23| pg
   ops -->|F24| stack[Local stack services]
   trainw[Training worker] -->|F17| pg
@@ -136,6 +151,7 @@ flowchart LR
   api -->|F06| datasrc
   api -->|F07| github[GitHub]
   api -->|F13| argilla[Argilla]
+  api -->|F32| argilla
   evalw[Evaluation worker] -->|F19| pg[(Factory Postgres)]
   evalw -->|F20| objstore
   ops[Operator commands] -->|F26| objstore
@@ -146,10 +162,12 @@ flowchart LR
 ```mermaid
 flowchart LR
   api[Factory API] -->|F08| gateway[Organization LiteLLM gateway]
+  api -->|F33| gateway
   evalw[Evaluation worker] -->|F09| gateway
   evalw -->|F29| gateway
   api -->|F11| hf[Hugging Face]
   trainw[Training worker] -->|F14| mlflow[MLflow]
+  api -->|F31| mlflow
   api -->|F15| objstore[(Private object storage)]
   trainw -->|F16| objstore
   trainw -->|F18| cluster[GPU node or Kubernetes namespace]
@@ -161,6 +179,7 @@ flowchart LR
 ```mermaid
 flowchart LR
   api[Factory API] -->|F21| temporal[(Temporal history)]
+  api -->|F34| temporal
   api -->|F22| logs[Process logs and telemetry]
 ```
 
@@ -196,13 +215,16 @@ the claim. The test shows this both ways:
   - a new unguarded call site;
   - a judge flow documented as leaving the deployment.
 
-Today the claim is **blocked**. The 4 blockers in section 6 are the call sites that do not go
-through the boundary. They fall into two groups:
+Today the claim is **blocked**. The blockers in section 6 (`strict_privacy`, with their `count`)
+are the call sites that do not go through the boundary. They fall into two groups:
 
-- **FTF-H027-P4c-B2 follow-up.** These are the two component-binding health checks. FTF-H027-P4c-B
-  moved MLflow, Argilla, the OpenBao secret lookup, the S3/MinIO source preview and the REST trace
-  source onto the boundary, on the `registry`, `review`, `secrets`, `preview` and `source`
-  surfaces.
+- **FTF-H012-F1 follow-up.** These are the PostgreSQL source's connections (`psycopg.connect`) in
+  `app.datasets.source_postgres`, `app.datasets.dataset_source_ingestion_service` and the
+  library-only database source validation. The address each one connects to is checked against
+  the boundary (`classify_destination`) or FTF-H006 (`resolve_and_validate`) in another function.
+  The test credits only what it sees at the connection, so these stay raw. FTF-H012-F1 puts the
+  check and the connection into one guarded helper that the test knows by name, as it knows
+  `guarded_fetch`.
 - **Two local probes, not proven loopback.** A raw call site does not block the claim when the
   test proves, statically, that it is loopback to a process this caller started: every destination
   is a loopback literal constant (never configuration), no proxy is used and no redirect is
@@ -216,6 +238,23 @@ The acquisition-stage reads (GitHub and Hugging Face) are no longer blockers: FT
 the project's security-profile check in front of each one (`profile_checked`). They still leave
 the deployment under a `standard` profile, so their flows stay TB5, but under the deployed
 `zero_egress` profile none of them can reach a host the boundary does not declare.
+
+### Refused under an enforced boundary
+
+These call sites have no boundary surface. Under an enforced private boundary they are refused
+before any socket, so they are not paths out of the deployment. They are also not available
+there:
+
+- `app.component_bindings.component_binding_crud::_unmapped_health_fetch`: the health check of
+  a component binding whose kind has no boundary surface (vLLM today). **Component health for
+  unmapped kinds (vLLM) is unavailable in a private deployment.** The validate route answers 403
+  `component_not_permitted_by_private_boundary`, and the binding's stored health is unchanged.
+  Without a boundary, the FTF-H006 probe runs as before (FTF-R002). Follow-up FTF-H027-F2 is a
+  `serving` surface, decided with FTF-1003-P3/P4.
+
+FTF-H027-P4c-B2 routes every other component kind's health check through the boundary on its
+kind's surface: MLflow on `registry`, Argilla on `review`, LiteLLM on `gateway` and Temporal on
+`history`.
 
 ## 5. Limits
 
@@ -234,24 +273,41 @@ These are the limits of this map. They are not claims about the product.
   - the private-boundary entry points;
   - the LiteLLM gateway transport;
   - `urllib.request.urlopen` and `build_opener`, `http.client` connections, `socket.create_connection`
-    and `sqlalchemy.create_engine`.
+    and `socket` name resolution (`getaddrinfo` and the other lookups);
+  - the SQLAlchemy engine factories and `psycopg`'s `connect`;
+  - asyncio's stream connections and servers, and the event loop's `create_*` / `sock_*` methods,
+    which are matched by attribute name in any module that imports asyncio.
 
   It recognises them under any import spelling, including aliased, lazy, dotted and re-exported
-  names. Other network libraries are not recognised: httpx, requests, aiohttp, boto3,
-  `socket.socket().connect`, async engines and `psycopg.connect`. One production module uses one of
-  them today: `app.datasets.source_postgres` (FTF-H012-P2) opens its PostgreSQL source connection
-  with `psycopg.connect`. It is documented here by hand as part of F05, not derived (the test gap
-  is FTF-1804-F2):
-  - with a declared boundary, the grant's `tcp://host:port` must be an endpoint of the `source`
-    surface (`classify_destination`), and every resolved address must sit inside it
-    (`source_outside_boundary` otherwise);
-  - without one, FTF-H006 runs on every resolved address, and a private address is allowed only
-    inside `SOVRA_DATABASE_SOURCE_PRIVATE_NETWORKS`;
-  - TLS is always on (`verify-full`, or `require` only inside those private networks).
+  names, and as a reference as well as a call (a default argument such as
+  `connect = psycopg.connect` counts).
 
-  The REST JSON and agent-trace source (`app.datasets.source_rest`, FTF-H012-P3) adds no call
-  site: every request goes through `SourceTransport` (F05).
-  Any other new library would need adding to the test before it could be documented.
+  The scan fails closed on network-capable libraries (FTF-1804-F2). The test lists them in
+  `NETWORK_LIBRARIES`, including the network paths inside otherwise local libraries
+  (`torch.hub`, `torch.distributed`, `torch.utils.model_zoo`, `xml.sax`, `xml.dom`, `logging.handlers`,
+  `logging.config`), among them `socket`, `ssl`, `http.client`, `http.server`, `urllib.request`,
+  `psycopg`, `sqlalchemy`, `asyncio`, httpx, requests, aiohttp, boto3 and grpc. Every name the
+  code uses from one of them must be a transport, or be excluded with the reason it opens nothing.
+  Exclusions are of two kinds:
+  - for asyncio, SQLAlchemy and tokenizers, a closed list of the only names that open a
+    connection (tokenizers' is `from_pretrained`, a hub download);
+  - for the others, one entry per name, some of them scoped to one module.
+
+  A `from <library> import X` counts as a use of X, so a name imported only to be re-exported
+  needs a rule too, and a star import from one of them is RED.
+
+  Every module the scanned code imports, other than the repository's own packages, is classified,
+  by its most specific dotted name: a network library above, a local module in `LOCAL_MODULES`
+  (the standard library's computation and file modules, YAML, Jinja and the like, each with the
+  reason it opens nothing), or a runtime library in `RUNTIME_LIBRARIES` (transformers, peft,
+  Axolotl, vLLM, Inspect and uvicorn, each with the control that governs its own calls). A module
+  with no class is RED, so a new dependency is a reviewed decision.
+
+  An unknown name, an unclassified module, or an exclusion no use still needs, is RED. The scan
+  reads import statements, so a dynamic import (`importlib.import_module` with a computed name,
+  `__import__`) is not seen. The REST JSON and agent-trace source
+  (`app.datasets.source_rest`, FTF-H012-P3) adds no call site: every request goes through
+  `SourceTransport` (F05).
   Route groups mounted other than by `include_router(build_*_router(...))` in
   `apps/api/app/main.py` are caught by the real-app check, which walks `APIRoute`s. Starlette
   `add_route` and websocket routes are not walked; none exist today.
@@ -311,6 +367,13 @@ Field rules are enforced by the test, and section 3 must draw every flow below.
   surface carries `telemetry_only`. A surface-less flow is TB5 exactly when a call site feeding it
   defaults to a public host.
 - `strict_privacy` is exactly what the test computes.
+- Everything from `route_groups` to `strict_privacy` is the generated block (FTF-1804-F3). Its rows
+  are written by `python3 tests/documentation/test_ftf_1804.py --write`, one row per line, sorted.
+  Run it again after a change to the code, or to resolve a merge conflict inside the block.
+  - Only the hand fields are edited by hand: a group's `category` and `flows`, an entry point's
+    `flows` or `local`, a call site's `flow`, `surface` (where the code names none) and `follow_up`,
+    and a cluster client's `flow` and `note`.
+  - A new row gets `UNSET` in each hand field, and the test stays RED until a person fills it in.
 
 ```yaml data-flow-map
 version: 1
@@ -347,12 +410,12 @@ flows:
   F09: {category: model, from: evalw, to: gateway, surface: judge, trust_boundary: TB4, crosses: content, summary: "LLM judge grading of candidate output (library-only today)"}
   F10: {category: control, from: api, to: openbao, surface: secrets, trust_boundary: TB4, crosses: secret_only, summary: "Connection secret references resolved"}
   F11: {category: model, from: api, to: hf, surface: null, trust_boundary: TB5, crosses: reference_only, summary: "Hugging Face revision and file digests, read by reference"}
-  F12: {category: control, from: api, to: components, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Component binding validation and health checks"}
+  F12: {category: control, from: api, to: components, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Health check of a component binding whose kind has no boundary surface (vLLM today); refused while the boundary is enforced"}
   F13: {category: data, from: api, to: argilla, surface: review, trust_boundary: TB8, crosses: content, summary: "Review queues, items, responses and reviewer sync with Argilla; records read for an approved export"}
   F14: {category: model, from: trainw, to: mlflow, surface: registry, trust_boundary: TB3, crosses: content, summary: "MLflow tracking and registry client (library-only today)"}
   F15: {category: model, from: api, to: objstore, surface: registry, trust_boundary: TB3, crosses: content, summary: "Private S3 model artifact resolution and digest verification"}
   F16: {category: model, from: trainw, to: objstore, surface: training, trust_boundary: TB3, crosses: content, summary: "Base artifact loading and the training object-store probe"}
-  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records (verified termination, and a BYOC provision's own unverified cleanup), the deployed orphan-sweeper service's reads of the active local leases (FTF-0809-P3), estimates and AUTO inputs"}
+  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records (verified termination, and a BYOC provision's own unverified cleanup), the deployed orphan-sweeper service's reads of the active local leases (FTF-0809-P3), estimates and AUTO inputs, and the actual-cost ledger with each lease's cost binding (`compute-cost --record`)"}
   F18: {category: model, from: trainw, to: cluster, surface: null, trust_boundary: TB6, crosses: content, summary: "Kubernetes jobs, network policy and admission through kubectl"}
   F19: {category: data, from: evalw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Evaluation runs and cases recorded by the evaluation worker"}
   F20: {category: data, from: evalw, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Encrypted case outputs and step traces"}
@@ -362,74 +425,88 @@ flows:
   F24: {category: control, from: ops, to: stack, surface: null, trust_boundary: TB2, crosses: health_only, summary: "Local stack TCP readiness checks"}
   F27: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Readiness and health probes of the vLLM engine the controller supervises"}
   F28: {category: control, from: deployw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Serving deployment records"}
-  F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
   F29: {category: model, from: evalw, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Screened model turns of an Inspect run on its admitted model route (FTF-0614-P3)"}
   F30: {category: control, from: evalw, to: openbao, surface: null, trust_boundary: TB4, crosses: secret_only, summary: "The model route connection secret reference resolved before the run"}
+  F31: {category: control, from: api, to: mlflow, surface: registry, trust_boundary: TB3, crosses: content, summary: "Health check of an MLflow component binding, through the boundary on registry"}
+  F32: {category: control, from: api, to: argilla, surface: review, trust_boundary: TB8, crosses: content, summary: "Health check of an Argilla component binding, through the boundary on review"}
+  F33: {category: control, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Health check of a LiteLLM component binding, through the boundary on gateway"}
+  F34: {category: control, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Health check of a Temporal component binding over HTTP, through the boundary on history"}
+  F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
+# BEGIN GENERATED ftf-1804 -- rows are written by `python3 tests/documentation/test_ftf_1804.py --write` (re-run it to resolve a merge conflict here); edit only the hand fields: category, flows, local, flow, surface, follow_up, note
 route_groups:
-  - {builder: build_oidc_login_router, module: app.auth.oidc_login, category: control, flows: [F01, F02, F03]}
-  - {builder: build_my_role_router, module: app.auth.my_role_routes, category: control, flows: [F01, F03]}
-  - {builder: build_litellm_connection_router, module: app.litellm.connection_routes, category: model, flows: [F01, F03, F08, F10]}
-  - {builder: build_model_catalog_router, module: app.litellm.model_catalog_routes, category: model, flows: [F01, F03, F08, F10]}
-  - {builder: build_model_catalog_mapping_router, module: app.litellm.model_catalog_mapping_routes, category: model, flows: [F01, F03, F08, F10]}
-  - {builder: build_model_capability_router, module: app.litellm.model_capability_routes, category: model, flows: [F01, F03, F08, F10]}
-  - {builder: build_trainable_artifact_router, module: app.artifacts.artifact_routes, category: model, flows: [F01, F03]}
-  - {builder: build_project_router, module: app.projects.project_routes, category: control, flows: [F01, F03]}
-  - {builder: build_tool_definition_router, module: app.tools.tool_definition_routes, category: control, flows: [F01, F03]}
-  - {builder: build_critical_behavior_requirement_router, module: app.tools.critical_behavior_requirement_routes, category: control, flows: [F01, F03]}
-  - {builder: build_budget_policy_router, module: app.budget.budget_policy_routes, category: control, flows: [F01, F03]}
-  - {builder: build_cost_profile_router, module: app.costs.cost_profile_routes, category: control, flows: [F01, F03]}
-  - {builder: build_model_version_router, module: app.model_versions.model_version_routes, category: model, flows: [F01, F03]}
-  - {builder: build_model_import_router, module: app.model_versions.model_import_routes, category: model, flows: [F01, F03]}
-  - {builder: build_model_role_router, module: app.model_versions.model_role_routes, category: model, flows: [F01, F03]}
-  - {builder: build_dataset_source_connection_router, module: app.datasets.dataset_source_connection_routes, category: source, flows: [F01, F03, F10]}
-  - {builder: build_dataset_router, module: app.datasets.dataset_routes, category: data, flows: [F01, F03, F04, F10]}
-  - {builder: build_dataset_quality_router, module: app.datasets.dataset_quality_routes, category: data, flows: [F01, F03, F04, F10]}
-  - {builder: build_dataset_split_manifest_router, module: app.datasets.dataset_split_manifest_routes, category: data, flows: [F01, F03, F04, F10]}
-  - {builder: build_dataset_mapping_router, module: app.datasets.dataset_mapping_routes, category: data, flows: [F01, F03, F04, F10]}
-  - {builder: build_direct_upload_router, module: app.datasets.direct_object_storage_upload_routes, category: data, flows: [F01, F03, F04, F10]}
-  - {builder: build_dataset_source_ingestion_router, module: app.datasets.dataset_source_ingestion_routes, category: source, flows: [F01, F03, F04, F05, F06, F10]}
-  - {builder: build_target_application_connection_router, module: app.target_connectors.target_application_connection_routes, category: source, flows: [F01, F03, F10]}
-  - {builder: build_github_repository_listing_router, module: app.target_connectors.github_repository_listing_routes, category: source, flows: [F01, F03, F07]}
-  - {builder: build_github_branch_ref_router, module: app.target_connectors.github_branch_ref_routes, category: source, flows: [F01, F03, F07, F10]}
-  - {builder: build_target_source_snapshot_router, module: app.target_connectors.target_source_snapshot_routes, category: source, flows: [F01, F03, F10]}
-  - {builder: build_github_source_snapshot_router, module: app.target_connectors.github_source_snapshot_routes, category: source, flows: [F01, F03, F07, F10]}
-  - {builder: build_discovered_agent_candidate_router, module: app.target_connectors.discovered_agent_candidate_routes, category: source, flows: [F01, F03, F10]}
-  - {builder: build_component_binding_router, module: app.component_bindings.component_binding_routes, category: control, flows: [F01, F03, F12]}
   - {builder: build_agent_manifest_router, module: app.target_connectors.agent_manifest_routes, category: source, flows: [F01, F03]}
-  - {builder: build_manifest_evidence_router, module: app.target_connectors.manifest_evidence_routes, category: source, flows: [F01, F03]}
-  - {builder: build_evaluation_suite_router, module: app.evaluation.evaluation_suite_routes, category: model, flows: [F01, F03]}
+  - {builder: build_budget_policy_router, module: app.budget.budget_policy_routes, category: control, flows: [F01, F03]}
+  - {builder: build_component_binding_router, module: app.component_bindings.component_binding_routes, category: control, flows: [F01, F03, F12, F31, F32, F33, F34]}
+  - {builder: build_cost_profile_router, module: app.costs.cost_profile_routes, category: control, flows: [F01, F03]}
+  - {builder: build_critical_behavior_requirement_router, module: app.tools.critical_behavior_requirement_routes, category: control, flows: [F01, F03]}
+  - {builder: build_dataset_mapping_router, module: app.datasets.dataset_mapping_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_dataset_quality_router, module: app.datasets.dataset_quality_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_dataset_router, module: app.datasets.dataset_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_dataset_source_connection_router, module: app.datasets.dataset_source_connection_routes, category: source, flows: [F01, F03, F10]}
+  - {builder: build_dataset_source_ingestion_router, module: app.datasets.dataset_source_ingestion_routes, category: source, flows: [F01, F03, F04, F05, F06, F10]}
+  - {builder: build_dataset_split_manifest_router, module: app.datasets.dataset_split_manifest_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_direct_upload_router, module: app.datasets.direct_object_storage_upload_routes, category: data, flows: [F01, F03, F04, F10]}
+  - {builder: build_discovered_agent_candidate_router, module: app.target_connectors.discovered_agent_candidate_routes, category: source, flows: [F01, F03, F10]}
+  - {builder: build_discovered_agent_candidate_selection_router, module: app.target_connectors.discovered_agent_candidate_selection_routes, category: source, flows: [F01, F03, F10]}
   - {builder: build_evaluation_case_router, module: app.evaluation.evaluation_case_routes, category: model, flows: [F01, F03]}
   - {builder: build_evaluation_run_router, module: app.evaluation.evaluation_run_routes, category: model, flows: [F01, F03]}
-  - {builder: build_discovered_agent_candidate_selection_router, module: app.target_connectors.discovered_agent_candidate_selection_routes, category: source, flows: [F01, F03, F10]}
-  - {builder: build_training_experiment_router, module: app.training.training_experiment_routes, category: model, flows: [F01, F03, F04, F08, F10, F11, F15]}
-  - {builder: build_training_estimate_router, module: app.training.training_estimate_routes, category: model, flows: [F01, F03, F04, F08, F10, F11, F15]}
+  - {builder: build_evaluation_suite_router, module: app.evaluation.evaluation_suite_routes, category: model, flows: [F01, F03]}
+  - {builder: build_github_branch_ref_router, module: app.target_connectors.github_branch_ref_routes, category: source, flows: [F01, F03, F07, F10]}
+  - {builder: build_github_repository_listing_router, module: app.target_connectors.github_repository_listing_routes, category: source, flows: [F01, F03, F07]}
+  - {builder: build_github_source_snapshot_router, module: app.target_connectors.github_source_snapshot_routes, category: source, flows: [F01, F03, F07, F10]}
+  - {builder: build_litellm_connection_router, module: app.litellm.connection_routes, category: model, flows: [F01, F03, F08, F10]}
+  - {builder: build_manifest_evidence_router, module: app.target_connectors.manifest_evidence_routes, category: source, flows: [F01, F03]}
+  - {builder: build_model_capability_router, module: app.litellm.model_capability_routes, category: model, flows: [F01, F03, F08, F10]}
+  - {builder: build_model_catalog_mapping_router, module: app.litellm.model_catalog_mapping_routes, category: model, flows: [F01, F03, F08, F10]}
+  - {builder: build_model_catalog_router, module: app.litellm.model_catalog_routes, category: model, flows: [F01, F03, F08, F10]}
+  - {builder: build_model_import_router, module: app.model_versions.model_import_routes, category: model, flows: [F01, F03]}
+  - {builder: build_model_role_router, module: app.model_versions.model_role_routes, category: model, flows: [F01, F03]}
+  - {builder: build_model_version_router, module: app.model_versions.model_version_routes, category: model, flows: [F01, F03]}
+  - {builder: build_my_role_router, module: app.auth.my_role_routes, category: control, flows: [F01, F03]}
+  - {builder: build_oidc_login_router, module: app.auth.oidc_login, category: control, flows: [F01, F02, F03]}
+  - {builder: build_project_router, module: app.projects.project_routes, category: control, flows: [F01, F03]}
   - {builder: build_review_export_router, module: app.reviews.review_export_routes, category: data, flows: [F01, F03, F04, F10, F12, F13]}
   - {builder: build_review_queue_router, module: app.reviews.review_queue_routes, category: data, flows: [F01, F03, F10, F12, F13]}
+  - {builder: build_target_application_connection_router, module: app.target_connectors.target_application_connection_routes, category: source, flows: [F01, F03, F10]}
+  - {builder: build_target_source_snapshot_router, module: app.target_connectors.target_source_snapshot_routes, category: source, flows: [F01, F03, F10]}
+  - {builder: build_tool_definition_router, module: app.tools.tool_definition_routes, category: control, flows: [F01, F03]}
+  - {builder: build_trainable_artifact_router, module: app.artifacts.artifact_routes, category: model, flows: [F01, F03]}
+  - {builder: build_training_estimate_router, module: app.training.training_estimate_routes, category: model, flows: [F01, F03, F04, F08, F10, F11, F15]}
+  - {builder: build_training_experiment_router, module: app.training.training_experiment_routes, category: model, flows: [F01, F03, F04, F08, F10, F11, F15]}
 entry_points:
   - {module: app.auth.membership_admin_cli, commands: [grant, revoke], flows: [F23]}
   - {module: app.config.docker_local_stack, commands: [], flows: [F24]}
   - {module: app.datasets.upload_sweeper, commands: [], flows: [F23, F26]}
   - {module: app.services.environment_preflight, commands: [], flows: [F24]}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
-  - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
+  - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, submit, sweep, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
   - {module: workers.training.adapters.axolotl_adapter.preflight_step, commands: [], local: "builds the trainer from local files and runs one forward and backward pass; no network"}
+  - {module: workers.training.adapters.axolotl_adapter.trainer_guard, commands: [], local: "the trainer's parent-death guard leader (FTF-0802-F1); starts the trainer locally only after its identity is recorded; no network"}
 call_sites:
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_and_verify_huggingface_artifact, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_huggingface_snapshot, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
   - {module: app.artifacts.private_s3_artifact_resolver, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: registry, flow: F15, wiring: live}
   - {module: app.auth.membership_admin_cli, symbol: main, transports: [create_platform_engine], route: database, surface: null, flow: F23, wiring: live}
   - {module: app.auth.oidc_login, symbol: identity_provider_opener, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: identity, flow: F02, wiring: live}
-  - {module: app.component_bindings.component_binding_crud, symbol: compute_health, transports: [guarded_fetch], route: guard, surface: null, flow: F12, wiring: live, follow_up: FTF-H027-P4c-B2 (component bindings)}
-  - {module: app.component_bindings.component_binding_crud, symbol: validate_component_binding, transports: [guarded_fetch], route: guard, surface: null, flow: F12, wiring: live, follow_up: FTF-H027-P4c-B2 (component bindings)}
+  - {module: app.component_bindings.component_binding_crud, symbol: _gateway_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: gateway, flow: F33, wiring: live}
+  - {module: app.component_bindings.component_binding_crud, symbol: _history_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: history, flow: F34, wiring: live}
+  - {module: app.component_bindings.component_binding_crud, symbol: _registry_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: registry, flow: F31, wiring: live}
+  - {module: app.component_bindings.component_binding_crud, symbol: _review_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: review, flow: F32, wiring: live}
+  - {module: app.component_bindings.component_binding_crud, symbol: _unmapped_health_fetch, transports: [unless_boundary_enforced], route: refused_when_enforced, surface: null, flow: F12, wiring: live}
   - {module: app.config.docker_local_stack, symbol: check_tcp_reachable, transports: [create_connection], route: raw, surface: null, flow: F24, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (development-stack readiness tool; its hosts come from SOVRA_STACK_*)"}
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: trace_source_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: source, flow: F05, wiring: library-only}
+  - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: validate_and_preview_postgres_source, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: library-only, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
+  - {module: app.datasets.dataset_source_ingestion_service, symbol: IngestionRuntime, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
   - {module: app.datasets.s3_minio_source_validation_metadata_preview, symbol: preview_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: preview, flow: F06, wiring: live}
+  - {module: app.datasets.source_postgres, symbol: connect_source, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
+  - {module: app.datasets.source_postgres, symbol: postgres_extract_chunks, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
+  - {module: app.datasets.source_postgres, symbol: snapshot_postgres_source, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
   - {module: app.datasets.source_s3, symbol: SourceTransport, transports: [boundary_fetch, guarded_fetch, guarded_stream_fetch, open_boundary_stream], route: boundary_or_guard, surface: source, flow: F05, wiring: live}
   - {module: app.datasets.upload_sweeper, symbol: _database_expiry_lookup, transports: [create_platform_engine], route: database, surface: null, flow: F23, wiring: live}
   - {module: app.main, symbol: create_app, transports: [create_platform_engine], route: database, surface: null, flow: F03, wiring: live}
@@ -455,12 +532,13 @@ call_sites:
   - {module: packages.litellm_client.real_structured_output_probe, symbol: probe_structured_output, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.real_tool_call_probe, symbol: probe_tool_call, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.route_attestation, symbol: attest_route, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: library-only}
-  - {module: packages.litellm_client.secret_manager_integration, symbol: _open, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: secrets, flow: F10, wiring: live}
+  - {module: packages.litellm_client.secret_manager_integration, symbol: _open, transports: [guarded_fetch, urlopen_in_boundary], route: boundary_or_guard, surface: secrets, flow: F10, wiring: live}
   - {module: packages.litellm_client.v1_model_info_enrichment, symbol: enrich_visible_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: _fetch_enrichment_ids, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: discover_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.security.acquisition_egress, symbol: acquisition_fetch, transports: [guarded_fetch_in_boundary], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.boundary_database, symbol: create_platform_engine, transports: [create_engine], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.boundary_refusal, symbol: unless_boundary_enforced, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: GuardedStreamResponse, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _PinnedHTTPConnection, transports: [HTTPConnection, create_connection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _PinnedHTTPSConnection, transports: [HTTPSConnection, create_connection], route: transport, surface: null, flow: null, wiring: live}
@@ -468,6 +546,7 @@ call_sites:
   - {module: packages.security.outbound_guard, symbol: _build_connection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _prepare_pinned_connection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _refuse_if_deadline_expired, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: resolve_and_validate, transports: [getaddrinfo], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: BoundaryStream, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _Watchdog, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
@@ -475,7 +554,7 @@ call_sites:
   - {module: packages.security.privacy_boundary, symbol: guarded_fetch_in_boundary, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_stream_fetch_in_boundary, transports: [guarded_stream_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream, urlopen], route: transport, surface: null, flow: null, wiring: live}
-  - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)"}
+  - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_platform_engine], route: database, surface: null, flow: F19, wiring: live}
   - {module: workers.evaluation.gateway_route, symbol: chat_transport, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F29, wiring: live}
@@ -486,6 +565,7 @@ call_sites:
   - {module: workers.training.device_lease_binding, symbol: SqlJobLeaseStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.device_lease_binding, symbol: SqlLeaseStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.heartbeat_binding, symbol: SqlHeartbeatStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
+  - {module: workers.training.heartbeat_binding, symbol: SqlTrainerFacts, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.object_store_probe, symbol: _open, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: training, flow: F16, wiring: live}
   - {module: workers.training.reconciliation_binding, symbol: SqlReconciliationStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
 cluster_clients:
@@ -494,9 +574,14 @@ cluster_clients:
 temporal_clients: []
 strict_privacy:
   verdict: blocked
+  count: 7
   blockers:
-    - outside_boundary:app.component_bindings.component_binding_crud::compute_health
-    - outside_boundary:app.component_bindings.component_binding_crud::validate_component_binding
     - outside_boundary:app.config.docker_local_stack::check_tcp_reachable
+    - outside_boundary:app.datasets.database_api_trace_source_contract_and_fail_closed_validation::validate_and_preview_postgres_source
+    - outside_boundary:app.datasets.dataset_source_ingestion_service::IngestionRuntime
+    - outside_boundary:app.datasets.source_postgres::connect_source
+    - outside_boundary:app.datasets.source_postgres::postgres_extract_chunks
+    - outside_boundary:app.datasets.source_postgres::snapshot_postgres_source
     - outside_boundary:workers.deploy.adapters.vllm_adapter.vllm_serving_controller::_no_proxy_opener
+# END GENERATED ftf-1804
 ```
