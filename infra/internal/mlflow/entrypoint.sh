@@ -44,6 +44,16 @@ export MLFLOW_AUTH_CONFIG_PATH=/tmp/mlflow-auth.ini
 # The auth app's CSRF key; MLflow reads it only from the environment.
 MLFLOW_FLASK_SERVER_SECRET_KEY=$(secret sovra_mlflow_flask_secret_key)
 export MLFLOW_FLASK_SERVER_SECRET_KEY
+# FTF-R008-P1-F2: MLflow 3.18 keeps a credential store for its AI Gateway, keyed by a public
+# default passphrase unless one is set. The gateway is switched off (a second inference gateway
+# beside LiteLLM is not allowed) and the gate denies its routes to everyone; the passphrase still
+# comes from its own secret, so nothing is ever encrypted under the default.
+MLFLOW_CRYPTO_KEK_PASSPHRASE=$(secret sovra_mlflow_kek_passphrase)
+export MLFLOW_CRYPTO_KEK_PASSPHRASE MLFLOW_ENABLE_AI_GATEWAY=false
+# The gate's identities and the Factory's own model-source prefix (its sovra-* buckets; never
+# MLflow's artifact store, which the gate refuses at start).
+export SOVRA_MLFLOW_ADMIN_USER=sovra-admin SOVRA_MLFLOW_FACTORY_USER=sovra-factory
+export SOVRA_MLFLOW_FACTORY_SOURCE_PREFIXES=s3://sovra-
 unset admin_password
 
 # Create or upgrade the auth store once, before the web workers start: several workers migrating
@@ -66,8 +76,10 @@ else:
 unset db_password
 # --allowed-hosts: MLflow 3.18 refuses any Host header outside it (DNS-rebinding guard; the default
 # is localhost and private addresses). Exactly the one name the placement uses: mlflow:5000.
+# `sovra-gate` is MLflow's basic-auth app behind the deployment's default-deny gate
+# (gate/sovra_mlflow_gate.py): a route outside its pinned policy is refused before MLflow sees it.
 exec mlflow server \
-	--app-name basic-auth \
+	--app-name sovra-gate \
 	--allowed-hosts mlflow:5000 \
 	--artifacts-destination s3://mlflow-artifacts \
 	--serve-artifacts \
