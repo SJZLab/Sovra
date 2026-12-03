@@ -197,14 +197,18 @@ def test_http() -> None:
             cid,
             f"{kind}: http declared only on {other} -> the boundary's refusal, not reached, one "
             f"event on {surface} ({out!r}, {reached}, {events})",
-            _refused(out) and reached == 0 and len(events) == 1 and events[0][0] == surface,
+            _refused(out)
+            and reached == 0
+            and events == ((surface, "security_profile_route_blocked"),),
         )
         out, reached, events = _probe(kind, URL, _boundary())
         check(
             cid,
             f"{kind}: http undeclared -> the boundary's refusal, not reached, one event on "
             f"{surface} ({out!r}, {reached}, {events})",
-            _refused(out) and reached == 0 and len(events) == 1 and events[0][0] == surface,
+            _refused(out)
+            and reached == 0
+            and events == ((surface, "security_profile_route_blocked"),),
         )
         out, reached, events = _probe(kind, URL, None)
         check(
@@ -261,8 +265,7 @@ def test_denial() -> None:
         f"({out!r}, {reached}, {events})",
         _refused(out)
         and reached == 0
-        and events == (("registry", "component_not_permitted_by_private_boundary"),)
-        or (_refused(out) and reached == 0 and len(events) == 1 and events[0][0] == "registry"),
+        and events == (("registry", "security_profile_route_blocked"),),
     )
     # A caller-policy denial is never labelled a boundary refusal.
     for label, url in (
