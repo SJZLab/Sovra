@@ -10306,8 +10306,12 @@ FTF-0809:
     FTF-0809-P3-F1 (PROVISIONAL, certifier return of P3): every local pass re-drives the
     organization's open local_nvidia records through terminate_and_verify, so a pass killed after
     the intent write or after the release, before CLEARED, is cleared by the next pass, and one that
-    cannot be cleared is alerted and needs attention; the overrun alarm writes one content-free
-    `pass_overrun` sweeper_alert and exits 3 with no partial liveness file. Proven in
+    cannot be cleared is alerted and needs attention (no holder to bind: orphan_termination_refused
+    every pass, never cleared; an unverified re-drive leaves the earlier record as it was); the
+    overrun alarm writes one content-free `pass_overrun` sweeper_alert and exits 3 with no partial
+    liveness file; the GPU check shares FTF-0802-F1's one compute-process query and parser (device
+    UUIDs only, no pid anywhere). Live on a simulated GPU (test-only compose override,
+    tests/integration/test_ftf_0809_p3_f1_sweeper_service.py). Proven in
     tests/tasks/test_ftf_0809_p3_f1.py (mutants RED, the re-drive removed included) and on
     Postgres as sovra_app (tests/integration/test_ftf_0809_p2_unbeaten.py "F1:"). Coverage: an
     organization not listed in any host's SOVRA_SWEEP_ORGANIZATIONS is not swept; empty is
