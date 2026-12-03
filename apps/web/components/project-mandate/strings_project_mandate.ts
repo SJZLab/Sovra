@@ -123,6 +123,12 @@ const WORDS = {
   },
   requirementsEmptyAction: { en: "Reload", ar: "إعادة التحميل" },
   retry: { en: "Try again", ar: "حاول مرة أخرى" },
+  // FTF-UX07: a retried load's result, announced at any speed.
+  requirementsResult: {
+    en: "Requirements loaded: {count}.",
+    ar: "تم تحميل المتطلبات، عددها: {count}.",
+  },
+  budgetLoadedResult: { en: "Budget policy loaded.", ar: "تم تحميل سياسة الميزانية." },
   requirementsLoadFailed: {
     en: "The requirements could not be loaded.",
     ar: "تعذّر تحميل المتطلبات.",

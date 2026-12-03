@@ -2331,7 +2331,9 @@ describe("[UX04-A3] requirements panel: a bound 2xx with ONE broken field is a f
 });
 
 describe("[UX04-S2] requirements panel: waiting is shown, and nothing can change under a request in flight", () => {
-  test("a retry shows the loading state again while it is in flight (budget and requirements)", async () => {
+  // FTF-UX07: a retry keeps its error view and a busy, focusable Retry on screen while it runs (the
+  // loading view used to replace them, dropping keyboard focus to <body>).
+  test("a retry keeps its error view with a busy Retry while it is in flight (budget and requirements)", async () => {
     let calls = 0;
     renderPanel({
       requirements: () => (++calls === 1 ? refused(500) : new Promise(() => undefined)),
@@ -2340,11 +2342,16 @@ describe("[UX04-S2] requirements panel: waiting is shown, and nothing can change
     await waitFor(() => expect(tid("requirements-error")).toBeTruthy());
     await waitFor(() => expect(tid("budget-policy-load-error")).toBeTruthy());
     click("requirements-retry-button");
-    await waitFor(() => expect(tid("requirements-loading")).toBeTruthy());
-    expect(screen.queryByTestId("requirements-error")).toBeNull();
+    await waitFor(() =>
+      expect(tid("requirements-retry-button").getAttribute("aria-busy")).toBe("true"),
+    );
+    expect(tid("requirements-error")).toBeTruthy();
+    expect((tid("requirements-retry-button") as HTMLButtonElement).disabled).toBe(false);
     click("budget-policy-retry-button");
-    await waitFor(() => expect(tid("budget-policy-loading")).toBeTruthy());
-    expect(screen.queryByTestId("budget-policy-load-error")).toBeNull();
+    await waitFor(() =>
+      expect(tid("budget-policy-retry-button").getAttribute("aria-busy")).toBe("true"),
+    );
+    expect(tid("budget-policy-load-error")).toBeTruthy();
   });
 
   test("after one second a busy indicator with the plain label is announced politely (NN/g response times)", () => {
@@ -2541,7 +2548,9 @@ describe("[UX04-E2] requirements panel: typed errors keep state (UI CHECKLIST d,
     click("budget-scope-training");
     click("budget-policy-submit-button");
     await waitFor(() => expect(writes()).toHaveLength(1));
-    expect((tid("budget-policy-submit-button") as HTMLButtonElement).disabled).toBe(true);
+    // FTF-UX07: busy, not natively disabled (focus is kept); a second submit still sends nothing.
+    expect(tid("budget-policy-submit-button").getAttribute("aria-busy")).toBe("true");
+    expect((tid("budget-policy-submit-button") as HTMLButtonElement).disabled).toBe(false);
     expect(tid("budget-policy-form").getAttribute("aria-busy")).toBe("true");
     fireEvent.submit(tid("budget-policy-form"));
     expect(writes()).toHaveLength(1);
