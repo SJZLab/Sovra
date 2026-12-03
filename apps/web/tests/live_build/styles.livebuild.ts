@@ -24,6 +24,7 @@ import { browserLaunchOptions } from "../support/browser_launch";
 import {
   CANDIDATE,
   CONNECTION_UX,
+  MANIFEST_UX,
   ORG_UX,
   PROJECT_UX,
   SNAPSHOT_EMPTY,
@@ -35,6 +36,7 @@ import {
 import { t04a03 } from "../../components/target-application/strings_04a03";
 import { t04a04 } from "../../components/target-application/strings_04a04";
 import { t04a18 } from "../../components/target-application/strings_04a18";
+import { t04a21 } from "../../components/target-application/strings_04a21";
 import { walkAction } from "./ux07_walk";
 import {
   DATASET_F2,
@@ -118,7 +120,7 @@ beforeAll(async () => {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
     res.setHeader("Access-Control-Allow-Headers", "content-type, idempotency-key");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS");
     res.setHeader("Vary", "Origin");
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
@@ -900,3 +902,63 @@ test("FTF-0516-F2 r1 real build: a Load more that finishes after the user moved 
     await context.close();
   }
 }, 60_000);
+
+test("FTF-UX07 FTF-04A21 real build: Retry, Save draft, Submit for review and Lock keep focus while busy, land on the outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `04A21 ${locale}`;
+      const tt = (key: Parameters<typeof t04a21>[0]) => t04a21(key, locale);
+      const common = {
+        mode,
+        status: "manifest-request-status",
+        focusOk: "manifest-action-notice",
+        focusRefused: "manifest-action-error",
+      };
+      // The first load is refused, so the page opens on its error and Retry.
+      ux07.mode = "refuse";
+      await page.goto(`${base}/manifest-review?${uxQuery(locale)}&manifestId=${MANIFEST_UX}`, {
+        waitUntil: "networkidle",
+      });
+      await page.waitForSelector('[data-testid="manifest-retry-button"]');
+      await walkAction(page, {
+        ...common,
+        where: `${where} Retry`,
+        trigger: page.getByTestId("manifest-retry-button"),
+        start: tt("loading"),
+        result: tt("loadedResult"),
+        focusOk: "manifest-heading",
+        focusRefused: "manifest-load-error",
+      });
+      // Each action, then (after a refusal) the same action succeeding so the next one is possible.
+      const steps = [
+        { name: "Save draft", id: "save-draft-button", start: "saving", ok: "savedOk" },
+        { name: "Submit", id: "submit-for-review-button", start: "submitting", ok: "submittedOk" },
+        { name: "Lock", id: "lock-button", start: "locking", ok: "lockedOk" },
+      ] as const;
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("manifest-retry-button").click();
+        await page.waitForSelector('[data-testid="manifest-heading"]');
+      }
+      await page.getByTestId("field-input-agent_name").fill("support-agent-2");
+      for (const step of steps) {
+        await walkAction(page, {
+          ...common,
+          where: `${where} ${step.name}`,
+          trigger: page.getByTestId(step.id),
+          start: tt(step.start),
+          result: tt(step.ok),
+        });
+        if (mode === "refuse") {
+          ux07.mode = "fast";
+          await page.getByTestId(step.id).click();
+          await page.waitForSelector('[data-testid="manifest-action-notice"]');
+        }
+      }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);

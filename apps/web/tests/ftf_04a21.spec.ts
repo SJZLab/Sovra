@@ -1573,7 +1573,10 @@ test("[UX03-F1] nothing is shown as saved until a typed 2xx arrives; meanwhile t
   await waitFor(() => expect(screen.getByTestId("manifest-status")).toBeTruthy());
   edit("mandate_json", '{"goal":"x"}');
   fireEvent.click(saveButton());
-  await waitFor(() => expect(saveButton().disabled).toBe(true));
+  // FTF-UX07: the pressed Save stays focusable while busy: aria-busy + aria-disabled, not disabled.
+  await waitFor(() => expect(saveButton().getAttribute("aria-busy")).toBe("true"));
+  expect(saveButton().getAttribute("aria-disabled")).toBe("true");
+  expect(saveButton().disabled).toBe(false);
   expect(shell().getAttribute("aria-busy")).toBe("true");
   expect(lockButton().disabled).toBe(true);
   expect(screen.getByTestId("submit-for-review-button")).toHaveProperty("disabled", true);
@@ -1611,11 +1614,17 @@ test("[UX03-F4] a busy indicator appears after 1 s of waiting (NN/g response tim
   try {
     stubFetch(() => new Promise(() => undefined));
     renderLocale("en");
-    expect(screen.queryByRole("status")).toBeNull();
+    // FTF-UX07: the screen's request announcer is a status region too; it stays empty here.
+    const saying = () => screen.queryAllByRole("status").filter((el) => el.textContent);
+    expect(saying()).toEqual([]);
     await act(async () => {
       vi.advanceTimersByTime(1500);
     });
-    expect(screen.getByRole("status").textContent).toContain("Loading manifest…");
+    expect(
+      saying()
+        .map((el) => el.textContent)
+        .join(" "),
+    ).toContain("Loading manifest…");
   } finally {
     vi.useRealTimers();
   }
@@ -1790,7 +1799,10 @@ test("[UX03-R1] edits typed while a save is in flight are refused (read-only), n
   await waitFor(() => expect(screen.getByTestId("manifest-status")).toBeTruthy());
   edit("mandate_json", '{"goal":"first"}');
   fireEvent.click(saveButton());
-  await waitFor(() => expect(saveButton().disabled).toBe(true));
+  // FTF-UX07: the pressed Save stays focusable while busy: aria-busy + aria-disabled, not disabled.
+  await waitFor(() => expect(saveButton().getAttribute("aria-busy")).toBe("true"));
+  expect(saveButton().getAttribute("aria-disabled")).toBe("true");
+  expect(saveButton().disabled).toBe(false);
   const stored = storage.getItem(draftStorageKey(ORG_ID, PROJECT_ID, MANIFEST_ID));
   expect(input("mandate_json").readOnly).toBe(true);
   expect(input("agent_name").readOnly).toBe(true);

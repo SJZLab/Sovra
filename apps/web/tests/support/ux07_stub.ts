@@ -4,6 +4,8 @@
 // The routes live under their own organization so they never collide with the other fixtures.
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+import { JSON_FIELDS } from "../../components/target-application/manifest_review_edit_ui_with_per_field_evidence";
+
 export type Ux07Mode = "fast" | "slow" | "refuse";
 export const UX07_MODES: readonly Ux07Mode[] = ["fast", "slow", "refuse"];
 export const ux07 = { mode: "fast" as Ux07Mode };
@@ -16,10 +18,42 @@ export const SNAPSHOT_UX = "70000000-0000-4000-8000-000000000004";
 export const SNAPSHOT_EMPTY = "70000000-0000-4000-8000-000000000005";
 export const CANDIDATE = "70000000-0000-4000-8000-000000000006";
 const PROJECT_PATH = `/api/v1/organizations/${ORG_UX}/projects/${PROJECT_UX}`;
+export const MANIFEST_UX = "70000000-0000-4000-8000-000000000007";
+const SNAPSHOT_SOURCE = "70000000-0000-4000-8000-000000000008";
+const MANIFEST_FIELDS = [
+  "agent_entrypoint_json",
+  "current_model_binding_json",
+  "runtime_dependencies_json",
+];
+function manifest(status: string, extra: Record<string, unknown> = {}) {
+  return {
+    id: MANIFEST_UX,
+    organization_id: ORG_UX,
+    project_id: PROJECT_UX,
+    target_source_snapshot_id: SNAPSHOT_SOURCE,
+    version: 1,
+    status,
+    agent_name: "support-agent",
+    manifest_sha256: status === "locked" ? "c".repeat(64) : null,
+    created_by: "user-1",
+    approved_by: null,
+    approved_at: null,
+    created_at: "2026-10-07T00:00:00+00:00",
+    ...Object.fromEntries(JSON_FIELDS.map((field) => [field, null])),
+    agent_entrypoint_json: { path: "agent/main.py", symbol: "run" },
+    current_model_binding_json: {
+      resolved: true,
+      model_alias: "gpt-prod",
+      role: "current_production",
+    },
+    runtime_dependencies_json: { python: ">=3.11" },
+    ...extra,
+  };
+}
 
 type Reply = [number, unknown];
 interface Route {
-  method: "GET" | "POST";
+  method: "GET" | "POST" | "PATCH";
   path: RegExp;
   ok: (url: URL, body: Record<string, unknown>) => Reply;
   refuse: Reply;
@@ -115,6 +149,53 @@ const routes: Route[] = [
     },
     refuse: [409, { detail: "stale_snapshot" }],
   },
+  // FTF-04A21: the manifest and its evidence, a draft save, submit for review and lock.
+  {
+    method: "GET",
+    path: new RegExp(`^${PROJECT_PATH}/manifests/${MANIFEST_UX}$`),
+    ok: () => [200, manifest("draft")],
+    refuse: [404, { detail: "manifest_not_found" }],
+  },
+  {
+    method: "GET",
+    path: new RegExp(`^${PROJECT_PATH}/manifests/${MANIFEST_UX}/evidence$`),
+    ok: () => [
+      200,
+      MANIFEST_FIELDS.map((field, i) => ({
+        id: `ev-${i}`,
+        organization_id: ORG_UX,
+        agent_manifest_id: MANIFEST_UX,
+        field_path: field,
+        evidence_type: "repo_symbol",
+        repository_commit_sha: "abcdef0123456789abcdef0123456789abcdef01",
+        file_path: "agent/main.py",
+        line_start: 10,
+        line_end: 24,
+        symbol: "run",
+        content_hash: "sha256:feed",
+        confidence_score: 0.9,
+      })),
+    ],
+    refuse: [404, { detail: "manifest_not_found" }],
+  },
+  {
+    method: "PATCH",
+    path: new RegExp(`^${PROJECT_PATH}/manifests/${MANIFEST_UX}$`),
+    ok: (_url, body) => [200, manifest("draft", body)],
+    refuse: [409, { detail: "manifest_not_editable" }],
+  },
+  {
+    method: "POST",
+    path: new RegExp(`^${PROJECT_PATH}/manifests/${MANIFEST_UX}/submit-for-review$`),
+    ok: () => [200, manifest("review_required")],
+    refuse: [409, { detail: "manifest_not_draft" }],
+  },
+  {
+    method: "POST",
+    path: new RegExp(`^${PROJECT_PATH}/manifests/${MANIFEST_UX}/lock$`),
+    ok: () => [200, manifest("locked")],
+    refuse: [409, { detail: "manifest_missing_required_fields" }],
+  },
 ];
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -133,7 +214,7 @@ export async function handleUx07(req: IncomingMessage, res: ServerResponse): Pro
   const url = new URL(req.url ?? "/", "http://stub");
   if (!url.pathname.startsWith(PROJECT_PATH)) return false;
   const route = routes.find((r) => r.method === req.method && r.path.test(url.pathname));
-  const body = req.method === "POST" ? await readJson(req) : {};
+  const body = req.method === "GET" ? {} : await readJson(req);
   const mode = ux07.mode;
   await new Promise((ok) => setTimeout(ok, DELAY[mode]));
   const [status, reply]: Reply = !route

@@ -60,9 +60,18 @@
  *   resets drafts, results and in-flight state.
  */
 
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
-import { Banner, Button, Pending, dirFor, resolveLocale, type Locale } from "../ui";
+import {
+  Banner,
+  Button,
+  Pending,
+  dirFor,
+  resolveLocale,
+  type Locale,
+  useFocusNext,
+  useRequestAnnouncer,
+} from "../ui";
 import {
   MALFORMED_FAILURE,
   NETWORK_FAILURE,
@@ -576,6 +585,14 @@ function ManifestReviewEditInner({
   const [notice, setNotice] = useState<Key04a21 | null>(null);
   const [busyAction, setBusyAction] = useState<ActionKind | null>(null);
   const busy = busyAction !== null;
+  // FTF-UX07: Retry and the actions stay focusable while busy (the error view stays mounted while a
+  // retry runs); focus moves to the outcome when they settle; one polite announcer says start
+  // (after 1 s) and the result.
+  const [retrying, setRetrying] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("manifest-request-status");
+  const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
 
   useEffect(() => {
     let cancelled = false;
@@ -591,14 +608,24 @@ function ManifestReviewEditInner({
         }),
       ]);
       if (cancelled) return;
+      const settle = (ok: boolean) => {
+        setRetrying(false);
+        if (loadAttempt === 0) return;
+        announcer.finish(ok ? tt("loadedResult") : null);
+        focusNext(() =>
+          find(ok ? '[data-testid="manifest-heading"]' : '[data-testid="manifest-load-error"]'),
+        );
+      };
       if (!manifestResult.ok) {
         setLoadFailure(manifestResult.failure);
+        settle(false);
         return;
       }
       if (!evidenceResult.ok) {
         // Without the evidence list the review would silently show
         // "no evidence" for everything -- refuse to render instead.
         setLoadFailure(evidenceResult.failure);
+        settle(false);
         return;
       }
       const manifestBody = parseManifest(manifestResult.body);
@@ -612,6 +639,7 @@ function ManifestReviewEditInner({
         manifestBody.organization_id !== organizationId
       ) {
         setLoadFailure(MALFORMED_FAILURE);
+        settle(false);
         return;
       }
       const stored = readStoredDrafts(storage, storageKey);
@@ -625,11 +653,13 @@ function ManifestReviewEditInner({
       setEvidence(evidenceBody);
       setDrafts(kept);
       setRestored(Object.keys(kept).length > 0);
+      settle(true);
     }
     void load();
     return () => {
       cancelled = true;
     };
+    // `announcer`, `focusNext`, `find` and `tt` are per-render helpers; the load depends on the rest.
   }, [apiBaseUrl, organizationId, projectId, manifestId, storage, storageKey, loadAttempt]);
 
   function persistLocally(next: Record<string, StoredDraft>) {
@@ -720,6 +750,10 @@ function ManifestReviewEditInner({
     setBusyAction(action.kind);
     setActionFailure(null);
     setNotice(null);
+    announcer.start(
+      tt(action.kind === "patch" ? "saving" : action.kind === "submit" ? "submitting" : "locking"),
+    );
+    let done: ManifestRecord | null = null;
     try {
       const result = await request(
         manifestUrl(apiBaseUrl, organizationId, projectId, manifestId) + suffix,
@@ -752,9 +786,27 @@ function ManifestReviewEditInner({
         return null;
       }
       setManifest(updated);
+      done = updated;
       return updated;
     } finally {
       setBusyAction(null);
+      const ok = done !== null;
+      announcer.finish(
+        ok
+          ? tt(
+              action.kind === "patch"
+                ? "savedOk"
+                : action.kind === "submit"
+                  ? "submittedOk"
+                  : "lockedOk",
+            )
+          : null,
+      );
+      focusNext(() =>
+        find(
+          ok ? '[data-testid="manifest-action-notice"]' : '[data-testid="manifest-action-error"]',
+        ),
+      );
     }
   }
 
@@ -799,6 +851,7 @@ function ManifestReviewEditInner({
   }
 
   const shell = {
+    ref: rootRef,
     "data-testid": "manifest-review-ui",
     lang: resolveLocale(locale),
     dir: dirFor(locale),
@@ -809,7 +862,8 @@ function ManifestReviewEditInner({
   if (loadFailure) {
     return (
       <div {...shell}>
-        <div data-testid="manifest-load-error">
+        {announcer.region}
+        <div data-testid="manifest-load-error" tabIndex={-1}>
           <Banner kind="error" locale={locale}>
             {safeFailureMessage(loadFailure, locale)}
           </Banner>
@@ -818,8 +872,11 @@ function ManifestReviewEditInner({
           <Button
             variant="primary"
             data-testid="manifest-retry-button"
+            busy={retrying}
             onClick={() => {
-              setLoadFailure(null);
+              // The error and its Retry stay on screen while the retry runs (focus is kept).
+              setRetrying(true);
+              announcer.start(tt("loading"));
               setLoadAttempt((n) => n + 1);
             }}
           >
@@ -832,6 +889,7 @@ function ManifestReviewEditInner({
   if (!manifest) {
     return (
       <div {...shell}>
+        {announcer.region}
         <p data-testid="manifest-loading">{tt("loading")}</p>
         <Pending label={tt("loading")} locale={locale} />
       </div>
@@ -888,8 +946,11 @@ function ManifestReviewEditInner({
 
   return (
     <div {...shell}>
+      {announcer.region}
       <header style={STACK}>
-        <h2>{tt("title")}</h2>
+        <h2 data-testid="manifest-heading" tabIndex={-1}>
+          {tt("title")}
+        </h2>
         <p data-testid="manifest-status" data-manifest-status={manifest.status}>
           {tt("statusLabel")}: <span aria-hidden="true">{STATUS_ICON[status]}</span>{" "}
           <bdi>{tt(STATUS_KEY[status])}</bdi>
@@ -919,7 +980,7 @@ function ManifestReviewEditInner({
       </header>
 
       {actionFailure && (
-        <div data-testid="manifest-action-error">
+        <div data-testid="manifest-action-error" tabIndex={-1}>
           <Banner kind="error" locale={locale}>
             {actionFailure.kind === "unbound"
               ? tt("notBound")
@@ -928,7 +989,7 @@ function ManifestReviewEditInner({
         </div>
       )}
       {notice && (
-        <div data-testid="manifest-action-notice">
+        <div data-testid="manifest-action-notice" tabIndex={-1}>
           <Banner kind="success" locale={locale}>
             {tt(notice)}
           </Banner>
@@ -1125,7 +1186,8 @@ function ManifestReviewEditInner({
           <Button
             variant="primary"
             data-testid="save-draft-button"
-            disabled={busy}
+            busy={busyAction === "patch"}
+            disabled={busy && busyAction !== "patch"}
             disabledReason={saveReason}
             onClick={handleSaveDraft}
           >
@@ -1133,7 +1195,8 @@ function ManifestReviewEditInner({
           </Button>
           <Button
             data-testid="submit-for-review-button"
-            disabled={busy}
+            busy={busyAction === "submit"}
+            disabled={busy && busyAction !== "submit"}
             disabledReason={submitReason}
             onClick={handleSubmitForReview}
           >
@@ -1141,7 +1204,8 @@ function ManifestReviewEditInner({
           </Button>
           <Button
             data-testid="lock-button"
-            disabled={busy}
+            busy={busyAction === "lock"}
+            disabled={busy && busyAction !== "lock"}
             disabledReason={lockReason}
             onClick={handleLock}
           >
