@@ -49,6 +49,8 @@ import {
   phrase,
   resolveLocale,
   type Locale,
+  useFocusNext,
+  useRequestAnnouncer,
 } from "../ui";
 import {
   MALFORMED_FAILURE,
@@ -177,11 +179,20 @@ function RepositorySelector({
   const listCredential = useRef("");
 
   const lang = resolveLocale(locale);
+  // FTF-UX07: buttons stay focusable while busy; focus moves to the new content (or the error)
+  // when a load settles; one polite announcer says start (after 1 s) and the result.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("github-repository-status");
+  const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
 
   async function fetchPage(requestedPage: number, append: boolean) {
     const requestId = ++latestRequest.current;
     setLoading(true);
     setFailure(null);
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
+    announcer.start();
+    let settled: { count: number; firstNew: string | null } | null = null;
     try {
       const response = await fetch(githubRepositoriesUrl(apiBaseUrl, organizationId, projectId), {
         method: "POST",
@@ -217,10 +228,30 @@ function RepositorySelector({
       setPage(body.page);
       setHasNextPage(body.has_next_page);
       setSearched(true);
+      settled = {
+        count: body.repositories.length,
+        firstNew: body.repositories[0]?.repository_identity ?? null,
+      };
     } catch {
       if (requestId === latestRequest.current) setFailure(NETWORK_FAILURE);
     } finally {
-      if (requestId === latestRequest.current) setLoading(false);
+      if (requestId === latestRequest.current) {
+        setLoading(false);
+        const done = settled;
+        announcer.finish(
+          done
+            ? t04a03(append ? "moreResult" : "loadedResult", locale, { count: done.count })
+            : null,
+        );
+        focusNext(() =>
+          done
+            ? append && done.firstNew
+              ? find(`[data-testid="github-repository-option-${done.firstNew}"]`)
+              : (find('[data-testid="github-repository-list-note"]') ??
+                find('[data-testid="github-repository-empty"]'))
+            : find('[data-testid="github-repository-error"]'),
+        );
+      }
     }
   }
 
@@ -260,7 +291,8 @@ function RepositorySelector({
     searched && !loading && failure === null && !hasNextPage && repositories.length === 0;
 
   return (
-    <div data-testid="github-repository-selector" lang={lang} dir={dirFor(locale)}>
+    <div ref={rootRef} data-testid="github-repository-selector" lang={lang} dir={dirFor(locale)}>
+      {announcer.region}
       <ErrorSummary
         errors={tokenError ? [{ fieldId: "github-credential", message: tokenError }] : []}
         locale={locale}
@@ -284,14 +316,14 @@ function RepositorySelector({
           type="submit"
           variant="primary"
           data-testid="github-load-repositories-button"
-          disabled={loading}
+          busy={loading}
         >
           {t04a03("loadRepositories", locale)}
         </Button>
       </form>
 
       {failure && (
-        <div data-testid="github-repository-error">
+        <div data-testid="github-repository-error" tabIndex={-1}>
           <Banner kind="error" locale={locale}>
             {selectorFailureMessage(failure, locale, "repositories")}
           </Banner>
@@ -302,23 +334,25 @@ function RepositorySelector({
         {loading && <Pending label={t04a03("loadingRepositories", locale)} locale={locale} />}
 
         {showEmpty && (
-          <EmptyState
-            title={phrase("noRepositoriesTitle", locale)}
-            why={phrase("noRepositoriesWhy", locale)}
-            action={
-              <Button
-                variant="secondary"
-                data-testid="github-different-token-button"
-                onClick={handleDifferentToken}
-              >
-                {t04a03("differentToken", locale)}
-              </Button>
-            }
-          />
+          <div data-testid="github-repository-empty" tabIndex={-1}>
+            <EmptyState
+              title={phrase("noRepositoriesTitle", locale)}
+              why={phrase("noRepositoriesWhy", locale)}
+              action={
+                <Button
+                  variant="secondary"
+                  data-testid="github-different-token-button"
+                  onClick={handleDifferentToken}
+                >
+                  {t04a03("differentToken", locale)}
+                </Button>
+              }
+            />
+          </div>
         )}
 
         {repositories.length > 0 && (
-          <p data-testid="github-repository-list-note">
+          <p data-testid="github-repository-list-note" tabIndex={-1}>
             {t04a03("listNote", locale, { count: repositories.length })}
           </p>
         )}
@@ -345,7 +379,7 @@ function RepositorySelector({
         </ul>
 
         {hasNextPage && (
-          <Button data-testid="github-load-more-button" disabled={loading} onClick={handleLoadMore}>
+          <Button data-testid="github-load-more-button" busy={loading} onClick={handleLoadMore}>
             {t04a03("loadMore", locale)}
           </Button>
         )}

@@ -1,5 +1,6 @@
 import { useId, type ButtonHTMLAttributes, type CSSProperties } from "react";
 
+import { useNoteRequestStart } from "./focus";
 import { cleanText } from "./text";
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -66,6 +67,7 @@ export function Button({
 }: ButtonProps) {
   const autoId = useId();
   const reason = cleanText(disabledReason);
+  useNoteRequestStart(busy);
   const isDisabled = Boolean(disabled || reason) && !busy;
   const reasonId = reason ? `${id ?? autoId}-reason` : undefined;
   const describedBy = [callerDescribedBy, reasonId].filter(Boolean).join(" ") || undefined;
