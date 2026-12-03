@@ -585,3 +585,32 @@ test("F2-15 each backend access-refusal code shows the shared recovery text (en 
     }
   }
 });
+
+// FTF-UX07 (PR A advisory A2): start() clears the region, so a result identical to the last one is
+// set fresh (and spoken again) rather than left unchanged (which assistive technology ignores).
+import { useRequestAnnouncer } from "../components/ui";
+
+test("F2-16 start() empties the region; the same result is then set again", async () => {
+  let api: ReturnType<typeof useRequestAnnouncer> | null = null;
+  function Probe() {
+    api = useRequestAnnouncer("probe-status");
+    return api.region;
+  }
+  render(createElement(Probe));
+  await waitFor(() => expect(screen.getByTestId("probe-status")).toBeTruthy());
+  const seen: string[] = [];
+  const observer = new MutationObserver(() =>
+    seen.push(screen.getByTestId("probe-status").textContent ?? ""),
+  );
+  observer.observe(screen.getByTestId("probe-status"), {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  });
+  await act(async () => api!.finish("Loaded: 1."));
+  await act(async () => api!.start());
+  expect(screen.getByTestId("probe-status").textContent).toBe("");
+  await act(async () => api!.finish("Loaded: 1."));
+  observer.disconnect();
+  expect(seen.filter((t) => t === "Loaded: 1.").length).toBe(2);
+});
