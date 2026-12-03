@@ -3643,6 +3643,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p3.py
       - name: Prove real CPU training (tensors, gradients, artifact, full-state resume) (FTF-R003-P3)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py
+      - name: Prove the QLoRA eligibility gate and the in-trainer 4-bit probe (FTF-0709-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0709_p1.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
