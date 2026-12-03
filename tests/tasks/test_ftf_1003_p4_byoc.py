@@ -527,6 +527,20 @@ def lifetimes(factory: Any) -> None:
             '{"code": "serving_config_mismatch", "outcome": "serving_config_mismatch", "status": "REFUSED"}',
             "serving_config_mismatch",
         ),
+        (
+            "the pod's real order: its answer, then its log event",
+            '{"code": "artifact_digest_mismatch", "outcome": "artifact_digest_mismatch", '
+            '"status": "REFUSED", "deployment_id": "d"}\n'
+            '{"event": "log", "job_id": "d", "level": "error", '
+            '"message_code": "artifact_digest_mismatch"}\n',
+            "artifact_digest_mismatch",
+        ),
+        (
+            "an older answer, then the final one",
+            '{"outcome": "serving_config_mismatch"}\nnoise\n'
+            '{"outcome": "vllm_engine_not_installed"}\n{"event": "log"}\n',
+            "vllm_engine_not_installed",
+        ),
         ("a last line that is not JSON", "Traceback: boom", "engine_exited"),
         ("a code of the wrong shape", '{"outcome": "Not A Code!"}', "engine_exited"),
         ("no log at all", "", "engine_exited"),
@@ -572,6 +586,34 @@ def lifetimes(factory: Any) -> None:
         final.state == "failed"
         and final.failure_code == "serving_job_missing"
         and len(w.active_leases()) == 1,
+    )
+
+    # stop on a Job that vanished: BLOCKED serving_job_missing, never TERMINATED (Law 17)
+    w = World(factory)
+    w.ready_on_first_poll()
+    row = w.start(key="vanishes-on-stop").deployment
+    w.k.jobs.clear()
+    stopped = w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+    final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"stop on a vanished Job: BLOCKED serving_job_missing, record failed, lease kept ({stopped.to_dict()} {final.state})",
+        (stopped.status, stopped.code) == ("BLOCKED", "serving_job_missing")
+        and final.state == "failed"
+        and final.failure_code == "serving_job_missing"
+        and len(w.active_leases()) == 1,
+    )
+
+    # the record cannot be created after the Job, Service and policies exist: all of it is
+    # taken down and the lease released -- never a live pod with no record
+    w = World(factory)
+    w.store.create_error = "deployment_key_in_use"
+    refused = w.start(key="no-record")
+    check(
+        f"store refuses the record after the cluster objects exist: REFUSED, Job/Service/policies gone, lease released ({refused.to_dict()} {len(w.k.jobs)} {len(w.k.objects)} {w.active_leases()})",
+        (refused.status, refused.code) == ("REFUSED", "deployment_key_in_use")
+        and not w.k.jobs
+        and not w.k.objects
+        and not w.active_leases(),
     )
 
     w = World(factory)  # never ready

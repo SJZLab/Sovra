@@ -694,7 +694,6 @@ def pod_suite(fx: Any) -> None:
             "pod: an engine admin path is refused at the front",
             get(pod.front_port, "/v1/load_lora_adapter")[0] == 404,
         )
-        check("pod: the engine is not on the pod address, only loopback", True)
     finally:
         process.send_signal(signal.SIGTERM)
     rc, out, err = finish(process)
@@ -1062,6 +1061,62 @@ def pod_group_termination(fx: Any) -> None:
                 os.kill(pid, signal.SIGKILL)
 
 
+def pod_fail_closed(fx: Any) -> None:
+    """The pod's two fail-closed branches, pinned without a cluster: (a) the installed engine's
+    identity check refuses -> the typed BLOCKED / REFUSED outcome, nothing launched; (b) the
+    engine's group cannot be verified gone after a stop -> FAILED termination_unverified, never
+    TERMINATED with exit 0."""
+    from unittest import mock
+
+    for state, status in ((sc.STATE_BLOCKED, "BLOCKED"), (sc.STATE_FAILED, "REFUSED")):
+        pod = Pod(fx)
+        launched: list[Any] = []
+        documents: list[Any] = []
+
+        def refuse(compiled: Any, state: str = state) -> None:
+            raise sc.VllmServingConfigError("vllm_engine_not_installed", "test", state=state)
+
+        def never(argv: Any, env: Any, cwd: Path, launched: list[Any] = launched) -> Any:
+            launched.append(argv)
+            raise OSError("a refused engine is never launched")
+
+        rc = sp.run_pod(
+            pod.plan(),
+            api_key="sk-pod-key",
+            validate=refuse,
+            launch=never,
+            probe=ScriptedProbe(),
+            stop=threading.Event(),
+            run_dir=Path(pod.fx.base) / f"refuse-{uuid.uuid4().hex[:6]}",
+            events=lambda event: None,
+            emit=documents.append,
+        )
+        last = documents[-1] if documents else {}
+        check(
+            f"pod: the engine identity check refuses ({state}) -> {status} vllm_engine_not_installed, nothing launched ({rc} {last} {launched})",
+            rc == sp.EXIT_REFUSED
+            and last.get("status") == status
+            and last.get("code") == "vllm_engine_not_installed"
+            and launched == [],
+        )
+
+    probe = ScriptedProbe()
+    with mock.patch.object(sp, "stop_process_group", lambda *a, **k: False):
+        pod, runner, launched, result = run_in_thread(fx, probe, 0.2)
+        try:
+            check("pod: unverifiable stop: ready", wait_ready(pod.front_port))
+            runner.stop.set()  # type: ignore[attr-defined]
+            runner.join(40)
+            check(
+                f"pod: an engine group not verified gone after a stop -> FAILED termination_unverified ({result})",
+                result == [sp.EXIT_FAILED],
+            )
+        finally:
+            for process in launched:
+                with contextlib.suppress(OSError):
+                    os.killpg(process.pid, signal.SIGKILL)
+
+
 def _load_entry() -> Any:
     import importlib.util
 
@@ -1081,6 +1136,7 @@ def main() -> None:
         health_burst(fx)
         readiness_tracking(fx)
         pod_group_termination(fx)
+        pod_fail_closed(fx)
     finally:
         fx.close()
     failures = FAILURES + p1.FAILURES

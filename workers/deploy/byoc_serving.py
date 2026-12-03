@@ -615,14 +615,20 @@ class ByocServingController:
     def _pod_code(self, lease_id: str) -> str:
         """The typed code the serving pod printed in its last answer (e.g. a refused engine
         identity or a plan the mounted files do not reproduce); `engine_exited` otherwise. Read
-        by pattern: the provider's log redaction may have rewritten other fields of the line."""
+        by pattern: the provider's log redaction may have rewritten other fields of the line.
+
+        The answer is the LAST line carrying an outcome, not the last line: the pod writes its
+        answer on stdout and then its content-free `log` event on stderr, and both reach the
+        container log. The engine's own output goes to a file in the pod (`engine.log`), so the
+        container log is a handful of lines, far inside the provider's head-of-log byte bound."""
         logs = self._provider.get_logs_now(lease_id)
         text = getattr(logs, "text", "")
-        lines = (
-            [line for line in text.splitlines() if line.strip()] if isinstance(text, str) else []
-        )
-        found = _OUTCOME.search(lines[-1]) if lines else None
-        return found.group(1) if found else "engine_exited"
+        lines = text.splitlines() if isinstance(text, str) else []
+        for line in reversed(lines):
+            found = _OUTCOME.search(line)
+            if found:
+                return found.group(1)
+        return "engine_exited"
 
     def stop(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> ServingOutcome:
         from app.serving.serving_deployment_store import ServingDeploymentError
