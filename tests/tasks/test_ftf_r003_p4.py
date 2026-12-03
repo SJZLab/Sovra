@@ -169,7 +169,7 @@ class Profiles:
         self.gpu = gpu
         self.asked: list[tuple[str, str]] = []
 
-    def leased_gpu(self, worker_id: str, device_uuid: str) -> Any:
+    def leased_profile(self, worker_id: str, device_uuid: str) -> Any:
         self.asked.append((worker_id, device_uuid))
         return self.gpu
 
@@ -1222,10 +1222,15 @@ def profiles_suite() -> None:
     try:
         reader = tj.SqlHardwareProfiles(FACTORY, org, now=lambda: NOW)
         answer[0] = _profile_row()
-        gpu = reader.leased_gpu("Worker-1 ", "GPU-1")
+        gpu = reader.leased_profile("Worker-1 ", "GPU-1")
         check(
-            "the latest unexpired SUPPORTED profile qualifies the leased device: its GPU",
-            gpu == sv.QualifiedGpu(index=1, name="GPU 1", memory_total_bytes=81 << 30),
+            "the latest unexpired SUPPORTED profile, narrowed to the leased device it qualifies",
+            gpu is not None
+            and [(g.index, g.uuid, g.memory_total_bytes) for g in gpu.gpus]
+            == [(1, "GPU-1", 81 << 30)]
+            and gpu.qualified_device_indices == (1,)
+            and gpu.bf16_supported is True
+            and gpu.driver_version == "550.54.15",
         )
         organization, sql, params = calls[-1]
         check(
@@ -1258,26 +1263,27 @@ def profiles_suite() -> None:
         ):
             answer[0] = row
             check(
-                f"profile reader: {label} gives nothing", reader.leased_gpu(WORKER, device) is None
+                f"profile reader: {label} gives nothing",
+                reader.leased_profile(WORKER, device) is None,
             )
         answer[0] = _profile_row(expires_at=(NOW + timedelta(seconds=1)).replace(tzinfo=None))
         check(
             "profile reader: a naive expiry is read as UTC",
-            reader.leased_gpu(WORKER, "GPU-1") is not None,
+            reader.leased_profile(WORKER, "GPU-1") is not None,
         )
         answer[0] = _profile_row(expires_at=NOW.replace(tzinfo=None))
         check("profile reader: a naive expiry at this instant is expired",
-              reader.leased_gpu(WORKER, "GPU-1") is None)  # fmt: skip
+              reader.leased_profile(WORKER, "GPU-1") is None)  # fmt: skip
         default = tj.SqlHardwareProfiles(FACTORY, org)
         answer[0] = _profile_row(expires_at=datetime.now(UTC) + timedelta(hours=1))
         check(
             "profile reader: the default clock is now",
-            default.leased_gpu(WORKER, "GPU-1") is not None,
+            default.leased_profile(WORKER, "GPU-1") is not None,
         )
         answer[0] = _profile_row(expires_at=datetime.now(UTC) - timedelta(seconds=1))
         check(
             "profile reader: the default clock sees an expired row",
-            default.leased_gpu(WORKER, "GPU-1") is None,
+            default.leased_profile(WORKER, "GPU-1") is None,
         )
     finally:
         guards.execute_tenant_scoped, tenant_context.tenant_scoped_session_for = saved
@@ -1306,6 +1312,213 @@ def owned_job(organization_id: str | None, project_id: str | None) -> tuple[Path
         project_id=project_id,
     )
     return prepared.job_directory, cc.inputs_sha256(comp)
+
+
+def gated_job(
+    method: str, dtype: str, *, gate: bool = True, edit: Any = None
+) -> tuple[Path, str, Any]:
+    """A job compiled from a prepared base, its launch gate recorded (FTF-R003-P4-F1) or not."""
+    from workers.training.qlora_eligibility import gate_inputs_of
+    from workers.training.training_job_preparation import prepare_training_job
+
+    case = t2.fix.build(method=method, dtype=dtype, edit=edit)
+    prepared = prepare_training_job(
+        case.config,
+        case.artifact,
+        connection=t2.fix.fx.CONNECTION,
+        workspace_root=case.root,
+        mount_datasets=t2.fix.mount,
+        training_conversations=lambda _m: case.train,
+        fetch=case.store.fetch,
+    )
+    comp = cc.compile_axolotl_inputs(
+        case.config,
+        job_directory=prepared.job_directory,
+        base_directory=prepared.base.directory,
+        renderer=prepared.chat_renderer,
+        splits=case.splits(),
+        launch_gate=gate_inputs_of(case.config.doc, prepared.base) if gate else None,
+    )
+    return prepared.job_directory, cc.inputs_sha256(comp), comp
+
+
+def gpu_profile(*devices: tuple[int, int, int], bf16: bool = True, leased: int = 0) -> Any:
+    """A stored SUPPORTED profile narrowed to the leased device, as `SqlHardwareProfiles`
+    returns it: (index, compute capability major*10+minor, total GiB) per qualified GPU."""
+    from workers.training.nvidia_environment_validation import GpuDevice, SupportedNvidiaProfile
+
+    gpus = tuple(
+        GpuDevice(
+            index=index, name=f"SIMULATED GPU {index}", uuid=f"GPU-{index}",
+            driver_version="550.54.15", memory_total_bytes=gib << 30,
+            memory_free_bytes=gib << 30, compute_capability=(cc_ // 10, cc_ % 10),
+        )
+        for index, cc_, gib in devices
+    )  # fmt: skip
+    full = SupportedNvidiaProfile(
+        status="SUPPORTED", host_profile="linux", in_container=True, driver_version="550.54.15",
+        cuda_version="12.4", torch_version="2.4.0", gpus=gpus,
+        qualified_device_indices=tuple(g.index for g in gpus), bf16_supported=bf16,
+        storage_path="/srv", storage_free_bytes=1 << 40, object_store_bucket="b", probes=(),
+    )  # fmt: skip
+    import dataclasses as dc
+
+    chosen = next(g for g in gpus if g.index == leased)
+    return dc.replace(full, gpus=(chosen,), qualified_device_indices=(chosen.index,))
+
+
+def gate_suite() -> None:
+    """FTF-R003-P4-F1: on `--device cuda` the job is judged on the leased GPU by FTF-0709's gate,
+    on the inputs the compile recorded, before any beat or child; nothing runs on trust."""
+    from workers.training import qlora_eligibility as qe
+
+    def refused_on(label: str, code: str, job: Path, digest: str, profile: Any) -> None:
+        record = t3.scratch("rec")
+        spy = t3.script(f'echo "$@" >> {record}/launches\nexit 1\n')
+        store = Store()
+        exit_code, result = run_command(
+            job, digest, store=store, interpreter=spy, device="cuda", profiles=Profiles(profile)
+        )
+        check(
+            f"{label}: BLOCKED {code} (got {result})",
+            exit_code == cli.EXIT_BLOCKED
+            and result.get("status") == "BLOCKED"
+            and result.get("code") == code,
+        )
+        check(
+            f"{label}: no child started, no beat sent",
+            launches(record) == [] and store.beats == [] and store.bound is None,
+        )
+
+    # The certifier's probe: a real QLoRA fp16 compile on an 8 GiB SM 6.1 card.
+    qlora16, qlora16_digest, _c = gated_job("qlora", "fp16")
+    refused_on(
+        "the certifier's probe: QLoRA fp16 on an 8 GiB SM 6.1 GPU",
+        "qlora_device_unsupported",
+        qlora16,
+        qlora16_digest,
+        gpu_profile((0, 61, 8)),
+    )
+    refused_on(
+        "QLoRA on SM 7.0", "qlora_device_unsupported", qlora16, qlora16_digest,
+        gpu_profile((0, 70, 80)),
+    )  # fmt: skip
+    refused_on(
+        "QLoRA whose peak bytes exceed the leased GPU",
+        "qlora_memory_overrun",
+        qlora16,
+        qlora16_digest,
+        gpu_profile((0, 80, 0)),
+    )
+    qlora_bf16, qlora_bf16_digest, _c = gated_job("qlora", "bf16")
+    refused_on(
+        "QLoRA bf16 where bf16 is not proven on the leased GPU",
+        "bf16_not_proven",
+        qlora_bf16,
+        qlora_bf16_digest,
+        gpu_profile((0, 80, 80), bf16=False),
+    )
+    lora_bf16, lora_bf16_digest, _c = gated_job("lora", "bf16")
+    refused_on(
+        "LoRA bf16 where bf16 is not proven on the leased GPU",
+        "bf16_not_proven",
+        lora_bf16,
+        lora_bf16_digest,
+        gpu_profile((0, 80, 80), bf16=False),
+    )
+    # Missing gate inputs: never run on trust.
+    for method, dtype in (("qlora", "fp16"), ("qlora", "bf16"), ("lora", "bf16")):
+        job, digest, _c = gated_job(method, dtype, gate=False)
+        refused_on(
+            f"a {method}/{dtype} job compiled without its launch gate",
+            "launch_gate_missing",
+            job,
+            digest,
+            gpu_profile((0, 80, 80)),
+        )
+    # Recorded gate inputs edited after the compile: the manifest digest refuses them.
+    tampered, _d, _c = gated_job("qlora", "fp16")
+    manifest = tampered / "axolotl" / "compiled.json"
+    document = json.loads(manifest.read_text())
+    document["launch_gate"]["model_facts"]["parameter_count"] = 1
+    manifest.write_text(json.dumps(document))
+    refused_on(
+        "launch gate inputs edited after the compile",
+        "inputs_tampered",
+        tampered,
+        _d,
+        gpu_profile((0, 80, 80)),
+    )
+    # Eligible on the leased GPU: the supervisor is reached (its first child, the device probe,
+    # is launched; the real GPU run is the owed row).
+    for label, job, digest, profile in (
+        ("QLoRA fp16 on a qualifying leased GPU", qlora16, qlora16_digest,
+         gpu_profile((0, 61, 8), (1, 80, 80), leased=1)),
+        ("LoRA bf16 with bf16 proven", lora_bf16, lora_bf16_digest, gpu_profile((0, 80, 80))),
+    ):  # fmt: skip
+        record = t3.scratch("rec")
+        spy = t3.script(f'echo "$@" >> {record}/launches\nexit 1\n')
+        store = Store()
+        run_command(job, digest, store=store, interpreter=spy, device="cuda",
+                    profiles=Profiles(profile))  # fmt: skip
+        check(
+            f"{label}: the supervisor starts its first child on the leased GPU",
+            any("device_probe.py" in line for line in launches(record))
+            and [b.last_state for b in store.beats][:1] == ["starting"],
+        )
+    # The gate itself, on recorded inputs.
+    gate = json.loads((qlora16 / "axolotl" / "compiled.json").read_text())["launch_gate"]
+    config = json.loads((qlora16 / "axolotl" / "config.yml").read_text())
+    check(
+        "the compile records the gate's inputs for a 4-bit job, none for an fp32 LoRA job",
+        gate["format"] == qe.LAUNCH_GATE_FORMAT
+        and gate["doc"]["method"] == "qlora"
+        and gate["model_facts"]["parameter_count"] > 0
+        and gate["target_tensors"]
+        and cc.load_compiled_inputs(qlora16, qlora16_digest).launch_gate == gate
+        and cc.load_compiled_inputs(*compiled()[1:]).launch_gate is None,
+    )
+    eligible = qe.judge_launch_gate(gate, config, gpu_profile((0, 80, 80)))
+    check(
+        "an eligible 4-bit job: judged on the leased device",
+        eligible is not None and eligible.device_index == 0 and eligible.required_bytes > 0,
+    )
+    two = gpu_profile((0, 80, 80), (1, 80, 80))
+    import dataclasses as dc
+
+    both = dc.replace(two, gpus=(*two.gpus, *gpu_profile((1, 80, 80), leased=1).gpus),
+                      qualified_device_indices=(0, 1))  # fmt: skip
+    for label, args, code in (
+        ("more than one device", (gate, config, both), "qlora_memory_unverified"),
+        ("no profile", (gate, config, None), "qlora_device_unsupported"),
+        ("no recorded facts", ({**gate, "model_facts": None, "model_facts_error": "x"}, config,
+                               gpu_profile((0, 80, 80))), "qlora_model_unsupported"),
+        ("a quantized target weight", ({**gate, "target_tensors": [[n, "I8", s]
+                                        for n, _d, s in gate["target_tensors"]]}, config,
+                                       gpu_profile((0, 80, 80))), "qlora_model_unsupported"),
+        ("an unreadable gate", ({**gate, "target_tensors": "x"}, config,
+                                gpu_profile((0, 80, 80))), "launch_gate_missing"),
+        ("another gate format", ({**gate, "format": 2}, config, gpu_profile((0, 80, 80))),
+         "launch_gate_missing"),
+        ("4-bit asked by load_in_4bit alone", (None, {"load_in_4bit": True},
+                                               gpu_profile((0, 80, 80))), "launch_gate_missing"),
+    ):  # fmt: skip
+        check(
+            f"the gate refuses {label}: {code}",
+            code_of_gate(lambda a=args: qe.judge_launch_gate(*a)) == code,
+        )
+    check(
+        "an fp32 / fp16 LoRA job needs no gate",
+        qe.judge_launch_gate(None, {"adapter": "lora", "bf16": False, "fp16": True}, None) is None,
+    )
+
+
+def code_of_gate(action: Callable[[], object]) -> str | None:
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001
+        return str(getattr(exc, "code", type(exc).__name__))
+    return None
 
 
 def owner_suite() -> None:
@@ -1423,6 +1636,7 @@ def main() -> None:
     lease_suite()
     published_suite()
     owner_suite()
+    gate_suite()
     budget_suite()
     run_suite()
     if FAILURES:

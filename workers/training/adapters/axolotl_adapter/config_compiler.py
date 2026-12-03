@@ -886,12 +886,15 @@ def compile_axolotl_inputs(
     resume_from: Path | None = None,
     organization_id: str | None = None,
     project_id: str | None = None,
+    launch_gate: Mapping[str, Any] | None = None,
 ) -> CompiledAxolotlInputs:
     """Compiles one prepared job (FTF-0706 `PreparedTrainingJob`: its `job_directory`,
     `base.directory` and `chat_renderer`) into Axolotl's local config and dataset files under
     `<job>/axolotl/`. Raises `AxolotlConfigError` (the directory removed) on any refusal.
     `organization_id` / `project_id`, when the caller knows them, are recorded in the manifest
-    (`compiled.json`) so that whoever runs the job can refuse a run claimed for another tenant."""
+    (`compiled.json`) so that whoever runs the job can refuse a run claimed for another tenant.
+    `launch_gate` (FTF-R003-P4-F1, `qlora_eligibility.gate_inputs_of` of the prepared base) is
+    recorded there too, under the manifest digest, for the run to re-judge on the leased device."""
     for value in (organization_id, project_id):
         if value is not None and not _canonical_uuid(value):
             raise _fail("config_value_invalid", "owner_id_is_not_a_canonical_uuid")
@@ -948,6 +951,7 @@ def compile_axolotl_inputs(
             max_wall_clock_seconds=float(config.doc["budget"]["max_wall_clock_seconds"]),
             organization_id=organization_id,
             project_id=project_id,
+            launch_gate=launch_gate,
         )
     except BaseException:
         for leftover in sorted(directory.glob("*")):
@@ -976,7 +980,9 @@ def _manifest_document(
     max_wall_clock_seconds: float,
     organization_id: str | None,
     project_id: str | None,
+    launch_gate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    gate = {} if launch_gate is None else {"launch_gate": dict(launch_gate)}
     owner = {
         key: value
         for key, value in (("organization_id", organization_id), ("project_id", project_id))
@@ -984,6 +990,7 @@ def _manifest_document(
     }
     return {
         **owner,
+        **gate,
         "format": INPUTS_FORMAT,
         "max_wall_clock_seconds": max_wall_clock_seconds,
         "training_config_sha256": training_config_sha256,
@@ -1028,6 +1035,8 @@ class CompiledJob:
     max_wall_clock_seconds: float
     organization_id: str | None
     project_id: str | None
+    # FTF-R003-P4-F1: the launch gate's recorded inputs (None when the compile recorded none).
+    launch_gate: Mapping[str, Any] | None = None
 
 
 def inputs_sha256(compiled: CompiledAxolotlInputs) -> str:
@@ -1073,8 +1082,10 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         training_sha = manifest["training_config_sha256"]
         seconds = manifest["max_wall_clock_seconds"]
         owner = {key: manifest.get(key) for key in ("organization_id", "project_id")}
+        gate = manifest.get("launch_gate")
         if (
-            any(v is not None and not _canonical_uuid(v) for v in owner.values())
+            (gate is not None and type(gate) is not dict)
+            or any(v is not None and not _canonical_uuid(v) for v in owner.values())
             or type(seconds) is not float
             or not math.isfinite(seconds)
             or seconds <= 0
@@ -1131,6 +1142,7 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         max_wall_clock_seconds=seconds,
         organization_id=owner["organization_id"],
         project_id=owner["project_id"],
+        launch_gate=gate,
     )
 
 

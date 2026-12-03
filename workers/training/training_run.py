@@ -70,6 +70,7 @@ from workers.training.nvidia_environment_validation import (
 from workers.training.qlora_eligibility import (
     QloraEligibility,
     QloraIneligible,
+    gate_inputs_of,
     qlora_eligibility_of,
 )
 from workers.training.training_config_schema import ResolvedTrainingConfig
@@ -199,6 +200,7 @@ def run_training_job(
             base_directory=prepared.base.directory,
             renderer=prepared.chat_renderer,
             splits=splits_of(prepared.datasets),
+            launch_gate=gate_inputs_of(config.doc, prepared.base),
         )
         receipt = supervise_axolotl_run(
             compiled,
