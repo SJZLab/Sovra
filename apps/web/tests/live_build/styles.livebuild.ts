@@ -21,8 +21,9 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
 import { M0516 } from "../../components/dataset-factory/strings_0516";
 import { browserLaunchOptions } from "../support/browser_launch";
-import { ORG_UX, PROJECT_UX, UX07_MODES, handleUx07 } from "../support/ux07_stub";
+import { ORG_UX, PROJECT_UX, UX07_MODES, handleUx07, ux07 } from "../support/ux07_stub";
 import { t04a03 } from "../../components/target-application/strings_04a03";
+import { t04a04 } from "../../components/target-application/strings_04a04";
 import { walkAction } from "./ux07_walk";
 import {
   DATASET_F2,
@@ -728,6 +729,60 @@ test("FTF-UX07 FTF-04A03 real build: Load repositories and Load more keep focus 
           focusRefused: "github-repository-error",
         });
       }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 180_000);
+
+test("FTF-UX07 FTF-04A04 real build: Load branches, Load more and Resolve keep focus while busy, land on the new content, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      await page.goto(
+        `${base}/github-branch?${uxQuery(locale)}&targetApplicationConnectionId=${PROJECT_UX}`,
+        { waitUntil: "networkidle" },
+      );
+      // Step 1 (repository) always succeeds; the walk below sets the mode for step 2.
+      ux07.mode = "fast";
+      await page.getByTestId("github-credential-input").fill("ghs_token");
+      await page.getByTestId("github-load-repositories-button").click();
+      await page.getByTestId("github-repository-option-acme/repo-1").click();
+      await page.waitForSelector('[data-testid="github-load-branches-button"]');
+      const where = `04A04 ${locale}`;
+      const common = {
+        mode,
+        status: "github-branch-status",
+        focusRefused: "github-branch-ref-error",
+      };
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load branches`,
+        trigger: page.getByTestId("github-load-branches-button"),
+        start: t04a04("loadingBranches", locale),
+        result: t04a04("branchesResult", locale, { count: 1 }),
+        focusOk: "github-branch-list",
+      });
+      if (mode !== "refuse") {
+        await walkAction(page, {
+          ...common,
+          where: `${where} Load more`,
+          trigger: page.getByTestId("github-branch-load-more-button"),
+          start: t04a04("loadingBranches", locale),
+          result: t04a04("moreBranchesResult", locale, { count: 1 }),
+          focusOk: "github-branch-option-branch-2",
+        });
+      }
+      await page.getByTestId("github-ref-input").fill("main");
+      await walkAction(page, {
+        ...common,
+        where: `${where} Resolve`,
+        trigger: page.getByTestId("github-resolve-ref-button"),
+        start: t04a04("resolving", locale),
+        result: t04a04("resolvedResult", locale),
+        focusOk: "github-resolved-ref-notice",
+      });
       expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
       await context.close();
     }

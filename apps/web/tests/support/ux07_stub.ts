@@ -42,6 +42,30 @@ const routes: Route[] = [
     },
     refuse: [401, { detail: "github_credential_rejected" }],
   },
+  // FTF-04A04: list branches (page 1 has a next page) and resolve a ref to an exact commit.
+  {
+    method: "POST",
+    path: new RegExp(`^${PROJECT_PATH}/target-connections/github-branches$`),
+    ok: (_url, body) => {
+      const page = Number(body.page ?? 1);
+      return [
+        200,
+        {
+          branches: [{ name: `branch-${page}`, list_time_commit_sha: "a".repeat(40) }],
+          page,
+          per_page: 1,
+          has_next_page: page === 1,
+        },
+      ];
+    },
+    refuse: [401, { detail: "github_credential_rejected" }],
+  },
+  {
+    method: "POST",
+    path: new RegExp(`^${PROJECT_PATH}/target-connections/github-resolve-ref$`),
+    ok: (_url, body) => [200, { ref: body.ref, resolved_commit_sha: "b".repeat(40) }],
+    refuse: [404, { detail: "ref_not_found" }],
+  },
 ];
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
