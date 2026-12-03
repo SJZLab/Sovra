@@ -82,6 +82,9 @@ UNDER_MUTATION_GATE = "mutation-gate-pyc" in os.environ.get("PYTHONPYCACHEPREFIX
 def check(cid: str, description: str, condition: bool) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{cid}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            print(FAILURES[-1])
+            sys.exit(1)
 
 
 # -- one local stand-in for every HTTP service ------------------------------------------
