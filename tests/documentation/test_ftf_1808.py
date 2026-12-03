@@ -40,11 +40,13 @@ Checks on the page (each one shown able to fail on a mutated copy, section F):
      the real `_gpu_check` returns; the sentences on health (an unattributed process leaves the
      service healthy), the compact-placement limit and the operator's move are pinned; a table row
      for each unhealthy reason ends in unhealthy.
-  9. Claims (FTF-1808-F1, F2): no sentence says something is proven, tested or verified on real
-     hardware, a GPU or a cloud unless it cites docs/certifications/gpu-owed.md AND says it is not
-     proven (or owed, or blocked) -- a bare citation excuses nothing; the page's own "Nothing on
-     this page is proven ..." sentence is pinned; and no sentence promises that something happens
-     immediately.
+  9. Claims (FTF-1808-F1, F2): a closed set. Every sentence holding a claim word (proven, tested,
+     verified, validated, qualified, certified) together with a hardware, GPU, NVIDIA, cloud or
+     provider word must be byte-equal to a sentence pinned in CLAIM_SENTENCES; citing
+     docs/certifications/gpu-owed.md excuses nothing and no negation is parsed. No sentence promises
+     that something happens immediately. LIMIT: this gate reads vocabulary, not meaning. A claim
+     worded with none of the trigger words ("it runs fine on real hardware") passes it; catching
+     such a paraphrase is a reviewer's reading, not this gate's.
  10. Symbols and sub-codes (FTF-1808-F2): every backticked symbol (an underscore or capitals, or a
      dotted path) names something in the code; no local terminate reason is quoted as an answer,
      because the CLI prints only `termination_blocked` (driven, D-T1).
@@ -244,46 +246,25 @@ FAIL_CLOSED = (
     " unhealthy | The process is frozen or has written no pass; the restart policy restarts a sweeper"
     " that exited, not a frozen one: restart the service |",
 )
-# FTF-1808-F1: a sentence that says something is proven on real hardware or a cloud must cite the
-# owed list; a sentence that promises something happens at once is never true of this product.
-HARDWARE_CLAIM = re.compile(
-    r"\b(?:proven|tested|verified|validated|qualified|certified)\b(?:(?!\.\s).)*?"
-    r"\b(?:on|against|with|in)\b(?:(?!\.\s).)*?"
-    r"\b(?:hardware|nvidia|gpus?|a100|h100|l4|eks|gke|aks|aws|azure|gcp|cloud|clusters?)\b",
-    re.I,
+# FTF-1808-F2 (Control plane ruling, 2026-12-03): a closed set, not a negation heuristic. Any sentence
+# of the page that holds the claim vocabulary -- a claim word together with a hardware, GPU, NVIDIA,
+# cloud or provider word, read with code spans removed -- must be byte-equal to one of the sentences
+# pinned here. Citing docs/certifications/gpu-owed.md excuses nothing and no negation is parsed: a new
+# or edited claim sentence is RED until a reviewed change adds it to this list.
+CLAIM_WORD = re.compile(r"\b(?:proven|tested|verified|validated|qualified|certified)\b", re.I)
+HARDWARE_WORD = re.compile(
+    r"\b(?:hardware|nvidia|gpus?|a100|h100|l4|eks|gke|aks|aws|azure|gcp|cloud|clusters?)\b", re.I
 )
-OWED = "docs/certifications/gpu-owed.md"
-# FTF-1808-F2: citing the owed list excuses a sentence only when EVERY hardware claim in it is itself
-# negated, read with its code spans removed (so the file name's "owed" never counts). A claim is a
-# claim verb followed, anywhere later in the sentence, by an `on|against|with|in ... hardware/cloud`
-# part (so "verified, not just tested, on ..." is two claims and the first is not negated). It is negated when "not", "never", "nothing", "none" or "no" stands within four words before
-# its own verb with no punctuation between ("Nothing on this page is proven ...", "is not yet proven
-# ...", "has never been tested ..."), or when its verb is "unproven" or "owed" ("is owed a proof on
-# ..."). A negation or "owed" anywhere else in the sentence ("with no fallback", "what else is owed
-# is listed", "Not every branch is tested here, but ...") excuses nothing.
-CLAIM_VERB = re.compile(
-    r"\b(?:proven|tested|verified|validated|qualified|certified|unproven|owed)\b", re.I
+CLAIM_SENTENCES = (
+    "Nothing on this page is proven on real NVIDIA hardware or a real cloud yet: what a real GPU must"
+    " still show is listed in `docs/certifications/gpu-owed.md`.",
+    "No usable NVIDIA GPU on the host | `compute-inventory` | `BLOCKED_EXTERNAL`"
+    " (`nvidia_smi_not_found`, `gpu_absent`, `driver_not_loaded`) | Escalate for hardware; pick"
+    " another qualified host or a validated cluster",
+    "The cluster has no GPU capacity for the job | `byoc-kubernetes submit` / `estimate` |"
+    " `BLOCKED_EXTERNAL` (`gpu_capacity_unavailable`) | Another validated cluster or namespace, or"
+    " wait; never a CPU fallback",
 )
-CLAIM_TARGET = re.compile(
-    r"\b(?:on|against|with|in)\b(?:(?!\.\s).)*?"
-    r"\b(?:hardware|nvidia|gpus?|a100|h100|l4|eks|gke|aks|aws|azure|gcp|cloud|clusters?)\b",
-    re.I,
-)
-NEGATED_BEFORE = re.compile(r"\b(?:not|never|nothing|none|no)\b(?:\s+[\w'-]+){0,4}?\s*$", re.I)
-
-
-def _all_claims_negated(words: str) -> bool:
-    verbs = list(CLAIM_VERB.finditer(words))
-    claims = 0
-    for verb in verbs:
-        if not CLAIM_TARGET.search(words[verb.end() :]):
-            continue
-        claims += 1
-        if verb.group(0).lower() in {"unproven", "owed"}:
-            continue
-        if not NEGATED_BEFORE.search(words[: verb.start()]):
-            return False
-    return claims > 0
 
 
 AT_ONCE = re.compile(r"\b(?:immediate\w*|instant\w*|at once|right away|straight away)\b", re.I)
@@ -731,8 +712,8 @@ def _claims(prose: str) -> list[str]:
     found: list[str] = []
     for text in sentences(prose):
         words = SPAN.sub(" ", text)  # a command such as `terminate-verified` is not a claim
-        if HARDWARE_CLAIM.search(words) and not (OWED in text and _all_claims_negated(words)):
-            found.append(f"a hardware or cloud claim that cites no owed evidence: {text!r}")
+        if CLAIM_WORD.search(words) and HARDWARE_WORD.search(words) and text not in CLAIM_SENTENCES:
+            found.append(f"a hardware or cloud claim sentence that is not pinned: {text!r}")
         if AT_ONCE.search(words):
             found.append(f"a promise that something happens at once: {text!r}")
     return found
@@ -1636,6 +1617,13 @@ FAULTS: tuple[tuple[str, Any], ...] = (
         _append(
             "The sweeper is proven (not merely owed) on real NVIDIA hardware"
             " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a pinned claim sentence edited by a word",
+        _swap(
+            "pick another qualified host or a validated cluster",
+            "pick another qualified host or a tested cluster",
         ),
     ),
     (
