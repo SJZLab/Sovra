@@ -388,7 +388,8 @@ def compute_app_devices(stdout: str) -> tuple[str, ...] | None:
     """The device UUID of each compute process in `COMPUTE_APPS_QUERY`'s answer, one per process.
     The pid is read only to check the row's shape and is never returned. None when any line is
     not exactly `<device>, <pid>`."""
-    rows = [line.split(",") for line in stdout.splitlines() if line.strip()]
+    # Blank lines carry no process (`line.split()` is empty for a whitespace-only line).
+    rows = [line.split(",") for line in stdout.splitlines() if line.split()]
     if any(len(row) != 2 for row in rows):
         return None
     return tuple(row[0].strip() for row in rows)

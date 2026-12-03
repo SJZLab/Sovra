@@ -4,15 +4,17 @@ whose GPU is SIMULATED (owner rule 2026-12-02, CLAUDE.md "GPU evidence until rel
 
 The stack is the real Postgres, the real migration job and the real `orphan-sweeper` service of
 infra/internal/compose.yaml, built from the Factory image, every secret generated in this run.
-Nobody runs a CLI. The only addition is a TEST-ONLY compose override this test writes to a
-temporary directory
-(`OVERRIDE_YAML`, never committed: FTF-0803's compose allow-list is unchanged), which puts the
-scripted nvidia-smi of tests/integration/ftf_0809_p3_f1_gpu_sim/
-first on the sweeper container's PATH; it answers FTF-0802-F1's two queries (`--query-gpu=uuid`
-and the one compute-process query `--query-compute-apps=gpu_uuid,pid`) from listings this test
-writes. Production code reads no simulated tool: the shipped compose file is unchanged and the
-sweeper runs the same `nvidia-smi` it runs on a real host. The real-host command is owed in
-docs/certifications/gpu-owed.md.
+Nobody runs a CLI. The sweeper is the shipped service definition, started by this test with
+`docker compose run` of `orphan-sweeper` (no compose file is added, written or edited: FTF-0803
+is untouched); the only test-only parts are on that command line: a read-only `-v` of the
+scripted nvidia-smi kept in tests/integration/ftf_0809_p3_f1_gpu_sim/, a `-v` of the directory
+holding the listings this test writes, and `-e PATH` putting the simulated tool first. It
+answers FTF-0802-F1's two queries (`--query-gpu=uuid` and the one compute-process query
+`--query-compute-apps=gpu_uuid,pid`). Production code reads no simulated tool: the sweeper runs
+the same `nvidia-smi` it runs on a real host, and the proof asserts (T1-T4) that the simulated
+tool is in neither the shipped compose file, the image, nor any FTF-0803 or placement
+enumeration, and that no test container is left after teardown. The real-host command is owed
+in docs/certifications/gpu-owed.md.
 
 Phase 1 (one configured organization, every device free):
 - L1: a never-beaten lease whose device shows no compute process is released and its record
@@ -58,21 +60,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SIM_DIR = ROOT / "tests" / "integration" / "ftf_0809_p3_f1_gpu_sim"
-# TEST HARNESS ONLY: the override is written to a temporary directory for this run and never
-# committed, so the repository holds no compose file beyond FTF-0803's allow-list. It puts the
-# simulated nvidia-smi first on the orphan-sweeper container's PATH (owner rule 2026-12-02).
-SIM_PATH = "/opt/sovra-gpu-sim:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
-OVERRIDE_YAML = """\
-services:
-  orphan-sweeper:
-    environment:
-      PATH: {sim_path}:/sbin:/bin
-    volumes:
-      - {sim_dir}:/opt/sovra-gpu-sim:ro
-    tmpfs:
-      - /run/sovra-gpu-sim:size=64k,mode=0700,uid=10001,gid=10001
-"""
-OVERRIDE: list[Path] = []
+# TEST HARNESS ONLY (owner rule 2026-12-02): the simulated nvidia-smi is mounted read-only and
+# put first on PATH by this test's `docker compose run` command line, never by a compose file.
+SIM_PATH = (
+    "/opt/sovra-gpu-sim:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+LISTINGS: list[Path] = []
 
 
 def _load(name: str, rel: str) -> Any:
@@ -89,7 +82,8 @@ pl = _load("placement_for_0809p3f1", "tests/integration/test_internal_placement.
 CID = "FTF-0809-P3-F1"
 PROJECT = "sovra-p3f1sweep"
 EVERY = 10
-SERVICES = ("postgres", "factory-migrate", "orphan-sweeper")
+SERVICES = ("postgres", "factory-migrate")
+SWEEPER = f"{PROJECT}-sim-sweeper"
 PIDS = ("424242", "515151")
 FAILURES: list[str] = []
 
@@ -110,7 +104,7 @@ def sh(args: list[str], env: dict[str, str] | None = None, timeout: int = 900) -
 
 def compose(env: dict[str, str], *args: str, timeout: int = 900) -> Any:
     return sh(
-        ["docker", "compose", "-p", PROJECT, "-f", str(pl.COMPOSE), "-f", str(OVERRIDE[0]), *args],
+        ["docker", "compose", "-p", PROJECT, "-f", str(pl.COMPOSE), *args],
         env=env,
         timeout=timeout,
     )
@@ -203,31 +197,39 @@ def start(env: dict[str, str]) -> None:
     raise RuntimeError("factory-migrate did not finish")
 
 
+def start_sweeper(env: dict[str, str]) -> None:
+    """The shipped `orphan-sweeper` service, run detached with the simulated tool added on the
+    command line only."""
+    run = compose(
+        env,
+        "run",
+        "-d",
+        "--no-deps",
+        "--name",
+        SWEEPER,
+        "-v",
+        f"{SIM_DIR}:/opt/sovra-gpu-sim:ro",
+        "-v",
+        f"{LISTINGS[0]}:/run/sovra-gpu-sim:ro",
+        "-e",
+        f"PATH={SIM_PATH}",
+        "orphan-sweeper",
+    )
+    if run.returncode != 0:
+        raise RuntimeError(run.stderr[-2000:])
+
+
 def device(n: int) -> str:
     return f"GPU-00000000-0809-4f10-8000-{n:012d}"
 
 
-def listing(env: dict[str, str], name: str, text: str) -> None:
-    """Write one simulated nvidia-smi listing atomically (as the sweeper's own user)."""
-    cid = container(env, "orphan-sweeper")
-    done = sh(
-        [
-            "docker",
-            "exec",
-            "-u",
-            "10001",
-            cid,
-            "sh",
-            "-c",
-            'printf "%s" "$1" > "/run/sovra-gpu-sim/.$2" && mv "/run/sovra-gpu-sim/.$2" '
-            '"/run/sovra-gpu-sim/$2"',
-            "sh",
-            text,
-            name,
-        ]
-    )
-    if done.returncode != 0:
-        raise RuntimeError(done.stderr[-600:])
+def listing(name: str, text: str) -> None:
+    """Write one simulated nvidia-smi listing atomically into the directory the sweeper reads
+    (mounted read-only into it)."""
+    tmp = LISTINGS[0] / f".{name}"
+    tmp.write_text(text, encoding="utf-8")
+    tmp.chmod(0o644)
+    os.replace(tmp, LISTINGS[0] / name)
 
 
 def seed_lease(env: dict[str, str], org: str, n: int, *, released: bool = False) -> str:
@@ -271,7 +273,7 @@ def seed_record(env: dict[str, str], org: str, lease: str) -> None:
         "state='TERMINATING', attempts=0, last_code='intent', pending_charges_open=True, "
         "request_id='req-f1-killed')))\n"
     )
-    cid = container(env, "orphan-sweeper")
+    cid = SWEEPER
     done = sh(["docker", "exec", cid, "python", "-c", script, org, lease])
     if done.returncode != 0:
         raise RuntimeError(done.stderr[-1200:])
@@ -299,7 +301,8 @@ def wait_for(predicate: Any, seconds: float, step: float = 3) -> bool:
 
 
 def log_lines(env: dict[str, str]) -> tuple[str, list[dict[str, Any]]]:
-    raw = compose(env, "logs", "--no-log-prefix", "orphan-sweeper").stdout
+    done = sh(["docker", "logs", SWEEPER])
+    raw = done.stdout + done.stderr
     parsed = []
     for line in raw.splitlines():
         try:
@@ -328,12 +331,58 @@ def findings_of(env: dict[str, str], org: str) -> dict[str, set[str]]:
     return seen
 
 
+def not_shipped() -> None:
+    """The simulated tool exists only in tests/ and this test's command line."""
+    marks = ("sovra-gpu-sim", "ftf_0809_p3_f1_gpu_sim")
+    shipped = pl.COMPOSE.read_text(encoding="utf-8")
+    check(
+        "T1",
+        "the shipped compose file names no simulated tool, mount or PATH",
+        not any(m in shipped for m in marks),
+    )
+    probe = sh(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--entrypoint",
+            "sh",
+            FACTORY_IMAGE,
+            "-c",
+            "command -v nvidia-smi || echo no-nvidia-smi; ls /opt/sovra-gpu-sim 2>&1 || true",
+        ]
+    )
+    check(
+        "T2",
+        "the Factory image holds no nvidia-smi and no simulator directory",
+        probe.stdout.splitlines()[:1] == ["no-nvidia-smi"] and "No such file" in probe.stdout,
+        probe.stdout[-400:],
+    )
+    enumerations = [
+        ROOT / "tests/tasks/test_ftf_0803.py",
+        ROOT / "tests/integration/test_internal_placement.py",
+        *sorted((ROOT / "infra").rglob("*")),
+    ]
+    named = [
+        str(f.relative_to(ROOT))
+        for f in enumerations
+        if f.is_file() and any(m in f.read_text(encoding="utf-8", errors="replace") for m in marks)
+    ]
+    check(
+        "T3",
+        "no FTF-0803 or placement enumeration and no file under infra/ names the simulated tool",
+        named == [],
+        named,
+    )
+
+
 def run(base: dict[str, str]) -> None:
     org = str(uuid.uuid4())
     env = {**base, "SOVRA_SWEEP_ORGANIZATIONS": org}
     start(env)
-    listing(env, "gpus", "".join(f"{device(n)}\n" for n in range(1, 10)))
-    listing(env, "apps", "")
+    listing("gpus", "".join(f"{device(n)}\n" for n in range(1, 10)))
+    listing("apps", "")
+    start_sweeper(env)
     suffix = org[-12:]
     psql(
         env,
@@ -375,7 +424,7 @@ def run(base: dict[str, str]) -> None:
         states[k2] == ("released", "CLEARED:false") and "record_cleared" in found.get(k2, set()),
         (states, found.get(k2)),
     )
-    cid = container(env, "orphan-sweeper")
+    cid = SWEEPER
     check(
         "H1",
         "...and the configured sweeper is healthy",
@@ -394,7 +443,7 @@ def run(base: dict[str, str]) -> None:
 
     # --- phase 2: a compute process on a leased device, and one on an unleased device ---
     l2 = seed_lease(env, org, 4)
-    listing(env, "apps", f"{device(4)}, {PIDS[0]}\n{device(9)}, {PIDS[1]}\n")
+    listing("apps", f"{device(4)}, {PIDS[0]}\n{device(9)}, {PIDS[1]}\n")
     held = wait_for(
         lambda: record_state(env, l2).startswith("RECONCILIATION_REQUIRED"), 2 * EVERY + 90
     )
@@ -457,7 +506,7 @@ def run(base: dict[str, str]) -> None:
     )
 
     # --- phase 3: the busy device frees; a process on the unleased device remains ---
-    listing(env, "apps", f"{device(9)}, {PIDS[1]}\n")
+    listing("apps", f"{device(9)}, {PIDS[1]}\n")
     cleared = wait_for(lambda: record_state(env, l2) == "CLEARED:false", 2 * EVERY + 90)
     check(
         "A3",
@@ -487,19 +536,34 @@ def main() -> int:
         "SOVRA_SWEEP_EVERY_SECONDS": str(EVERY),
     }
     scratch = tempfile.TemporaryDirectory()
-    OVERRIDE.append(Path(scratch.name) / "gpu-sim.override.yaml")
-    OVERRIDE[0].write_text(
-        OVERRIDE_YAML.format(sim_dir=SIM_DIR, sim_path=SIM_PATH), encoding="utf-8"
-    )
+    LISTINGS.append(Path(scratch.name))
+    LISTINGS[0].chmod(0o755)
     try:
         image()
+        not_shipped()
         run(base)
     except Exception as exc:  # noqa: BLE001 -- reported, then the stack is removed
         check("SETUP", "the stack could be started and seeded", False, exc)
         print(compose(base, "logs", "--tail", "80").stdout[-8000:])
+        print(sh(["docker", "logs", "--tail", "80", SWEEPER]).stderr[-4000:])
     finally:
+        sh(["docker", "rm", "-f", SWEEPER])
         compose(base, "down", "-v", "--remove-orphans", timeout=600)
         scratch.cleanup()
+    left = (
+        sh(
+            [
+                "docker",
+                "ps",
+                "-a",
+                "-q",
+                "--filter",
+                f"label=com.docker.compose.project={PROJECT}",
+            ]
+        ).stdout.split()
+        + sh(["docker", "ps", "-a", "-q", "--filter", f"name={SWEEPER}"]).stdout.split()
+    )
+    check("T4", "no test container is left after teardown", not left, left)
     if FAILURES:
         print(f"\n{CID} deployed sweeper on a simulated GPU: {len(FAILURES)} FAILED")
         for failure in FAILURES:

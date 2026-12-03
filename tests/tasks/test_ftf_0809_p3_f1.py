@@ -881,7 +881,7 @@ def section_p() -> None:
     check(
         "P1",
         "each `<device>, <pid>` row gives its device, trimmed on both sides, the pid dropped",
-        compute_app_devices(f"  {GPU_X} , {PID}\n\t{GPU_X}\t,7 \n\n") == (GPU_X, GPU_X),
+        compute_app_devices(f"  {GPU_X} , {PID}\n\t{GPU_X}\t,7 \n \t\n\n") == (GPU_X, GPU_X),
     )
     check("P2", "no process: no device", compute_app_devices("") == ())
     check(
