@@ -1,0 +1,59 @@
+{{- /*
+FTF-R008-P2a -- the training worker's environment check as a Job (probes.trainingWorker), run by
+the placement proof: under the private boundary it reaches the provided object store over HTTPS
+and, with no NVIDIA GPU, reports BLOCKED (exit 3), never a faked GPU. Workers are command-line
+jobs their supervisor starts; this chart deploys no worker daemon.
+*/ -}}
+{{- if .Values.probes.trainingWorker }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: training-worker-probe
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "training-worker") | nindent 4 }}
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "training-worker") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: training
+          image: {{ include "sovra.factoryImage" (dict "Values" .Values "image" "factory") }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          args: [validate-environment, --min-gpu-vram-gb, "16", --precision, bf16, --min-free-storage-gb, "1"]
+          env:
+            - {name: SOVRA_FACTORY_ROLE, value: training}
+            - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_app@%s:%v/factory" .Values.provided.postgres.host .Values.provided.postgres.port | quote }}}
+            - {name: SOVRA_TRAINING_WORKER_ID, value: training-worker-probe}
+            - {name: SOVRA_TRAINING_WORK_DIR, value: /var/lib/sovra/training-work}
+            - {name: SOVRA_TRAINING_OBJECT_STORE_BUCKET, value: sovra-training}
+            {{- include "sovra.pgEnv" . | nindent 12 }}
+            {{- include "sovra.s3Env" . | nindent 12 }}
+            {{- include "sovra.boundaryEnv" . | nindent 12 }}
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: work, mountPath: /var/lib/sovra/training-work}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: boundary, mountPath: /etc/sovra/boundary, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: work, emptyDir: {}}
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.boundaryVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app")
+              (dict "secret" "objectStoreFactory" "key" "access_key" "file" "sovra_s3_factory_access_key")
+              (dict "secret" "objectStoreFactory" "key" "secret_key" "file" "sovra_s3_factory_secret_key"))) | nindent 8 }}
+{{- end }}

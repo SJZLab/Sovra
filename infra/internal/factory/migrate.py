@@ -28,7 +28,10 @@ APP_ROLE = "sovra_app"
 APP_ROLE_CONNECTION_LIMIT = 40
 DATABASE = "factory"
 MIGRATION_OWNER = "factory_migrate"
-HOST = "postgres"
+# The database host: the compact placement's `postgres` service, or the organisation's provided
+# PostgreSQL in INTERNAL_PRODUCTION (SOVRA_DB_HOST). TLS comes from libpq's own PGSSLMODE /
+# PGSSLROOTCERT, which both alembic (psycopg) and the connection below read.
+HOST = os.environ.get("SOVRA_DB_HOST", "postgres")
 
 
 def _secret(name: str) -> str:

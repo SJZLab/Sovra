@@ -1,0 +1,28 @@
+# FTF-R008-P2a -- the values the placement proof installs the chart with (kind in CI). The stores
+# are the `provided-stand-in` instances; every URL below is an in-cluster name or a reserved
+# `.invalid` name (nothing here reaches outside the cluster). The image tags are set on the command
+# line to the commit under test.
+images:
+  pullPolicy: Never
+providedStandIn:
+  enabled: true
+provided:
+  network: 10.96.0.0/12
+settings:
+  environment: staging
+  publicApiUrl: https://factory-api.sovra.svc.cluster.local:8443
+  publicWebOrigin: https://factory-web.sovra.svc.cluster.local:3443
+  oidc:
+    issuer: https://idp.invalid
+    clientId: sovra-factory
+    redirectUri: https://factory-api.sovra.svc.cluster.local:8443/auth/oidc/callback
+    authorizationEndpoint: https://idp.invalid/authorize
+    tokenEndpoint: https://idp.invalid/token
+    jwksUri: https://idp.invalid/jwks
+  litellm:
+    gatewayUrl: https://litellm.invalid:4000
+boundary:
+  account: kind-ci
+  cluster: sovra-production-proof
+  region: local
+  operatorIdentities: [ci-operator]

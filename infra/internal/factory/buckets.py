@@ -23,7 +23,14 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 BUCKETS = ("sovra-training", "sovra-evaluation")
-ENDPOINT = "http://seaweedfs-factory:8333"
+# The Factory's object store: the compact placement's own SeaweedFS over HTTP on its internal
+# network, or (INTERNAL_PRODUCTION) the endpoint the workers use, over HTTPS verified against
+# AWS_CA_BUNDLE. Read from the same settings the training worker reads.
+ENDPOINT = "{}://{}:{}".format(
+    os.environ.get("SOVRA_STORAGE_S3_SCHEME", "http"),
+    os.environ.get("SOVRA_STORAGE_S3_HOST", "seaweedfs-factory"),
+    os.environ.get("SOVRA_STORAGE_S3_PORT", "8333"),
+)
 # The storage is up but not yet usable: these are worth waiting for. Anything else is final.
 RETRY_CODES = frozenset(
     {"InvalidAccessKeyId", "ServiceUnavailable", "SlowDown", "InternalError", "RequestTimeout"}

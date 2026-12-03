@@ -95,6 +95,17 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   The placement starts with `SOVRA_PRIVATE_BOUNDARY` unset, so the API logs that the boundary is
   not enforced. Its own manifest, network policies and egress limits are FTF-R008-P2 (FTF-0902
   templates). Until then this map's strict-privacy verdict does not describe that placement.
+- **Production placement (FTF-R008-P2a).** `infra/internal/helm/` runs the same API and web front
+  doors with TLS at the pod (the API on 8443, the web's https server on 3443), two replicas each:
+  - the API, the migration and bucket jobs and the training worker reach the provided PostgreSQL
+    (verify-full) and object store (HTTPS) only; a default-deny NetworkPolicy admits exactly those
+    links and DNS;
+  - the API and the training worker run with `SOVRA_PRIVATE_BOUNDARY` naming the chart's rendered
+    manifest, which declares only those stores (and the API itself) on their surfaces;
+  - `tests/integration/test_internal_production.py` computes this map's strict-privacy verdict
+    for that manifest with the same function as this page (`strict_privacy_blockers`). It is
+    blocked at least by `map_not_for_this_manifest`, because this map is bound to the committed
+    manifest, and by the routes the placement still sends outside (identity provider, gateway).
 - **Customer deployments.** A customer deployment ships its own manifest. This map is bound to the
   committed manifest's digest, so a different manifest makes the strict-privacy statement blocked
   (`map_not_for_this_manifest`) until the map is rewritten for it.

@@ -6113,6 +6113,49 @@ jobs:
       - name: Build, boot and probe the internal compact placement
         run: uv run python3 tests/integration/test_internal_placement.py
 
+  internal-production-integration:
+    # FTF-R008-P2a: the INTERNAL_PRODUCTION placement (infra/internal/helm/), a Helm chart (Section
+    # 71.1 "version-pinned Docker/Helm deployment profiles"). Helm is pinned by version and
+    # checksum; nothing is pulled from a chart repository. `helm template` output is checked
+    # statically (images by digest, >=2 API/web replicas with a PDB, FTF-0803's exact-value pod
+    # rules, TLS-only listeners, no key material outside TLS Secrets, in-cluster SANs only,
+    # default-deny NetworkPolicy, the private boundary), every check shown RED by a fault; then
+    # the chart is installed on a three-node kind cluster with Calico and the provided-store
+    # stand-ins, and plaintext is refused on every link -- tests/integration/test_internal_production.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' internal-production-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - name: Install Helm (pinned version and checksum)
+        env:
+          HELM_VERSION: v3.16.3
+          HELM_SHA256: f5355c79190951eed23c5432a3b920e071f4c00a64f75e077de0dd4cb7b294ea
+        run: |
+          set -euo pipefail
+          curl -fsSLo /tmp/helm.tgz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  /tmp/helm.tgz" | sha256sum -c -
+          tar -xzf /tmp/helm.tgz -C /tmp linux-amd64/helm
+          sudo install -o root -g root -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+          helm version --short
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Render, check, install and probe the production placement
+        run: uv run python3 tests/integration/test_internal_production.py
+
   ci-verdict:
     # THE result to read for "CI is green" (merge-on-green, certification, Control plane).
     # Fails on any failed or cancelled job, on any skipped job without a documented exemption
@@ -6246,6 +6289,7 @@ jobs:
       - idor-suite-integration
       - inspect-target-bridge-integration
       - internal-placement-integration
+      - internal-production-integration
       - training-estimate-integration
       - training-experiment-store-integration
       - training-experiment-routes-integration

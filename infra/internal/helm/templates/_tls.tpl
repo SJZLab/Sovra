@@ -16,6 +16,15 @@ With tls.existingSecrets.enabled the chart generates nothing: it references the 
 and fails the render if any name is missing.
 */}}
 
+{{/* Every service that terminates TLS: tls.services, plus the provided stand-ins when enabled. */}}
+{{- define "sovra.tls.serviceList" -}}
+{{- $list := .Values.tls.services -}}
+{{- if .Values.providedStandIn.enabled -}}
+{{- $list = concat $list (list "postgres" "seaweedfs-factory") -}}
+{{- end -}}
+{{- $list | uniq | toJson -}}
+{{- end -}}
+
 {{- define "sovra.tls.secretName" -}}
 {{- printf "%s-tls-%s" .root.Release.Name .service -}}
 {{- end -}}
@@ -40,14 +49,16 @@ and fails the render if any name is missing.
 {{- if .Values.tls.existingSecrets.enabled -}}
 {{- $_ := set $material "mode" "existing" -}}
 {{- $_ := required "tls.existingSecrets.caBundle must name the CA bundle Secret" .Values.tls.existingSecrets.caBundle -}}
-{{- range $svc := .Values.tls.services -}}
+{{- $services := include "sovra.tls.serviceList" . | fromJsonArray -}}
+{{- range $svc := $services -}}
 {{- $_ := required (printf "tls.existingSecrets.services.%s must name that service's TLS Secret" $svc) (index $root.Values.tls.existingSecrets.services $svc) -}}
 {{- end -}}
 {{- else -}}
 {{- $caSecret := lookup "v1" "Secret" $ns (include "sovra.tls.caSecretName" .) -}}
 {{- $complete := and $caSecret (not .Values.tls.rotate) -}}
 {{- $existing := dict -}}
-{{- range $svc := .Values.tls.services -}}
+{{- $services := include "sovra.tls.serviceList" . | fromJsonArray -}}
+{{- range $svc := $services -}}
 {{- $s := lookup "v1" "Secret" $ns (include "sovra.tls.secretName" (dict "root" $root "service" $svc)) -}}
 {{- if and $s $s.data (index $s.data "tls.crt") (index $s.data "tls.key") -}}
 {{- $_ := set $existing $svc (dict "crt" (index $s.data "tls.crt" | b64dec) "key" (index $s.data "tls.key" | b64dec)) -}}
@@ -63,9 +74,16 @@ and fails the render if any name is missing.
 {{- $ca := genCA (printf "%s-placement-ca" .Release.Name) (int .Values.tls.days) -}}
 {{- $_ := set $material "ca" $ca.Cert -}}
 {{- $issued := dict -}}
-{{- range $svc := .Values.tls.services -}}
+{{- range $svc := $services -}}
 {{- $names := include "sovra.tls.dnsNames" (dict "root" $root "service" $svc) | fromJsonArray -}}
-{{- $cert := genSignedCert $svc nil $names (int $root.Values.tls.days) $ca -}}
+{{- $ips := list -}}
+{{- if eq $svc "seaweedfs-factory" -}}
+{{- /* SeaweedFS's master, volume server and filer talk gRPC to each other on the pod's own
+       loopback with this same certificate: loopback only, never an external name. */ -}}
+{{- $names = append $names "localhost" -}}
+{{- $ips = list "127.0.0.1" -}}
+{{- end -}}
+{{- $cert := genSignedCert $svc $ips $names (int $root.Values.tls.days) $ca -}}
 {{- $_ := set $issued $svc (dict "crt" $cert.Cert "key" $cert.Key) -}}
 {{- end -}}
 {{- $_ := set $material "services" $issued -}}
