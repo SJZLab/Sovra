@@ -82,6 +82,7 @@ from app.auth.audit_event_writer import write_audit_event
 from app.auth.resource_authorization import ResourceAuthorizationError, authorize_resource_ownership
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
 from app.component_bindings.component_binding_schema import (
+    COMPONENT_HEALTH_SURFACES,
     DEFAULT_SECURITY_ZONE_SCOPE,
     ComponentBinding,
     ComponentBindingValidationError,
@@ -125,9 +126,6 @@ _HEALTH_CHECK_TIMEOUT_SECONDS = 10.0
 # FTF-H027-P4c-B2 (Control-plane ruling): a binding's health probe goes through the declared
 # private boundary on the surface its component kind uses. Any other kind with an endpoint
 # (vLLM today) is refused while the boundary is enforced.
-COMPONENT_HEALTH_SURFACES: Mapping[str, str] = MappingProxyType(
-    {"mlflow": "registry", "argilla": "review", "litellm": "gateway", "temporal": "history"}
-)
 
 HealthFetch = Callable[..., GuardedResponse]
 
@@ -380,7 +378,9 @@ def update_component_binding(
 
     changed = False
     if approved_endpoint is not None:
-        approved_endpoint = validate_approved_endpoint_or_none(approved_endpoint)
+        approved_endpoint = validate_approved_endpoint_or_none(
+            approved_endpoint, binding.component_key
+        )
         if binding.deployment_mode == "worker_package":
             raise ComponentBindingValidationError(
                 "deployment_mode='worker_package' must not carry an approved_endpoint"

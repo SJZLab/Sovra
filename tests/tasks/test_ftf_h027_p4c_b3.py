@@ -29,6 +29,7 @@ import socket
 import subprocess
 import sys
 import threading
+import uuid
 from collections.abc import Callable
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,10 +43,12 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 import packages.security.privacy_boundary as pb  # noqa: E402
 
 import app.component_bindings.component_binding_crud as crud  # noqa: E402
+import app.component_bindings.component_binding_schema as schema  # noqa: E402
 
 FAILURES: list[str] = []
 UNDER_MUTATION_GATE = "mutation-gate-pyc" in os.environ.get("PYTHONPYCACHEPREFIX", "")
 CRUD = ROOT / "apps" / "api" / "app" / "component_bindings" / "component_binding_crud.py"
+SCHEMA = ROOT / "apps" / "api" / "app" / "component_bindings" / "component_binding_schema.py"
 
 
 def check(cid: str, description: str, condition: bool) -> None:
@@ -324,7 +327,168 @@ def test_enforced() -> None:
     )
 
 
+def _write(kind: str, endpoint: str, boundary: Any) -> Any:
+    """The write path's outcome: a new binding object, exactly as create builds one."""
+    with _ProcessBoundary(boundary):
+        return _outcome(
+            partial(
+                schema.ComponentBinding,
+                organization_id=uuid.uuid4(),
+                component_key=kind,
+                deployment_mode="internal_service",
+                approved_endpoint=endpoint,
+                security_zone_scope="org-default",
+                network_policy_identity=f"{kind}-net-policy",
+                compatibility_lock_reference=kind,
+            )
+        )
+
+
+def _not_declared(out: Any) -> bool:
+    return (
+        type(out) is schema.ComponentEndpointNotDeclaredError
+        and out.code == "approved_endpoint_http_not_declared"
+        and str(out)
+        == "an http endpoint must be declared on the component's surface of the enforced "
+        "private boundary"
+        and "127.0.0.1" not in str(out)
+    )
+
+
+def test_write() -> None:
+    cid = "FTF-H027-P4C-B3-WRITE"
+    http = f"http://127.0.0.1:{PORT}"
+    for kind, surface in KINDS.items():
+        other = next(s for s in KINDS.values() if s != surface)
+        out = _write(kind, http, _boundary(**{surface: [EP]}))
+        check(
+            cid,
+            f"{kind}: http declared on {surface}, enforced -> stored ({out!r})",
+            isinstance(out, schema.ComponentBinding) and out.approved_endpoint == http,
+        )
+        for label, boundary in (
+            (f"declared only on {other}", _boundary(**{other: [EP]})),
+            ("undeclared", _boundary()),
+            ("a configured boundary that does not load", "broken"),
+        ):
+            out = _write(kind, http, boundary)
+            check(
+                cid,
+                f"{kind}: http {label} -> refused at write time, typed ({out!r})",
+                _not_declared(out),
+            )
+        out = _write(kind, http, None)
+        check(
+            cid,
+            f"{kind}: http with no boundary -> refused by the https-only rule, as before "
+            f"({out!r})",
+            type(out) is schema.ComponentBindingValidationError and "is not permitted" in str(out),
+        )
+        for suffix in ("/", "/api", "?x=1", "#frag"):
+            https_out = _write(kind, f"https://127.0.0.1:{PORT}{suffix}", None)
+            http_out = _write(kind, f"{http}{suffix}", _boundary(**{surface: [EP]}))
+            check(
+                cid,
+                f"{kind}: {suffix!r} is judged for declared http exactly as for https "
+                f"({https_out!r}, {http_out!r})",
+                isinstance(https_out, schema.ComponentBinding)
+                == isinstance(http_out, schema.ComponentBinding),
+            )
+        out = _write(kind, f"http://user@127.0.0.1:{PORT}", _boundary(**{surface: [EP]}))
+        check(
+            cid,
+            f"{kind}: declared http with userinfo -> refused ({out!r})",
+            isinstance(out, schema.ComponentBindingValidationError),
+        )
+    out = _write("mlflow", f"https://127.0.0.1:{PORT}", _boundary())
+    check(
+        cid,
+        f"https under an enforced boundary is unchanged (stored) ({out!r})",
+        isinstance(out, schema.ComponentBinding),
+    )
+    out = _write("temporal", "temporal.internal:7233", _boundary())
+    check(
+        cid,
+        f"Temporal's bare host:port is unchanged ({out!r})",
+        isinstance(out, schema.ComponentBinding),
+    )
+    out = _write("vllm", http, _boundary(registry=[EP]))
+    check(cid, f"an unmapped kind's http is refused, typed ({out!r})", _not_declared(out))
+
+    # update follows create: an edit to http is judged the same way, on the binding's own kind
+    import unittest.mock
+
+    for label, boundary, ok in (
+        ("declared on registry", _boundary(registry=[EP]), True),
+        ("declared only on review", _boundary(review=[EP]), False),
+    ):
+        stored = schema.ComponentBinding(
+            organization_id=uuid.uuid4(),
+            component_key="mlflow",
+            deployment_mode="internal_service",
+            approved_endpoint=f"https://127.0.0.1:{PORT}",
+            security_zone_scope="org-default",
+            network_policy_identity="mlflow-net-policy",
+            compatibility_lock_reference="mlflow",
+        )
+        stored.row_version = 1
+        with (
+            unittest.mock.patch.object(crud, "_fetch_or_raise", return_value=stored),
+            unittest.mock.patch.object(crud, "write_audit_event"),
+            _ProcessBoundary(boundary),
+        ):
+            out = _outcome(
+                partial(
+                    crud.update_component_binding,
+                    unittest.mock.MagicMock(),
+                    unittest.mock.MagicMock(),
+                    uuid.uuid4(),
+                    expected_row_version=1,
+                    approved_endpoint=http,
+                    actor=crud.ActorInfo("user", "u", "r"),
+                )
+            )
+        if ok:
+            check(
+                cid,
+                f"update to http, {label} -> stored ({out!r})",
+                out is stored and stored.approved_endpoint == http,
+            )
+        else:
+            check(
+                cid,
+                f"update to http, {label} -> refused, the binding untouched ({out!r})",
+                _not_declared(out) and stored.approved_endpoint == f"https://127.0.0.1:{PORT}",
+            )
+
+
 FAULTS: list[tuple[Path, str, str, str]] = [
+    (
+        SCHEMA,
+        "write: http admitted with no boundary",
+        r"    if boundary is None:\n        return False",
+        "    if boundary is None:\n        return True",
+    ),
+    (
+        SCHEMA,
+        "write: http admitted when undeclared",
+        r"if surface is None or pb\.classify_destination\(boundary, surface, value\)"
+        r"\.endpoint is None:",
+        "if surface is None:",
+    ),
+    (
+        SCHEMA,
+        "write: a broken boundary treated as none",
+        r"    except pb\.PrivacyBoundaryError:\n"
+        r"        raise ComponentEndpointNotDeclaredError\(\) from None",
+        "    except pb.PrivacyBoundaryError:\n        return False",
+    ),
+    (
+        CRUD,
+        "update: the binding's kind not passed",
+        r"approved_endpoint, binding\.component_key",
+        "approved_endpoint",
+    ),
     (
         CRUD,
         "http admitted when nothing is declared",
@@ -412,6 +576,7 @@ def main() -> int:
     test_http()
     test_denial()
     test_enforced()
+    test_write()
     if (
         os.environ.get("FTFH027P4CB3_SUITE_FAULT") != "1"
         and not FAILURES
