@@ -22,7 +22,7 @@ export interface DialogProps {
    * instead -- confirmed empirically (apps/web/tests/ftf_ux02_browser.spec.ts, real Chromium)
    * that without it, focus lands on `<body>` on close, not back on the opener.
    */
-  restoreFocusTo?: HTMLElement | null;
+  restoreFocusTo?: HTMLElement | null | (() => HTMLElement | null);
 }
 
 /**
@@ -71,7 +71,14 @@ export function Dialog({
             // confirm that both closes this dialog and discards the section it lives in) hands
             // back a now-disconnected node -- `.focus()` on it is a silent no-op, so skip it and
             // let the caller's own post-close effect place focus instead of fighting it.
-            if (restoreFocusTo && document.contains(restoreFocusTo)) {
+            // A function is resolved at close time: a caller whose close has more than one outcome
+            // (cancel -> back to the opener; confirm -> to what changed) names the target per
+            // outcome, and focus never falls back to Radix's own (the opener) behind its back.
+            if (typeof restoreFocusTo === "function") {
+              event.preventDefault();
+              const target = restoreFocusTo();
+              if (target && document.contains(target)) target.focus();
+            } else if (restoreFocusTo && document.contains(restoreFocusTo)) {
               event.preventDefault();
               restoreFocusTo.focus();
             }

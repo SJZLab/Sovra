@@ -26,6 +26,10 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    run.
    A draft PR runs the `gate` job only and its `ci-verdict` is red by design: judge a draft by
    `gate`. Mark the PR ready to start the full run; only that run gives a merge verdict.
+   **A held PR is a draft.** Only the Control plane holds a PR, by converting it to a draft, and
+   only the Control plane marks it ready again. A line in the description is not a hold
+   (2026-12-02: a PR with a HOLD line was merged out of order). Read the description before every
+   merge, and never push to a branch whose last commits carry another session's trailer.
    **One push per round.** The account runs 20 CI jobs at a time and every push to a PR branch,
    draft or not, starts a run of about 90 job-minutes and cancels the one before it (2026-12-02:
    eleven PRs started about forty runs in four hours and a run waited up to an hour to start).
@@ -57,6 +61,11 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    is red before any mutation fails the gate: your change broke a proof you did not edit, so
    fix it. `--drop-red-also-tests` is only for a machine that cannot run that proof; say so
    in the PR (2026-12-02: a dropped red proof reached CI as a red gate).
+   **A slow proof may stop early against a mutant, and only then.** The gate sets
+   `MUTATION_GATE_MUTANT=1` for a run against a mutant and never for a baseline run. A task test
+   may read it to exit non-zero at its first failed check; it must not change a passing run. Use
+   it before asking for a longer job limit: the mutation job stops at 90 minutes (2026-12-02: two
+   pull requests lost a full run to that limit with every mutant so far killed).
    **A relay PR does not edit docs/certifications/gpu-owed.md, QUEUE.md or PROGRESS.md.** The
    owed-evidence row goes in the PR description; the Control plane writes it at certification
    (2026-12-02: two record PRs conflicted with open slices on those files).

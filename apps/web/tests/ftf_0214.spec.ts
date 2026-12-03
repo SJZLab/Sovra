@@ -698,7 +698,7 @@ test("UX05 round 2: the dialog's aria-labelledby points at a real, visible title
   fireEvent.click(screen.getByTestId(`probe-button-${MODEL_A}`));
   const dialog = await screen.findByTestId(`confirm-probe-${MODEL_A}`);
   const labelledBy = dialog.getAttribute("aria-labelledby");
-  expect(labelledBy).toBe(`confirm-probe-title-${MODEL_A}`);
+  // FTF-0214-F1: the shared Dialog labels itself by its own visible title (a generated id).
   const title = document.getElementById(labelledBy!);
   expect(title).toBeTruthy();
   expect(title!.tagName).toBe("H2");

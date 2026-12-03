@@ -155,6 +155,7 @@ import { useRef, useState } from "react";
 import {
   AlertMessage,
   Button,
+  Dialog,
   EmptyState,
   Pending,
   kindForStatus,
@@ -525,35 +526,23 @@ export function ModelCatalogUI({
     return rootRef.current?.querySelector<HTMLElement>(`[data-testid="${testId}"]`) ?? null;
   }
 
+  // FTF-0214-F1: the probe confirm is the shared modal Dialog (focus trap, Escape, initial focus
+  // on Cancel, rendered first). `probeCloseFocus` names where focus goes when it closes: back to
+  // the trigger on cancel; on confirm the trigger is disabled for the live request, so the entry
+  // row (a stable, non-disabled ancestor) takes it.
+  const probeCloseFocus = useRef<string | null>(null);
   function openProbeConfirm(modelId: string) {
+    probeCloseFocus.current = `probe-button-${modelId}`;
     setConfirmProbeModelId(modelId);
-    queueMicrotask(() =>
-      rootRef.current
-        ?.querySelector<HTMLElement>(`[data-testid="cancel-probe-button-${modelId}"]`)
-        ?.focus(),
-    );
   }
 
-  function cancelProbeConfirm(modelId: string) {
+  function cancelProbeConfirm() {
     setConfirmProbeModelId(null);
-    // The trigger is re-enabled again by now (the probe never ran) -- keep the keyboard user there.
-    queueMicrotask(() =>
-      rootRef.current
-        ?.querySelector<HTMLElement>(`[data-testid="probe-button-${modelId}"]`)
-        ?.focus(),
-    );
   }
 
   function confirmProbe(modelId: string) {
+    probeCloseFocus.current = `catalog-entry-${modelId}`;
     setConfirmProbeModelId(null);
-    // The trigger becomes `disabled` for the live request, so focus cannot stay there; the entry
-    // row itself is a stable, non-disabled ancestor (same precedent as moving focus to the first
-    // field after a destructive confirm elsewhere in this repo).
-    queueMicrotask(() =>
-      rootRef.current
-        ?.querySelector<HTMLElement>(`[data-testid="catalog-entry-${modelId}"]`)
-        ?.focus(),
-    );
     void handleProbe(modelId);
   }
 
@@ -765,30 +754,34 @@ export function ModelCatalogUI({
                   >
                     {phrase("confirmRunProbe", locale)}
                   </Button>
-                  {confirmProbeModelId === entry.id && (
-                    <div
-                      role="alertdialog"
-                      aria-labelledby={`confirm-probe-title-${entry.id}`}
-                      aria-describedby={`confirm-probe-text-${entry.id}`}
-                      data-testid={`confirm-probe-${entry.id}`}
-                      lang={resolveLocale(locale)}
-                      dir={dirFor(locale)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape") cancelProbeConfirm(entry.id);
-                      }}
-                    >
-                      <h2
-                        id={`confirm-probe-title-${entry.id}`}
-                        data-testid={`confirm-probe-title-${entry.id}`}
-                      >
-                        {phrase("runProbeConfirmTitle", locale)}
-                      </h2>
-                      <p
-                        id={`confirm-probe-text-${entry.id}`}
-                        data-testid={`confirm-probe-text-${entry.id}`}
-                      >
+                  <Dialog
+                    open={confirmProbeModelId === entry.id}
+                    onOpenChange={(open) => {
+                      if (!open) cancelProbeConfirm();
+                    }}
+                    title={phrase("runProbeConfirmTitle", locale)}
+                    description={
+                      <span data-testid={`confirm-probe-text-${entry.id}`}>
                         {phrase("runProbeConfirmBody", locale)}
-                      </p>
+                      </span>
+                    }
+                    locale={locale}
+                    data-testid={`confirm-probe-${entry.id}`}
+                    restoreFocusTo={() =>
+                      probeCloseFocus.current
+                        ? (rootRef.current?.querySelector<HTMLElement>(
+                            `[data-testid="${probeCloseFocus.current}"]`,
+                          ) ?? null)
+                        : null
+                    }
+                  >
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+                      <Button
+                        data-testid={`cancel-probe-button-${entry.id}`}
+                        onClick={cancelProbeConfirm}
+                      >
+                        {phrase("cancel", locale)}
+                      </Button>
                       <Button
                         variant="danger"
                         data-testid={`confirm-probe-button-${entry.id}`}
@@ -796,14 +789,8 @@ export function ModelCatalogUI({
                       >
                         {phrase("confirmRunProbe", locale)}
                       </Button>
-                      <Button
-                        data-testid={`cancel-probe-button-${entry.id}`}
-                        onClick={() => cancelProbeConfirm(entry.id)}
-                      >
-                        {phrase("cancel", locale)}
-                      </Button>
                     </div>
-                  )}
+                  </Dialog>
                   {result &&
                     (() => {
                       const costText = result.usage
