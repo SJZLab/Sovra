@@ -27,6 +27,7 @@ tests/integration/test_ftf_r003_p4_lease.py):
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
@@ -1505,7 +1506,7 @@ def gate_suite() -> None:
     ):  # fmt: skip
         check(
             f"the gate refuses {label}: {code}",
-            code_of_gate(lambda a=args: qe.judge_launch_gate(*a)) == code,
+            code_of_gate(functools.partial(qe.judge_launch_gate, *args)) == code,
         )
     check(
         "an fp32 / fp16 LoRA job needs no gate",
