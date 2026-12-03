@@ -309,9 +309,21 @@ These are the limits of this map. They are not claims about the product.
   Axolotl, vLLM, Inspect and uvicorn, each with the control that governs its own calls). A module
   with no class is RED, so a new dependency is a reviewed decision.
 
-  An unknown name, an unclassified module, or an exclusion no use still needs, is RED. The scan
-  reads import statements, so a dynamic import (`importlib.import_module` with a computed name,
-  `__import__`) is not seen. The REST JSON and agent-trace source
+  An unknown name, an unclassified module, or an exclusion no use still needs, is RED. So is a
+  scanned file that does not parse: the test names its path instead of skipping it. A module
+  imported by a literal name (`importlib.import_module("m")` by any import spelling, or
+  `__import__("m")`) counts as an import of `m`, and, since its uses cannot be followed, as a use
+  of `m` itself. `ctypes` is allowed only in the two importers its scoped entries name, the
+  trainer guard (libc `prctl`) and the Inspect runtime bridge (libc `environ`).
+
+  What the scan still cannot see:
+  - an import whose module name is computed at run time;
+  - code run by `exec` or `eval`, and a module fetched from `sys.modules`;
+  - a foreign function call through `ctypes` into libc's socket API (hence its scoping);
+  - the sockets of child processes, whether started by `subprocess` or by `os.system`,
+    `os.popen`, `os.exec*` or `os.spawn*`.
+
+  The REST JSON and agent-trace source
   (`app.datasets.source_rest`, FTF-H012-P3) adds no call site: every request goes through
   `SourceTransport` (F05).
   Route groups mounted other than by `include_router(build_*_router(...))` in
