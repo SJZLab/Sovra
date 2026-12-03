@@ -7,6 +7,10 @@ TLS port; the organisation's ingress or load balancer sits in front.
 Links (the compact placement's networks, as pod-to-pod rules):
   (each store link on that store's port: provided.postgres.port, provided.objectStore.factory.port)
   factory-api      -> postgres:5432, seaweedfs-factory:8333 (none today; declared for the API's routed calls)
+  factory-api      -> mlflow:5443 (the registry client), openbao:8200 (secret references; the only
+                      pods that may reach it, the operator initialises it from inside its own pod)
+  mlflow           -> postgres:5432, seaweedfs-mlflow:8333 (its own role and its own store)
+  mlflow-bucket    -> seaweedfs-mlflow:8333
   factory-api      -> identity provider (token, JWKS) and LiteLLM gateway: ipBlock of each one's
                       declared network, its port only (provided.identityProvider / modelGateway)
   factory-migrate  -> postgres:5432
@@ -70,13 +74,22 @@ spec:
 {{- end }}
 {{- $pgPort := int $root.Values.provided.postgres.port }}
 {{- $s3Port := int $root.Values.provided.objectStore.factory.port }}
+{{- $mlS3Port := int $root.Values.provided.objectStore.mlflow.port }}
+{{- /* Store links reach a provided store (a stand-in by pod label, or else an ipBlock of
+provided.network); component links reach a component this chart deploys (always by pod label, with
+the matching ingress rule on the component). */ -}}
 {{- $links := list
       (dict "from" "factory-api" "to" "postgres" "port" $pgPort)
       (dict "from" "factory-api" "to" "seaweedfs-factory" "port" $s3Port)
       (dict "from" "factory-migrate" "to" "postgres" "port" $pgPort)
       (dict "from" "factory-buckets" "to" "seaweedfs-factory" "port" $s3Port)
       (dict "from" "training-worker" "to" "postgres" "port" $pgPort)
-      (dict "from" "training-worker" "to" "seaweedfs-factory" "port" $s3Port) }}
+      (dict "from" "training-worker" "to" "seaweedfs-factory" "port" $s3Port)
+      (dict "from" "mlflow" "to" "postgres" "port" $pgPort)
+      (dict "from" "mlflow" "to" "seaweedfs-mlflow" "port" $mlS3Port)
+      (dict "from" "mlflow-bucket" "to" "seaweedfs-mlflow" "port" $mlS3Port)
+      (dict "from" "factory-api" "to" "mlflow" "port" 5443 "component" true)
+      (dict "from" "factory-api" "to" "openbao" "port" 8200 "component" true) }}
 {{- range $l := $links }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -92,7 +105,7 @@ spec:
   policyTypes: [Egress]
   egress:
     - to:
-        {{- if $root.Values.providedStandIn.enabled }}
+        {{- if or $root.Values.providedStandIn.enabled $l.component }}
         - podSelector:
             matchLabels:
               {{- include "sovra.selector" (dict "root" $root "name" $l.to) | nindent 14 }}
@@ -102,7 +115,7 @@ spec:
         {{- end }}
       ports:
         - {protocol: TCP, port: {{ $l.port }}}
-{{- if $root.Values.providedStandIn.enabled }}
+{{- if or $root.Values.providedStandIn.enabled $l.component }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

@@ -10237,12 +10237,23 @@ FTF-0806:
   proving_symbol: estimate_compute
   proving_test: tests/tasks/test_ftf_0806.py
 FTF-0807:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Actual compute cost
-  evidence_hash: ''
+  evidence_hash: cbb77f158e2d912c81037055e3e68a29601aaf3b
   implementation_state: IMPLEMENTED
   notes: >-
+    CERTIFIED 2026-12-03 as a whole task (L2; certifier session_01TEaAUyrT9KwtwjMjVASuDr; PRs #1203,
+    #1282 and #1294; evidence cbb77f15, migration 0059): the reconciliation of instance lifetime,
+    provider meter and invoice and committed minimum into the append-only cost ledger, on PostgreSQL
+    16 as the application role through the real CLI. A SETTLED row is final and unique per lease,
+    also under concurrency; a later reconciliation can never lower or erase a recorded charge;
+    another organisation can neither read nor append; a blocked cost writes nothing; amounts round
+    up (pinned against half-even and floor rounding). 34 own faults in the first review and both
+    rounding faults in the re-check are RED. The meter and the invoice are operator-supplied
+    records: no billing connector is shipped or required by the packet, so no real-cloud clause is
+    owed by this task; a run with a real provider invoice belongs to release qualification of
+    scenarios Q11 and Q13 to Q15. Not self-certified (Law 4).
     kind=retained_feature; requirements=AF-22; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0803, FTF-0804.
     PROVISIONAL, P1: workers/training/actual_compute_cost.py reconcile_actual_cost reconciles the
     instance lifetime (the lease's own acquisition and release, priced at the dated per-GPU-hour rate
@@ -10260,7 +10271,7 @@ FTF-0807:
     get_cost is on both providers (CostReader port; the live caller is `compute-cost`; the device-lease and byoc-kubernetes entry points build their providers with the same SqlCostReader) and in the 08 contract (additive; no HTTP path). Real
     provider invoices are BLOCKED_EXTERNAL: meter and invoice arrive as supplied records, none invented.
     Not self-certified (Law 4).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: reconcile_actual_cost
   proving_test: tests/tasks/test_ftf_0807.py
 FTF-0808:
@@ -10389,6 +10400,22 @@ FTF-0809:
     (tests/integration/test_ftf_0809_p3_sweeper_service.py: a never-beaten lease released with
     nobody invoking a CLI; unconfigured = unhealthy, lease untouched; frozen = unhealthy). Limits:
     the BYOC sweep and GPU-host co-location are FTF-R008-P2. Not self-certified (Law 4).
+    FTF-0809-P3-F1 (PROVISIONAL, certifier return of P3): every local pass re-drives the
+    organization's open local_nvidia records through terminate_and_verify, so a pass killed after
+    the intent write or after the release, before CLEARED, is cleared by the next pass, and one that
+    cannot be cleared is alerted and needs attention (no holder to bind: orphan_termination_refused
+    every pass, never cleared; an unverified re-drive leaves the earlier record as it was); the
+    overrun alarm writes one content-free `pass_overrun` sweeper_alert and exits 3 with no partial
+    liveness file; the GPU check shares FTF-0802-F1's one compute-process query and parser (device
+    UUIDs only, no pid anywhere); a pass that leaves an orphan unresolved writes ATTENTION to the
+    liveness file (unhealthy, the health check prints `sweeper attention`), while an
+    unattributed_gpu_process alert alone leaves it healthy. Live on a simulated GPU (the shipped service via `docker compose run`, the scripted tool added
+    only by `-v`/`-e` on that command line,
+    tests/integration/test_ftf_0809_p3_f1_sweeper_service.py). Proven in
+    tests/tasks/test_ftf_0809_p3_f1.py (mutants RED, the re-drive removed included) and on
+    Postgres as sovra_app (tests/integration/test_ftf_0809_p2_unbeaten.py "F1:"). Coverage: an
+    organization not listed in any host's SOVRA_SWEEP_ORGANIZATIONS is not swept; empty is
+    unhealthy by design. Not self-certified (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: sweep_once
   proving_test: tests/tasks/test_ftf_0809.py

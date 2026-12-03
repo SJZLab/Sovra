@@ -8,6 +8,10 @@
 images:
   factory: {repository: sovra-internal-factory-api, tag: ""}
   web: {repository: sovra-internal-factory-web, tag: ""}
+  # The in-cluster components built from this repository (FTF-R008-P2a2a): infra/internal/mlflow
+  # (MLflow 3.18.0 behind the deployment's default-deny gate) and infra/internal/openbao.
+  mlflow: {repository: sovra-internal-mlflow, tag: ""}
+  openbao: {repository: sovra-internal-openbao, tag: ""}
   pullPolicy: IfNotPresent
   # Third-party images, by digest only (the static check refuses a tag).
   postgres: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
@@ -29,6 +33,10 @@ provided:
   objectStore:
     factory:
       host: seaweedfs-factory
+      port: 8333
+    # MLflow's artifact store: its own identity and bucket (mlflow-artifacts), never the Factory's.
+    mlflow:
+      host: seaweedfs-mlflow
       port: 8333
   # The organisation's identity provider (its token and JWKS endpoints, called by the API) and
   # LiteLLM gateway, declared on the boundary's `identity` and `gateway` surfaces. They must be
@@ -67,6 +75,14 @@ secrets:
   database: sovra-database
   # keys: access_key, secret_key
   objectStoreFactory: sovra-object-store-factory
+  # keys: access_key, secret_key (MLflow's own object-store identity)
+  objectStoreMlflow: sovra-object-store-mlflow
+  # keys: admin_password, factory_password, flask_secret_key, kek_passphrase
+  mlflow: sovra-mlflow
+  # key: token -- the API's scoped OpenBao token, created by the operator AFTER initialising and
+  # unsealing OpenBao (README). Optional at install: until it exists, every route that needs a
+  # secret answers its typed refusal. Never the root token.
+  openbaoApiToken: sovra-openbao-api-token
   # keys: oidc_client_secret, session_signing_key
   api: sovra-api
   # key: sse_c_key
@@ -131,6 +147,8 @@ tls:
   services:
     - factory-api
     - factory-web
+    - mlflow
+    - openbao
 
 # The cluster domain used in certificate names.
 clusterDomain: cluster.local

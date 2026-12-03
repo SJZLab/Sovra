@@ -832,7 +832,25 @@ INTERNAL_SERVICES = frozenset(
 INTERNAL_PRODUCTS = frozenset(
     {"evaluation-worker", "factory-api", "factory-web", "orphan-sweeper", "training-worker"}
 )
+# FTF-H027-P3b: the committed boundary manifest, read-only, in every Factory product service
+# that makes outbound calls; an operator points SOVRA_BOUNDARY_MANIFEST at their own copy.
+BOUNDARY_MOUNT_RAW: Mount = (
+    "bind",
+    "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}",
+    "/etc/sovra/boundary.json",
+    True,
+)
+BOUNDARY_MOUNT_RESOLVED: Mount = (
+    "bind",
+    "infra/internal/boundary.json",
+    "/etc/sovra/boundary.json",
+    True,
+)
 INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
+    (INTERNAL_COMPOSE, "factory-api"): (BOUNDARY_MOUNT_RAW,),
+    (INTERNAL_COMPOSE, "training-worker"): (BOUNDARY_MOUNT_RAW,),
+    (INTERNAL_COMPOSE, "orphan-sweeper"): (BOUNDARY_MOUNT_RAW,),
+    (INTERNAL_COMPOSE, "evaluation-worker"): (BOUNDARY_MOUNT_RAW,),
     (INTERNAL_COMPOSE, "postgres"): (
         ("bind", "./postgres/pg_hba.conf", "/etc/sovra/pg_hba.conf", True),
         (
@@ -896,6 +914,10 @@ INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
     ),
 }
 INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
+    (INTERNAL_COMPOSE, "factory-api"): (BOUNDARY_MOUNT_RESOLVED,),
+    (INTERNAL_COMPOSE, "training-worker"): (BOUNDARY_MOUNT_RESOLVED,),
+    (INTERNAL_COMPOSE, "orphan-sweeper"): (BOUNDARY_MOUNT_RESOLVED,),
+    (INTERNAL_COMPOSE, "evaluation-worker"): (BOUNDARY_MOUNT_RESOLVED,),
     (INTERNAL_COMPOSE, "postgres"): (
         ("bind", "infra/internal/postgres/pg_hba.conf", "/etc/sovra/pg_hba.conf", True),
         (
@@ -1073,16 +1095,17 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
             "ports",
             "secrets",
             "user",
+            "volumes",
         }
     ),
     (INTERNAL_COMPOSE, "factory-web"): frozenset(
         {"build", "healthcheck", "networks", "ports", "user"}
     ),
     (INTERNAL_COMPOSE, "training-worker"): frozenset(
-        {"build", "environment", "networks", "profiles", "restart", "secrets", "user"}
+        {"build", "environment", "networks", "profiles", "restart", "secrets", "user", "volumes"}
     ),
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset(
-        {"build", "environment", "networks", "profiles", "restart", "secrets", "user"}
+        {"build", "environment", "networks", "profiles", "restart", "secrets", "user", "volumes"}
     ),
     # FTF-0809-P3 (Control-plane ruling 2026-12-02): plain keys only -- no profile, no device, no
     # pid; `tmpfs` holds only the liveness file, at exactly ORPHAN_SWEEPER_TMPFS.
@@ -1097,6 +1120,7 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
             "secrets",
             "tmpfs",
             "user",
+            "volumes",
         }
     ),
 }
@@ -1237,6 +1261,7 @@ PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
 # product service -> every interpolated value it may hold: field path -> exact literal
 PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
     (INTERNAL_COMPOSE, "factory-api"): {
+        "volumes.0.source": "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}",
         "environment.SOVRA_ENVIRONMENT": "${SOVRA_ENVIRONMENT:?set the deployment environment}",
         "environment.SOVRA_DATABASE_PASSWORD_SECRET_REF": "${SOVRA_DATABASE_PASSWORD_SECRET_REF:?}",
         "environment.SOVRA_LITELLM_GATEWAY_URL": "${SOVRA_LITELLM_GATEWAY_URL:?}",
@@ -1260,12 +1285,15 @@ PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
         "ports.0": "${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000",
     },
     (INTERNAL_COMPOSE, "training-worker"): {
+        "volumes.0.source": "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}",
         "environment.SOVRA_TRAINING_WORKER_ID": "${SOVRA_TRAINING_WORKER_ID:-training-worker}",
     },
     (INTERNAL_COMPOSE, "evaluation-worker"): {
+        "volumes.0.source": "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}",
         "environment.SOVRA_EVALUATION_WORKER_ID": "${SOVRA_EVALUATION_WORKER_ID:-evaluation-worker}",
     },
     (INTERNAL_COMPOSE, "orphan-sweeper"): {
+        "volumes.0.source": "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}",
         "environment.SOVRA_SWEEP_ORGANIZATIONS": "${SOVRA_SWEEP_ORGANIZATIONS:-}",
         "environment.SOVRA_SWEEP_EVERY_SECONDS": "${SOVRA_SWEEP_EVERY_SECONDS:-60}",
     },
@@ -1342,12 +1370,14 @@ INTERNAL_ISOLATED: dict[str, object] = {
     "internal": True,
     "driver_opts": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
 }
+# FTF-H027-P3b: each internal network has a fixed subnet, so the committed boundary manifest
+# (infra/internal/boundary.json) declares every component on exactly the networks it is reached on.
 INTERNAL_TOP_NETWORKS = {
     "edge": {},
-    "data": INTERNAL_ISOLATED,
-    "control": INTERNAL_ISOLATED,
-    "review": INTERNAL_ISOLATED,
-    "secrets": INTERNAL_ISOLATED,
+    "data": {**INTERNAL_ISOLATED, "ipam": {"config": [{"subnet": "10.231.0.0/24"}]}},
+    "control": {**INTERNAL_ISOLATED, "ipam": {"config": [{"subnet": "10.231.1.0/24"}]}},
+    "review": {**INTERNAL_ISOLATED, "ipam": {"config": [{"subnet": "10.231.2.0/24"}]}},
+    "secrets": {**INTERNAL_ISOLATED, "ipam": {"config": [{"subnet": "10.231.4.0/24"}]}},
 }
 INTERNAL_TOP_VOLUMES = {
     "postgres_data": None,
@@ -1420,7 +1450,7 @@ INTERNAL_RESOLVE_PROFILES = ["gpu", "jobs"]
 INTERNAL_TOP_RESOLVED_NETWORKS = {
     n: (
         {"name": f"sovra-internal_{n}", "ipam": {}, **v}
-        if v == INTERNAL_ISOLATED
+        if v
         else {"name": f"sovra-internal_{n}", "ipam": {}}
     )
     for n, v in INTERNAL_TOP_NETWORKS.items()
@@ -1446,7 +1476,8 @@ PRODUCT_EXTRA_KEYS = frozenset({"secrets", "profiles", "tmpfs"})
 VLLM = (INTERNAL_COMPOSE, "vllm")
 # An environment key that names a credential; a *_SECRET_REF is a reference, never the value.
 _CREDENTIAL_ENV = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTIAL", re.I)
-_NOT_A_CREDENTIAL = re.compile(r"_SECRET_REF$|^SOVRA_OIDC_TOKEN_ENDPOINT$")
+# FTF-H027-P3b: SOVRA_PRIVATE_BOUNDARY names the mounted manifest's path, not a credential.
+_NOT_A_CREDENTIAL = re.compile(r"_SECRET_REF$|^SOVRA_OIDC_TOKEN_ENDPOINT$|^SOVRA_PRIVATE_BOUNDARY$")
 
 
 def _dollar_paths(node: object, path: str = "") -> list[tuple[str, str]]:
@@ -2201,7 +2232,9 @@ def part_d_isolation() -> None:
         "D134",
         "every enumerated top-level network is internal except the front-door network",
         all(
-            v == INTERNAL_ISOLATED or (n in FRONT_DOOR_NETWORKS and v == {})
+            # FTF-H027-P3b: an internal network may add only its fixed subnet
+            {k: x for k, x in v.items() if k != "ipam"} == INTERNAL_ISOLATED
+            or (n in FRONT_DOOR_NETWORKS and v == {})
             for n, v in INTERNAL_TOP_NETWORKS.items()
         )
         and FRONT_DOOR_NETWORKS == {"edge": frozenset({"factory-api", "factory-web"})},
@@ -2314,6 +2347,31 @@ def part_d_isolation() -> None:
                     lambda c, s_=svc, k_=key, v_=value: c["services"][s_].update({k_: v_}),
                 )
             )
+    # FTF-H027-P3b: the boundary manifest's mount and the internal networks' fixed subnets.
+    p1b_faults += [
+        (
+            "D-P3b-1",
+            lambda c: c["services"]["training-worker"]["volumes"][0].update(read_only=False),
+        ),
+        (
+            "D-P3b-2",
+            lambda c: c["services"]["factory-api"]["volumes"][0].update(source="/etc"),
+        ),
+        (
+            "D-P3b-3",
+            lambda c: c["services"]["evaluation-worker"].pop("volumes"),
+        ),
+        (
+            "D-P3b-4",
+            lambda c: c["networks"]["control"]["ipam"]["config"][0].update(subnet="0.0.0.0/0"),
+        ),
+        (
+            "D-P3b-5",
+            lambda c: c["services"]["factory-migrate"].update(
+                volumes=[{"type": "bind", "source": "./boundary.json", "target": "/etc/x"}]
+            ),
+        ),
+    ]
     for tag, mutate in p1b_faults:
         faulty = copy.deepcopy(internal_doc)
         mutate(faulty)
