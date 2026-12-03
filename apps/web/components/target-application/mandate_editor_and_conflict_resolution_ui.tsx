@@ -93,6 +93,7 @@ import {
   resolveLocale,
   type ErrorSummaryItem,
   type Locale,
+  useFocusNext,
 } from "../ui";
 import {
   MALFORMED_FAILURE,
@@ -548,6 +549,11 @@ export function MandateEditorAndConflictResolutionUI({
   const [requirements, setRequirements] = useState<CriticalBehaviorRequirementView[]>([]);
   const [loadFailure, setLoadFailure] = useState<Failure | null>(null);
   const [loadNonce, setLoadNonce] = useState(0);
+  // FTF-UX07: a Retry keeps the error and a busy Retry on screen until the load settles (the reset
+  // below used to unmount it at once, dropping keyboard focus to <body>).
+  const retryingRef = useRef(false);
+  const [retrying, setRetrying] = useState(false);
+  const focusNext = useFocusNext();
 
   const [mandate, setMandate] = useState<MandateContent>(emptyMandateContent());
   const [forbiddenActions, setForbiddenActions] = useState<ForbiddenActionEntry[]>([]);
@@ -579,7 +585,20 @@ export function MandateEditorAndConflictResolutionUI({
     // A different organization, project or manifest never shows the previous one's data or edits.
     setManifest(null);
     setRequirements([]);
-    setLoadFailure(null);
+    const retry = retryingRef.current;
+    retryingRef.current = false;
+    if (!retry) setLoadFailure(null);
+    const settle = (ok: boolean) => {
+      if (!retry || cancelled) return;
+      setRetrying(false);
+      focusNext(() => {
+        const target = document.querySelector<HTMLElement>(
+          ok ? '[data-testid="mandate-title"]' : '[data-testid="mandate-load-error"]',
+        );
+        target?.setAttribute("tabindex", "-1");
+        return target;
+      });
+    };
     setMandate(emptyMandateContent());
     setForbiddenActions([]);
     setMandateBase({});
@@ -610,11 +629,13 @@ export function MandateEditorAndConflictResolutionUI({
         if (!manifestResponse.ok) {
           const failure = await failureFromResponse(manifestResponse);
           if (!cancelled) setLoadFailure(failure);
+          settle(false);
           return;
         }
         if (!requirementsResponse.ok) {
           const failure = await failureFromResponse(requirementsResponse);
           if (!cancelled) setLoadFailure(failure);
+          settle(false);
           return;
         }
         const manifestRaw = await readBody(manifestResponse);
@@ -624,18 +645,22 @@ export function MandateEditorAndConflictResolutionUI({
         const requirementsBody = parseRequirements(requirementsRaw);
         if (!manifestBody || !requirementsBody) {
           setLoadFailure(MALFORMED_FAILURE);
+          settle(false);
           return;
         }
+        setLoadFailure(null);
         setManifest(manifestBody);
         setRequirements(requirementsBody);
         setMandate(parseMandateContent(manifestBody.mandate_json));
         setForbiddenActions(parseForbiddenActions(manifestBody.forbidden_actions_json));
         setMandateBase(mandateBaseOf(manifestBody.mandate_json));
         setForbiddenBase(forbiddenBaseOf(manifestBody.forbidden_actions_json));
+        settle(true);
       } catch {
         // A rejected fetch is a visible, retryable failure, never a blank
         // page and never an empty "no conflicts" state (Law 17).
         if (!cancelled) setLoadFailure(NETWORK_FAILURE);
+        settle(false);
       }
     }
     void load();
@@ -862,7 +887,12 @@ export function MandateEditorAndConflictResolutionUI({
           <Button
             variant="primary"
             data-testid="mandate-load-retry"
-            onClick={() => setLoadNonce((n) => n + 1)}
+            busy={retrying}
+            onClick={() => {
+              retryingRef.current = true;
+              setRetrying(true);
+              setLoadNonce((n) => n + 1);
+            }}
           >
             {t("retry")}
           </Button>
@@ -889,7 +919,7 @@ export function MandateEditorAndConflictResolutionUI({
           data-testid="mandate-fields-section"
           style={{ display: "grid", gap: "var(--space-3)" }}
         >
-          <h2>{t("title")}</h2>
+          <h2 data-testid="mandate-title">{t("title")}</h2>
           {!statusEditable && (
             <div data-testid="mandate-readonly-notice">
               <Banner kind="info" locale={locale}>
