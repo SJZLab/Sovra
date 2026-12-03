@@ -406,7 +406,8 @@ class BridgeHook:
         with self._lock:
             self._model_succeeded += 1
         listener = self.on_model_response
-        if listener is not None and listener(assistant_response_identity(outcome.body)):
+        identity = assistant_response_identity(outcome.body)
+        if listener is not None and identity is not None and listener(identity):
             raise BridgeError(CODE_LOOP_DETECTED, "assistant response")
         return outcome
 
@@ -442,19 +443,35 @@ def _stable(value: object) -> object:
     return value
 
 
-def assistant_response_identity(body: object) -> str:
+def _asks_for_a_call(item: object) -> bool:
+    """Whether one choice's message or one output item asks for a tool call."""
+    if not isinstance(item, Mapping):
+        return False
+    kind = item.get("type")
+    return bool(item.get("tool_calls") or item.get("function_call")) or (
+        type(kind) is str and kind.endswith("_call")
+    )
+
+
+def assistant_response_identity(body: object) -> str | None:
     """FTF-0615: a content-free SHA-256 of what the assistant answered -- each choice's message
     (chat completions) or the output items (responses), without the fields that differ between
-    two identical answers (ids, timestamps, usage)."""
+    two identical answers (ids, timestamps, usage). None for a response that asks for a tool
+    call: a repeated call is judged by the state-aware tool detector (a read repeated after the
+    state changed is no loop), never by the answer's text."""
     answer: object = None
     if isinstance(body, Mapping):
         choices = body.get("choices")
         if isinstance(choices, list):
-            answer = [
-                _stable(c.get("message")) if isinstance(c, Mapping) else _stable(c) for c in choices
-            ]
+            messages = [c.get("message") if isinstance(c, Mapping) else c for c in choices]
+            if any(_asks_for_a_call(m) for m in messages):
+                return None
+            answer = [_stable(m) for m in messages]
         else:
-            answer = _stable(body.get("output"))
+            output = body.get("output")
+            if isinstance(output, list) and any(_asks_for_a_call(i) for i in output):
+                return None
+            answer = _stable(output)
     canonical = json.dumps(answer, sort_keys=True, separators=(",", ":"), default=repr)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

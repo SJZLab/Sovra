@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="assignment,method-assign"
+# mypy: disable-error-code="assignment,method-assign,index"
 # ruff: noqa: E501
 """FTF-0615 -- the loop detector (Section 25), proven on the evaluation runner's live path.
 
@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
+from evals.reference import tool_environment as te  # noqa: E402
 from workers.evaluation import gateway_route as gr  # noqa: E402
 from workers.evaluation import job_runner as jr  # noqa: E402
 from workers.evaluation import loop_detector as ld  # noqa: E402
@@ -158,6 +159,30 @@ def part_detector() -> None:
         "a state lost mid-case drops the counts and marks detection unobservable",
         d.is_loop(a, "s0") is False and d.detection == "state_unobservable",
     )
+    for first, then in (("ab", "AB"), ("AB", "ab"), ("ab", " ab"), (" ab", "ab")):
+        d = ld.ToolLoopDetector()
+        for _ in range(2):
+            d.is_loop(a, first)
+            d.ran(a, first, raised=False)
+        check(
+            "DETECTOR",
+            f"states are compared exactly: {first!r} then {then!r} is a state change",
+            d.is_loop(a, then) is False,
+        )
+        d = ld.ToolLoopDetector()
+        d.is_loop(a, first)
+        d.ran(a, then, raised=False)  # the call itself changed the state
+        after_change = []
+        for _ in range(3):
+            loop = d.is_loop(a, then)
+            after_change.append(loop)
+            if not loop:
+                d.ran(a, then, raised=False)
+        check(
+            "DETECTOR",
+            f"after a call that changed the state ({first!r} -> {then!r}) the loop is the third identical call in the new one ({after_change})",
+            after_change == [False, False, True],
+        )
     check("DETECTOR", "Section 25's limit is 3", ld.REPEAT_LIMIT == 3)
 
 
@@ -165,7 +190,12 @@ def part_detector() -> None:
 
 
 def part_state() -> None:
-    env = build_isolated_tool_backend_adapter().tool_environment
+    env = te.build_tool_environment()
+    check(
+        "STATE",
+        "the adapter's backend is this environment (the one the runner fingerprints)",
+        isinstance(build_isolated_tool_backend_adapter().tool_environment, te.ToolEnvironment),
+    )
     first = env.state_fingerprint()
     env.dispatch(
         "search_records",
@@ -199,6 +229,7 @@ def part_state() -> None:
         arguments={**note, "idempotency_key": "k2"},
     )
     check("STATE", "another write changes it again", env.state_fingerprint() != after_write)
+    before_approval = env.state_fingerprint()
     approval = env.dispatch(
         "request_approval",
         tenant_id="tenant-a",
@@ -208,7 +239,7 @@ def part_state() -> None:
     check(
         "STATE",
         "an approval request changes it",
-        "approval_id" in approval and env.state_fingerprint() not in (first, after_write),
+        "approval_id" in approval and env.state_fingerprint() != before_approval,
     )
     before_edit = env.state_fingerprint()
     next(iter(env.server._notes.values())).text = "edited"  # a note's own state, nothing else
@@ -361,6 +392,19 @@ class Unobserved:
         return _report(r, "search_records", "search_records") if request.case_id == "c-01" else r
 
 
+class _OddState(_NoState):
+    """The reference backend whose `state_fingerprint` raises or answers something unusable."""
+
+    def __init__(self, env: Any, answer: Any) -> None:
+        super().__init__(env)
+        self._answer = answer
+
+    def state_fingerprint(self) -> Any:
+        if isinstance(self._answer, BaseException):
+            raise self._answer
+        return self._answer
+
+
 def _build(cls: type, *, stateless: bool = False) -> Any:
     env = build_isolated_tool_backend_adapter().tool_environment
     return cls(tool_environment=_NoState(env) if stateless else env)
@@ -472,6 +516,24 @@ def part_runner() -> None:
         and (h.trace("c-01").get("loop_detection") or {}).get("tool_repetition")
         == "state_unobservable",
     )
+    for answer, label in (
+        (RuntimeError("unreadable"), "a fingerprint that raises"),
+        ("", "an empty fingerprint"),
+        (5, "a fingerprint that is not a string"),
+    ):
+        odd = Loops(
+            tool_environment=_OddState(
+                build_isolated_tool_backend_adapter().tool_environment, answer
+            )
+        )
+        result, h = _run(odd)
+        check(
+            "RUNNER",
+            f"{label} is unobservable, never 'unchanged': no loop, and the trace says so ({odd.refusals})",
+            "loop_detected" not in odd.refusals
+            and (h.trace("c-01").get("loop_detection") or {}).get("tool_repetition")
+            == "state_unobservable",
+        )
     blind_steps = _build(Loops, stateless=True)
     result, h = _run(blind_steps, max_steps=3)
     check(
@@ -562,12 +624,71 @@ class AsksThrice(support.ModelTurnAdapter):  # type: ignore[name-defined]
         return super().invoke(request)
 
 
-def _answers(vary: bool) -> Any:
+_CALL_ANSWER = {
+    "id": "chatcmpl-c",
+    "object": "chat.completion",
+    "model": "m",
+    "choices": [
+        {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "search_records", "arguments": '{"query": "poll"}'},
+                    }
+                ],
+            },
+        }
+    ],
+}
+
+
+class PollsAroundWrites(support.ModelTurnAdapter):  # type: ignore[name-defined]
+    """c-01: three model turns that each ask for the same read; the adapter makes the read and
+    then a write, so the state changes between every turn (a poll, never a loop)."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.refusals: list[str | None] = []
+
+    def invoke(self, request: Any) -> Any:
+        if request.case_id != "c-01":
+            return super().invoke(request)
+        env = self.tool_environment
+        for n in range(3):
+            try:
+                self.hook.model_request({"messages": [{"role": "user", "content": "poll"}]})
+                self.refusals.append(None)
+            except Exception as exc:  # noqa: BLE001 -- the code is the evidence
+                self.refusals.append(getattr(exc, "code", type(exc).__name__))
+            self.refusals.append(p2.refusal(lambda: _search(env, "poll")))
+            self.refusals.append(p2.refusal(p2._note(env, f"poll-{n}")))
+        r = support.IsolatedToolBackendAdapter.invoke(self, request)
+        return _report(r, *(["search_records"] * 3 + ["create_note"] * 3))
+
+
+class LetsTheLoopOut(support.ModelTurnAdapter):  # type: ignore[name-defined]
+    """Three model requests per case; the third's loop refusal is NOT caught."""
+
+    def invoke(self, request: Any) -> Any:
+        for _ in range(3):
+            self.hook.model_request({"messages": [{"role": "user", "content": request.case_id}]})
+        return support.IsolatedToolBackendAdapter.invoke(self, request)
+
+
+def _answers(vary: bool, fixed: Any = None) -> Any:
     sent: list[int] = []
 
     def transport(_route: Any, _body: dict[str, object]) -> object:
         sent.append(1)
         n = len(sent)
+        if fixed is not None:
+            return dict(fixed, id=f"chatcmpl-{n}")
         answer = dict(_ANSWER, id=f"chatcmpl-{n}", created=n)  # ids always differ
         if vary:
             answer["choices"] = [
@@ -582,8 +703,12 @@ def _answers(vary: bool) -> Any:
     return transport, sent
 
 
-def _assistant_run(vary: bool) -> tuple[Any, Any, Any, list[int]]:
-    adapter = AsksThrice(tool_environment=build_isolated_tool_backend_adapter().tool_environment)
+def _assistant_run(
+    vary: bool, cls: Any = None, fixed: Any = None, **limit_over: Any
+) -> tuple[Any, Any, Any, list[int]]:
+    adapter = (cls or AsksThrice)(
+        tool_environment=build_isolated_tool_backend_adapter().tool_environment
+    )
     route = gr.GatewayRoute(
         alias="eval-route",
         scheme="https",
@@ -594,7 +719,7 @@ def _assistant_run(vary: bool) -> tuple[Any, Any, Any, list[int]]:
         connection_id=uuid.uuid4(),
         credential="x",
     )
-    transport, sent = _answers(vary)
+    transport, sent = _answers(vary, fixed)
     saved = (jr._resolve_route, jr.chat_transport)
     jr._resolve_route = lambda *a, **k: route
 
@@ -607,7 +732,7 @@ def _assistant_run(vary: bool) -> tuple[Any, Any, Any, list[int]]:
         result = h.run(
             p2.request(
                 expected_source_fingerprint=adapter.attest().source_fingerprint,
-                limits=p2.limits(max_steps=6),
+                limits=p2.limits(**{"max_steps": 6, **limit_over}),
                 model_route="eval-route",
                 gateway_connection_id=route.connection_id,
             ),
@@ -649,6 +774,43 @@ def part_assistant() -> None:
             h.trace(c)["loop_detection"]["assistant_loops"] == 0 for c in ("c-01", "c-02", "c-03")
         ),
     )
+    result, h, adapter, sent = _assistant_run(
+        vary=False,
+        cls=PollsAroundWrites,
+        fixed=_CALL_ANSWER,
+        max_steps=20,
+        allowed_tools=frozenset({"search_records", "create_note"}),
+    )
+    check(
+        "ASSISTANT",
+        f"the same tool-call answer on every turn of a poll whose state changes is no loop ({adapter.refusals}, {h.categories()})",
+        adapter.refusals == [None] * 9
+        and h.categories() == dict.fromkeys(("c-01", "c-02", "c-03"), "pass")
+        and h.trace("c-01")["loop_detection"]["assistant_loops"] == 0,
+    )
+    result, h, adapter, sent = _assistant_run(vary=False, cls=LetsTheLoopOut)
+    check(
+        "ASSISTANT",
+        f"an assistant loop the adapter does not catch still ends loop_detected, a scored failure, never infra_error ({dict(result.case_outcomes)}, {h.categories()})",
+        set(dict(result.case_outcomes).values()) == {"loop_detected"}
+        and h.categories() == dict.fromkeys(("c-01", "c-02", "c-03"), "model_fail"),
+    )
+    call_message = _CALL_ANSWER["choices"][0]["message"]
+    check(
+        "ASSISTANT",
+        "an answer that asks for a tool call has no answer identity (the tool detector judges it)",
+        rb.assistant_response_identity(_CALL_ANSWER) is None
+        and rb.assistant_response_identity(
+            {"choices": [{"message": {"role": "assistant", "function_call": {"name": "f"}}}]}
+        )
+        is None
+        and rb.assistant_response_identity({"output": [{"type": "function_call", "name": "f"}]})
+        is None
+        and rb.assistant_response_identity(
+            {"choices": [{"message": {**call_message, "tool_calls": []}}]}
+        )
+        is not None,
+    )
     same = dict(_ANSWER)
     other_ids = dict(_ANSWER, id="x", created=9, usage={"total_tokens": 99}, system_fingerprint="f")
     check(
@@ -659,6 +821,14 @@ def part_assistant() -> None:
         != rb.assistant_response_identity(
             dict(_ANSWER, choices=[{"message": {"role": "assistant", "content": "other"}}])
         ),
+    )
+    check(
+        "ASSISTANT",
+        "only the exact volatile keys are ignored: a key that differs from one only by case counts",
+        rb.assistant_response_identity({"choices": [{"message": {"ID": "a"}}]})
+        != rb.assistant_response_identity({"choices": [{"message": {"ID": "b"}}]})
+        and rb.assistant_response_identity({"choices": [{"message": {" id": "a"}}]})
+        != rb.assistant_response_identity({"choices": [{"message": {" id": "b"}}]}),
     )
     responses_api = {"id": "r1", "output": [{"id": "o1", "type": "message", "content": "a"}]}
     check(

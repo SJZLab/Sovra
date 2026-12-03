@@ -342,12 +342,9 @@ _RUNAWAY_CLASSIFICATION: Final = ErrorClassification.REFUSAL
 def _backend_state(backend: object) -> str | None:
     """The tool backend's content-free state fingerprint, or None when it cannot report one
     (`state_unobservable`: never taken to mean that nothing changed)."""
-    fingerprint = getattr(backend, "state_fingerprint", None)
-    if not callable(fingerprint):
-        return None
     try:
-        state = fingerprint()
-    except Exception:  # noqa: BLE001 -- an unreadable state is unobservable, never "unchanged"
+        state = backend.state_fingerprint()  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 -- none, or unreadable: unobservable, never "unchanged"
         return None
     return state if type(state) is str and state else None
 
@@ -797,6 +794,10 @@ class LimitedRuntimeAdapter:
             return result
         verdict = self._observed_verdict(trace)
         if "error" in box:
+            if verdict is None and trace.assistant_loops:
+                # FTF-0615: the adapter let the assistant-loop refusal propagate -- still the
+                # agent's own loop (a scored failure), never an infrastructure error (Section 69.2)
+                verdict = _LOOP_VERDICT
             if verdict is not None:
                 # the refused call is what ended the case: its limit wins over the exception
                 trace.outcome = verdict.outcome
