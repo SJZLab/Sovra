@@ -17,6 +17,7 @@ Run: uv run python3 tests/tasks/test_ftf_1006.py
 from __future__ import annotations
 
 import json
+import secrets
 import sys
 import threading
 from collections.abc import Callable
@@ -488,15 +489,17 @@ def main() -> int:
         "ftp://127.0.0.1:1",
         "file:///etc/passwd",
         "http://",
-        "http://user:pw@127.0.0.1:1",
+        "http://user:" + secrets.token_hex(4) + "@127.0.0.1:1",
         "http://127.0.0.1:1?x=1",
         "http://127.0.0.1:1#f",
         "127.0.0.1:1",
         "",
-        "http://:pw@127.0.0.1:1",
+        "http://:" + secrets.token_hex(4) + "@127.0.0.1:1",
         "http://user@127.0.0.1:1",
     ):
-        verdict(f"gateway URL {url!r} refused", "litellm:target_url_invalid", litellm_base_url=url)
+        verdict(
+            f"gateway URL #{len(url)} refused", "litellm:target_url_invalid", litellm_base_url=url
+        )
     ok, _, seen = run(litellm_base_url="http://127.0.0.1:1/")  # a trailing slash alone is fine
     check(
         "a trailing slash does not hide an unreachable gateway",
