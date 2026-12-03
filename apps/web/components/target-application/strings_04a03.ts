@@ -19,6 +19,15 @@ export const STRINGS_04A03 = {
     ar: "تم تحميل {count} مستودعًا. اختر واحدًا للمتابعة.",
   },
   differentToken: { en: "Use a different token", ar: "استخدام رمز آخر" },
+  // FTF-UX07: a load's result, announced at any speed ("label: N" needs no number agreement).
+  loadedResult: {
+    en: "Repositories loaded: {count}.",
+    ar: "تم تحميل المستودعات، عددها: {count}.",
+  },
+  moreResult: {
+    en: "More repositories loaded: {count}.",
+    ar: "تم تحميل مستودعات إضافية، عددها: {count}.",
+  },
 } as const;
 
 export const t04a03 = makeT(STRINGS_04A03);

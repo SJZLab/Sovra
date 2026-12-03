@@ -18,6 +18,12 @@ export const STRINGS_04A18 = {
   selectedAt: { en: "at", ar: "في" },
   selectedPrefix: { en: "Selected", ar: "تم اختيار" },
   unknownCandidate: { en: "the chosen candidate", ar: "المرشح المختار" },
+  // FTF-UX07: results announced at any speed ("label: N" needs no number agreement).
+  candidatesResult: {
+    en: "Candidates loaded: {count}.",
+    ar: "تم تحميل المرشحين، عددهم: {count}.",
+  },
+  selectionResult: { en: "Selection recorded.", ar: "تم تسجيل الاختيار." },
 } as const;
 
 export const t04a18 = makeT(STRINGS_04A18);
