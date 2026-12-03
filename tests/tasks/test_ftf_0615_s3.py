@@ -320,6 +320,7 @@ def part_runner() -> None:
             ),
         },
     )
+
     # an unobserved backend's case that was invoked and returned no result reported nothing: no
     # count exists, so steps_used is NULL (never an invented 0); one that returned a result stores
     # its reported count (c-02 above: 1), and one refused before invoke a true 0 (above)
@@ -348,7 +349,9 @@ def part_runner() -> None:
         f"invoked on an unobserved backend with no result: no count exists, steps_used NULL ({no_result})",
         no_result
         == {
-            "raises": Term("adapter_exception", "calls_unobserved", None, "reported_tool_call", None),
+            "raises": Term(
+                "adapter_exception", "calls_unobserved", None, "reported_tool_call", None
+            ),
             "hangs": Term(
                 "case_deadline_exceeded", "calls_unobserved", None, "reported_tool_call", None
             ),
@@ -503,6 +506,12 @@ def part_store() -> None:
         ("a reason with a trailing space", (Term("completed ", "active", 1, "tool_dispatch", 0),)),
         ("an upper-case reason", (Term("COMPLETED", "active", 1, "tool_dispatch", 0),)),
         ("an unknown detection", (Term("completed", "unknown", 1, "tool_dispatch", 0),)),
+        (
+            "a detection with a trailing space",
+            (Term("completed", "active ", 1, "tool_dispatch", 0),),
+        ),
+        ("an upper-case detection", (Term("completed", "ACTIVE", 1, "tool_dispatch", 0),)),
+        ("an upper-case step unit", (Term("completed", "active", 1, "TOOL_DISPATCH", 0),)),
         ("a negative step count", (Term("completed", "active", -1, "tool_dispatch", 0),)),
         ("a negative retry count", (Term("completed", "active", 1, "tool_dispatch", -1),)),
         ("more retries than steps", (Term("completed", "active", 1, "tool_dispatch", 2),)),
@@ -569,7 +578,11 @@ def part_store() -> None:
         ),
         (
             "an invented 0 for a broken contract",
-            (Term("adapter_contract_violation", "calls_unobserved", 0, "reported_tool_call", None),),
+            (
+                Term(
+                    "adapter_contract_violation", "calls_unobserved", 0, "reported_tool_call", None
+                ),
+            ),
         ),
         (
             "a step unit with a trailing space",

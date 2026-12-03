@@ -1009,7 +1009,8 @@ class LimitedRuntimeAdapter:
         if trace is None:
             return None
         detection = self._detection(trace)
-        if detection == TOOL_DETECTION_CALLS_UNOBSERVED:
+        # the runner's own constants: identity, never a string comparison that could be loosened
+        if detection is TOOL_DETECTION_CALLS_UNOBSERVED:
             # the runner sees no call: the adapter's own reported calls (what its step-limit verdict
             # was judged on), labelled as reported; retries are unknown, never a fabricated 0. A
             # case invoked that returned no AdapterInvokeResult (it raised, hung, broke the
@@ -1036,7 +1037,7 @@ class LimitedRuntimeAdapter:
         """Tool loop detection for a case: the run's backend observation, never whether this case
         started; a state that became unreadable during the case makes it state_unobservable."""
         observation = self._backend_observation
-        if observation == TOOL_DETECTION_ACTIVE and trace.loops.unobservable:
+        if observation is TOOL_DETECTION_ACTIVE and trace.loops.unobservable:
             return TOOL_DETECTION_STATE_UNOBSERVABLE
         return observation
 

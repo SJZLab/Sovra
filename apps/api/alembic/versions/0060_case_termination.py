@@ -26,8 +26,8 @@ The database checks:
 - the reason, the detection and the unit are all set or all NULL (a run recorded before this
   migration has none); the step count is set with them, except NULL where no count exists -- a
   `calls_unobserved` / `reported_tool_call` case that was invoked and returned no result (the
-  store, which knows the reason, pins which cases; the database cannot see "invoked"); retries are NULL exactly when the detection is
-  `calls_unobserved` (and on an older row);
+  store, which knows the reason, pins which cases; the database cannot see "invoked"); retries
+  are NULL exactly when the detection is `calls_unobserved` (and on an older row);
 - the reason, the detection and the step unit are in their closed sets;
 - a `reported_tool_call` count only on a `calls_unobserved` row, and a `calls_unobserved` row
   counts `reported_tool_call` or (S4) `model_turn`;

@@ -48,9 +48,10 @@ of truth for why a case ended (loop rate, retry rate, steps per task, FTF-0618):
 a loop, a step-limit end, a policy refusal and the model's own refusal all classify REFUSAL and
 all score `model_fail`, so no rate of "model refusals" may be computed from the category or the
 classification alone. A loop or a step-limit end is only ever a `model_fail` (Section 69.2: a
-runaway is a failed outcome, never cancelled or an infrastructure error). The reason, detection and
-unit are set together or not at all, and steps with them except where no count exists; a run recorded before the migration has none,
-and its result document (and `result_sha256`) is unchanged.
+runaway is a failed outcome, never cancelled or an infrastructure error). The reason, detection
+and unit are set together or not at all, and steps with them except where no count exists; a run
+recorded before the migration has none, and its result document (and `result_sha256`) is
+unchanged.
 
 Case artifacts (FTF-0614-P1, Section 6.19 `raw_output_uri encrypted` / `tool_trace_uri`): a case
 may carry an `ArtifactReference` for its raw model output and for its tool trace -- the `s3://`
@@ -209,15 +210,24 @@ TOOL_LOOP_DETECTION: Final = ("active", "state_unobservable", "calls_unobserved"
 # what one step is (Section 25: one iteration of the runtime loop): a model turn, or, for a
 # model-less case, one real tool call
 STEP_UNITS: Final = ("tool_dispatch", "model_turn", "reported_tool_call")
-_CALLS_UNOBSERVED: Final = "calls_unobserved"
-_REPORTED: Final = "reported_tool_call"
+# each validated value's role is looked up, never re-compared as a string: once a value is in its
+# closed set, a case- or whitespace-tolerant comparison could not differ, so none is written
+_UNOBSERVED: Final = {"active": False, "state_unobservable": False, "calls_unobserved": True}
+_REPORTS: Final = {"tool_dispatch": False, "model_turn": False, "reported_tool_call": True}
+_TURNS: Final = {"tool_dispatch": False, "model_turn": True, "reported_tool_call": False}
+_DISPATCHES: Final = {"tool_dispatch": True, "model_turn": False, "reported_tool_call": False}
 # a runaway is a scored failure, never cancelled or an infrastructure error (Section 69.2)
-_RUNAWAY_REASONS: Final = frozenset({"loop_detected", "max_steps_exceeded"})
+_RUNAWAY: Final = {"loop_detected": True, "max_steps_exceeded": True}
+_MODEL_FAIL: Final = {"model_fail": True}
 _MAX_STEPS_STORED: Final = 1_000_000
 # the reasons of a case that was invoked and returned no AdapterInvokeResult
-_NO_RESULT_REASONS: Final = frozenset(
-    {"adapter_exception", "case_deadline_exceeded", "adapter_contract_violation"}
-)
+_NO_RESULT: Final = {
+    "adapter_exception": True,
+    "case_deadline_exceeded": True,
+    "adapter_contract_violation": True,
+}
+# an assistant loop that raised was invoked with no result too (the runner knows which)
+_MAY_LACK_RESULT: Final = {**_NO_RESULT, "loop_detected": True}
 TERMINATION_COLUMNS: Final = (
     "termination_reason",
     "tool_loop_detection",
@@ -548,28 +558,29 @@ def _termination(termination: object, category: str) -> dict[str, Any]:
         raise _fail("invalid_evaluation_run")
     if unit not in STEP_UNITS:
         raise _fail("invalid_evaluation_run")
-    unobserved = detection == _CALLS_UNOBSERVED
+    unobserved, reports = _UNOBSERVED[detection], _REPORTS[unit]
     # a reported count only where the runner sees no call; there, reported calls or (S4) turns
-    if (unit == _REPORTED) is not unobserved and unit != "model_turn":
+    if reports is not unobserved and not _TURNS[unit]:
         raise _fail("invalid_evaluation_run")
     # retries are unknown exactly when no call is seen: never a fabricated 0
     if (retries is None) is not unobserved:
         raise _fail("invalid_evaluation_run")
+    no_result = _NO_RESULT.get(reason, False)
     if steps is None:
         # no count exists only where the adapter reported nothing because it was invoked and
         # returned no result: on the unobserved backend, for a reason that has no result (an
         # assistant loop that raised is one too); everywhere else the count is known
-        if unit != _REPORTED or (reason not in _NO_RESULT_REASONS and reason != "loop_detected"):
+        if not reports or not _MAY_LACK_RESULT.get(reason, False):
             raise _fail("invalid_evaluation_run")
     elif type(steps) is not int or not 0 <= steps <= _MAX_STEPS_STORED:
         raise _fail("invalid_evaluation_run")
-    elif unit == _REPORTED and reason in _NO_RESULT_REASONS:
+    elif reports and no_result:
         raise _fail("invalid_evaluation_run")  # an invoked case with no result reported no count
     if retries is not None and (type(retries) is not int or not 0 <= retries <= _MAX_STEPS_STORED):
         raise _fail("invalid_evaluation_run")
-    if unit == "tool_dispatch" and retries is not None and steps is not None and retries > steps:
+    if _DISPATCHES[unit] and retries is not None and steps is not None and retries > steps:
         raise _fail("invalid_evaluation_run")  # a retry is a tool dispatch
-    if reason in _RUNAWAY_REASONS and category != "model_fail":
+    if _RUNAWAY.get(reason, False) and not _MODEL_FAIL.get(category, False):
         raise _fail("invalid_evaluation_run")  # a runaway is never cancelled or an infra error
     return dict(zip(TERMINATION_COLUMNS, (reason, detection, steps, unit, retries), strict=True))
 
