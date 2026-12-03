@@ -319,6 +319,12 @@ def inputs_suite() -> None:
         "a file the compile never wrote",
     )
     edited(
+        lambda j: (j / "axolotl" / "Train.jsonl").write_text("{}\n"),
+        "inputs_tampered",
+        "file_the_compile_never_wrote",
+        "a file whose name differs from the compile's only in case",
+    )
+    edited(
         lambda j: (j / "axolotl" / "resume-04.yml").write_text("{}\n"),
         "inputs_tampered",
         "file_the_compile_never_wrote",
@@ -1317,6 +1323,13 @@ def wiring_suite() -> None:
     check(
         "without a database there is no hardware profile reader",
         cli._sql_hardware_profiles({}, uuid.UUID(ORG)) is None,
+    )
+    reader = cli._sql_hardware_profiles(
+        {"SOVRA_DATABASE_URL": "postgresql+psycopg://sovra_app@127.0.0.1:9/none"}, uuid.UUID(ORG)
+    )
+    check(
+        "with a database the reader is the stored-profile reader of this organization",
+        isinstance(reader, tj.SqlHardwareProfiles) and reader._org == uuid.UUID(ORG),
     )
     check(
         "the run handler is registered",
