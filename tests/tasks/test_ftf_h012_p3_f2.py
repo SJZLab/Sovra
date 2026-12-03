@@ -26,7 +26,10 @@ import math
 import os
 import socket
 import socketserver
+import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -34,7 +37,7 @@ import urllib.request
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -123,6 +126,17 @@ class _Drip(socketserver.BaseRequestHandler):
                 self.request.sendall(head)
                 time.sleep(1.0)
                 self.request.sendall(BODY)
+            elif mode == "nolen":
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                time.sleep(0.3)
+                self.request.sendall(BODY)
+            elif mode == "to_drip":
+                port = cast(tuple[str, int], self.server.server_address)[1]
+                self.request.sendall(
+                    b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: http://localhost:"
+                    + str(port).encode()
+                    + b"/hdrip\r\nConnection: close\r\n\r\n"
+                )
             elif mode == "short":
                 self.request.sendall(head + BODY[:100])
             elif mode == "missing":
@@ -313,9 +327,77 @@ def part_n() -> None:
         seen_timeouts == [0.7],
     )
 
-    # A watchdog that fires as the answer arrives (before it is cancelled) still makes the
-    # call a deadline failure, never a success.
-    class _FiresOnCancel:
+    # A deadline that ran out during a slow name lookup (no socket yet for the watchdog to
+    # shut) is honoured as soon as the socket exists (pre-review r1 PLAIN-DEADLINE-BEFORE-SOCKET).
+    real_gai = socket.getaddrinfo
+
+    def slow_gai(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.8)
+        return real_gai(*args, **kwargs)
+
+    socket.getaddrinfo = slow_gai
+    try:
+        got, took = timed(partial(opener, None, "hdrip", deadline=0.5))
+    finally:
+        socket.getaddrinfo = real_gai
+    check(
+        cid,
+        f"a deadline spent during a slow lookup ends the call once the socket exists "
+        f"({type(got).__name__}, {took:.2f} s)",
+        isinstance(got, urllib.error.URLError)
+        and isinstance(got.reason, TimeoutError)
+        and took < 2.0,
+    )
+    # A redirect to another host that then drips is cut at the same deadline.
+    got, took = timed(partial(opener, None, "to_drip", deadline=0.7))
+    check(
+        cid,
+        f"a redirect to a dripping host is cut at the deadline ({type(got).__name__}, "
+        f"{took:.2f} s)",
+        isinstance(got, urllib.error.URLError)
+        and isinstance(got.reason, TimeoutError)
+        and took < 2.0,
+    )
+    # The watchdog and the caller race under one lock (FTF-H012-P3-F2 pre-review r1, finding
+    # PLAIN-LATE-EXPIRY-TRUNCATION). A fire that lands between the answer and the caller's
+    # finish is a deadline failure; a callback still in flight after the finish does nothing,
+    # so a body with no Content-Length is never cut short and passed off as complete.
+    captured: list[Callable[[], None]] = []
+
+    class _Captured:
+        def __init__(self, _interval: float, fire: Callable[[], None]) -> None:
+            captured.append(fire)
+            self.daemon = False
+
+        def start(self) -> None:
+            pass
+
+        def cancel(self) -> None:
+            pass
+
+    real_timer = pb.threading.Timer
+    real_open = urllib.request.OpenerDirector.open
+
+    def open_then_fire(self: Any, *args: Any, **kwargs: Any) -> Any:
+        answer = real_open(self, *args, **kwargs)
+        captured[-1]()
+        return answer
+
+    pb.threading.Timer = _Captured  # type: ignore[assignment,misc]
+    urllib.request.OpenerDirector.open = open_then_fire  # type: ignore[method-assign]
+    try:
+        raced = outcome(lambda: opener(None, "fast"))
+    finally:
+        pb.threading.Timer = real_timer  # type: ignore[misc]
+        urllib.request.OpenerDirector.open = real_open  # type: ignore[method-assign]
+    check(
+        cid,
+        f"a watchdog that fired before the caller finished the header phase is a deadline "
+        f"failure ({type(raced).__name__})",
+        isinstance(raced, urllib.error.URLError) and isinstance(raced.reason, TimeoutError),
+    )
+
+    class _InFlight:
         def __init__(self, _interval: float, fire: Callable[[], None]) -> None:
             self._fire = fire
             self.daemon = False
@@ -324,19 +406,23 @@ def part_n() -> None:
             pass
 
         def cancel(self) -> None:
-            self._fire()
+            # The callback already passed Timer's own check: it runs after cancel() returns.
+            def late() -> None:
+                time.sleep(0.1)
+                self._fire()
 
-    real_timer = pb.threading.Timer
-    pb.threading.Timer = _FiresOnCancel  # type: ignore[assignment,misc]
+            threading.Thread(target=late, daemon=True).start()
+
+    pb.threading.Timer = _InFlight  # type: ignore[assignment,misc]
     try:
-        raced = outcome(lambda: opener(None, "fast"))
+        late_body = outcome(lambda: drain(opener(None, "nolen")))
     finally:
         pb.threading.Timer = real_timer  # type: ignore[misc]
     check(
         cid,
-        f"a watchdog that fired as the answer arrived is a deadline failure "
-        f"({type(raced).__name__})",
-        isinstance(raced, urllib.error.URLError) and isinstance(raced.reason, TimeoutError),
+        f"a watchdog callback still in flight after the header phase finished cuts nothing "
+        f"({len(late_body) if isinstance(late_body, bytes) else late_body!r})",
+        late_body == BODY,
     )
 
     # A read broken after the watchdog fired is a TimeoutError; before it, the read's own error.
@@ -383,6 +469,90 @@ def part_n() -> None:
     )
 
 
+# -- H: HTTPS ------------------------------------------------------------------------------------
+
+
+def part_h() -> None:
+    cid = "FTF-H012-P3-F2 H"
+    with tempfile.TemporaryDirectory() as tmp:
+        cert, key = Path(tmp) / "c.pem", Path(tmp) / "k.pem"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,digitalSignature,keyCertSign",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(cert), str(key))
+
+        class _TLS(_Server):
+            def get_request(self) -> Any:
+                sock, address = super().get_request()
+                return context.wrap_socket(sock, server_side=True), address
+
+        server = _TLS(("127.0.0.1", 0), _Drip)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"https://127.0.0.1:{server.server_address[1]}"
+
+        def tls(path: str, **kwargs: Any) -> Any:
+            return pb.urlopen_in_boundary(
+                urllib.request.Request(f"{base}/{path}"),
+                boundary=None,
+                surface="source",
+                timeout=5.0,
+                **kwargs,
+            )
+
+        saved = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = str(cert)
+        try:
+            got, took = timed(partial(tls, "hdrip", deadline=0.5))
+            whole = outcome(lambda: drain(tls("fast")))
+        finally:
+            if saved is None:
+                os.environ.pop("SSL_CERT_FILE", None)
+            else:
+                os.environ["SSL_CERT_FILE"] = saved
+        check(
+            cid,
+            f"HTTPS: a header drip is cut at the deadline ({type(got).__name__}, {took:.2f} s)",
+            isinstance(got, urllib.error.URLError)
+            and isinstance(got.reason, TimeoutError)
+            and took < 2.0,
+        )
+        size = len(whole) if isinstance(whole, bytes) else whole
+        check(cid, f"HTTPS: a whole body over a trusted certificate ({size!r})", whole == BODY)
+        untrusted = outcome(lambda: tls("fast"))
+        check(
+            cid,
+            f"HTTPS: a certificate the default trust store does not know is refused "
+            f"({type(untrusted).__name__}: {getattr(untrusted, 'reason', untrusted)!r:.80})",
+            isinstance(untrusted, urllib.error.URLError)
+            and isinstance(untrusted.reason, ssl.SSLCertVerificationError),
+        )
+        server.shutdown()
+
+
 # -- C: the callers -------------------------------------------------------------------------------
 
 PLAIN_CALLERS = (
@@ -426,6 +596,7 @@ def part_c() -> None:
 def main() -> int:
     part_a()
     part_n()
+    part_h()
     part_c()
     if FAILURES:
         print(f"FTF-H012-P3-F2: {len(FAILURES)} failure(s)")

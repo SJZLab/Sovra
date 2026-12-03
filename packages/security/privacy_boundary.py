@@ -1473,6 +1473,15 @@ class BoundaryURLResponse(AbstractContextManager["BoundaryURLResponse"]):
 _MAX_ERROR_BODY_BYTES = 64 * 1024
 
 
+def _refuse_if_plain_deadline_fired(conn: HTTPConnection) -> None:
+    """A deadline that ran out while there was no socket yet (a slow name lookup) is honoured
+    as soon as the socket exists: the connection is closed and the call fails."""
+    fired = getattr(conn, "_sovra_fired", None)
+    if fired is not None and fired.is_set():
+        conn.close()
+        raise OSError("call deadline exceeded before the connection was established")
+
+
 class _KeptHTTPConnection(HTTPConnection):
     """An HTTP connection that keeps its socket after the response takes it over, so a
     watchdog can still shut it down (FTF-H012-P3-F2)."""
@@ -1480,6 +1489,7 @@ class _KeptHTTPConnection(HTTPConnection):
     def connect(self) -> None:
         super().connect()
         _keep_socket(self)
+        _refuse_if_plain_deadline_fired(self)
 
 
 class _KeptHTTPSConnection(HTTPSConnection):
@@ -1488,6 +1498,7 @@ class _KeptHTTPSConnection(HTTPSConnection):
     def connect(self) -> None:
         super().connect()
         _keep_socket(self)
+        _refuse_if_plain_deadline_fired(self)
 
 
 def _plain_deadline_error() -> urllib.error.URLError:
@@ -1552,10 +1563,12 @@ def _plain_urlopen(
     if type(body_budget) is not BodyBudget:
         raise InvalidBoundaryRequestError("body_budget must be a BodyBudget")
     opened: list[HTTPConnection] = []
+    fired = threading.Event()
 
     def kept(cls: type[HTTPConnection]) -> Any:
         def make(host: str, **kwargs: Any) -> HTTPConnection:
             conn = cls(host, **kwargs)
+            conn._sovra_fired = fired  # type: ignore[attr-defined]
             opened.append(conn)
             return conn
 
@@ -1573,11 +1586,23 @@ def _plain_urlopen(
         for conn in list(opened):
             _abort_connection(conn)
 
-    fired = threading.Event()
+    # The watchdog and the caller decide under one lock: either the watchdog fires (and
+    # aborts) before the caller finishes the header phase, or it never fires at all.
+    lock = threading.Lock()
+    finished = [False]
 
     def expire() -> None:
-        fired.set()
-        abort_all()
+        with lock:
+            if finished[0]:
+                return
+            fired.set()
+            abort_all()
+
+    def finish() -> bool:
+        with lock:
+            finished[0] = True
+        watchdog.cancel()
+        return fired.is_set()
 
     watchdog = threading.Timer(deadline, expire)
     watchdog.daemon = True
@@ -1586,12 +1611,10 @@ def _plain_urlopen(
     try:
         response = opener.open(request, timeout=min(timeout, deadline))
     except BaseException:
-        watchdog.cancel()
-        if fired.is_set():
+        if finish():
             raise _plain_deadline_error() from None
         raise
-    watchdog.cancel()
-    if fired.is_set():
+    if finish():
         response.close()
         raise _plain_deadline_error()
     # The body's reads wait up to the caller's own `timeout` again, not the header remainder.
