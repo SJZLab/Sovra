@@ -11554,16 +11554,26 @@ FTF-1005:
   proving_symbol: ServingHealthChecks
   proving_test: tests/tasks/test_ftf_1005.py
 FTF-1006:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Tool-call compatibility validation
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0707, FTF-1001, FTF-1004,
-    FTF-1005
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0707, FTF-1001, FTF-1004,
+    FTF-1005. workers/deploy/adapters/vllm_adapter/tool_call_compatibility_validation.py:
+    ToolCallCompatibility sends one bounded synthetic request that advertises a fixed tool and forces
+    it, to the engine and to the LiteLLM alias, and judges only the structured tool_calls (text JSON or
+    markup in content, a truncated call, a wrong name, arguments that are not a schema-exact JSON
+    string carrying the per-check nonce, and an unconsumed tool result all fail); capable only when both
+    targets pass; the alias is not bound to the engine here (FTF-1008 binds it) and the second turn
+    proves the template renders a tool result, not comprehension. UNWIRED, disclosed: the ModelVersion capability record (FTF-1001) and the staging
+    deployment (FTF-1008) do not call it yet, so there is no proving_symbol. Real parser and template
+    output on a GPU is proven against a simulated engine and owed on real hardware (gpu-owed row in the
+    PR description).
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/tasks/test_ftf_1006.py
 FTF-1007:
   certification_state: NONE
   criticality: MUST
