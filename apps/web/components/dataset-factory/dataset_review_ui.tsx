@@ -349,6 +349,9 @@ function ReviewInner({
   };
 
   const [scan, setScan] = useState<Loaded<QueueScan>>({ state: "loading" });
+  // FTF-UX07: a queue reload from its own error keeps that error and a busy Reload on screen until
+  // it settles (the loading view used to replace them, dropping keyboard focus to <body>).
+  const [queueRetrying, setQueueRetrying] = useState(false);
   const [items, setItems] = useState<Loaded<Items> | null>(null);
   // A refresh keeps the shown list mounted (aria-busy) so keyboard focus is never dropped.
   const [itemsBusy, setItemsBusy] = useState(false);
@@ -445,9 +448,10 @@ function ReviewInner({
     else setItems(null);
   };
 
-  const loadQueue = useCallback(async (from: QueueScan | null, focus = false) => {
+  const loadQueue = useCallback(async (from: QueueScan | null, focus = false, inPlace = false) => {
     const latest = guard("queue");
-    setScan({ state: "loading" });
+    if (inPlace) setQueueRetrying(true);
+    else setScan({ state: "loading" });
     setItems(null);
     try {
       let checked = from?.checked ?? 0;
@@ -462,11 +466,13 @@ function ReviewInner({
         if (next === null) break;
       }
       if (!latest()) return;
+      setQueueRetrying(false);
       setScan({ state: "ok", value: { queue, checked, next: queue ? null : next } });
       afterQueue(queue);
       if (focus) setFocusTo(`${uid}-queue`);
     } catch (caught) {
       if (!latest()) return;
+      setQueueRetrying(false);
       setScan(failure(caught));
       if (focus) setFocusTo(`${uid}-queue`);
     }
@@ -672,6 +678,7 @@ function ReviewInner({
     testId: string,
     retry: () => void,
     action: Action = "reload",
+    busy = false,
   ) => {
     const text = r.code ? reviewError(r.code, locale) : null;
     const reason = text?.reason ?? (r.code ? tr("unexpectedAnswer") : `HTTP ${r.status}`);
@@ -702,7 +709,7 @@ function ReviewInner({
         ) : r.code ? (
           refLine(`${testId}-next`, "unexpectedNext", r.code)
         ) : null}
-        <Button data-testid={`${testId}-reload`} onClick={retry}>
+        <Button data-testid={`${testId}-reload`} busy={busy} onClick={retry}>
           {tr(action)}
         </Button>
       </div>
@@ -713,10 +720,11 @@ function ReviewInner({
     testId: string,
     retry: () => void,
     action: Action = "reload",
+    busy = false,
   ) => (
     <div data-testid={testId} data-kind="error">
       <AlertMessage error={error} locale={locale} />
-      <Button data-testid={`${testId}-reload`} onClick={retry}>
+      <Button data-testid={`${testId}-reload`} busy={busy} onClick={retry}>
         {tr(action)}
       </Button>
     </div>
@@ -749,10 +757,18 @@ function ReviewInner({
         scan.refusal,
         "failedQueue",
         "queue-refused",
-        () => void loadQueue(null, true),
+        () => void loadQueue(null, true, true),
+        "reload",
+        queueRetrying,
       );
     if (scan.state === "error")
-      return errorBlock(scan.error, "queue-error", () => void loadQueue(null, true));
+      return errorBlock(
+        scan.error,
+        "queue-error",
+        () => void loadQueue(null, true, true),
+        "reload",
+        queueRetrying,
+      );
     const s = scan.value;
     if (s.queue === null) {
       if (s.next !== null)
@@ -776,7 +792,7 @@ function ReviewInner({
               <Button
                 variant="primary"
                 data-testid="queue-create"
-                disabled={createState.kind === "pending"}
+                busy={createState.kind === "pending"}
                 onClick={() => void createQueue()}
               >
                 {tr("queueAction")}
@@ -803,7 +819,7 @@ function ReviewInner({
             <Button
               variant="primary"
               data-testid="queue-finish"
-              disabled={createState.kind === "pending"}
+              busy={createState.kind === "pending"}
               onClick={() => void createQueue()}
             >
               {tr("finishBuilding")}
@@ -1098,14 +1114,16 @@ function ReviewInner({
         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
           <Button
             data-testid="admin-reconcile"
-            disabled={pending}
+            busy={pending && adminOutcome.action === "reconcile"}
+            disabled={pending && adminOutcome.action !== "reconcile"}
             onClick={() => void runAdmin("reconcile", queue)}
           >
             {tr("reconcile")}
           </Button>
           <Button
             data-testid="admin-sync"
-            disabled={pending}
+            busy={pending && adminOutcome.action === "sync"}
+            disabled={pending && adminOutcome.action !== "sync"}
             onClick={(e) => {
               // Sync removes reviewers and revokes their access: confirm first (P4-F6).
               setSyncOpener(e.currentTarget);
