@@ -1138,7 +1138,12 @@ def listeners_close_promptly() -> None:
 
     with mock.patch.object(socketserver.BaseServer, "serve_forever", recording):
         front, _events, _port = standalone(p2.free_port())
-        front.close()
+        started = p2.eventually(lambda: any(kind == "_Server" for kind, _ in polls), timeout=2.0)
+        check("the front's listener loop started", started)
+        if started:
+            front.close()
+        else:  # shutdown() would wait for a loop that never ran: release the socket only
+            front._server.server_close()
         with world() as (fx, gate, factory):
             case = p2.Case(fx, gate, factory)
             health = case.controller._serve_health()
