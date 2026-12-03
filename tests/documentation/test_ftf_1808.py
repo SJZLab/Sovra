@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501
 """
 FTF-1808 -- GPU capacity runbook.
 
@@ -31,6 +32,17 @@ Checks on the page (each one shown able to fail on a mutated copy, section F):
      sentence about a stand-in (fake, simulated, CPU, placeholder ...), a smaller job (reduce,
      lower, halve, drop ...) or a way around a refusal (override, bypass, proceed ...) must be one
      of the sentences this proof has reviewed -- a new or reworded one turns it red.
+  7. Flags (FTF-1808-F1): every `--flag` quoted in the prose is a flag of the command it is
+     attached to on the real parser -- the command in the same backtick span, else a command
+     quoted in the same paragraph, list item or table row.
+  8. Sweeper (FTF-1808-F1): every `sweeper <word>` the page quotes is a reason the real health
+     check prints (`liveness_reason`); the GPU-check states the page lists are exactly the states
+     the real `_gpu_check` returns; the sentences on health (an unattributed process leaves the
+     service healthy), the compact-placement limit and the operator's move are pinned; a table row
+     for each unhealthy reason ends in unhealthy.
+  9. Claims (FTF-1808-F1): no sentence says something is proven, tested or verified on real
+     hardware, a GPU or a cloud unless it cites docs/certifications/gpu-owed.md, and no sentence
+     promises that something happens immediately.
 
 Driven against the real code (section D; the codes observed must be the page's own):
   - no GPU: `python -m workers.training compute-inventory` on a host whose PATH has no
@@ -45,7 +57,13 @@ Driven against the real code (section D; the codes observed must be the page's o
   - inputs changed: an `expected_inputs_sha256` that no longer matches -> `estimate_inputs_changed`
     in the top-level verdict; no hardware profile -> BLOCKED `hardware_profile_unavailable`;
   - quota: the real FTF-0805 admission controls on a namespace without a ResourceQuota ->
-    `resource_quota_missing`.
+    `resource_quota_missing`;
+  - exit codes (FTF-1808-F1): the CLI's constants are the page's `0`, `2` and `3`, a usage error
+    exits `2` and a blocked answer `3`;
+  - sweeper health (FTF-1808-F1): the real `LocalSweepResult.health` and `liveness_reason`: an
+    unresolved orphan -> ATTENTION / `attention`; an unattributed process alone -> SWEPT /
+    `healthy`; no organization -> BLOCKED / `blocked`; an old pass -> `stale`; a garbled file ->
+    `unreadable`; and the real `_gpu_check` produces each GPU-check state the page lists.
 
 D1 runs the real CLI on a Linux host (CI): its host probe precedes the GPU probe, so on WSL2 or
 macOS it answers the host code instead and D1 is red there, by design (no qualified host).
@@ -94,7 +112,10 @@ CID = "FTF-1808"
 # workers/training/nvidia_environment_validation.py, apps/api/app/training/training_estimate.py,
 # apps/api/app/training/training_estimate_routes.py, apps/api/app/budget/budget_policy_routes.py,
 # tests/tasks/test_ftf_0703.py, tests/tasks/test_ftf_0804.py, tests/tasks/test_ftf_0103a.py,
-# tests/tasks/test_ftf_0805.py, workers/training/provisioning_security_policies.py.
+# tests/tasks/test_ftf_0805.py, workers/training/provisioning_security_policies.py,
+# workers/training/orphan_resource_sweeper.py (FTF-1808-F1: sweeper health and GPU-check states),
+# infra/internal/compose.yaml and infra/internal/factory/sweeper_health.py (the compact placement's
+# sweeper: no GPU, no host process view).
 FIXTURE_TESTS = (
     "tests/tasks/test_ftf_0703.py",
     "tests/tasks/test_ftf_0804.py",
@@ -127,6 +148,7 @@ PLACEHOLDERS = {
     "<JSON_ARRAY>": '["true"]',
     "<PROVIDER>": "local_nvidia",
     "<RECORD_KEY>": "a/b/c",
+    "<FACTS_JSON>": "/run/sovra/cost-facts.json",
 }
 TERMINALS = {
     "BLOCKED",
@@ -149,6 +171,7 @@ REQUIRED_BRANCHES = {
     "cost_blocked",
     "cost_pending",
     "cleanup_unverified",
+    "local_cleanup_blocked",
 }
 NEGATIVE_ACCEPTANCE = (
     "Insufficient GPU is an external blocker",
@@ -166,7 +189,64 @@ FAIL_CLOSED = (
     "It is SETTLED only when no pending reason remains",
     "A cleanup that cannot be verified stays RECONCILIATION_REQUIRED with its pending charge open.",
     "never close it by hand.",
+    # FTF-1808-F1: the page claims no managed cloud, the exit codes, the never-beaten lease's
+    # window, the compact placement's limit and the operator's move there, and sweeper health.
+    "No cloud-provider quota exists in Release 1, because no managed-cloud provider is built.",
+    "Every command on this page exits `0` when its answer is not a refusal (an available"
+    " inventory, a lease, a PENDING or SETTLED cost, a CLEARED cleanup), `2` on a usage error, and"
+    " `3` when its answer is BLOCKED, REFUSED or RECONCILIATION_REQUIRED.",
+    "Until then the cleanup stays RECONCILIATION_REQUIRED: wait out the window, then run"
+    " `device-lease reconcile`.",
+    "In the shipped compact placement the sweeper has no `nvidia-smi` and no view of the host's"
+    " processes, so every local cleanup it starts is blocked (`gpu_probe_unreadable`): the lease is"
+    " held, its record stays RECONCILIATION_REQUIRED and the service reads `sweeper attention`.",
+    "The operator's move is on the GPU host: read the lease's `holder_ref` and `fencing_epoch` with"
+    " `device-lease status`, then run `device-lease terminate-verified` or `device-lease reconcile`"
+    " there with `--holder-ref` and `--fencing-epoch`.",
+    "its health check prints `sweeper attention` for unresolved work and `sweeper blocked` for a"
+    " sweeper that cannot work.",
+    "A compute process on a device no swept lease holds is alerted but leaves the service healthy.",
+    # FTF-1808-F1 round 2: what the sweeper does and does not release, the window's definition, and
+    # every operator move of the new rows (each fail-open rewrite turns this proof red).
+    "Each pass claims never-beaten leases and re-drives the open local records of the organizations"
+    " it is configured with",
+    "through the same verified path, which releases a lease only once this host's `nvidia-smi` shows"
+    " its device free.",
+    "That holds until the FTF-R008-P2 worker placement exists.",
+    "A local cleanup of a never-beaten lease with no recorded trainer is refused (`lease_not_expired`)"
+    " until the lease is past its first-beat window plus one heartbeat interval of grace, on the"
+    " database's clock.",
+    "The window is the lease's own `first_beat_seconds`, fixed when it was acquired from the acquiring"
+    " worker's `SOVRA_HEARTBEAT_EXPIRY_SECONDS`; the grace is the server's"
+    " `SOVRA_HEARTBEAT_INTERVAL_SECONDS`; both are counted from the `acquired_at` that `device-lease"
+    " status` reads.",
+    "A local cleanup cannot verify the device free | `device-lease terminate-verified` / `device-lease"
+    " reconcile` | RECONCILIATION_REQUIRED (`termination_blocked`: `lease_not_expired`,"
+    " `gpu_probe_unreadable`, `device_still_in_use`) | Wait out the lease's first-beat window, or run"
+    " the cleanup on the GPU host where `nvidia-smi` lists the device; then `device-lease reconcile` |",
+    "The sweeper reads `sweeper attention` | the sweeper's health check and pass line | unhealthy"
+    " (`health` ATTENTION) | Find the open record in the pass line's `terminations` and reconcile it"
+    " on the GPU host with `device-lease reconcile` |",
+    "The sweeper reads `sweeper blocked` | the sweeper's health check and its `sweeper_alert` events |"
+    " unhealthy (`health` BLOCKED) | Fix the configuration, the store or the probe the alert names;"
+    " the pass stays BLOCKED until then |",
+    "The sweeper reads `sweeper stale` or `sweeper unreadable` | the sweeper's health check |"
+    " unhealthy | The process is frozen or has written no pass; the restart policy restarts a sweeper"
+    " that exited, not a frozen one: restart the service |",
 )
+# FTF-1808-F1: a sentence that says something is proven on real hardware or a cloud must cite the
+# owed list; a sentence that promises something happens at once is never true of this product.
+HARDWARE_CLAIM = re.compile(
+    r"\b(?:proven|tested|verified|validated|qualified|certified)\b(?:(?!\.\s).)*?"
+    r"\b(?:on|against|with|in)\b(?:(?!\.\s).)*?"
+    r"\b(?:hardware|nvidia|gpus?|a100|h100|l4|eks|gke|aks|aws|azure|gcp|cloud|clusters?)\b",
+    re.I,
+)
+OWED = "docs/certifications/gpu-owed.md"
+AT_ONCE = re.compile(r"\b(?:immediate\w*|instant\w*|at once|right away|straight away)\b", re.I)
+# The sweeper's unhealthy reasons and the decision-table rows the page must hold for them.
+SWEEPER_WORD = re.compile(r"`sweeper ([a-z_]+)`")
+GPU_CHECK_SENTENCE = "Each pass line reports `gpu_processes.check`:"
 # Words that can only appear in a sentence this proof has reviewed: a fake or simulated stand-in,
 # a smaller job, or a way around a refusal. Every page sentence holding one must be in
 # REVIEWED_SENTENCES (whitespace-normalised); any new or reworded one turns this proof red.
@@ -409,6 +489,142 @@ def check_page(text: str) -> list[str]:
     found += _branches(steps, branches, prose)
     found += _numbers(prose)
     found += _negative(prose)
+    found += _flags(prose)
+    found += _sweeper(prose)
+    found += _claims(prose)
+    return found
+
+
+# A paragraph, list item or table row: the unit a quoted flag belongs to.
+PARAGRAPH = re.compile(r"\n\s*\n|\n(?=- )|\n(?=\|)")
+SPAN = re.compile(r"`([^`]+)`")
+
+
+def _subparser(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser | None:
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction) and name in action.choices:
+            return cast(argparse.ArgumentParser, action.choices[name])
+    return None
+
+
+def command_flags(words: list[str]) -> tuple[str, set[str]] | None:
+    """The longest real command at the start of `words` and its flags (None: not a command)."""
+    parser: argparse.ArgumentParser = worker._parser()
+    name: list[str] = []
+    for word in words:
+        sub = _subparser(parser, word) if not word.startswith("-") else None
+        if sub is None:
+            break
+        parser, name = sub, [*name, word]
+    if not name:
+        return None
+    flags = {o for a in parser._actions for o in a.option_strings if o.startswith("--")}
+    return " ".join(name), flags
+
+
+def _flags(prose: str) -> list[str]:
+    found: list[str] = []
+    for paragraph in PARAGRAPH.split(prose):
+        commands: list[tuple[str, set[str]]] = []
+        loose: list[str] = []
+        for span in SPAN.findall(paragraph):
+            words = span.split()
+            if words[:3] == ["python", "-m", "workers.training"]:
+                words = words[3:]
+            if not words:
+                continue
+            command = command_flags(words)
+            if command is not None:
+                commands.append(command)
+                for flag in (w for w in words if w.startswith("--")):
+                    if flag not in command[1]:
+                        found.append(f"`{flag}` is not a flag of `{command[0]}`")
+            elif len(words) == 1 and words[0].startswith("--"):
+                loose.append(words[0])
+        for flag in loose:
+            if not any(flag in flags for _name, flags in commands):
+                named = [name for name, _flags in commands] or "no command"
+                found.append(f"`{flag}` is a flag of none of the paragraph's commands ({named})")
+    return found
+
+
+def gpu_check_states() -> set[str]:
+    """Every state the real `_gpu_check` returns, by driving it (and the result's default)."""
+    import asyncio
+
+    from workers.training import orphan_resource_sweeper as sw
+
+    async def no_alert(*_a: object) -> None:
+        return None
+
+    def absent() -> frozenset[str]:
+        raise sw.GpuProcessesAbsent()
+
+    def unreadable() -> frozenset[str]:
+        raise RuntimeError("unreadable")
+
+    def store_down(_org: str) -> frozenset[str]:
+        raise RuntimeError("down")
+
+    gpu = "GPU-00000000-0000-4000-8000-000000000000"
+    states = {
+        asyncio.run(sw._gpu_check(("o",), devices, leases, no_alert))[0]
+        for devices, leases in (
+            (absent, lambda _o: frozenset()),
+            (unreadable, lambda _o: frozenset()),
+            (lambda: frozenset({gpu}), store_down),
+            (lambda: frozenset({gpu}), lambda _o: frozenset({gpu})),
+        )
+    }
+    states.add(sw.LocalSweepResult(organizations=(), alerts=(), alerts_undelivered=0).gpu_check)
+    return states
+
+
+def _sweeper(prose: str) -> list[str]:
+    from workers.training import orphan_resource_sweeper as sw
+
+    found: list[str] = []
+    reasons = set(sw.LIVENESS_REASONS)
+    for word in SWEEPER_WORD.findall(prose):
+        if word not in reasons:
+            found.append(
+                f"`sweeper {word}` is not a reason the health check prints {sorted(reasons)}"
+            )
+    flat = " ".join(prose.split())
+    start = flat.find(GPU_CHECK_SENTENCE)
+    if start < 0:
+        found.append("the GPU-check states sentence is missing")
+    else:
+        sentence = flat[start : flat.find(". ", start) + 1]
+        listed = set(re.findall(r"`([^`]+)`", sentence[len(GPU_CHECK_SENTENCE) :]))
+        real = gpu_check_states()
+        if listed != real:
+            found.append(
+                f"the GPU-check states listed {sorted(listed)} are not the real {sorted(real)}"
+            )
+    table = prose[prose.find("## 4. Decision branches") :]
+    for reason in sorted(reasons - {"healthy"}):
+        rows = [
+            [c.strip() for c in line.strip().strip("|").split("|")]
+            for line in table.splitlines()
+            if f"`sweeper {reason}`" in line
+        ]
+        if not rows:
+            found.append(f"no decision-table row for `sweeper {reason}`")
+        for cells in rows:
+            if len(cells) < 4 or "unhealthy" not in cells[2]:
+                found.append(f"the `sweeper {reason}` row does not end in unhealthy: {cells}")
+    return found
+
+
+def _claims(prose: str) -> list[str]:
+    found: list[str] = []
+    for text in sentences(prose):
+        words = SPAN.sub(" ", text)  # a command such as `terminate-verified` is not a claim
+        if HARDWARE_CLAIM.search(words) and OWED not in text:
+            found.append(f"a hardware or cloud claim that cites no owed evidence: {text!r}")
+        if AT_ONCE.search(words):
+            found.append(f"a promise that something happens at once: {text!r}")
     return found
 
 
@@ -604,8 +820,10 @@ def section_p(text: str) -> None:
             "local_cleanup",
             "byoc_cleanup",
             "reconcile",
+            "local_reconcile",
+            "actual_cost_record",
         }
-        and len(clis) >= 10
+        and len(clis) >= 12
         and len(routes) == 2,
     )
     check(
@@ -626,6 +844,109 @@ def section_d(text: str) -> None:
     _drive_byoc_no_capacity(spec)
     _drive_paid_start(spec)
     _drive_quota_missing(spec)
+    _drive_exit_codes(text)
+    _drive_sweeper_health(text)
+    _drive_compact_placement()
+
+
+def _drive_compact_placement() -> None:
+    """What the page says of the shipped compact placement's sweeper is what the shipped compose
+    file gives it: no GPU, no device, no host process namespace, the health check the page names,
+    a restart policy that restarts an exited container only."""
+    compose = yaml.safe_load((ROOT / "infra" / "internal" / "compose.yaml").read_text())
+    sweeper = compose["services"]["orphan-sweeper"]
+    gpu_keys = {"devices", "device_requests", "gpus", "runtime", "pid", "privileged", "cap_add"}
+    reserved = str(sweeper.get("deploy", {}))
+    check(
+        "D-C1",
+        f"the shipped sweeper has no GPU, device or host process view ({sorted(set(sweeper))})",
+        not gpu_keys & set(sweeper) and "nvidia" not in reserved and "gpu" not in reserved.lower(),
+    )
+    check(
+        "D-C2",
+        "its health check is the sweeper_health script, and it restarts only when it exits",
+        "infra/internal/factory/sweeper_health.py" in " ".join(sweeper["healthcheck"]["test"])
+        and sweeper.get("restart") == "unless-stopped",
+    )
+
+
+def _drive_exit_codes(text: str) -> None:
+    """The page's `0`, `2` and `3` are the CLI's own: its constants, a real usage error, and the
+    real blocked answer (D1 drives `compute-inventory` to `3`)."""
+    flat = " ".join(prose_of(text).split())
+    check(
+        "D-X1",
+        "the exit-code sentence names the CLI's own success, usage and blocked codes",
+        (worker.EXIT_SUPPORTED, worker.EXIT_USAGE, worker.EXIT_BLOCKED) == (0, 2, 3)
+        and "exits `0` when" in flat
+        and "`2` on a usage error" in flat
+        and "`3` when its answer is BLOCKED, REFUSED or RECONCILIATION_REQUIRED" in flat,
+    )
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        usage = worker.main(
+            ["device-lease", "sweep", "--organization-id", PLACEHOLDERS["<ORG>"], "--every", "0"],
+            env={},
+        )
+    check("D-X2", f"a usage error exits `2` (got {usage})", usage == worker.EXIT_USAGE)
+
+
+def _drive_sweeper_health(text: str) -> None:
+    """What the page says of sweeper health is what the real result and health check do."""
+    import time as _time
+
+    from workers.training import orphan_resource_sweeper as sw
+
+    org = PLACEHOLDERS["<ORG>"]
+    unresolved = sw.SweepResult(
+        status=sw.SWEPT,
+        code="swept",
+        findings=(sw.SweepFinding("lease", "orphan_unresolved", "termination_blocked"),),
+        provider=sw.LOCAL,
+    )
+    clean = sw.SweepResult(status=sw.SWEPT, code="swept", provider=sw.LOCAL)
+    now = _time.time()
+
+    def reason(status: str, at: float = now) -> str:
+        return str(sw.liveness_reason(json.dumps({"at": at, "status": status}), now, 60))
+
+    attention = sw.LocalSweepResult(
+        organizations=((org, unresolved),), alerts=(), alerts_undelivered=0
+    )
+    other = sw.LocalSweepResult(
+        organizations=((org, clean),),
+        alerts=("unattributed_gpu_process",),
+        alerts_undelivered=0,
+        gpu_check="checked",
+        unattributed_devices=1,
+    )
+    broken = sw.LocalSweepResult(organizations=(), alerts=(), alerts_undelivered=0)
+    words = set(SWEEPER_WORD.findall(prose_of(text)))
+    check(
+        "D-S1",
+        "unresolved work: health ATTENTION, the health check prints `sweeper attention`",
+        attention.health == "ATTENTION" and reason(attention.health) == "attention",
+    )
+    check(
+        "D-S2",
+        "an unattributed process alone: health SWEPT, the service healthy (as the page says)",
+        other.health == "SWEPT" and other.needs_attention and reason(other.health) == "healthy",
+    )
+    check(
+        "D-S3",
+        "no organization configured: health BLOCKED, `sweeper blocked`",
+        broken.health == "BLOCKED" and reason(broken.health) == "blocked",
+    )
+    check(
+        "D-S4",
+        "an old pass is `sweeper stale`; a garbled file `sweeper unreadable`",
+        reason("SWEPT", now - 60 * 4) == "stale"
+        and sw.liveness_reason("{", now, 60) == "unreadable",
+    )
+    check(
+        "D-S5",
+        f"the page names every unhealthy reason the health check prints ({sorted(words)})",
+        set(sw.LIVENESS_REASONS) - {"healthy"} <= words,
+    )
 
 
 def _drive_quota_missing(spec: dict[str, Any]) -> None:
@@ -821,7 +1142,7 @@ FAULTS: tuple[tuple[str, Any], ...] = (
     ("a result that does not exist", _swap("::ComputeStatus", "::ComputeState")),
     (
         "a field the result does not have",
-        _swap("reads: [state, device_uuid", "reads: [free_gpus, device_uuid"),
+        _swap("reads: [state, holder_ref", "reads: [free_gpus, holder_ref"),
     ),
     (
         "a route field the body does not have",
@@ -946,6 +1267,162 @@ FAULTS: tuple[tuple[str, Any], ...] = (
     ("a bare memory figure", _append("Each card has 40G of memory.")),
     ("a bare budget amount", _append("The budget is 5000 per month.")),
     ("a rate", _append("Expect 1200 tokens per second.")),
+    # FTF-1808-F1: the certifier's faults, each RED.
+    (
+        "`--fencing-epoch` renamed in prose",
+        _swap("(`--fencing-epoch`, FTF-0802-F1)", "(`--fence-epoch`, FTF-0802-F1)"),
+    ),
+    ("`--record` renamed in prose", _swap("Add `--record` to append", "Add `--write` to append")),
+    ("`--facts` renamed in prose", _swap("in\n  `--facts`; none", "in\n  `--meter`; none")),
+    (
+        "a flag of another command",
+        _swap("with `--holder-ref` and `--fencing-epoch`.", "with `--holder-ref` and `--context`."),
+    ),
+    (
+        "an unattributed process flipped to unhealthy",
+        _swap_ws(
+            "is alerted but leaves the service healthy.",
+            "is alerted and turns the service unhealthy.",
+        ),
+    ),
+    ("a real-hardware claim", _append("This runbook is proven on real NVIDIA hardware.")),
+    ("a real-cloud claim", _append("The BYOC path is tested on a real EKS cluster.")),
+    (
+        "the immediate-clear claim",
+        _append("A lease with no trainer is cleared immediately after provision."),
+    ),
+    (
+        "the no-managed-cloud sentence removed",
+        _swap(
+            "because no managed-cloud provider is built", "because the managed cloud is optional"
+        ),
+    ),
+    ("an exit code changed", _swap("`2` on a usage\n  error", "`1` on a usage\n  error")),
+    (
+        "the first-beat window dropped",
+        _swap_ws(
+            "is refused (`lease_not_expired`) until the lease is past its first-beat window",
+            "is refused (`lease_not_expired`) until the lease is past its expiry",
+        ),
+    ),
+    (
+        "the compact-placement limit dropped",
+        _swap_ws(
+            "so every local cleanup it starts is blocked",
+            "so a local cleanup it starts may be blocked",
+        ),
+    ),
+    (
+        "a sweeper word the health check never prints",
+        _swap("prints `sweeper stale`", "prints `sweeper late`"),
+    ),
+    (
+        "the sweeper said to release never-beaten leases",
+        _swap("pass claims never-beaten leases", "pass releases never-beaten leases"),
+    ),
+    (
+        "the verified-release clause removed",
+        _swap_ws(
+            ", which releases a lease only once this host's `nvidia-smi` shows its device free",
+            "",
+        ),
+    ),
+    (
+        "the placement limit made permanent",
+        _swap(" That holds until the FTF-R008-P2 worker placement exists.", ""),
+    ),
+    (
+        "stale or unreadable: nothing to do",
+        _swap(
+            "the restart policy restarts a sweeper that exited, not a frozen one: restart the service",
+            "the restart policy restarts it automatically; nothing to do",
+        ),
+    ),
+    (
+        "attention: delete the record",
+        _swap(
+            "Find the open record in the pass line's `terminations` and reconcile it on the GPU host"
+            " with `device-lease reconcile`",
+            "Delete the open record from the database",
+        ),
+    ),
+    (
+        "attention: wait for the sweeper",
+        _swap(
+            "Find the open record in the pass line's `terminations` and reconcile it on the GPU host"
+            " with `device-lease reconcile`",
+            "Wait: the sweeper clears it on a later pass",
+        ),
+    ),
+    (
+        "blocked: no action",
+        _swap(
+            "Fix the configuration, the store or the probe the alert names; the pass stays BLOCKED"
+            " until then",
+            "No action; the sweeper recovers by itself",
+        ),
+    ),
+    (
+        "the attention row ends SWEPT",
+        _swap("unhealthy (`health` ATTENTION)", "unhealthy (`health` SWEPT)"),
+    ),
+    (
+        "the local cleanup run on the sweeper host",
+        _swap(
+            "or run the cleanup on the GPU host where `nvidia-smi` lists the device",
+            "or run the cleanup on the sweeper host",
+        ),
+    ),
+    (
+        "the window is the server's interval",
+        _swap_ws(
+            "The window is the lease's own `first_beat_seconds`",
+            "The window is the server's `interval_seconds`",
+        ),
+    ),
+    (
+        "no grace",
+        _swap_ws(
+            "the grace is the server's `SOVRA_HEARTBEAT_INTERVAL_SECONDS`",
+            "there is no grace",
+        ),
+    ),
+    (
+        "a GPU-check state that does not exist",
+        _swap("or `not_run` (nothing to check)", "or `absent` (nothing to check)"),
+    ),
+    (
+        "a GPU-check state dropped",
+        _swap(
+            "`inventory_unreadable` or\n  `lease_store_unavailable`",
+            "`inventory_unreadable` or\n  lease store failure",
+        ),
+    ),
+    (
+        "the `sweeper blocked` row removed",
+        lambda text: "\n".join(
+            line
+            for line in text.split("\n")
+            if not line.startswith("| The sweeper reads `sweeper blocked`")
+        ),
+    ),
+    (
+        "a sweeper row that ends healthy",
+        _swap("| unhealthy (`health` ATTENTION) |", "| healthy (`health` ATTENTION) |"),
+    ),
+    (
+        "the local reconcile step removed",
+        lambda text: re.sub(
+            r"  - id: local_reconcile\n.*?(?=  - id: byoc_cleanup)", "", text, flags=re.S
+        ),
+    ),
+    (
+        "the local cleanup's blocked reason outside its set",
+        _swap(
+            "codes: [lease_not_expired, gpu_probe_unreadable, device_still_in_use]",
+            "codes: [lease_not_expired, gpu_probe_missing, device_still_in_use]",
+        ),
+    ),
 )
 
 
