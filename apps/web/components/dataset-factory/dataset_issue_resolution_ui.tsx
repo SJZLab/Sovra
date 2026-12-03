@@ -156,8 +156,8 @@ export function resolveUrl(base: string): string {
  * a server code (known: its message; unknown: the localized "unexpected answer" with the code once,
  * in <bdi>), or one of the screen's own messages.
  */
-// `cause` (network errors only): what kind of failure it was, so Arabic can say it in Arabic --
-// never the browser's or the JSON parser's English text (that is shown under English only).
+// `cause` (network errors only): what kind of failure it was, said in words in both languages --
+// never the browser's or the JSON parser's own text (FTF-0516-F2 r1: English as well as Arabic).
 type ErrorView =
   | { code: string }
   | {
@@ -185,9 +185,7 @@ function networkError(caught: unknown, write = false): ErrorView {
       : caught instanceof TypeError
         ? "unreachable"
         : "other";
-  return caught instanceof Error && caught.message
-    ? { key: "networkError", vars: { reason: caught.message }, cause }
-    : { key: "networkError", cause };
+  return { key: "networkError", cause };
 }
 
 /** `{name}` placeholders filled with nodes (data stays isolated in <bdi> where the caller says). */
@@ -565,19 +563,14 @@ export function DatasetIssueResolutionUI({
     if (e.key === "networkError" && e.cause === "unreadable-write")
       return tr("unreadableWriteReply");
     if (e.key === "networkError" && e.cause === "unreadable") return tr("unreadableReply");
-    // FTF-0516-F1 r1: under Arabic a network failure is described in Arabic (unreachable, an
-    // unreadable reply, or unknown), the way ui/errors.ts networkError does.
-    if (lang !== "en" && e.key === "networkError") {
-      if (e.cause === "unreadable") return tr("unreadableReply");
-      // A write whose reply could not be read may have been recorded: never "nothing was changed".
-      if (e.cause === "unreadable-write") return tr("unreadableWriteReply");
+    // A network failure says what kind it was (unreachable or unknown) in the page's language.
+    if (e.key === "networkError") {
       return fill(tr("networkError"), {
         reason: tr(e.cause === "unreachable" ? "unreachable" : "unknownError"),
       });
     }
     const vars: Record<string, ReactNode> = {};
     for (const [k, v] of Object.entries(e.vars ?? {})) vars[k] = data(v);
-    if (e.key === "networkError" && !e.vars) vars.reason = tr("unknownError");
     return fill(tr(e.key), vars);
   };
   const identity = JSON.stringify([apiBaseUrl, organizationId, projectId, datasetId]);
@@ -612,6 +605,8 @@ export function DatasetIssueResolutionUI({
   useEffect(() => {
     latestRequest.current += 1;
     attempt.current = null;
+    // A pending "Loading" phrase belongs to the old dataset: cancel it (FTF-0516-F2 r1).
+    announcer.finish(null);
   }, [identity]);
 
   async function fetchJson(

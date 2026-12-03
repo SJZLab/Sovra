@@ -621,6 +621,18 @@ test("FTF-0516-F2 real build: Load report, Load more and Record decision keep fo
       });
     const said = () => page.getByTestId("issues-status").textContent();
     const where = (step: string) => `${locale}: ${step}`;
+    // The announcer is a polite live region, hidden only visually (FTF-0516-F2 r1 C).
+    const live = await page.getByTestId("issues-status").evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return [
+        el.getAttribute("role"),
+        el.getAttribute("aria-live"),
+        el.closest('[aria-hidden="true"],[inert]') === null,
+        cs.display !== "none" && cs.visibility !== "hidden",
+        el.getBoundingClientRect().width <= 1,
+      ].join("|");
+    });
+    expect(live, where("announcer")).toBe("status|polite|true|true|true");
     // Load quality report: focus stays on the busy button while it runs (> 1 s), the start is
     // announced, then focus lands on the report heading and the outcome is announced.
     await page.getByRole("button", { name: M0516.loadReport[locale] }).focus();
@@ -864,3 +876,27 @@ test("FTF-UX07 FTF-04A18 real build: Load, Reload (empty) and Select keep focus 
     }
   }
 }, 240_000);
+
+test("FTF-0516-F2 r1 real build: a Load more that finishes after the user moved to the rationale never takes focus; typing is not lost (en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    await page.goto(`${base}/dataset-issues?${q(DATASET_F2, `&lang=${locale}`)}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("button", { name: M0516.loadReport[locale] }).click();
+    await page.waitForSelector('[data-testid="report-heading"]');
+    await page.locator(`[data-testid="issue-${ISSUE_A}"] button`).click();
+    await page.getByRole("button", { name: M0516.loadMore[locale] }).click();
+    await page.locator("form textarea").focus();
+    await page.keyboard.type("abc");
+    await page.waitForSelector(`[data-testid="issue-${ISSUE_B}"]`, { timeout: 5000 });
+    await page.keyboard.type("def");
+    expect(await page.locator("form textarea").inputValue(), locale).toBe("abcdef");
+    expect(
+      await page.evaluate(() => document.activeElement?.tagName),
+      `${locale}: focus stays in the rationale`,
+    ).toBe("TEXTAREA");
+    await context.close();
+  }
+}, 60_000);

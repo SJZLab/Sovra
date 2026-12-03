@@ -436,3 +436,82 @@ test("F2-9 a fast load (well under 1 s) is still announced with its result, en a
     await waitFor(() => expect(screen.getByTestId("issues-status").textContent).toBe(want));
   }
 });
+
+// FTF-0516-F2 r1 (A): a request that settles after the user moved on never takes focus back.
+test("F2-10 Load more and Load report leave focus where the user moved it while they ran (typing is never lost)", async () => {
+  replies["GET issues"] = {
+    ok: true,
+    status: 200,
+    body: { items: [ISSUES[0]], next_after: "a".repeat(64) },
+  };
+  await loaded();
+  review(ISSUE_OPEN);
+  // Load more: pressed, then the user goes to the rationale and types.
+  const more = gated({ ok: true, status: 200, body: { items: [ISSUES[1]], next_after: null } });
+  replies["GET issues"] = more.reply;
+  const moreButton = screen.getByRole("button", { name: M0516.loadMore.ar });
+  moreButton.focus();
+  fireEvent.click(moreButton);
+  await waitFor(() => expect(moreButton.getAttribute("aria-busy")).toBe("true"));
+  reasonBox().focus();
+  more.release();
+  await waitFor(() => expect(screen.getByTestId(`issue-${ISSUE_WARN}`)).toBeTruthy());
+  await waitFor(() => expect(screen.getByTestId("issues-status").textContent).toContain(ar(1)));
+  expect(document.activeElement, "Load more").toBe(reasonBox());
+  // Load report: a control outside the screen keeps focus; it is never pulled to the heading.
+  const arLoad = () =>
+    screen.getByRole("button", {
+      name: new RegExp(`${M0516.loadReport.ar}|${M0516.loading.ar}`),
+    }) as HTMLButtonElement;
+  const outside = document.body.appendChild(document.createElement("button"));
+  const reload = gated({ ok: true, status: 200, body: report() });
+  replies["GET quality-report"] = reload.reply;
+  arLoad().focus();
+  fireEvent.click(arLoad());
+  await waitFor(() => expect(arLoad().getAttribute("aria-busy")).toBe("true"));
+  outside.focus();
+  reload.release();
+  await waitFor(() => expect(arLoad().getAttribute("aria-busy")).toBe(null));
+  await act(async () => undefined);
+  expect(document.activeElement, "Load report").toBe(outside);
+  outside.remove();
+});
+
+// FTF-0516-F2 r1 (C): the announcer is a live region, hidden only visually, and an early finish
+// cancels the pending start phrase for good.
+test("F2-11 the announcer is role=status, aria-live=polite, visually hidden but exposed; a finish before 1 s keeps the result past 1 s", async () => {
+  mount({ locale: "en" });
+  const region = screen.getByTestId("issues-status");
+  expect(region.getAttribute("role")).toBe("status");
+  expect(region.getAttribute("aria-live")).toBe("polite");
+  expect(region.closest('[aria-hidden="true"],[inert]')).toBeNull();
+  const style = region.style;
+  expect(style.display).not.toBe("none");
+  expect(style.visibility).not.toBe("hidden");
+  expect(style.position).toBe("absolute");
+  expect(style.clipPath).toBe("inset(50%)");
+  fireEvent.click(loadButton());
+  await waitFor(() => expect(region.textContent).toBe("Quality report loaded. Issues shown: 4."));
+  await new Promise((r) => setTimeout(r, 1_200));
+  expect(region.textContent).toBe("Quality report loaded. Issues shown: 4.");
+});
+
+test("F2-12 switching dataset while a load waits cancels its pending start phrase", async () => {
+  const held = gated({ ok: true, status: 200, body: report() });
+  replies["GET quality-report"] = held.reply;
+  const view = mount({ locale: "en" });
+  fireEvent.click(loadButton());
+  await act(async () => undefined);
+  view.rerender(
+    createElement(DatasetIssueResolutionUI, {
+      locale: "en",
+      apiBaseUrl: API_BASE,
+      organizationId: ORG,
+      projectId: PROJECT,
+      datasetId: "99999999-9999-4999-8999-999999999999",
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 1_200));
+  expect(screen.getByTestId("issues-status").textContent).toBe("");
+  held.release();
+});

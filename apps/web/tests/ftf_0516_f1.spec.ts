@@ -435,10 +435,12 @@ test("AR-8 (r1 pins) not recorded, Load more, Submitting and the Recent decision
   expect(submitButton().textContent).toBe(M0516.submitting.ar);
 });
 
-test("EN-r1 English network errors are unchanged: the raw message as data", async () => {
+// FTF-0516-F2 r1: English says what kind of failure it was, as Arabic does; the browser's own
+// error text (e.g. "Failed to fetch") is never shown in either language.
+test("EN-r1 English network errors say the kind of failure in words, never the raw message", async () => {
   for (const [reply, want] of [
-    ["network", "network error: connection reset"],
-    ["unreachable", "network error: Failed to fetch"],
+    ["network", "network error: unknown error"],
+    ["unreachable", "network error: could not reach the server"],
     ["non-error", "network error: unknown error"],
   ] as const) {
     cleanup();

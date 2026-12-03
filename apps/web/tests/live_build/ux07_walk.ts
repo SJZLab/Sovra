@@ -83,7 +83,13 @@ export async function walkAction(page: Page, a: Ux07Action): Promise<void> {
     expect(await said(), where("result phrase")).toBe(a.result);
   }
   expect(
-    await region.evaluate((el) => el.closest('[aria-hidden="true"],[inert]') === null),
-    where("status region is exposed"),
-  ).toBe(true);
+    await region.evaluate((el) =>
+      [
+        el.getAttribute("role"),
+        el.getAttribute("aria-live"),
+        el.closest('[aria-hidden="true"],[inert]') === null,
+      ].join("|"),
+    ),
+    where("status region is a polite live region, exposed"),
+  ).toBe("status|polite|true");
 }

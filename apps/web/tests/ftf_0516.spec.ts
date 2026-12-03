@@ -412,7 +412,7 @@ test("FTF-0516-B a network failure on submit is an error, not a success", async 
   fireEvent.click(screen.getByLabelText("position 0"));
   replies["POST resolve-issue"] = "network";
   await submit();
-  expect(screen.getByRole("alert").textContent).toContain("network error: connection reset");
+  expect(screen.getByRole("alert").textContent).toBe("network error: unknown error");
   expect(screen.queryByTestId("recorded-decision")).toBeNull();
 });
 
@@ -675,7 +675,7 @@ test("FTF-0516-E load network failure is an error", async () => {
   replies["GET issues"] = "network";
   mount();
   await load();
-  expect(screen.getByRole("alert").textContent).toContain("network error: connection reset");
+  expect(screen.getByRole("alert").textContent).toBe("network error: unknown error");
   expect(screen.queryByTestId("report")).toBeNull();
 });
 
@@ -1305,7 +1305,7 @@ test("FTF-0516-P paging: a page of another report, a bad body, an error and a ne
       /^malformed quality response$/,
     ],
     ["http error", { ok: false, status: 404, body: { detail: "not_found" } }, /was not found/],
-    ["network", "network", /network error: connection reset/],
+    ["network", "network", /^network error: unknown error$/],
   ];
   for (const [label, reply, text] of cases) {
     cleanup();
@@ -1395,7 +1395,7 @@ test("FTF-0516-O2 a reload that is malformed, for another dataset, or a network 
       },
       /^quality response does not match the request$/,
     ],
-    ["network", "GET issue-resolutions", "network", /network error: connection reset/],
+    ["network", "GET issue-resolutions", "network", /^network error: unknown error$/],
   ];
   for (const [label, route, reply, text] of failures) {
     cleanup();
