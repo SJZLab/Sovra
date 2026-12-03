@@ -118,12 +118,10 @@ class _Refused(Exception):
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate_key")
-        out[key] = value
-    return out
+    unique = dict(pairs)
+    if len(unique) != len(pairs):
+        raise ValueError("duplicate_key")
+    return unique
 
 
 def _arguments(raw: object, nonce: str) -> None:
@@ -194,7 +192,7 @@ def _issued_call(message: dict[str, Any], finish: str, nonce: str) -> dict[str, 
         raise _Refused("tool_name_invalid")
     _arguments(function.get("arguments"), nonce)
     if finish not in _FINISH_AFTER_CALL:
-        raise _Refused("tool_call_truncated")
+        raise _Refused("tool_call_finish_invalid")
     return call
 
 
@@ -268,7 +266,7 @@ class ToolCallCompatibility:
     def _run(self, base: str, model: str, api_key: str, steps: list[tuple[str, int]]) -> None:
         parts = urlsplit(base)
         if (
-            parts.scheme not in {"http", "https"}
+            not base.startswith(("http://", "https://"))
             or not parts.hostname
             or parts.username is not None
             or parts.password is not None
@@ -312,7 +310,8 @@ class ToolCallCompatibility:
         if (
             message.get("tool_calls")
             or not isinstance(text, str)
-            or not text.strip()
+            or not text
+            or text.isspace()
             or finish != "stop"
         ):
             raise _Refused("tool_result_not_consumed")

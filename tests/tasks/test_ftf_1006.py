@@ -121,6 +121,7 @@ def serve(model: str, key: str, handler: Callable[[dict[str, Any]], Answer]) -> 
 def run(
     serving: Callable[[dict[str, Any]], Answer] = GOOD,
     litellm: Callable[[dict[str, Any]], Answer] = GOOD,
+    slash: str = "",
     **overrides: Any,
 ) -> tuple[tcv.ToolCallReport, list[Any], list[Any]]:
     s_server, s_endpoint, s_seen = serve(SERVED, KEY, serving)
@@ -130,7 +131,7 @@ def run(
             "serving_endpoint": s_endpoint,
             "served_model_name": SERVED,
             "serving_api_key": KEY,
-            "litellm_base_url": f"http://{l_endpoint}",
+            "litellm_base_url": f"http://{l_endpoint}{slash}",
             "litellm_alias": ALIAS,
             "litellm_api_key": LKEY,
         }
@@ -248,7 +249,7 @@ def main() -> int:
     )
     verdict(
         "an unrecognised finish reason after a call",
-        "serving:tool_call_truncated",
+        "serving:tool_call_finish_invalid",
         serving=lambda b: answer(
             b, {"role": "assistant", "content": None, "tool_calls": [call(b)]}, "content_filter"
         ),
@@ -405,7 +406,7 @@ def main() -> int:
     verdict(
         "message missing",
         "serving:tool_call_response_invalid",
-        serving=lambda b: answer(b, "x", "tool_calls"),  # type: ignore[arg-type],
+        serving=lambda b: answer(b, "x", "tool_calls"),  # type: ignore[arg-type]
     )
     for label, usage in (
         ("usage missing", None),
@@ -499,6 +500,104 @@ def main() -> int:
     check(
         "a trailing slash does not hide an unreachable gateway",
         ok.code == "litellm:tool_call_request_failed",
+    )
+
+    # --- exact spellings, exact report shape, minimum counts ------------------------------------
+    for spelled in (" length", "LENGTH", "Tool_Calls", "tool_calls ", "STOP"):
+        verdict(
+            f"finish reason {spelled!r} is not a recognised spelling",
+            "serving:tool_call_finish_invalid",
+            serving=lambda b, f=spelled: answer(
+                b, {"role": "assistant", "content": None, "tool_calls": [call(b)]}, f
+            ),
+        )
+    bad_first(
+        "order id in another case",
+        "tool_arguments_invalid",
+        function={
+            "arguments": lambda n: json.dumps({"order_id": n.upper(), "include_history": True})
+        },
+    )
+    bad_first(
+        "order id with a trailing space",
+        "tool_arguments_invalid",
+        function={
+            "arguments": lambda n: json.dumps({"order_id": n + " ", "include_history": True})
+        },
+    )
+    verdict(
+        "model name in another case",
+        "serving:tool_call_response_invalid",
+        serving=lambda b: answer(
+            b,
+            {"role": "assistant", "content": None, "tool_calls": [call(b)]},
+            "tool_calls",
+            model=SERVED.upper(),
+        ),
+    )
+    verdict(
+        "model name with a space",
+        "serving:tool_call_response_invalid",
+        serving=lambda b: answer(
+            b,
+            {"role": "assistant", "content": None, "tool_calls": [call(b)]},
+            "tool_calls",
+            model=SERVED + " ",
+        ),
+    )
+    minimum, _, _ = run(
+        serving=chat(
+            lambda b: good_first(b),
+            lambda b: good_second(b),
+        ),
+        litellm=lambda b: (
+            lambda a: (a[0], {**a[1], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+        )(GOOD(b)),
+    )
+    check("one prompt and one completion token are enough", minimum.capable)
+    slashed, _, _ = run(slash="/")
+    check("a trailing slash on the gateway URL is tolerated", slashed.capable)
+    for text in ("\n\t ", " ", ""):
+        verdict(
+            f"answer of only whitespace {text!r}",
+            "serving:tool_result_not_consumed",
+            serving=chat(
+                good_first, lambda b, t=text: answer(b, {"role": "assistant", "content": t}, "stop")
+            ),
+        )
+    padded_ok, _, _ = run(
+        serving=chat(
+            good_first,
+            lambda b: answer(b, {"role": "assistant", "content": "\n shipped \n"}, "stop"),
+        )
+    )
+    check("an answer with surrounding whitespace is an answer", padded_ok.capable)
+    steps = (("tool_call", 5), ("tool_result", 6))
+    ok_t = tcv.TargetReport("serving", True, "compatible", steps)
+    bad_t = tcv.TargetReport("litellm", False, "tool_call_in_text")
+    check(
+        "TargetReport.to_dict is exact",
+        ok_t.to_dict()
+        == {
+            "target": "serving",
+            "ok": True,
+            "code": "compatible",
+            "steps": [
+                {"step": "tool_call", "elapsed_ms": 5},
+                {"step": "tool_result", "elapsed_ms": 6},
+            ],
+        }
+        and bad_t.to_dict()["steps"] == [],
+    )
+    check(
+        "ToolCallReport.to_dict is exact",
+        tcv.ToolCallReport(False, "litellm:tool_call_in_text", ok_t, bad_t).to_dict()
+        == {
+            "capable": False,
+            "code": "litellm:tool_call_in_text",
+            "serving": ok_t.to_dict(),
+            "litellm": bad_t.to_dict(),
+        },
     )
 
     # --- the schema the check enforces is the one it advertises ---------------------------------
