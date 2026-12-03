@@ -480,8 +480,9 @@ def _expired(row: LeaseHeartbeatRow, resource_id: str | None) -> ExpiredLease:
 def expired_leases(
     session: Session, context: TenantContext, *, provider: str
 ) -> list[ExpiredLease]:
-    """Active leases of this organization and provider that stopped beating: expired and
-    unclaimed, or claimed by an earlier reap whose termination has not released them yet."""
+    """Active leases of this organization and provider that stopped beating: expired for a further
+    grace of one interval (FTF-0802-F1; the 0058 trigger enforces the same) and unclaimed, or
+    claimed by an earlier reap whose termination has not released them yet."""
     statement: Any = (
         select(LeaseHeartbeatRow, ComputeDeviceLease.resource_id)
         .join(ComputeDeviceLease, ComputeDeviceLease.id == LeaseHeartbeatRow.lease_id)
@@ -494,7 +495,9 @@ def expired_leases(
             LeaseHeartbeatRow.job_id.is_not(None),
             or_(
                 LeaseHeartbeatRow.reaped_at.is_not(None),
-                LeaseHeartbeatRow.expires_at <= func.now(),
+                LeaseHeartbeatRow.expires_at
+                + func.make_interval(0, 0, 0, 0, 0, 0, LeaseHeartbeatRow.interval_seconds)
+                <= func.now(),
             ),
         )
         .order_by(LeaseHeartbeatRow.expires_at, LeaseHeartbeatRow.lease_id)
@@ -506,8 +509,9 @@ def expired_leases(
 def unbeaten_leases(
     session: Session, context: TenantContext, *, provider: str, settings: HeartbeatSettings
 ) -> list[str]:
-    """Active leases that never beat and are past their first-beat window (reported only: with no
-    beat there is no job identity to terminate under; FTF-0809's sweep owns them)."""
+    """Active leases that never beat and are past their first-beat window plus the reap grace of
+    one interval (reported only: with no beat there is no job identity to terminate under;
+    FTF-0809's sweep owns them, and the 0058 trigger refuses its claim before the same point)."""
     statement: Any = (
         select(ComputeDeviceLease.id)
         .outerjoin(LeaseHeartbeatRow, LeaseHeartbeatRow.lease_id == ComputeDeviceLease.id)
@@ -517,13 +521,46 @@ def unbeaten_leases(
             ComputeDeviceLease.state.in_(_LIVE),
             LeaseHeartbeatRow.lease_id.is_(None),
             ComputeDeviceLease.acquired_at
-            + func.make_interval(0, 0, 0, 0, 0, 0, settings.expiry_seconds)
+            + func.make_interval(
+                0, 0, 0, 0, 0, 0, settings.expiry_seconds + settings.interval_seconds
+            )
             <= func.now(),
         )
         .order_by(ComputeDeviceLease.id)
     )
     ids = execute_tenant_scoped(session, context.organization_id, statement).scalars().all()
     return [str(i) for i in ids]
+
+
+def lease_reap_due(
+    session: Session, context: TenantContext, lease_id: uuid.UUID, *, settings: HeartbeatSettings
+) -> bool:
+    """FTF-0802-F1: whether the lease is past its expiry plus the reap grace of one interval, by
+    the database's clock: a beaten lease by its own row (`expires_at + interval_seconds`), a lease
+    that never beat by its OWN first-beat window, fixed at acquire (`acquired_at +
+    first_beat_seconds`, 0058), plus the server's interval. A lease that is not this
+    organization's is `lease_not_found`."""
+    if not isinstance(lease_id, uuid.UUID):
+        raise _fail("invalid_request")
+    window = func.make_interval(
+        0, 0, 0, 0, 0, 0, ComputeDeviceLease.first_beat_seconds + settings.interval_seconds
+    )
+    beaten = LeaseHeartbeatRow.expires_at + func.make_interval(
+        0, 0, 0, 0, 0, 0, LeaseHeartbeatRow.interval_seconds
+    )
+    statement: Any = (
+        select(func.now() >= func.coalesce(beaten, ComputeDeviceLease.acquired_at + window))
+        .select_from(ComputeDeviceLease)
+        .outerjoin(LeaseHeartbeatRow, LeaseHeartbeatRow.lease_id == ComputeDeviceLease.id)
+        .where(
+            ComputeDeviceLease.organization_id == context.organization_id,
+            ComputeDeviceLease.id == lease_id,
+        )
+    )
+    due = execute_tenant_scoped(session, context.organization_id, statement).scalar_one_or_none()
+    if due is None:
+        raise _fail("lease_not_found")
+    return bool(due)
 
 
 def claim_reap(

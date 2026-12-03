@@ -69,6 +69,10 @@ def request(**kw: Any) -> vt.TerminationRequest:
         "provider": "byoc_kubernetes",
         "request_id": "req-1",
     }
+    # FTF-0802-F1: a local request names its lease's fencing epoch (required); the lease rows in
+    # this proof are at epoch 1. An explicit `fencing_epoch=` (None included) is kept as given.
+    if kw.get("provider") == "local_nvidia" and "fencing_epoch" not in kw:
+        base["fencing_epoch"] = 1
     base.update(kw)
     return vt.TerminationRequest(**base)
 
@@ -250,6 +254,43 @@ def part_a_validation() -> None:
             f"A-holder-bad-{bad_holder!r}",
             "a malformed holder is invalid_request",
             result.code == "invalid_request" and p.order == [],
+        )
+    # FTF-0802-F1: a local request must name its lease's fencing epoch, an int in 1..2**63-1;
+    # a BYOC request may name one (same bounds).
+    for provider_kw, bad_epoch in (
+        ({"provider": "local_nvidia", "holder_ref": "holder-1"}, None),
+        ({"provider": "local_nvidia", "holder_ref": "holder-1"}, 0),
+        ({"provider": "local_nvidia", "holder_ref": "holder-1"}, -1),
+        ({"provider": "local_nvidia", "holder_ref": "holder-1"}, 2**63),
+        ({"provider": "local_nvidia", "holder_ref": "holder-1"}, True),
+        ({"provider": "local_nvidia", "holder_ref": "holder-1"}, "1"),
+        ({"provider": "local_nvidia", "holder_ref": "holder-1"}, 1.0),
+        ({}, 0),
+        ({}, 2**63),
+        ({}, True),
+    ):
+        p = Provider([OK], [mine, ABSENT])
+        result, store, alerts, _ = go(request(**provider_kw, fencing_epoch=bad_epoch), p)
+        check(
+            f"A-epoch-bad-{provider_kw.get('provider', 'byoc')}-{bad_epoch!r}",
+            "a missing or malformed fencing epoch is invalid_request with no store or provider call",
+            result.status == vt.REFUSED
+            and result.code == "invalid_request"
+            and p.order == []
+            and store.written == []
+            and alerts.alerts == [],
+        )
+    for provider_kw, edge in (
+        ({"provider": "local_nvidia", "holder_ref": "holder-1"}, 1),
+        ({"provider": "local_nvidia", "holder_ref": "holder-1"}, 2**63 - 1),
+        ({}, 1),
+    ):
+        p = Provider([OK], [mine, ABSENT] if provider_kw else [ABSENT])
+        result, *_ = go(request(**provider_kw, fencing_epoch=edge), p)
+        check(
+            f"A-epoch-edge-{provider_kw.get('provider', 'byoc')}-{edge}",
+            "a fencing epoch at its edge is accepted",
+            result.status == vt.CLEARED,
         )
     for kw in ({"provider": "local_nvidia"}, {"holder_ref": "holder-1"}):
         p = Provider([OK], [mine, ABSENT])
@@ -629,6 +670,7 @@ class Leases:
             released_at=None,
         )
         self.release_calls = 0
+        self.release_args: list[tuple[str, int]] = []
 
     def acquire(self, *a: Any, **k: Any) -> Any:
         raise AssertionError("not used")
@@ -638,10 +680,16 @@ class Leases:
             raise lp.LeaseStoreRefused("lease_not_found")
         return self.row
 
-    def release(self, lease_id: uuid.UUID) -> Any:
+    def release(self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int) -> Any:
+        # FTF-0802-F1: the release is bound to the lease's holder AND fencing epoch.
         self.release_calls += 1
+        self.release_args.append((holder_ref, fencing_epoch))
         if str(lease_id) != LEASE:
             raise lp.LeaseStoreRefused("lease_not_found")
+        if holder_ref != self.row.holder_ref:
+            raise lp.LeaseStoreRefused("lease_holder_mismatch")
+        if fencing_epoch != self.row.fencing_epoch:
+            raise lp.LeaseStoreRefused("stale_epoch")
         already = self.row.state == "released"
         if not already:
             self.row = lp.LeaseRow(
@@ -650,31 +698,245 @@ class Leases:
         return self.row, already
 
 
+# FTF-0802-F1 (CLAUDE.md "GPU evidence until release"): the local terminate's nvidia-smi probes
+# are SIMULATED by a scripted HostAccess; the trainer facts and kill-and-verify are fakes. Production
+# never fakes a GPU (the product path leaves `host` None and probes the real machine).
+GPU_LIST_ARGV = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
+GPU_APPS_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
+
+
+class ScriptedHost:
+    """A simulated host: scripted `nvidia-smi` answers. `gpus` is the device list, `apps` the
+    compute-apps listing; a None answer exits nonzero."""
+
+    def __init__(self, gpus: str | None = "GPU-1\n", apps: str | None = "") -> None:
+        self.answers = {GPU_LIST_ARGV: gpus, GPU_APPS_ARGV: apps}
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(self, argv: Any, timeout: float) -> Any:
+        from workers.training.nvidia_environment_validation import CommandResult
+
+        argv = tuple(argv)
+        self.calls.append(argv)
+        out = self.answers.get(argv)
+        if out is None:
+            return CommandResult(returncode=9, stdout="", stderr="simulated failure")
+        return CommandResult(returncode=0, stdout=out, stderr="")
+
+    def system(self) -> str:
+        return "Linux"
+
+    def read_text(self, path: str) -> str | None:
+        return None
+
+    def exists(self, path: str) -> bool:
+        return False
+
+
+def trainer_identity() -> Any:
+    from workers.training import process_identity as pi
+
+    return pi.TrainerIdentity(
+        host_id="h" * 64, boot_id="boot-1", pgid=4242, leader_pid=4242, leader_start_ticks=99
+    )
+
+
+class Facts:
+    """Fake termination facts: the trainers recorded for the lease and whether it is reap-due."""
+
+    def __init__(self, trainers: list[Any], reap_due: bool = False, fail: bool = False) -> None:
+        self._trainers, self._due, self._fail = trainers, reap_due, fail
+        self.asked: list[str] = []
+
+    def trainers(self, lease_id: uuid.UUID) -> list[Any]:
+        self.asked.append(str(lease_id))
+        if self._fail:
+            raise RuntimeError("trainer store down")
+        return list(self._trainers)
+
+    def reap_due(self, lease_id: uuid.UUID) -> bool:
+        return self._due
+
+
+class Killer:
+    """Fake kill-and-verify: answers a scripted verdict and records who it was asked to kill."""
+
+    def __init__(self, verdict: str = "gone") -> None:
+        self.verdict = verdict
+        self.killed: list[Any] = []
+
+    def __call__(self, identity: Any) -> str:
+        self.killed.append(identity)
+        return self.verdict
+
+
+def local_provider(tmp: str, leases: Any, **kw: Any) -> lp.LocalNvidiaProvider:
+    return lp.LocalNvidiaProvider(
+        approved_paths=lp.ApprovedLocalPaths((tmp,)),
+        work_dir=tmp,
+        min_free_storage_bytes=1,
+        object_store=None,
+        lease_store=leases,
+        **kw,
+    )
+
+
 def part_h_real_providers() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         leases = Leases()
-        provider = lp.LocalNvidiaProvider(
-            approved_paths=lp.ApprovedLocalPaths((tmp,)),
-            work_dir=tmp,
-            min_free_storage_bytes=1,
-            object_store=None,
-            lease_store=leases,
+        host = ScriptedHost(gpus="GPU-0\nGPU-1\n", apps="GPU-0, 777\n")
+        killer = Killer("gone")
+        facts = Facts([trainer_identity()])
+        provider = local_provider(
+            tmp, leases, host=host, termination_facts=facts, kill_and_verify=killer
         )
         port = vt.adapt_local_nvidia_provider(provider)
         result, store, alerts, _ = go(request(provider="local_nvidia", holder_ref="holder-1"), port)
         check(
             "H1",
-            "the real LocalNvidiaProvider lease is released and read back released",
-            result.status == vt.CLEARED and leases.row.state == "released",
+            "the real LocalNvidiaProvider lease is released and read back released ONLY after "
+            "the trainer is killed and verified gone and the device is verified free (simulated "
+            "nvidia-smi: this host lists the device, no compute app on it)",
+            result.status == vt.CLEARED
+            and leases.row.state == "released"
+            and killer.killed == [trainer_identity()]
+            and facts.asked == [LEASE]
+            and host.calls == [GPU_LIST_ARGV, GPU_APPS_ARGV]
+            and result.pending_charges_open is False,
         )
-        check("H2", "the lease store saw exactly one release", leases.release_calls == 1)
+        check(
+            "H2",
+            "the lease store saw exactly one release, bound to the holder and fencing epoch",
+            leases.release_calls == 1 and leases.release_args == [("holder-1", 1)],
+        )
+        # FTF-0802-F1 (the decertifying fault): a local terminate that cannot verify the device
+        # free never clears. Each case: RECONCILIATION_REQUIRED, charge open, lease still active
+        # and never released; the provider's own answer names why.
+        unverifiable = (
+            ("no-facts", {"termination_facts": None}, "trainer_store_not_configured"),
+            (
+                "trainer-unverified",
+                {"kill_and_verify": Killer("unverified")},
+                "trainer_unverified",
+            ),
+            (
+                "trainer-another-host",
+                {"kill_and_verify": Killer("another_host")},
+                "lease_on_another_host",
+            ),
+            (
+                "device-busy",
+                {"host": ScriptedHost(apps="GPU-1, 4242\n")},
+                "device_still_in_use",
+            ),
+            (
+                "device-on-another-host",
+                {"host": ScriptedHost(gpus="GPU-9\n")},
+                "lease_on_another_host",
+            ),
+            ("gpu-list-unreadable", {"host": ScriptedHost(gpus=None)}, "gpu_probe_unreadable"),
+            ("apps-unreadable", {"host": ScriptedHost(apps=None)}, "gpu_probe_unreadable"),
+            ("apps-malformed", {"host": ScriptedHost(apps="GPU-1\n")}, "gpu_probe_unreadable"),
+            (
+                "facts-unavailable",
+                {"termination_facts": Facts([], fail=True)},
+                "trainer_store_unavailable",
+            ),
+            (
+                "no-trainer-not-due",
+                {"termination_facts": Facts([], reap_due=False)},
+                "lease_not_expired",
+            ),
+        )
+        for name, override, provider_code in unverifiable:
+            kw: dict[str, Any] = {
+                "host": ScriptedHost(),
+                "termination_facts": Facts([trainer_identity()]),
+                "kill_and_verify": Killer("gone"),
+            }
+            kw.update(override)
+            held = Leases()
+            prov = local_provider(tmp, held, **kw)
+            direct = prov.terminate_now(LEASE, holder_ref="holder-1", fencing_epoch=1)
+            check(
+                f"H1-blocked-{name}",
+                f"the provider answers BLOCKED {provider_code} and releases nothing",
+                isinstance(direct, lp.TerminationBlocked)
+                and direct.status == "BLOCKED"
+                and direct.code == provider_code
+                and direct.code in lp.TERMINATION_BLOCKED_CODES
+                and held.release_calls == 0
+                and held.row.state == "active",
+            )
+            result, store, alerts, _ = go(
+                request(provider="local_nvidia", holder_ref="holder-1"),
+                vt.adapt_local_nvidia_provider(prov),
+            )
+            check(
+                f"H1-reconcile-{name}",
+                "an unverifiable local terminate is RECONCILIATION_REQUIRED with the charge open, "
+                "never CLEARED; the lease stays held",
+                result.status == vt.RECONCILIATION_REQUIRED
+                and result.code == "termination_blocked"
+                and result.pending_charges_open is True
+                and result.record is not None
+                and result.record.pending_charges_open is True
+                and len(alerts.alerts) == 1
+                and held.release_calls == 0
+                and held.row.state == "active",
+            )
+        # A lease with no recorded trainer but past its expiry + grace is reaped once the device
+        # reads free.
+        held = Leases()
+        result, *_ = go(
+            request(provider="local_nvidia", holder_ref="holder-1"),
+            vt.adapt_local_nvidia_provider(
+                local_provider(
+                    tmp,
+                    held,
+                    host=ScriptedHost(),
+                    termination_facts=Facts([], reap_due=True),
+                    kill_and_verify=Killer("unverified"),
+                )
+            ),
+        )
+        check(
+            "H1-reap-due",
+            "no trainer recorded and reap-due: verified free, released, cleared",
+            result.status == vt.CLEARED and held.release_args == [("holder-1", 1)],
+        )
+        # A stale caller (epoch 1 lease, request at epoch 2) never terminates or releases.
+        held = Leases()
+        killer = Killer("gone")
+        result, *_ = go(
+            request(provider="local_nvidia", holder_ref="holder-1", fencing_epoch=2),
+            vt.adapt_local_nvidia_provider(
+                local_provider(
+                    tmp,
+                    held,
+                    host=ScriptedHost(),
+                    termination_facts=Facts([trainer_identity()]),
+                    kill_and_verify=killer,
+                )
+            ),
+        )
+        check(
+            "H1-stale-epoch",
+            "a request at another fencing epoch kills nothing, releases nothing, never clears",
+            result.status == vt.RECONCILIATION_REQUIRED
+            and result.code == "termination_refused"
+            and result.pending_charges_open is True
+            and killer.killed == []
+            and held.release_calls == 0
+            and held.row.state == "active",
+        )
         leases2 = Leases()
-        provider2 = lp.LocalNvidiaProvider(
-            approved_paths=lp.ApprovedLocalPaths((tmp,)),
-            work_dir=tmp,
-            min_free_storage_bytes=1,
-            object_store=None,
-            lease_store=leases2,
+        provider2 = local_provider(
+            tmp,
+            leases2,
+            host=ScriptedHost(),
+            termination_facts=Facts([trainer_identity()]),
+            kill_and_verify=Killer("gone"),
         )
         result, *_ = go(
             request(provider="local_nvidia", holder_ref="holder-2"),
@@ -720,7 +982,7 @@ def part_h_real_providers() -> None:
         def __init__(self, terminate: Any, status: Any) -> None:
             self._t, self._s = terminate, status
 
-        async def terminate(self, lease_id: str) -> Any:
+        async def terminate(self, lease_id: str, *, fencing_epoch: int | None = None) -> Any:
             return self._t
 
         async def get_status(self, lease_id: str) -> Any:
@@ -1015,8 +1277,11 @@ def part_i_exactness() -> None:
     class Scripted:
         def __init__(self, t: Any = None, s: Any = None) -> None:
             self.t, self.s = t, s
+            self.terminate_kwargs: list[dict[str, Any]] = []
 
-        async def terminate(self, lease_id: str) -> Any:
+        async def terminate(self, lease_id: str, **kwargs: Any) -> Any:
+            # FTF-0802-F1: local gets holder_ref + fencing_epoch, BYOC gets fencing_epoch.
+            self.terminate_kwargs.append(kwargs)
             return self.t
 
         async def get_status(self, lease_id: str) -> Any:
@@ -1025,12 +1290,41 @@ def part_i_exactness() -> None:
         async def job_lease_state(self, lease_id: str) -> str:
             return "released"  # FTF-0808-P2-F1: the shared lease store shows the lease released
 
-    local = lambda t=None, s=None: vt.adapt_local_nvidia_provider(Scripted(t, s))  # noqa: E731
+    # FTF-0802-F1: terminate_and_verify binds the local port to the request's holder and epoch;
+    # an unbound local port refuses every terminate (J0 below).
+    local_req = request(provider="local_nvidia", holder_ref="holder-1", fencing_epoch=7)
+    local = lambda t=None, s=None: vt.bind_port(  # noqa: E731
+        vt.adapt_local_nvidia_provider(Scripted(t, s)), local_req
+    )
     byoc = lambda t=None, s=None: vt.adapt_byoc_provider(Scripted(t, s))  # noqa: E731
     term = lambda port: run(port.terminate(LEASE))  # noqa: E731
     inv = lambda port: run(port.inventory(LEASE))  # noqa: E731
     T = vt.TerminationOutcome
     Inv = vt.Inventory
+    ok_local = NS(status="TERMINATED", state="released")
+    unbound_provider = Scripted(ok_local)
+    check(
+        "J0a",
+        "local: an unbound port refuses invalid_request and never calls the provider",
+        term(vt.adapt_local_nvidia_provider(unbound_provider))
+        == T(kind=vt.OutcomeKind.REFUSED, code="invalid_request")
+        and unbound_provider.terminate_kwargs == [],
+    )
+    bound_provider = Scripted(ok_local)
+    term(vt.bind_port(vt.adapt_local_nvidia_provider(bound_provider), local_req))
+    check(
+        "J0b",
+        "local: the bound port passes the request's holder and fencing epoch to the provider",
+        bound_provider.terminate_kwargs == [{"holder_ref": "holder-1", "fencing_epoch": 7}],
+    )
+    byoc_provider = Scripted(NS(status="TERMINATED", verified=True))
+    term(vt.bind_port(vt.adapt_byoc_provider(byoc_provider), request(fencing_epoch=9)))
+    term(vt.bind_port(vt.adapt_byoc_provider(byoc_provider), request()))
+    check(
+        "J0c",
+        "byoc: the bound port passes the request's epoch (or None) to the provider",
+        byoc_provider.terminate_kwargs == [{"fencing_epoch": 9}, {"fencing_epoch": None}],
+    )
     check(
         "J1",
         "local: TERMINATED+released is verified",

@@ -514,9 +514,9 @@ describe("[UX03-R2-P4] loading and empty states", () => {
     fireEvent.click(screen.getByTestId("github-load-repositories-button"));
     await waitFor(() => expect(document.querySelector('[aria-busy="true"]')).toBeTruthy());
     expect(screen.queryByRole("region", { name: "No accessible repositories found" })).toBeNull();
-    expect(
-      (screen.getByTestId("github-load-repositories-button") as HTMLButtonElement).disabled,
-    ).toBe(true);
+    expect(screen.getByTestId("github-load-repositories-button").getAttribute("aria-busy")).toBe(
+      "true",
+    );
     await act(async () => {
       pending.release(ok(REPO_PAGE()));
     });
@@ -1159,9 +1159,7 @@ describe("[UX03-R2-EXTRA] 04A03 fault-injection pins", () => {
     fetchMock().mockReturnValueOnce(pending.promise);
     fireEvent.click(screen.getByTestId("github-load-more-button"));
     await waitFor(() =>
-      expect((screen.getByTestId("github-load-more-button") as HTMLButtonElement).disabled).toBe(
-        true,
-      ),
+      expect(screen.getByTestId("github-load-more-button").getAttribute("aria-busy")).toBe("true"),
     );
     await act(async () => {
       pending.release(ok(REPO_PAGE({ page: 2 })));
@@ -1389,8 +1387,8 @@ describe("[UX03-R2-EXTRA] 04A04 fault-injection pins", () => {
     fetchMock().mockReturnValueOnce(pending.promise);
     fireEvent.click(screen.getByTestId("github-resolve-ref-button"));
     await waitFor(() =>
-      expect((screen.getByTestId("github-resolve-ref-button") as HTMLButtonElement).disabled).toBe(
-        true,
+      expect(screen.getByTestId("github-resolve-ref-button").getAttribute("aria-busy")).toBe(
+        "true",
       ),
     );
     await act(async () => {
@@ -1428,12 +1426,12 @@ describe("[UX03-R2-EXTRA] 04A04 fault-injection pins", () => {
     fetchMock().mockReturnValueOnce(pending.promise);
     fireEvent.click(screen.getByTestId("github-branch-load-more-button"));
     await waitFor(() =>
-      expect(
-        (screen.getByTestId("github-branch-load-more-button") as HTMLButtonElement).disabled,
-      ).toBe(true),
+      expect(screen.getByTestId("github-branch-load-more-button").getAttribute("aria-busy")).toBe(
+        "true",
+      ),
     );
-    expect((screen.getByTestId("github-load-branches-button") as HTMLButtonElement).disabled).toBe(
-      true,
+    expect(screen.getByTestId("github-load-branches-button").getAttribute("aria-busy")).toBe(
+      "true",
     );
     expect(JSON.parse(fetchMock().mock.calls[1]![1].body).page).toBe(2);
     await act(async () => {
@@ -1583,9 +1581,7 @@ describe("[UX03-R2-EXTRA] 04A18 fault-injection pins", () => {
     fetchMock().mockReturnValueOnce(pending.promise);
     fireEvent.click(screen.getByTestId("candidate-load-button"));
     await waitFor(() =>
-      expect((screen.getByTestId("candidate-load-button") as HTMLButtonElement).disabled).toBe(
-        true,
-      ),
+      expect(screen.getByTestId("candidate-load-button").getAttribute("aria-busy")).toBe("true"),
     );
     await act(async () => {
       pending.release(ok(CANDIDATE_PAGE()));

@@ -90,14 +90,20 @@ def platform_database_connect_args(database_url: str) -> dict[str, Any]:
         return {}
     try:
         url = make_url(database_url)
-    except ArgumentError:
-        raise PlatformDatabaseNotPermittedError() from None
-    if url.get_backend_name() == "sqlite":
+    except (ArgumentError, ValueError):
+        # Unparseable -- a host list's comma-joined ports included: never one declared TCP
+        # endpoint, so it is refused (coded, with its refusal event) like an undeclared one.
+        url = None
+    if url is not None and url.get_backend_name() == "sqlite":
         return {}
-    host: object = url.host
-    port: object = url.port if url.port is not None else _POSTGRES_DEFAULT_PORT
+    host: object = None if url is None else url.host
+    port: object = _POSTGRES_DEFAULT_PORT if url is None or url.port is None else url.port
     if (
-        url.get_backend_name() != "postgresql"
+        url is None
+        or url.get_backend_name() != "postgresql"
+        # Only psycopg (libpq) takes the pinned `hostaddr`; any other driver (asyncpg, a bare
+        # `postgresql://` defaulting to psycopg2) would connect unpinned, so it is refused.
+        or url.get_driver_name() != "psycopg"
         or "host" in url.query
         or "hostaddr" in url.query
         or "port" in url.query

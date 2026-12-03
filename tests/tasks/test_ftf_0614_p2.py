@@ -1671,6 +1671,7 @@ def part_u() -> None:
             "run_status": "completed",
             "replayed": False,
             "case_outcomes": {"c-01": "completed"},
+            "model_request_failures": [],
         },
     )
     check(
@@ -1684,7 +1685,16 @@ def part_u() -> None:
             "run_status": None,
             "replayed": None,
             "case_outcomes": {},
+            "model_request_failures": [],
         },
+    )
+    check(
+        "UNITS",
+        "the result document states each failed model request's code, in order (P3-F1)",
+        jr.JobResult(
+            "blocked", "model_request_failed", model_request_failures=("b", "a", "b")
+        ).document()["model_request_failures"]
+        == ["b", "a", "b"],
     )
     marker = object()
     check(
@@ -2106,6 +2116,7 @@ def part_u() -> None:
             "run_status": None,
             "replayed": None,
             "case_outcomes": dict.fromkeys(("c-01", "c-02", "c-03"), "completed"),
+            "model_request_failures": [],
         },
     )
     h = Harness()

@@ -1,0 +1,43 @@
+# FTF-R008-P2a -- the chart's production shape, rendered by the static proof only
+# (tests/integration/test_internal_production.py R12): no stand-ins, so every store link is an
+# egress ipBlock of the stores' declared network, and the identity provider and LiteLLM gateway each
+# have their own. Every name is a reserved `.invalid` name and every network a private CIDR: nothing
+# here describes a real installation.
+clusterServiceNetwork: 10.96.0.0/12
+clusterPodNetwork: 10.244.0.0/16
+provided:
+  # Non-default ports on purpose: every link, setting and boundary entry must follow them.
+  postgres:
+    host: db.sovra.invalid
+    port: 6432
+  objectStore:
+    factory:
+      host: s3.sovra.invalid
+      port: 443
+  network: 10.20.0.0/16
+  caSecret: sovra-provided-ca
+  identityProvider:
+    host: idp.sovra.invalid
+    port: 443
+    network: 10.30.1.0/24
+  modelGateway:
+    host: litellm.sovra.invalid
+    port: 4000
+    network: 10.30.2.0/24
+settings:
+  publicApiUrl: https://api.sovra.invalid:8443
+  publicWebOrigin: https://factory.sovra.invalid
+  oidc:
+    issuer: https://idp.sovra.invalid:443
+    clientId: sovra-factory
+    redirectUri: https://api.sovra.invalid:8443/auth/oidc/callback
+    authorizationEndpoint: https://idp.sovra.invalid:443/authorize
+    tokenEndpoint: https://idp.sovra.invalid:443/token
+    jwksUri: https://idp.sovra.invalid:443/jwks
+  litellm:
+    gatewayUrl: https://litellm.sovra.invalid:4000
+boundary:
+  account: sovra-production-proof
+  cluster: sovra-production
+  region: internal
+  operatorIdentities: [platform-operator]

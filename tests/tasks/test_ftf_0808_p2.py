@@ -80,6 +80,7 @@ ORIGINALS = {
     "sleep": worker.VERIFIED_SLEEP,
     "sink": worker._event_to_stderr,
     "tav": vt.terminate_and_verify,
+    "facts": worker.TRAINER_FACTS,
     "scoped": rb.tenant_scoped_session_for,
     "exec": rs.execute_tenant_scoped,
     "audit": rs.write_audit_event,
@@ -944,6 +945,7 @@ class Leases:
         self.stuck = False
         self.broken_get = False
         self.calls: list[str] = []
+        self.release_args: list[tuple[str, int]] = []
 
     def acquire(self, *a: Any, **k: Any) -> Any:
         raise AssertionError("not used")
@@ -956,8 +958,14 @@ class Leases:
             raise lp.LeaseStoreRefused("lease_not_found")
         return self.row
 
-    def release(self, lease_id: uuid.UUID) -> Any:
+    def release(self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int) -> Any:
+        # FTF-0802-F1: the release is bound to the lease's holder AND fencing epoch.
         self.calls.append("release")
+        self.release_args.append((holder_ref, fencing_epoch))
+        if (holder_ref, fencing_epoch) != (self.row.holder_ref, self.row.fencing_epoch):
+            raise lp.LeaseStoreRefused(
+                "lease_holder_mismatch" if holder_ref != self.row.holder_ref else "stale_epoch"
+            )
         if self.stuck:
             raise (
                 lp.LeaseStoreRefused("lease_store_unavailable")
@@ -980,24 +988,129 @@ async def _no_sleep(_s: float) -> None:
     return None
 
 
+# FTF-0802-F1 (CLAUDE.md "GPU evidence until release"): a local terminate kills and verifies the
+# lease's trainer and probes the device free with nvidia-smi before it releases. Here nvidia-smi
+# is SIMULATED by a scripted HostAccess (the CLI's `host`), the trainer facts are a fake
+# (worker.TRAINER_FACTS patched), and the trainer is a REAL process group on this host that the
+# real kill_group_and_verify kills and verifies gone. Production never fakes a GPU.
+SIM_DEVICE = "GPU-sim-0001"
+GPU_LIST_ARGV = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
+GPU_APPS_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
+
+
+class SimHost:
+    """Scripted nvidia-smi: `gpus` lists this host's devices, `apps` its compute processes; a
+    None answer exits nonzero."""
+
+    def __init__(self, gpus: str | None = SIM_DEVICE + "\n", apps: str | None = "") -> None:
+        self.answers = {GPU_LIST_ARGV: gpus, GPU_APPS_ARGV: apps}
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(self, argv: Any, timeout: float) -> Any:
+        from workers.training.nvidia_environment_validation import CommandResult
+
+        argv = tuple(argv)
+        self.calls.append(argv)
+        answer = self.answers.get(argv)
+        if answer is None:
+            return CommandResult(returncode=9, stdout="", stderr="simulated failure")
+        return CommandResult(returncode=0, stdout=answer, stderr="")
+
+    def system(self) -> str:
+        return "Linux"
+
+    def read_text(self, path: str) -> str | None:
+        return None
+
+    def exists(self, path: str) -> bool:
+        return False
+
+
+class Trainer:
+    """A real trainer stand-in: a process group leader on THIS host (`sleep`), with the identity
+    the supervisor would record for it."""
+
+    def __init__(self) -> None:
+        from workers.training import process_identity as pi
+
+        self.proc = subprocess.Popen(["sleep", "120"], start_new_session=True)
+        identity = None
+        for _ in range(100):
+            identity = pi.identity_of(self.proc.pid)
+            if identity is not None:
+                break
+            import time
+
+            time.sleep(0.01)
+        self.identity: Any = identity
+
+    def gone(self) -> bool:
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+
+
+class Facts:
+    """Fake termination facts: the trainer identities recorded for the lease, the reap-due answer,
+    or a store that cannot be read."""
+
+    def __init__(self, trainers: list[Any] | None = None, *, due: bool = False, fail: bool = False):
+        self._trainers = list(trainers or [])
+        self._due, self._fail = due, fail
+        self.asked: list[str] = []
+
+    def trainers(self, lease_id: uuid.UUID) -> list[Any]:
+        self.asked.append(str(lease_id))
+        if self._fail:
+            raise RuntimeError("trainer store down")
+        return list(self._trainers)
+
+    def reap_due(self, lease_id: uuid.UUID) -> bool:
+        return self._due
+
+
 class CLI:
     def __init__(self, w: World) -> None:
         self.w = w
         self.leases = Leases()
         self.store_calls: list[tuple[uuid.UUID, str]] = []
         self.no_store = False
+        self.host: Any = SimHost()
+        # Default: no trainer recorded and the lease past its expiry + grace (reap due), so the
+        # device verified free on the simulated host is what lets the lease release.
+        self.facts: Any = Facts(due=True)
+        self.facts_calls: list[uuid.UUID] = []
         worker.VERIFIED_SLEEP = _no_sleep
 
         def factory(environ, org, scope):
             self.store_calls.append((org, scope))
             return None if self.no_store else w.store(org, scope, request_id="req-cli")
 
-        worker.RECONCILIATION_STORE = factory
+        def trainer_facts(environ, org):
+            self.facts_calls.append(org)
+            return self.facts
 
-    def __call__(self, *argv: str, env: dict | None = None) -> tuple[int, dict, list[dict]]:
+        worker.RECONCILIATION_STORE = factory
+        worker.TRAINER_FACTS = trainer_facts
+
+    def __call__(
+        self, *argv: str, env: dict | None = None, host: Any = "default"
+    ) -> tuple[int, dict, list[dict]]:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            rc = worker.main(list(argv), env=env or {}, lease_store=self.leases)
+            rc = worker.main(
+                list(argv),
+                env=env or {},
+                host=self.host if host == "default" else host,
+                lease_store=self.leases,
+            )
         try:
             payload = json.loads(out.getvalue())
         except ValueError:
@@ -1026,9 +1139,21 @@ def local(op: str, *extra: str, org: str = str(ORG)) -> list[str]:
             LEASE,
             "--holder-ref",
             "holder-1",
+            "--fencing-epoch",
+            "1",
             *extra,
         ]
-    return ["device-lease", op, "--organization-id", org, "--holder-ref", "holder-1", *extra]
+    return [
+        "device-lease",
+        op,
+        "--organization-id",
+        org,
+        "--holder-ref",
+        "holder-1",
+        "--fencing-epoch",
+        "1",
+        *extra,
+    ]
 
 
 def alerts(events: list[dict]) -> list[dict]:
@@ -1039,6 +1164,7 @@ def restore() -> None:
     worker.RECONCILIATION_STORE = ORIGINALS["store"]
     worker.VERIFIED_SLEEP = ORIGINALS["sleep"]
     worker._event_to_stderr = ORIGINALS["sink"]
+    worker.TRAINER_FACTS = ORIGINALS["facts"]
     vt.terminate_and_verify = ORIGINALS["tav"]
 
 
@@ -1047,7 +1173,13 @@ def section_e() -> None:
     try:
         with world() as w:
             cli = CLI(w)
-            rc, out, events = cli(*local("terminate-verified"))
+            trainer = Trainer()
+            try:
+                cli.facts = Facts([trainer.identity])
+                rc, out, events = cli(*local("terminate-verified"))
+                trainer_gone = trainer.gone()
+            finally:
+                trainer.stop()
             check(
                 "E1",
                 f"terminate-verified on a releasable lease: CLEARED, exit 0 ({rc} {out.get('code')})",
@@ -1055,6 +1187,20 @@ def section_e() -> None:
                 and out.get("status") == "CLEARED"
                 and out.get("attempts") == 1
                 and out.get("pending_charges_open") is False,
+            )
+            check(
+                "E1a",
+                "FTF-0802-F1: CLEARED only after the lease's recorded trainer (a real process "
+                "group on this host) was killed and verified gone, this host's (simulated) "
+                "nvidia-smi listed the device and showed no compute process on it, and the "
+                "release was bound to the holder and fencing epoch",
+                trainer.identity is not None
+                and trainer_gone
+                and cli.facts.asked == [LEASE]
+                and cli.facts_calls == [ORG]
+                and cli.host.calls == [GPU_LIST_ARGV, GPU_APPS_ARGV]
+                and cli.leases.release_args == [("holder-1", 1)]
+                and cli.leases.row.state == "released",
             )
             check(
                 "E2",
@@ -1095,6 +1241,69 @@ def section_e() -> None:
                 and events == [],
             )
             check("E7", "...and the record is untouched", w.rows()[0]["generation"] == 2)
+        # FTF-0802-F1 (the decertifying fault: a local terminate-verified cleared while the trainer
+        # ran): a local terminate that cannot verify the device free is RECONCILIATION_REQUIRED
+        # with the charge open and ONE alert -- never CLEARED, and the lease is never released.
+        real_provider = worker.LocalNvidiaProvider
+        blocked_cases = (
+            ("no-trainer-facts", {"facts": None}, None, False),
+            ("trainer-unverified", {}, "unverified", True),
+            ("trainer-store-unavailable", {"facts": Facts(fail=True)}, None, True),
+            ("device-busy", {"host": SimHost(apps=SIM_DEVICE + ", 4242\n")}, None, True),
+            ("device-on-another-host", {"host": SimHost(gpus="GPU-sim-9999\n")}, None, True),
+            ("gpu-probe-unreadable", {"host": SimHost(gpus=None)}, None, True),
+            ("no-trainer-not-expired", {"facts": Facts(due=False)}, None, False),
+            ("trainer-on-another-host", {"other_host_trainer": True}, None, True),
+        )
+        for name, setup, kill_verdict, with_trainer in blocked_cases:
+            with world() as w:
+                cli = CLI(w)
+                trainer = Trainer() if with_trainer else None
+                try:
+                    if trainer is not None:
+                        cli.facts = Facts([trainer.identity])
+                    if "facts" in setup:
+                        cli.facts = setup["facts"]
+                    if "host" in setup:
+                        cli.host = setup["host"]
+                    if setup.get("other_host_trainer"):
+                        cli.facts = Facts([dataclasses.replace(trainer.identity, host_id="0" * 64)])
+                    if kill_verdict is not None:
+
+                        def injected(verdict: str = kill_verdict, **kw: Any) -> Any:
+                            return real_provider(**kw, kill_and_verify=lambda _identity: verdict)
+
+                        worker.LocalNvidiaProvider = injected
+                    try:
+                        rc, out, events = cli(*local("terminate-verified"))
+                    finally:
+                        worker.LocalNvidiaProvider = real_provider
+                    still_running = trainer is not None and trainer.proc.poll() is None
+                finally:
+                    if trainer is not None:
+                        trainer.stop()
+                rows = w.rows()
+                check(
+                    f"E1-blocked-{name}",
+                    f"{name}: RECONCILIATION_REQUIRED termination_blocked, exit 3, the charge "
+                    f"open, one alert, the lease never released ({rc} {out.get('code')})",
+                    rc == 3
+                    and out.get("status") == "RECONCILIATION_REQUIRED"
+                    and out.get("code") == "termination_blocked"
+                    and out.get("pending_charges_open") is True
+                    and [(r["state"], r["pending_charges_open"]) for r in rows]
+                    == [("RECONCILIATION_REQUIRED", 1)]
+                    and len(alerts(events)) == 1
+                    and "release" not in cli.leases.calls
+                    and cli.leases.row.state == "active",
+                )
+                if name in ("trainer-unverified", "trainer-on-another-host"):
+                    check(
+                        f"E1-running-{name}",
+                        "the trainer that could not be verified gone is still running (never "
+                        "touched on another host), and the lease stays held",
+                        still_running,
+                    )
         with world() as w:
             cli = CLI(w)
             cli.leases.stuck = True
@@ -1330,8 +1539,9 @@ def section_e() -> None:
                         req.lease_id,
                         req.provider,
                         req.holder_ref,
+                        req.fencing_epoch,
                     )
-                    == (str(ORG), PROJ, JOB, LEASE, "local_nvidia", "holder-1")
+                    == (str(ORG), PROJ, JOB, LEASE, "local_nvidia", "holder-1", 1)
                     and req.request_id.startswith("terminate-")
                     and req.backoff_seconds == vt.DEFAULT_BACKOFF_SECONDS,
                 )
@@ -1367,10 +1577,11 @@ def section_e() -> None:
                     req.lease_id,
                     req.provider,
                     req.holder_ref,
+                    req.fencing_epoch,
                     req.max_attempts,
                     req.deadline_seconds,
                 )
-                == (str(ORG), PROJ, JOB, LEASE, "local_nvidia", "holder-1", 2, 60.0)
+                == (str(ORG), PROJ, JOB, LEASE, "local_nvidia", "holder-1", 1, 2, 60.0)
                 and req.request_id.startswith("reconcile-"),
             )
             vt.terminate_and_verify = ORIGINALS["tav"]
@@ -1430,22 +1641,37 @@ def section_e() -> None:
 
             worker.LocalNvidiaProvider = spy
             try:
-                rc, _, _ = cli(
-                    *local("terminate-verified"), env={"SOVRA_TRAINING_WORK_DIR": "/srv/work"}
+                # FTF-0802-F1: no simulated host -- the product path, which probes THIS machine's
+                # real nvidia-smi before any release (none here, or one without the lease's
+                # device): the lease can never be verified free, so it is never cleared.
+                rc, out, _ = cli(
+                    *local("terminate-verified"),
+                    env={"SOVRA_TRAINING_WORK_DIR": "/srv/work"},
+                    host=None,
                 )
             finally:
                 worker.LocalNvidiaProvider = real
             kw = built[0] if built else {}
             check(
                 "E31",
-                "terminate-verified builds the real provider without probing the machine",
-                rc == 0
-                and kw.get("work_dir") == "/srv/work"
+                "terminate-verified builds the real provider (no provision-time machine probe; "
+                "the real host and the trainer facts for its organization)",
+                kw.get("work_dir") == "/srv/work"
                 and kw.get("min_free_storage_bytes") == 1
                 and kw.get("object_store") is None
                 and kw.get("allow_development_host") is False
                 and kw.get("host") is None
-                and kw.get("lease_store") is cli.leases,
+                and kw.get("lease_store") is cli.leases
+                and kw.get("termination_facts") is cli.facts
+                and cli.facts_calls == [ORG],
+            )
+            check(
+                "E31b",
+                "...and on a machine whose real nvidia-smi does not list the simulated lease's "
+                "device the terminate is RECONCILIATION_REQUIRED, the lease never released",
+                (rc, out.get("status"), out.get("code"))
+                == (3, "RECONCILIATION_REQUIRED", "termination_blocked")
+                and "release" not in cli.leases.calls,
             )
         worker.RECONCILIATION_STORE = ORIGINALS["store"]
         check(
@@ -1536,6 +1762,38 @@ def section_f() -> None:
             CLI(w)
             k = t4.FakeK8s()
             lease = t4.provider(k).provision_now(t4.request())
+            # FTF-0802-F1: a request at another fencing epoch is refused stale_epoch before any
+            # delete: never CLEARED, nothing deleted, the lease still active, the charge open.
+            rc, out, _ = cli(
+                k,
+                "byoc-kubernetes",
+                "terminate-verified",
+                *t4.scope(),
+                "--job-id",
+                str(uuid.uuid4()),
+                "--lease-id",
+                lease.lease_id,
+                "--fencing-epoch",
+                str(lease.fencing_epoch + 1),
+            )
+            check(
+                "F0",
+                f"BYOC terminate-verified at a stale fencing epoch: never CLEARED, the Job and "
+                f"its lease untouched ({rc} {out.get('status')} {out.get('code')})",
+                rc == 3
+                and out.get("status") == "RECONCILIATION_REQUIRED"
+                and out.get("code") == "termination_refused"
+                and out.get("pending_charges_open") is True
+                and [(r["state"], r["pending_charges_open"]) for r in w.rows()]
+                == [("RECONCILIATION_REQUIRED", 1)]
+                and lease.job_name in k.jobs
+                and all(c[0][0] != "delete" for c in k.calls)
+                and t4.leases_of(k).rows[lease.lease_record_id].state == "active",
+            )
+        with world() as w:
+            CLI(w)
+            k = t4.FakeK8s()
+            lease = t4.provider(k).provision_now(t4.request())
             job = str(uuid.uuid4())
             argv = [
                 "byoc-kubernetes",
@@ -1545,6 +1803,8 @@ def section_f() -> None:
                 job,
                 "--lease-id",
                 lease.lease_id,
+                "--fencing-epoch",
+                str(lease.fencing_epoch),
             ]
             rc, out, events = cli(k, *argv)
             check(
@@ -1566,8 +1826,9 @@ def section_f() -> None:
                 == ("CLEARED", "byoc_kubernetes", byoc_scope, t4.PROJ),
             )
             key = row["record_key"]
+            epoch = ("--fencing-epoch", str(lease.fencing_epoch))
             kube_calls = len(k.calls)
-            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key)
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key, *epoch)
             check(
                 "F4",
                 "BYOC reconcile of a CLEARED key replays, exit 0; its only cluster call is the "
@@ -1584,20 +1845,20 @@ def section_f() -> None:
             k.fail["kube-system"] = t4.R(
                 0, json.dumps({"metadata": {"name": "kube-system", "uid": "other-uid"}}), ""
             )
-            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_ctx, "--key", key)
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_ctx, "--key", key, *epoch)
             check(
                 "F5",
                 "another cluster (another kube-system UID): reconciliation_scope_mismatch",
                 (rc, out.get("code")) == (3, "reconciliation_scope_mismatch"),
             )
-            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key)
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key, *epoch)
             check(
                 "F5b",
                 "the SAME context name reused for another cluster: reconciliation_scope_mismatch",
                 (rc, out.get("code")) == (3, "reconciliation_scope_mismatch"),
             )
             del k.fail["kube-system"]
-            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_ctx, "--key", key)
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_ctx, "--key", key, *epoch)
             check(
                 "F5c",
                 "another context NAME for the same cluster (same UID) is the same scope: replays",
@@ -1606,7 +1867,7 @@ def section_f() -> None:
             other_proj = [
                 "66666666-6666-4666-8666-666666666666" if a == t4.PROJ else a for a in t4.scope()
             ]
-            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_proj, "--key", key)
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *other_proj, "--key", key, *epoch)
             check(
                 "F6",
                 "another project: answered as not found",
@@ -1627,6 +1888,8 @@ def section_f() -> None:
                 job,
                 "--lease-id",
                 lease.lease_id,
+                "--fencing-epoch",
+                str(lease.fencing_epoch),
             )
             got = alerts(events)
             check(
@@ -1653,7 +1916,14 @@ def section_f() -> None:
             )
             k.delete_keeps = False
             rc, out, events = cli(
-                k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", w.rows()[0]["record_key"]
+                k,
+                "byoc-kubernetes",
+                "reconcile",
+                *t4.scope(),
+                "--key",
+                w.rows()[0]["record_key"],
+                "--fencing-epoch",
+                str(lease.fencing_epoch),
             )
             check(
                 "F10",
@@ -1704,6 +1974,8 @@ def section_g() -> None:
             JOB,
             "--lease-id",
             lease.lease_id,
+            "--fencing-epoch",
+            str(getattr(lease, "fencing_epoch", 1)),
         )
 
     def ctx(name):
@@ -1844,8 +2116,9 @@ def section_g() -> None:
             key = w.rows()[0]["record_key"]
             k.delete_keeps = False
             k.jobs.clear()
+            epoch = ("--fencing-epoch", str(lease.fencing_epoch))
             rc, out, _ = cli(
-                other_cluster(k), "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key
+                other_cluster(k), "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key, *epoch
             )
             check(
                 "G7",
@@ -1855,7 +2128,7 @@ def section_g() -> None:
                 and w.rows()[0]["state"] == "RECONCILIATION_REQUIRED"
                 and row(k, lease).state == "active",
             )
-            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key)
+            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", key, *epoch)
             check(
                 "G7b",
                 "...the right cluster's reconcile: verified absent, lease released, CLEARED",
@@ -1906,7 +2179,16 @@ def section_g() -> None:
                 and w.rows() == []
                 and lease.job_name in k.jobs,
             )
-            rc, out, _ = cli(k, "byoc-kubernetes", "reconcile", *t4.scope(), "--key", "a/b/c")
+            rc, out, _ = cli(
+                k,
+                "byoc-kubernetes",
+                "reconcile",
+                *t4.scope(),
+                "--key",
+                "a/b/c",
+                "--fencing-epoch",
+                "1",
+            )
             check(
                 "G9b",
                 "...and the same for reconcile, before any record is read",
@@ -2191,7 +2473,14 @@ def section_g() -> None:
             )
 
             # G24b: after a release and a new lease of the same Job, find answers the newest.
-            store.release_job_lease(jw.session, jw.ctx1, actor, got.lease.id)
+            store.release_job_lease(
+                jw.session,
+                jw.ctx1,
+                actor,
+                got.lease.id,
+                holder_ref="h-g",
+                fencing_epoch=got.lease.fencing_epoch,
+            )
             newer = store.acquire_job_lease(
                 jw.session, jw.ctx1, actor, holder_ref="h-g2", resource_id=res, scope_digest=right
             )
@@ -2232,6 +2521,8 @@ def section_h() -> None:
                 "a/b/c",
                 "--holder-ref",
                 "h",
+                "--fencing-epoch",
+                "1",
             ],
         ),
         ("H2", "device-lease terminate-verified", local("terminate-verified")),
@@ -2251,6 +2542,8 @@ def section_h() -> None:
                 PROJ,
                 "--key",
                 "a/b/c",
+                "--fencing-epoch",
+                "1",
             ],
         ),
         (
@@ -2271,6 +2564,8 @@ def section_h() -> None:
                 JOB,
                 "--lease-id",
                 LEASE,
+                "--fencing-epoch",
+                "1",
             ],
         ),
     )

@@ -537,3 +537,27 @@ test("F2-13 a refused decision submitted with Enter from the successor field mov
   held.release();
   await waitFor(() => expect(active()).toBe("issues-error"));
 });
+
+// FTF-UX07: only where the request started counts as "at the trigger". A click on Record decision
+// followed by a move into a field of the same form leaves focus in that field when the reply lands;
+// a refusal is still announced (role=alert) but does not pull focus away.
+test("F2-14 a field the user moved into after pressing submit keeps focus when the reply lands", async () => {
+  await loaded();
+  review(ISSUE_OPEN);
+  fireEvent.change(screen.getByLabelText(M0516.action.ar), { target: { value: "correct" } });
+  type(reasonBox(), "fixed upstream");
+  const successor = screen.getByLabelText(M0516.successorId.ar) as HTMLInputElement;
+  type(successor, "77777777-7777-4777-8777-777777777777");
+  const held = gated({ ok: false, status: 409, body: { detail: "stale_resolution_version" } });
+  replies["POST resolve-issue"] = held.reply;
+  submitButton().focus();
+  await act(async () => {
+    fireEvent.click(submitButton());
+  });
+  await waitFor(() => expect(submitButton().getAttribute("aria-busy")).toBe("true"));
+  successor.focus();
+  held.release();
+  await waitFor(() => expect(screen.getByTestId("issues-error")).toBeTruthy());
+  await act(async () => undefined);
+  expect(document.activeElement).toBe(successor);
+});

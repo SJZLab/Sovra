@@ -25,7 +25,9 @@ I  races, by committing the competitor's row between the store's read and its in
 J  `get_device_lease` / `release_device_lease`: found; another organization's id and a random id are
    the same `lease_not_found`; the release is the one-way active -> released UPDATE with one audit
    event, a second release is a replay with no second audit and the same release time, a release
-   lost to a concurrent caller is a replay;
+   lost to a concurrent caller is a replay; a release is bound to the lease's holder and fencing
+   epoch (FTF-0802-F1): a wrong holder is `lease_holder_mismatch`, a stale epoch `stale_epoch`,
+   malformed ones `invalid_request`, active or released, and none of them changes the row;
 K  `SqlLeaseStore`: rows map to the provider's `LeaseRow` field for field, the store's refusals
    become `LeaseStoreRefused` with the same code, a database fault propagates, `from_environment`
    refuses a missing URL and builds the engine with the pool reset guard.
@@ -491,7 +493,9 @@ def part_h_eligibility() -> None:
         )
         # releasing frees the device for the next holder, with a larger epoch
         old_epoch = got.lease.fencing_epoch
-        store.release_device_lease(w.session, w.ctx1, ACTOR, got.lease.id)
+        store.release_device_lease(
+            w.session, w.ctx1, ACTOR, got.lease.id, holder_ref="h5", fencing_epoch=old_epoch
+        )
         reuse = w.acquire(w.ctx2, "h9", 10 * GIB, mixed)
         check(
             "H6",
@@ -499,7 +503,14 @@ def part_h_eligibility() -> None:
             reuse.lease.device_index == 1 and reuse.replayed is False,
         )
         check("H6", "with a strictly larger fencing epoch", reuse.lease.fencing_epoch > old_epoch)
-        store.release_device_lease(w.session, w.ctx2, ACTOR, reuse.lease.id)
+        store.release_device_lease(
+            w.session,
+            w.ctx2,
+            ACTOR,
+            reuse.lease.id,
+            holder_ref="h9",
+            fencing_epoch=reuse.lease.fencing_epoch,
+        )
         back = w.acquire(w.ctx1, "h5", 10 * GIB, mixed)
         check(
             "H6",
@@ -683,7 +694,12 @@ def part_j_get_and_release() -> None:
                 f"release of {label} id is lease_not_found",
                 code_of(
                     lambda ctx=ctx, lease_id=lease_id: store.release_device_lease(
-                        w.session, ctx, ACTOR, lease_id
+                        w.session,
+                        ctx,
+                        ACTOR,
+                        lease_id,
+                        holder_ref="j1",
+                        fencing_epoch=got.fencing_epoch,
                     )
                 )
                 == "lease_not_found",
@@ -700,8 +716,38 @@ def part_j_get_and_release() -> None:
             "another organization's release changed nothing",
             w.rows()[0]["state"] == "active" and len(w.audit.events) == 1,
         )
+        # FTF-0802-F1: a release is bound to the lease's holder AND fencing epoch
+        before = w.rows()
+        for label, holder, epoch in (
+            ("an empty holder", "", got.fencing_epoch),
+            ("a non-str holder", 5, got.fencing_epoch),
+            ("a zero epoch", "j1", 0),
+            ("a negative epoch", "j1", -1),
+            ("a bool epoch", "j1", True),
+            ("a str epoch", "j1", str(got.fencing_epoch)),
+            ("a float epoch", "j1", float(got.fencing_epoch)),
+            ("a None epoch", "j1", None),
+        ):
+            check(
+                "J8",
+                f"release with {label} is invalid_request",
+                code_of(
+                    lambda holder=holder, epoch=epoch: store.release_device_lease(
+                        w.session, w.ctx1, ACTOR, got.id, holder_ref=holder, fencing_epoch=epoch
+                    )
+                )
+                == "invalid_request",
+            )
+        _release_refusals(w, got, "j1", "active lease")
+        check(
+            "J8",
+            "no refused release changed the row or wrote an audit event",
+            w.rows() == before and len(w.audit.events) == 1,
+        )
 
-        done = store.release_device_lease(w.session, w.ctx1, ACTOR, got.id)
+        done = store.release_device_lease(
+            w.session, w.ctx1, ACTOR, got.id, holder_ref="j1", fencing_epoch=got.fencing_epoch
+        )
         check("J4", "release is not a replay the first time", done.already_released is False)
         check(
             "J4",
@@ -734,7 +780,9 @@ def part_j_get_and_release() -> None:
             and rel[0]["actor_id"] == "training-worker",
         )
         released_at = row["released_at"]
-        again = store.release_device_lease(w.session, w.ctx1, ACTOR, got.id)
+        again = store.release_device_lease(
+            w.session, w.ctx1, ACTOR, got.id, holder_ref="j1", fencing_epoch=got.fencing_epoch
+        )
         check(
             "J6",
             "a second release is a replay with the SAME release time and no new audit",
@@ -746,6 +794,15 @@ def part_j_get_and_release() -> None:
             "J6",
             "get reads the released lease",
             store.get_device_lease(w.session, w.ctx1, got.id).state == "released",
+        )
+        # a released lease still refuses a foreign holder or a stale epoch (never a silent replay)
+        released_rows = w.rows()
+        _release_refusals(w, got, "j1", "released lease")
+        check(
+            "J8",
+            "a refused release of a released lease changed nothing and wrote no audit event",
+            w.rows() == released_rows
+            and len([e for e in w.audit.events if e["action"].endswith("release")]) == 1,
         )
 
     # a release lost to a concurrent caller between the read and the update is a replay
@@ -764,7 +821,9 @@ def part_j_get_and_release() -> None:
 
         store.execute_tenant_scoped = lose_race
         try:
-            lost = store.release_device_lease(w.session, w.ctx1, ACTOR, got.id)
+            lost = store.release_device_lease(
+                w.session, w.ctx1, ACTOR, got.id, holder_ref="j7", fencing_epoch=got.fencing_epoch
+            )
         finally:
             store.execute_tenant_scoped = real
         check(
@@ -776,6 +835,42 @@ def part_j_get_and_release() -> None:
             "J7",
             "and writes no release audit event",
             [e for e in w.audit.events if e["action"].endswith("release")] == [],
+        )
+
+
+def _release_refusals(w: World, lease: Any, holder: str, label: str) -> None:
+    """A wrong holder is lease_holder_mismatch and a stale epoch is stale_epoch (FTF-0802-F1)."""
+    for what, h, epoch, code in (
+        ("another holder", holder + "-other", lease.fencing_epoch, "lease_holder_mismatch"),
+        (
+            "a holder differing only in case",
+            holder.upper(),
+            lease.fencing_epoch,
+            "lease_holder_mismatch",
+        ),
+        (
+            "another holder at a stale epoch",
+            holder + "-other",
+            lease.fencing_epoch + 1,
+            "lease_holder_mismatch",
+        ),
+        ("a newer epoch", holder, lease.fencing_epoch + 1, "stale_epoch"),
+        (
+            "an older epoch",
+            holder,
+            max(lease.fencing_epoch - 1, 1) if lease.fencing_epoch > 1 else lease.fencing_epoch + 2,
+            "stale_epoch",
+        ),
+    ):
+        check(
+            "J8",
+            f"{label}: release by {what} is {code}",
+            code_of(
+                lambda h=h, epoch=epoch: store.release_device_lease(
+                    w.session, w.ctx1, ACTOR, lease.id, holder_ref=h, fencing_epoch=epoch
+                )
+            )
+            == code,
         )
 
 
@@ -848,7 +943,9 @@ def part_k_binding() -> None:
             )
             fetched = sql.get(uuid.UUID(row.lease_id))
             check("K3", "get returns the same row", fetched == row)
-            released, already = sql.release(uuid.UUID(row.lease_id))
+            released, already = sql.release(
+                uuid.UUID(row.lease_id), holder_ref="k1", fencing_epoch=row.fencing_epoch
+            )
             check(
                 "K4",
                 "release returns the released row with its time",
@@ -857,7 +954,9 @@ def part_k_binding() -> None:
                 and isinstance(released.released_at, str)
                 and released.released_at,
             )
-            _, already2 = sql.release(uuid.UUID(row.lease_id))
+            _, already2 = sql.release(
+                uuid.UUID(row.lease_id), holder_ref="k1", fencing_epoch=row.fencing_epoch
+            )
             check("K4", "a second release is a replay", already2 is True)
             for label, fn, code in (
                 (
@@ -867,7 +966,29 @@ def part_k_binding() -> None:
                 ),
                 ("acquire invalid", lambda: sql.acquire("", GIB, devices), "invalid_request"),
                 ("get unknown", lambda: sql.get(uuid.uuid4()), "lease_not_found"),
-                ("release unknown", lambda: sql.release(uuid.uuid4()), "lease_not_found"),
+                (
+                    "release unknown",
+                    lambda: sql.release(uuid.uuid4(), holder_ref="k1", fencing_epoch=1),
+                    "lease_not_found",
+                ),
+                (
+                    "release by another holder",
+                    lambda: sql.release(
+                        uuid.UUID(row.lease_id),
+                        holder_ref="k-other",
+                        fencing_epoch=row.fencing_epoch,
+                    ),
+                    "lease_holder_mismatch",
+                ),
+                (
+                    "release at a stale epoch",
+                    lambda: sql.release(
+                        uuid.UUID(row.lease_id),
+                        holder_ref="k1",
+                        fencing_epoch=row.fencing_epoch + 1,
+                    ),
+                    "stale_epoch",
+                ),
             ):
                 try:
                     fn()
@@ -1216,7 +1337,11 @@ def part_n_boundaries_and_variants() -> None:
             check(
                 "N6",
                 f"release with a non-UUID {bad!r} is invalid_request",
-                code_of(lambda bad=bad: store.release_device_lease(w.session, w.ctx1, ACTOR, bad))
+                code_of(
+                    lambda bad=bad: store.release_device_lease(
+                        w.session, w.ctx1, ACTOR, bad, holder_ref="n", fencing_epoch=1
+                    )
+                )
                 == "invalid_request",
             )
         check("N6", "and released nothing", all(r["state"] == "active" for r in w.rows()))
