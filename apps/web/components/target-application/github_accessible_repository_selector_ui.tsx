@@ -190,7 +190,7 @@ function RepositorySelector({
     const requestId = ++latestRequest.current;
     setLoading(true);
     setFailure(null);
-    announcer.start(t04a03("loadingRepositories", locale));
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
     let settled: { count: number; firstNew: string | null } | null = null;
     try {
       const response = await fetch(githubRepositoriesUrl(apiBaseUrl, organizationId, projectId), {

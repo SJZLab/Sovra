@@ -750,9 +750,7 @@ function ManifestReviewEditInner({
     setBusyAction(action.kind);
     setActionFailure(null);
     setNotice(null);
-    announcer.start(
-      tt(action.kind === "patch" ? "saving" : action.kind === "submit" ? "submitting" : "locking"),
-    );
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
     let done: ManifestRecord | null = null;
     try {
       const result = await request(

@@ -288,7 +288,7 @@ function CandidateSelection({
     setLoading(true);
     setFailure(null);
     setFailureRoute("candidates");
-    announcer.start(t04a18("loadingCandidates", locale));
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
     let count: number | null = null;
     try {
       const response = await fetch(
@@ -336,7 +336,7 @@ function CandidateSelection({
     setSelectingId(candidateId);
     setFailure(null);
     setFailureRoute("select");
-    announcer.start(t04a18("selectingCandidate", locale));
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
     let recorded = false;
     try {
       const response = await fetch(
@@ -381,8 +381,7 @@ function CandidateSelection({
     }
   }
 
-  // The empty state stays while its own Reload runs, so the pressed button is never removed.
-  const showEmpty = loaded && failure === null && candidates.length === 0;
+  const showEmpty = loaded && !loading && failure === null && candidates.length === 0;
   const confirmedName =
     confirmed &&
     candidates.find((candidate) => candidate.id === confirmed.candidate_id)?.display_name;
@@ -422,8 +421,12 @@ function CandidateSelection({
                 <Button
                   variant="secondary"
                   data-testid="candidate-reload-button"
-                  busy={loading}
-                  onClick={handleLoadCandidates}
+                  onClick={() => {
+                    // The empty state (and this button) gives way to the loading state: the busy
+                    // Load button above takes focus until the reload settles.
+                    focusNext(() => find('[data-testid="candidate-load-button"]'));
+                    void handleLoadCandidates();
+                  }}
                 >
                   {t04a18("reloadCandidates", locale)}
                 </Button>

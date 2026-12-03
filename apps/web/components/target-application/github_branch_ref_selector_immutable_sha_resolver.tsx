@@ -237,7 +237,7 @@ function BranchRefSelector({
     setLoadingBranches(true);
     setFailure(null);
     setFailureRoute("branches");
-    announcer.start(t04a04("loadingBranches", locale));
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
     let settled: { count: number; firstNew: string | null } | null = null;
     try {
       const response = await fetch(githubBranchesUrl(apiBaseUrl, organizationId, projectId), {
@@ -317,7 +317,7 @@ function BranchRefSelector({
     setResolving(true);
     setFailure(null);
     setFailureRoute("resolve");
-    announcer.start(t04a04("resolving", locale));
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
     let resolved = false;
     // A reply only counts while it is still the newest request AND the input still holds the ref it
     // was sent for; otherwise the user has moved on and showing it would mix commits.

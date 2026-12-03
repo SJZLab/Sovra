@@ -1014,7 +1014,7 @@ export function SuiteValidationLocking({
     setServerFindings(null);
     setNotice(null);
     setLoading(true);
-    announcer.start(t("loading", locale));
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
     let count: number | null = null;
     try {
       const loaded = await loadAll(baseSuiteUrl, locale);

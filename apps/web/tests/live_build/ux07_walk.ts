@@ -19,7 +19,7 @@ export interface Ux07Action {
   trigger: Locator;
   /** data-testid of the polite status region the screen announces through. */
   status: string;
-  /** The start phrase (said only on the slow run). */
+  /** The start phrase (said once, by an exposed live region, only on the slow run). */
   start: string;
   /** The result phrase on success. */
   result: string;
@@ -67,9 +67,22 @@ export async function walkAction(page: Page, a: Ux07Action): Promise<void> {
       )
       .toBe("true|false");
     expect(await activeId(page), where("focus stays on the trigger")).toBe(triggerId);
+    // The start phrase is said by an exposed live region: the screen's announcer, or its Pending
+    // (role=status) where that already says it (never both, so it is not said twice).
+    const saying = () =>
+      page.evaluate(() =>
+        Array.from(document.querySelectorAll('[role="status"],[aria-live]'))
+          .filter((el) => el.closest('[aria-hidden="true"],[inert]') === null)
+          .filter((el) => el.getAttribute("aria-live") !== "off")
+          .map((el) => (el.textContent ?? "").trim()),
+      );
     await expect
-      .poll(said, { message: where("start said"), timeout: 1400, interval: 50 })
-      .toBe(a.start);
+      .poll(async () => (await saying()).filter((t) => t.includes(a.start)).length, {
+        message: where("start said once"),
+        timeout: 1400,
+        interval: 50,
+      })
+      .toBe(1);
     expect(await activeId(page), where("still on the trigger after the start")).toBe(triggerId);
   }
   const target = a.mode === "refuse" ? a.focusRefused : a.focusOk;

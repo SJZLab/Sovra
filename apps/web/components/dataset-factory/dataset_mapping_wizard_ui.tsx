@@ -1788,7 +1788,7 @@ function Inner({
     setBlocker(null);
     const body = formatBlock(draft) ?? {};
     setProbe({ state: "loading" });
-    announcer.start(tr("reading", locale));
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
     let outcome: "next" | "here" | "error" = "error";
     try {
       const r = await call(`${base}/mapping-probe`, {
@@ -1873,7 +1873,7 @@ function Inner({
     setBlocker(null);
     const text = canonicalJson(doc);
     setPreview({ state: "loading" });
-    announcer.start(tr("previewing", locale));
+    // Pending (role=status) says the start phrase after 1 s; the announcer says the result.
     let ready = false;
     try {
       const r = await call(`${base}/mapping-preview`, {

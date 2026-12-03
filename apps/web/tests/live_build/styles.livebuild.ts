@@ -882,6 +882,7 @@ test("FTF-UX07 FTF-04A18 real build: Load, Reload (empty) and Select keep focus 
         ...common,
         where: `${where} Reload (empty)`,
         trigger: page.getByTestId("candidate-reload-button"),
+        busyOn: "candidate-load-button",
         result: t04a18("candidatesResult", locale, { count: 0 }),
         focusOk: "candidate-empty",
       });
