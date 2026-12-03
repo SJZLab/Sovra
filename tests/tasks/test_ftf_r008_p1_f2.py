@@ -476,11 +476,16 @@ def g7() -> None:
             '"deny": []}'
         )
         options = '{"factory": [], "admin": [["OPTIONS", "/api/2.0/mlflow/runs/get"]], "deny": []}'
+        twice = (
+            '{"factory": [["GET", "/api/2.0/mlflow/runs/get"]], '
+            '"admin": [["GET", "/api/2.0/mlflow/runs/get"]], "deny": []}'
+        )
         for label, text in (
             ("an unparseable", "{not json"),
             ("a class-less", '{"factory": []}'),
             ("a lower-case method's", lower),
             ("an OPTIONS method's", options),
+            ("a route classified twice", twice),
         ):
             bad.write_text(text, encoding="utf-8")
             try:
@@ -489,6 +494,21 @@ def g7() -> None:
             except (ValueError, KeyError):
                 loaded = False
             check("G7", f"{label} policy table refuses to load", not loaded)
+    # A valid table passes the table checks: it fails, if at all, only on building werkzeug's map
+    # (not installed in this test environment), never with a ValueError about the table.
+    valid = {
+        "factory": [["POST", "/api/2.0/mlflow/model-versions/create"]],
+        "admin": [["GET", "/api/2.0/mlflow/experiments/search"]],
+        "deny": [["DELETE", "/api/2.0/mlflow/experiments/delete"]],
+    }
+    try:
+        policy = gate.Policy(valid)
+        outcome = "built" if len(policy.classes) == 3 else "incomplete"
+    except ModuleNotFoundError:
+        outcome = "built"
+    except ValueError as exc:
+        outcome = f"refused: {exc}"
+    check("G7", "a valid upper-case table passes the table checks", outcome == "built", outcome)
     settings = {
         "SOVRA_MLFLOW_FACTORY_USER": "sovra-factory",
         "SOVRA_MLFLOW_ADMIN_USER": "sovra-admin",
