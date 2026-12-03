@@ -1379,7 +1379,9 @@ def part_d_binding() -> None:
             return stored_ok
 
         binding.load_cost_inputs = load_ok
-        reader = binding.SqlCostReader("f", ORG1)
+        reader = binding.SqlCostReader(
+            lambda org, **kw: binding.load_cost_inputs("f", org, **kw), ORG1
+        )
         query = ac.CostQuery(
             lease_id=str(LEASE),
             project_id=str(PROJECT),
@@ -1454,6 +1456,153 @@ def part_d_binding() -> None:
 
 
 # --- E: the compute-cost entry ------------------------------------------------------------------
+ENV = {"SOVRA_DATABASE_URL": "postgresql://unused"}
+
+
+def part_e2_live_wiring() -> None:
+    """Law 7: `get_cost` is reachable on the live path. Both providers are built by the real
+    entry points WITH the cost reader, and `compute-cost` calls the provider's `get_cost`."""
+    built: dict[str, dict[str, Any]] = {}
+
+    class LocalSpy(lp.LocalNvidiaProvider):
+        def __init__(self, **kw: Any) -> None:
+            built.setdefault("local", kw)
+            raise ValueError("captured: the operation is not run")
+
+    class ByocSpy(bk.BYOCKubernetesProvider):
+        def __init__(self, **kw: Any) -> None:
+            built.setdefault("byoc", kw)
+            raise ValueError("captured: the operation is not run")
+
+    saved = (entry.LocalNvidiaProvider, entry.BYOCKubernetesProvider, entry.COST_READER)
+    seen_orgs: list[Any] = []
+    sentinel = SimpleNamespace(read=lambda provider, query: None)
+
+    def reader_for(environ: Any, organization_id: Any) -> Any:
+        seen_orgs.append(organization_id)
+        return sentinel
+
+    entry.LocalNvidiaProvider, entry.BYOCKubernetesProvider = LocalSpy, ByocSpy
+    entry.COST_READER = reader_for
+    try:
+        sink = io.StringIO()
+        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            entry.main(
+                [
+                    "device-lease",
+                    "status",
+                    "--organization-id",
+                    str(ORG1),
+                    "--lease-id",
+                    str(LEASE),
+                ],
+                env=ENV,
+                host=None,
+                lease_store=SimpleNamespace(),
+            )
+            entry.main(
+                [
+                    "byoc-kubernetes",
+                    "status",
+                    "--context",
+                    "ctx",
+                    "--namespace",
+                    "sovra-jobs",
+                    "--organization-id",
+                    str(ORG1),
+                    "--project-id",
+                    str(PROJECT),
+                    "--lease-id",
+                    str(LEASE),
+                ],
+                env=ENV,
+                host=None,
+            )
+        check(
+            "W1",
+            "device-lease (the provision/status/terminate entry) builds the local provider with the cost reader",
+            built.get("local", {}).get("cost_reader") is sentinel,
+        )
+        check(
+            "W2",
+            "byoc-kubernetes (submit/status/terminate entry) builds the BYOC provider with the cost reader",
+            built.get("byoc", {}).get("cost_reader") is sentinel,
+        )
+        check(
+            "W3",
+            "the reader is the one of the organization the command names",
+            seen_orgs == [ORG1, ORG1],
+        )
+    finally:
+        entry.LocalNvidiaProvider, entry.BYOCKubernetesProvider, entry.COST_READER = saved
+    # the reader the entry builds by default: a SqlCostReader on the lease store's configuration
+    check(
+        "W4",
+        "with no database configured there is no cost store: get_cost is BLOCKED, not guessed",
+        entry._sql_cost_reader({}, ORG1) is None,
+    )
+    reader = entry._sql_cost_reader(ENV, ORG1)
+    check(
+        "W5",
+        "with SOVRA_DATABASE_URL set the default reader is the SqlCostReader (built lazily, no connection)",
+        isinstance(reader, binding.SqlCostReader),
+    )
+    # compute-cost: the provider's own get_cost answers, from the reader
+    saved_loader = entry._cost_inputs_loader
+    asked: list[Any] = []
+    entry._cost_inputs_loader = lambda environ: (
+        lambda org, **ids: asked.append(ids) or binding.StoredCostInputs(life(1), rate(), False)
+    )
+    try:
+        for provider, extra in (
+            ("local_nvidia", []),
+            ("byoc_kubernetes", ["--context", "ctx", "--namespace", "sovra-jobs"]),
+        ):
+            for with_reader in (True, False):
+                out = io.StringIO()
+                entry.COST_READER = entry._sql_cost_reader if with_reader else (lambda e, o: None)
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = entry.main(
+                        [
+                            "compute-cost",
+                            "--provider",
+                            provider,
+                            "--organization-id",
+                            str(ORG1),
+                            "--project-id",
+                            str(PROJECT),
+                            "--job-id",
+                            "job-1",
+                            "--lease-id",
+                            str(LEASE),
+                            "--cost-profile-id",
+                            str(PROFILE),
+                            *extra,
+                        ],
+                        env=ENV,
+                        host=None,
+                    )
+                body = json.loads(out.getvalue())
+                if with_reader:
+                    check(
+                        f"W6-{provider}",
+                        f"{provider}: compute-cost answers from the provider's get_cost over the stored facts",
+                        code in (0,)
+                        and body["kind"] == "actual"
+                        and body["status"] in ("SETTLED", "PENDING"),
+                    )
+                else:
+                    check(
+                        f"W7-{provider}",
+                        f"{provider}: a provider built WITHOUT the reader is BLOCKED cost_store_not_configured",
+                        code == 3 and body["code"] == "cost_store_not_configured",
+                    )
+    finally:
+        entry._cost_inputs_loader = saved_loader
+        entry.COST_READER = saved[2]
+    check("W8", "the stored facts were asked for once per answered read", len(asked) == 2)
+
+
 def part_e_entry() -> None:
     saved = (entry._cost_inputs_loader, entry._cost_recorder)
     recorded: list[Any] = []
@@ -1498,10 +1647,14 @@ def part_e_entry() -> None:
             "job-1",
             "--lease-id",
             str(LEASE),
+            "--context",
+            "ctx",
+            "--namespace",
+            "sovra-jobs",
             *extra,
         ]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = entry.main(argv, env={}, host=None)
+            code = entry.main(argv, env=ENV, host=None)
         text_out = out.getvalue()
         return code, json.loads(text_out) if text_out.strip() else None, err.getvalue()
 
@@ -1876,6 +2029,7 @@ def main() -> None:
     part_c_store()
     part_d_binding()
     part_e_entry()
+    part_e2_live_wiring()
     part_f_migration()
     part_g_contract()
     if FAILURES:

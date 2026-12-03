@@ -10090,7 +10090,7 @@ FTF-0807:
     are the lease's, a different one is refused cost_binding_mismatch). `compute-cost --record` appends
     the reconciled cost; a BLOCKED cost writes nothing and keeps its code; cancellation after start keeps
     the started cost; a late, partial or below-accrual bill stays PENDING with its outstanding charge; the lease's recorded accrual is a floor no later reconciliation can lower (enforced in the ledger guard, so a concurrent writer with a stale read is refused too); concurrent writers of one lease are serialised (advisory lock) with one SETTLED row per lease.
-    get_cost is on both providers (CostReader port) and in the 08 contract (additive; no HTTP path). Real
+    get_cost is on both providers (CostReader port; the live callers are `compute-cost`, and the submit/terminate entry points build both providers with the SqlCostReader) and in the 08 contract (additive; no HTTP path). Real
     provider invoices are BLOCKED_EXTERNAL: meter and invoice arrive as supplied records, none invented.
     Not self-certified (Law 4).
   proof_state: L1-PROVEN

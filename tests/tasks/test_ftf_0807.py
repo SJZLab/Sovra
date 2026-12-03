@@ -805,10 +805,14 @@ def part_l_entry() -> None:
             lease,
             "--cost-profile-id",
             prof,
+            "--context",
+            "ctx",
+            "--namespace",
+            "sovra-jobs",
             *extra,
         ]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = entry.main(argv, {})
+            code = entry.main(argv, {"SOVRA_DATABASE_URL": "postgresql://unused"})
         text = out.getvalue().strip()
         return code, (json.loads(text) if text else None), err.getvalue()
 
@@ -1044,6 +1048,8 @@ def part_m_survivors() -> None:
             cancelled=False,
             facts=None,
             record=False,
+            context="ctx",
+            namespace="sovra-jobs",
         )
         saved_loader = entry._cost_inputs_loader
         entry._cost_inputs_loader = lambda environ: (
@@ -1052,7 +1058,9 @@ def part_m_survivors() -> None:
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-                return entry._compute_cost(args, {}, None)
+                return entry._compute_cost(
+                    args, {"SOVRA_DATABASE_URL": "postgresql://unused"}, None
+                )
         finally:
             entry._cost_inputs_loader = saved_loader
 

@@ -57,6 +57,7 @@ from workers.training.compute_estimation import EstimatedMoney, RateProfile
 
 __all__ = [
     "DeclaredFacts",
+    "PreparedCost",
     "RecordedCost",
     "SqlCostReader",
     "StoredCostInputs",
@@ -299,16 +300,31 @@ def _store_code(refusal: str) -> str:
     return "lease_not_found" if "lease refused" in refusal else "cost_store_unavailable"
 
 
+@dataclass(frozen=True)
+class PreparedCost:
+    """What one reconciliation read: the stored facts, the request built from them and the
+    typed result. `record_actual_cost` writes exactly these, so a cost is recorded from the same
+    read that produced it."""
+
+    stored: StoredCostInputs
+    request: CostRequest
+    result: ActualCost | BlockedCost
+
+
 class SqlCostReader:
     """The `CostReader` port of both providers' `get_cost`, for ONE organization: reads the
-    lease, its reconciliation record and its cost binding under row-level security and
-    reconciles them. It writes nothing; `record_actual_cost` is the only writer."""
+    lease, its reconciliation record, its cost binding and its latest ledger row under row-level
+    security (through `load`, `load_cost_inputs` bound to a session factory) and reconciles them.
+    It writes nothing; `record_actual_cost` is the only writer."""
 
-    def __init__(self, session_factory: Callable[[], Session], organization_id: uuid.UUID) -> None:
-        self._factory = session_factory
+    def __init__(self, load: Callable[..., StoredCostInputs], organization_id: uuid.UUID) -> None:
+        self._load = load
         self._organization_id = organization_id
 
     def read(self, provider: str, query: CostQuery) -> ActualCost | BlockedCost:
+        return self.prepare(provider, query).result
+
+    def prepare(self, provider: str, query: CostQuery) -> PreparedCost:
         invoice_required = INVOICE_REQUIRED.get(provider)
         if invoice_required is None:
             raise CostReaderRefused("cost_store_unavailable")
@@ -317,10 +333,22 @@ class SqlCostReader:
             project_id = uuid.UUID(query.project_id)
             profile_id = None if query.cost_profile_id is None else uuid.UUID(query.cost_profile_id)
         except ValueError:
-            return BlockedCost("invalid_request", "an id is not a canonical uuid")
+            return PreparedCost(
+                StoredCostInputs(InstanceLifetime(None, None, False), None, False),
+                CostRequest(
+                    organization_id=str(self._organization_id),
+                    project_id=query.project_id,
+                    job_id=query.job_id,
+                    lease_id=query.lease_id,
+                    provider=provider,
+                    invoice_required=invoice_required,
+                    lifetime=InstanceLifetime(None, None, False),
+                    as_of=datetime.now(UTC),
+                ),
+                BlockedCost("invalid_request", "an id is not a canonical uuid"),
+            )
         try:
-            stored = load_cost_inputs(
-                self._factory,
+            stored = self._load(
                 self._organization_id,
                 provider=provider,
                 job_id=query.job_id,
@@ -331,25 +359,24 @@ class SqlCostReader:
             )
         except ValueError as refused:
             raise CostReaderRefused(_store_code(str(refused))) from None
-        return reconcile_actual_cost(
-            CostRequest(
-                organization_id=str(self._organization_id),
-                project_id=query.project_id,
-                job_id=query.job_id,
-                lease_id=query.lease_id,
-                provider=provider,
-                invoice_required=invoice_required,
-                lifetime=stored.lifetime,
-                as_of=datetime.now(UTC),
-                gpu_count=stored.gpu_count,
-                rate_profile=stored.rate_profile,
-                meter=query.meter,
-                invoice=query.invoice,
-                committed_minimum=query.committed_minimum,
-                pending_charges_open=stored.pending_charges_open,
-                cancelled=query.cancelled,
-                estimate=query.estimate,
-                recorded_accrual=stored.recorded_accrual,
-                recorded_currency=stored.recorded_currency,
-            )
+        request = CostRequest(
+            organization_id=str(self._organization_id),
+            project_id=query.project_id,
+            job_id=query.job_id,
+            lease_id=query.lease_id,
+            provider=provider,
+            invoice_required=invoice_required,
+            lifetime=stored.lifetime,
+            as_of=datetime.now(UTC),
+            gpu_count=stored.gpu_count,
+            rate_profile=stored.rate_profile,
+            meter=query.meter,
+            invoice=query.invoice,
+            committed_minimum=query.committed_minimum,
+            pending_charges_open=stored.pending_charges_open,
+            cancelled=query.cancelled,
+            estimate=query.estimate,
+            recorded_accrual=stored.recorded_accrual,
+            recorded_currency=stored.recorded_currency,
         )
+        return PreparedCost(stored, request, reconcile_actual_cost(request))

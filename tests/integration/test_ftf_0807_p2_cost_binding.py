@@ -238,12 +238,12 @@ def check_ledger(
         )
         check(
             f"binding: {label} is refused cost_binding_mismatch and writes nothing ({err_x!r})",
-            code == 2 and body_x is None and "cost_binding_mismatch" in err_x and total() == before,
+            code == 3 and body_x["code"] == "cost_binding_mismatch" and total() == before,
         )
     code, body_r, err_r = entry("local_nvidia", org_a, "job-local", local_id, other_a)
     check(
-        f"binding: even the read-only entry refuses another profile ({err_r!r})",
-        code == 2 and "cost_binding_mismatch" in err_r,
+        f"binding: even the read-only entry refuses another profile ({body_r})",
+        code == 3 and body_r["code"] == "cost_binding_mismatch",
     )
 
     # --- a SETTLED entry is final ---------------------------------------------------------------
@@ -383,13 +383,15 @@ def check_ledger(
             and env.app_rows(org_b, sql, l=local_id)[0]["n"] == 0
             and env.app_rows(None, sql, l=local_id)[0]["n"] == 0,
         )
-    code_f, _, err_f = entry("local_nvidia", org_b, "job-local", local_id, profile_b, "--record")
-    code_m, _, err_m = entry(
+    code_f, body_f, err_f = entry(
+        "local_nvidia", org_b, "job-local", local_id, profile_b, "--record"
+    )
+    code_m, body_m, err_m = entry(
         "local_nvidia", org_b, "job-local", uuid.uuid4(), profile_b, "--record"
     )
     check(
         f"B recording A's lease answers exactly like a missing lease ({err_f!r})",
-        code_f == 2 and code_m == 2 and err_f == err_m and "lease_not_found" in err_f,
+        code_f == 3 and code_m == 3 and body_f == body_m and body_f["code"] == "lease_not_found",
     )
     # --- a recorded charge is never lowered by a later reconciliation ---------------------------
     now_iso = datetime.now(UTC).isoformat()
@@ -906,6 +908,10 @@ def main() -> None:
             job_id,
             "--lease-id",
             str(lease),
+            "--context",
+            "proof-context",
+            "--namespace",
+            "sovra-jobs",
             *profile_args,
             *extra,
         ]
@@ -957,12 +963,12 @@ def main() -> None:
     code_b, body_b, err_b = entry("local_nvidia", org_b, "job-local", local_id, profile_id)
     code_m, body_m, err_m = entry("local_nvidia", org_b, "job-local", uuid.uuid4(), profile_id)
     check(
-        f"CLI: B naming A's lease is the same usage error as a missing lease ({err_b!r})",
-        code_b == 2
-        and code_m == 2
-        and body_b is None
-        and err_b == err_m
-        and "lease_not_found" in err_b,
+        f"CLI: B naming A's lease is the same BLOCKED answer as a missing lease ({body_b})",
+        code_b == 3
+        and code_m == 3
+        and body_b == body_m
+        and body_b["status"] == "BLOCKED"
+        and body_b["code"] == "lease_not_found",
     )
     code, body, _ = entry("local_nvidia", org_b, "job-b", b_lease_id, profile_id)
     check(

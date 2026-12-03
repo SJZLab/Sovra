@@ -103,7 +103,7 @@ FTF-H018 lands.
   promise. `unbounded_pending` is true while the amount itself can still grow (lifetime open,
   termination unverified, open pending charge); `outstanding` is then a floor, not what is left to
   pay.
-  Add `--record` to append the reconciled cost to the actual-cost ledger (FTF-0807-P2). The first
+  `compute-cost` calls the provider's `get_cost`; both providers are built with the cost reader on the same `SOVRA_DATABASE_URL` as the lease store (none configured: BLOCKED `cost_store_not_configured`). A BYOC cost also needs `--context` and `--namespace`. A refusal of the store (an unknown lease, a different profile) is BLOCKED with its code. Add `--record` to append the reconciled cost to the actual-cost ledger (FTF-0807-P2). The first
   record binds the lease to the `--cost-profile-id` and `--gpu-count` you name; afterwards both come
   from that binding and naming a different one is refused (`cost_binding_mismatch`). A BLOCKED cost
   (its `code` is printed, exit 3) writes nothing. Recording the same reconciliation again adds
