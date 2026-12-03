@@ -44,6 +44,10 @@ metadata:
 spec:
   serviceName: openbao
   replicas: 1
+  # A chart upgrade never restarts (and so re-seals) OpenBao by itself: a changed pod spec waits
+  # until the operator deletes the pod deliberately and unseals it again (README.md, "Upgrade").
+  updateStrategy:
+    type: OnDelete
   selector:
     matchLabels:
       {{- include "sovra.selector" (dict "root" . "name" "openbao") | nindent 6 }}

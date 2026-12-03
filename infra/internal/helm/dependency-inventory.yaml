@@ -214,7 +214,7 @@ entries:
     kind: component_package
     owner: inspect_ai
     provision: deferred
-    deferred_to: FTF-R008-P2a2b
+    deferred_to: FTF-R008-P2c
     placement: not_applicable
     auth: {method: not_a_network_service}
     backup: none (a pinned package inside the evaluation-worker image)

@@ -455,6 +455,14 @@ def check_rendered(docs: Docs) -> list[str]:
         ),
         "",
     )
+    bao_set = next(
+        (d for d in by_kind(docs, "StatefulSet") if d["metadata"]["name"] == "openbao"), {}
+    )
+    check(
+        "R04",
+        (bao_set.get("spec") or {}).get("updateStrategy", {}).get("type") == "OnDelete",
+        "OpenBao can be restarted (and re-sealed) by a chart upgrade: its update strategy is not OnDelete",
+    )
     check(
         "R04",
         bao.get("command")
@@ -1276,6 +1284,13 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         lambda d: _drop_env(d, "Deployment", "mlflow", "SOVRA_MLFLOW_TLS_CERT_FILE"),
     ),
     ("R04", "OpenBao with a plaintext listener", _bao_plaintext),
+    (
+        "R04",
+        "OpenBao rolled by a chart upgrade",
+        lambda d: _first(d, "StatefulSet", "openbao")["spec"].update(
+            updateStrategy={"type": "RollingUpdate"}
+        ),
+    ),
     (
         "R04",
         "OpenBao also loading the image's own config",
