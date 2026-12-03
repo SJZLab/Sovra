@@ -817,7 +817,7 @@ const uxQuery = (locale: string) =>
 test("FTF-UX07 FTF-04A03 real build: Load repositories and Load more keep focus while busy, land on the new list, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       await page.goto(`${base}/github-repositories?${uxQuery(locale)}`, {
         waitUntil: "networkidle",
@@ -867,7 +867,7 @@ test("FTF-UX07 FTF-04A03 real build: Load repositories and Load more keep focus 
 test("FTF-UX07 FTF-04A04 real build: Load branches, Load more and Resolve keep focus while busy, land on the new content, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       await page.goto(
         `${base}/github-branch?${uxQuery(locale)}&targetApplicationConnectionId=${PROJECT_UX}`,
@@ -940,7 +940,7 @@ test("FTF-UX07 FTF-04A04 real build: Load branches, Load more and Resolve keep f
 test("FTF-UX07 FTF-04A18 real build: Load, Reload (empty) and Select keep focus while busy, land on the new content, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `04A18 ${locale}`;
       const common = {
@@ -1097,7 +1097,7 @@ test("FTF-0516-F2 r1 real build: a Load more that finishes after the user moved 
 test("FTF-UX07 FTF-04A21 real build: Retry, Save draft, Submit for review and Lock keep focus while busy, land on the outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `04A21 ${locale}`;
       const tt = (key: Parameters<typeof t04a21>[0]) => t04a21(key, locale);
@@ -1178,7 +1178,7 @@ test("FTF-UX07 FTF-0602 real build: Load cases, Load more, Import and Save keep 
   };
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `0602 ${locale}`;
       const tt = (key: Parameters<typeof t0602>[0], vars?: Record<string, number>) =>
@@ -1257,7 +1257,7 @@ test("FTF-UX07 FTF-0602 real build: Load cases, Load more, Import and Save keep 
 test("FTF-UX07 FTF-0603 real build: Load suite (from the empty state) and Lock (after Confirm) keep focus while busy, land on the summary or the outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `0603 ${locale}`;
       await page.goto(`${base}/suite-validation?${uxQuery(locale)}&suiteId=${SUITE_LOCK}`, {
@@ -1334,7 +1334,7 @@ test("FTF-UX07 FTF-0603 real build: Load suite (from the empty state) and Lock (
 test("FTF-UX07 FTF-H011 real build: Read file and Preview keep focus while busy (Preview hands it to step 3's own busy Preview), land on the next step or the result, and announce it (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `H011 ${locale}`;
       const m = (key: keyof typeof STRINGS_H011, n?: number) =>
