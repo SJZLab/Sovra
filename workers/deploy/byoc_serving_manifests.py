@@ -28,7 +28,7 @@ from packages.security.network_policy_templates import (
     render_network_policy_manifest,
 )
 
-from workers.deploy.serving_pod import API_KEY_ENV
+from workers.deploy.serving_pod import API_KEY_ENV, TERMINATION_MESSAGE_PATH
 
 READINESS_PATH: Final = "/health/ready"
 READINESS_PERIOD_S: Final = 5
@@ -120,6 +120,10 @@ def serving_container_additions(declaration: ServingPodDeclaration) -> dict[str,
             "name": WEIGHTS_VOLUME,
             "persistentVolumeClaim": {"claimName": declaration.weights_claim, "readOnly": True},
         },
+        # The pod's final typed answer reaches the controller as the container's termination
+        # message (the file, never "FallbackToLogsOnError": the log is not the answer's source).
+        "terminationMessagePath": TERMINATION_MESSAGE_PATH,
+        "terminationMessagePolicy": "File",
         # The only readiness signal: the kubelet's httpGet of the pod's own /health/ready.
         "readinessProbe": {
             "httpGet": {"path": READINESS_PATH, "port": declaration.front_port},
@@ -169,6 +173,13 @@ def pod_exposure(pod: Mapping[str, object], declaration: ServingPodDeclaration) 
         "value" in e for c in containers for e in c.get("env") or [] if e.get("name") == API_KEY_ENV
     ):
         findings.append("api_key_inline")
+    serving = [c for c in spec.get("containers") or [] if c.get("ports")]
+    if not serving or any(
+        (c.get("terminationMessagePath"), c.get("terminationMessagePolicy"))
+        != (TERMINATION_MESSAGE_PATH, "File")
+        for c in serving
+    ):
+        findings.append("termination_message")
     return findings + probe_findings(containers, declaration)
 
 

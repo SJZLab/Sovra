@@ -256,6 +256,8 @@ def manifest_suite() -> None:
                     "ports": additions["ports"],
                     "env": additions["env"],
                     "readinessProbe": additions["readinessProbe"],
+                    "terminationMessagePath": additions["terminationMessagePath"],
+                    "terminationMessagePolicy": additions["terminationMessagePolicy"],
                     "volumeMounts": [
                         {"name": "scratch", "mountPath": "/tmp"},
                         additions["volumeMount"],
@@ -276,7 +278,31 @@ def manifest_suite() -> None:
             }
         ],
     )
+    check(
+        "pod: the final answer is the container's termination message, from the file",
+        (additions["terminationMessagePath"], additions["terminationMessagePolicy"])
+        == ("/dev/termination-log", "File"),
+    )
     for label, mutate, finding in (
+        (
+            "termination message from the log",
+            lambda p: p["spec"]["containers"][0].__setitem__(
+                "terminationMessagePolicy", "FallbackToLogsOnError"
+            ),
+            "termination_message",
+        ),
+        (
+            "termination message elsewhere",
+            lambda p: p["spec"]["containers"][0].__setitem__(
+                "terminationMessagePath", "/tmp/answer"
+            ),
+            "termination_message",
+        ),
+        (
+            "no termination message policy",
+            lambda p: p["spec"]["containers"][0].pop("terminationMessagePolicy"),
+            "termination_message",
+        ),
         ("hostNetwork", lambda p: p["spec"].__setitem__("hostNetwork", True), "hostNetwork"),
         (
             "hostPort",
@@ -1086,10 +1112,12 @@ def pod_fail_closed(fx: Any) -> None:
             launched.append(argv)
             raise OSError("a refused engine is never launched")
 
+        finals: list[Any] = []
         rc = sp.run_pod(
             pod.plan(),
             api_key="sk-pod-key",
             validate=refuse,
+            final=finals.append,
             launch=never,
             probe=ScriptedProbe(),
             stop=threading.Event(),
@@ -1104,6 +1132,12 @@ def pod_fail_closed(fx: Any) -> None:
             and last.get("status") == status
             and last.get("code") == "vllm_engine_not_installed"
             and launched == [],
+        )
+        check(
+            f"pod: the termination message is exactly the printed final answer, content-free ({finals})",
+            finals == [last]
+            and set(last) == {"status", "deployment_id", "code", "outcome"}
+            and "sk-pod-key" not in json.dumps(finals),
         )
 
     probe = ScriptedProbe()
@@ -1126,6 +1160,42 @@ def pod_fail_closed(fx: Any) -> None:
                     os.killpg(process.pid, signal.SIGKILL)
 
 
+def termination_message_writer(fx: Any) -> None:
+    """The production writer: the final answer as JSON at the termination-message path; never
+    more than Kubernetes keeps (4096 bytes), never an exception out of the pod's last step."""
+    target = Path(fx.base) / f"termination-{uuid.uuid4().hex[:6]}"
+    answer = {"status": "FAILED", "deployment_id": "d", "code": "x", "outcome": "x"}
+    sp.write_termination_message(answer, str(target))
+    check(
+        "termination message: the answer as JSON at the path",
+        json.loads(target.read_text()) == answer,
+    )
+    oversized = Path(fx.base) / f"termination-big-{uuid.uuid4().hex[:6]}"
+    sp.write_termination_message({"status": "x" * 5000}, str(oversized))
+    check("termination message: over 4096 bytes is never written", not oversized.exists())
+    sp.write_termination_message(answer, str(Path(fx.base) / "missing-dir" / "t"))
+    check(
+        "termination message: the default path is Kubernetes' own",
+        sp.TERMINATION_MESSAGE_PATH == "/dev/termination-log"
+        and sp.TERMINATION_MESSAGE_MAX_BYTES == 4096,
+    )
+    check(
+        "termination message: every literal code the pod ends with is in the closed set",
+        {
+            "authentication_required",
+            "serving_config_mismatch",
+            "engine_launch_failed",
+            "engine_exited",
+            "termination_unverified",
+            "startup_timeout",
+            "authentication_not_enforced",
+        }
+        <= sp.POD_OUTCOME_CODES
+        and "TERMINATED" not in sp.POD_OUTCOME_CODES
+        and "ready" not in sp.POD_OUTCOME_CODES,
+    )
+
+
 def _load_entry() -> Any:
     import importlib.util
 
@@ -1146,6 +1216,7 @@ def main() -> None:
         readiness_tracking(fx)
         pod_group_termination(fx)
         pod_fail_closed(fx)
+        termination_message_writer(fx)
     finally:
         fx.close()
     failures = FAILURES + p1.FAILURES

@@ -577,6 +577,178 @@ def lifetimes(factory: Any) -> None:
             final.state == "terminated" and final.failure_code == code,
         )
 
+    # The pod's final answer as its container's termination message (Control plane route (a)):
+    # read first, accepted only as a KNOWN code; then the log head; then engine_exited.
+    answer = json.dumps(
+        {
+            "status": "FAILED",
+            "deployment_id": "d",
+            "code": "authentication_not_enforced",
+            "outcome": "authentication_not_enforced",
+        },
+        sort_keys=True,
+    )
+    event = '{"event": "log", "job_id": "d", "level": "warning", "message_code": "front_saturated"}'
+    long_log = (event + "\n") * (70 * 1024 // (len(event) + 1)) + answer + "\n"
+    for label, log, message, where, own, code in (
+        (
+            "the answer behind a 70 KiB log",
+            long_log,
+            answer,
+            "state",
+            True,
+            "authentication_not_enforced",
+        ),
+        (
+            "the same log with no message: the head loses it",
+            long_log,
+            None,
+            "state",
+            True,
+            "engine_exited",
+        ),
+        (
+            "a restarted container: the message in lastState",
+            "",
+            answer,
+            "lastState",
+            True,
+            "authentication_not_enforced",
+        ),
+        (
+            "a malformed message falls back to the log",
+            '{"outcome": "serving_config_mismatch"}',
+            "{not json",
+            "state",
+            True,
+            "serving_config_mismatch",
+        ),
+        (
+            "an unknown code is never accepted",
+            "",
+            '{"outcome": "all_good"}',
+            "state",
+            True,
+            "engine_exited",
+        ),
+        (
+            "a pod cannot write itself a success",
+            "",
+            '{"status": "TERMINATED", "outcome": "terminated"}',
+            "state",
+            True,
+            "engine_exited",
+        ),
+        (
+            "a message past 4096 bytes is cut, then not accepted",
+            "",
+            json.dumps({"outcome": "authentication_not_enforced", "pad": "x" * 5000}),
+            "state",
+            True,
+            "engine_exited",
+        ),
+        ("another lease's pod is never read", "", answer, "state", False, "engine_exited"),
+        (
+            "a log line with an unknown code is never accepted",
+            '{"outcome": "all_good"}',
+            None,
+            "state",
+            True,
+            "engine_exited",
+        ),
+    ):
+        w = World(factory)
+        w.ready_on_first_poll()
+        row = w.start(key=f"tm-{abs(hash(label)) % 100000}").deployment
+        lease_id = row.provider_ref
+        pod_status: dict[str, Any] = {"phase": "Failed"}
+        if message is not None:
+            pod_status["containerStatuses"] = [
+                {"name": "job", where: {"terminated": {"exitCode": 4, "message": message}}}
+            ]
+        w.k.pods.append(
+            {
+                "metadata": {
+                    "name": f"pod-{lease_id[:8]}",
+                    "creationTimestamp": "2026-12-01T12:00:05Z",
+                    "labels": {
+                        bk.ORGANIZATION_LABEL: ORG,
+                        bk.PROJECT_LABEL: PROJECT,
+                        bk.LEASE_LABEL: lease_id if own else "lease-of-someone-else",
+                    },
+                },
+                "status": pod_status,
+            }
+        )
+        w.k.logs[f"pod-{lease_id[:8]}"] = log
+        w.k.set_job(
+            failed=1,
+            conditions=[{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}],
+        )
+        w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+        final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"termination message: {label} -> {code} ({final.failure_code})",
+            final.state == "terminated" and final.failure_code == code,
+        )
+
+    # The provider's read itself: newest owned pod first, malformed entries skipped, an empty
+    # message is no message, the cut is exactly 4096 bytes, an unreadable cluster is None.
+    w = World(factory)
+    w.ready_on_first_poll()
+    lease_id = w.start(key="tm-read").deployment.provider_ref
+
+    def pod(name: str, created: str, statuses: list[Any], lease: str = lease_id) -> dict[str, Any]:
+        return {
+            "metadata": {
+                "name": name,
+                "creationTimestamp": created,
+                "labels": {
+                    bk.ORGANIZATION_LABEL: ORG,
+                    bk.PROJECT_LABEL: PROJECT,
+                    bk.LEASE_LABEL: lease,
+                },
+            },
+            "status": {"phase": "Failed", "containerStatuses": statuses},
+        }
+
+    def ended(message: str, where: str = "state") -> dict[str, Any]:
+        return {"name": "job", where: {"terminated": {"message": message}}}
+
+    w.k.pods[:] = [
+        pod("newer", "2026-12-01T12:00:09Z", ["junk", ended(""), ended("new", "lastState")]),
+        pod("older", "2026-12-01T12:00:01Z", [ended("old")]),
+        pod("foreign", "2026-12-01T12:00:30Z", [ended("theirs")], lease="lease-of-someone-else"),
+    ]
+    check(
+        "termination message: the newest owned pod, past junk and empty entries",
+        w.provider.termination_message(lease_id) == "new",
+    )
+    w.k.ignore_selector = True  # a cluster that answers past the label selector
+    check(
+        "termination message: another lease's newer pod is never read, even unselected",
+        w.provider.termination_message(lease_id) == "new",
+    )
+    w.k.ignore_selector = False
+    w.k.pods[:] = [pod("only", "2026-12-01T12:00:01Z", [ended("é" * 3000)])]
+    cut = w.provider.termination_message(lease_id) or ""
+    check(
+        "termination message: cut to exactly 4096 bytes",
+        len(cut.encode("utf-8")) == 4096 and cut == "é" * 2048,
+    )
+    w.k.pods[:] = [pod("none", "2026-12-01T12:00:01Z", [{"name": "job", "state": {}}])]
+    check(
+        "termination message: none written -> None",
+        w.provider.termination_message(lease_id) is None,
+    )
+    w.k.pods[:] = [pod("only", "2026-12-01T12:00:01Z", [ended("x")])]
+    w.k.fail["pods"] = t804.R(1, "", "Error from server (Forbidden): pods is forbidden")
+    check(
+        "termination message: an unreadable cluster -> None",
+        w.provider.termination_message(lease_id) is None,
+    )
+    del w.k.fail["pods"]
+
     w = World(factory)
     w.ready_on_first_poll()
     row = w.start(key="vanishes").deployment

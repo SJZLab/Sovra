@@ -40,6 +40,7 @@ from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
 from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     ENGINE_PYTHON,
+    VLLM_SERVING_ERROR_CODES,
     CompiledServingInputs,
     ServingDeclaration,
     VerifiedArtifactRef,
@@ -181,6 +182,40 @@ def pod_declaration(api_key_secret_ref: str, engine_port: int, mount: Path) -> S
     )
 
 
+# The pod's final answer is also its container's termination message (Kubernetes reads the file
+# at TERMINATION_MESSAGE_PATH when the container ends, at most 4096 bytes): the controller then
+# never depends on where that answer falls in a long container log.
+TERMINATION_MESSAGE_PATH: Final = "/dev/termination-log"
+TERMINATION_MESSAGE_MAX_BYTES: Final = 4096
+# Every code a serving pod can end with -- the closed set the controller accepts from a pod.
+POD_OUTCOME_CODES: Final = frozenset(VLLM_SERVING_ERROR_CODES) | frozenset(
+    {
+        "authentication_required",
+        "serving_config_mismatch",
+        "engine_launch_failed",
+        "engine_exited",
+        "termination_unverified",
+        "startup_timeout",
+        "authentication_not_enforced",
+    }
+)
+
+
+def write_termination_message(
+    document: Mapping[str, object], path: str = TERMINATION_MESSAGE_PATH
+) -> None:
+    """The final answer, exactly as the pod prints it (status, deployment id, typed code; no key,
+    prompt or payload), written where Kubernetes takes the termination message from. Best effort:
+    an unwritable path leaves the log, then `engine_exited`, as the controller's reading."""
+    text = json.dumps(dict(document), sort_keys=True)
+    if len(text.encode("utf-8")) > TERMINATION_MESSAGE_MAX_BYTES:
+        return
+    try:
+        Path(path).write_text(text, encoding="utf-8")
+    except OSError:
+        return
+
+
 def launch_pinned_engine(
     argv: Sequence[str], env: Mapping[str, str], cwd: Path
 ) -> subprocess.Popen[bytes]:
@@ -226,6 +261,7 @@ def run_pod(
     probe_interval_s: float = 5.0,
     startup_timeout_s: float = 900.0,
     stop_grace_s: float = 30.0,
+    final: Callable[[Mapping[str, object]], None] = lambda document: None,
 ) -> int:
     def log(level: str, code: str) -> None:
         events(
@@ -240,6 +276,7 @@ def run_pod(
             document["code"] = code
             document["outcome"] = code
         emit(document)
+        final(document)  # the same answer, as the container's termination message
         log("info" if code is None else "error", code or status.lower())
         return exit_code
 

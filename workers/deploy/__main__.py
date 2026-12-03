@@ -124,7 +124,13 @@ def _serving_pod(plan_json: str, environ: Mapping[str, str]) -> int:
         validate_with_pinned_vllm,
     )
     from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import HttpEngineProbe
-    from workers.deploy.serving_pod import API_KEY_ENV, launch_pinned_engine, parse_plan, run_pod
+    from workers.deploy.serving_pod import (
+        API_KEY_ENV,
+        launch_pinned_engine,
+        parse_plan,
+        run_pod,
+        write_termination_message,
+    )
 
     try:
         plan = parse_plan(plan_json)
@@ -147,6 +153,7 @@ def _serving_pod(plan_json: str, environ: Mapping[str, str]) -> int:
             run_dir=Path(environ.get("TMPDIR", "/tmp")) / "serving",  # noqa: S108 -- the pod's emptyDir
             events=_event_to_stderr,
             emit=_print,
+            final=write_termination_message,
         )
     finally:
         for sig, handler in previous.items():

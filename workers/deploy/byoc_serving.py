@@ -62,7 +62,13 @@ from workers.deploy.byoc_serving_manifests import (
     service_exposure,
     serving_container_additions,
 )
-from workers.deploy.serving_pod import PodPlan, plan_arguments, pod_declaration
+from workers.deploy.serving_pod import (
+    POD_OUTCOME_CODES,
+    TERMINATION_MESSAGE_MAX_BYTES,
+    PodPlan,
+    plan_arguments,
+    pod_declaration,
+)
 from workers.training.byoc_kubernetes_provider import (
     DELETE_TIMEOUT_SECONDS,
     KUBECTL_TIMEOUT_SECONDS,
@@ -121,6 +127,8 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
         container["env"] = additions["env"]
         container["volumeMounts"] = [*container["volumeMounts"], additions["volumeMount"]]
         container["readinessProbe"] = additions["readinessProbe"]
+        container["terminationMessagePath"] = additions["terminationMessagePath"]
+        container["terminationMessagePolicy"] = additions["terminationMessagePolicy"]
         spec["volumes"] = [*spec["volumes"], additions["volume"]]
         findings = pod_exposure(pod, self._serving)
         if findings:
@@ -306,6 +314,28 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
             if uid and owned and ready and self._owned(pod, lease_id):
                 return True
         return False
+
+    def termination_message(self, lease_id: str) -> str | None:
+        """The serving container's termination message on THIS lease's own pods (the same
+        labelled pod list `pod_ready` reads: no other namespace, no other verb), newest pod
+        first, cut to TERMINATION_MESSAGE_MAX_BYTES. None when there is none or the cluster
+        cannot be read. Untrusted pod output: the controller accepts only a known typed code."""
+        try:
+            pods = self._list("pods", lease_id)
+        except _ClusterUnreadable:
+            return None
+        # `_list` keeps only pods whose labels name this tenant and this lease (`_owned`).
+        pods.sort(key=lambda p: str(_dict(p.get("metadata")).get("creationTimestamp", "")))
+        for pod in reversed(pods):
+            for status in _dict(pod.get("status")).get("containerStatuses") or []:
+                if not isinstance(status, dict):
+                    continue
+                for state in (_dict(status.get("state")), _dict(status.get("lastState"))):
+                    message = _dict(state.get("terminated")).get("message")
+                    if isinstance(message, str) and message:
+                        raw = message.encode("utf-8")[:TERMINATION_MESSAGE_MAX_BYTES]
+                        return raw.decode("utf-8", errors="ignore")
+        return None
 
     def deadline_elapsed(self, lease_id: str) -> bool:
         """True when Kubernetes failed the Job at its activeDeadlineSeconds."""
@@ -613,20 +643,35 @@ class ByocServingController:
         return _status(row, target, f"job_{job.state}_ready_{job.ready}")
 
     def _pod_code(self, lease_id: str) -> str:
-        """The typed code the serving pod printed in its last answer (e.g. a refused engine
-        identity or a plan the mounted files do not reproduce); `engine_exited` otherwise. Read
-        by pattern: the provider's log redaction may have rewritten other fields of the line.
+        """The typed code the serving pod ended with (e.g. a refused engine identity, a plan the
+        mounted files do not reproduce, an unsafe engine), from the first source that holds a
+        KNOWN code (serving_pod.POD_OUTCOME_CODES -- pod output is untrusted, so a pod can never
+        write itself a success or an unknown code):
 
-        The answer is the LAST line carrying an outcome, not the last line: the pod writes its
-        answer on stdout and then its content-free `log` event on stderr, and both reach the
-        container log. The engine's own output goes to a file in the pod (`engine.log`), so the
-        container log is a handful of lines, far inside the provider's head-of-log byte bound."""
+          1. the container's termination message: the pod's final answer, written to the file
+             Kubernetes reads when the container ends (at most 4096 bytes). It does not depend
+             on the log, whose size grows with the front's events for the whole serving life;
+          2. the container log's head (the provider reads at most 64 KiB from the start): the
+             LAST line carrying an outcome -- the pod prints its answer, then its log event;
+          3. otherwise `engine_exited`.
+
+        A node that dies before its kubelet records the termination message leaves the log, then
+        `engine_exited`: the deployment ends FAILED either way, never as a success (Law 17)."""
+        message = self._provider.termination_message(lease_id)
+        if isinstance(message, str):
+            try:
+                document = json.loads(message)
+            except ValueError:
+                document = None
+            outcome = document.get("outcome") if isinstance(document, dict) else None
+            if isinstance(outcome, str) and outcome in POD_OUTCOME_CODES:
+                return outcome
         logs = self._provider.get_logs_now(lease_id)
         text = getattr(logs, "text", "")
         lines = text.splitlines() if isinstance(text, str) else []
         for line in reversed(lines):
             found = _OUTCOME.search(line)
-            if found:
+            if found and found.group(1) in POD_OUTCOME_CODES:
                 return found.group(1)
         return "engine_exited"
 
