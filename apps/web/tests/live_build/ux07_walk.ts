@@ -1,0 +1,89 @@
+// FTF-UX07: the one walk every action pin runs, in one of three stub modes (see ux07_stub.ts).
+//
+// - slow (1.5 s): focus stays on the pressed trigger while it is busy (aria-busy, never native
+//   disabled), the start phrase is said once the 1 s delay passes, then focus lands on the
+//   expected new content and the status region carries the RESULT phrase.
+// - fast (~300 ms): the same landing and the same result phrase (never only "Loading…").
+// - refuse (4xx): focus lands on the error, which is connected and named as an alert.
+// In every case the focused element is connected and is not <body>, and the status region is not
+// inside an aria-hidden or inert subtree.
+import type { Locator, Page } from "@playwright/test";
+import { expect } from "vitest";
+
+import { ux07, type Ux07Mode } from "../support/ux07_stub";
+
+export interface Ux07Action {
+  where: string;
+  mode: Ux07Mode;
+  /** Locates the trigger. Focused, then pressed with Enter. */
+  trigger: Locator;
+  /** data-testid of the polite status region the screen announces through. */
+  status: string;
+  /** The start phrase (said only on the slow run). */
+  start: string;
+  /** The result phrase on success. */
+  result: string;
+  /** data-testid that should hold focus after success. */
+  focusOk: string;
+  /** data-testid that should hold focus after a refusal. */
+  focusRefused: string;
+}
+
+export async function activeId(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const el = document.activeElement;
+    if (!el || el === document.body) return "BODY";
+    if (!el.isConnected) return "DETACHED";
+    return (
+      el.getAttribute("data-testid") ??
+      `${el.tagName}${el.getAttribute("aria-busy") === "true" ? "[busy]" : ""}`
+    );
+  });
+}
+
+export async function walkAction(page: Page, a: Ux07Action): Promise<void> {
+  ux07.mode = a.mode;
+  const where = (step: string) => `${a.where} [${a.mode}]: ${step}`;
+  const region = page.getByTestId(a.status);
+  const said = () => region.textContent();
+  await a.trigger.focus();
+  const triggerId = await activeId(page);
+  await page.keyboard.press("Enter");
+  if (a.mode === "slow") {
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const el = document.activeElement as HTMLButtonElement | null;
+            if (!el || el === document.body) return "BODY";
+            return `${el.getAttribute("aria-busy")}|${el.disabled}`;
+          }),
+        { message: where("busy, focusable, not disabled"), timeout: 1000, interval: 25 },
+      )
+      .toBe("true|false");
+    expect(await activeId(page), where("focus stays on the trigger")).toBe(triggerId);
+    await expect
+      .poll(said, { message: where("start said"), timeout: 1400, interval: 50 })
+      .toBe(a.start);
+    expect(await activeId(page), where("still on the trigger after the start")).toBe(triggerId);
+  }
+  const target = a.mode === "refuse" ? a.focusRefused : a.focusOk;
+  await expect
+    .poll(() => activeId(page), { message: where("focus after settling"), timeout: 5000 })
+    .toBe(target);
+  if (a.mode === "refuse") {
+    expect(
+      await page
+        .getByTestId(a.focusRefused)
+        .evaluate((el) => el.matches('[role="alert"]') || !!el.querySelector('[role="alert"]')),
+      where("the error is an alert"),
+    ).toBe(true);
+    expect(await said(), where("a refusal never leaves the start phrase")).not.toBe(a.start);
+  } else {
+    expect(await said(), where("result phrase")).toBe(a.result);
+  }
+  expect(
+    await region.evaluate((el) => el.closest('[aria-hidden="true"],[inert]') === null),
+    where("status region is exposed"),
+  ).toBe(true);
+}

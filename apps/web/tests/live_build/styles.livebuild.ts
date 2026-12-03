@@ -21,6 +21,9 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
 import { M0516 } from "../../components/dataset-factory/strings_0516";
 import { browserLaunchOptions } from "../support/browser_launch";
+import { ORG_UX, PROJECT_UX, UX07_MODES, handleUx07 } from "../support/ux07_stub";
+import { t04a03 } from "../../components/target-application/strings_04a03";
+import { walkAction } from "./ux07_walk";
 import {
   DATASET_F2,
   ISSUE_A,
@@ -111,6 +114,8 @@ beforeAll(async () => {
     }
     // FTF-0516-F2: the issues screen's live flow (slow report, a second page, decisions).
     if (await handleIssuesFlow(req, res)) return;
+    // FTF-UX07: the severity-3 screens' actions, fast / slow / refused.
+    if (await handleUx07(req, res)) return;
     const hit = (req.method === "GET" ? routes : postRoutes)[req.url ?? ""];
     const [status, body] = hit ?? [404, { detail: "not_found" }];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -686,3 +691,45 @@ test("FTF-0516-F2 real build: Load report, Load more and Record decision keep fo
     await context.close();
   }
 }, 120_000);
+
+// FTF-UX07 (PR A): each severity-3 screen's actions on the real build, in the three cases.
+const uxQuery = (locale: string) =>
+  `organizationId=${ORG_UX}&projectId=${PROJECT_UX}&lang=${locale}`;
+
+test("FTF-UX07 FTF-04A03 real build: Load repositories and Load more keep focus while busy, land on the new list, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      await page.goto(`${base}/github-repositories?${uxQuery(locale)}`, {
+        waitUntil: "networkidle",
+      });
+      await page.getByTestId("github-credential-input").fill("ghs_token");
+      const where = `04A03 ${locale}`;
+      await walkAction(page, {
+        where: `${where} Load repositories`,
+        mode,
+        trigger: page.getByTestId("github-load-repositories-button"),
+        status: "github-repository-status",
+        start: t04a03("loadingRepositories", locale),
+        result: t04a03("loadedResult", locale, { count: 1 }),
+        focusOk: "github-repository-list-note",
+        focusRefused: "github-repository-error",
+      });
+      if (mode !== "refuse") {
+        await walkAction(page, {
+          where: `${where} Load more`,
+          mode,
+          trigger: page.getByTestId("github-load-more-button"),
+          status: "github-repository-status",
+          start: t04a03("loadingRepositories", locale),
+          result: t04a03("moreResult", locale, { count: 1 }),
+          focusOk: "github-repository-option-acme/repo-2",
+          focusRefused: "github-repository-error",
+        });
+      }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 180_000);
