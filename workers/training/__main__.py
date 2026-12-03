@@ -154,6 +154,7 @@ from workers.training.compute_estimation import (
     ThroughputObservation,
 )
 from workers.training.local_nvidia_provider import (
+    COMPUTE_APPS_QUERY,
     ApprovedLocalPaths,
     ComputeInventory,
     ComputeLease,
@@ -162,6 +163,7 @@ from workers.training.local_nvidia_provider import (
     LeaseStore,
     LocalNvidiaProvider,
     TerminationResult,
+    compute_app_devices,
 )
 from workers.training.nvidia_environment_validation import (
     EnvironmentRequirements,
@@ -1565,23 +1567,47 @@ def _sweep_organizations(args: argparse.Namespace, environ: Mapping[str, str]) -
 # times --every ends the process (SIGALRM), so the container's restart policy applies.
 SWEEP_LIVENESS_FILE_ENV = "SOVRA_SWEEP_LIVENESS_FILE"
 PASS_DEADLINE_FACTOR = 5
-GPU_PROCESS_QUERY = ("nvidia-smi", "--query-compute-apps=gpu_uuid", "--format=csv,noheader")
 
 
 def _gpu_compute_devices(host: HostAccess) -> frozenset[str]:
-    """FTF-0809-P3: the devices this host's GPU compute processes run on (their UUIDs only; no
-    pid or command line is read). No `nvidia-smi` on the host is `GpuProcessesAbsent`; any other
-    failure or an unexpected line is an unreadable inventory (raised)."""
-    done = host.run(GPU_PROCESS_QUERY, timeout=30)
+    """FTF-0809-P3: the devices this host's GPU compute processes run on. FTF-0809-P3-F1: the
+    same query and parser as FTF-0802-F1's free-device check (`COMPUTE_APPS_QUERY`,
+    `compute_app_devices`); only the device UUIDs leave the parser, so no pid reaches an alert,
+    a log line, the liveness file or telemetry. No `nvidia-smi` on the host is
+    `GpuProcessesAbsent`; any other failure or an unexpected line is an unreadable inventory
+    (raised)."""
+    done = host.run(COMPUTE_APPS_QUERY, timeout=30)
     if done.returncode is None and not done.timed_out:
         raise sweeper.GpuProcessesAbsent()
     if done.timed_out or done.returncode != 0:
         raise RuntimeError("the GPU process list could not be read")
-    stripped = [line.strip() for line in done.stdout.splitlines()]
-    devices = {line for line in stripped if line}
-    if not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):
+    devices = compute_app_devices(done.stdout)
+    if devices is None or not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):
         raise RuntimeError("the GPU process list is malformed")
     return frozenset(devices)
+
+
+def _overrun_line(request_id: str) -> bytes:
+    """FTF-0809-P3-F1: the one content-free `sweeper_alert` an overrunning pass leaves on stderr,
+    built before the pass so the signal handler only writes bytes and exits."""
+    event = emit_event(
+        "sweeper_alert",
+        {"request_id": request_id, "provider": "local_nvidia", "code": "pass_overrun"},
+    )
+    return (json.dumps({"event": event.kind, **event.fields}, sort_keys=True) + "\n").encode()
+
+
+def _overrun_handler(line: bytes) -> Callable[[int, object], None]:
+    """Async-signal-simple: write the prepared line, then end the process with EXIT_BLOCKED
+    (os._exit: no cleanup runs, so no liveness file is written on the way out)."""
+
+    def handle(_signum: int, _frame: object) -> None:
+        try:
+            os.write(2, line)
+        finally:
+            os._exit(EXIT_BLOCKED)
+
+    return handle
 
 
 def _write_liveness(path: str, status: str, at: float) -> None:
@@ -1641,11 +1667,13 @@ def _device_lease_sweep(
         for number in range(passes):
             if number:
                 await SWEEP_SLEEP(every)
+            request_id = f"sweep-{uuid.uuid4()}"
             if liveness:
+                signal.signal(signal.SIGALRM, _overrun_handler(_overrun_line(request_id)))
                 signal.alarm(int(every * PASS_DEADLINE_FACTOR))
             result = await sweeper.sweep_local(
                 organizations,
-                request_id=f"sweep-{uuid.uuid4()}",
+                request_id=request_id,
                 claims_for=lambda org: UNBEATEN_CLAIMS(environ, _canonical_uuid(org)),
                 port_for=port_for,
                 store_for=store_for,
@@ -1656,6 +1684,9 @@ def _device_lease_sweep(
                 max_attempts=attempts,
                 gpu_devices=lambda: _gpu_compute_devices(probe_host),
                 active_devices_for=active_devices_for,
+                leases_for=lambda org: cast(
+                    "sweeper.LocalLeases", LEASE_STORE(environ, _canonical_uuid(org))
+                ),
             )
             if liveness:
                 signal.alarm(0)
@@ -1665,7 +1696,7 @@ def _device_lease_sweep(
             attention += result.needs_attention
             last = result
             if liveness:
-                _write_liveness(liveness, str(line["status"]), time.time())
+                _write_liveness(liveness, result.health, time.time())
 
     try:
         asyncio.run(run())

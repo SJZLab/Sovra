@@ -11,9 +11,10 @@ NEVER beat and was acquired an hour ago (past any first-beat window).
   the container reports unhealthy, and the lease is left exactly as it was.
 - U (FTF-0802-F1, unverifiable): this placement has no NVIDIA tool, so with nobody invoking
   anything a never-beaten lease is claimed but never released: RECONCILIATION_REQUIRED with the
-  charge open, a reconciliation_alert naming the reason (`termination_blocked`); today the pass
-  line still says SWEPT and the service stays healthy (FTF-0809-P3-F1 turns it unhealthy). A local
-  lease is released only once this host's nvidia-smi lists its device free.
+  charge open, a reconciliation_alert naming the reason (`termination_blocked`); the pass line says
+  SWEPT with health ATTENTION and needs_attention, and the service turns unhealthy with its health
+  check printing `sweeper attention` (unresolved work, not a broken sweeper: FTF-0809-P3-F1). A
+  local lease is released only once this host's nvidia-smi lists its device free.
 - C (configured, --every 10, nothing to sweep): the container is healthy;
   the liveness file holds the time and status only (tmpfs); the pass reports the GPU-process check
   BLOCKED_EXTERNAL (no NVIDIA tool in this placement) and SWEPT.
@@ -89,6 +90,16 @@ def container(env: dict[str, str], service: str) -> str:
 def health(cid: str) -> str:
     out = sh(["docker", "inspect", "-f", "{{.State.Health.Status}}", cid])
     return out.stdout.strip()
+
+
+def health_output(cid: str) -> str:
+    """The last healthcheck's printed reason (`sweeper <reason>`, FTF-0809-P3-F1)."""
+    out = sh(["docker", "inspect", "-f", "{{json .State.Health.Log}}", cid]).stdout
+    try:
+        log = json.loads(out) or []
+    except ValueError:
+        return ""
+    return str(log[-1].get("Output", "")).strip() if log else ""
 
 
 def psql(env: dict[str, str], sql: str) -> str:
@@ -323,13 +334,15 @@ def unverifiable_case(base: dict[str, str]) -> None:
     lines = pass_lines(env)
     last = lines[-1] if lines else {}
     org_line = (last.get("organizations") or [{}])[0]
-    # Today's deployed behaviour; FTF-0809-P3-F1 makes an unresolved orphan turn the pass BLOCKED.
+    # FTF-0809-P3-F1: the sweeper worked (SWEPT) and left unresolved work (health ATTENTION).
     check(
         "C2b",
-        "...the pass line says SWEPT with the organization's finding orphan_unresolved / "
-        "termination_blocked and the termination RECONCILIATION_REQUIRED (GPU check "
-        "BLOCKED_EXTERNAL)",
+        "...the pass line says SWEPT, health ATTENTION and needs_attention, with the "
+        "organization's finding orphan_unresolved / termination_blocked and the termination "
+        "RECONCILIATION_REQUIRED (GPU check BLOCKED_EXTERNAL)",
         last.get("status") == "SWEPT"
+        and last.get("health") == "ATTENTION"
+        and last.get("needs_attention") is True
         and {
             (f.get("classification"), f.get("code"), f.get("lease_id"))
             for f in org_line.get("findings", [])
@@ -341,13 +354,14 @@ def unverifiable_case(base: dict[str, str]) -> None:
         last,
     )
     cid = container(env, "orphan-sweeper")
-    # Today's deployed behaviour; FTF-0809-P3-F1 makes an unresolved orphan turn it unhealthy.
-    healthy = wait_for(lambda: health(cid) == "healthy", 150)
+    # FTF-0809-P3-F1: unresolved work turns the deployed sweeper unhealthy, and its health check
+    # says why (`sweeper attention`, never `sweeper blocked`).
+    unhealthy = wait_for(lambda: health(cid) == "unhealthy", 150)
     check(
         "C2c",
-        "...and the container stays healthy (the alert on stderr below is what names the orphan)",
-        healthy,
-        health(cid),
+        "...and the container turns unhealthy, its health check printing `sweeper attention`",
+        unhealthy and health_output(cid) == "sweeper attention",
+        (health(cid), health_output(cid)),
     )
     reasons = {a.get("code") for a in alerts}
     broken = {

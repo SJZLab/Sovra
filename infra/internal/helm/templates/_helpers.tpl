@@ -141,7 +141,7 @@ refuses them.
 {{- if and .Values.providedStandIn.enabled (eq .Values.settings.environment "production") -}}
 {{- fail "providedStandIn.enabled is refused when settings.environment is production (the stand-ins make no replication claim)" -}}
 {{- end -}}
-{{- if and .Values.providedStandIn.enabled (or (ne (int .Values.provided.postgres.port) 5432) (ne (int .Values.provided.objectStore.factory.port) 8333)) -}}
+{{- if and .Values.providedStandIn.enabled (or (ne (int .Values.provided.postgres.port) 5432) (ne (int .Values.provided.objectStore.factory.port) 8333) (ne (int .Values.provided.objectStore.mlflow.port) 8333)) -}}
 {{- fail "with providedStandIn.enabled the store ports are the stand-ins' own (postgres 5432, object store 8333)" -}}
 {{- end -}}
 {{- end -}}

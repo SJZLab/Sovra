@@ -180,7 +180,13 @@ def check_litellm_gateway(env: Mapping[str, str] | None = None) -> PreflightResu
             owner="platform operator",
             next_action="correct SOVRA_LITELLM_GATEWAY_URL to a real reachable gateway URL",
         )
-    endpoint = ServiceEndpoint("litellm_gateway", parsed.hostname, parsed.port or 443)
+    endpoint = ServiceEndpoint(
+        "litellm_gateway",
+        parsed.hostname,
+        parsed.port or 443,
+        surface="gateway",
+        scheme=parsed.scheme or "https",
+    )
     reachability = check_tcp_reachable(endpoint)
     if not reachability.healthy:
         return PreflightResult(

@@ -20,7 +20,9 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 BUCKET = "mlflow-artifacts"
-ENDPOINT = "http://seaweedfs-mlflow:8333"
+# The entrypoint resolves SOVRA_MLFLOW_S3_ENDPOINT (unset: the compact placement's own SeaweedFS;
+# set but empty: refused there) and exports it; the CA for https comes from AWS_CA_BUNDLE.
+ENDPOINT = os.environ.get("SOVRA_MLFLOW_S3_ENDPOINT", "http://seaweedfs-mlflow:8333")
 # The storage is up but not yet usable: these are worth waiting for. Anything else is final.
 RETRY_CODES = frozenset(
     {"InvalidAccessKeyId", "ServiceUnavailable", "SlowDown", "InternalError", "RequestTimeout"}
