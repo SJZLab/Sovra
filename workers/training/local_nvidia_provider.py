@@ -384,6 +384,26 @@ class ComputeRequest:
     min_vram_bytes: int
 
 
+# The one GPU compute-process query of this host (FTF-0802-F1's free-device check and
+# FTF-0809-P3's per-pass sweeper check share it, with `compute_app_devices` as the one parser).
+COMPUTE_APPS_QUERY: Final = (
+    "nvidia-smi",
+    "--query-compute-apps=gpu_uuid,pid",
+    "--format=csv,noheader",
+)
+
+
+def compute_app_devices(stdout: str) -> tuple[str, ...] | None:
+    """The device UUID of each compute process in `COMPUTE_APPS_QUERY`'s answer, one per process.
+    The pid is read only to check the row's shape and is never returned. None when any line is
+    not exactly `<device>, <pid>`."""
+    # Blank lines carry no process (`line.split()` is empty for a whitespace-only line).
+    rows = [line.split(",") for line in stdout.splitlines() if line.split()]
+    if any(len(row) != 2 for row in rows):
+        return None
+    return tuple(row[0].strip() for row in rows)
+
+
 @dataclass(frozen=True)
 class LeaseRow:
     """One stored lease as plain values (the `LeaseStore` port's currency)."""
@@ -809,16 +829,13 @@ class LocalNvidiaProvider:
 
     def _device_busy(self, device_uuid: str) -> bool | None:
         host = self._host or RealHostAccess()
-        done = host.run(
-            ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"),
-            NVIDIA_SMI_SECONDS,
-        )
+        done = host.run(COMPUTE_APPS_QUERY, NVIDIA_SMI_SECONDS)
         if done.returncode != 0:
             return None
-        rows = [line.split(",") for line in done.stdout.splitlines() if line.strip()]
-        if any(len(row) != 2 for row in rows):
+        devices = compute_app_devices(done.stdout)
+        if devices is None:
             return None
-        return any(row[0].strip() == device_uuid for row in rows)
+        return device_uuid in devices
 
     def _verify_free(
         self,

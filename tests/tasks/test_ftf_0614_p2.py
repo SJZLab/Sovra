@@ -718,14 +718,18 @@ def part_l() -> None:
     check("LIMITS", f"too many steps: run recorded ({result.code})", result.status == "recorded")
     check(
         "LIMITS",
-        "every case cut off as max_steps_exceeded, category cancelled, never pass",
-        h.categories() == dict.fromkeys(("c-01", "c-02", "c-03"), "cancelled")
+        # FTF-0615 (Section 69.2, Control-plane ruling): a runaway is a scored failure. This
+        # replaces P2's assertion "category cancelled".
+        "every case cut off as max_steps_exceeded, category model_fail (a scored failure), never pass",
+        h.categories() == dict.fromkeys(("c-01", "c-02", "c-03"), "model_fail")
         and set(result.document()["case_outcomes"].values()) == {"max_steps_exceeded"},
     )
     check(
         "LIMITS",
-        "the run is blocked by incomplete_run",
-        h.sink[-1][0].blocking_codes == ("incomplete_run",) and result.run_status == "blocked",
+        # FTF-0615: replaces P2's "the run is blocked by incomplete_run" -- every case ran and
+        # failed, so the run is complete and its failures count in the denominator
+        "the run is complete: its runaway cases are failures, not missing results",
+        h.sink[-1][0].blocking_codes == () and result.run_status == "completed",
     )
     t = h.trace("c-01")
     check(
@@ -929,8 +933,9 @@ def part_l() -> None:
     )
     check(
         "LIMITS",
-        "cert F2: the case that tried more is max_steps_exceeded (cancelled), the others pass",
-        h.categories() == {"c-01": "cancelled", "c-02": "pass", "c-03": "pass"}
+        # FTF-0615: replaces "(cancelled)": the step limit is a scored failure
+        "cert F2: the case that tried more is max_steps_exceeded (model_fail), the others pass",
+        h.categories() == {"c-01": "model_fail", "c-02": "pass", "c-03": "pass"}
         and h.trace("c-01")["outcome"] == "max_steps_exceeded"
         and sum(
             1 for c in h.trace("c-01")["observed_tool_calls"] if c.get("refused") == "max_steps"

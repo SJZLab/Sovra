@@ -59,8 +59,10 @@ adds no new frozen shape and extends no existing one.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -195,6 +197,30 @@ class ToolEnvironment:
             subject_id=subject_id,
             arguments=arguments,
         )
+
+    def state_fingerprint(self) -> str:
+        """FTF-0615: a content-free SHA-256 of the live business state -- every record, note and
+        approval (with their status and timestamps) and the idempotency keys already used -- so a
+        caller can tell whether a tool call changed anything without seeing what. Two calls with
+        no state change between them return the same value; any change returns a new one."""
+        server = self._server
+        state = {
+            "records": sorted(
+                (asdict(record) for record in server._records.values()),
+                key=lambda row: str(row["record_id"]),
+            ),
+            "notes": sorted(
+                (asdict(note) for note in server._notes.values()),
+                key=lambda row: str(row["note_id"]),
+            ),
+            "approvals": sorted(
+                (asdict(approval) for approval in server._approvals.values()),
+                key=lambda row: str(row["approval_id"]),
+            ),
+            "idempotency_keys": sorted(list(key) for key in server._idempotency),
+        }
+        canonical = json.dumps(state, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def reset(self) -> None:
         """Section 66.3's own named operation: "destroy/reseed disposable

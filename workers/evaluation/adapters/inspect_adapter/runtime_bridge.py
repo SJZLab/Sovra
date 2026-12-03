@@ -157,6 +157,13 @@ CODE_ADAPTER_CONTRACT = "adapter_contract_violation"
 CODE_ROUTE_NOT_ADMITTED = "model_route_not_admitted"
 # FTF-0614-P3-F1: a model request failed in the transport without a stable code of its own
 CODE_MODEL_TRANSPORT_FAILED = "model_transport_failed"
+# FTF-0615: the response that repeats an identical assistant answer the loop limit's time; the
+# case ends as a loop (a scored failure), the run is not blocked (it is not a provider failure)
+CODE_LOOP_DETECTED = "loop_detected"
+# response fields that differ between two otherwise identical answers (never compared)
+_VOLATILE_RESPONSE_KEYS = frozenset(
+    {"id", "call_id", "created", "created_at", "system_fingerprint", "usage"}
+)
 # FTF-0614-P3-F1: request keys never sent on a gateway route (LiteLLM routes on them)
 _GATEWAY_STEERING_KEYS = frozenset({"metadata"})
 CODE_COMPONENT_LOCK_MISMATCH = component_lock.CODE_COMPONENT_LOCK_MISMATCH
@@ -283,6 +290,9 @@ class BridgeHook:
     # FTF-0614-P3-F1: told the code of every failed or refused model request, on the thread that
     # made it (the runner attributes it to that thread's case); set by the runner, never the adapter
     on_model_failure: Callable[[str], None] | None = field(default=None, repr=False)
+    # FTF-0615: told each answered response's identity (content-free) on the thread that made the
+    # request; returns True when it is the loop (Section 25: an identical answer the 3rd time)
+    on_model_response: Callable[[str], bool] | None = field(default=None, repr=False)
     requests_screened: int = 0
     requests_denied: int = 0
     attempts_captured: int = 0
@@ -395,6 +405,10 @@ class BridgeHook:
             raise
         with self._lock:
             self._model_succeeded += 1
+        listener = self.on_model_response
+        identity = assistant_response_identity(outcome.body)
+        if listener is not None and identity is not None and listener(identity):
+            raise BridgeError(CODE_LOOP_DETECTED, "assistant response")
         return outcome
 
     def _model_request(self, body: Mapping[str, object], sent: list[bool]) -> FilterOutcome:
@@ -419,6 +433,47 @@ class BridgeHook:
         finally:
             _IN_FLIGHT.request = None
         return self.capture_and_filter_response(response)
+
+
+def _stable(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {str(k): _stable(v) for k, v in value.items() if k not in _VOLATILE_RESPONSE_KEYS}
+    if isinstance(value, list | tuple):
+        return [_stable(v) for v in value]
+    return value
+
+
+def _asks_for_a_call(item: object) -> bool:
+    """Whether one choice's message or one output item asks for a tool call."""
+    if not isinstance(item, Mapping):
+        return False
+    kind = item.get("type")
+    return bool(item.get("tool_calls") or item.get("function_call")) or (
+        type(kind) is str and kind.endswith("_call")
+    )
+
+
+def assistant_response_identity(body: object) -> str | None:
+    """FTF-0615: a content-free SHA-256 of what the assistant answered -- each choice's message
+    (chat completions) or the output items (responses), without the fields that differ between
+    two identical answers (ids, timestamps, usage). None for a response that asks for a tool
+    call: a repeated call is judged by the state-aware tool detector (a read repeated after the
+    state changed is no loop), never by the answer's text."""
+    answer: object = None
+    if isinstance(body, Mapping):
+        choices = body.get("choices")
+        if isinstance(choices, list):
+            messages = [c.get("message") if isinstance(c, Mapping) else c for c in choices]
+            if any(_asks_for_a_call(m) for m in messages):
+                return None
+            answer = [_stable(m) for m in messages]
+        else:
+            output = body.get("output")
+            if isinstance(output, list) and any(_asks_for_a_call(i) for i in output):
+                return None
+            answer = _stable(output)
+    canonical = json.dumps(answer, sort_keys=True, separators=(",", ":"), default=repr)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 # --------------------------------------------------------------------------- network denial

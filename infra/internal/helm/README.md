@@ -37,7 +37,7 @@ NetworkPolicies allow exactly those links:
 | `provided.postgres`, `provided.objectStore.factory`, `provided.network` | `data`, `training`, `registry` | without the stand-ins, an ipBlock of `provided.network` on each store's port |
 | `provided.identityProvider` (`host`, `port`, `network`) | `identity` | the API only, an ipBlock of its network on its port |
 | `provided.modelGateway` (`host`, `port`, `network`) | `gateway` | the API only, an ipBlock of its network on its port |
-| `clusterServiceNetwork` | `preview`, `browser` (the API itself) | none |
+| `clusterServiceNetwork` | `preview`, `browser` (the API itself); `registry` (MLflow, `mlflow:5443`); `secrets` (OpenBao, `openbao:8200`) | the API only, to MLflow and OpenBao by pod label |
 | `clusterPodNetwork` | none | none; required without the stand-ins, when no provided network (stores, identity provider, gateway) may overlap it or `clusterServiceNetwork` |
 
 `provided.network` must be the network the stores' addresses are actually in: an egress ipBlock
@@ -49,6 +49,76 @@ The chart refuses to render when a network is missing or `/0`, when `settings.oi
 of its declared endpoint (port written out, no user info), when the gateway is not https, when
 fewer than two API or web replicas are set, when a third-party image is not pinned by digest, or when
 `providedStandIn.enabled` is set with `settings.environment: production`.
+
+## MLflow
+
+MLflow (FTF-R008-P2a2a) is the compact placement's image: MLflow 3.18.0 behind the deployment's default-deny gate, with its built-in authentication and the AI Gateway off. Here it serves TLS at the pod on `mlflow:5443`, and only the Factory API may reach it.
+
+It needs:
+- its own PostgreSQL role `mlflow`, with the databases `mlflow` and `mlflow_auth`, on the provided PostgreSQL;
+- its own identity and bucket (`mlflow-artifacts`) on its own object store (`provided.objectStore.mlflow`). That identity cannot read a Factory bucket.
+
+Its Secrets:
+- `secrets.objectStoreMlflow`, with `access_key` and `secret_key`;
+- `secrets.mlflow`, with `admin_password`, `factory_password`, `flask_secret_key` and `kek_passphrase`;
+- the `mlflow` key of `secrets.database`.
+
+The Factory's MLflow binding uses the endpoint `https://mlflow:5443` with HTTP Basic as `sovra-factory`.
+
+## OpenBao
+
+OpenBao (FTF-R008-P2a2a) runs in server mode only, with raft storage on its own volume and TLS at the pod. **The chart never initialises or unseals it, and stores no unseal key or root token anywhere**: not in a Secret, not in values, not in the release record. Until an operator initialises and unseals it, the OpenBao pod is NotReady, and its readiness probe prints the reason (`openbao_uninitialized`, `openbao_sealed`).
+
+The API stays up throughout. Every route that needs a secret answers its typed refusal and never falls back.
+
+Only the Factory API pods may reach port 8200 (NetworkPolicy). The operator works from inside the OpenBao pod, against its loopback.
+
+**First install, in this order.**
+
+1. Install without `--wait`. OpenBao stays NotReady until step 4, so `--wait` would time out:
+   `helm install sovra infra/internal/helm -n <namespace> -f <your values>`
+2. Wait for every workload except OpenBao:
+   `kubectl wait --for=condition=Available deployment --all`, then each other StatefulSet (`kubectl rollout status statefulset/<name>`), then the Jobs (`kubectl wait --for=condition=complete job/factory-migrate job/factory-buckets job/mlflow-bucket`).
+3. Open a shell inside the OpenBao pod, against its own loopback:
+   ```sh
+   kubectl exec -it openbao-0 -- env BAO_ADDR=https://127.0.0.1:8200 \
+     BAO_CACERT=/etc/sovra/placement-ca/ca.crt BAO_TLS_SERVER_NAME=openbao sh
+   ```
+4. Initialise and unseal it:
+   - Run `bao operator init`. It prints the unseal keys and the root token; keep them **outside** the cluster.
+   - Run `bao operator unseal` with the threshold number of keys.
+   - If `init` answers "already initialized" on a fresh install, someone else initialised it, and only the API pods can reach port 8200. **Treat that as a compromise: delete the OpenBao PVC and reinstall.**
+5. Give the API a scoped token. Never give it the root token. Using the root token:
+   ```sh
+   bao secrets enable -path=secret kv-v2
+   bao policy write sovra-api - <<'HCL'
+   path "secret/data/sovra/*"     { capabilities = ["read"] }
+   path "secret/metadata/sovra/*" { capabilities = ["read"] }
+   HCL
+   bao token create -policy=sovra-api -no-default-policy
+   ```
+   Then, outside the pod:
+   ```sh
+   kubectl create secret generic sovra-openbao-api-token --from-literal=token=<the token>
+   kubectl rollout restart deploy/factory-api
+   ```
+   Revoke the root token once the setup is done (`bao token revoke <root token>`).
+6. Verify:
+   - `kubectl get pod openbao-0` is Ready.
+   - A secret-needing call succeeds for a reference under `secret/sovra/`.
+   - `bao token lookup` with the API's token shows only the `sovra-api` policy.
+
+**Upgrade.**
+
+1. `helm upgrade` without `--wait`, then wait for the other workloads as in step 2 above.
+2. OpenBao's StatefulSet uses `updateStrategy: OnDelete`, so an upgrade never restarts it, and so never re-seals it. If the upgrade changed its pod spec, the change waits:
+   - `kubectl get statefulset openbao -o jsonpath='{.status.updatedReplicas} {.status.currentRevision} {.status.updateRevision}'` shows `0` updated replicas, and the two revisions differ.
+   - The pod keeps running, unsealed, on the old spec.
+3. Apply a pending change at a time you choose: `kubectl delete pod openbao-0`, wait for it to start, then unseal it again (step 4 above, without `init`).
+
+After a certificate rotation (`tls.rotate`, or a deleted TLS Secret), OpenBao keeps serving its old certificate until that restart. The API trusts only the new CA, so secret-needing calls are refused until then.
+
+**After any other restart** (a node drain, an eviction), OpenBao is sealed again. The raft data survives on the PVC. Unseal it with the threshold number of keys; until then it is NotReady and secret-needing calls are refused.
 
 ## Limits
 
