@@ -19,6 +19,26 @@ export const SNAPSHOT_EMPTY = "70000000-0000-4000-8000-000000000005";
 export const CANDIDATE = "70000000-0000-4000-8000-000000000006";
 const PROJECT_PATH = `/api/v1/organizations/${ORG_UX}/projects/${PROJECT_UX}`;
 export const MANIFEST_UX = "70000000-0000-4000-8000-000000000007";
+export const SUITE_UX = "70000000-0000-4000-8000-000000000009";
+export const CASE_UX = (n: number) =>
+  `70000000-0000-4000-8000-0000000001${String(n).padStart(2, "0")}`;
+function evalCase(n: number, extra: Record<string, unknown> = {}) {
+  return {
+    id: CASE_UX(n),
+    case_key: `case-${n}`,
+    category: "refunds",
+    severity: "high",
+    critical: false,
+    language: "en",
+    group_key: `group-${n}`,
+    input_json: { prompt: "p" },
+    expected_json: { state: "refunded" },
+    grader_type: "exact_match",
+    grader_config_json: {},
+    weight: 1,
+    ...extra,
+  };
+}
 const SNAPSHOT_SOURCE = "70000000-0000-4000-8000-000000000008";
 const MANIFEST_FIELDS = [
   "agent_entrypoint_json",
@@ -195,6 +215,35 @@ const routes: Route[] = [
     path: new RegExp(`^${PROJECT_PATH}/manifests/${MANIFEST_UX}/lock$`),
     ok: () => [200, manifest("locked")],
     refuse: [409, { detail: "manifest_missing_required_fields" }],
+  },
+  // FTF-0602: list a suite's cases (two pages), import cases, save one case.
+  {
+    method: "GET",
+    path: new RegExp(`^${PROJECT_PATH}/evaluation-suites/${SUITE_UX}/cases$`),
+    ok: (url) =>
+      url.searchParams.get("after")
+        ? [200, { items: [evalCase(2)], next_after: null }]
+        : [200, { items: [evalCase(1)], next_after: "page-2" }],
+    refuse: [404, { detail: "suite_not_found" }],
+  },
+  {
+    method: "POST",
+    path: new RegExp(`^${PROJECT_PATH}/evaluation-suites/${SUITE_UX}/cases$`),
+    ok: (_url, body) => [
+      201,
+      {
+        items: ((body.cases as Record<string, unknown>[] | undefined) ?? []).map((row, i) =>
+          evalCase(50 + i, row),
+        ),
+      },
+    ],
+    refuse: [409, { detail: "suite_locked" }],
+  },
+  {
+    method: "PATCH",
+    path: new RegExp(`^${PROJECT_PATH}/evaluation-suites/${SUITE_UX}/cases/[^/]+$`),
+    ok: (url, body) => [200, { ...evalCase(Number(url.pathname.slice(-2))), ...body }],
+    refuse: [409, { detail: "suite_locked" }],
   },
 ];
 

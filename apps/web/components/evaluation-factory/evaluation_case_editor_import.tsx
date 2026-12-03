@@ -106,7 +106,15 @@
 
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
-import { Button, EmptyState, ErrorSummary, Field, Pending } from "../ui";
+import {
+  Button,
+  EmptyState,
+  ErrorSummary,
+  Field,
+  Pending,
+  useFocusNext,
+  useRequestAnnouncer,
+} from "../ui";
 import { dirFor, resolveLocale, t0602, type Locale } from "./strings_0602";
 
 export const GRADER_TYPES = [
@@ -600,6 +608,13 @@ export function EvaluationCaseEditorImport({
   const [jsonBlurErrors, setJsonBlurErrors] = useState<Record<string, string>>({});
 
   const listUrl = casesUrl(apiBaseUrl, organizationId, projectId, suiteId);
+  // FTF-UX07: Load, Load more, Import and Save stay focusable while busy; focus moves to the new
+  // content or outcome when they settle (failures focus their own alert); one polite announcer says
+  // start (after 1 s) and the result.
+  const rootRef = useRef<HTMLElement>(null);
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("cases-status");
+  const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
 
   /** FTF-UX06 round 2 (WRONG-RECOVERY-STEPS, L2 return): the recovery step named alongside each
    * error must fit what actually failed -- a 403 is never fixed by repeating the request, and a
@@ -630,6 +645,8 @@ export function EvaluationCaseEditorImport({
     setListError(null);
     setRestrictedSave(null);
     setListLoading(true);
+    announcer.start(t0602("loadingCases", locale));
+    let loaded: { count: number; firstNew: string | null } | null = null;
     const query = after === null ? "" : `?after=${encodeURIComponent(after)}`;
     try {
       const response = await fetch(`${listUrl}${query}`, {
@@ -673,10 +690,25 @@ export function EvaluationCaseEditorImport({
           : [...(previous ?? []), ...(body.items as EvaluationCase[])],
       );
       setNextAfter(body.next_after as string | null);
+      const items = body.items as EvaluationCase[];
+      loaded = { count: items.length, firstNew: items[0]?.id ?? null };
     } catch (caught) {
       raiseListError(networkFailure(caught, locale).message);
     } finally {
       setListLoading(false);
+      const done = loaded;
+      announcer.finish(
+        done
+          ? t0602(after === null ? "casesResult" : "moreCasesResult", locale, { count: done.count })
+          : null,
+      );
+      focusNext(() =>
+        done
+          ? after !== null && done.firstNew
+            ? find(`[data-testid="case-row-${done.firstNew}"]`)
+            : find('[data-testid="case-list"]')
+          : find('[data-testid="list-error"]'),
+      );
     }
   }
 
@@ -708,6 +740,8 @@ export function EvaluationCaseEditorImport({
     }
     setImporting(true);
     setImportRows(parsed.cases);
+    announcer.start(t0602("importingCases", locale));
+    let imported: number | null = null;
     try {
       const response = await fetch(listUrl, {
         method: "POST",
@@ -747,12 +781,18 @@ export function EvaluationCaseEditorImport({
           ? previous
           : [...previous, ...createdItems].sort((a, b) => (a.case_key < b.case_key ? -1 : 1)),
       );
+      imported = createdItems.length;
     } catch (caught) {
       // Nothing is shown as imported unless the route genuinely answered 201. A transport
       // failure is never fixed by editing the pasted file/text.
       raiseImportError(networkFailure(caught, locale).message, "recoverRetry");
     } finally {
       setImporting(false);
+      const count = imported;
+      announcer.finish(count === null ? null : t0602("importedResult", locale, { count }));
+      focusNext(() =>
+        find(count === null ? '[data-testid="import-error"]' : '[data-testid="notice"]'),
+      );
     }
   }
 
@@ -807,6 +847,8 @@ export function EvaluationCaseEditorImport({
       return;
     }
     setSaving(true);
+    announcer.start(t0602("savingCase", locale));
+    let saved = false;
     try {
       const response = await fetch(
         caseUrl(apiBaseUrl, organizationId, projectId, suiteId, editing.id),
@@ -851,11 +893,18 @@ export function EvaluationCaseEditorImport({
       setEditing(body);
       setDraft(draftFrom(body));
       setNotice(withBdi("noticeSaved", locale, "key", body.case_key));
+      saved = true;
     } catch (caught) {
       // A transport failure (the request never reached the server) is never a field problem.
       raiseEditError(networkFailure(caught, locale).message, "recoverRetry");
     } finally {
       setSaving(false);
+      announcer.finish(saved ? t0602("savedResult", locale) : null);
+      focusNext(() =>
+        saved
+          ? find('[data-testid="notice"]')
+          : (find('[data-testid="edit-error"]') ?? find('[data-testid="restricted-save-error"]')),
+      );
     }
   }
 
@@ -937,19 +986,17 @@ export function EvaluationCaseEditorImport({
 
   return (
     <section
+      ref={rootRef}
       aria-label={t0602("heading", locale)}
       lang={lang}
       dir={dir}
       style={{ overflowWrap: "anywhere" }}
     >
       <h2>{t0602("heading", locale)}</h2>
+      {announcer.region}
 
       <div aria-busy={listLoading}>
-        <Button
-          data-testid="load-cases-button"
-          onClick={() => loadPage(null)}
-          disabled={listLoading}
-        >
+        <Button data-testid="load-cases-button" onClick={() => loadPage(null)} busy={listLoading}>
           {t0602("loadButton", locale)}
         </Button>
         {listLoading ? <Pending label={t0602("loadingCases", locale)} locale={lang} /> : null}
@@ -967,7 +1014,7 @@ export function EvaluationCaseEditorImport({
         ) : null}
         {cases !== null ? (
           cases.length === 0 ? (
-            <div data-testid="case-list">
+            <div data-testid="case-list" tabIndex={-1}>
               <EmptyState
                 title={t0602("emptyTitle", locale)}
                 why={t0602("emptyWhy", locale)}
@@ -982,11 +1029,12 @@ export function EvaluationCaseEditorImport({
               />
             </div>
           ) : (
-            <ul data-testid="case-list">
+            <ul data-testid="case-list" tabIndex={-1}>
               {cases.map((item) => (
                 <li
                   key={item.id}
                   data-testid={`case-row-${item.id}`}
+                  tabIndex={-1}
                   style={{ overflowWrap: "anywhere" }}
                 >
                   <span data-testid={`case-key-${item.id}`}>
@@ -1014,7 +1062,7 @@ export function EvaluationCaseEditorImport({
           <Button
             data-testid="load-more-button"
             onClick={() => loadPage(nextAfter)}
-            disabled={listLoading}
+            busy={listLoading}
           >
             {t0602("loadMoreButton", locale)}
           </Button>
@@ -1050,7 +1098,7 @@ export function EvaluationCaseEditorImport({
             onChange={(event) => setImportText(event.target.value)}
           />
         </label>
-        <Button data-testid="import-button" disabled={importing} onClick={handleImport}>
+        <Button data-testid="import-button" busy={importing} onClick={handleImport}>
           {t0602("importButton", locale)}
         </Button>
         {importing ? <Pending label={t0602("importingCases", locale)} locale={lang} /> : null}
@@ -1062,7 +1110,7 @@ export function EvaluationCaseEditorImport({
         ) : null}
         {renderFieldErrors(importFieldErrors, "import-field-errors", importRows)}
         {notice ? (
-          <p role="status" data-testid="notice">
+          <p role="status" data-testid="notice" tabIndex={-1}>
             {notice}
           </p>
         ) : null}
@@ -1292,7 +1340,7 @@ export function EvaluationCaseEditorImport({
             onChange={(event) => updateDraft({ weight: event.target.value })}
             error={fieldError("weight")}
           />
-          <Button variant="primary" data-testid="save-case-button" disabled={saving} type="submit">
+          <Button variant="primary" data-testid="save-case-button" busy={saving} type="submit">
             {t0602("saveButton", locale)}
           </Button>
           {saving ? <Pending label={t0602("savingCase", locale)} locale={lang} /> : null}

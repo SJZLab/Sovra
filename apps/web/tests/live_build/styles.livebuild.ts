@@ -23,12 +23,14 @@ import { M0516 } from "../../components/dataset-factory/strings_0516";
 import { browserLaunchOptions } from "../support/browser_launch";
 import {
   CANDIDATE,
+  CASE_UX,
   CONNECTION_UX,
   MANIFEST_UX,
   ORG_UX,
   PROJECT_UX,
   SNAPSHOT_EMPTY,
   SNAPSHOT_UX,
+  SUITE_UX,
   UX07_MODES,
   handleUx07,
   ux07,
@@ -37,6 +39,7 @@ import { t04a03 } from "../../components/target-application/strings_04a03";
 import { t04a04 } from "../../components/target-application/strings_04a04";
 import { t04a18 } from "../../components/target-application/strings_04a18";
 import { t04a21 } from "../../components/target-application/strings_04a21";
+import { t0602 } from "../../components/evaluation-factory/strings_0602";
 import { walkAction } from "./ux07_walk";
 import {
   DATASET_F2,
@@ -957,6 +960,78 @@ test("FTF-UX07 FTF-04A21 real build: Retry, Save draft, Submit for review and Lo
           await page.waitForSelector('[data-testid="manifest-action-notice"]');
         }
       }
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);
+
+test("FTF-UX07 FTF-0602 real build: Load cases, Load more, Import and Save keep focus while busy, land on the new content or outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
+  const row = {
+    case_key: "imported-1",
+    category: "refunds",
+    severity: "high",
+    language: "en",
+    group_key: "group-imported",
+    input_json: { prompt: "p" },
+    expected_json: { state: "refunded" },
+    grader_type: "exact_match",
+  };
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `0602 ${locale}`;
+      const tt = (key: Parameters<typeof t0602>[0], vars?: Record<string, number>) =>
+        t0602(key, locale, vars);
+      await page.goto(`${base}/evaluation-cases?${uxQuery(locale)}&suiteId=${SUITE_UX}`, {
+        waitUntil: "networkidle",
+      });
+      const common = { mode, status: "cases-status" };
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load cases`,
+        trigger: page.getByTestId("load-cases-button"),
+        start: tt("loadingCases"),
+        result: tt("casesResult", { count: 1 }),
+        focusOk: "case-list",
+        focusRefused: "list-error",
+      });
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("load-cases-button").click();
+        await page.waitForSelector('[data-testid="load-more-button"]');
+      }
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load more`,
+        trigger: page.getByTestId("load-more-button"),
+        start: tt("loadingCases"),
+        result: tt("moreCasesResult", { count: 1 }),
+        focusOk: `case-row-${CASE_UX(2)}`,
+        focusRefused: "list-error",
+      });
+      await page.getByTestId("import-text").fill(JSON.stringify([row]));
+      await walkAction(page, {
+        ...common,
+        where: `${where} Import`,
+        trigger: page.getByTestId("import-button"),
+        start: tt("importingCases"),
+        result: tt("importedResult", { count: 1 }),
+        focusOk: "notice",
+        focusRefused: "import-error",
+      });
+      await page.getByTestId(`edit-case-${CASE_UX(1)}`).click();
+      await page.getByTestId("field-language").fill("fr");
+      await walkAction(page, {
+        ...common,
+        where: `${where} Save`,
+        trigger: page.getByTestId("save-case-button"),
+        start: tt("savingCase"),
+        result: tt("savedResult"),
+        focusOk: "notice",
+        focusRefused: "edit-error",
+      });
       expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
       await context.close();
     }
