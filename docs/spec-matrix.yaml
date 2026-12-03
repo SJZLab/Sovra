@@ -15041,8 +15041,8 @@ FTF-R003:
     slice P2 (supervisor, component lock, run_training_job wiring); P3 is the real CPU training proof;
     QLoRA and GPU clauses are BLOCKED_EXTERNAL. The parent entry stays as it is until P2 wires it.
   proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  proving_symbol: run_compiled_job
+  proving_test: tests/tasks/test_ftf_r003_p4.py
 FTF-R004:
   certification_state: PROVISIONAL
   criticality: MUST

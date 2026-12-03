@@ -341,7 +341,9 @@ These are the limits of this map. They are not claims about the product.
   - **Child processes.** Axolotl, the vLLM engine probe and Inspect run locally. The Axolotl
     supervisor's children (device probe, in-trainer preflight, checkpoint content check, trainer,
     load-back) run in an offline environment built from nothing; FTF-R003-P3 also proves the
-    whole run inside a network namespace with only loopback. The `kubectl` binary is covered
+    whole run inside a network namespace with only loopback. Since FTF-R003-P4 the worker's
+    `training-job run` starts that supervisor on a compiled job, after the lease and heartbeat
+    checks over F17; it opens no other connection. The `kubectl` binary is covered
     separately, as a cluster client.
   - **Code that is not Python.** `apps/web` reaches the API only through the browser (F01).
   - **Subprocesses that open their own sockets.**
@@ -504,7 +506,7 @@ entry_points:
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
-  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, submit, sweep, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
+  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}

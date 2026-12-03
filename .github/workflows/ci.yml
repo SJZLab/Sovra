@@ -3653,6 +3653,10 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0709_p1.py
       - name: Prove the owed GPU resume command's judge on real CPU runs (FTF-0709-P1-F2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0709_resume_judge.py
+      - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
+      - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
+        run: uv run --no-sync python3 tests/integration/test_ftf_r003_p4_real_run.py
 
   axolotl-network-denied-training-integration:
     # FTF-R003-P3: the same real supervised Axolotl CPU run with every trainer child inside a
@@ -6037,6 +6041,8 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0809_p2_unbeaten.py
       - name: Prove FTF-0802-F1 (migration 0058 -- epoch only from the sequence, the trainer table, the reap grace; bound release; the certifier's repro with a real supervisor and an orphaned trainer killed and verified before release) against the live database
         run: uv run python3 tests/integration/test_ftf_0802_f1_real.py
+      - name: Prove training-job run's lease, project binding and hardware profile checks against the live database (FTF-R003-P4)
+        run: uv run python3 tests/integration/test_ftf_r003_p4_lease.py
 
   zero-egress-judge-integration:
     # FTF-0617: real Postgres proof of the zero-egress judge policy's database half --
