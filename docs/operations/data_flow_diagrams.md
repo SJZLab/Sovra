@@ -139,6 +139,7 @@ flowchart LR
   api -->|F12| components[Health endpoints of components with no boundary surface]
   ops[Operator commands] -->|F23| pg
   ops -->|F24| stack[Local stack services]
+  ops -->|F35| stack
   trainw[Training worker] -->|F17| pg
   deployw[Serving controller] -->|F28| pg
 ```
@@ -166,6 +167,7 @@ flowchart LR
   api -->|F33| gateway
   evalw[Evaluation worker] -->|F09| gateway
   evalw -->|F29| gateway
+  ops[Operator commands] -->|F36| gateway
   api -->|F11| hf[Hugging Face]
   trainw[Training worker] -->|F14| mlflow[MLflow]
   api -->|F31| mlflow
@@ -226,14 +228,17 @@ are the call sites that do not go through the boundary. They fall into two group
   The test credits only what it sees at the connection, so these stay raw. FTF-H012-F1 puts the
   check and the connection into one guarded helper that the test knows by name, as it knows
   `guarded_fetch`.
-- **Two local probes, not proven loopback.** A raw call site does not block the claim when the
+- **One local probe, not proven loopback.** A raw call site does not block the claim when the
   test proves, statically, that it is loopback to a process this caller started: every destination
   is a loopback literal constant (never configuration), no proxy is used and no redirect is
   followed (Control-plane ruling, 2026-12-02). Each raw site's `loopback_proof` shows the result.
-  Neither local probe passes today, so both stay blockers with follow-up FTF-1804-F1:
-  - the local-stack readiness check opens raw TCP connections to hosts set by `SOVRA_STACK_*`;
-  - the serving controller's engine probe uses no proxy, but follows redirects, and its host is
-    `SOVRA_SERVING_BIND_HOST`.
+  The serving controller's engine probe uses no proxy, but follows redirects, and its host is
+  `SOVRA_SERVING_BIND_HOST`, so it stays a blocker with follow-up FTF-1804-F1.
+
+The local-stack readiness check is no longer a blocker: FTF-H027-P3b connects through the boundary
+on the endpoint's surface (`connect_in_boundary`; `data` for Postgres and the object store,
+`history` for Temporal, `gateway` for the environment preflight's LiteLLM probe) whenever
+`SOVRA_PRIVATE_BOUNDARY` is set, so each of its three connectors is `boundary_or_guard`.
 
 The acquisition-stage reads (GitHub and Hugging Face) are no longer blockers: FTF-H027-P4c-C puts
 the project's security-profile check in front of each one (`profile_checked`). They still leave
@@ -423,7 +428,9 @@ flows:
   F21: {category: history, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Declared workflow history path; no production Temporal client yet"}
   F22: {category: telemetry, from: api, to: logs, surface: telemetry, trust_boundary: TB7, crosses: telemetry_only, summary: "Content-free FTF-0903 events and redacted log lines"}
   F23: {category: control, from: ops, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Membership grant and revoke; upload expiry lookup"}
-  F24: {category: control, from: ops, to: stack, surface: null, trust_boundary: TB2, crosses: health_only, summary: "Local stack TCP readiness checks"}
+  F24: {category: control, from: ops, to: stack, surface: data, trust_boundary: TB3, crosses: content, summary: "Local stack TCP readiness checks of Postgres and the object store, through the boundary on data when one is set"}
+  F35: {category: control, from: ops, to: stack, surface: history, trust_boundary: TB7, crosses: content, summary: "Local stack TCP readiness check of Temporal, through the boundary on history when one is set"}
+  F36: {category: control, from: ops, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Environment preflight TCP reachability of the LiteLLM gateway, through the boundary on gateway when one is set"}
   F27: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Readiness and health probes of the vLLM engine the controller supervises"}
   F28: {category: control, from: deployw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Serving deployment records"}
   F29: {category: model, from: evalw, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Screened model turns of an Inspect run on its admitted model route (FTF-0614-P3)"}
@@ -476,9 +483,9 @@ route_groups:
   - {builder: build_training_experiment_router, module: app.training.training_experiment_routes, category: model, flows: [F01, F03, F04, F08, F10, F11, F15]}
 entry_points:
   - {module: app.auth.membership_admin_cli, commands: [grant, revoke], flows: [F23]}
-  - {module: app.config.docker_local_stack, commands: [], flows: [F24]}
+  - {module: app.config.docker_local_stack, commands: [], flows: [F24, F35]}
   - {module: app.datasets.upload_sweeper, commands: [], flows: [F23, F26]}
-  - {module: app.services.environment_preflight, commands: [], flows: [F24]}
+  - {module: app.services.environment_preflight, commands: [], flows: [F24, F35, F36]}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
@@ -500,7 +507,9 @@ call_sites:
   - {module: app.component_bindings.component_binding_crud, symbol: _registry_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: registry, flow: F31, wiring: live}
   - {module: app.component_bindings.component_binding_crud, symbol: _review_health_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: review, flow: F32, wiring: live}
   - {module: app.component_bindings.component_binding_crud, symbol: _unmapped_health_fetch, transports: [unless_boundary_enforced], route: refused_when_enforced, surface: null, flow: F12, wiring: live}
-  - {module: app.config.docker_local_stack, symbol: check_tcp_reachable, transports: [create_connection], route: raw, surface: null, flow: F24, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (development-stack readiness tool; its hosts come from SOVRA_STACK_*)"}
+  - {module: app.config.docker_local_stack, symbol: _connect_data, transports: [connect_in_boundary, create_connection], route: boundary_or_guard, surface: data, flow: F24, wiring: live}
+  - {module: app.config.docker_local_stack, symbol: _connect_gateway, transports: [connect_in_boundary, create_connection], route: boundary_or_guard, surface: gateway, flow: F36, wiring: live}
+  - {module: app.config.docker_local_stack, symbol: _connect_history, transports: [connect_in_boundary, create_connection], route: boundary_or_guard, surface: history, flow: F35, wiring: live}
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: trace_source_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: source, flow: F05, wiring: library-only}
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: validate_and_preview_postgres_source, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: library-only, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
   - {module: app.datasets.dataset_source_ingestion_service, symbol: IngestionRuntime, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
@@ -554,6 +563,7 @@ call_sites:
   - {module: packages.security.privacy_boundary, symbol: _Watchdog, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open_for_caller, transports: [open_boundary_stream], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: connect_in_boundary, transports: [create_connection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_fetch_in_boundary, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_stream_fetch_in_boundary, transports: [guarded_stream_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream, urlopen], route: transport, surface: null, flow: null, wiring: live}
@@ -577,9 +587,8 @@ cluster_clients:
 temporal_clients: []
 strict_privacy:
   verdict: blocked
-  count: 7
+  count: 6
   blockers:
-    - outside_boundary:app.config.docker_local_stack::check_tcp_reachable
     - outside_boundary:app.datasets.database_api_trace_source_contract_and_fail_closed_validation::validate_and_preview_postgres_source
     - outside_boundary:app.datasets.dataset_source_ingestion_service::IngestionRuntime
     - outside_boundary:app.datasets.source_postgres::connect_source

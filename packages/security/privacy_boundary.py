@@ -66,6 +66,7 @@ import logging
 import math
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -145,6 +146,7 @@ __all__ = [
     "load_private_boundary",
     "boundary_digest",
     "admit_tcp_destination",
+    "connect_in_boundary",
     "classify_destination",
     "endpoint_connection_policy",
     "boundary_fetch",
@@ -770,6 +772,49 @@ def _pinned_address(
                     "declared endpoint is outside the caller's own connection policy"
                 ) from None
     return str(addresses[0])
+
+
+def connect_in_boundary(
+    boundary: PrivateBoundary,
+    surface: str,
+    scheme: str,
+    host: object,
+    port: object,
+    timeout: float,
+) -> socket.socket:
+    """A TCP connection to a declared endpoint, for a reachability probe (FTF-H027-P3b).
+
+    The destination must be declared on `surface` with this exact scheme, host and port, and
+    FTF-0901 must allow the effect at the boundary's profile; every address the name resolves
+    to must lie in the declared network, and only the one validated address is dialled. A
+    refusal is the boundary's coded error, recorded as a refusal event, before any socket.
+    Nothing is sent on the connection: the caller only learns that the endpoint accepts it."""
+    try:
+        if type(host) is not str or not host or type(port) is not int or not 0 < port < 65536:
+            raise DestinationOutsideBoundaryError("destination is not a host and port")
+        literal = host if ":" not in host else f"[{host}]"
+        url = f"{scheme}://{literal}:{port}/"
+        _name, endpoint, _decision, _headers_unused = _admit(
+            boundary,
+            surface,
+            url,
+            authorization=None,
+            headers=None,
+            timeout=timeout,
+            allow_telemetry=False,
+            **boundary_profiles(boundary),
+        )
+        network_policy = ConnectionPolicy(
+            name=f"boundary-{endpoint.name}",
+            allowed_schemes=frozenset({"http"}),
+            allowed_ports=frozenset({endpoint.port}),
+            explicit_private_allowlist=(endpoint.network,),
+        )
+        pinned = _pinned_address(url, endpoint, network_policy)
+    except BOUNDARY_REFUSALS as exc:
+        _record_refusal(surface, exc)
+        raise
+    return socket.create_connection((pinned, endpoint.port), timeout=timeout)
 
 
 def admit_tcp_destination(

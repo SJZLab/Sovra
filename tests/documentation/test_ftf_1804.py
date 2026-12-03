@@ -121,6 +121,8 @@ TRANSPORT_SOURCES: Mapping[str, str] = {
     "guarded_fetch_in_boundary": "packages.security.privacy_boundary",
     "guarded_stream_fetch_in_boundary": "packages.security.privacy_boundary",
     "send_boundary_telemetry": "packages.security.privacy_boundary",
+    # FTF-H027-P3b: a reachability probe's connection, admitted and pinned by the boundary.
+    "connect_in_boundary": "packages.security.privacy_boundary",
     "gateway_fetch": "packages.litellm_client.gateway_transport",
     "gateway_stream_fetch": "packages.litellm_client.gateway_transport",
     "urlopen": "urllib.request",
@@ -192,6 +194,7 @@ BOUNDARY_TRANSPORTS = frozenset(
         "guarded_fetch_in_boundary",
         "guarded_stream_fetch_in_boundary",
         "send_boundary_telemetry",
+        "connect_in_boundary",
     }
 )
 GATEWAY_TRANSPORTS = frozenset({"gateway_fetch", "gateway_stream_fetch"})
@@ -453,6 +456,12 @@ SCOPED_NON_NETWORK: Mapping[tuple[str, str], str] = {
     ): "the "
     "controller's inbound health listener; this map documents outbound paths, and ingress is "
     "governed by the network policy (FTF-0902)",
+    # FTF-H027-P3b: only the type of the connection the readiness probe opened (annotations);
+    # the connection itself is socket.create_connection / connect_in_boundary.
+    ("app.config.docker_local_stack", "socket.socket"): "annotates the connection a probe "
+    "connector returns (create_connection or connect_in_boundary opened it); never called",
+    ("packages.security.privacy_boundary", "socket.socket"): "annotates the connection "
+    "connect_in_boundary returns (socket.create_connection opened it); never called",
 }
 TRANSPORT_MODULES = frozenset(
     {
@@ -2192,8 +2201,8 @@ FAULTS: list[Fault] = [
         "a call site whose route is overstated",
         lambda t: _mutate(
             t,
-            "symbol: check_tcp_reachable, transports: [create_connection], route: raw",
-            "symbol: check_tcp_reachable, transports: [create_connection], route: boundary",
+            "symbol: _no_proxy_opener, transports: [build_opener], route: raw",
+            "symbol: _no_proxy_opener, transports: [build_opener], route: boundary",
         ),
         None,
         None,
@@ -2290,7 +2299,8 @@ FAULTS: list[Fault] = [
         "an unbounded site with no follow-up",
         lambda t: _mutate(
             t,
-            'follow_up: "FTF-1804-F1 (development-stack readiness tool; its hosts come from SOVRA_STACK_*)"',
+            "follow_up: FTF-1804-F1 (the probe follows redirects and its host is "
+            "SOVRA_SERVING_BIND_HOST)",
             "follow_up: ''",
         ),
         None,
@@ -2325,7 +2335,8 @@ FAULTS: list[Fault] = [
     (
         "a blocker dropped from the statement",
         lambda t: re.sub(
-            r"    - outside_boundary:app\.config\.docker_local_stack::check_tcp_reachable\n",
+            r"    - outside_boundary:workers\.deploy\.adapters\.vllm_adapter\.vllm_serving_controller"
+            r"::_no_proxy_opener\n",
             "",
             t,
         ),
