@@ -847,6 +847,43 @@ def health_checks_through_front() -> None:
     )
 
 
+def deadline_edge() -> None:
+    """The relay ends AT its deadline, not only after it: with a clock that reads exactly the
+    deadline (and stays there), nothing relayed yet -> the typed 504 at once, never a spin."""
+    import threading
+
+    events: list[tuple[str, str]] = []
+    front = serving_front.ServingFront(
+        bind_host="127.0.0.1",
+        port=0,
+        engine_port=1,
+        limits=serving_front.FrontLimits(65536, 512, 1.0, 1),
+        health=lambda which: (200, b"{}"),
+        event=lambda level, c: events.append((level, c)),
+        clock=lambda: 100.0,
+    )
+    client, client_peer = socket.socketpair()
+    upstream, upstream_peer = socket.socketpair()
+    try:
+        pump = threading.Thread(target=front._pump, args=(client, upstream, 100.0), daemon=True)
+        pump.start()
+        pump.join(2.0)
+        client_peer.settimeout(1.0)
+        try:
+            answer = client_peer.recv(65536)
+        except OSError:
+            answer = b""
+        check(
+            f"relay at exactly its deadline: 504 at once, never a spin ({pump.is_alive()} {answer[:40]!r})",
+            not pump.is_alive()
+            and answer.startswith(b"HTTP/1.1 504")
+            and ("warning", "response_deadline_exceeded") in events,
+        )
+    finally:
+        for sock in (client, client_peer, upstream, upstream_peer):
+            sock.close()
+
+
 def answer_tracking() -> None:
     """P3 review round 5: `_Answer` knows a Content-Length answer complete exactly at its last
     byte -- not one byte early (a last byte arriving alone), never from body bytes that look like a
@@ -1410,6 +1447,7 @@ def main() -> None:
     front_review_findings()
     answer_completion()
     answer_tracking()
+    deadline_edge()
     health_checks_through_front()
     escaped_fault()
     watchdogs_released()
