@@ -11,6 +11,10 @@ const DELAY: Record<Ux07Mode, number> = { fast: 300, slow: 1500, refuse: 300 };
 
 export const ORG_UX = "70000000-0000-4000-8000-000000000001";
 export const PROJECT_UX = "70000000-0000-4000-8000-000000000002";
+export const CONNECTION_UX = "70000000-0000-4000-8000-000000000003";
+export const SNAPSHOT_UX = "70000000-0000-4000-8000-000000000004";
+export const SNAPSHOT_EMPTY = "70000000-0000-4000-8000-000000000005";
+export const CANDIDATE = "70000000-0000-4000-8000-000000000006";
 const PROJECT_PATH = `/api/v1/organizations/${ORG_UX}/projects/${PROJECT_UX}`;
 
 type Reply = [number, unknown];
@@ -65,6 +69,51 @@ const routes: Route[] = [
     path: new RegExp(`^${PROJECT_PATH}/target-connections/github-resolve-ref$`),
     ok: (_url, body) => [200, { ref: body.ref, resolved_commit_sha: "b".repeat(40) }],
     refuse: [404, { detail: "ref_not_found" }],
+  },
+  // FTF-04A18: list a snapshot's candidates (none for SNAPSHOT_EMPTY) and record a selection.
+  {
+    method: "GET",
+    path: new RegExp(`^${PROJECT_PATH}/target-connections/[^/]+/snapshots/[^/]+/candidates$`),
+    ok: (url) => {
+      const snapshot = url.pathname.split("/snapshots/")[1]!.split("/")[0]!;
+      const items =
+        snapshot === SNAPSHOT_EMPTY
+          ? []
+          : [
+              {
+                id: CANDIDATE,
+                organization_id: ORG_UX,
+                target_source_snapshot_id: snapshot,
+                display_name: "support-agent",
+                framework_or_runtime: "python",
+                confidence_score: 0.9,
+                discovery_status: "candidate",
+              },
+            ];
+      return [200, { items, limit: 50, offset: 0, total: items.length }];
+    },
+    refuse: [404, { detail: "snapshot_not_found" }],
+  },
+  {
+    method: "POST",
+    path: new RegExp(
+      `^${PROJECT_PATH}/target-connections/[^/]+/snapshots/[^/]+/candidates/[^/]+/select$`,
+    ),
+    ok: (url) => {
+      const [, snapshot, candidate] = /\/snapshots\/([^/]+)\/candidates\/([^/]+)\/select$/.exec(
+        url.pathname,
+      )!;
+      return [
+        200,
+        {
+          candidate_id: candidate,
+          target_source_snapshot_id: snapshot,
+          selected_by: "reviewer@example.test",
+          selected_at: "2026-12-01T10:00:00+00:00",
+        },
+      ];
+    },
+    refuse: [409, { detail: "stale_snapshot" }],
   },
 ];
 

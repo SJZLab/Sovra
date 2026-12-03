@@ -21,9 +21,20 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
 import { M0516 } from "../../components/dataset-factory/strings_0516";
 import { browserLaunchOptions } from "../support/browser_launch";
-import { ORG_UX, PROJECT_UX, UX07_MODES, handleUx07, ux07 } from "../support/ux07_stub";
+import {
+  CANDIDATE,
+  CONNECTION_UX,
+  ORG_UX,
+  PROJECT_UX,
+  SNAPSHOT_EMPTY,
+  SNAPSHOT_UX,
+  UX07_MODES,
+  handleUx07,
+  ux07,
+} from "../support/ux07_stub";
 import { t04a03 } from "../../components/target-application/strings_04a03";
 import { t04a04 } from "../../components/target-application/strings_04a04";
+import { t04a18 } from "../../components/target-application/strings_04a18";
 import { walkAction } from "./ux07_walk";
 import {
   DATASET_F2,
@@ -788,3 +799,68 @@ test("FTF-UX07 FTF-04A04 real build: Load branches, Load more and Resolve keep f
     }
   }
 }, 180_000);
+
+test("FTF-UX07 FTF-04A18 real build: Load, Reload (empty) and Select keep focus while busy, land on the new content, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `04A18 ${locale}`;
+      const common = {
+        mode,
+        status: "candidate-status",
+        start: t04a18("loadingCandidates", locale),
+        focusRefused: "candidate-selection-error",
+      };
+      const go = (snapshot: string) =>
+        page.goto(
+          `${base}/candidate-selection?${uxQuery(locale)}&connectionId=${CONNECTION_UX}&snapshotId=${snapshot}`,
+          { waitUntil: "networkidle" },
+        );
+      await go(SNAPSHOT_UX);
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load`,
+        trigger: page.getByTestId("candidate-load-button"),
+        result: t04a18("candidatesResult", locale, { count: 1 }),
+        focusOk: "candidate-list",
+      });
+      if (mode !== "refuse") {
+        await walkAction(page, {
+          ...common,
+          where: `${where} Select`,
+          trigger: page.getByTestId(`candidate-select-button-${CANDIDATE}`),
+          start: t04a18("selectingCandidate", locale),
+          result: t04a18("selectionResult", locale),
+          focusOk: "candidate-selection-confirmation",
+        });
+        expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+        // Select refused: a stale snapshot.
+        ux07.mode = "refuse";
+        await walkAction(page, {
+          ...common,
+          mode: "refuse",
+          where: `${where} Select (${mode} list)`,
+          trigger: page.getByTestId(`candidate-select-button-${CANDIDATE}`),
+          start: t04a18("selectingCandidate", locale),
+          result: "",
+          focusOk: "candidate-selection-confirmation",
+        });
+      }
+      // The empty state's Reload stays mounted while it runs and keeps focus.
+      await go(SNAPSHOT_EMPTY);
+      ux07.mode = "fast";
+      await page.getByTestId("candidate-load-button").click();
+      await page.waitForSelector('[data-testid="candidate-reload-button"]');
+      await walkAction(page, {
+        ...common,
+        where: `${where} Reload (empty)`,
+        trigger: page.getByTestId("candidate-reload-button"),
+        result: t04a18("candidatesResult", locale, { count: 0 }),
+        focusOk: "candidate-empty",
+      });
+      expect(await axeOn(page), `${where} ${mode} empty: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);
