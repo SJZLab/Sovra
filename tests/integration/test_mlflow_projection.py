@@ -28,7 +28,7 @@ R005-N4  two runs claiming one logical key are AMBIGUOUS, never guessed.
 R005-N5  a model source outside the approved internal prefixes is refused
          before any byte is sent.
 
-Requires `mlflow` on PATH (CI: `pip install mlflow==3.1.1`; locally set
+Requires `mlflow` on PATH (CI: `pip install mlflow==3.18.0`; locally set
 MLFLOW_BIN to the binary). Run directly:
     python3 tests/integration/test_mlflow_projection.py
 """

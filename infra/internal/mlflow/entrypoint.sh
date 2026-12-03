@@ -64,8 +64,11 @@ else:
     store.create_user("sovra-factory", pw, is_admin=False)
 '
 unset db_password
+# --allowed-hosts: MLflow 3.18 refuses any Host header outside it (DNS-rebinding guard; the default
+# is localhost and private addresses). Exactly the one name the placement uses: mlflow:5000.
 exec mlflow server \
 	--app-name basic-auth \
+	--allowed-hosts mlflow:5000 \
 	--artifacts-destination s3://mlflow-artifacts \
 	--serve-artifacts \
 	--host 0.0.0.0 --port 5000

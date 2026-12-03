@@ -37,6 +37,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -76,6 +77,10 @@ from app.services.storage_semantics_client import S3Credentials, S3Endpoint, S3E
 FAILURES: list[str] = []
 MIB = 1024**2
 PART = 5 * MIB
+
+
+class WorkerDied(BaseException):
+    """A process death in a test: not an `Exception`, so nothing in the runner catches it."""
 
 
 def check(criterion: str, description: str, condition: bool) -> None:
@@ -2854,7 +2859,7 @@ def part_v() -> None:
 
         def crashing(*args: Any, **kwargs: Any) -> None:
             state["n"] += 1
-            raise RuntimeError("worker died")
+            raise WorkerDied("worker died")
 
         store.commit_progress = crashing
         try:
@@ -2863,8 +2868,8 @@ def part_v() -> None:
             store.commit_progress = saved_commit
         check(
             "V-CRASH",
-            "a crash after uploading part 2 propagates (the lease is left to expire)",
-            crashed == "RuntimeError: worker died" and state["n"] == 1,
+            "a process death after uploading part 2 propagates (the lease is left to expire)",
+            crashed == "WorkerDied: worker died" and state["n"] == 1,
         )
         check(
             "V-CRASH",
@@ -2934,17 +2939,55 @@ def part_v() -> None:
         cid4 = w.connect()
         fourth, _ = w.start(cid4, "key-done", name="done")
         saved_complete = store.complete_ingestion
-        store.complete_ingestion = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db gone"))
+        store.complete_ingestion = lambda *a, **k: (_ for _ in ()).throw(WorkerDied("db gone"))
         try:
             check(
                 "V-DONE",
-                "a crash after the upload completed propagates",
-                code_of(lambda: w.run(cid4, fourth["id"])) == "RuntimeError: db gone",
+                "a process death after the upload completed propagates",
+                code_of(lambda: w.run(cid4, fourth["id"])) == "WorkerDied: db gone",
             )
         finally:
             store.complete_ingestion = saved_complete
         w.clock[0] = NOW + timedelta(minutes=30)
         done = w.run(cid4, fourth["id"])
+        # An ordinary unexpected exception mid-step is recorded, never left leased without a code.
+        cid5 = w.connect()
+        fifth, _ = w.start(cid5, "key-internal", name="internal")
+        saved_commit = store.commit_progress
+        store.commit_progress = lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("bug sovra-secret-detail")
+        )
+        logged: list[str] = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                logged.append(record.getMessage())
+
+        capture = _Capture()
+        service_log = logging.getLogger(service.__name__)
+        service_log.addHandler(capture)
+        try:
+            hurt = w.run(cid5, fifth["id"])
+        finally:
+            store.commit_progress = saved_commit
+            service_log.removeHandler(capture)
+        check(
+            "V-INTERNAL",
+            f"only the exception type is logged, never its text ({logged})",
+            any("RuntimeError" in line for line in logged)
+            and not any("sovra-secret-detail" in line for line in logged),
+        )
+        check(
+            "V-INTERNAL",
+            f"an unexpected exception is blocked / internal_error with the lease released ({hurt['status']}, {hurt['last_error']})",
+            (hurt["status"], hurt["last_error"]) == ("blocked", "internal_error")
+            and next(r for r in w.rows() if str(r.id) == fifth["id"]).lease_token is None,
+        )
+        check(
+            "V-INTERNAL",
+            "and the next step resumes to completion",
+            w.run_to_end(cid5, fifth["id"])[-1]["status"] == "completed",
+        )
         check(
             "V-DONE",
             "the next step finds the completed upload (404) and finishes from the stored object",
@@ -3209,9 +3252,7 @@ def part_v() -> None:
         w.source.put("teams/a/x.jsonl", c)
         requests = len(w.source.requests)
         for source_type, code in (
-            ("api", "connector_not_available"),
-            ("agent_traces", "connector_not_available"),
-            ("production_conversations", "connector_not_available"),
+            ("ftp", "connector_not_available"),
             ("upload", "not_an_ingestion_source"),
         ):
             check(
@@ -3799,7 +3840,7 @@ def part_r() -> None:
         )
         check("R-SCOPE", "an organization without membership is 403", status == 403)
         for source_type, want, code in (
-            ("api", 409, "connector_not_available"),
+            ("ftp", 409, "connector_not_available"),
             ("upload", 409, "not_an_ingestion_source"),
         ):
             other = w.connect(source_type)
