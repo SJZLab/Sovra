@@ -49,7 +49,7 @@ R2-D9  205 versions of one registered model (more than one 200-row page) are
 R2-D10 `client_from_binding` builds the adapter from the tenant's real
        MLflow ComponentBinding row.
 
-Requires `mlflow` (CI: pip install mlflow==3.1.1 'sqlalchemy>=2.0,<2.1'; locally
+Requires `mlflow` (CI: pip install mlflow==3.18.0 'sqlalchemy>=2.0,<2.1'; locally
 MLFLOW_BIN), SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD.
     python3 tests/integration/test_mlflow_durable_outbox.py
 """
