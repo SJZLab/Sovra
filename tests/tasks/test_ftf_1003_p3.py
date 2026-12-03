@@ -55,6 +55,11 @@ FAILURES: list[str] = []
 def check(description: str, condition: object) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            # the mutation gate's marker (set only for a mutant run, never a baseline): the
+            # first failed check already kills the mutant, so stop here instead of timing out
+            print(f"FAIL [{CID}] {description}", flush=True)
+            sys.exit(1)
         print(f"FAIL [{CID}] {description}")
 
 
