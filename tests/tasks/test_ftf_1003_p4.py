@@ -30,6 +30,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
@@ -642,17 +643,32 @@ def plan_suite(fx: Any) -> None:
 
 
 def run_entry(
-    pod: Pod, plan: sp.PodPlan, *, mode: str = "serve", key: str | None = "sk-pod-key"
+    pod: Pod,
+    plan: sp.PodPlan,
+    *,
+    mode: str = "serve",
+    key: str | None = "sk-pod-key",
+    termination_log: Path | None = None,
 ) -> subprocess.Popen[str]:
     env = {
         "PATH": os.environ["PATH"],
         "TMPDIR": str(Path(pod.fx.base) / f"tmp-{uuid.uuid4().hex[:6]}"),
     }
     Path(env["TMPDIR"]).mkdir()
+    if termination_log is None:
+        termination_log = Path(env["TMPDIR"]) / "termination-log"
     if key is not None:
         env[bm.API_KEY_ENV] = key
     return subprocess.Popen(
-        [sys.executable, str(ENTRY), *sp.plan_arguments(plan), "--mode", mode],
+        [
+            sys.executable,
+            str(ENTRY),
+            *sp.plan_arguments(plan),
+            "--mode",
+            mode,
+            "--termination-log",
+            str(termination_log),
+        ],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -786,10 +802,15 @@ def pod_suite(fx: Any) -> None:
         rc == sp.EXIT_REFUSED and out[-1]["code"] == "authentication_required",
     )
     pod = Pod(fx)
-    rc, out, err = finish(run_entry(pod, pod.plan(), mode="no_auth"))
+    written = Path(fx.base) / f"termination-{uuid.uuid4().hex[:6]}"
+    rc, out, err = finish(run_entry(pod, pod.plan(), mode="no_auth", termination_log=written))
     check(
         f"pod: an engine that serves without the key -> FAILED authentication_not_enforced ({rc} {out})",
         rc == sp.EXIT_FAILED and out[-1]["code"] == "authentication_not_enforced",
+    )
+    check(
+        "pod: the process leaves its printed final answer as the termination message",
+        written.exists() and json.loads(written.read_text()) == out[-1],
     )
 
     # the stand-in is unreachable from production: no production source names it or imports
@@ -831,6 +852,24 @@ def pod_suite(fx: Any) -> None:
         rc == cli.EXIT_USAGE and "unrecognized arguments: --mode serve" in errors.getvalue(),
     )
 
+    # the production command writes its final answer as the termination message: a refusal it
+    # reaches with no key (before any engine) is recorded through the production writer
+    finals: list[dict[str, Any]] = []
+    with (
+        mock.patch.object(
+            sp, "write_termination_message", lambda document: finals.append(dict(document))
+        ),
+        contextlib.redirect_stdout(__import__("io").StringIO()) as printed,
+    ):
+        rc = cli.main(["serving", "pod", *sp.plan_arguments(Pod(fx).plan())], {})
+    answers = [json.loads(line) for line in printed.getvalue().splitlines() if line.startswith("{")]
+    check(
+        f"cli: the production pod writes its final answer as the termination message ({finals})",
+        rc == sp.EXIT_REFUSED
+        and finals == answers[-1:]
+        and finals[0]["code"] == "authentication_required",
+    )
+
     # the production command's own usage refusal (its identity refusal runs in the kind proof)
     with contextlib.redirect_stdout(__import__("io").StringIO()) as captured:
         rc = cli.main(["serving", "pod", "--plan-part", "{", "--plan-part", "}"], {})
@@ -867,6 +906,7 @@ def health_burst(fx: Any) -> None:
                 run_dir=run_dir,
                 events=lambda event: None,
                 emit=lambda document: None,
+                final=lambda document: None,
                 probe_interval_s=4.0,
                 startup_timeout_s=30.0,
                 stop_grace_s=2.0,
@@ -950,6 +990,7 @@ def run_in_thread(
                 run_dir=run_dir,
                 events=lambda event: None,
                 emit=documents.append,
+                final=lambda document: None,
                 probe_interval_s=interval,
                 startup_timeout_s=30.0,
                 stop_grace_s=2.0,
@@ -979,7 +1020,6 @@ def readiness_tracking(fx: Any) -> None:
     the probe fails (within one interval), when the probe stalls past the window, and at once
     when the engine process dies. The per-request bound is patched to 1 s so the window is short
     enough to measure (2 s + 4 x 1 s = 6 s; 0.5 s + 4 s = 4.5 s for the slow probe)."""
-    from unittest import mock
 
     with mock.patch.object(vc, "_PROBE_TIMEOUT_S", 1.0):
         # a healthy probe that takes 3 x the interval: ready on every read (the old 2 x interval
@@ -1098,7 +1138,6 @@ def pod_fail_closed(fx: Any) -> None:
     identity check refuses -> the typed BLOCKED / REFUSED outcome, nothing launched; (b) the
     engine's group cannot be verified gone after a stop -> FAILED termination_unverified, never
     TERMINATED with exit 0."""
-    from unittest import mock
 
     for state, status in ((sc.STATE_BLOCKED, "BLOCKED"), (sc.STATE_FAILED, "REFUSED")):
         pod = Pod(fx)
@@ -1170,8 +1209,15 @@ def termination_message_writer(fx: Any) -> None:
         "termination message: the answer as JSON at the path",
         json.loads(target.read_text()) == answer,
     )
+    # '{"status": "' + n characters + '"}' is n + 14 bytes: 4096 is kept, 4097 is not
+    at_limit = Path(fx.base) / f"termination-4096-{uuid.uuid4().hex[:6]}"
+    sp.write_termination_message({"status": "x" * 4082}, str(at_limit))
+    check(
+        "termination message: exactly 4096 bytes is written",
+        at_limit.exists() and len(at_limit.read_bytes()) == 4096,
+    )
     oversized = Path(fx.base) / f"termination-big-{uuid.uuid4().hex[:6]}"
-    sp.write_termination_message({"status": "x" * 5000}, str(oversized))
+    sp.write_termination_message({"status": "x" * 4083}, str(oversized))
     check("termination message: over 4096 bytes is never written", not oversized.exists())
     sp.write_termination_message(answer, str(Path(fx.base) / "missing-dir" / "t"))
     check(

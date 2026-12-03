@@ -261,7 +261,7 @@ def run_pod(
     probe_interval_s: float = 5.0,
     startup_timeout_s: float = 900.0,
     stop_grace_s: float = 30.0,
-    final: Callable[[Mapping[str, object]], None] = lambda document: None,
+    final: Callable[[Mapping[str, object]], None],
 ) -> int:
     def log(level: str, code: str) -> None:
         events(

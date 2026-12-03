@@ -577,6 +577,10 @@ def lifetimes(factory: Any) -> None:
             final.state == "terminated" and final.failure_code == code,
         )
 
+    def job_owner(world: Any) -> dict[str, Any]:
+        (job,) = world.k.jobs.values()
+        return {"kind": "Job", "uid": job["metadata"]["uid"], "controller": True}
+
     # The pod's final answer as its container's termination message (Control plane route (a)):
     # read first, accepted only as a KNOWN code; then the log head; then engine_exited.
     answer = json.dumps(
@@ -619,6 +623,14 @@ def lifetimes(factory: Any) -> None:
             "a malformed message falls back to the log",
             '{"outcome": "serving_config_mismatch"}',
             "{not json",
+            "state",
+            True,
+            "serving_config_mismatch",
+        ),
+        (
+            "an unknown code in the message falls back to the log's code",
+            '{"outcome": "serving_config_mismatch"}',
+            '{"outcome": "all_good"}',
             "state",
             True,
             "serving_config_mismatch",
@@ -671,6 +683,7 @@ def lifetimes(factory: Any) -> None:
                 "metadata": {
                     "name": f"pod-{lease_id[:8]}",
                     "creationTimestamp": "2026-12-01T12:00:05Z",
+                    "ownerReferences": [job_owner(w)],
                     "labels": {
                         bk.ORGANIZATION_LABEL: ORG,
                         bk.PROJECT_LABEL: PROJECT,
@@ -698,11 +711,18 @@ def lifetimes(factory: Any) -> None:
     w.ready_on_first_poll()
     lease_id = w.start(key="tm-read").deployment.provider_ref
 
-    def pod(name: str, created: str, statuses: list[Any], lease: str = lease_id) -> dict[str, Any]:
+    def pod(
+        name: str,
+        created: str,
+        statuses: list[Any],
+        lease: str = lease_id,
+        owner: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         return {
             "metadata": {
                 "name": name,
                 "creationTimestamp": created,
+                "ownerReferences": [owner or job_owner(w)],
                 "labels": {
                     bk.ORGANIZATION_LABEL: ORG,
                     bk.PROJECT_LABEL: PROJECT,
@@ -730,11 +750,35 @@ def lifetimes(factory: Any) -> None:
         w.provider.termination_message(lease_id) == "new",
     )
     w.k.ignore_selector = False
+    planted = {**job_owner(w), "uid": "uid-of-another-job"}
+    w.k.pods.append(pod("planted", "2026-12-01T12:00:40Z", [ended("planted")], owner=planted))
+    check(
+        "termination message: a pod labelled alike that the lease's Job does not control is never read",
+        w.provider.termination_message(lease_id) == "new",
+    )
+    w.k.pods[:] = [
+        pod("both", "2026-12-01T12:00:01Z", [{**ended("now"), **ended("before", "lastState")}])
+    ]
+    check(
+        "termination message: the current state's message before the last state's",
+        w.provider.termination_message(lease_id) == "now",
+    )
+    w.k.pods[:] = [pod("only", "2026-12-01T12:00:01Z", [ended("a" * 5000)])]
+    check(
+        "termination message: an ASCII message is cut to exactly 4096 bytes",
+        w.provider.termination_message(lease_id) == "a" * 4096,
+    )
     w.k.pods[:] = [pod("only", "2026-12-01T12:00:01Z", [ended("é" * 3000)])]
     cut = w.provider.termination_message(lease_id) or ""
     check(
         "termination message: cut to exactly 4096 bytes",
         len(cut.encode("utf-8")) == 4096 and cut == "é" * 2048,
+    )
+    # 1 + 2 * 2047 = 4095 bytes, then half a character at the cut: dropped, never an exception
+    w.k.pods[:] = [pod("only", "2026-12-01T12:00:01Z", [ended("a" + "é" * 3000)])]
+    check(
+        "termination message: a cut inside a character drops that character",
+        w.provider.termination_message(lease_id) == "a" + "é" * 2047,
     )
     w.k.pods[:] = [pod("none", "2026-12-01T12:00:01Z", [{"name": "job", "state": {}}])]
     check(

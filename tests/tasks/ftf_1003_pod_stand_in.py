@@ -28,7 +28,13 @@ sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api")]
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (  # noqa: E402
     HttpEngineProbe,
 )
-from workers.deploy.serving_pod import API_KEY_ENV, parse_plan, run_pod  # noqa: E402
+from workers.deploy.serving_pod import (  # noqa: E402
+    API_KEY_ENV,
+    TERMINATION_MESSAGE_PATH,
+    parse_plan,
+    run_pod,
+    write_termination_message,
+)
 
 STAND_IN = Path(__file__).resolve().parent / "ftf_1003_stand_in_engine.py"
 
@@ -56,6 +62,8 @@ def main() -> int:
     parser.add_argument("--mode", default="serve")
     parser.add_argument("--probe-interval", type=float, default=0.2)
     parser.add_argument("--startup-timeout", type=float, default=30.0)
+    # in a cluster, Kubernetes' own path; a local run points it into its scratch directory
+    parser.add_argument("--termination-log", default=TERMINATION_MESSAGE_PATH)
     args = parser.parse_args()
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -73,6 +81,7 @@ def main() -> int:
             json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr
         ),
         emit=lambda document: print(json.dumps(dict(document), sort_keys=True), flush=True),
+        final=lambda document: write_termination_message(document, args.termination_log),
         probe_interval_s=args.probe_interval,
         startup_timeout_s=args.startup_timeout,
         stop_grace_s=2.0,

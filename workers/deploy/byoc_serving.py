@@ -301,12 +301,8 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
         except _ClusterUnreadable:
             return False
         for pod in pods:
-            metadata, status = _dict(pod.get("metadata")), _dict(pod.get("status"))
-            owned = any(
-                isinstance(ref, dict)
-                and (ref.get("kind"), ref.get("uid"), ref.get("controller")) == ("Job", uid, True)
-                for ref in metadata.get("ownerReferences") or []
-            )
+            status = _dict(pod.get("status"))
+            owned = _job_owned(pod, uid)
             ready = any(
                 isinstance(c, dict) and (c.get("type"), c.get("status")) == ("Ready", "True")
                 for c in status.get("conditions") or []
@@ -317,14 +313,21 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
 
     def termination_message(self, lease_id: str) -> str | None:
         """The serving container's termination message on THIS lease's own pods (the same
-        labelled pod list `pod_ready` reads: no other namespace, no other verb), newest pod
-        first, cut to TERMINATION_MESSAGE_MAX_BYTES. None when there is none or the cluster
-        cannot be read. Untrusted pod output: the controller accepts only a known typed code."""
+        labelled pod list `pod_ready` reads: no other namespace, no other verb), from pods the
+        lease's verified Job controls, newest pod first, cut to TERMINATION_MESSAGE_MAX_BYTES.
+        None when there is none or the cluster cannot be read. Untrusted pod output: the
+        controller accepts only a known typed code."""
+        job = self._job_for("get_status", lease_id)
+        if not isinstance(job, dict):
+            return None
+        uid = _dict(job.get("metadata")).get("uid")
         try:
-            pods = self._list("pods", lease_id)
+            listed = self._list("pods", lease_id)
         except _ClusterUnreadable:
             return None
-        # `_list` keeps only pods whose labels name this tenant and this lease (`_owned`).
+        # `_list` keeps only pods whose labels name this tenant and this lease (`_owned`); a pod
+        # another principal labelled alike is not the verified Job's own, so it is never read.
+        pods = [pod for pod in listed if uid and _job_owned(pod, uid)]
         pods.sort(key=lambda p: str(_dict(p.get("metadata")).get("creationTimestamp", "")))
         for pod in reversed(pods):
             for status in _dict(pod.get("status")).get("containerStatuses") or []:
@@ -351,6 +354,15 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
             ):
                 return True
         return False
+
+
+def _job_owned(pod: Mapping[str, object], uid: object) -> bool:
+    """The pod's controlling owner is the Job whose uid the lease's verified Job carries."""
+    return any(
+        isinstance(ref, dict)
+        and (ref.get("kind"), ref.get("uid"), ref.get("controller")) == ("Job", uid, True)
+        for ref in _dict(pod.get("metadata")).get("ownerReferences") or []
+    )
 
 
 def _outcome(
@@ -661,7 +673,7 @@ class ByocServingController:
         if isinstance(message, str):
             try:
                 document = json.loads(message)
-            except ValueError:
+            except (ValueError, RecursionError):
                 document = None
             outcome = document.get("outcome") if isinstance(document, dict) else None
             if isinstance(outcome, str) and outcome in POD_OUTCOME_CODES:
