@@ -639,6 +639,18 @@ def test_platform_database() -> None:
         ("a service in the query", _boundary(data=[pg]), f"{url}?service=elsewhere"),
         ("a host list", _boundary(data=[pg]), url.replace("127.0.0.1:5432", "127.0.0.1,10.0.0.1")),
         ("another backend", _boundary(data=[pg]), "mysql://app@127.0.0.1:5432/x"),
+        (
+            "a host list with ports",
+            _boundary(data=[pg]),
+            url.replace("127.0.0.1:5432", "127.0.0.1:5432,10.0.0.1:5432"),
+        ),
+        (
+            "a driver that takes no hostaddr",
+            _boundary(data=[pg]),
+            url.replace("+psycopg", "+asyncpg"),
+        ),
+        ("libpq's default driver", _boundary(data=[pg]), url.replace("+psycopg", "")),
+        ("an unparseable URL", _boundary(data=[pg]), "::not a url::"),
     ):
         with _ProcessBoundary(boundary):
             events_before = len(pb.refusal_events())
@@ -1388,14 +1400,14 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ),
     # FTF-1003-P3: the serving controller's bounded front relays a client's request to the
     # engine it supervises on loopback -- not an egress, no boundary surface applies. Accepted
-    # only as a PROVEN loopback relay (FTF-1804 F31 loopback_proof), never as a named skip.
+    # only as a PROVEN loopback relay (FTF-1804 F35 loopback_proof), never as a named skip.
     # Statically, `test_front_relay_pinned` reddens this sweep if the relay's target expression,
     # the guard that decides on it, the ENGINE_HOST literal or the single store of the engine
     # port changes. At run time, test_ftf_1003_p3's `relay_target_proof` proves what the static
     # pin cannot: the guard's own verdicts, the forwarded headers, and a transport reached by
     # another spelling (`getattr(socket, ...)`).
     ("workers/deploy/adapters/vllm_adapter/serving_front.py", "_relay"): (
-        "proven loopback relay to the controller's own engine (FTF-1003-P3; FTF-1804 F31"
+        "proven loopback relay to the controller's own engine (FTF-1003-P3; FTF-1804 F35"
         " loopback_proof; target pinned by test_front_relay_pinned)"
     ),
 }
@@ -1404,8 +1416,8 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
 SWEEP_EXCLUDED_MODULES: dict[str, str] = {
     "packages/security/outbound_guard.py": "the FTF-H006 transport itself",
     "packages/security/privacy_boundary.py": "the boundary transport itself",
-    "apps/api/app/component_bindings/component_binding_crud.py": (
-        "health checks: P4c-B2 (second PR, named in this one)"
+    "packages/security/boundary_refusal.py": (
+        "P4c-B2: the H006 guard only where no boundary is enforced, refused otherwise"
     ),
     "apps/api/app/target_connectors/github_source_snapshot_resolver.py": (
         "acquisition-stage resolver: profile-checked (FTF-H027-P4c-C acquisition_fetch)"
@@ -1612,7 +1624,7 @@ def test_front_relay_pinned() -> None:
     check(
         cid,
         "the sweep exclusion names its proof",
-        "FTF-1804 F31 loopback_proof" in SWEEP_ALLOWED[(FRONT_RELAY, "_relay")],
+        "FTF-1804 F35 loopback_proof" in SWEEP_ALLOWED[(FRONT_RELAY, "_relay")],
     )
     faults = {
         "target from a header": (FRONT_RELAY_TARGET, "(handler.headers.get('Host'), 80)"),
@@ -1711,6 +1723,18 @@ TARGETS = {
 
 FAULTS: list[tuple[str, str, str, str]] = [
     (
+        "database",
+        "a host list's unparseable ports escape as an uncoded ValueError",
+        r"except \(ArgumentError, ValueError\):",
+        "except ArgumentError:",
+    ),
+    (
+        "database",
+        "a driver that takes no hostaddr admitted unpinned",
+        r'        or url\.get_driver_name\(\) != "psycopg"\n',
+        "",
+    ),
+    (
         "secrets",
         "the secret read on the wrong surface",
         r'surface="secrets", timeout',
@@ -1719,9 +1743,9 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the boundary gate skipped for secrets",
-        r'    if \(\n        "packages\.security\.privacy_boundary" not in sys\.modules\n'
-        r"        and _BOUNDARY_ENV_VAR not in os\.environ\n    \):\n        return urllib",
-        "    if True:\n        return urllib",
+        r'    if "packages\.security\.privacy_boundary" in sys\.modules'
+        r" or _BOUNDARY_ENV_VAR in os\.environ:\n        from packages",
+        "    if False:\n        from packages",
     ),
     (
         "secrets",
@@ -1732,8 +1756,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the refusal leaking into the retry loop",
-        r"    except BOUNDARY_REFUSALS:\n        raise SecretBackendRefusedError",
-        "    except ():\n        raise SecretBackendRefusedError",
+        r"        except BOUNDARY_REFUSALS:\n            raise SecretBackendRefusedError",
+        "        except ():\n            raise SecretBackendRefusedError",
     ),
     (
         "secrets",
@@ -1850,8 +1874,8 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "secrets",
         "the secret gate ignoring SOVRA_PRIVATE_BOUNDARY",
-        r" and _BOUNDARY_ENV_VAR not in os\.environ",
-        "",
+        r" or _BOUNDARY_ENV_VAR in os\.environ:",
+        ":",
     ),
     (
         "argilla",

@@ -57,6 +57,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 from packages.litellm_client import secret_manager_integration as smi  # noqa: E402
+from packages.security.outbound_guard import GuardedResponse  # noqa: E402
 
 FAILURES: list[str] = []
 
@@ -96,7 +97,7 @@ class _FakeResponse:
 
 
 class _FakeTransport:
-    """Replaces `urllib.request.urlopen` with a scripted sequence of
+    """Stands in for the backend's transport (through `_guarded`) with a scripted sequence of
     (status, body, headers) responses -- one per real call this module
     makes, in order. Records every `urllib.request.Request` it was given
     so a test can assert on method/URL/body, not just the return value."""
@@ -118,6 +119,44 @@ class _FakeTransport:
                 request.full_url, status, "error", header_message, io.BytesIO(body)
             )
         return _FakeResponse(status, body, headers)
+
+
+def _guarded(transport: _FakeTransport) -> object:
+    """FTF-H027-P4c-B2 (Law 15 requalification): with no private boundary the module now
+    reaches the backend through FTF-H006's `guarded_fetch` instead of a bare `urlopen`. This
+    adapter keeps `_FakeTransport` as the one scripted seam, unchanged: it rebuilds the
+    `urllib.request.Request` the module would have sent (method, URL, body, headers), hands it
+    to the transport, and returns its answer as a `GuardedResponse` (an HTTP error status
+    included, exactly as `guarded_fetch` returns one). It also checks the module passed its
+    own secret-backend policy."""
+
+    def fetch(
+        url: str,
+        policy: object,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout: float = 10.0,
+        **_kwargs: object,
+    ) -> GuardedResponse:
+        if policy != smi.secret_backend_policy():
+            raise AssertionError(f"unexpected connection policy: {policy!r}")
+        request = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+        try:
+            response = transport(request, timeout)
+        except urllib.error.HTTPError as exc:
+            return GuardedResponse(
+                status=exc.code, headers=dict(exc.headers or {}), body=exc.read(), final_url=url
+            )
+        return GuardedResponse(
+            status=response.status,
+            headers=dict(response.headers),
+            body=response.read(),
+            final_url=url,
+        )
+
+    return fetch
 
 
 def _ok(body: bytes, headers: dict[str, str] | None = None) -> tuple[int, bytes, dict[str, str]]:
@@ -294,7 +333,7 @@ def test_config_repr_never_echoes_the_token() -> None:
 
 def test_resolve_secret_ref_success() -> None:
     transport = _FakeTransport([_ok(_kv_body("sk-real-value"))])
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         value = smi.resolve_secret_ref("openbao://secret/litellm/conn1/api_key", config=_CONFIG)
     check(
         "FTF-0202",
@@ -305,7 +344,7 @@ def test_resolve_secret_ref_success() -> None:
 
 def test_resolve_secret_ref_unknown_path_raises_not_found() -> None:
     transport = _FakeTransport([_status(404)])
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         raised = _raises(
             smi.SecretNotFoundError,
             smi.resolve_secret_ref,
@@ -322,7 +361,7 @@ def test_resolve_secret_ref_unknown_path_raises_not_found() -> None:
 
 def test_resolve_secret_ref_denied_raises_access_denied() -> None:
     transport = _FakeTransport([_status(403)])
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         raised = _raises(
             smi.SecretAccessDeniedError,
             smi.resolve_secret_ref,
@@ -342,7 +381,7 @@ def test_resolve_secret_ref_expired_raises_and_never_returns_value() -> None:
     transport = _FakeTransport(
         [_ok(_kv_body("sk-expired-value", custom_metadata={"expires_at": past}))]
     )
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         try:
             smi.resolve_secret_ref("openbao://secret/litellm/conn1/api_key", config=_CONFIG)
             got_value: str | None = "NO EXCEPTION RAISED"
@@ -362,7 +401,7 @@ def test_resolve_secret_ref_not_yet_expired_still_succeeds() -> None:
     transport = _FakeTransport(
         [_ok(_kv_body("sk-still-valid", custom_metadata={"expires_at": future}))]
     )
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         value = smi.resolve_secret_ref("openbao://secret/litellm/conn1/api_key", config=_CONFIG)
     check(
         "FTF-0202",
@@ -374,7 +413,7 @@ def test_resolve_secret_ref_not_yet_expired_still_succeeds() -> None:
 
 def test_resolve_secret_ref_missing_field_raises_not_found() -> None:
     transport = _FakeTransport([_ok(_kv_body("sk-value", field="org_id"))])
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         raised = _raises(
             smi.SecretNotFoundError,
             smi.resolve_secret_ref,
@@ -391,7 +430,7 @@ def test_resolve_secret_ref_missing_field_raises_not_found() -> None:
 
 def test_resolve_secret_ref_malformed_response_raises_backend_error() -> None:
     transport = _FakeTransport([_ok(b'{"unexpected": true}')])
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         raised = _raises(
             smi.SecretBackendError,
             smi.resolve_secret_ref,
@@ -412,7 +451,7 @@ def test_resolve_secret_ref_malformed_response_raises_backend_error() -> None:
 def test_retry_recovers_from_a_transient_503_then_succeeds() -> None:
     transport = _FakeTransport([_status(503), _ok(_kv_body("sk-after-retry"))])
     with (
-        patch.object(urllib.request, "urlopen", transport),
+        patch.object(smi, "guarded_fetch", _guarded(transport)),
         patch.object(time, "sleep") as sleep_mock,
     ):
         value = smi.resolve_secret_ref("openbao://secret/litellm/conn1/api_key", config=_CONFIG)
@@ -425,7 +464,7 @@ def test_retry_recovers_from_a_transient_503_then_succeeds() -> None:
 
 def test_retry_exhausts_after_three_attempts_and_fails_closed() -> None:
     transport = _FakeTransport([_status(503), _status(503), _status(503)])
-    with patch.object(urllib.request, "urlopen", transport), patch.object(time, "sleep"):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)), patch.object(time, "sleep"):
         raised = _raises(
             smi.SecretBackendError,
             smi.resolve_secret_ref,
@@ -443,7 +482,7 @@ def test_retry_exhausts_after_three_attempts_and_fails_closed() -> None:
 def test_403_is_never_retried() -> None:
     transport = _FakeTransport([_status(403)])
     with (
-        patch.object(urllib.request, "urlopen", transport),
+        patch.object(smi, "guarded_fetch", _guarded(transport)),
         patch.object(time, "sleep") as sleep_mock,
     ):
         _raises(
@@ -462,7 +501,7 @@ def test_403_is_never_retried() -> None:
 def test_404_is_never_retried() -> None:
     transport = _FakeTransport([_status(404)])
     with (
-        patch.object(urllib.request, "urlopen", transport),
+        patch.object(smi, "guarded_fetch", _guarded(transport)),
         patch.object(time, "sleep") as sleep_mock,
     ):
         _raises(
@@ -481,7 +520,7 @@ def test_404_is_never_retried() -> None:
 def test_retry_honors_a_real_retry_after_header() -> None:
     transport = _FakeTransport([_status(429, headers={"Retry-After": "7"}), _ok(_kv_body("sk-ok"))])
     with (
-        patch.object(urllib.request, "urlopen", transport),
+        patch.object(smi, "guarded_fetch", _guarded(transport)),
         patch.object(time, "sleep") as sleep_mock,
     ):
         smi.resolve_secret_ref("openbao://secret/litellm/conn1/api_key", config=_CONFIG)
@@ -499,7 +538,7 @@ def test_store_secret_ref_merges_onto_an_existing_co_located_field() -> None:
     transport = _FakeTransport(
         [_ok(_kv_body("existing-org", field="org_id")), _ok(_kv_body("new-key"))]
     )
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         smi.store_secret_ref(
             config=_CONFIG, mount="secret", path="litellm/conn1", field="api_key", value="new-key"
         )
@@ -532,7 +571,7 @@ def test_store_secret_ref_rejects_empty_value_before_any_request() -> None:
 
 def test_rotate_secret_ref_refuses_when_nothing_exists_yet() -> None:
     transport = _FakeTransport([_status(404)])
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         raised = _raises(
             smi.SecretNotFoundError,
             smi.rotate_secret_ref,
@@ -557,7 +596,7 @@ def test_rotate_secret_ref_deletes_exactly_the_superseded_version() -> None:
             _no_content(),  # the delete-old-version call
         ]
     )
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         smi.rotate_secret_ref(
             "openbao://secret/litellm/conn1/api_key", config=_CONFIG, new_value="v2-value"
         )
@@ -576,7 +615,7 @@ def test_rotate_secret_ref_deletes_exactly_the_superseded_version() -> None:
 
 def test_rotate_secret_ref_rejects_empty_new_value() -> None:
     transport = _FakeTransport([_ok(_kv_body("v1"))])
-    with patch.object(urllib.request, "urlopen", transport):
+    with patch.object(smi, "guarded_fetch", _guarded(transport)):
         raised = _raises(
             smi.SecretValueError,
             smi.rotate_secret_ref,
