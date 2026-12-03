@@ -1650,13 +1650,17 @@ function UploadInner({
       )}
 
       {phase === "accepted" && dataset && (
-        <section data-testid="upload-accepted" role="status">
-          <p data-testid="upload-accepted-text" tabIndex={-1}>
-            {t("created")}
-          </p>
-          <p data-testid="upload-accepted-dataset-id">
-            <bdi>{dataset.id}</bdi>
-          </p>
+        <section data-testid="upload-accepted">
+          {/* FTF-0501-F4: only the outcome is the status; the link and button after it are not
+              read as part of the announcement. */}
+          <div role="status" data-testid="upload-accepted-status">
+            <p data-testid="upload-accepted-text" tabIndex={-1}>
+              {t("created")}
+            </p>
+            <p data-testid="upload-accepted-dataset-id">
+              <bdi>{dataset.id}</bdi>
+            </p>
+          </div>
           <p>
             <a
               data-testid="upload-open-report"

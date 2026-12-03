@@ -528,3 +528,21 @@ test("F4-2 a rejection with no reason names the next step (en and ar)", async ()
     expect(screen.getByTestId("upload-new-button")).toBeTruthy();
   }
 });
+
+test("F4-3 the accepted status region holds only the outcome: the report link and New upload sit outside it", async () => {
+  renderUI();
+  seedFreshUpload();
+  await selectFileAndStart(testFile(FILE_BYTES));
+  await waitFor(() => expect(screen.getByTestId("upload-all-parts-uploaded")).toBeTruthy());
+  await finalizeWith("my-dataset", ok(datasetBody(), 201));
+  await waitFor(() => expect(screen.getByTestId("upload-open-report")).toBeTruthy());
+  const statuses = Array.from(
+    screen.getByTestId("upload-accepted").querySelectorAll('[role="status"]'),
+  );
+  expect(statuses.length).toBeGreaterThan(0);
+  for (const region of statuses) {
+    expect(region.querySelector("a, button")).toBeNull();
+  }
+  expect(screen.getByTestId("upload-accepted").closest('[role="status"]')).toBeNull();
+  expect(screen.getByTestId("upload-accepted-text").closest('[role="status"]')).not.toBeNull();
+});
