@@ -674,6 +674,8 @@ export function MandateEditorAndConflictResolutionUI({
     void load();
     return () => {
       cancelled = true;
+      // A Retry overtaken by a different manifest settles here, never left busy.
+      if (retry) setRetrying(false);
     };
   }, [base, organizationId, projectId, manifestId, loadNonce]);
 

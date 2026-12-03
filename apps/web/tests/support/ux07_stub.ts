@@ -11,7 +11,13 @@ import { JSON_FIELDS } from "../../components/target-application/manifest_review
 // not_found after the mode's delay (the sweep's "slow, then refused" case).
 export type Ux07Mode = "fast" | "slow" | "refuse" | "rbac" | "slowrefuse";
 export const UX07_MODES: readonly Ux07Mode[] = ["fast", "slow", "refuse"];
-export const ux07 = { mode: "fast" as Ux07Mode, rbacCode: "role_not_authorized" };
+export const ux07 = {
+  mode: "fast" as Ux07Mode,
+  rbacCode: "role_not_authorized",
+  /** FTF-04A22 pin only: serve the project's requirements list (the requirements journey's sweep
+   * entry needs it unserved, so its Retry is on screen). */
+  requirements: false,
+};
 const DELAY: Record<Ux07Mode, number> = {
   fast: 300,
   slow: 1500,
@@ -326,7 +332,7 @@ const routes: Route[] = [
   {
     method: "GET",
     path: new RegExp(`^${PROJECT_PATH}/requirements$`),
-    ok: () => [200, []],
+    ok: () => (ux07.requirements ? [200, []] : [404, { detail: "not_found" }]),
     refuse: [404, { detail: "project_not_found" }],
   },
   // FTF-H011: the mapping wizard reads a sample of the file, then previews the mapping.

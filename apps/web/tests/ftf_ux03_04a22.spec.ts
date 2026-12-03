@@ -1652,3 +1652,37 @@ describe("[UX03-04A22-R2] bound organization and snapshot on save; real backend 
     });
   }
 });
+
+// FTF-UX07 PR B1 (pre-review advisory): a Retry overtaken by a different manifest never leaves
+// the next load's Retry stuck busy.
+test("FTF-UX07 B1: a Retry cancelled by a manifest change settles; the next Retry is not busy", async () => {
+  let release: () => void = () => {};
+  let hold = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      if (hold) await new Promise<void>((ok) => (release = ok));
+      return reply(503, { detail: "upstream_down" });
+    }),
+  );
+  const view = mount();
+  await waitFor(() => expect(screen.getByTestId("mandate-load-retry")).toBeTruthy());
+  hold = true;
+  fireEvent.click(screen.getByTestId("mandate-load-retry"));
+  await waitFor(() =>
+    expect(screen.getByTestId("mandate-load-retry").getAttribute("aria-busy")).toBe("true"),
+  );
+  hold = false;
+  view.rerender(
+    createElement(MandateEditorAndConflictResolutionUI, {
+      apiBaseUrl: API_BASE,
+      organizationId: ORG,
+      projectId: PROJECT,
+      manifestId: OTHER_MANIFEST,
+    }),
+  );
+  await act(async () => release());
+  await waitFor(() => expect(screen.getByTestId("mandate-load-retry")).toBeTruthy());
+  await new Promise((ok) => setTimeout(ok, 50));
+  expect(screen.getByTestId("mandate-load-retry").getAttribute("aria-busy")).toBeNull();
+});

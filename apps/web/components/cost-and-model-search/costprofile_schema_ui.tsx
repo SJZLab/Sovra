@@ -581,7 +581,11 @@ export function CostProfileSearchPanel({
         </Button>
       </form>
 
-      <section data-testid="cost-per-success-search-results" tabIndex={-1}>
+      <section
+        data-testid="cost-per-success-search-results"
+        tabIndex={-1}
+        aria-busy={loading ? true : undefined}
+      >
         <h2>{phrase("costPerSuccessSearchHeading", locale)}</h2>
         {loading && (
           <p role="status" aria-live="polite" data-testid="cost-profile-loading">

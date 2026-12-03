@@ -1510,8 +1510,11 @@ test("FTF-UX07 sweep: every registered action keeps focus off <body> while busy 
           await action.setup?.(page);
           await trigger.focus();
           await page.keyboard.press("Enter");
-          await page.waitForTimeout(1200);
+          // Sampled well inside the stub's 1.5 s delay, and only counted while something is busy:
+          // a sample taken after the action settled would prove nothing (pre-review advisory).
+          await page.waitForTimeout(700);
           const during = await focusState(page);
+          const busyAtSample = await page.locator('[aria-busy="true"]').count();
           await expect
             .poll(() => page.locator('main [aria-busy="true"]').count(), { timeout: 6000 })
             .toBe(0)
@@ -1526,6 +1529,7 @@ test("FTF-UX07 sweep: every registered action keeps focus off <body> while busy 
           ) {
             red.push(`${where}: during=${during} after=${after}`);
           }
+          if (busyAtSample === 0) red.push(`${where}: nothing busy at the during sample`);
         } finally {
           await context.close();
         }
@@ -1630,6 +1634,7 @@ test("FTF-UX07 PR B1 04A22 real build: mandate Save and Refresh enforcement stay
     const context = await newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     const where = (step: string) => `04A22 ${locale}: ${step}`;
+    ux07.requirements = true;
     ux07.mode = "fast";
     await page.goto(`${base}/mandate-editor?${uxQuery(locale)}&manifestId=${MANIFEST_UX}`, {
       waitUntil: "networkidle",
@@ -1672,6 +1677,7 @@ test("FTF-UX07 PR B1 04A22 real build: mandate Save and Refresh enforcement stay
       .toBe("refresh-enforcement-error");
     await context.close();
   }
+  ux07.requirements = false;
 }, 120_000);
 
 test("FTF-UX07 PR B1 H011 real build: worksheet Try again, Preview version, Approve and Confirm reject stay focused and busy while running and never drop focus; a success notice never pulls focus from elsewhere (en and ar)", async () => {
