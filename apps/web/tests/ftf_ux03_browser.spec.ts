@@ -1104,6 +1104,17 @@ test("FTF-04A22-F1 the discard confirm is modal: it opens on Keep, Tab never lea
             ?.closest('[aria-hidden="true"]') !== null,
       ),
     ).toBe(true);
+    // Every focusable control outside the dialog is hidden from assistive technology.
+    expect(
+      await page.evaluate(() =>
+        Array.from(
+          document.querySelectorAll<HTMLElement>("button, a[href], input, textarea, select"),
+        )
+          .filter((el) => !el.closest('[role="alertdialog"], [role="dialog"]'))
+          .filter((el) => !el.closest('[aria-hidden="true"]'))
+          .map((el) => el.getAttribute("data-testid") ?? el.tagName),
+      ),
+    ).toEqual([]);
     await page.keyboard.press("Escape");
     await expect.poll(active).toBe("mandate-discard-button");
   } finally {

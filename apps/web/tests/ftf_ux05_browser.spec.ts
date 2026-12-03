@@ -1274,6 +1274,17 @@ describe("[UX05-BROWSER] round 3: focus after the confirm dialogs (keyboard-only
             () => document.getElementById("root")?.closest('[aria-hidden="true"]') !== null,
           ),
         ).toBe(true);
+        // Every focusable control outside the dialog is hidden from assistive technology.
+        expect(
+          await page.evaluate(() =>
+            Array.from(
+              document.querySelectorAll<HTMLElement>("button, a[href], input, textarea, select"),
+            )
+              .filter((el) => !el.closest('[role="alertdialog"], [role="dialog"]'))
+              .filter((el) => !el.closest('[aria-hidden="true"]'))
+              .map((el) => el.getAttribute("data-testid") ?? el.tagName),
+          ),
+        ).toEqual([]);
       } finally {
         await page.close();
       }
