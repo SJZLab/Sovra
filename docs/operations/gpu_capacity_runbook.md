@@ -105,6 +105,15 @@ FTF-H018 lands.
   compute, verifies nothing remains, and keeps a durable record (FTF-0808). A cleanup that cannot be
   verified stays RECONCILIATION_REQUIRED with its pending charge open. Re-drive it with
   `reconcile`; never close it by hand.
+- **Orphan sweeper.** The `orphan-sweeper` service sweeps local leases on a fixed interval. Each
+  pass releases never-beaten leases and re-drives the open local records of the organizations it is
+  configured with (TERMINATING or RECONCILIATION_REQUIRED, for example left by a pass or a cleanup
+  killed before CLEARED) through the same verified path. A record it cannot clear raises a
+  `sweeper_alert` and the pass needs attention. A pass that overruns its deadline writes one
+  `pass_overrun` alert to stderr and exits, and the restart policy applies. Coverage limits: a host
+  sweeps only the organizations listed in its SOVRA_SWEEP_ORGANIZATIONS, so an organization not
+  listed for any host is not swept. The deployment must set that list; an empty list is unhealthy
+  by design.
 
 ## 4. Decision branches
 

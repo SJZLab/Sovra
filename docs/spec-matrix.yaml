@@ -10303,6 +10303,15 @@ FTF-0809:
     (tests/integration/test_ftf_0809_p3_sweeper_service.py: a never-beaten lease released with
     nobody invoking a CLI; unconfigured = unhealthy, lease untouched; frozen = unhealthy). Limits:
     the BYOC sweep and GPU-host co-location are FTF-R008-P2. Not self-certified (Law 4).
+    FTF-0809-P3-F1 (PROVISIONAL, certifier return of P3): every local pass re-drives the
+    organization's open local_nvidia records through terminate_and_verify, so a pass killed after
+    the intent write or after the release, before CLEARED, is cleared by the next pass, and one that
+    cannot be cleared is alerted and needs attention; the overrun alarm writes one content-free
+    `pass_overrun` sweeper_alert and exits 3 with no partial liveness file. Proven in
+    tests/tasks/test_ftf_0809_p3_f1.py (mutants RED, the re-drive removed included) and on
+    Postgres as sovra_app (tests/integration/test_ftf_0809_p2_unbeaten.py "F1:"). Coverage: an
+    organization not listed in any host's SOVRA_SWEEP_ORGANIZATIONS is not swept; empty is
+    unhealthy by design. Not self-certified (Law 4).
   proof_state: L1-PROVEN
   proving_symbol: sweep_once
   proving_test: tests/tasks/test_ftf_0809.py
