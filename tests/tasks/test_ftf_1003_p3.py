@@ -772,6 +772,7 @@ class ScriptedUpstream:
     def __init__(self, parts: list[tuple[float, bytes]], hold_s: float) -> None:
         import threading
 
+        self.received = b""
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(4)
@@ -783,7 +784,7 @@ class ScriptedUpstream:
             except OSError:
                 return
             with conn:
-                conn.recv(65536)
+                self.received = conn.recv(65536)
                 for delay, data in parts:
                     time.sleep(delay)
                     conn.sendall(data)
@@ -915,6 +916,108 @@ def health_answer_split() -> None:
     controller._supervision.ready = True
     both = controller._health_answer("live")[0], controller._health_answer("ready")[0]
     check(f"live and ready: both 200 ({both})", both == (200, 200))
+
+
+def relay_target_proof() -> None:
+    """Control plane's conditions for the H027 sweep exclusion of the front's relay: (1) its
+    destination is the controller's own engine, never taken from the request, a header or the
+    answer; (2) a target that is not a literal loopback address is refused before any socket;
+    (3) only what the engine needs is forwarded, and nothing in the engine's answer routes."""
+    from unittest import mock
+
+    real = socket.create_connection
+    targets: list[object] = []
+
+    fronts: set[int] = set()
+
+    def spy(address: Any, *args: Any, **kwargs: Any) -> socket.socket:
+        # the test client also connects through socket.create_connection: only the front's own
+        # outbound connections (anything but a connection to the front) are its relay targets
+        if not (isinstance(address, tuple) and address[1] in fronts):
+            targets.append(address)
+        return real(address, *args, **kwargs)
+
+    held = ScriptedUpstream(
+        [(0.0, b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://10.0.0.5:80/x\r\n"
+               b"Content-Length: 0\r\n\r\n")],
+        hold_s=0.5,
+    )  # fmt: skip
+    front, events, port = standalone(held.port, max_response_s=3.0)
+    fronts.add(port)
+    try:
+        hostile = {
+            "X-Forwarded-Host": "10.0.0.5",
+            "Forwarded": "host=10.0.0.5",
+            "Cookie": "session=abc",
+            "Proxy-Authorization": "Basic eA==",
+            "X-Api-Key": "other",
+        }
+        with mock.patch.object(serving_front.socket, "create_connection", spy):
+            status, _payload = call(port, "POST", "/v1/chat/completions", chat(), headers=hostile)
+        time.sleep(0.2)
+        check(
+            f"(1) the relay connects only to the engine's loopback address, whatever the request says ({targets})",
+            targets == [("127.0.0.1", held.port)],
+        )
+        forwarded = held.received.split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]
+        names = sorted(line.split(b":", 1)[0].lower() for line in forwarded)
+        check(
+            f"(3) only Host, Authorization, Content-Type, Content-Length and Connection reach the engine ({names})",
+            names == [b"authorization", b"connection", b"content-length", b"content-type", b"host"]
+            and f"Host: 127.0.0.1:{held.port}".encode() in forwarded,
+        )
+        check(
+            f"(3) an engine redirect is relayed as-is and never followed ({status}, {len(targets)} connect)",
+            status == 307 and len(targets) == 1,
+        )
+    finally:
+        front.close()
+        held.close()
+
+    # (2) the target is checked before any socket: at construction and again per request
+    for host in ("10.0.0.5", "localhost", "0.0.0.0", "::ffff:127.0.0.1", "127.0.0.1 "):
+        with mock.patch.object(serving_front, "ENGINE_HOST", host):
+            try:
+                standalone(1)
+                refused = False
+            except ValueError as exc:
+                refused = str(exc) == "engine_target_not_loopback"
+        check(f"(2) a front for engine host {host!r} is refused at construction", refused)
+    for engine_port in (True, 0, 65536, "8000"):
+        try:
+            serving_front.ServingFront(
+                bind_host="127.0.0.1",
+                port=0,
+                engine_port=engine_port,  # type: ignore[arg-type]
+                limits=serving_front.FrontLimits(65536, 512, 1.0, 1),
+                health=lambda which: (200, b"{}"),
+                event=lambda level, c: None,
+            )
+            refused = False
+        except ValueError:
+            refused = True
+        check(f"(2) engine port {engine_port!r} is refused at construction", refused)
+    check(
+        "(2) literal loopback is accepted (127.0.0.0/8, ::1)",
+        serving_front.loopback_target("127.0.0.1", 8000)
+        and serving_front.loopback_target("127.1.2.3", 8000)
+        and serving_front.loopback_target("::1", 8000),
+    )
+    front, events, port = standalone(9)
+    fronts.add(port)
+    targets.clear()
+    try:
+        with (
+            mock.patch.object(serving_front, "ENGINE_HOST", "10.0.0.5"),
+            mock.patch.object(serving_front.socket, "create_connection", spy),
+        ):
+            status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        check(
+            f"(2) a changed target on a running front: typed 500, no socket ({status} {code(payload)} {targets})",
+            status == 500 and code(payload) == "engine_target_not_loopback" and targets == [],
+        )
+    finally:
+        front.close()
 
 
 def answer_tracking() -> None:
@@ -1480,6 +1583,7 @@ def main() -> None:
     front_review_findings()
     answer_completion()
     answer_tracking()
+    relay_target_proof()
     health_answer_split()
     deadline_edge()
     health_checks_through_front()
