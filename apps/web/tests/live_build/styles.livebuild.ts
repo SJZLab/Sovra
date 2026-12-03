@@ -76,7 +76,14 @@ const NEXT_BIN = resolve(WEB, "node_modules/next/dist/bin/next");
 // FTF-R008-P2a (ruling D1): LIVE_BUILD_SERVER=https runs the same suite against the production
 // placement's web front door, apps/web/server/https.mjs (TLS at the pod), with the stub API on
 // HTTPS too so the page has no mixed content. Unset: `next start`, as the compact placement.
-const HTTPS = process.env.LIVE_BUILD_SERVER === "https";
+// Any other set value is a misconfigured run, never a silent fall-back to plain `next start`.
+const SERVER_MODE = process.env.LIVE_BUILD_SERVER;
+if (SERVER_MODE !== undefined && SERVER_MODE !== "https") {
+  throw new Error(
+    `LIVE_BUILD_SERVER must be unset or exactly "https", not ${JSON.stringify(SERVER_MODE)}`,
+  );
+}
+const HTTPS = SERVER_MODE === "https";
 const HTTPS_SERVER = resolve(WEB, "server/https.mjs");
 let tls: { cert: string; key: string; certFile: string; keyFile: string } | undefined;
 
@@ -230,6 +237,7 @@ beforeAll(async () => {
   if (build.status !== 0) throw new Error(`next build failed:\n${build.stdout}\n${build.stderr}`);
   const port = await freePort();
   base = `${tls ? "https" : "http"}://127.0.0.1:${port}`;
+  if (HTTPS && !base.startsWith("https://")) throw new Error("the HTTPS run is not on https://");
   web = tls
     ? spawn(process.execPath, [HTTPS_SERVER], {
         cwd: WEB,
