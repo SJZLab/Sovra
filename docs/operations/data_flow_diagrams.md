@@ -89,6 +89,13 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   - the API's flows are the ones drawn below;
   - the workers run as command-line jobs (`docker compose run`), with their entry points as listed
     in section 6;
+  - one worker entry point runs as a long-lived service: `orphan-sweeper` (FTF-0809-P3) runs
+    `workers.training device-lease sweep` every `SOVRA_SWEEP_EVERY_SECONDS` (default 60) for the
+    organizations in `SOVRA_SWEEP_ORGANIZATIONS`. Its only flow is F17 to Postgres as `sovra_app`
+    (claims, the verified release, the reconciliation record, and the active local leases it
+    compares with the host's GPU compute processes). The process list comes from the local
+    `nvidia-smi` (device UUIDs only), so it is not a network flow. The service publishes no port
+    and joins only the `data` network;
   - the Factory reaches MLflow with HTTP Basic as `sovra-factory` (the same `mlflow` call site,
     which now has a second authentication mode).
 
@@ -112,6 +119,7 @@ flowchart LR
   api -->|F02| idp[Organization identity provider]
   api -->|F03| pg[(Factory Postgres)]
   api -->|F10| openbao[OpenBao secret manager]
+  evalw[Evaluation worker] -->|F30| openbao
   api -->|F12| components[MLflow and Argilla health endpoints]
   ops[Operator commands] -->|F23| pg
   ops -->|F24| stack[Local stack services]
@@ -139,6 +147,7 @@ flowchart LR
 flowchart LR
   api[Factory API] -->|F08| gateway[Organization LiteLLM gateway]
   evalw[Evaluation worker] -->|F09| gateway
+  evalw -->|F29| gateway
   api -->|F11| hf[Hugging Face]
   trainw[Training worker] -->|F14| mlflow[MLflow]
   api -->|F15| objstore[(Private object storage)]
@@ -345,7 +354,7 @@ flows:
   F14: {category: model, from: trainw, to: mlflow, surface: registry, trust_boundary: TB3, crosses: content, summary: "MLflow tracking and registry client (library-only today)"}
   F15: {category: model, from: api, to: objstore, surface: registry, trust_boundary: TB3, crosses: content, summary: "Private S3 model artifact resolution and digest verification"}
   F16: {category: model, from: trainw, to: objstore, surface: training, trust_boundary: TB3, crosses: content, summary: "Base artifact loading and the training object-store probe"}
-  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records (verified termination, and a BYOC provision's own unverified cleanup), estimates and AUTO inputs"}
+  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records (verified termination, and a BYOC provision's own unverified cleanup), the deployed orphan-sweeper service's reads of the active local leases (FTF-0809-P3), estimates and AUTO inputs"}
   F18: {category: model, from: trainw, to: cluster, surface: null, trust_boundary: TB6, crosses: content, summary: "Kubernetes jobs, network policy and admission through kubectl"}
   F19: {category: data, from: evalw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Evaluation runs and cases recorded by the evaluation worker"}
   F20: {category: data, from: evalw, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Encrypted case outputs and step traces"}
@@ -356,6 +365,8 @@ flows:
   F27: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Readiness and health probes of the vLLM engine the controller supervises"}
   F28: {category: control, from: deployw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Serving deployment records"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
+  F29: {category: model, from: evalw, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Screened model turns of an Inspect run on its admitted model route (FTF-0614-P3)"}
+  F30: {category: control, from: evalw, to: openbao, surface: null, trust_boundary: TB4, crosses: secret_only, summary: "The model route connection secret reference resolved before the run"}
 route_groups:
   - {builder: build_oidc_login_router, module: app.auth.oidc_login, category: control, flows: [F01, F02, F03]}
   - {builder: build_my_role_router, module: app.auth.my_role_routes, category: control, flows: [F01, F03]}
@@ -404,7 +415,7 @@ entry_points:
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
-  - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20]}
+  - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
@@ -469,6 +480,7 @@ call_sites:
   - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)"}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_platform_engine], route: database, surface: null, flow: F19, wiring: live}
+  - {module: workers.evaluation.gateway_route, symbol: chat_transport, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F29, wiring: live}
   - {module: workers.evaluation.llm_judge_grader, symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only}
   - {module: workers.training.auto_input_recording, symbol: session_factory_from_environment, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.base_artifact_loading, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: training, flow: F16, wiring: live}
