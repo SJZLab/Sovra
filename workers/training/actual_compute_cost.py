@@ -46,13 +46,19 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_CEILING, Decimal
-from typing import Final
+from typing import Final, Protocol
 
 from workers.training.compute_estimation import EstimatedMoney, RateProfile
 
 __all__ = [
     "ACTUAL_KIND",
     "BLOCKED_CODES",
+    "INVOICE_REQUIRED",
+    "STORE_BLOCKED_CODES",
+    "CostQuery",
+    "CostReader",
+    "CostReaderRefused",
+    "read_cost",
     "PENDING",
     "PENDING_REASONS",
     "SETTLED",
@@ -84,6 +90,16 @@ BLOCKED_CODES: Final = (
     "amount_invalid",
     "invoice_invalid",
 )
+# Refusals of the store behind a provider's `get_cost` (FTF-0807-P2), typed BLOCKED like the above.
+STORE_BLOCKED_CODES: Final = (
+    "cost_store_not_configured",
+    "cost_store_unavailable",
+    "lease_not_found",
+    "cost_binding_mismatch",
+    "cost_profile_required",
+)
+# Only a provider that bills through an invoice settles on a final one.
+INVOICE_REQUIRED: Final = {"local_nvidia": False, "byoc_kubernetes": True}
 PENDING_REASONS: Final = (
     "invoice_below_accrual",
     "termination_unverified",
@@ -163,6 +179,11 @@ class CostRequest:
     pending_charges_open: bool = False
     cancelled: bool = False
     estimate: EstimatedMoney | None = None
+    # The accrual the ledger already holds for this lease (its latest row, FTF-0807-P2): a floor, so
+    # a later reconciliation can never lower a recorded charge (a stale meter, no facts at all) and
+    # a final invoice below it stays PENDING. Same currency as the amount, or BLOCKED.
+    recorded_accrual: Decimal | None = None
+    recorded_currency: str | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +212,10 @@ class ActualCost:
     cancelled: bool
     rate_profile_id: str | None
     variance_to_estimate: Decimal | None
+    # True while the accrual itself can still grow (a lifetime still running, a termination not
+    # verified, an open pending charge of unknown size): `outstanding` is then a floor, not the
+    # amount left to pay. It is NOT implied by `outstanding` being zero or positive.
+    unbounded_pending: bool = False
     kind: str = ACTUAL_KIND
 
     def to_dict(self) -> dict[str, object]:
@@ -200,7 +225,9 @@ class ActualCost:
             "currency": self.currency,
             "accrued_cost": str(self.accrued_cost),
             "settled_cost": None if self.settled_cost is None else str(self.settled_cost),
-            "outstanding": str(self.outstanding),
+            # Always four places, like every other amount ("0.0000", never "0" or "0E-4").
+            "outstanding": format(self.outstanding.quantize(MONEY_PLACES), "f"),
+            "unbounded_pending": self.unbounded_pending,
             "pending_reasons": list(self.pending_reasons),
             "components": dict(self.components),
             "basis": self.basis,
@@ -212,6 +239,62 @@ class ActualCost:
                 None if self.variance_to_estimate is None else str(self.variance_to_estimate)
             ),
         }
+
+
+@dataclass(frozen=True)
+class CostQuery:
+    """What a caller of a provider's `get_cost` declares. The lease's lifetime, reconciliation
+    record, cost profile and GPU count are read from the stores, never taken from here when the
+    lease is already bound (`cost_profile_id` and `gpu_count` must then equal the binding)."""
+
+    lease_id: str
+    project_id: str
+    job_id: str
+    cost_profile_id: str | None = None
+    gpu_count: int | None = None
+    cancelled: bool = False
+    meter: ProviderMeter | None = None
+    invoice: ProviderInvoice | None = None
+    committed_minimum: CommittedMinimum | None = None
+    estimate: EstimatedMoney | None = None
+
+
+class CostReaderRefused(Exception):
+    """The store behind `get_cost` refuses; `code` is one of STORE_BLOCKED_CODES."""
+
+    def __init__(self, code: str) -> None:
+        if code not in STORE_BLOCKED_CODES:
+            raise ValueError("unknown cost reader refusal code")
+        super().__init__(code)
+        self.code = code
+
+
+class CostReader(Protocol):
+    """The port behind a provider's `get_cost`: reconciles one lease of one organization from the
+    stored facts (`apps/api` binding in the worker). Read-only; refusals are `CostReaderRefused`."""
+
+    def read(self, provider: str, query: CostQuery) -> ActualCost | BlockedCost: ...
+
+
+def read_cost(
+    reader: CostReader | None, provider: str, query: CostQuery
+) -> ActualCost | BlockedCost:
+    """Section 18 `get_cost` for either provider: the reader's reconciled cost, or a typed
+    BLOCKED. No reader is `cost_store_not_configured`; a refusal keeps its code; a reader that
+    fails is `cost_store_unavailable` (visible as blocked, never turned into a cost, Law 17)."""
+    if not isinstance(query, CostQuery) or not isinstance(query.lease_id, str):
+        return _blocked("invalid_request", "a CostQuery is required")
+    if reader is None:
+        return _blocked("cost_store_not_configured", "no cost store is configured")
+    try:
+        result = reader.read(provider, query)
+    except CostReaderRefused as refused:
+        return _blocked(refused.code, f"the cost store refused: {refused.code}")
+    except Exception as exc:  # noqa: BLE001 - any store fault stays visible as blocked
+        return _blocked("cost_store_unavailable", f"the cost store failed: {type(exc).__name__}")
+    if not isinstance(result, ActualCost | BlockedCost):
+        return _blocked("cost_store_unavailable", "the cost store returned no cost")
+    return result
 
 
 def _blocked(code: str, detail: str) -> BlockedCost:
@@ -303,6 +386,8 @@ def _check_amounts(request: CostRequest) -> BlockedCost | None:
             )
     if request.meter is not None and not _aware(request.meter.as_of):
         return _blocked("amount_invalid", "meter.as_of must be timezone-aware")
+    if request.meter is not None and request.meter.as_of > request.as_of:
+        return _blocked("amount_invalid", "meter.as_of is in the future")
     inv = request.invoice
     if inv is not None and (
         not isinstance(inv.invoice_id, str)
@@ -310,6 +395,10 @@ def _check_amounts(request: CostRequest) -> BlockedCost | None:
         or type(inv.final) is not bool
     ):
         return _blocked("invoice_invalid", "invoice id or final flag is malformed")
+    if request.recorded_accrual is not None and (
+        not _amount_ok(request.recorded_accrual) or not _currency_ok(request.recorded_currency)
+    ):
+        return _blocked("amount_invalid", "the recorded accrual is not a non-negative amount")
     if request.estimate is not None and (
         not isinstance(request.estimate, EstimatedMoney)
         or type(request.estimate.amount) is not Decimal
@@ -363,11 +452,13 @@ def _reconcile(request: CostRequest) -> ActualCost | BlockedCost:
             Decimal(seconds) * checked.rate_amount * request.gpu_count / Decimal(3600)
         )
         rate_id, currency = checked.profile_id, checked.currency
-    for item in (request.meter, request.invoice, request.committed_minimum):
-        if item is None:
-            continue
-        currency = item.currency if currency is None else currency
-        if item.currency != currency:
+    recorded = request.recorded_accrual
+    for item_currency in (
+        *(i.currency for i in (request.meter, request.invoice, request.committed_minimum) if i),
+        *(() if recorded is None else (request.recorded_currency,)),
+    ):
+        currency = item_currency if currency is None else currency
+        if item_currency != currency:
             return _blocked("currency_mismatch", "an amount is not in the rate profile's currency")
     if (
         request.estimate is not None
@@ -384,9 +475,11 @@ def _reconcile(request: CostRequest) -> ActualCost | BlockedCost:
         return _blocked("invoice_invalid", "a final invoice of zero for a started instance")
     meter_amount = Decimal(0) if meter is None else meter.amount
     floor_amount = Decimal(0) if floor is None else floor.amount
-    accrued = max(lifetime_cost, meter_amount)
+    accrued = max(lifetime_cost, meter_amount, Decimal(0) if recorded is None else recorded)
     if life.never_started and meter_amount > 0:
         return _blocked("lifetime_invalid", "a provider meter charge contradicts never_started")
+    if life.never_started and invoice is not None and invoice.amount > 0:
+        return _blocked("lifetime_invalid", "a provider invoice charge contradicts never_started")
     # A final invoice is authoritative only for an ended, verified instance; while the lifetime
     # is open or the termination unverified the accrual may still grow, so it is a floor like a
     # partial invoice. Even then an invoice below the accrual is not accepted silently.
@@ -444,4 +537,7 @@ def _reconcile(request: CostRequest) -> ActualCost | BlockedCost:
         cancelled=request.cancelled,
         rate_profile_id=rate_id,
         variance_to_estimate=variance,
+        unbounded_pending=bool(
+            {"termination_unverified", "lifetime_open", "pending_charges_open"} & set(reasons)
+        ),
     )

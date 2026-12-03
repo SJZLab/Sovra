@@ -418,11 +418,16 @@ class JobLeases:
         found = [row for row in self.rows.values() if row.resource_id == resource_id]
         return found[-1] if found else None
 
-    def release(self, lease_record_id):
+    def release(self, lease_record_id, *, holder_ref, fencing_epoch):
+        # FTF-0802-F1: a release names the holder and epoch it holds, as the SQL store does.
         self.calls.append(("release", lease_record_id))
         if self.release_fails is not None:
             raise self.release_fails
         row = self.get(lease_record_id)
+        if row.holder_ref != holder_ref:
+            raise lp.LeaseStoreRefused("lease_holder_mismatch")
+        if row.fencing_epoch != fencing_epoch:
+            raise lp.LeaseStoreRefused("stale_epoch")
         released = row.state == "released"
         self.rows[row.lease_record_id] = dataclasses.replace(row, state="released")
         return self.rows[row.lease_record_id], released
@@ -1660,6 +1665,17 @@ def section_f() -> None:
             provider(k, proj=OTHER_PROJ).terminate_now(lease.lease_id), "job_not_found", "terminate"
         )
         and lease.job_name in k.jobs,
+    )
+    deletes_before = len([c for c in k.calls if "delete" in c[0]])
+    stale = p.terminate_now(lease.lease_id, fencing_epoch=lease.fencing_epoch + 1)
+    check(
+        "F2b",
+        "FTF-0802-F1: a terminate naming another fencing epoch than the Job's lease -> REFUSED "
+        "stale_epoch before any delete; the Job and its lease untouched",
+        is_refused(stale, "stale_epoch", "terminate")
+        and lease.job_name in k.jobs
+        and len([c for c in k.calls if "delete" in c[0]]) == deletes_before
+        and leases_of(k).rows[lease.lease_record_id].state == "active",
     )
     r = p.terminate_now(lease.lease_id)
     check(
@@ -5677,8 +5693,17 @@ def section_u() -> None:
         "no epoch can be supplied anywhere down the BYOC acquire path: store and binding take "
         "only holder and Job",
         list(inspect.signature(lease_store_mod.acquire_job_lease).parameters)
-        # FTF-0808-P2-F1 (0054) adds only the scope digest; still no epoch parameter.
-        == ["session", "context", "actor", "holder_ref", "resource_id", "scope_digest"]
+        # FTF-0808-P2-F1 (0054) adds only the scope digest, FTF-0802-F1 (0058) the lease's own
+        # first-beat window; still no epoch parameter.
+        == [
+            "session",
+            "context",
+            "actor",
+            "holder_ref",
+            "resource_id",
+            "scope_digest",
+            "first_beat_seconds",
+        ]
         and list(inspect.signature(binding_mod.SqlJobLeaseStore.acquire).parameters)
         == ["self", "holder_ref", "resource_id", "scope_digest"],
     )
@@ -6165,17 +6190,36 @@ def section_w() -> None:
             == "lease_not_found"
             and code(lambda: store.get_device_lease(w.session, w.ctx1, got.lease.id))
             == "lease_not_found"
-            and code(lambda: store.release_device_lease(w.session, w.ctx1, actor, got.lease.id))
+            and code(
+                lambda: store.release_device_lease(
+                    w.session,
+                    w.ctx1,
+                    actor,
+                    got.lease.id,
+                    holder_ref=got.lease.holder_ref,
+                    fencing_epoch=got.lease.fencing_epoch,
+                )
+            )
             == "lease_not_found"
-            and code(lambda: store.release_job_lease(w.session, w.ctx1, actor, local.lease.id))
+            and code(
+                lambda: store.release_job_lease(
+                    w.session,
+                    w.ctx1,
+                    actor,
+                    local.lease.id,
+                    holder_ref=local.lease.holder_ref,
+                    fencing_epoch=local.lease.fencing_epoch,
+                )
+            )
             == "lease_not_found"
             and store.get_job_lease(w.session, w.ctx1, got.lease.id).id == got.lease.id
             and code(lambda: store.get_job_lease(w.session, w.ctx2, got.lease.id))
             == "lease_not_found",
         )
         before = len(w.audit.events)
-        released = store.release_job_lease(w.session, w.ctx1, actor, got.lease.id)
-        again_rel = store.release_job_lease(w.session, w.ctx1, actor, got.lease.id)
+        bound = dict(holder_ref=got.lease.holder_ref, fencing_epoch=got.lease.fencing_epoch)
+        released = store.release_job_lease(w.session, w.ctx1, actor, got.lease.id, **bound)
+        again_rel = store.release_job_lease(w.session, w.ctx1, actor, got.lease.id, **bound)
         rel_ev = w.audit.events[before:]
         check(
             "W9",
@@ -6188,7 +6232,14 @@ def section_w() -> None:
             == {"provider": "byoc_kubernetes", "fencing_epoch": got.lease.fencing_epoch},
         )
         before = len(w.audit.events)
-        store.release_device_lease(w.session, w.ctx1, actor, local.lease.id)
+        store.release_device_lease(
+            w.session,
+            w.ctx1,
+            actor,
+            local.lease.id,
+            holder_ref=local.lease.holder_ref,
+            fencing_epoch=local.lease.fencing_epoch,
+        )
         check(
             "W10",
             "a local release audits exactly as FTF-0803-P2 did (provider, device index, epoch)",
@@ -6366,7 +6417,8 @@ def section_x() -> None:
             )
             check("X2", "a replay through the binding", sql.acquire("holder-x", res) == (row, True))
             check("X3", "get returns the same row", sql.get(uuid.UUID(row.lease_record_id)) == row)
-            rel, already = sql.release(uuid.UUID(row.lease_record_id))
+            xb = dict(holder_ref=row.holder_ref, fencing_epoch=row.fencing_epoch)
+            rel, already = sql.release(uuid.UUID(row.lease_record_id), **xb)
             check(
                 "X4",
                 "release returns the released row",
@@ -6375,12 +6427,12 @@ def section_x() -> None:
             check(
                 "X5",
                 "a second release is a replay",
-                sql.release(uuid.UUID(row.lease_record_id))[1] is True,
+                sql.release(uuid.UUID(row.lease_record_id), **xb)[1] is True,
             )
             for tag, fn, code_ in (
                 ("X6", lambda: sql.acquire("holder-x", "bad id"), "invalid_request"),
                 ("X7", lambda: sql.get(uuid.uuid4()), "lease_not_found"),
-                ("X8", lambda: sql.release(uuid.uuid4()), "lease_not_found"),
+                ("X8", lambda: sql.release(uuid.uuid4(), **xb), "lease_not_found"),
             ):
                 try:
                     fn()
@@ -6390,7 +6442,7 @@ def section_x() -> None:
                 check(tag, f"a store refusal becomes LeaseStoreRefused({code_})", got == code_)
             for tag, fn in (
                 ("X8b", lambda: sql.get("not-a-uuid")),
-                ("X8c", lambda: sql.release("not-a-uuid")),
+                ("X8c", lambda: sql.release("not-a-uuid", **xb)),
             ):
                 try:
                     fn()
@@ -6441,7 +6493,11 @@ def section_x() -> None:
                 and isinstance(lrow.acquired_at, str)
                 and datetime.fromisoformat(lrow.acquired_at).year >= 2026,
             )
-            lrel, _ = local.release(uuid.UUID(lrow.lease_id))
+            lrel, _ = local.release(
+                uuid.UUID(lrow.lease_id),
+                holder_ref=lrow.holder_ref,
+                fencing_epoch=lrow.fencing_epoch,
+            )
             check(
                 "X8e",
                 "a released local lease maps its release time",

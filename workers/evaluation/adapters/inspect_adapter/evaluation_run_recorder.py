@@ -58,7 +58,11 @@ from workers.evaluation.adapters.inspect_adapter.result_reader import (
     NormalizedRun,
     normalize_bridge_run,
 )
-from workers.evaluation.adapters.inspect_adapter.runtime_bridge import BridgeRunResult
+from workers.evaluation.adapters.inspect_adapter.runtime_bridge import (
+    CODE_INVALID_REQUEST,
+    BridgeError,
+    BridgeRunResult,
+)
 
 __all__ = [
     "INSPECT_LOCK_KEY",
@@ -78,7 +82,12 @@ Recorder = Callable[..., RecordedRun]
 SessionOpener = Callable[[], AbstractContextManager[Session]]
 
 
-def compatibility_tuple(result: BridgeRunResult) -> tuple[tuple[str, str | None], ...]:
+def compatibility_tuple(
+    result: BridgeRunResult, model_evidence: Mapping[str, str | None] | None = None
+) -> tuple[tuple[str, str | None], ...]:
+    """The run's pinned identity. FTF-0614-P3-F1: `model_evidence` adds what the run did with a
+    model (the route it used, or None, and its model request counts); a key that would replace
+    an attested one is refused, never merged over it."""
     attestation = result.pinned_attestation
     view: dict[str, str | None] = {
         f.name: getattr(attestation, f.name) for f in fields(attestation)
@@ -86,6 +95,10 @@ def compatibility_tuple(result: BridgeRunResult) -> tuple[tuple[str, str | None]
     del view[_NOT_A_FINGERPRINT]  # the observation time is not a fingerprint
     view[INSPECT_VERSION_KEY] = result.inspect_version
     view[INSPECT_LOCK_KEY] = result.inspect_ai_lock_sha256
+    evidence = dict(model_evidence or {})
+    if evidence.keys() & view.keys():
+        raise BridgeError(CODE_INVALID_REQUEST, "model evidence key")
+    view.update(evidence)
     return tuple(sorted(view.items()))
 
 
@@ -98,6 +111,7 @@ def run_input(
     model_version_id: uuid.UUID | None,
     baseline_catalog_entry_id: uuid.UUID | None,
     case_artifacts: Mapping[str, Mapping[str, ArtifactReference]] | None = None,
+    model_evidence: Mapping[str, str | None] | None = None,
 ) -> EvaluationRunInput:
     artifacts = case_artifacts or {}
     return EvaluationRunInput(
@@ -109,7 +123,7 @@ def run_input(
         bridge_run_id=normalized.run_id,
         log_sha256=normalized.log_sha256,
         blocking_codes=normalized.blocking_codes,
-        compatibility_tuple=compatibility_tuple(result),
+        compatibility_tuple=compatibility_tuple(result, model_evidence),
         cases=tuple(
             CaseResultInput(
                 case_id=uuid.UUID(case.case_id),
@@ -136,6 +150,7 @@ def record_bridge_run(
     recorder: Recorder = record_evaluation_run,
     case_artifacts: Mapping[str, Mapping[str, ArtifactReference]] | None = None,
     artifact_bucket: str | None = None,
+    model_evidence: Mapping[str, str | None] | None = None,
 ) -> RecordedRun:
     """Normalizes one P3 run (P4 refusals propagate as `ResultReaderError`; a connection open
     while it runs, as `BridgeError` `outbound_call_blocked`), then opens the session through
@@ -152,6 +167,7 @@ def record_bridge_run(
         model_version_id=model_version_id,
         baseline_catalog_entry_id=baseline_catalog_entry_id,
         case_artifacts=case_artifacts,
+        model_evidence=model_evidence,
     )
     # FTF-0614-P2: case artifact references are recorded only against the configured bucket
     extra = {"artifact_bucket": artifact_bucket} if case_artifacts else {}
