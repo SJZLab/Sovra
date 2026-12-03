@@ -243,7 +243,7 @@ These are the limits of this map. They are not claims about the product.
 
   The scan fails closed on network-capable libraries (FTF-1804-F2). The test lists them in
   `NETWORK_LIBRARIES`, including the network paths inside otherwise local libraries
-  (`torch.hub`, `torch.distributed`, `torch.utils.model_zoo`, `xml.sax`, `xml.dom.xmlbuilder`, `logging.handlers`,
+  (`torch.hub`, `torch.distributed`, `torch.utils.model_zoo`, `xml.sax`, `xml.dom`, `logging.handlers`,
   `logging.config`), among them `socket`, `ssl`, `http.client`, `http.server`, `urllib.request`,
   `psycopg`, `sqlalchemy`, `asyncio`, httpx, requests, aiohttp, boto3 and grpc. Every name the
   code uses from one of them must be a transport, or be excluded with the reason it opens nothing.

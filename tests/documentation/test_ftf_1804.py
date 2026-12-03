@@ -260,7 +260,8 @@ NETWORK_LIBRARIES = (
     "torch.distributed",
     "torch.utils.model_zoo",
     "xml.sax",
-    "xml.dom.xmlbuilder",
+    # The whole DOM package: minidom's DOMImplementation builds the URI-opening DOMBuilder.
+    "xml.dom",
     "logging.config",
     "tokenizers",
     "nntplib",
@@ -341,8 +342,8 @@ LOCAL_MODULES: Mapping[str, str] = {
     "urllib.parse": "parses URLs; opens nothing",
     "urllib.error": "exception types",
     "http": "status codes (http.HTTPStatus); `http.client` and `http.server` are network libraries",
-    "xml": "parses XML text (xml.etree, xml.parsers, xml.dom); `xml.sax` and "
-    "`xml.dom.xmlbuilder`, which can open a system ID by URL, are network libraries",
+    "xml": "parses XML text (xml.etree, xml.parsers); `xml.sax` and `xml.dom` (whose "
+    "DOMBuilder, reachable from minidom, opens a system ID by URL) are network libraries",
     "yaml": "parses YAML text; opens nothing",
     "jinja2": "renders templates; opens nothing",
     "itsdangerous": "signs and verifies tokens; opens nothing",
@@ -2357,6 +2358,19 @@ FAULTS: list[Fault] = [
             "workers/data/xml_pull.py",
             "from xml.dom.xmlbuilder import DOMBuilder\n\n\ndef pull(uri):\n"
             "    return DOMBuilder().parseURI(uri)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a minidom DOM implementation that opens a URI",
+        None,
+        _add_file(
+            "workers/data/minidom_pull.py",
+            "from xml.dom.minidom import getDOMImplementation\n\n\ndef pull(uri):\n"
+            "    impl = getDOMImplementation()\n"
+            "    return impl.createDOMBuilder(impl.MODE_SYNCHRONOUS, None).parseURI(uri)\n",
         ),
         None,
         None,
