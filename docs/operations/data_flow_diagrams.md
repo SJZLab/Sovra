@@ -63,7 +63,7 @@ A call site's `route` is computed from the transports it uses:
 | `boundary` | Always through the private boundary (`*_in_boundary`, `boundary_fetch`, `open_boundary_stream`). |
 | `boundary_or_guard` | Through the boundary when `SOVRA_PRIVATE_BOUNDARY` names a manifest. Otherwise through the FTF-H006 guard only (risk R15 in the security architecture). |
 | `guard` | Through the FTF-H006 guard only. The boundary never sees it. |
-| `profile_checked` | Through the FTF-H006 guard after the project's security-profile check (FTF-H027-P4c-C, `acquisition_fetch`). Under `zero_egress` or `air_gapped` the read is refused before any DNS lookup or socket unless its exact scheme, host and port are declared on `source`, and a permitted read follows no redirect. With no profile known, it is refused. A `standard` profile reads as before. |
+| `profile_checked` | Through the FTF-H006 guard after the project's security-profile check (FTF-H027-P4c-C, `acquisition_fetch`). Under `zero_egress` or `air_gapped` (the stricter of the project's and the boundary's profile) the read is refused before any DNS lookup or socket unless its exact scheme, host and port are declared on `source`; a declared read goes through the private boundary on `source` (FTF-H027-P4c-C-F1), so every resolved address must lie in the declared network before a socket opens, and it follows no redirect. With no profile known, it is refused. A `standard` profile reads as before. |
 | `raw` | A raw socket or `urlopen` with neither guard nor boundary. |
 | `database` | A SQLAlchemy engine to Postgres. The manifest declares Postgres on the `data` surface (FTF-H027-P3a). Through `create_platform_engine` (FTF-H027-P4c-B), with the boundary enforced, the engine is refused before connecting unless its host and port are declared on `data`, and is then pinned to the validated address; a bare `create_engine` is not policed. |
 | `transport` | The implementation of a transport itself. It has no flow of its own. |
@@ -448,6 +448,7 @@ call_sites:
   - {module: packages.litellm_client.v1_model_info_enrichment, symbol: enrich_visible_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: _fetch_enrichment_ids, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.v1_models_discovery, symbol: discover_models, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.security.acquisition_egress, symbol: acquisition_fetch, transports: [guarded_fetch_in_boundary], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.boundary_database, symbol: create_platform_engine, transports: [create_engine], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: GuardedStreamResponse, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _PinnedHTTPConnection, transports: [HTTPConnection, create_connection], route: transport, surface: null, flow: null, wiring: live}
