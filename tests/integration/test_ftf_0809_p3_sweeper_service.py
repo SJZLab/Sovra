@@ -11,9 +11,9 @@ NEVER beat and was acquired an hour ago (past any first-beat window).
   the container reports unhealthy, and the lease is left exactly as it was.
 - U (FTF-0802-F1, unverifiable): this placement has no NVIDIA tool, so with nobody invoking
   anything a never-beaten lease is claimed but never released: RECONCILIATION_REQUIRED with the
-  charge open, a reconciliation_alert naming the reason (`termination_blocked`), the pass BLOCKED
-  and the service unhealthy until an operator reconciles (a local lease is released only once
-  this host's nvidia-smi lists its device free).
+  charge open, a reconciliation_alert naming the reason (`termination_blocked`); today the pass
+  line still says SWEPT and the service stays healthy (FTF-0809-P3-F1 turns it unhealthy). A local
+  lease is released only once this host's nvidia-smi lists its device free.
 - C (configured, --every 10, nothing to sweep): the container is healthy;
   the liveness file holds the time and status only (tmpfs); the pass reports the GPU-process check
   BLOCKED_EXTERNAL (no NVIDIA tool in this placement) and SWEPT.
@@ -321,22 +321,32 @@ def unverifiable_case(base: dict[str, str]) -> None:
         (charge, alerts[-1:]),
     )
     lines = pass_lines(env)
+    last = lines[-1] if lines else {}
+    org_line = (last.get("organizations") or [{}])[0]
+    # Today's deployed behaviour; FTF-0809-P3-F1 makes an unresolved orphan turn the pass BLOCKED.
     check(
         "C2b",
-        "...the pass reports BLOCKED (attention needed), the GPU-process check BLOCKED_EXTERNAL",
-        bool(lines)
-        and lines[-1].get("status") == "BLOCKED"
-        and lines[-1].get("gpu_processes")
-        == {"check": "BLOCKED_EXTERNAL", "unattributed_devices": 0},
-        lines[-1:] if lines else lines,
+        "...the pass line says SWEPT with the organization's finding orphan_unresolved / "
+        "termination_blocked and the termination RECONCILIATION_REQUIRED (GPU check "
+        "BLOCKED_EXTERNAL)",
+        last.get("status") == "SWEPT"
+        and {
+            (f.get("classification"), f.get("code"), f.get("lease_id"))
+            for f in org_line.get("findings", [])
+        }
+        == {("orphan_unresolved", "termination_blocked", lease)}
+        and [t.get("status") for t in org_line.get("terminations", [])]
+        == ["RECONCILIATION_REQUIRED"]
+        and last.get("gpu_processes") == {"check": "BLOCKED_EXTERNAL", "unattributed_devices": 0},
+        last,
     )
     cid = container(env, "orphan-sweeper")
-    # start_period 60 s, then two failed checks 15 s apart (as the R case).
-    unhealthy = wait_for(lambda: health(cid) == "unhealthy", 150)
+    # Today's deployed behaviour; FTF-0809-P3-F1 makes an unresolved orphan turn it unhealthy.
+    healthy = wait_for(lambda: health(cid) == "healthy", 150)
     check(
         "C2c",
-        "...so the deployed service reports unhealthy until an operator reconciles",
-        unhealthy,
+        "...and the container stays healthy (the alert on stderr below is what names the orphan)",
+        healthy,
         health(cid),
     )
     reasons = {a.get("code") for a in alerts}
