@@ -136,3 +136,22 @@ if __name__ == "__main__":
             controller_options=options,
         )
     )
+
+
+def ftf_1005_problems(report: Any) -> list[str]:
+    """FTF-1005's real-engine row, as checks on one fresh probe round (a new ServingHealthChecks):
+    ready with code `ready`, nothing unsafe, and every PROBE_STEPS step ran in order -- the native
+    health discrimination and the inference smoke included. Empty means the row holds."""
+    from workers.deploy.adapters.vllm_adapter.serving_health_checks import PROBE_STEPS
+
+    problems = []
+    if not (report.live and report.ready):
+        problems.append(f"not live and ready ({report.live}, {report.ready})")
+    if report.code != "ready":
+        problems.append(f"code {report.code}")
+    if report.unsafe:
+        problems.append("unsafe")
+    ran = tuple(step for step, _ in report.steps)
+    if ran != PROBE_STEPS:
+        problems.append(f"steps {ran}")
+    return problems

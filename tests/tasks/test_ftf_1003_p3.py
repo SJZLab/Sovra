@@ -44,6 +44,7 @@ from packages.security.content_free_telemetry import TelemetryEvent  # noqa: E40
 # imported by name so the mutation gate judges these modules with this suite as well
 from workers.deploy import __main__ as cli  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import serving_front  # noqa: E402
+from workers.deploy.adapters.vllm_adapter import serving_health_checks as shc  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import vllm_serving_controller as vc  # noqa: E402
 
 p1 = p2.p1
@@ -947,6 +948,20 @@ def deadline_edge() -> None:
             sock.close()
 
 
+def live_not_ready(controller: Any) -> None:
+    """Supervision of a running engine that is live but not ready (the deployment id is fixed)."""
+    running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
+    row = type("Row", (), {"id": "dep-live-not-ready"})()
+    controller._supervision = vc._Supervision(
+        row,
+        running,
+        1,
+        p2.compute_lease(),
+        last_ready_at=10.0,
+        ready=False,
+    )
+
+
 def health_answer_split() -> None:
     """The front's /health/live and /health/ready are the controller's two separate answers: an
     engine that is live but not ready is 200 live and 503 ready (never one for the other)."""
@@ -960,16 +975,7 @@ def health_answer_split() -> None:
         provider=None,  # type: ignore[arg-type]
         clock=lambda: 10.0,
     )
-    running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
-    row = type("Row", (), {"id": "dep-live-not-ready"})()
-    controller._supervision = vc._Supervision(
-        row,
-        running,
-        1,
-        p2.compute_lease(),
-        last_ready_at=10.0,
-        ready=False,
-    )
+    live_not_ready(controller)
     live, ready = controller._health_answer("live"), controller._health_answer("ready")
     check(
         f"live but not ready: /health/live 200, /health/ready 503 ({live[0]} {ready[0]})",
@@ -1011,6 +1017,34 @@ def recorded_rows(factory: Any) -> int:
 
     with factory() as session:
         return int(session.execute(text("SELECT count(*) FROM serving_deployments")).scalar())
+
+
+def ftf_1005_row_helper() -> None:
+    """The real-GPU proof's FTF-1005 assertion can fail: a cached or failed inference, a native
+    health that does not discriminate (the step missing), or an unsafe engine are each problems."""
+    steps = tuple((step, 1) for step in shc.PROBE_STEPS)
+    good = shc.HealthReport(True, True, "ready", False, steps)
+    bad = {
+        "cached inference": shc.HealthReport(True, False, "inference_probe_cached", False, steps),
+        "failed inference": shc.HealthReport(True, False, "inference_probe_failed", False, steps),
+        "not discriminating": shc.HealthReport(
+            True, False, "native_health_not_discriminating", False, steps[:-1]
+        ),
+        "no discrimination step": shc.HealthReport(True, True, "ready", False, steps[:-1]),
+        "no inference step": shc.HealthReport(
+            True, True, "ready", False, tuple(s for s in steps if s[0] != "inference_smoke")
+        ),
+        "ready but a non-ready code": shc.HealthReport(
+            True, True, "inference_probe_cached", False, steps
+        ),
+        "unsafe": shc.HealthReport(True, True, "ready", True, steps),
+        "not live": shc.HealthReport(False, True, "ready", False, steps),
+    }
+    found = {name: p2.harness.ftf_1005_problems(report) for name, report in bad.items()}
+    check(
+        f"FTF-1005 row helper: a sound round passes, each fault is a problem ({found})",
+        p2.harness.ftf_1005_problems(good) == [] and all(found.values()),
+    )
 
 
 def serving_port_held() -> None:
@@ -1102,7 +1136,7 @@ def serving_port_held() -> None:
         check(
             f"cli: serving port taken -> exit 3, REFUSED serving_port_unavailable ({rc} {answer})",
             rc == cli.EXIT_BLOCKED == 3
-            and answer[-1:]
+            and answer
             == [
                 {
                     "code": "serving_port_unavailable",
@@ -1110,7 +1144,8 @@ def serving_port_held() -> None:
                     "status": "REFUSED",
                 }
             ]
-            and leases.calls == [],
+            and leases.calls == []
+            and recorded_rows(factory) == 0,
         )
 
 
@@ -1126,10 +1161,12 @@ def front_wiring() -> None:
             case.settings, bind_host="127.0.0.2"
         )
         caps: list[int] = []
+        healths: list[Any] = []
         real = vc.ServingFront
 
         def spy(**kwargs: Any) -> Any:
             caps.append(kwargs["limits"].max_in_flight)
+            healths.append(kwargs["health"])
             return real(**kwargs)
 
         with mock.patch.object(vc, "ServingFront", spy):
@@ -1137,6 +1174,13 @@ def front_wiring() -> None:
             ready = case.wait_event("ready")
             deployment = str(case.events[0]["deployment"]["id"]) if case.events else ""
             argv = case.record(deployment).get("argv", []) if deployment else []
+            # FTF-1005's row helper on a sound engine (the stand-in, through the front): it holds
+            report = shc.ServingHealthChecks().check(
+                f"127.0.0.2:{case.port}",
+                str(p2.SERVING["served_model_name"]),
+                p2.Secret().resolve(p1.SECRET_REF),
+                engine=f"127.0.0.1:{case.engine_port}",
+            )
             case.controller.request_stop()
             thread.join(30)
         check(
@@ -1144,6 +1188,17 @@ def front_wiring() -> None:
             ready
             and caps == [p2.SERVING["max_num_queued_reqs"]]
             and p2.SERVING["max_num_queued_reqs"] != p2.SERVING["max_num_seqs"],
+        )
+        check(
+            f"FTF-1005 row helper: a fresh round on a sound engine holds ({report.to_dict()})",
+            p2.harness.ftf_1005_problems(report) == [],
+        )
+        # the controller's own wiring of the front's health answer: live and ready stay apart
+        live_not_ready(case.controller)
+        answers = [healths[0](which)[0] for which in ("live", "ready")] if healths else []
+        check(
+            f"the controller wires the front's health per route: live 200, ready 503 ({answers})",
+            answers == [200, 503],
         )
         host = argv[argv.index("--host") + 1] if "--host" in argv else None
         check(
@@ -1891,6 +1946,7 @@ def main() -> None:
     controller_never_writes_front_port()
     health_answer_split()
     serving_port_held()
+    ftf_1005_row_helper()
     listeners_close_promptly()
     deadline_edge()
     health_checks_through_front()

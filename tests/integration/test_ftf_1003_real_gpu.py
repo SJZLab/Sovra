@@ -38,10 +38,8 @@ p2i: Any = importlib.util.module_from_spec(_spec)
 sys.modules["ftf1003p2i"] = p2i
 _spec.loader.exec_module(p2i)
 
-
-FTF_1005_MUST_NOT_SHOW = frozenset(
-    {"inference_probe_failed", "inference_probe_cached", "native_health_not_discriminating"}
-)
+sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+import ftf_1003_serving_harness as harness  # noqa: E402
 
 
 def blocked(reason: str) -> None:
@@ -229,12 +227,10 @@ def main() -> None:
     )
     deadline = time.monotonic() + 1200
     deployment_id = None
-    events: list[dict[str, Any]] = []  # every JSON line of the run: its events, spans and logs
     while time.monotonic() < deadline and start.poll() is None:
         line = start.stdout.readline() if start.stdout else ""
         if line.startswith("{"):
             doc = json.loads(line)
-            events.append(doc)
             print(line.strip())
             deployment_id = doc.get("deployment", {}).get("id", deployment_id)
             if doc.get("event") == "ready":
@@ -257,6 +253,23 @@ def main() -> None:
             f"controller health live and ready ({out})",
             rc == 0 and out[-1]["live"] and out[-1]["ready"],
         )
+        # FTF-1005's row: one fresh probe round against the real engine (a new probe, so the
+        # native health discrimination runs): ready, nothing unsafe, every step taken
+        from workers.deploy.adapters.vllm_adapter.serving_health_checks import (
+            ServingHealthChecks,
+        )
+
+        report = ServingHealthChecks().check(
+            f"127.0.0.1:{port}",
+            str(p2i.SERVING["served_model_name"]),
+            os.environ.get("SOVRA_FTF1003_API_KEY", ""),
+            engine=f"127.0.0.1:{env['SOVRA_SERVING_ENGINE_PORT']}",
+        )
+        problems = harness.ftf_1005_problems(report)
+        p2i.check(
+            f"FTF-1005 on the real engine: one fresh probe round is ready with every step ({problems} {report.to_dict()})",
+            problems == [],
+        )
         rc, out = p2i.run_cli(["serving", "status", *args], env)
         p2i.check(f"status ready ({out})", rc == 0 and out[-1]["observed_state"] == "ready")
         front_under_load(
@@ -269,21 +282,6 @@ def main() -> None:
         rc, out = p2i.run_cli(["serving", "stop", *args], env)
         p2i.check(f"stop -> TERMINATED ({out})", rc == 0 and out[-1]["status"] == "TERMINATED")
     start.wait(120)
-    rest = start.stdout.read() if start.stdout else ""
-    events += [json.loads(line) for line in rest.splitlines() if line.startswith("{")]
-    # FTF-1005's row: the real engine is discriminated and every inference is fresh
-    flagged = sorted(
-        {
-            str(e.get(field))
-            for e in events
-            for field in ("message_code", "error_code", "code")
-            if e.get(field) in FTF_1005_MUST_NOT_SHOW
-        }
-    )
-    p2i.check(
-        f"FTF-1005: no {sorted(FTF_1005_MUST_NOT_SHOW)} in the run's events ({flagged})",
-        bool(events) and flagged == [],
-    )
     if p2i.FAILURES:
         print("\n".join(p2i.FAILURES))
         sys.exit(1)
