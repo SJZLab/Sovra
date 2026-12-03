@@ -40,6 +40,7 @@ from typing import Any, Final
 __all__ = [
     "REPEAT_LIMIT",
     "TOOL_DETECTION_ACTIVE",
+    "TOOL_DETECTION_CALLS_UNOBSERVED",
     "TOOL_DETECTION_STATE_UNOBSERVABLE",
     "ToolLoopDetector",
     "call_key",
@@ -49,6 +50,8 @@ __all__ = [
 REPEAT_LIMIT: Final = 3
 TOOL_DETECTION_ACTIVE: Final = "active"
 TOOL_DETECTION_STATE_UNOBSERVABLE: Final = "state_unobservable"
+# the runner sees no tool call at all (an adapter without an observable backend)
+TOOL_DETECTION_CALLS_UNOBSERVED: Final = "calls_unobserved"
 
 
 def call_key(tool_name: str, arguments: Mapping[str, Any]) -> str:

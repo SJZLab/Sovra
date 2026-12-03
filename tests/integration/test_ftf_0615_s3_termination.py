@@ -8,7 +8,7 @@ security). Proves:
 
   - alembic upgrade / downgrade to 0059 by name (the four columns are gone) / upgrade; exactly
     one head, with 0060 on its chain (never pinned as the head itself);
-  - the five nullable columns and the six CHECK constraints exist; row-level security is still
+  - the five nullable columns and the eight CHECK constraints exist; row-level security is still
     ENABLE + FORCE; `sovra_app` still holds SELECT and INSERT only on `evaluation_case_results`;
   - the store, as `sovra_app` under the tenant context, records a run with each case's
     termination; the row holds it, `result_sha256` covers it, the engine-evidence view serves it;
@@ -58,6 +58,8 @@ CONSTRAINTS = {
     "ck_evaluation_case_results_termination_reason",
     "ck_evaluation_case_results_tool_loop_detection",
     "ck_evaluation_case_results_step_unit",
+    "ck_evaluation_case_results_retries_known",
+    "ck_evaluation_case_results_step_unit_source",
     "ck_evaluation_case_results_termination_counts",
     "ck_evaluation_case_results_runaway_is_failure",
 }
@@ -140,7 +142,7 @@ def main() -> None:
         ("termination_reason", "character varying", 32),
         ("tool_loop_detection", "character varying", 24),
         ("steps_used", "integer", None),
-        ("step_unit", "character varying", 16),
+        ("step_unit", "character varying", 24),
         ("retries", "integer", None),
     ):
         c = cols.get(name, {})
@@ -156,7 +158,7 @@ def main() -> None:
             "SELECT conname FROM pg_constraint WHERE conrelid = 'evaluation_case_results'::regclass AND contype = 'c'"
         )
     }
-    check("the six termination checks exist", CONSTRAINTS <= constraints)
+    check("the eight termination checks exist", CONSTRAINTS <= constraints)
     rls = rows(
         "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'evaluation_case_results'"
     )[0]
@@ -345,8 +347,24 @@ def main() -> None:
         return go
 
     for label, assignments, target in (
-        ("four of the five values", "retries = NULL", row),
+        ("three of the four values set together", "steps_used = NULL", row),
         ("a NULL step unit", "step_unit = NULL", row),
+        ("unknown retries where calls are seen", "retries = NULL", row),
+        (
+            "a reported count where calls are seen",
+            "step_unit = 'reported_tool_call', retries = NULL",
+            row,
+        ),
+        (
+            "a fabricated 0 retries where no call is seen",
+            "tool_loop_detection = 'calls_unobserved', step_unit = 'reported_tool_call', retries = 0",
+            row,
+        ),
+        (
+            "a dispatched count where no call is seen",
+            "tool_loop_detection = 'calls_unobserved', step_unit = 'tool_dispatch', retries = NULL",
+            row,
+        ),
         ("an unknown step unit", "step_unit = 'turn'", row),
         ("an unknown reason", "termination_reason = 'looped'", row),
         ("an upper-case reason", "termination_reason = 'COMPLETED'", row),
@@ -373,6 +391,19 @@ def main() -> None:
     check(
         "... and more retries than steps when a step is a model turn (one turn, several calls)",
         p1.code_of(owner_set("step_unit = 'model_turn', steps_used = 1, retries = 3")) is None,
+    )
+    check(
+        "... and the adapter's reported count with unknown retries where no call is seen",
+        p1.code_of(
+            owner_set(
+                "tool_loop_detection = 'calls_unobserved', step_unit = 'reported_tool_call', steps_used = 3, retries = NULL"
+            )
+        )
+        is None,
+    )
+    check(
+        "... and (S4) model turns on a backend whose calls are not seen",
+        p1.code_of(owner_set("step_unit = 'model_turn', steps_used = 2")) is None,
     )
 
     def app_update() -> None:

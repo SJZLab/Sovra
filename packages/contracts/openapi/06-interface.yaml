@@ -992,12 +992,13 @@ components:
         termination_reason is the only source of truth for why (a loop, a
         step-limit end, a policy refusal and the model's own refusal all score
         model_fail, so no refusal rate may be computed from status alone);
-        tool_loop_detection is state_unobservable when the tool backend could
-        not report its state; steps_used counts the steps in step_unit (one
-        iteration of the runtime loop: a model turn, or one real tool call for
-        a model-less case) and retries the real tool calls that repeated a
-        call that had raised. All five are null for a run recorded before they
-        were stored.
+        tool_loop_detection describes the run's tool backend (active,
+        state_unobservable: calls seen but no state, calls_unobserved: no call
+        seen at all); steps_used counts the steps in step_unit (one iteration
+        of the runtime loop: a model turn, one real tool call the runner saw,
+        or the adapter's own reported tool calls) and retries the real tool
+        calls that repeated a call that had raised (null when no call is
+        seen). All five are null for a run recorded before they were stored.
       properties:
         case_id:
           type: string
@@ -1057,16 +1058,27 @@ components:
             - null
         tool_loop_detection:
           type: [string, 'null']
-          enum: [active, state_unobservable, null]
+          enum: [active, state_unobservable, calls_unobserved, null]
+          description: >-
+            For the run's tool backend, never for whether this case started:
+            calls_unobserved means the runner saw no tool call at all.
         steps_used:
           type: [integer, 'null']
           minimum: 0
+          description: >-
+            Steps in step_unit. Never aggregated or compared across step_unit
+            values.
         step_unit:
           type: [string, 'null']
-          enum: [tool_dispatch, model_turn, null]
+          enum: [tool_dispatch, model_turn, reported_tool_call, null]
+          description: >-
+            reported_tool_call is the adapter's own unverified claim (the count
+            its step-limit verdict was judged on), never a dispatched call.
         retries:
           type: [integer, 'null']
           minimum: 0
+          description: >-
+            Null when tool_loop_detection is calls_unobserved: unknown, never 0.
       required:
         - case_id
         - status

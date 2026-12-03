@@ -514,7 +514,7 @@ def part_runner() -> None:
         h.categories()["c-01"] == "model_fail"
         and dict(result.case_outcomes)["c-01"] == "max_steps_exceeded"
         and (h.trace("c-01").get("loop_detection") or {}).get("tool_repetition")
-        == "state_unobservable",
+        == "calls_unobserved",
     )
     for answer, label in (
         (RuntimeError("unreadable"), "a fingerprint that raises"),

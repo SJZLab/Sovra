@@ -112,8 +112,15 @@ def part_sets() -> None:
     )
     check(
         "SETS",
-        "the detections are the loop detector's",
-        store.TOOL_LOOP_DETECTION == ("active", "state_unobservable"),
+        "the detections are the loop detector's, the units Section 25's and the reported one",
+        store.TOOL_LOOP_DETECTION
+        == (
+            t15.ld.TOOL_DETECTION_ACTIVE,
+            t15.ld.TOOL_DETECTION_STATE_UNOBSERVABLE,
+            t15.ld.TOOL_DETECTION_CALLS_UNOBSERVED,
+        )
+        == ("active", "state_unobservable", "calls_unobserved")
+        and store.STEP_UNITS == ("tool_dispatch", "model_turn", "reported_tool_call"),
     )
 
 
@@ -132,13 +139,15 @@ _UPGRADE = [
     f"{_T} ADD COLUMN termination_reason VARCHAR(32);",
     f"{_T} ADD COLUMN tool_loop_detection VARCHAR(24);",
     f"{_T} ADD COLUMN steps_used INTEGER;",
-    f"{_T} ADD COLUMN step_unit VARCHAR(16);",
+    f"{_T} ADD COLUMN step_unit VARCHAR(24);",
     f"{_T} ADD COLUMN retries INTEGER;",
-    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_termination_complete CHECK (num_nulls(termination_reason, tool_loop_detection, steps_used, step_unit, retries) IN (0, 5));",
+    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_termination_complete CHECK (num_nulls(termination_reason, tool_loop_detection, steps_used, step_unit) IN (0, 4));",
+    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_retries_known CHECK ((tool_loop_detection IS NULL AND retries IS NULL) OR (tool_loop_detection IS NOT NULL AND (retries IS NULL) = (tool_loop_detection = 'calls_unobserved')));",
+    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_step_unit_source CHECK (step_unit IS NULL OR ((step_unit <> 'reported_tool_call' OR tool_loop_detection = 'calls_unobserved') AND (tool_loop_detection <> 'calls_unobserved' OR step_unit IN ('reported_tool_call', 'model_turn'))));",
     f"{_T} ADD CONSTRAINT ck_evaluation_case_results_termination_reason CHECK (termination_reason IS NULL OR termination_reason IN ({_REASONS_SQL}));",
-    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_tool_loop_detection CHECK (tool_loop_detection IS NULL OR tool_loop_detection IN ('active', 'state_unobservable'));",
-    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_step_unit CHECK (step_unit IS NULL OR step_unit IN ('tool_dispatch', 'model_turn'));",
-    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_termination_counts CHECK (steps_used IS NULL OR (steps_used >= 0 AND retries >= 0 AND (step_unit <> 'tool_dispatch' OR retries <= steps_used)));",
+    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_tool_loop_detection CHECK (tool_loop_detection IS NULL OR tool_loop_detection IN ('active', 'state_unobservable', 'calls_unobserved'));",
+    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_step_unit CHECK (step_unit IS NULL OR step_unit IN ('tool_dispatch', 'model_turn', 'reported_tool_call'));",
+    f"{_T} ADD CONSTRAINT ck_evaluation_case_results_termination_counts CHECK (steps_used IS NULL OR (steps_used >= 0 AND (retries IS NULL OR (retries >= 0 AND (step_unit <> 'tool_dispatch' OR retries <= steps_used)))));",
     f"{_T} ADD CONSTRAINT ck_evaluation_case_results_runaway_is_failure CHECK (termination_reason IS NULL OR termination_reason NOT IN ('loop_detected', 'max_steps_exceeded') OR status = 'model_fail');",
     "UPDATE alembic_version SET version_num='0060_case_termination' WHERE alembic_version.version_num = '0059_compute_cost_ledger';",
 ]
@@ -151,6 +160,8 @@ _DOWNGRADE = [
             "step_unit",
             "tool_loop_detection",
             "termination_reason",
+            "step_unit_source",
+            "retries_known",
             "termination_complete",
         )
     ),
@@ -253,8 +264,58 @@ def part_runner() -> None:
     got = _terminations(h) if h.sink else {}
     check(
         "RUNNER",
-        f"an adapter whose calls cannot be observed: no real call counted, detection not active ({got.get('c-01')})",
-        got.get("c-01") == Term("max_steps_exceeded", "state_unobservable", 0, "tool_dispatch", 0),
+        f"an adapter whose calls cannot be observed: its own 3 reported calls (the count its verdict was judged on), labelled reported; retries unknown, never 0 ({got.get('c-01')})",
+        got.get("c-01")
+        == Term("max_steps_exceeded", "calls_unobserved", 3, "reported_tool_call", None)
+        and got.get("c-02") == Term("completed", "calls_unobserved", 1, "reported_tool_call", None),
+    )
+
+    # a backend whose state becomes unreadable during the run: the case that saw it lose its state
+    # is state_unobservable, though the run started with a readable state
+    class _Flaky(t15._NoState):
+        calls = 0
+
+        def state_fingerprint(self) -> str:
+            type(self).calls += 1
+            if type(self).calls > 2:
+                raise RuntimeError("unreadable")
+            return self._env.state_fingerprint()
+
+    flaky = t15.Loops(
+        tool_environment=_Flaky(t15.build_isolated_tool_backend_adapter().tool_environment)
+    )
+    result, h = t15._run(flaky)
+    got = _terminations(h) if h.sink else {}
+    check(
+        "RUNNER",
+        f"a state lost mid-run makes that case state_unobservable, never active ({got.get('c-01')})",
+        got.get("c-01") is not None and got["c-01"].tool_loop_detection == "state_unobservable",
+    )
+    # a case that never ran, in each of the three detection states: its numbers are true
+    never: dict[str, Any] = {}
+    for label, adapter in (
+        ("active", t15._build(t15.Loops)),
+        ("state_unobservable", t15._build(t15.Loops, stateless=True)),
+        ("calls_unobserved", t15.Unobserved()),
+    ):
+        result, h = t15._run(adapter, allowed_tools=frozenset({"get_record"}))
+        never[label] = _terminations(h).get("c-01") if h.sink else None
+    check(
+        "RUNNER",
+        f"a case that never ran (refused before dispatch) in each detection state ({never})",
+        never
+        == {
+            # it made no call on a backend the runner observes: a true 0, and no retry
+            "active": Term("tool_policy_denied", "active", 0, "tool_dispatch", 0),
+            # observed calls (none), no state: a true 0 still; detection is the run's backend's
+            "state_unobservable": Term(
+                "tool_policy_denied", "state_unobservable", 0, "tool_dispatch", 0
+            ),
+            # the adapter was never invoked, so it reported nothing (a true 0); retries unknown
+            "calls_unobserved": Term(
+                "tool_policy_denied", "calls_unobserved", 0, "reported_tool_call", None
+            ),
+        },
     )
     limited = jr.LimitedRuntimeAdapter(
         jr.build_isolated_tool_backend_adapter(), p2.limits(max_steps=1)
@@ -407,6 +468,30 @@ def part_store() -> None:
         ("a termination that is a dict", ({"reason": "completed"},)),
         ("an unknown step unit", (Term("completed", "active", 1, "turn", 0),)),
         (
+            "a reported count where calls are seen",
+            (Term("completed", "active", 1, "reported_tool_call", 0),),
+        ),
+        (
+            "a dispatched count where no call is seen",
+            (Term("completed", "calls_unobserved", 1, "tool_dispatch", None),),
+        ),
+        (
+            "a reported count stored as tool_dispatch",
+            (Term("completed", "calls_unobserved", 3, "tool_dispatch", 0),),
+        ),
+        (
+            "a fabricated 0 retries where no call is seen",
+            (Term("completed", "calls_unobserved", 1, "reported_tool_call", 0),),
+        ),
+        (
+            "unknown retries where calls are seen",
+            (Term("completed", "active", 1, "tool_dispatch", None),),
+        ),
+        (
+            "a negative reported count",
+            (Term("completed", "calls_unobserved", -1, "reported_tool_call", None),),
+        ),
+        (
             "a step unit with a trailing space",
             (Term("completed", "active", 1, "tool_dispatch ", 0),),
         ),
@@ -451,12 +536,14 @@ def part_store() -> None:
         terms = (
             *terms[:3],
             Term("error", "active", 1, "model_turn", 4),  # one turn asked for five calls
-            *terms[4:],
+            Term("adapter_exception", "calls_unobserved", 0, "reported_tool_call", None),
+            # S4: a model-driven case on an unobserved backend counts the turns the hook sees
+            Term("case_deadline_exceeded", "calls_unobserved", 2, "model_turn", None),
         )
         cats = ("pass", "pass", "model_fail", *r5.CATEGORIES_HAPPY[3:])
         check(
             "STORE",
-            "the bounds are inclusive: 0 steps, a million steps all retries, a runaway model_fail; retries may exceed model turns",
+            "accepted: 0 steps, a million steps all retries, a runaway model_fail, retries over model turns, a reported count with unknown retries, model turns on an unobserved backend",
             r5.code_of(lambda: r5.record(w, _with_terms(w, terms, categories=cats))) is None,
         )
 

@@ -32,18 +32,21 @@ Cost, latency, token counts, the uncertainty method and the candidate freeze are
 P4 run and stay NULL: nothing is invented.
 
 Case termination (FTF-0615 S3, `0060_case_termination`): a case may carry a `CaseTermination` --
-why it ended (`termination_reason`, the runner's closed outcome set), whether tool loop detection
-was active (`tool_loop_detection`: `active` / `state_unobservable`), the steps it used
+why it ended (`termination_reason`, the runner's closed outcome set), what the runner could see of
+the run's tool backend (`tool_loop_detection`: `active`, `state_unobservable` -- calls seen, no
+state -- or `calls_unobserved` -- no call seen at all), the steps it used
 (`steps_used`, in `step_unit`: `model_turn` for a model-driven case, `tool_dispatch` -- one real
 tool call -- for a model-less one; Section 25's step is one iteration of the runtime loop) and
-how many real tool calls retried a call that had raised (`retries`). It is the queryable source
+how many real tool calls retried a call that had raised (`retries`; NULL, never a fabricated 0,
+when no call is seen). `steps_used` is never aggregated or compared across `step_unit` values, and
+a `reported_tool_call` count is the adapter's own unverified claim. It is the queryable source
 of truth for why a case ended (loop rate, retry rate, steps per task, FTF-0618):
 a loop, a step-limit end, a policy refusal and the model's own refusal all classify REFUSAL and
 all score `model_fail`, so no rate of "model refusals" may be computed from the category or the
 classification alone. A loop or a step-limit end is only ever a `model_fail` (Section 69.2: a
-runaway is a failed outcome, never cancelled or an infrastructure error). The five values are set
-together or not at all; a run recorded before the migration has none, and its result document
-(and `result_sha256`) is unchanged.
+runaway is a failed outcome, never cancelled or an infrastructure error). The reason, detection,
+steps and unit are set together or not at all; a run recorded before the migration has none,
+and its result document (and `result_sha256`) is unchanged.
 
 Case artifacts (FTF-0614-P1, Section 6.19 `raw_output_uri encrypted` / `tool_trace_uri`): a case
 may carry an `ArtifactReference` for its raw model output and for its tool trace -- the `s3://`
@@ -197,10 +200,13 @@ TERMINATION_REASONS: Final = (
     "model_request_failed",
     "loop_detected",
 )
-TOOL_LOOP_DETECTION: Final = ("active", "state_unobservable")
+# for the run's tool backend: calls and state seen / calls seen, state not / no call seen at all
+TOOL_LOOP_DETECTION: Final = ("active", "state_unobservable", "calls_unobserved")
 # what one step is (Section 25: one iteration of the runtime loop): a model turn, or, for a
 # model-less case, one real tool call
-STEP_UNITS: Final = ("tool_dispatch", "model_turn")
+STEP_UNITS: Final = ("tool_dispatch", "model_turn", "reported_tool_call")
+_CALLS_UNOBSERVED: Final = "calls_unobserved"
+_REPORTED: Final = "reported_tool_call"
 # a runaway is a scored failure, never cancelled or an infrastructure error (Section 69.2)
 _RUNAWAY_REASONS: Final = frozenset({"loop_detected", "max_steps_exceeded"})
 _MAX_STEPS_STORED: Final = 1_000_000
@@ -276,7 +282,7 @@ class CaseTermination:
     tool_loop_detection: str
     steps_used: int
     step_unit: str
-    retries: int
+    retries: int | None  # None exactly when calls are unobserved (unknown, never a fabricated 0)
 
 
 @dataclass(frozen=True)
@@ -523,7 +529,7 @@ _Artifacts = dict[str, tuple[str, str] | None]
 
 
 def _termination(termination: object, category: str) -> dict[str, Any]:
-    """A case's termination as its four columns (all None when the run carried none)."""
+    """A case's termination as its five columns (all None when the run carried none)."""
     if termination is None:
         return dict.fromkeys(TERMINATION_COLUMNS)
     if type(termination) is not CaseTermination:
@@ -534,11 +540,18 @@ def _termination(termination: object, category: str) -> dict[str, Any]:
         raise _fail("invalid_evaluation_run")
     if unit not in STEP_UNITS:
         raise _fail("invalid_evaluation_run")
-    if type(steps) is not int or type(retries) is not int:
+    unobserved = detection == _CALLS_UNOBSERVED
+    # a reported count only where the runner sees no call; there, reported calls or (S4) turns
+    if (unit == _REPORTED) is not unobserved and unit != "model_turn":
         raise _fail("invalid_evaluation_run")
-    if not (0 <= steps <= _MAX_STEPS_STORED and 0 <= retries <= _MAX_STEPS_STORED):
+    # retries are unknown exactly when no call is seen: never a fabricated 0
+    if (retries is None) is not unobserved:
         raise _fail("invalid_evaluation_run")
-    if unit == "tool_dispatch" and retries > steps:
+    if type(steps) is not int or not 0 <= steps <= _MAX_STEPS_STORED:
+        raise _fail("invalid_evaluation_run")
+    if retries is not None and (type(retries) is not int or not 0 <= retries <= _MAX_STEPS_STORED):
+        raise _fail("invalid_evaluation_run")
+    if unit == "tool_dispatch" and retries is not None and retries > steps:
         raise _fail("invalid_evaluation_run")  # a retry is a tool dispatch
     if reason in _RUNAWAY_REASONS and category != "model_fail":
         raise _fail("invalid_evaluation_run")  # a runaway is never cancelled or an infra error

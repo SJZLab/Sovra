@@ -182,6 +182,8 @@ from workers.evaluation.gateway_route import (
 )
 from workers.evaluation.loop_detector import (
     REPEAT_LIMIT,
+    TOOL_DETECTION_ACTIVE,
+    TOOL_DETECTION_CALLS_UNOBSERVED,
     TOOL_DETECTION_STATE_UNOBSERVABLE,
     ToolLoopDetector,
     call_key,
@@ -569,6 +571,8 @@ class LimitedRuntimeAdapter:
         self._case_lock = threading.Lock()
         self._case_by_thread: dict[int, _CaseTrace] = {}
         self.model_failures_outside_cases: list[str] = []
+        # FTF-0615 S3: tool loop detection for the run's backend, set when the run observes it
+        self._backend_observation = TOOL_DETECTION_CALLS_UNOBSERVED
 
     # -- delegated identity ------------------------------------------------------------------
 
@@ -596,8 +600,15 @@ class LimitedRuntimeAdapter:
         backend = getattr(self._inner, "tool_environment", None)
         original = getattr(backend, "dispatch", None)
         if backend is None or not callable(original):
+            self._backend_observation = TOOL_DETECTION_CALLS_UNOBSERVED
             yield False
             return
+        # FTF-0615 S3: what the runner can see of this backend, for the whole run
+        self._backend_observation = (
+            TOOL_DETECTION_ACTIVE
+            if _backend_state(backend) is not None
+            else TOOL_DETECTION_STATE_UNOBSERVABLE
+        )
         observer = _Observer()
         clock = self._clock
         limits = self._limits
@@ -981,9 +992,7 @@ class LimitedRuntimeAdapter:
             "elapsed_ms": trace.elapsed_ms,
             # FTF-0615: whether tool loop detection was active for this case, and its loops
             "loop_detection": {
-                "tool_repetition": trace.loops.detection
-                if trace.observed is not None
-                else TOOL_DETECTION_STATE_UNOBSERVABLE,
+                "tool_repetition": self._detection(trace),
                 "repeat_limit": REPEAT_LIMIT,
                 "tool_loops": trace.loops.loops,
                 "assistant_loops": trace.assistant_loops,
@@ -999,16 +1008,33 @@ class LimitedRuntimeAdapter:
         trace = self._traces.get(case_key)
         if trace is None:
             return None
+        detection = self._detection(trace)
+        if detection == TOOL_DETECTION_CALLS_UNOBSERVED:
+            # the runner sees no call: the adapter's own reported calls (what its step-limit verdict
+            # was judged on), labelled as reported; retries are unknown, never a fabricated 0
+            return CaseTermination(
+                reason=trace.outcome,
+                tool_loop_detection=detection,
+                steps_used=len(trace.reported_tools),
+                step_unit="reported_tool_call",
+                retries=None,
+            )
         return CaseTermination(
             reason=trace.outcome,
-            tool_loop_detection=trace.loops.detection
-            if trace.observed is not None
-            else TOOL_DETECTION_STATE_UNOBSERVABLE,
+            tool_loop_detection=detection,
             steps_used=trace.dispatched,
             # FTF-0615 S4 starts charging model turns; until then every case counts dispatches
             step_unit="tool_dispatch",
             retries=trace.loops.retries,
         )
+
+    def _detection(self, trace: _CaseTrace) -> str:
+        """Tool loop detection for a case: the run's backend observation, never whether this case
+        started; a state that became unreadable during the case makes it state_unobservable."""
+        observation = self._backend_observation
+        if observation == TOOL_DETECTION_ACTIVE and trace.loops.unobservable:
+            return TOOL_DETECTION_STATE_UNOBSERVABLE
+        return observation
 
     def outcomes(self) -> dict[str, str]:
         return {key: trace.outcome for key, trace in self._traces.items()}
