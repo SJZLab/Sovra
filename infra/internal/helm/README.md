@@ -126,7 +126,7 @@ After a certificate rotation (`tls.rotate`, or a deleted TLS Secret), OpenBao ke
 
 Argilla (FTF-R008-P2a2b) is the compact placement's pinned image (v2.8.0): the server and its background worker. The server answers HTTPS only, at the pod, on `argilla:6900`, and only the Factory API may reach it. Every link it has is TLS:
 - its own PostgreSQL role `argilla` and database `argilla` on the provided PostgreSQL, verify-full;
-- Redis (`redis:6379`), TLS only: the plaintext port is off, the default user is off, and its one user `argilla` has no administrative command;
+- Redis (`redis:6379`), TLS only: the plaintext port is off, the default user is off, and its one user `argilla` has no administrative or dangerous command except the `CLIENT LIST`, `SETNAME`, `GETNAME`, `ID` and `INFO` its job queue needs;
 - OpenSearch (`opensearch:9200`), one node with its security plugin on and no demo configuration: TLS on HTTP and transport, basic authentication only, an `admin` user for the operator and an `argilla` user limited to Argilla's own `rg.*` indices.
 
 Redis and OpenSearch serve Argilla only: nothing else may reach them, the API included.
@@ -139,6 +139,10 @@ Its Secrets:
 
 The Factory's Argilla binding uses the endpoint `https://argilla:6900` with the owner API key.
 
+**Passwords.** The start scripts pass some credentials to a tool on its command line inside the pod (the Temporal schema tool, Argilla's owner creation, OpenSearch's password hashing), and write the Redis password into its configuration. Use passwords of letters, digits and `-_.~` only: no whitespace, quotes, `/` or other shell or regular-expression characters.
+
+**Rotating the OpenSearch passwords.** OpenSearch seeds its security index from the chart's files once, on its first start, and keeps it on its volume. Changing `secrets.opensearch` later has no effect on the users, so OpenSearch's readiness and Argilla then fail. The security admin tool cannot be used (no admin certificate is ever issued), so to rotate: change the Secret, delete the `opensearch-0` pod's volume (`data-opensearch-0`) and the pod, and let Argilla's indices be rebuilt from PostgreSQL.
+
 **Sizing.** OpenSearch holds the search indices of Argilla's review datasets (records and their vectors) and nothing else. `opensearch.heap` (512m) and `opensearch.storage` (5Gi) are sized for a small deployment: one Argilla server and small review datasets. Raise both for larger datasets; give the pod about twice the heap in memory. The indices can be rebuilt from Argilla's PostgreSQL database, so the volume holds no data that exists nowhere else.
 
 ## Temporal
@@ -148,6 +152,12 @@ Temporal (FTF-R008-P2a2b) is the compact placement's pinned server image (1.24.2
 Its frontend (`temporal:7233`) requires mutual TLS under **Temporal's own CA**. That CA issued two certificates and nothing else: Temporal's own, and the Factory API's client certificate, mounted only in the API pods (`/etc/sovra/temporal-client`). No other workload's certificate is accepted there, because every other certificate comes from the placement CA. Only the Factory API may reach the frontend.
 
 Its Secret: the `temporal` key of `secrets.database`.
+
+Only the frontend (`7233`) is a Service port. The server's other listeners (its internal gRPC ports, membership ports 6933–6939 and the frontend's HTTP API on 7243) are on the pod's address too; the default-deny NetworkPolicy admits only the API to 7233, so nothing reaches them from outside the pod.
+
+With `tls.existingSecrets.temporal`, the chart cannot check your certificates: make sure the CA that issued them is not the one that issued the other services' certificates, and that the server and client Secrets name the same CA.
+
+`temporal-schema` is a Job: its pod template cannot change in place, so to upgrade the Temporal image, delete the completed Job before `helm upgrade` (it then runs again and upgrades the schema).
 
 **History shards.** `temporal.numHistoryShards` (512 by default) is fixed when the cluster first starts. It cannot be changed afterwards (see "Limits").
 
@@ -160,6 +170,7 @@ Temporal is deployed and reachable only with the API's client certificate, but n
 - **`lookup` is empty when rendering without a cluster.** `helm template`, `helm install --dry-run` and render-only GitOps tools see no existing Secrets, so they regenerate the whole TLS set on every render. Only a real `helm install` or `helm upgrade` against the cluster keeps an existing set. Use `tls.existingSecrets` with a render-only tool.
 - **Kept versus regenerated can only be proven on a real install.** The static proof (`helm template`) covers the regenerate branch. On kind, live check L10 runs `helm upgrade` with every Secret present (every certificate and checksum kept), then deletes one Secret and upgrades again (every Secret regenerated under a new CA, every TLS pod rolled).
 - **This chart was not rendered on the producer's machine.** That session's permission guard refused downloading a Helm binary, so `helm template` and the kind install run in the CI job `internal-production-integration`, with Helm pinned by version and checksum. The Control plane has recorded adding a pinned Helm to the environment as an owner action.
+- **Upgrading a release from before FTF-R008-P2a2b regenerates the TLS set.** Temporal's certificates do not exist yet, so the set is incomplete: the upgrade issues every certificate under new CAs, every TLS workload rolls, and OpenBao's change waits for the operator (see "OpenBao", "Upgrade").
 - **Temporal's history shard count is fixed at first install.** `temporal.numHistoryShards` decides how Temporal partitions its history in PostgreSQL. Temporal cannot change it after the cluster's first start, and the chart does not guard an upgrade that changes it. Choose it before the first install (512 by default); changing it later means a new Temporal cluster with new databases.
 - **Single replicas, no availability claim, for the in-cluster components.** MLflow, OpenBao, Argilla (server and worker), Redis, OpenSearch and Temporal each run one replica. What their loss stops:
   - MLflow: model registration and tracking.

@@ -74,6 +74,8 @@ spec:
           command: [/bin/sh, /etc/sovra/start/start.sh]
           env:
             - {name: DISABLE_INSTALL_DEMO_CONFIG, value: "true"}
+            # The Performance Analyzer agent would be an unauthenticated plaintext listener (9600).
+            - {name: DISABLE_PERFORMANCE_ANALYZER_AGENT_CLI, value: "true"}
             - {name: OPENSEARCH_JAVA_OPTS, value: {{ printf "-Xms%s -Xmx%s" .Values.opensearch.heap .Values.opensearch.heap | quote }}}
           ports:
             - {name: https, containerPort: 9200}

@@ -555,6 +555,24 @@ def check_rendered(docs: Docs) -> list[str]:
         and os_env.get("DISABLE_INSTALL_DEMO_CONFIG") == "true",
         "OpenSearch without its security plugin's TLS and authentication, or with its demo configuration",
     )
+    check(
+        "R04",
+        os_env.get("DISABLE_PERFORMANCE_ANALYZER_AGENT_CLI") == "true",
+        "OpenSearch runs its Performance Analyzer agent (an unauthenticated plaintext listener)",
+    )
+    worker_spec: dict[str, Any] = next((t["spec"] for n, t in pods if n == "argilla-worker"), {})
+    worker_files = {
+        it["path"]
+        for v in worker_spec.get("volumes") or []
+        for src in (v.get("projected") or {}).get("sources") or []
+        for it in (src.get("secret") or {}).get("items") or []
+    }
+    check(
+        "R04",
+        bool(worker_files)
+        and not ({"sovra_argilla_owner_password", "sovra_argilla_owner_api_key"} & worker_files),
+        "Argilla's worker mounts the owner user's password or API key",
+    )
     ag_start = script("-argilla-start")
     argilla = containers.get("argilla") or {}
     check(
@@ -1636,6 +1654,27 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         "OpenSearch with anonymous access",
         lambda d: _script(
             d, "-opensearch-start", "anonymous_auth_enabled: false", "anonymous_auth_enabled: true"
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch running its Performance Analyzer agent",
+        lambda d: _set_env(
+            d, "StatefulSet", "opensearch", "DISABLE_PERFORMANCE_ANALYZER_AGENT_CLI", "false"
+        ),
+    ),
+    (
+        "R04",
+        "Argilla's worker mounting the owner's API key",
+        lambda d: _first(d, "Deployment", "argilla-worker")["spec"]["template"]["spec"]["volumes"][
+            -1
+        ]["projected"]["sources"].append(
+            {
+                "secret": {
+                    "name": "sovra-argilla",
+                    "items": [{"key": "owner_api_key", "path": "sovra_argilla_owner_api_key"}],
+                }
+            }
         ),
     ),
     (
@@ -2989,6 +3028,9 @@ def secret_probe_as_api(name: str, image: str, command: list[str], mounts: dict[
                     "name": name,
                     "image": image,
                     "command": command,
+                    # Never Ready: the pod carries the API's labels, so it must not join the
+                    # API's Service endpoints.
+                    "readinessProbe": {"exec": {"command": ["false"]}, "periodSeconds": 60},
                     "volumeMounts": [
                         {"name": f"s{i}", "mountPath": path, "readOnly": True}
                         for i, path in enumerate(mounts.values())
@@ -3087,11 +3129,21 @@ except urllib.error.HTTPError as e:
         not sl.get("os_plain", "").startswith("read:HTTP/1.") and sl.get("os_anonymous") == "401",
         stores,
     )
-    worker = kube("get", "deploy/argilla-worker", "-o", "jsonpath={.status.availableReplicas}")
+    # The worker has no listener to probe: it is up when it has run a while without a restart
+    # (a failed link to PostgreSQL, Redis or OpenSearch stops it).
+    time.sleep(30)
+    worker = kube(
+        "get",
+        "pods",
+        "-l",
+        f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=argilla-worker",
+        "-o",
+        "jsonpath={range .items[*]}{.status.phase}:{.status.containerStatuses[0].restartCount}{end}",
+    )
     live_check(
         "L13",
-        "Argilla's worker is up on its TLS links (PostgreSQL, Redis, OpenSearch)",
-        worker.stdout.strip() == "1",
+        "Argilla's worker runs on its TLS links (PostgreSQL, Redis, OpenSearch) with no restart",
+        worker.stdout.strip() == "Running:0",
         worker.stdout + worker.stderr,
     )
     probe = "import socket\nfor h, p in (('argilla', 6900), ('redis', 6379), ('opensearch', 9200)):\n    try:\n        socket.create_connection((h, p), timeout=5).close()\n        print(h + '=reached')\n    except OSError as e:\n        print(h + '=blocked:' + type(e).__name__)"

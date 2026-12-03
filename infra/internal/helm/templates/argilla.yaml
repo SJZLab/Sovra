@@ -11,13 +11,16 @@ Only the Factory API reaches the server (NetworkPolicy).
       (dict "name" "SOVRA_DB_PORT" "value" (toString (int .Values.provided.postgres.port)))
       (dict "name" "PGSSLMODE" "value" "verify-full")
       (dict "name" "PGSSLROOTCERT" "value" "/etc/sovra/provided-ca/ca.crt") }}
-{{- $secrets := list
+{{- /* The worker needs the stores and the session key (start.sh exports it for both roles); only
+the server creates the owner user, so only it mounts the owner's password and API key. */ -}}
+{{- $workerSecrets := list
       (dict "secret" "database" "key" "argilla" "file" "sovra_db_argilla")
       (dict "secret" "redis" "key" "argilla_password" "file" "sovra_redis_argilla")
       (dict "secret" "opensearch" "key" "argilla_password" "file" "sovra_opensearch_argilla")
-      (dict "secret" "argilla" "key" "auth_secret_key" "file" "sovra_argilla_auth_secret_key")
+      (dict "secret" "argilla" "key" "auth_secret_key" "file" "sovra_argilla_auth_secret_key") }}
+{{- $serverSecrets := concat $workerSecrets (list
       (dict "secret" "argilla" "key" "owner_password" "file" "sovra_argilla_owner_password")
-      (dict "secret" "argilla" "key" "owner_api_key" "file" "sovra_argilla_owner_api_key") }}
+      (dict "secret" "argilla" "key" "owner_api_key" "file" "sovra_argilla_owner_api_key")) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -108,5 +111,5 @@ spec:
         {{- end }}
         {{- include "sovra.caVolume" $ | nindent 8 }}
         {{- include "sovra.providedCaVolume" $ | nindent 8 }}
-        {{- include "sovra.secretFiles" (dict "root" $ "items" $secrets) | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" $ "items" (eq $role "server" | ternary $serverSecrets $workerSecrets)) | nindent 8 }}
 {{- end }}
