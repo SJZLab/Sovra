@@ -123,6 +123,7 @@ flowchart LR
   api -->|F12| components[MLflow and Argilla health endpoints]
   ops[Operator commands] -->|F23| pg
   ops -->|F24| stack[Local stack services]
+  ops -->|F35| stack
   trainw[Training worker] -->|F17| pg
   deployw[Serving controller] -->|F28| pg
 ```
@@ -148,6 +149,7 @@ flowchart LR
   api[Factory API] -->|F08| gateway[Organization LiteLLM gateway]
   evalw[Evaluation worker] -->|F09| gateway
   evalw -->|F29| gateway
+  ops[Operator commands] -->|F36| gateway
   api -->|F11| hf[Hugging Face]
   trainw[Training worker] -->|F14| mlflow[MLflow]
   api -->|F15| objstore[(Private object storage)]
@@ -359,7 +361,9 @@ flows:
   F21: {category: history, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Declared workflow history path; no production Temporal client yet"}
   F22: {category: telemetry, from: api, to: logs, surface: telemetry, trust_boundary: TB7, crosses: telemetry_only, summary: "Content-free FTF-0903 events and redacted log lines"}
   F23: {category: control, from: ops, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Membership grant and revoke; upload expiry lookup"}
-  F24: {category: control, from: ops, to: stack, surface: null, trust_boundary: TB2, crosses: health_only, summary: "Local stack TCP readiness checks"}
+  F24: {category: control, from: ops, to: stack, surface: data, trust_boundary: TB3, crosses: content, summary: "Local stack TCP readiness checks of Postgres and the object store, through the boundary on data when one is set"}
+  F35: {category: control, from: ops, to: stack, surface: history, trust_boundary: TB7, crosses: content, summary: "Local stack TCP readiness check of Temporal, through the boundary on history when one is set"}
+  F36: {category: control, from: ops, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Environment preflight TCP reachability of the LiteLLM gateway, through the boundary on gateway when one is set"}
   F27: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: health_only, summary: "Readiness and health probes of the vLLM engine the controller supervises"}
   F28: {category: control, from: deployw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Serving deployment records"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
@@ -407,9 +411,9 @@ route_groups:
   - {builder: build_review_queue_router, module: app.reviews.review_queue_routes, category: data, flows: [F01, F03, F10, F12, F13]}
 entry_points:
   - {module: app.auth.membership_admin_cli, commands: [grant, revoke], flows: [F23]}
-  - {module: app.config.docker_local_stack, commands: [], flows: [F24]}
+  - {module: app.config.docker_local_stack, commands: [], flows: [F24, F35]}
   - {module: app.datasets.upload_sweeper, commands: [], flows: [F23, F26]}
-  - {module: app.services.environment_preflight, commands: [], flows: [F24]}
+  - {module: app.services.environment_preflight, commands: [], flows: [F24, F35, F36]}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
@@ -427,7 +431,9 @@ call_sites:
   - {module: app.auth.oidc_login, symbol: identity_provider_opener, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: identity, flow: F02, wiring: live}
   - {module: app.component_bindings.component_binding_crud, symbol: compute_health, transports: [guarded_fetch], route: guard, surface: null, flow: F12, wiring: live, follow_up: FTF-H027-P4c-B2 (component bindings)}
   - {module: app.component_bindings.component_binding_crud, symbol: validate_component_binding, transports: [guarded_fetch], route: guard, surface: null, flow: F12, wiring: live, follow_up: FTF-H027-P4c-B2 (component bindings)}
-  - {module: app.config.docker_local_stack, symbol: check_tcp_reachable, transports: [create_connection], route: raw, surface: null, flow: F24, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: "FTF-1804-F1 (development-stack readiness tool; its hosts come from SOVRA_STACK_*)"}
+  - {module: app.config.docker_local_stack, symbol: _connect_data, transports: [connect_in_boundary, create_connection], route: boundary_or_guard, surface: data, flow: F24, wiring: live}
+  - {module: app.config.docker_local_stack, symbol: _connect_gateway, transports: [connect_in_boundary, create_connection], route: boundary_or_guard, surface: gateway, flow: F36, wiring: live}
+  - {module: app.config.docker_local_stack, symbol: _connect_history, transports: [connect_in_boundary, create_connection], route: boundary_or_guard, surface: history, flow: F35, wiring: live}
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: trace_source_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: source, flow: F05, wiring: library-only}
   - {module: app.datasets.s3_minio_source_validation_metadata_preview, symbol: preview_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: preview, flow: F06, wiring: live}
   - {module: app.datasets.source_s3, symbol: SourceTransport, transports: [boundary_fetch, guarded_fetch, guarded_stream_fetch, open_boundary_stream], route: boundary_or_guard, surface: source, flow: F05, wiring: live}
@@ -472,6 +478,7 @@ call_sites:
   - {module: packages.security.privacy_boundary, symbol: _Watchdog, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open_for_caller, transports: [open_boundary_stream], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: connect_in_boundary, transports: [create_connection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_fetch_in_boundary, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_stream_fetch_in_boundary, transports: [guarded_stream_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream, urlopen], route: transport, surface: null, flow: null, wiring: live}
@@ -497,6 +504,5 @@ strict_privacy:
   blockers:
     - outside_boundary:app.component_bindings.component_binding_crud::compute_health
     - outside_boundary:app.component_bindings.component_binding_crud::validate_component_binding
-    - outside_boundary:app.config.docker_local_stack::check_tcp_reachable
     - outside_boundary:workers.deploy.adapters.vllm_adapter.vllm_serving_controller::_no_proxy_opener
 ```

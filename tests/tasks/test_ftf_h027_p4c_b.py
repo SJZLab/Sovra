@@ -1381,7 +1381,7 @@ SWEEP_ALLOWED: dict[tuple[str, str], str] = {
     ("workers/training/object_store_probe.py", "_open"): "routed: training",
     ("apps/api/app/auth/oidc_login.py", "identity_provider_opener"): "routed: identity",
     ("apps/api/app/config/docker_local_stack.py", "check_tcp_reachable"): (
-        "excluded: local-stack operator readiness probe (P3b local stack)"
+        "routed: the endpoint's surface (connect_in_boundary when set; FTF-H027-P3b)"
     ),
 }
 

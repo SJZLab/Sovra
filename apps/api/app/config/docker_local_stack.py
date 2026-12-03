@@ -25,12 +25,19 @@ import json
 import os
 import socket
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from packages.security.privacy_boundary import PrivateBoundary
 
 DEFAULT_TIMEOUT_SECONDS = 2.0
 DEFAULT_API_PORT = 8080
+
+
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,10 @@ class ServiceEndpoint:
     service: str
     host: str
     port: int
+    # FTF-H027-P3b: the boundary surface and scheme the endpoint is declared under, used
+    # when a private boundary is enforced (`check_tcp_reachable`).
+    surface: str = "data"
+    scheme: str = "tcp"
 
 
 @dataclass(frozen=True)
@@ -59,11 +70,13 @@ class StackConfig:
                 "temporal",
                 source.get("SOVRA_STACK_TEMPORAL_HOST", "temporal"),
                 int(source.get("SOVRA_STACK_TEMPORAL_PORT", "7233")),
+                surface="history",
             ),
             s3=ServiceEndpoint(
                 "s3",
                 source.get("SOVRA_STACK_S3_HOST", "s3"),
                 int(source.get("SOVRA_STACK_S3_PORT", "8333")),
+                scheme="http",
             ),
         )
 
@@ -78,20 +91,81 @@ class ReadinessResult:
     detail: str
 
 
+def _connect_data(endpoint: ServiceEndpoint, timeout: float) -> socket.socket:
+    """A probe connection on `data` (FTF-H027-P3b): through the boundary when one is set."""
+    if _BOUNDARY_ENV_VAR not in os.environ:
+        return socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
+    from packages.security.privacy_boundary import connect_in_boundary, runtime_private_boundary
+
+    boundary = cast("PrivateBoundary", runtime_private_boundary())
+    return connect_in_boundary(
+        boundary, "data", endpoint.scheme, endpoint.host, endpoint.port, timeout
+    )
+
+
+def _connect_history(endpoint: ServiceEndpoint, timeout: float) -> socket.socket:
+    """A probe connection on `history` (Temporal): through the boundary when one is set."""
+    if _BOUNDARY_ENV_VAR not in os.environ:
+        return socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
+    from packages.security.privacy_boundary import connect_in_boundary, runtime_private_boundary
+
+    boundary = cast("PrivateBoundary", runtime_private_boundary())
+    return connect_in_boundary(
+        boundary, "history", endpoint.scheme, endpoint.host, endpoint.port, timeout
+    )
+
+
+def _connect_gateway(endpoint: ServiceEndpoint, timeout: float) -> socket.socket:
+    """A probe connection on `gateway` (LiteLLM): through the boundary when one is set."""
+    if _BOUNDARY_ENV_VAR not in os.environ:
+        return socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
+    from packages.security.privacy_boundary import connect_in_boundary, runtime_private_boundary
+
+    boundary = cast("PrivateBoundary", runtime_private_boundary())
+    return connect_in_boundary(
+        boundary, "gateway", endpoint.scheme, endpoint.host, endpoint.port, timeout
+    )
+
+
+# One probe connector per surface, each naming its surface literally (the data-flow map's rule).
+_CONNECT_BY_SURFACE: Mapping[str, Callable[[ServiceEndpoint, float], socket.socket]] = {
+    "data": _connect_data,
+    "history": _connect_history,
+    "gateway": _connect_gateway,
+}
+
+
 def check_tcp_reachable(
     endpoint: ServiceEndpoint, timeout: float = DEFAULT_TIMEOUT_SECONDS
 ) -> ReadinessResult:
     """Actually opens a TCP connection — no fallback path reports healthy
-    without a successful `connect()`."""
+    without a successful `connect()`.
+
+    FTF-H027-P3b: when a private boundary is configured (`SOVRA_PRIVATE_BOUNDARY`), the
+    connection goes through it on the endpoint's surface. A destination the boundary refuses,
+    or a manifest that cannot be read, is reported as not permitted, before any socket; never
+    as reachable and never as a dependency outage. The boundary module is imported only then:
+    the development stack's bootstrap container carries the stdlib alone."""
+    target = f"{endpoint.host}:{endpoint.port}"
+    outage: tuple[type[BaseException], ...] = (OSError,)
+    refusals: tuple[type[BaseException], ...] = ()
+    if _BOUNDARY_ENV_VAR in os.environ:
+        from packages.security.privacy_boundary import BOUNDARY_REFUSALS, BoundaryTransportError
+
+        # A declared endpoint that does not resolve or answer is an outage (Law 17).
+        outage = (OSError, BoundaryTransportError)
+        refusals = BOUNDARY_REFUSALS
     try:
-        with socket.create_connection((endpoint.host, endpoint.port), timeout=timeout):
-            return ReadinessResult(
-                endpoint.service, True, f"tcp connect {endpoint.host}:{endpoint.port} ok"
-            )
-    except OSError as exc:
+        connection = _CONNECT_BY_SURFACE[endpoint.surface](endpoint, timeout)
+    except outage as exc:
+        return ReadinessResult(endpoint.service, False, f"tcp connect {target} failed: {exc}")
+    except refusals as exc:
+        code = getattr(exc, "code", "refused")
         return ReadinessResult(
-            endpoint.service, False, f"tcp connect {endpoint.host}:{endpoint.port} failed: {exc}"
+            endpoint.service, False, f"not permitted by the private boundary ({code})"
         )
+    with connection:
+        return ReadinessResult(endpoint.service, True, f"tcp connect {target} ok")
 
 
 def check_stack_readiness(config: StackConfig) -> tuple[ReadinessResult, ...]:

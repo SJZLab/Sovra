@@ -186,6 +186,8 @@ SECRET_NAME = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTI
 # (configuration_system.py refuses a raw credential in a *_SECRET_REF); still only from the
 # operator's environment (`${...}`), never a literal.
 NOT_A_SECRET = re.compile(r"_SECRET_REF$|^SOVRA_OIDC_TOKEN_ENDPOINT$")
+# FTF-H027-P3b: where every Factory product service reads the boundary manifest.
+BOUNDARY_MANIFEST_PATH = "/etc/sovra/boundary.json"
 
 Texts = dict[str, str]
 
@@ -390,7 +392,14 @@ def check_static(t: Texts) -> list[str]:
         env = svc.get("environment") or {}
         items = env.items() if isinstance(env, dict) else (x.split("=", 1) + [""] for x in env)
         for key, value in items:
-            if NOT_A_SECRET.search(str(key)):
+            if key == "SOVRA_PRIVATE_BOUNDARY":
+                # FTF-H027-P3b: the mounted manifest's path, not a credential
+                check(
+                    "S07",
+                    value == BOUNDARY_MANIFEST_PATH,
+                    f"{name}: SOVRA_PRIVATE_BOUNDARY names the mounted manifest",
+                )
+            elif NOT_A_SECRET.search(str(key)):
                 check(
                     "S07",
                     re.fullmatch(r"\$\{" + re.escape(str(key)) + r"(:\?[^}]*)?\}", str(value)),
@@ -924,7 +933,10 @@ def check_static(t: Texts) -> list[str]:
 # -- faults --------------------------------------------------------------------------------------
 
 
-REVIEW_NET = "  review: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}}"
+REVIEW_NET = (
+    "  review: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated},"
+    " ipam: {config: [{subnet: 10.231.2.0/24}]}}"
+)
 
 
 def _sub(key: str, old: str, new: str, count: int = 1) -> Callable[[Texts], Texts]:

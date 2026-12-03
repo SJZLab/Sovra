@@ -107,6 +107,8 @@ TRANSPORT_SOURCES: Mapping[str, str] = {
     "guarded_fetch_in_boundary": "packages.security.privacy_boundary",
     "guarded_stream_fetch_in_boundary": "packages.security.privacy_boundary",
     "send_boundary_telemetry": "packages.security.privacy_boundary",
+    # FTF-H027-P3b: a reachability probe's connection, admitted and pinned by the boundary.
+    "connect_in_boundary": "packages.security.privacy_boundary",
     "gateway_fetch": "packages.litellm_client.gateway_transport",
     "gateway_stream_fetch": "packages.litellm_client.gateway_transport",
     "urlopen": "urllib.request",
@@ -129,6 +131,7 @@ BOUNDARY_TRANSPORTS = frozenset(
         "guarded_fetch_in_boundary",
         "guarded_stream_fetch_in_boundary",
         "send_boundary_telemetry",
+        "connect_in_boundary",
     }
 )
 GATEWAY_TRANSPORTS = frozenset({"gateway_fetch", "gateway_stream_fetch"})
@@ -149,7 +152,15 @@ UNBOUNDED_ROUTES = frozenset({"guard", "raw"})
 # Routes whose destination can be outside the deployment under a non-strict profile.
 LEAVING_ROUTES = UNBOUNDED_ROUTES | {"profile_checked"}
 ROUTES = frozenset(
-    {"boundary", "boundary_or_guard", "guard", "profile_checked", "raw", "database", "transport"}
+    {
+        "boundary",
+        "boundary_or_guard",
+        "guard",
+        "profile_checked",
+        "raw",
+        "database",
+        "transport",
+    }
 )
 CATEGORIES = ("source", "browser", "control", "data", "history", "model", "telemetry")
 CROSSES = frozenset(
