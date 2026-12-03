@@ -127,9 +127,9 @@ import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from packages.litellm_client.gateway_transport import require_gateway_in_boundary
-from packages.security.browser_origin import require_browser_origin_in_boundary
 from packages.litellm_client.secret_manager_integration import require_secret_backend_in_boundary
 from packages.security.boundary_database import create_platform_engine
+from packages.security.browser_origin import require_browser_origin_in_boundary
 from packages.security.privacy_boundary import runtime_private_boundary
 from sqlalchemy.orm import sessionmaker
 

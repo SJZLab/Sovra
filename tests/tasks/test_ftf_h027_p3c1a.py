@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -150,9 +151,9 @@ def test_origin() -> None:
 
     declared = _boundary(browser=[WEB])
     for origin in ("https://ui.corp.internal", "https://ui.corp.internal:443"):
-        out = _outcome(lambda o=origin: bo.require_browser_origin_in_boundary(o, declared))
+        out = _outcome(partial(bo.require_browser_origin_in_boundary, origin, declared))
         check(cid, f"declared origin {origin!r} admitted ({out!r})", out is None)
-    for label, origin, boundary in (
+    cases: tuple[tuple[str, str | None, pb.PrivateBoundary], ...] = (
         ("another port", "https://ui.corp.internal:8443", declared),
         ("another scheme", "http://ui.corp.internal", declared),
         ("another host", "https://other.corp.internal", declared),
@@ -161,8 +162,9 @@ def test_origin() -> None:
         ("none configured", None, declared),
         ("nothing declared", "https://ui.corp.internal", _boundary()),
         ("declared on preview only", "https://ui.corp.internal", _boundary(preview=[WEB])),
-    ):
-        out = _outcome(lambda o=origin, b=boundary: bo.require_browser_origin_in_boundary(o, b))
+    )
+    for label, origin_or_none, boundary in cases:
+        out = _outcome(partial(bo.require_browser_origin_in_boundary, origin_or_none, boundary))
         check(cid, f"{label}: refused, typed and content-free ({out!r})", _refused(out))
     out = _outcome(lambda: bo.require_browser_origin_in_boundary("ftp://x", None))
     check(cid, f"no boundary checks nothing ({out!r})", out is None)
