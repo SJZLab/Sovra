@@ -27,6 +27,11 @@ export interface Ux07Action {
   focusOk: string;
   /** data-testid that should hold focus after a refusal. */
   focusRefused: string;
+  /**
+   * data-testid that holds focus while busy when it is not the trigger itself (a dialog's Confirm
+   * closes the dialog and returns focus to the button that opened it, which then shows busy).
+   */
+  busyOn?: string;
 }
 
 export async function activeId(page: Page): Promise<string> {
@@ -47,7 +52,7 @@ export async function walkAction(page: Page, a: Ux07Action): Promise<void> {
   const region = page.getByTestId(a.status);
   const said = () => region.textContent();
   await a.trigger.focus();
-  const triggerId = await activeId(page);
+  const triggerId = a.busyOn ?? (await activeId(page));
   await page.keyboard.press("Enter");
   if (a.mode === "slow") {
     await expect

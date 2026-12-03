@@ -39,6 +39,20 @@ function evalCase(n: number, extra: Record<string, unknown> = {}) {
     ...extra,
   };
 }
+export const SUITE_LOCK = "70000000-0000-4000-8000-000000000010";
+function suite(status: "draft" | "locked") {
+  return {
+    id: SUITE_LOCK,
+    agent_manifest_id: MANIFEST_UX,
+    version: 1,
+    status,
+    purpose: "development",
+    name: "support-suite",
+    grading_logic_version: 1,
+    reviewer_id: null,
+    locked_at: status === "locked" ? "2026-12-01T10:00:00+00:00" : null,
+  };
+}
 const SNAPSHOT_SOURCE = "70000000-0000-4000-8000-000000000008";
 const MANIFEST_FIELDS = [
   "agent_entrypoint_json",
@@ -215,6 +229,26 @@ const routes: Route[] = [
     path: new RegExp(`^${PROJECT_PATH}/manifests/${MANIFEST_UX}/lock$`),
     ok: () => [200, manifest("locked")],
     refuse: [409, { detail: "manifest_missing_required_fields" }],
+  },
+  // FTF-0603: a draft suite with one case, then locked.
+  {
+    method: "GET",
+    path: new RegExp(`^${PROJECT_PATH}/evaluation-suites/${SUITE_LOCK}$`),
+    ok: () => [200, suite("draft")],
+    refuse: [404, { detail: "suite_not_found" }],
+  },
+  {
+    method: "GET",
+    path: new RegExp(`^${PROJECT_PATH}/evaluation-suites/${SUITE_LOCK}/cases$`),
+    // A critical "refunds" case: with "refunds" as the plan's category the suite validates.
+    ok: () => [200, { items: [evalCase(1, { critical: true })], next_after: null }],
+    refuse: [404, { detail: "suite_not_found" }],
+  },
+  {
+    method: "POST",
+    path: new RegExp(`^${PROJECT_PATH}/evaluation-suites/${SUITE_LOCK}/lock$`),
+    ok: () => [200, suite("locked")],
+    refuse: [409, { detail: "suite_not_draft" }],
   },
   // FTF-0602: list a suite's cases (two pages), import cases, save one case.
   {

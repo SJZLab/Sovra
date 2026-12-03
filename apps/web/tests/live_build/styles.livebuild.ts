@@ -30,6 +30,7 @@ import {
   PROJECT_UX,
   SNAPSHOT_EMPTY,
   SNAPSHOT_UX,
+  SUITE_LOCK,
   SUITE_UX,
   UX07_MODES,
   handleUx07,
@@ -40,6 +41,7 @@ import { t04a04 } from "../../components/target-application/strings_04a04";
 import { t04a18 } from "../../components/target-application/strings_04a18";
 import { t04a21 } from "../../components/target-application/strings_04a21";
 import { t0602 } from "../../components/evaluation-factory/strings_0602";
+import { STRINGS_0603 } from "../../components/evaluation-factory/suite_validation_locking";
 import { walkAction } from "./ux07_walk";
 import {
   DATASET_F2,
@@ -1031,6 +1033,64 @@ test("FTF-UX07 FTF-0602 real build: Load cases, Load more, Import and Save keep 
         result: tt("savedResult"),
         focusOk: "notice",
         focusRefused: "edit-error",
+      });
+      expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
+      await context.close();
+    }
+  }
+}, 240_000);
+
+test("FTF-UX07 FTF-0603 real build: Load suite (from the empty state) and Lock (after Confirm) keep focus while busy, land on the summary or the outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const mode of UX07_MODES) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await context.newPage();
+      const where = `0603 ${locale}`;
+      await page.goto(`${base}/suite-validation?${uxQuery(locale)}&suiteId=${SUITE_LOCK}`, {
+        waitUntil: "networkidle",
+      });
+      const said = (key: "loading" | "loadedResult" | "locking" | "lockedResult") =>
+        STRINGS_0603[key][locale];
+      const common = { mode, status: "suite-lock-status", focusRefused: "suite-lock-error" };
+      await walkAction(page, {
+        ...common,
+        where: `${where} Load (empty state)`,
+        trigger: page.getByTestId("suite-lock-load-button"),
+        start: said("loading"),
+        result: said("loadedResult").replace("{count}", "1"),
+        focusOk: "suite-lock-summary",
+      });
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("suite-lock-load-button").click();
+        await page.waitForSelector('[data-testid="suite-lock-summary"]');
+      }
+      // Reload from the top button.
+      await walkAction(page, {
+        ...common,
+        where: `${where} Reload`,
+        trigger: page.getByTestId("suite-lock-load-button"),
+        start: said("loading"),
+        result: said("loadedResult").replace("{count}", "1"),
+        focusOk: "suite-lock-summary",
+      });
+      if (mode === "refuse") {
+        ux07.mode = "fast";
+        await page.getByTestId("suite-lock-load-button").click();
+        await page.waitForSelector('[data-testid="suite-lock-summary"]');
+      }
+      ux07.mode = "fast";
+      await page.getByTestId("plan-categories").fill("refunds");
+      await page.getByTestId("suite-lock-lock-button").click();
+      await page.waitForSelector('[data-testid="suite-lock-confirm-button"]');
+      await walkAction(page, {
+        ...common,
+        where: `${where} Lock`,
+        trigger: page.getByTestId("suite-lock-confirm-button"),
+        busyOn: "suite-lock-lock-button",
+        start: said("locking"),
+        result: said("lockedResult"),
+        focusOk: "suite-lock-notice",
       });
       expect(await axeOn(page), `${where} ${mode}: axe`).toEqual([]);
       await context.close();

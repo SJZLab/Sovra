@@ -45,6 +45,8 @@ import {
   Pending,
   dirFor,
   kindForStatus,
+  useFocusNext,
+  useRequestAnnouncer,
   resolveLocale,
   uiError,
   type Locale,
@@ -531,6 +533,12 @@ const STRINGS = {
   confirmButton: { en: "Confirm lock", ar: "تأكيد القفل" },
   cancelButton: { en: "Keep as draft", ar: "إبقاؤها مسودة" },
   locking: { en: "Locking…", ar: "جارٍ القفل…" },
+  // FTF-UX07: results announced at any speed ("label: N" needs no number agreement).
+  loadedResult: {
+    en: "Suite loaded. Cases: {count}.",
+    ar: "تم تحميل المجموعة. عدد الحالات: {count}.",
+  },
+  lockedResult: { en: "Suite locked.", ar: "تم قفل المجموعة." },
   lockedNotice: {
     en: "Suite locked at {at}. Hash {sha} was computed from {count} cases.",
     ar: "تم قفل المجموعة في {at}. حُسبت القيمة {sha} من {count} حالة.",
@@ -950,6 +958,13 @@ export function SuiteValidationLocking({
   const baseSuiteUrl = suiteUrl(apiBaseUrl, organizationId, projectId, suiteId);
   const scope = { organizationId, projectId };
   const lockTriggerRef = useRef<HTMLElement | null>(null);
+  // FTF-UX07: Load and Lock stay focusable while busy (Load's own button survives the empty state
+  // being replaced only by focus moving on); focus moves to the summary or the lock outcome; one
+  // polite announcer says start (after 1 s) and the result. Failures focus their own alert.
+  const rootRef = useRef<HTMLElement>(null);
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("suite-lock-status");
+  const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
 
   const [suite, setSuite] = useState<SuiteRecord | null>(null);
   const [cases, setCases] = useState<SuiteCase[] | null>(null);
@@ -983,7 +998,8 @@ export function SuiteValidationLocking({
       ? validateSuite(cases, plan, suite.purpose)
       : null;
   const sha = suite !== null && cases !== null ? computeSuiteSha256(scope, suite, cases) : null;
-  const canLock = findings !== null && findings.length === 0 && !locking && !loading;
+  const lockable = findings !== null && findings.length === 0;
+  const canLock = lockable && !locking && !loading;
 
   function resetPlan() {
     setCategoriesText(null);
@@ -998,12 +1014,15 @@ export function SuiteValidationLocking({
     setServerFindings(null);
     setNotice(null);
     setLoading(true);
+    announcer.start(t("loading", locale));
+    let count: number | null = null;
     try {
       const loaded = await loadAll(baseSuiteUrl, locale);
       setRestricted(false);
       if (loaded.suite.purpose !== suite?.purpose) resetPlan();
       setSuite(loaded.suite);
       setCases(loaded.cases);
+      count = loaded.cases.length;
     } catch (caught) {
       setSuite(null);
       setCases(null);
@@ -1015,6 +1034,9 @@ export function SuiteValidationLocking({
       }
     } finally {
       setLoading(false);
+      const done = count;
+      announcer.finish(done === null ? null : t("loadedResult", locale, { count: done }));
+      if (done !== null) focusNext(() => find('[data-testid="suite-lock-summary"]'));
     }
   }
 
@@ -1025,6 +1047,8 @@ export function SuiteValidationLocking({
     setServerFindings(null);
     setNotice(null);
     setLocking(true);
+    announcer.start(t("locking", locale));
+    let locked = false;
     try {
       // Re-load and re-validate immediately before the effect: the review the user saw must be
       // the suite that gets locked.
@@ -1086,6 +1110,7 @@ export function SuiteValidationLocking({
           count: fresh.cases.length,
         }),
       );
+      locked = true;
     } catch (caught) {
       if (caught instanceof LoadError) {
         setRestricted(caught.failure.restricted);
@@ -1099,6 +1124,8 @@ export function SuiteValidationLocking({
       }
     } finally {
       setLocking(false);
+      announcer.finish(locked ? t("lockedResult", locale) : null);
+      if (locked) focusNext(() => find('[data-testid="suite-lock-notice"]'));
     }
   }
 
@@ -1107,7 +1134,8 @@ export function SuiteValidationLocking({
       type="button"
       data-testid="suite-lock-load-button"
       onClick={handleLoad}
-      disabled={loading || locking}
+      busy={loading}
+      disabled={locking}
     >
       {t("loadButton", locale)}
     </Button>
@@ -1117,12 +1145,14 @@ export function SuiteValidationLocking({
 
   return (
     <section
+      ref={rootRef}
       lang={lang}
       dir={dir}
       aria-busy={loading || locking}
       style={{ overflowWrap: "anywhere" }}
     >
       <h2>{t("heading", locale)}</h2>
+      {announcer.region}
       {suite !== null && cases !== null ? loadButton : null}
       {loading ? <Pending label={t("loading", locale)} locale={locale} /> : null}
 
@@ -1137,7 +1167,7 @@ export function SuiteValidationLocking({
       ) : null}
       {restricted ? <p data-testid="suite-lock-restricted">{t("restricted", locale)}</p> : null}
       {notice ? (
-        <p role="status" data-testid="suite-lock-notice">
+        <p role="status" data-testid="suite-lock-notice" tabIndex={-1}>
           {notice}
         </p>
       ) : null}
@@ -1152,7 +1182,7 @@ export function SuiteValidationLocking({
         )
       ) : (
         <>
-          <p data-testid="suite-lock-summary">
+          <p data-testid="suite-lock-summary" tabIndex={-1}>
             {withBdi("suiteSummary", locale, "name", suite.name, {
               version: suite.version,
               purpose: purposeLabel(suite.purpose, locale),
@@ -1227,7 +1257,8 @@ export function SuiteValidationLocking({
                   lockTriggerRef.current = event.currentTarget;
                   setConfirming(true);
                 }}
-                disabled={!canLock}
+                busy={locking}
+                disabled={!lockable || loading}
                 disabledReason={
                   findings !== null && findings.length > 0
                     ? t("lockBlockedReason", locale)
@@ -1271,3 +1302,6 @@ export function SuiteValidationLocking({
     </section>
   );
 }
+
+/** The screen's catalogue (en/ar), for the real-build proofs. */
+export { STRINGS as STRINGS_0603 };
