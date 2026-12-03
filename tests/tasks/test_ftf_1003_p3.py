@@ -44,6 +44,7 @@ from packages.security.content_free_telemetry import TelemetryEvent  # noqa: E40
 # imported by name so the mutation gate judges these modules with this suite as well
 from workers.deploy import __main__ as cli  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import serving_front  # noqa: E402
+from workers.deploy.adapters.vllm_adapter import serving_health_checks as shc  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import vllm_serving_controller as vc  # noqa: E402
 
 p1 = p2.p1
@@ -947,6 +948,20 @@ def deadline_edge() -> None:
             sock.close()
 
 
+def live_not_ready(controller: Any) -> None:
+    """Supervision of a running engine that is live but not ready (the deployment id is fixed)."""
+    running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
+    row = type("Row", (), {"id": "dep-live-not-ready"})()
+    controller._supervision = vc._Supervision(
+        row,
+        running,
+        1,
+        p2.compute_lease(),
+        last_ready_at=10.0,
+        ready=False,
+    )
+
+
 def health_answer_split() -> None:
     """The front's /health/live and /health/ready are the controller's two separate answers: an
     engine that is live but not ready is 200 live and 503 ready (never one for the other)."""
@@ -960,16 +975,7 @@ def health_answer_split() -> None:
         provider=None,  # type: ignore[arg-type]
         clock=lambda: 10.0,
     )
-    running = type("Running", (), {"poll": lambda self: None, "pid": 1})()
-    row = type("Row", (), {"id": "dep-live-not-ready"})()
-    controller._supervision = vc._Supervision(
-        row,
-        running,
-        1,
-        p2.compute_lease(),
-        last_ready_at=10.0,
-        ready=False,
-    )
+    live_not_ready(controller)
     live, ready = controller._health_answer("live"), controller._health_answer("ready")
     check(
         f"live but not ready: /health/live 200, /health/ready 503 ({live[0]} {ready[0]})",
@@ -978,9 +984,247 @@ def health_answer_split() -> None:
     # only the exact route name selects liveness (the front passes "live" / "ready" verbatim)
     near = [controller._health_answer(which)[0] for which in ("LIVE", " live", "live ")]
     check(f"only the exact name 'live' selects liveness ({near})", near == [503, 503, 503])
+    # the same split through the FRONT's own port: the front maps each route to its own answer
+    port = p2.free_port()
+    front = serving_front.ServingFront(
+        bind_host="127.0.0.1",
+        port=port,
+        engine_port=p2.free_port(),
+        limits=serving_front.FrontLimits(65536, 512, 1.0, 2),
+        health=controller._health_answer,
+        event=lambda level, c: None,
+    )
+    front.start()
+    try:
+        live_front = call(port, "GET", "/health/live", auth=False)
+        ready_front = call(port, "GET", "/health/ready", auth=False)
+    finally:
+        front.close()
+    bodies = [json.loads(answer[1] or b"{}") for answer in (live_front, ready_front)]
+    check(
+        f"through the front's port: /health/live 200, /health/ready 503 ({live_front} {ready_front})",
+        (live_front[0], ready_front[0]) == (200, 503)
+        and [b.get("deployment_id") for b in bodies] == ["dep-live-not-ready"] * 2
+        and [b.get("status") for b in bodies] == ["ok", "unavailable"],
+    )
     controller._supervision.ready = True
     both = controller._health_answer("live")[0], controller._health_answer("ready")[0]
     check(f"live and ready: both 200 ({both})", both == (200, 200))
+
+
+def recorded_rows(factory: Any) -> int:
+    from sqlalchemy import text
+
+    with factory() as session:
+        return int(session.execute(text("SELECT count(*) FROM serving_deployments")).scalar())
+
+
+def start_help() -> None:
+    """`serving start --help`, where an operator reads how to start serving, carries the
+    ruling's two operator-facing sentences."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            cli.main(["serving", "start", "--help"], {})
+        except SystemExit:
+            pass
+    text = " ".join(out.getvalue().split())
+    check(
+        f"cli: serving start --help tells the operator to restrict ingress and where the bounds hold ({text[:160]!r})",
+        "Restrict ingress to the serving address to your declared clients with a network policy"
+        in text
+        and "hold at the serving address only: a local process on the host that holds the key "
+        "can reach the engine directly on loopback"
+        in text,
+    )
+
+
+def ftf_1005_row_helper() -> None:
+    """The real-GPU proof's FTF-1005 assertion can fail: a cached or failed inference, a native
+    health that does not discriminate (the step missing), or an unsafe engine are each problems."""
+    steps = tuple((step, 1) for step in shc.PROBE_STEPS)
+    good = shc.HealthReport(True, True, "ready", False, steps)
+    bad = {
+        "cached inference": shc.HealthReport(True, False, "inference_probe_cached", False, steps),
+        "failed inference": shc.HealthReport(True, False, "inference_probe_failed", False, steps),
+        "not discriminating": shc.HealthReport(
+            True, False, "native_health_not_discriminating", False, steps[:-1]
+        ),
+        "no discrimination step": shc.HealthReport(True, True, "ready", False, steps[:-1]),
+        "no inference step": shc.HealthReport(
+            True, True, "ready", False, tuple(s for s in steps if s[0] != "inference_smoke")
+        ),
+        "ready but a non-ready code": shc.HealthReport(
+            True, True, "inference_probe_cached", False, steps
+        ),
+        "unsafe": shc.HealthReport(True, True, "ready", True, steps),
+        "not live": shc.HealthReport(False, True, "ready", False, steps),
+    }
+    found = {name: p2.harness.ftf_1005_problems(report) for name, report in bad.items()}
+    check(
+        f"FTF-1005 row helper: a sound round passes, each fault is a problem ({found})",
+        p2.harness.ftf_1005_problems(good) == [] and all(found.values()),
+    )
+
+
+def serving_port_held() -> None:
+    """The serving (front) port is taken: REFUSED serving_port_unavailable before anything is
+    leased, recorded, launched or announced; through the real CLI the answer is exit 3."""
+    with world() as (fx, gate, factory):
+        case = p2.Case(fx, gate, factory)
+        blocker = socket.socket()
+        blocker.bind(("127.0.0.1", case.port))
+        blocker.listen(1)
+        try:
+            result = start_bounded(case, "front-port-taken")
+        finally:
+            blocker.close()
+        check(
+            f"serving port taken: REFUSED serving_port_unavailable ({result.to_dict()})",
+            result.status == "REFUSED" and result.code == "serving_port_unavailable",
+        )
+        check(
+            "serving port taken: no lease, no record, no event, no process",
+            case.leases.calls == []
+            and case.events == []
+            and recorded_rows(factory) == 0
+            and not any(case.run_dir.iterdir()),
+        )
+
+    with world() as (fx, gate, factory):
+        gate.artifact.source_uri = fx.model_uri
+        gate.version.weights_digest = fx.artifact.registry_weights_digest
+        port = p2.free_port()
+        run_dir = fx.base / f"cli-{uuid.uuid4().hex[:6]}"
+        run_dir.mkdir()
+        env = {
+            "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
+            "SOVRA_SERVING_PORT": str(port),
+            "SOVRA_SERVING_HEALTH_PORT": str(p2.free_port()),
+            "SOVRA_SERVING_ENGINE_PORT": str(p2.free_port()),
+            "SOVRA_SERVING_API_KEY_REF": p1.SECRET_REF,
+            "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),
+            "SOVRA_SERVING_RUN_DIR": str(run_dir),
+            "SOVRA_SERVING_MIN_VRAM_GB": "8",
+            "SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS": str(fx.base),
+        }
+        config = fx.base / "serving-port-held.json"
+        config.write_text(json.dumps(p2.SERVING))
+        base_host = p2.t5.Host()
+        base_host.work_dirs.add(os.path.realpath(run_dir))
+        base_host.existing.add(os.path.realpath(run_dir))
+        leases = p2.t803.FakeLeaseStore()
+        facts = p2.t803.FakeFacts()
+        facts.trainer_list = []
+        facts.due = False
+        blocker = socket.socket()
+        blocker.bind(("127.0.0.1", port))
+        blocker.listen(1)
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(
+                    [
+                        "serving",
+                        "start",
+                        "--organization-id",
+                        str(p2.ORG),
+                        "--project-id",
+                        str(p2.PROJECT),
+                        "--model-version-id",
+                        str(p2.VERSION),
+                        "--deployment-key",
+                        "cli-front-port-taken",
+                        "--config",
+                        str(config),
+                    ],
+                    env,
+                    host=p2.harness.ServingHost(base_host, run_dir),
+                    lease_store=leases,
+                    termination_facts=facts,
+                    store=p2.MemoryStore(factory),
+                    secrets_source=p2.Secret(),
+                    object_store=p2.t5.Store(),
+                    controller_options={
+                        "engine_command": [sys.executable, "-c", "raise SystemExit(9)"],
+                        "validate": lambda compiled: None,
+                    },
+                )
+        finally:
+            blocker.close()
+        answer = [json.loads(line) for line in out.getvalue().splitlines() if line.startswith("{")]
+        check(
+            f"cli: serving port taken -> exit 3, REFUSED serving_port_unavailable ({rc} {answer})",
+            rc == cli.EXIT_BLOCKED == 3
+            and answer
+            == [
+                {
+                    "code": "serving_port_unavailable",
+                    "provider": "local_nvidia",
+                    "status": "REFUSED",
+                }
+            ]
+            and leases.calls == []
+            and recorded_rows(factory) == 0,
+        )
+
+
+def front_wiring() -> None:
+    """The front's in-flight cap is the compiled max_num_queued_reqs (not max_num_seqs), and a
+    serving address other than 127.0.0.1 leaves the engine on the literal loopback."""
+    from unittest import mock
+
+    with world() as (fx, gate, factory):
+        case = p2.Case(fx, gate, factory)
+        # 127.0.0.2 is loopback on Linux: the front and health answer there, the engine never
+        case.controller._settings = __import__("dataclasses").replace(
+            case.settings, bind_host="127.0.0.2"
+        )
+        caps: list[int] = []
+        healths: list[Any] = []
+        real = vc.ServingFront
+
+        def spy(**kwargs: Any) -> Any:
+            caps.append(kwargs["limits"].max_in_flight)
+            healths.append(kwargs["health"])
+            return real(**kwargs)
+
+        with mock.patch.object(vc, "ServingFront", spy):
+            thread = case.start_async("front-wiring")
+            ready = case.wait_event("ready")
+            deployment = str(case.events[0]["deployment"]["id"]) if case.events else ""
+            argv = case.record(deployment).get("argv", []) if deployment else []
+            # FTF-1005's row helper on a sound engine (the stand-in, through the front): it holds
+            report = shc.ServingHealthChecks().check(
+                f"127.0.0.2:{case.port}",
+                str(p2.SERVING["served_model_name"]),
+                p2.Secret().resolve(p1.SECRET_REF),
+                engine=f"127.0.0.1:{case.engine_port}",
+            )
+            case.controller.request_stop()
+            thread.join(30)
+        check(
+            f"front: the in-flight cap is max_num_queued_reqs, not max_num_seqs ({caps})",
+            ready
+            and caps == [p2.SERVING["max_num_queued_reqs"]]
+            and p2.SERVING["max_num_queued_reqs"] != p2.SERVING["max_num_seqs"],
+        )
+        check(
+            f"FTF-1005 row helper: a fresh round on a sound engine holds ({report.to_dict()})",
+            p2.harness.ftf_1005_problems(report) == [],
+        )
+        # the controller's own wiring of the front's health answer: live and ready stay apart
+        live_not_ready(case.controller)
+        answers = [healths[0](which)[0] for which in ("live", "ready")] if healths else []
+        check(
+            f"the controller wires the front's health per route: live 200, ready 503 ({answers})",
+            answers == [200, 503],
+        )
+        host = argv[argv.index("--host") + 1] if "--host" in argv else None
+        check(
+            f"a serving address of 127.0.0.2 keeps the engine on 127.0.0.1 ({host})",
+            ready and host == "127.0.0.1" == vc.ENGINE_HOST,
+        )
 
 
 def relay_target_proof() -> None:
@@ -1721,6 +1965,9 @@ def main() -> None:
     # check, so the sections that cost under a second run before the deadline-bound front proofs.
     controller_never_writes_front_port()
     health_answer_split()
+    serving_port_held()
+    start_help()
+    ftf_1005_row_helper()
     listeners_close_promptly()
     deadline_edge()
     health_checks_through_front()
@@ -1731,6 +1978,7 @@ def main() -> None:
     escaped_fault()
     watchdogs_released()
     lifecycle_evidence()
+    front_wiring()
     failure_evidence()
     answer_completion()
     relay_target_proof()
