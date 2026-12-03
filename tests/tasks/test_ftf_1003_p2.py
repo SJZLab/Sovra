@@ -2624,9 +2624,9 @@ def review_round_one(fx: Any, gate: Gate, factory: Any) -> None:
     case = Case(fx, gate, factory, command=["/bin/sh", "-c", "sleep 120 & sleep 120"])
     original_terminate = case.provider.terminate_now
 
-    def terminate(lease_id: str) -> Any:
+    def terminate(lease_id: str, **bound: Any) -> Any:
         calls.append("terminate")
-        return original_terminate(lease_id)
+        return original_terminate(lease_id, **bound)
 
     def stuck(pgid: int, start: int | None) -> list[int]:
         calls.append("members")
