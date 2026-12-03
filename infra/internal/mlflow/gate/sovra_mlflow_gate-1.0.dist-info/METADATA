@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: sovra-mlflow-gate
+Version: 1.0
+Summary: FTF-R008-P1-F2 deployment-owned default-deny layer in front of MLflow (infra/internal/mlflow/gate)
