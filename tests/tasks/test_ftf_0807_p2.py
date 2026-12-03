@@ -2000,7 +2000,7 @@ def part_f_migration() -> None:
     )
     check(
         "F10",
-        "the chain is 0058 -> 0059 and 0059 is the only head",
+        "0059 chains on 0058",
         'down_revision = "0058_lease_fencing_and_trainers"' in MIGRATION.read_text(),
     )
     heads = subprocess.run(
@@ -2014,6 +2014,22 @@ def part_f_migration() -> None:
         },
     ).stdout.split()
     check("F11", f"exactly one head ({heads})", len(heads) == 2 and heads[1] == "(head)")
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    config = Config(str(ROOT / "apps" / "api" / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "apps" / "api" / "alembic"))
+    script = ScriptDirectory.from_config(config)
+    on_chain = (
+        {r.revision for r in script.iterate_revisions(script.get_heads()[0], "base")}
+        if len(script.get_heads()) == 1
+        else set()
+    )
+    check(
+        "F11b",
+        "0058 and 0059 are on the single head's chain (a later migration may follow)",
+        {"0058_lease_fencing_and_trainers", "0059_compute_cost_ledger"} <= on_chain,
+    )
     gate = subprocess.run(
         [
             sys.executable,

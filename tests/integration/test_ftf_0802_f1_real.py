@@ -296,6 +296,30 @@ class ScriptedHost:
         raise OSError("not scripted")
 
 
+def chain_has_one_head_with(
+    heads: Sequence[str], ancestors_of: Callable[[str], set[str] | None], revision: str
+) -> bool:
+    """The rule M2 pins: exactly one head, and `revision` is that head or one of its ancestors."""
+    if len(heads) != 1:
+        return False
+    return revision in (ancestors_of(heads[0]) or set())
+
+
+def revision_on_single_head_chain(revision: str) -> bool:
+    """The rule over the real migration directory (the heads and the history come from alembic)."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    config = Config(str(API_ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(API_ROOT / "alembic"))
+    script = ScriptDirectory.from_config(config)
+    return chain_has_one_head_with(
+        script.get_heads(),
+        lambda head: {r.revision for r in script.iterate_revisions(head, "base")},
+        revision,
+    )
+
+
 def main() -> None:
     migration_url = p2._required_env("SOVRA_DATABASE_URL")
     app_password = p2._required_env("SOVRA_APP_DB_PASSWORD")
@@ -303,8 +327,27 @@ def main() -> None:
     # ============================== M: the migration chain ==============================
     done = p2._alembic(["upgrade", "head"], migration_url)
     check("M1", f"alembic upgrade head\n{done.stdout}\n{done.stderr}", done.returncode == 0)
+    # A later migration may follow 0058 (2026-12-03: 0059 did): what is pinned is that the chain
+    # has exactly ONE head and that 0058 is on it, never that 0058 is the newest revision.
     heads = p2._alembic(["heads"], migration_url).stdout.split()
-    check("M2", f"exactly one head and it is {REVISION} ({heads})", heads == [REVISION, "(head)"])
+    check(
+        "M2",
+        f"exactly one head and {REVISION} is on its chain ({heads})",
+        len(heads) == 2 and heads[1] == "(head)" and revision_on_single_head_chain(REVISION),
+    )
+    _ancestors = {"B": {"B", "A"}, "C": {"C", "B", "A"}, "X": {"X", "A"}}
+    for tag, found, expected in (
+        ("equal to the head", ["B"], True),
+        ("an ancestor of a later head", ["C"], True),
+        ("two heads", ["B", "X"], False),
+        ("absent from the head's chain", ["X"], False),
+        ("no head at all", [], False),
+    ):
+        check(
+            f"M2-{tag}",
+            f"the M2 rule says {expected} for 0058 {tag}",
+            chain_has_one_head_with(found, _ancestors.get, "B") is expected,
+        )
     chain = p2._alembic(["history", "-r", f"{GRANDPARENT}:{REVISION}"], migration_url).stdout
     check(
         "M3",
