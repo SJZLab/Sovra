@@ -640,14 +640,46 @@ def test_an_unchanged_proof_judges_only_the_modules_it_references(repo: Path) ->
             and "DROPPED (references no mutated module)" in out
             and all(m.get("killed_by") != INDIRECT_STRONG for m in data.get("mutants", [])),
         )
-        code, out, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING)
+        # A referencing proof that is red before any mutation is an existing proof this change
+        # broke: the gate fails and runs no mutant, also when the change's own test is strong.
+        for own in (WEAK, STRONG):
+            code, out, data = run_gate(repo, *FILES, "--test", own, "--also-test", RED_REFERENCING)
+            check(
+                CID,
+                f"also-test: a referencing proof red on the unmutated tree fails the gate and no "
+                f"mutant is judged (got {code})",
+                code == 1
+                and "1 ALSO-TEST(S) RED ON THE UNMUTATED TREE" in out
+                and RED_REFERENCING in out
+                and "BASELINE RED" not in out
+                and not [
+                    m for m in data.get("mutants", []) if m["status"] in ("KILLED", "SURVIVED")
+                ]
+                and guard_bytes(repo) == GUARD.encode(),
+            )
+        # With the explicit opt-out it is dropped and listed, and it kills nothing.
+        code, out, data = run_gate(
+            repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING, "--drop-red-also-tests"
+        )
         check(
             CID,
-            f"also-test: a proof red on the unmutated tree is dropped and kills nothing (got "
-            f"{code})",
+            f"also-test: with --drop-red-also-tests a red proof is dropped, listed, and kills "
+            f"nothing (got {code})",
             weak_scenario_ok(repo, code, out, data)
             and "DROPPED (baseline FAIL)" in out
+            and "1 ALSO-TEST(S) RED ON THE UNMUTATED TREE" in out
+            and "--drop-red-also-tests given" in out
             and "BASELINE RED" not in out
+            and all(m.get("killed_by") != RED_REFERENCING for m in data.get("mutants", [])),
+        )
+        code, out, data = run_gate(
+            repo, *FILES, "--test", STRONG, "--also-test", RED_REFERENCING, "--drop-red-also-tests"
+        )
+        check(
+            CID,
+            f"also-test: the opt-out with a strong own test passes on that test alone (got {code})",
+            code == 0
+            and {m["status"] for m in data.get("mutants", [])} == {"KILLED"}
             and all(m.get("killed_by") != RED_REFERENCING for m in data.get("mutants", [])),
         )
         code, out, data = run_gate(repo, *FILES, "--test", RED_REFERENCING, "--also-test", STRONG)
@@ -672,6 +704,46 @@ def test_an_unchanged_proof_judges_only_the_modules_it_references(repo: Path) ->
         "also-test: no fallback when nothing names the module",
         mg.also_tests_for("pkg/none.py", list(texts), texts) == [],
     )
+
+
+ENV_PROBE = f"{PY} tests/test_env_probe.py"
+# Passes on a complete run and fails only when the gate marks the run as one against a mutant.
+ENV_PROBE_TEST = (
+    TEST_PRELUDE
+    + """
+import os
+sys.exit(1 if os.environ.get("MUTATION_GATE_MUTANT") == "1" else 0)
+"""
+)
+
+
+def test_only_a_run_against_a_mutant_carries_the_mutant_marker(repo: Path) -> None:
+    # A slow proof may stop at its first failed check when it runs against a mutant. The marker
+    # must be there for every mutant run and for no baseline run, also when the gate itself is
+    # started from an environment that already has it.
+    probe = repo / "tests" / "test_env_probe.py"
+    probe.write_text(ENV_PROBE_TEST, encoding="utf-8")
+    outer = os.environ.get(mg.MUTANT_ENV)
+    try:
+        for inherited in (None, "1"):
+            if inherited is None:
+                os.environ.pop(mg.MUTANT_ENV, None)
+            else:
+                os.environ[mg.MUTANT_ENV] = inherited
+            code, out, data = run_gate(repo, *FILES, "--test", ENV_PROBE)
+            statuses = {m["status"] for m in data.get("mutants", [])}
+            check(
+                CID,
+                f"mutant marker: unset for the baseline, set for every mutant run (inherited="
+                f"{inherited!r}, got {code}, {statuses})",
+                code == 0 and statuses == {"KILLED"} and "BASELINE RED" not in out,
+            )
+    finally:
+        if outer is None:
+            os.environ.pop(mg.MUTANT_ENV, None)
+        else:
+            os.environ[mg.MUTANT_ENV] = outer
+        probe.unlink()
 
 
 def _broken_gate(base: Path, old: str, new: str) -> Path:
@@ -733,15 +805,64 @@ def test_fault_injection_this_test_rejects_a_broken_gate(repo: Path, base: Path)
             "if False:\n                # Not this change",
         )
         code, out, data = run_gate(
-            repo, *FILES, "--test", WEAK, "--also-test", RED_REFERENCING, gate=keeps_red
+            repo,
+            *FILES,
+            "--test",
+            WEAK,
+            "--also-test",
+            RED_REFERENCING,
+            "--drop-red-also-tests",
+            gate=keeps_red,
         )
         check(
             CID,
             "fault injection: a gate that keeps a red also-test is rejected by the predicate",
             not weak_scenario_ok(repo, code, out, data),
         )
+        # A gate that does not fail on a red referencing also-test (the silent drop).
+        silent = _broken_gate(
+            base / "fi5",
+            "            if not args.drop_red_also_tests:\n",
+            "            if False:\n",
+        )
+        code, out, data = run_gate(
+            repo, *FILES, "--test", STRONG, "--also-test", RED_REFERENCING, gate=silent
+        )
+        check(
+            CID,
+            "fault injection: a gate that silently drops a red also-test is caught (it exits 0)",
+            code == 0,
+        )
     finally:
         red.unlink()
+    # A gate that never marks a mutant run, and one that marks the baseline too.
+    probe = repo / "tests" / "test_env_probe.py"
+    probe.write_text(ENV_PROBE_TEST, encoding="utf-8")
+    try:
+        unmarked = _broken_gate(
+            base / "fi6",
+            "run_command(cmd, root, mutant_env, args.timeout)",
+            "run_command(cmd, root, env, args.timeout)",
+        )
+        code, out, data = run_gate(repo, *FILES, "--test", ENV_PROBE, gate=unmarked)
+        check(
+            CID,
+            "fault injection: a gate that does not mark mutant runs is caught (survivors remain)",
+            code == 1 and bool([m for m in data.get("mutants", []) if m["status"] == "SURVIVED"]),
+        )
+        marks_baseline = _broken_gate(
+            base / "fi7",
+            "        env.pop(MUTANT_ENV, None)  # a baseline is always a complete run\n",
+            '        env[MUTANT_ENV] = "1"\n',
+        )
+        code, out, data = run_gate(repo, *FILES, "--test", ENV_PROBE, gate=marks_baseline)
+        check(
+            CID,
+            "fault injection: a gate that marks the baseline run is caught (baseline red)",
+            code == 1 and "BASELINE RED" in out,
+        )
+    finally:
+        probe.unlink()
 
 
 def _m9(source: str) -> list[str]:
@@ -863,6 +984,7 @@ def main() -> None:
         test_interrupt_restores_tree(repo)
         test_a_mutant_runs_against_the_tests_that_reference_its_module(repo)
         test_an_unchanged_proof_judges_only_the_modules_it_references(repo)
+        test_only_a_run_against_a_mutant_carries_the_mutant_marker(repo)
         test_fault_injection_this_test_rejects_a_broken_gate(repo, base)
 
     if FAILURES:

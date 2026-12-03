@@ -126,7 +126,11 @@ const CASES: Case[] = [
     title: "Dataset issue resolution",
     params: [...ORG_PROJECT, ["datasetId", "Dataset ID"]],
     mount: () => screen.getByRole("region", { name: "Dataset issue resolution" }),
-    trigger: () => fireEvent.click(screen.getByRole("button", { name: "Load quality report" })),
+    // (the button's name in either language: FTF-0516-F1)
+    trigger: () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: /^(Load quality report|تحميل تقرير الجودة)$/ }),
+      ),
     urls: (v) => [
       `${proj(v)}/datasets/${v.datasetId}/quality-report`,
       `${proj(v)}/datasets/${v.datasetId}/issues?limit=50`,
@@ -227,10 +231,9 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
 // FTF-H029-P0 declared gaps (journeys.ts `locales: ["en"]`), pinned here so they cannot be
 // forgotten: the shell keeps them English and left-to-right whatever `lang` asks for.
-// - dataset-issues: DatasetIssueResolutionUI (FTF-0516) has no `locale` prop at all;
-// - dataset-upload: ResumableDatasetUploadUI (FTF-0501) takes `locale` but its form (purpose,
-//   content type, Start upload) is English-only; only its draft/resume messages are bilingual.
-const ENGLISH_ONLY = new Set(["dataset-issues", "dataset-upload"]);
+// None remain: dataset-upload became bilingual in FTF-0501-F1, dataset-issues in FTF-0516-F1.
+// The shell's English-only rule is pinned below on a synthetic journey declared locales ["en"].
+const ENGLISH_ONLY = new Set<string>([]);
 
 // Render "/" and submit one journey's form the way a browser does: fill each input by its visible
 // label, then read the query string from what the form would actually send.
@@ -518,7 +521,7 @@ test("[WIRE-LANG] the front door is English on <html>, also after an Arabic jour
   expect(document.documentElement.dir).toBe("ltr");
 });
 
-test("[WIRE-LANG] the declared English-only journeys are exactly dataset-issues and dataset-upload", () => {
+test("[WIRE-LANG] no journey is declared English-only any more (FTF-0501-F1, FTF-0516-F1)", () => {
   expect(
     JOURNEYS.filter((j) => !journeyLocales(j).includes("ar"))
       .map((j) => j.slug)
@@ -558,17 +561,40 @@ test("[WIRE-LANG] the front door's own <main> says English", () => {
   expect(container.querySelector("main")!.getAttribute("dir")).toBe("ltr");
 });
 
-test("[WIRE-LANG] an English-only journey asked for ar has nothing right-to-left anywhere in its page", async () => {
+test("[WIRE-LANG] the shell still keeps a journey declared English-only in English and left-to-right under lang=ar (synthetic journey)", async () => {
+  // No real journey is English-only any more (FTF-0501-F1, FTF-0516-F1); the shell's rule for one
+  // declared `locales: ["en"]` is pinned on a synthetic journey whose component would turn Arabic.
   vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", SETS[0]!.host);
-  for (const slug of ENGLISH_ONLY) {
-    const j = JOURNEYS.find((x) => x.slug === slug)!;
-    router.query = Object.fromEntries([
-      ...j.params.map((p, i) => [p.name, sample(p.name, i + 1)]),
-      [LANG_PARAM, "ar"],
-    ]);
-    const { container } = await openPage(slug);
-    expect(container.querySelectorAll('[dir="rtl"]').length, slug).toBe(0);
-    expect(container.querySelectorAll('[lang="ar"]').length, slug).toBe(0);
+  const { JourneyPage } = await import("../lib/JourneyPage");
+  const base = JOURNEYS.find((x) => x.slug === "dataset-report")!;
+  router.query = Object.fromEntries([
+    ...base.params.map((p, i) => [p.name, sample(p.name, i + 1)]),
+    [LANG_PARAM, "ar"],
+  ]);
+  for (const locales of [["en"], undefined] as const) {
+    const journey = { ...base, locales: locales as ["en"] | undefined };
+    const { container } = render(
+      createElement(JourneyPage, {
+        journey,
+        render: (_v: unknown, _api: string, locale: string) =>
+          createElement(
+            "p",
+            { "data-testid": "child", dir: locale === "ar" ? "rtl" : "ltr" },
+            locale,
+          ),
+      }),
+    );
+    const main = container.querySelector("main")!;
+    if (locales) {
+      expect(main.getAttribute("lang")).toBe("en");
+      expect(main.getAttribute("dir")).toBe("ltr");
+      expect(container.querySelectorAll('[dir="rtl"]').length).toBe(0);
+      expect(screen.getByTestId("child").textContent).toBe("en");
+      expect(screen.getByTestId("head").textContent).toBe(`${base.title} · Sovra Factory`);
+    } else {
+      expect(main.getAttribute("lang")).toBe("ar");
+      expect(screen.getByTestId("child").textContent).toBe("ar");
+    }
     cleanup();
   }
 });

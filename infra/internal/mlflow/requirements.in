@@ -3,7 +3,7 @@
 #   --python-platform x86_64-manylinux_2_28 --no-header -o requirements.txt).
 # mlflow (with its `auth` extra, needed by the built-in authentication) and the SQLAlchemy bound are what CI's MLflow jobs install; psycopg2 and boto3 are
 # MLflow's documented drivers for a PostgreSQL backend store and an S3 artifact store.
-mlflow[auth]==3.1.1
+mlflow[auth]==3.18.0
 sqlalchemy>=2.0,<2.1
 psycopg2-binary==2.9.10
 boto3==1.38.46

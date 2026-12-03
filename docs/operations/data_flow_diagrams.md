@@ -229,8 +229,20 @@ These are the limits of this map. They are not claims about the product.
 
   It recognises them under any import spelling, including aliased, lazy, dotted and re-exported
   names. Other network libraries are not recognised: httpx, requests, aiohttp, boto3,
-  `socket.socket().connect` and async engines. No production module
-  uses them today. A new one would need adding to the test before it could be documented.
+  `socket.socket().connect`, async engines and `psycopg.connect`. One production module uses one of
+  them today: `app.datasets.source_postgres` (FTF-H012-P2) opens its PostgreSQL source connection
+  with `psycopg.connect`. It is documented here by hand as part of F05, not derived (the test gap
+  is FTF-1804-F2):
+  - with a declared boundary, the grant's `tcp://host:port` must be an endpoint of the `source`
+    surface (`classify_destination`), and every resolved address must sit inside it
+    (`source_outside_boundary` otherwise);
+  - without one, FTF-H006 runs on every resolved address, and a private address is allowed only
+    inside `SOVRA_DATABASE_SOURCE_PRIVATE_NETWORKS`;
+  - TLS is always on (`verify-full`, or `require` only inside those private networks).
+
+  The REST JSON and agent-trace source (`app.datasets.source_rest`, FTF-H012-P3) adds no call
+  site: every request goes through `SourceTransport` (F05).
+  Any other new library would need adding to the test before it could be documented.
   Route groups mounted other than by `include_router(build_*_router(...))` in
   `apps/api/app/main.py` are caught by the real-app check, which walks `APIRoute`s. Starlette
   `add_route` and websocket routes are not walked; none exist today.
@@ -319,7 +331,7 @@ flows:
   F02: {category: control, from: api, to: idp, surface: identity, trust_boundary: TB5, crosses: identity_only, summary: "OIDC token, refresh and key-set calls"}
   F03: {category: control, from: api, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Tenant-scoped rows under FORCE row-level security and the non-superuser app role"}
   F04: {category: data, from: api, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Dataset uploads, reads and review exports through the platform storage client"}
-  F05: {category: source, from: api, to: datasrc, surface: source, trust_boundary: TB3, crosses: content, summary: "Reads of a customer dataset source: S3 or MinIO during ingestion, and REST trace source validation"}
+  F05: {category: source, from: api, to: datasrc, surface: source, trust_boundary: TB3, crosses: content, summary: "Reads of a customer dataset source: S3 or MinIO objects, REST JSON and agent-trace pages and PostgreSQL tables during ingestion, and REST trace source validation"}
   F06: {category: source, from: api, to: datasrc, surface: preview, trust_boundary: TB1, crosses: content, summary: "S3 or MinIO source metadata preview"}
   F07: {category: source, from: api, to: github, surface: null, trust_boundary: TB5, crosses: reference_only, summary: "GitHub repository listing, branch refs and snapshot trees, read by reference"}
   F08: {category: model, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Model calls; catalog discovery, connection validation, capability probes and route attestation"}
@@ -331,7 +343,7 @@ flows:
   F14: {category: model, from: trainw, to: mlflow, surface: registry, trust_boundary: TB3, crosses: content, summary: "MLflow tracking and registry client (library-only today)"}
   F15: {category: model, from: api, to: objstore, surface: registry, trust_boundary: TB3, crosses: content, summary: "Private S3 model artifact resolution and digest verification"}
   F16: {category: model, from: trainw, to: objstore, surface: training, trust_boundary: TB3, crosses: content, summary: "Base artifact loading and the training object-store probe"}
-  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records, estimates and AUTO inputs"}
+  F17: {category: control, from: trainw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Device and job leases, lease heartbeats and expiry, the orphan sweep's never-beaten lease claims (device-lease sweep, through SqlHeartbeatStore), reconciliation records (verified termination, and a BYOC provision's own unverified cleanup), estimates and AUTO inputs"}
   F18: {category: model, from: trainw, to: cluster, surface: null, trust_boundary: TB6, crosses: content, summary: "Kubernetes jobs, network policy and admission through kubectl"}
   F19: {category: data, from: evalw, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Evaluation runs and cases recorded by the evaluation worker"}
   F20: {category: data, from: evalw, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Encrypted case outputs and step traces"}

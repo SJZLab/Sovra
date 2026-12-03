@@ -930,8 +930,12 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     setField("field-language", "fr");
     (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(() => pending.promise);
     fireEvent.click(screen.getByTestId("save-case-button"));
-    await new Promise((resolve) => setTimeout(resolve, 1100));
-    expect(document.querySelector('[role="status"]')).toBeTruthy();
+    // The request is still unanswered here, so only the Pending indicator can add a status
+    // region. It appears after the indicator's own one-second delay; a fixed 1.1 s sleep lost
+    // that race on a loaded runner (2026-12-02), so wait for it instead of sampling once.
+    await waitFor(() => expect(document.querySelector('[role="status"]')).toBeTruthy(), {
+      timeout: 5_000,
+    });
     pending.release({
       ok: true,
       status: 200,
@@ -947,8 +951,12 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     });
     (fetch as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(() => pending.promise);
     fireEvent.click(screen.getByTestId("import-button"));
-    await new Promise((resolve) => setTimeout(resolve, 1100));
-    expect(document.querySelector('[role="status"]')).toBeTruthy();
+    // The request is still unanswered here, so only the Pending indicator can add a status
+    // region. It appears after the indicator's own one-second delay; a fixed 1.1 s sleep lost
+    // that race on a loaded runner (2026-12-02), so wait for it instead of sampling once.
+    await waitFor(() => expect(document.querySelector('[role="status"]')).toBeTruthy(), {
+      timeout: 5_000,
+    });
     pending.release({
       ok: true,
       status: 201,
