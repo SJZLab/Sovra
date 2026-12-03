@@ -488,6 +488,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p1b.py
       - name: "FTF-R008-P1-F2 negative-test proof (MLflow default-deny gate decisions - credentials, route classes, method case, body-key allowlists, source and run checks, fail-closed start - and the Factory client behind it; no network beyond loopback required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p1_f2.py
+      - name: "FTF-R008-P2a negative-test proof (the chart's one-shot bucket and migrate entry points fail closed; no network beyond loopback required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2a.py
       - name: FTF-1506 negative-test proof (Dependency scanning, no network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1506.py
       - name: FTF-04A17 negative-test proof (DiscoveredAgentCandidate schema/API, no DB required)
@@ -723,6 +725,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_b.py
       - name: FTF-H027-P4c-C negative-test proof (acquisition-stage reads under the project's security profile -- every GitHub and Hugging Face resolver and the digest resolver refused under zero_egress or air_gapped unless the host is declared on source, refused with no profile, an unknown one or a boundary that does not load, the boundary's profile as the floor, a standard profile unchanged, no redirect followed under a strict profile; typed content-free refusals with one refusal event and no request, the CRUD passing the project's profile, 403 at the routes, fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_c.py
+      - name: FTF-H027-P4c-B2 negative-test proof (component-binding health checks through the boundary on the component kind's surface -- MLflow on registry, Argilla on review, LiteLLM on gateway, Temporal on history; an unmapped kind refused while the boundary is enforced; a refusal typed as not permitted by the private boundary, never unhealthy, with the stored health state and audit trail unchanged and 403 at the route; fault-injected module copies, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_b2.py
       - name: FTF-H010-P1 negative-test proof (model import fields + import-validation jobs -- migration SQL + RLS/GRANT shape + fault injection, store on SQLite, route seams, mounted app, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h010_p1.py
       - name: FTF-H010-P2 negative-test proof (import-validation activity -- outcome tables, resolved-model echo match, terminal-transaction connection re-check, claim/fencing, route seams, 97 fault-injected module copies; no DB required)
@@ -775,6 +779,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0707.py
       - name: FTF-0802 negative-test proof (worker heartbeat -- the signed message bounded field by field, the per-lease key, tamper / splice / other key / other epoch refused and only the canonical encoding accepted; the server's interval and expiry settings; the heartbeat store over pinned PostgreSQL statements with every refusal, the first-beat race and the reap claim; the worker's fencing stop, misses and unconfirmed deadline, the BYOC state map and the reaper through FTF-0808 verified termination; the device-lease and byoc-kubernetes heartbeat / reap-expired CLI; the migration text; fault-injected copies RED; no DB, network or GPU required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0802.py
+      - name: FTF-0802-F1 negative-test proof (the local trainer is killed and verified gone before its lease is released -- /proc identity by pid + start ticks with a reused pid never signalled, the parent-death guard and the recorded identity before the trainer runs, the lease deadline one interval before the expiry and a hung beat stopped at it, every unverifiable local terminate BLOCKED, release bound to holder and epoch; real processes, simulated GPU)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0802_f1.py
       - name: FTF-0803 negative-test proof (local_nvidia ComputeProvider -- approved-local-path policy on the real filesystem with every escape refused, inventory built only from FTF-0705 probes, no-GPU BLOCKED_EXTERNAL, unapproved path BLOCKED before any probe, 08 contract parity and validation, web/API compose isolation with injected faults RED, and the provider, worker entry and real-GPU script on this real GPU-less runner -- BLOCKED, never AVAILABLE)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0803.py
       - name: FTF-0803-P2 negative-test proof (durable exclusive device lease -- request validation, eligibility and index-order selection, the real SQLite unique indexes refusing a second active lease, every race branch (rival takes the device, same holder wins on either index, all devices taken, unrelated integrity error propagates), one-way release by a conditional UPDATE with replay, the SQL binding, the worker entry wiring, and migration 0043 pinned as the exact SQL alembic renders offline; the PostgreSQL half -- cross-tenant exclusivity, RLS, trigger, real concurrency -- is the device-lease-integration job)
@@ -795,6 +801,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0806.py
       - name: FTF-0807 negative-test proof (actual compute cost -- lifetime priced at the dated rate and rounded up, cancellation never erases a started instance, late/partial bills stay PENDING with the outstanding charge, committed minimum floor, final invoice settles, never-started only on the provider's statement, currency and rate faults BLOCKED; lease/record/profile binding and the compute-cost entry; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0807.py
+      - name: FTF-0807-P2 negative-test proof (actual-cost ledger and lease cost binding -- P1 nits, get_cost on both providers through the CostReader port, the store over SQLite (binding written once and exact, replay appends nothing, races, the migration codes), the compute-cost --record entry (BLOCKED writes nothing), migration 0059 as rendered offline, the 08 contract; the real PostgreSQL half is the cost-binding-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0807_p2.py
+      - name: FTF-0807-P1-F1 negative-test proof (the "rounded up" money rule -- _money, the lifetime path, outstanding after a partial invoice, the variance and the compute-cost printed and recorded amounts all pinned on amounts where ceiling, half-even and floor differ; the file itself turns RED when _money is half-even or floor; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0807_p1_f1.py
       - name: FTF-0808 negative-test proof (verified termination compensation -- write-ahead intent, CLEARED only on a verified terminate AND an absent provider read-back, bounded transient retry with capped back-off and deadline, unknown/unreadable outcomes RECONCILIATION_REQUIRED with an open pending charge and one alert, replay, cleanup-owner mismatch refused, over the real local_nvidia provider and the real BYOC result types)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0808.py
       - name: FTF-0808-P2 negative-test proof (durable reconciliation record -- migration 0052 pinned as the exact SQL alembic renders offline, the store and its fenced conditional update on real SQLite, the binding's generation fencing and scope digest, the closed reconciliation_alert event, the device-lease and byoc-kubernetes terminate-verified/reconcile CLI end to end with one alert per RECONCILIATION_REQUIRED; the PostgreSQL half is in the byoc-kubernetes-integration job)
@@ -803,6 +813,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0809.py
       - name: FTF-0809-P3 negative-test proof (the deployed orphan sweeper -- the GPU-process check against the swept organizations' active leases, alert only, absent NVIDIA tool BLOCKED_EXTERNAL, unreadable BLOCKED; the liveness file and its health rule; the pass deadline; --every bounds; the compose service, role and health script; each RED on its mutant; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0809_p3.py
+      - name: FTF-0809-P3-F1 negative-test proof (an unfinished local record is never stranded -- every local pass re-drives the organization's open local_nvidia records under the lease's holder and epoch; a pass killed after the intent write or after the release is cleared by the next pass; an unclearable record is alerted and needs attention; another organization's record is untouched; the overrun alarm writes one content-free pass_overrun alert and exits 3 with no partial liveness file; each RED on its mutant; the PostgreSQL half is in the worker-heartbeat-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0809_p3_f1.py
       - name: Mutation gate negative-test proof (fault-injection gate catches weak tests, restores the tree)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_mutation_gate.py
       - name: Product-truth check
@@ -2164,6 +2176,43 @@ jobs:
           kubectl version --client
       - name: Prove BYOC serving on a real cluster (FTF-1003-P4)
         run: uv run python3 tests/integration/test_ftf_1003_p4_byoc_serving.py
+
+  cost-binding-integration:
+    # FTF-0807-P2: the actual-cost binding and the compute-cost worker entry on real Postgres 16 as
+    # sovra_app -- the three stores it reads (leases, reconciliation records, cost profiles) have RLS
+    # ENABLED + FORCED, own tenant resolves, another organisation answers exactly like a missing row
+    # (raw SQL under the other organisation and with no tenant context sees none of it), a
+    # RECONCILIATION_REQUIRED record is not a verified termination, the real CLI settles / stays
+    # PENDING / is BLOCKED correctly and writes nothing --
+    # tests/integration/test_ftf_0807_p2_cost_binding.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' cost-binding-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0807p2
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0807p2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0807p2
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members)
+        run: uv sync --all-packages
+      - name: Prove the actual-cost binding and the compute-cost entry against the live database
+        run: uv run python3 tests/integration/test_ftf_0807_p2_cost_binding.py
 
   cost-profile-integration:
     # FTF-1301: real Postgres CostProfile evidence. Two real organizations,
@@ -3652,6 +3701,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p3.py
       - name: Prove real CPU training (tensors, gradients, artifact, full-state resume) (FTF-R003-P3)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py
+      - name: Prove the QLoRA eligibility gate and the in-trainer 4-bit probe (FTF-0709-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0709_p1.py
 
   axolotl-network-denied-training-integration:
     # FTF-R003-P3: the same real supervised Axolotl CPU run with every trainer child inside a
@@ -4508,7 +4559,7 @@ jobs:
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' web-live-build-integration ')
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
@@ -4524,6 +4575,10 @@ jobs:
         working-directory: apps/web
         run: pnpm exec playwright install --with-deps chromium
       - name: Prove the styles, focus ring, dark mode and language on the real build
+        run: pnpm exec vitest run -c vitest.live-build.config.ts
+      - name: The same proof against the production web front door (FTF-R008-P2a, apps/web/server/https.mjs, TLS at the pod)
+        env:
+          LIVE_BUILD_SERVER: https
         run: pnpm exec vitest run -c vitest.live-build.config.ts
 
   my-role-integration:
@@ -6030,6 +6085,8 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0802_heartbeat.py
       - name: Prove the FTF-0809-P2 claim of never-beaten leases (migration 0057, both race interleavings, device-lease sweep) against the live database
         run: uv run python3 tests/integration/test_ftf_0809_p2_unbeaten.py
+      - name: Prove FTF-0802-F1 (migration 0058 -- epoch only from the sequence, the trainer table, the reap grace; bound release; the certifier's repro with a real supervisor and an orphaned trainer killed and verified before release) against the live database
+        run: uv run python3 tests/integration/test_ftf_0802_f1_real.py
 
   zero-egress-judge-integration:
     # FTF-0617: real Postgres proof of the zero-egress judge policy's database half --
@@ -6219,6 +6276,51 @@ jobs:
         run: uv run python3 tests/integration/test_internal_placement.py
       - name: FTF-0809-P3 -- the deployed orphan sweeper with nobody invoking a CLI (compose; reuses the Factory image built above)
         run: uv run python3 tests/integration/test_ftf_0809_p3_sweeper_service.py
+      - name: FTF-0809-P3-F1 -- the deployed sweeper on a SIMULATED GPU (the shipped service via docker compose run, a scripted nvidia-smi from tests/ added only by -v and -e on that command line, owner rule 2026-12-02; no compose file added); a free device's never-beaten lease released and CLEARED, a busy one held RECONCILIATION_REQUIRED, both kill points re-driven, no pid in any log (reuses the Factory image built above)
+        run: uv run python3 tests/integration/test_ftf_0809_p3_f1_sweeper_service.py
+
+  internal-production-integration:
+    # FTF-R008-P2a: the INTERNAL_PRODUCTION placement (infra/internal/helm/), a Helm chart (Section
+    # 71.1 "version-pinned Docker/Helm deployment profiles"). Helm is pinned by version and
+    # checksum; nothing is pulled from a chart repository. `helm template` output is checked
+    # statically (images by digest, >=2 API/web replicas with a PDB, FTF-0803's exact-value pod
+    # rules, TLS-only listeners, no key material outside TLS Secrets, in-cluster SANs only,
+    # default-deny NetworkPolicy, the private boundary), every check shown RED by a fault; then
+    # the chart is installed on a three-node kind cluster with Calico and the provided-store
+    # stand-ins, and plaintext is refused on every link -- tests/integration/test_internal_production.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' internal-production-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - name: Install Helm (pinned version and checksum)
+        env:
+          HELM_VERSION: v3.16.3
+          HELM_SHA256: f5355c79190951eed23c5432a3b920e071f4c00a64f75e077de0dd4cb7b294ea
+        run: |
+          set -euo pipefail
+          curl -fsSLo /tmp/helm.tgz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  /tmp/helm.tgz" | sha256sum -c -
+          tar -xzf /tmp/helm.tgz -C /tmp linux-amd64/helm
+          sudo install -o root -g root -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+          helm version --short
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Render, check, install and probe the production placement
+        run: uv run python3 tests/integration/test_internal_production.py
 
   ci-verdict:
     # THE result to read for "CI is green" (merge-on-green, certification, Control plane).
@@ -6270,6 +6372,7 @@ jobs:
       - critical-behavior-requirements-integration
       - budget-policy-integration
       - byoc-kubernetes-integration
+      - cost-binding-integration
       - cost-profile-integration
       - secret-manager-integration
       - tenant-isolation-suite-integration
@@ -6355,6 +6458,7 @@ jobs:
       - idor-suite-integration
       - inspect-target-bridge-integration
       - internal-placement-integration
+      - internal-production-integration
       - training-estimate-integration
       - training-experiment-store-integration
       - training-experiment-routes-integration

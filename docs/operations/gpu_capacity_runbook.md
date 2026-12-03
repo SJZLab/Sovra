@@ -100,11 +100,41 @@ FTF-H018 lands.
   and the invoice is final wherever one is required and not below the accrual. Otherwise it is
   PENDING, listing every
   `pending_reasons` entry. Read `variance_to_estimate` against the estimate above. It is never a
-  promise.
+  promise. `unbounded_pending` is true while the amount itself can still grow (lifetime open,
+  termination unverified, open pending charge); `outstanding` is then a floor, not what is left to
+  pay.
+  `compute-cost` calls the provider's `get_cost`; both providers are built with the cost reader on the same `SOVRA_DATABASE_URL` as the lease store (none configured: BLOCKED `cost_store_not_configured`). A BYOC cost also needs `--context` and `--namespace`. A refusal of the store (an unknown lease, a different profile) is BLOCKED with its code. Add `--record` to append the reconciled cost to the actual-cost ledger (FTF-0807-P2). The first
+  record binds the lease to the `--cost-profile-id` and `--gpu-count` you name; afterwards both come
+  from that binding and naming a different one is refused (`cost_binding_mismatch`). A BLOCKED cost
+  (its `code` is printed) writes nothing. Recording the same reconciliation again adds
+  nothing, a SETTLED entry is final, and a late or partial bill stays PENDING with its outstanding
+  charge. The lease's latest recorded accrual is a floor that no later reconciliation (no facts, a stale
+  meter, a final invoice below it) undercuts; a final invoice below it stays PENDING
+  (`invoice_below_accrual`). Real provider invoices are BLOCKED_EXTERNAL: pass the meter and invoice you hold in
+  `--facts`; none is invented.
 - **Clean up.** `device-lease terminate-verified` or `byoc-kubernetes terminate-verified` stops the
   compute, verifies nothing remains, and keeps a durable record (FTF-0808). A cleanup that cannot be
   verified stays RECONCILIATION_REQUIRED with its pending charge open. Re-drive it with
-  `reconcile`; never close it by hand.
+  `reconcile`; never close it by hand. Every cleanup names the lease's fencing epoch
+  (`--fencing-epoch`, FTF-0802-F1): a local lease's is the `fencing_epoch` that `device-lease
+  status` reads (or that `provision` reported); a BYOC Job's is the `fencing_epoch` its `submit`
+  reported. A cleanup at any other epoch, or by another holder, is refused (`stale_epoch`,
+  `lease_holder_mismatch`) and stops nothing: a newer lease on that device or Job is never
+  touched. A local cleanup also kills and verifies the lease's trainer and needs this host's
+  `nvidia-smi` to list the device with no compute process on it; anything it cannot verify stays
+  RECONCILIATION_REQUIRED.
+- **Orphan sweeper.** The `orphan-sweeper` service sweeps local leases on a fixed interval. Each
+  pass releases never-beaten leases and re-drives the open local records of the organizations it is
+  configured with (TERMINATING or RECONCILIATION_REQUIRED, for example left by a pass or a cleanup
+  killed before CLEARED) through the same verified path. A record it cannot clear raises a
+  `sweeper_alert`, the pass needs attention and the service turns unhealthy: its health check
+  prints `sweeper attention` for unresolved work and `sweeper blocked` for a sweeper that cannot
+  work. A compute process on a device no swept lease holds is alerted but leaves the service
+  healthy. A pass that overruns its deadline writes one
+  `pass_overrun` alert to stderr and exits, and the restart policy applies. Coverage limits: a host
+  sweeps only the organizations listed in its SOVRA_SWEEP_ORGANIZATIONS, so an organization not
+  listed for any host is not swept. The deployment must set that list; an empty list is unhealthy
+  by design.
 
 ## 4. Decision branches
 
@@ -231,21 +261,21 @@ steps:
     reads: [status, pending_reasons, settled_cost, outstanding, variance_to_estimate, code]
   - id: local_cleanup
     kind: cli
-    argv: [device-lease, terminate-verified, --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --holder-ref, "<HOLDER>"]
+    argv: [device-lease, terminate-verified, --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --holder-ref, "<HOLDER>", --fencing-epoch, "<EPOCH>"]
     source: workers/training/verified_termination.py::terminate_and_verify
     results:
       - workers/training/verified_termination.py::TerminationResult
     reads: [status, code, pending_charges_open, record]
   - id: byoc_cleanup
     kind: cli
-    argv: [byoc-kubernetes, terminate-verified, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>"]
+    argv: [byoc-kubernetes, terminate-verified, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --fencing-epoch, "<EPOCH>"]
     source: workers/training/verified_termination.py::terminate_and_verify
     results:
       - workers/training/verified_termination.py::TerminationResult
     reads: [status, code, pending_charges_open, record]
   - id: reconcile
     kind: cli
-    argv: [byoc-kubernetes, reconcile, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --key, "<RECORD_KEY>"]
+    argv: [byoc-kubernetes, reconcile, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --key, "<RECORD_KEY>", --fencing-epoch, "<EPOCH>"]
     source: workers/training/verified_termination.py::terminate_and_verify
     results:
       - workers/training/verified_termination.py::TerminationResult

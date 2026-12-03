@@ -1788,7 +1788,9 @@ def section_h() -> None:
             a, _ = org.acquire("holder-a", "res-a", "a" * 64)
             b, _ = org.acquire("holder-b", "res-b", None)
             c, _ = org.acquire("holder-c", "res-c", "c" * 64)
-            org.release(uuid.UUID(c.lease_record_id))
+            org.release(
+                uuid.UUID(c.lease_record_id), holder_ref=c.holder_ref, fencing_epoch=c.fencing_epoch
+            )
             other.acquire("holder-o", "res-o", "a" * 64)
             listed = org.list_active()
             check(
@@ -2400,7 +2402,14 @@ def section_l() -> None:
             ("cancel", ["--lease-id", lease], True, True, 3),
             ("validate", t4.policy_args(), False, False, 0),
             # no database: the verified termination's own REFUSED result -> exit 3
-            ("terminate-verified", ["--job-id", job, "--lease-id", lease], True, True, 3),
+            # (FTF-0802-F1: a verified termination names the fencing epoch it holds)
+            (
+                "terminate-verified",
+                ["--job-id", job, "--lease-id", lease, "--fencing-epoch", "1"],
+                True,
+                True,
+                3,
+            ),
         ):
             built, resolved = [], []
             k = t4.FakeK8s()
@@ -2465,6 +2474,12 @@ class LocalPort:
         self.holders = holders  # lease_id -> [holder, state]
         self.fail = fail
         self.terminated: list[str] = []
+        self.bound_to: list[tuple] = []
+
+    def bound(self, request):
+        # FTF-0802-F1: terminate_and_verify binds the port to the request's holder and epoch.
+        self.bound_to.append((request.lease_id, request.holder_ref, request.fencing_epoch))
+        return self
 
     async def terminate(self, lease_id):
         self.terminated.append(lease_id)
@@ -2477,6 +2492,11 @@ class LocalPort:
         holder, state = self.holders[lease_id]
         kind = vt.InventoryKind.ABSENT if state == "released" else vt.InventoryKind.PRESENT
         return vt.Inventory(kind=kind, holder_ref=holder)
+
+
+def claim_epoch(lease_id: str) -> int:
+    """A claimed lease's fencing epoch in the doubles: fixed per lease id, never 0."""
+    return 1 + int(uuid.UUID(lease_id)) % 1000
 
 
 class Claims:
@@ -2502,13 +2522,17 @@ class Claims:
 
             raise wh.HeartbeatRefused(self.lost[key])
         self.claimed.append(key)
-        return types.SimpleNamespace(lease_id=key, holder_ref=self.holders[key][0])
+        return types.SimpleNamespace(
+            lease_id=key, holder_ref=self.holders[key][0], fencing_epoch=claim_epoch(key)
+        )
 
     def claimed_unbeaten(self, provider):
         if self.fail == "claimed":
             raise RuntimeError("db down")
         return [
-            types.SimpleNamespace(lease_id=x, holder_ref=self.holders[x][0])
+            types.SimpleNamespace(
+                lease_id=x, holder_ref=self.holders[x][0], fencing_epoch=claim_epoch(x)
+            )
             for x in self.claimed
             if self.holders[x][1] == "active"
         ]
@@ -2617,7 +2641,8 @@ def section_m() -> None:
     check(
         "M6",
         "a never-beaten lease is claimed, then terminated through FTF-0808 (record CLEARED, "
-        "project 'unbound'); a lost claim (a beat won, inside the window) is left alone",
+        "project 'unbound'; FTF-0802-F1: bound to the claimed holder and fencing epoch); a lost "
+        "claim (a beat won, inside the window) is left alone",
         [(f.lease_id, f.classification, f.code) for f in org_result.findings]
         == [
             (b, "claim_lost", "lease_has_heartbeat"),
@@ -2625,6 +2650,7 @@ def section_m() -> None:
             (a, "unbeaten_cleared", "cleared"),
         ]
         and port.terminated == [a]
+        and port.bound_to == [(a, "holder-a", claim_epoch(a))]
         and store.rows[f"{org}/{a}/{a}"].state == "CLEARED"
         and store.rows[f"{org}/{a}/{a}"].project_id == "unbound"
         and not result.needs_attention
@@ -2759,7 +2785,17 @@ def section_m() -> None:
         seen == [org, org_b]
         and [o for o, _r in result.organizations] == [org, org_b]
         and set(result.to_dict())
-        == {"status", "provider", "organizations", "alerts", "alerts_undelivered", "gpu_processes"}
+        == {
+            "status",
+            "provider",
+            "organizations",
+            "alerts",
+            "alerts_undelivered",
+            "gpu_processes",
+            # FTF-0809-P3-F1: the pass's health (SWEPT/ATTENTION/BLOCKED) and needs_attention.
+            "health",
+            "needs_attention",
+        }
         and result.to_dict()["gpu_processes"] == {"check": "not_run", "unattributed_devices": 0}
         and result.to_dict()["organizations"][1]["organization_id"] == org_b,
     )
@@ -2823,19 +2859,24 @@ def section_m() -> None:
     saved_sleep = worker.VERIFIED_SLEEP
     worker.VERIFIED_SLEEP = _no_sleep
     try:
+        reconcile_port = LocalPort({a: ["holder-a", "active"]})
         result = worker._verified_run(
-            LocalPort({a: ["holder-a", "active"]}),
+            reconcile_port,
             store,
             None,
             reconcile_key=key,
             reconcile_as=("local_nvidia", None, "holder-a"),
+            reconcile_epoch=claim_epoch(a),
         )
     finally:
         worker.VERIFIED_SLEEP = saved_sleep
     check(
         "M24",
-        "`device-lease reconcile` of an 'unbound' record: CLEARED, the marker carried unchanged",
-        result.status == "CLEARED" and store.rows[key].project_id == sw.UNBOUND_PROJECT,
+        "`device-lease reconcile` of an 'unbound' record: CLEARED, the marker carried unchanged "
+        "(FTF-0802-F1: the port bound to the holder and the epoch the command names)",
+        result.status == "CLEARED"
+        and store.rows[key].project_id == sw.UNBOUND_PROJECT
+        and reconcile_port.bound_to == [(a, "holder-a", claim_epoch(a))],
     )
 
     # The live caller.

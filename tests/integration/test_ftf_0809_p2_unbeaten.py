@@ -27,6 +27,7 @@ its own (roles are cluster-wide). Run: `uv run python3 tests/integration/test_ft
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import io
 import json
@@ -37,7 +38,7 @@ import time
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -105,11 +106,59 @@ def _function_body(sql: str) -> str:
     return sql.split("$$")[1]
 
 
+# FTF-0802-F1 (CLAUDE.md "GPU evidence until release"): a local terminate kills and verifies the
+# lease's trainers and the device free on THIS host before it releases. The GPU is simulated here:
+# nvidia-smi is a scripted HostAccess and the trainer facts are a fake (no trainer recorded, reap
+# due). Production never fakes a GPU: the product path leaves `host` None and probes the machine.
+GPU_LIST_ARGV = ("nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader")
+GPU_APPS_ARGV = ("nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader")
+
+
+class ScriptedHost:
+    """A simulated host: `gpus` is nvidia-smi's device list, `apps` its compute-apps listing."""
+
+    def __init__(self, gpus: str, apps: str = "") -> None:
+        self.answers = {GPU_LIST_ARGV: gpus, GPU_APPS_ARGV: apps}
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(self, argv: Any, timeout: float) -> Any:
+        from workers.training.nvidia_environment_validation import CommandResult
+
+        argv = tuple(argv)
+        self.calls.append(argv)
+        out = self.answers.get(argv)
+        if out is None:
+            return CommandResult(returncode=9, stdout="", stderr="simulated failure")
+        return CommandResult(returncode=0, stdout=out, stderr="")
+
+
+class NoTrainerFacts:
+    """Fake termination facts: no trainer recorded for any lease; reap-due as scripted."""
+
+    def __init__(self, reap_due: bool) -> None:
+        self.due = reap_due
+        self.asked: list[str] = []
+
+    def trainers(self, lease_id: uuid.UUID) -> list[Any]:
+        self.asked.append(str(lease_id))
+        return []
+
+    def reap_due(self, lease_id: uuid.UUID) -> bool:
+        return self.due
+
+
 def main() -> None:
     migration_url = p2._required_env("SOVRA_DATABASE_URL")
     app_password = p2._required_env("SOVRA_APP_DB_PASSWORD")
     done = p2._alembic(["upgrade", REVISION], migration_url)
     check(f"alembic upgrade {REVISION}\n{done.stderr[-1500:]}", done.returncode == 0)
+    # Pinned by name: a database already past it (0058, FTF-0802-F1, from an earlier proof in the
+    # same job) is brought back down to exactly this revision, never left above it.
+    done = p2._alembic(["downgrade", REVISION], migration_url)
+    check(
+        f"alembic downgrade {REVISION} (exactly this revision)\n{done.stderr[-1500:]}",
+        done.returncode == 0,
+    )
     chain = p2._alembic(["history", "-r", f"{PARENT}:{REVISION}"], migration_url).stdout
     check(
         f"the chain is {PARENT} -> {BASE} -> {REVISION} ({chain.strip()!r})",
@@ -167,6 +216,14 @@ def main() -> None:
         and bool(env.rows("SELECT 1 FROM pg_constraint WHERE conname = :c", c=m57.KIND)),
     )
 
+    # The code under test is head's: 0058 (FTF-0802-F1) keeps 0057's claim rules but judges a
+    # never-beaten lease by its OWN first-beat window (stored at acquire) plus one interval of
+    # grace. The migration checks above and below stay pinned to 0057 by name.
+    done = p2._alembic(["upgrade", "head"], migration_url)
+    check(
+        f"alembic upgrade head for the behaviour proofs\n{done.stderr[-800:]}", done.returncode == 0
+    )
+
     suffix = uuid.uuid4().hex[:8]
     with Session(owner) as session:
         orgs = [
@@ -176,8 +233,13 @@ def main() -> None:
         session.add_all(orgs)
         session.commit()
         org_a, org_b = orgs[0].id, orgs[1].id
-    leases_a = SqlLeaseStore(factory, org_a, request_id="req-0809p2")
-    leases_b = SqlLeaseStore(factory, org_b, request_id="req-0809p2-b")
+    # Each lease's first-beat window is the acquiring worker's expiry (FAST), as in production.
+    leases_a = SqlLeaseStore(
+        factory, org_a, request_id="req-0809p2", first_beat_seconds=FAST.expiry_seconds
+    )
+    leases_b = SqlLeaseStore(
+        factory, org_b, request_id="req-0809p2-b", first_beat_seconds=FAST.expiry_seconds
+    )
 
     def device(n: int) -> Any:
         return lp.InventoryDevice(
@@ -383,7 +445,9 @@ def main() -> None:
     age(racer_lease.lease_id, FAST.expiry_seconds - 2)
     beat_tx = app_session(org_a)
     raw_beat(beat_tx, racer_lease, org_a)  # inside the window, not committed yet
-    time.sleep(3)  # the window closes while the beat is in flight
+    # The window closes while the beat is in flight, and (FTF-0802-F1) the claim's grace of one
+    # interval passes too.
+    time.sleep(3 + FAST.interval_seconds)
     result: list[Any] = []
 
     def claim_racer() -> None:
@@ -420,7 +484,7 @@ def main() -> None:
     age(claim_lease.lease_id, FAST.expiry_seconds - 2)
     beat_tx = app_session(org_a)
     beat_tx.execute(text("SELECT now()"))  # its transaction time is now inside the window
-    time.sleep(3)
+    time.sleep(3 + FAST.interval_seconds)  # past the window and (FTF-0802-F1) its grace
     claim_tx = app_session(org_a)
     ucs.claim_unbeaten(
         claim_tx,
@@ -504,15 +568,56 @@ def main() -> None:
         "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "10",
     }
 
+    # Every device this proof acquires (0-8) is listed on the simulated host.
+    host = ScriptedHost(gpus="".join(f"{device(n).uuid}\n" for n in range(10)))
+    facts = NoTrainerFacts(reap_due=True)
+
     def cli(
         *argv: str, environ: dict[str, str] = cli_env
     ) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            rc = cli_module.main(["device-lease", "sweep", *argv], environ)
+        saved_facts = cli_module.TRAINER_FACTS
+        cli_module.TRAINER_FACTS = cast(Any, lambda environ, org: facts)
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli_module.main(
+                    ["device-lease", "sweep", *argv], environ, host=cast(Any, host)
+                )
+        finally:
+            cli_module.TRAINER_FACTS = saved_facts
         lines = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
         events = [json.loads(x) for x in err.getvalue().splitlines() if x.startswith("{")]
         return rc, lines, events
+
+    def record_of(lease_id: str) -> list[dict[str, Any]]:
+        return env.rows(
+            "SELECT lease_id, state, project_id, pending_charges_open FROM "
+            "compute_reconciliation_records WHERE lease_id = :l",
+            l=lease_id,
+        )
+
+    # FTF-0802-F1: a claimed lease whose device cannot be verified free (a compute process still
+    # on it) is NOT released: RECONCILIATION_REQUIRED with the charge open, the lease still active.
+    host.answers[GPU_APPS_ARGV] = f"{device(0).uuid}, 4242\n{device(2).uuid}, 4343\n"
+    rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_lease = {
+        f["lease_id"]: (f["classification"], f["code"]) for f in org_result.get("findings", [])
+    }
+    unverified = record_of(young.lease_id)
+    check(
+        f"FTF-0802-F1: the device still in use -> the claimed lease is not released, its record "
+        f"RECONCILIATION_REQUIRED with the charge open ({rc} {by_lease} {unverified})",
+        by_lease.get(young.lease_id, ("",))[0] == "orphan_unresolved"
+        and by_lease.get(claim_lease.lease_id, ("",))[0] == "orphan_unresolved"
+        and lease_state(young.lease_id) == "active"
+        and lease_state(claim_lease.lease_id) == "active"
+        and [(r["state"], r["pending_charges_open"]) for r in unverified]
+        == [("RECONCILIATION_REQUIRED", True)]
+        and young.lease_id in facts.asked
+        and GPU_APPS_ARGV in host.calls,
+    )
+    host.answers[GPU_APPS_ARGV] = ""
 
     rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
     org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
@@ -531,13 +636,9 @@ def main() -> None:
         and lease_state(racer_lease.lease_id) == "active"
         and lease_state(other.lease_id) == "active",
     )
-    records = env.rows(
-        "SELECT lease_id, state, project_id, pending_charges_open FROM compute_reconciliation_records "
-        "WHERE lease_id = :l",
-        l=young.lease_id,
-    )
+    records = record_of(young.lease_id)
     check(
-        f"...through FTF-0808: the record is CLEARED, project 'unbound', no charge open ({records})",
+        f"...through FTF-0808 (the same record re-driven): the record is CLEARED, project 'unbound', no charge open ({records})",
         len(records) == 1
         and records[0]["state"] == "CLEARED"
         and records[0]["project_id"] == "unbound"
@@ -590,7 +691,168 @@ def main() -> None:
         == ["organizations_not_configured"],
     )
 
+    # --- FTF-0809-P3-F1: an unfinished local record is re-driven by the next pass ---
+    # A pass killed after the release and before the CLEARED write leaves the record TERMINATING
+    # with the lease released (the claim list no longer shows it). Each organization's record is
+    # written through its own tenant's store, as a crashed run would have left it.
+    from workers.training import verified_termination as vt
+    from workers.training.reconciliation_binding import SqlReconciliationStore
+
+    stranded: dict[str, Any] = {}
+    for org, leases, holder, n in (
+        (org_a, leases_a, "holder-f1-a", 0),
+        (org_b, leases_b, "holder-f1-b", 3),
+    ):
+        lease = acquire(leases, holder, n)
+        store = SqlReconciliationStore(
+            factory, org, scope=vt.scope_digest("local_nvidia"), request_id="req-f1"
+        )
+        key = f"{org}/{lease.lease_id}/{lease.lease_id}"
+        asyncio.run(store.read(key))
+        asyncio.run(
+            store.write(
+                vt.ReconciliationRecord(
+                    key=key,
+                    organization_id=str(org),
+                    project_id="unbound",
+                    job_id=lease.lease_id,
+                    lease_id=lease.lease_id,
+                    provider="local_nvidia",
+                    state="TERMINATING",
+                    attempts=0,
+                    last_code="intent",
+                    pending_charges_open=True,
+                    request_id="req-f1",
+                )
+            )
+        )
+        leases.release(
+            uuid.UUID(lease.lease_id), holder_ref=holder, fencing_epoch=lease.fencing_epoch
+        )
+        stranded[str(org)] = lease
+    a_lease, b_lease = stranded[str(org_a)], stranded[str(org_b)]
+    seen_by_a = asyncio.run(
+        SqlReconciliationStore(
+            factory, org_a, scope=vt.scope_digest("local_nvidia"), request_id="req-f1-list"
+        ).list_open("local_nvidia")
+    )
+    check(
+        "F1: as sovra_app, organization A's open local records do not include B's",
+        b_lease.lease_id not in {r.lease_id for r in seen_by_a}
+        and a_lease.lease_id in {r.lease_id for r in seen_by_a},
+    )
+    rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_lease = {f["lease_id"]: f["classification"] for f in org_result.get("findings", [])}
+    check(
+        f"F1: the next pass re-drives A's TERMINATING record of a released lease to CLEARED "
+        f"(charge closed), exit 0 ({rc} {by_lease} {record_of(a_lease.lease_id)})",
+        rc == 0
+        and by_lease.get(a_lease.lease_id) == "record_cleared"
+        and [(r["state"], r["pending_charges_open"]) for r in record_of(a_lease.lease_id)]
+        == [("CLEARED", False)],
+    )
+    check(
+        "F1: ...B's open record is neither seen nor touched by A's pass (still TERMINATING)",
+        b_lease.lease_id not in by_lease
+        and [r["state"] for r in record_of(b_lease.lease_id)] == ["TERMINATING"],
+    )
+    rc, lines, events = cli("--organization-id", str(org_b), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_lease = {f["lease_id"]: f["classification"] for f in org_result.get("findings", [])}
+    check(
+        "F1: B's own pass clears B's record",
+        by_lease.get(b_lease.lease_id) == "record_cleared"
+        and [r["state"] for r in record_of(b_lease.lease_id)] == ["CLEARED"],
+    )
+
+    def write_record(org: Any, lease_id: str, state: str, attempts: int, code: str) -> None:
+        store = SqlReconciliationStore(
+            factory, org, scope=vt.scope_digest("local_nvidia"), request_id="req-f1-prior"
+        )
+        key = f"{org}/{lease_id}/{lease_id}"
+        asyncio.run(store.read(key))
+        asyncio.run(
+            store.write(
+                vt.ReconciliationRecord(
+                    key=key,
+                    organization_id=str(org),
+                    project_id="unbound",
+                    job_id=lease_id,
+                    lease_id=lease_id,
+                    provider="local_nvidia",
+                    state=state,
+                    attempts=attempts,
+                    last_code=code,
+                    pending_charges_open=True,
+                    request_id="req-f1-prior",
+                )
+            )
+        )
+
+    def stored(lease_id: str) -> list[tuple[Any, ...]]:
+        return [
+            (str(r["organization_id"]), r["state"], r["attempts"], r["last_code"], r["request_id"])
+            for r in env.rows(
+                "SELECT organization_id, state, attempts, last_code, request_id FROM "
+                "compute_reconciliation_records WHERE lease_id = :l",
+                l=lease_id,
+            )
+        ]
+
+    # An earlier RECONCILIATION_REQUIRED record (attempts 3) of a released lease: the generation-
+    # fenced store takes the re-drive's CLEARED as an update of the stored generation.
+    rr = acquire(leases_a, "holder-f1-rr", 7)
+    leases_a.release(
+        uuid.UUID(rr.lease_id), holder_ref="holder-f1-rr", fencing_epoch=rr.fencing_epoch
+    )
+    write_record(org_a, rr.lease_id, "RECONCILIATION_REQUIRED", 3, "attempts_exhausted")
+    rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_lease = {f["lease_id"]: f["classification"] for f in org_result.get("findings", [])}
+    check(
+        f"F1: an earlier RECONCILIATION_REQUIRED record is re-driven to CLEARED on Postgres "
+        f"({rc} {by_lease} {stored(rr.lease_id)})",
+        rc == 0
+        and by_lease.get(rr.lease_id) == "record_cleared"
+        and [s[:2] for s in stored(rr.lease_id)] == [(str(org_a), "CLEARED")],
+    )
+
+    # A record in A's tenant naming B's lease: as sovra_app, A's lease store cannot see B's
+    # lease, so there is no holder to bind a terminate to. Alerted, needs attention, nothing
+    # terminated, the record left exactly as it was (Control-plane ruling 2026-12-03).
+    b_live = acquire(leases_b, "holder-f1-b-live", 8)
+    write_record(org_a, b_live.lease_id, "RECONCILIATION_REQUIRED", 2, "attempts_exhausted")
+    before = stored(b_live.lease_id)
+    rc, lines, events = cli("--organization-id", str(org_a), "--max-attempts", "1")
+    org_result = (lines[0].get("organizations") or [{}])[0] if lines else {}
+    by_code = {
+        f["lease_id"]: (f["classification"], f["code"]) for f in org_result.get("findings", [])
+    }
+    refused_ids = [
+        e.get("lease_id")
+        for e in events
+        if e.get("event") == "sweeper_alert" and e.get("code") == "orphan_termination_refused"
+    ]
+    check(
+        f"F1: a record naming another organization's lease: that lease looks absent, "
+        f"orphan_termination_refused, exit 3, B's lease still active, the record unchanged "
+        f"({rc} {by_code} {refused_ids} {stored(b_live.lease_id)})",
+        rc == 3
+        and by_code.get(b_live.lease_id) == ("orphan_unresolved", "lease_record_missing")
+        and refused_ids == [b_live.lease_id]
+        and lease_state(b_live.lease_id) == "active"
+        and stored(b_live.lease_id) == before
+        and before
+        == [(str(org_a), "RECONCILIATION_REQUIRED", 2, "attempts_exhausted", "req-f1-prior")],
+    )
+
     # --- downgrade: refused while a claim row exists, then exact ---
+    done = p2._alembic(["downgrade", REVISION], migration_url)
+    check(
+        f"back to {REVISION} by name for the downgrade proofs\n{done.stderr[-800:]}",
+        done.returncode == 0,
+    )
     down = p2._alembic(["downgrade", BASE], migration_url)
     check(
         "downgrade to 0056 is REFUSED while a claim row exists",

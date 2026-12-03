@@ -47,6 +47,7 @@ from workers.deploy.adapters.vllm_adapter import serving_front  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import vllm_serving_controller as vc  # noqa: E402
 
 p1 = p2.p1
+mutant_exit = p2.mutant_exit
 assert cli is p2.cli and vc is p2.vc and serving_front.ServingFront is vc.ServingFront
 CID = "FTF-1003-P3"
 FAILURES: list[str] = []
@@ -55,11 +56,11 @@ FAILURES: list[str] = []
 def check(description: str, condition: object) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
-        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+        if mutant_exit.mutant_run():
             # the mutation gate's marker (set only for a mutant run, never a baseline): the
-            # first failed check already kills the mutant, so stop here instead of timing out
-            print(f"FAIL [{CID}] {description}", flush=True)
-            sys.exit(1)
+            # first failed check already kills the mutant; stop here, ending every process this
+            # proof started so none keeps the gate's output pipe open
+            mutant_exit.end_mutant_run(f"FAIL [{CID}] {description}")
         print(f"FAIL [{CID}] {description}")
 
 
@@ -294,6 +295,10 @@ def cli_evidence() -> None:
             "SOVRA_SERVING_MIN_VRAM_GB": "8",
             "SOVRA_LOCAL_COMPUTE_APPROVED_ROOTS": str(fx.base),
         }
+        # FTF-0802-F1: the provider's kill-and-verify release reads recorded trainers; none here
+        facts = p2.t803.FakeFacts()
+        facts.trainer_list = []
+        facts.due = False
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cli.main(
@@ -313,6 +318,7 @@ def cli_evidence() -> None:
                 store=p2.MemoryStore(factory),
                 secrets_source=p2.Secret(),
                 object_store=p2.t5.Store(),
+                termination_facts=facts,
             )
         answer = [json.loads(line) for line in out.getvalue().splitlines()]
         events = [json.loads(line) for line in err.getvalue().splitlines()]
@@ -337,9 +343,18 @@ def cli_evidence() -> None:
 KEY = "sk-test-key"
 
 
-def raw(port: int, request: bytes, *, read: bool = True, timeout: float = 10.0) -> bytes:
+def raw(
+    port: int,
+    request: bytes,
+    *,
+    read: bool = True,
+    timeout: float = 10.0,
+    half_close: bool = False,
+) -> bytes:
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
         conn.sendall(request)
+        if half_close:
+            conn.shutdown(socket.SHUT_WR)  # the body ends here: the front reads EOF at once
         if not read:
             return b""
         chunks = []
@@ -531,6 +546,9 @@ def front_allow_list_and_bounds() -> None:
             port,
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{}",
             timeout=15,
+            # the client ends its side: a short body is answered at once (the read-deadline
+            # path is its own proof, "a slow body: closed by the request deadline")
+            half_close=True,
         )
         check(
             f"front: a short body -> 400 request_incomplete ({answer[:40]!r})",
@@ -720,12 +738,32 @@ def front_deadline_and_capacity() -> None:
             f"front: the held request was admitted and held the slot ({held_status} {held_payload!r})",
             held_status == 504 and code(held_payload) == "response_deadline_exceeded",
         )
-        status, _ = call(port, "POST", "/v1/chat/completions", chat())
+        # the held request's 504 reaches its client just before the relay's slot is released:
+        # admitted() retries a front_queue_full for that instant, then the slot must serve
+        status, _, _ = admitted(lambda: call(port, "POST", "/v1/chat/completions", chat()))
         check(f"front: the slot is free again ({status})", status == 200)
 
-        # thread bound: 1 relay + HEALTH_SLOTS connections; the next is answered and closed
-        idle = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(5)]
-        time.sleep(0.2)
+        # thread bound: 1 relay + HEALTH_SLOTS connections; the next is answered and closed.
+        # Hold 5 connections the front ACCEPTED: one opened while the controller's own probe
+        # held a slot is answered (503) at once and does not count. The wait per connection is
+        # short -- this fixture's 1 s deadline closes idle connections.
+        idle: list[socket.socket] = []
+        for _ in range(40):
+            if len(idle) == 5:
+                break
+            conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+            conn.settimeout(0.03)
+            try:
+                conn.recv(65536)  # any answer (or a close) means it was refused
+                refused = True
+            except TimeoutError:
+                refused = False
+            if refused:
+                conn.close()
+                time.sleep(0.02)
+            else:
+                idle.append(conn)
+        check(f"front: 5 idle connections held ({len(idle)})", len(idle) == 5)
         try:
             answer = raw(port, b"GET /health/live HTTP/1.1\r\nHost: x\r\n\r\n")
             check(
@@ -928,7 +966,7 @@ def health_answer_split() -> None:
         row,
         running,
         1,
-        "l",
+        p2.compute_lease(),
         last_ready_at=10.0,
         ready=False,
     )
@@ -937,6 +975,9 @@ def health_answer_split() -> None:
         f"live but not ready: /health/live 200, /health/ready 503 ({live[0]} {ready[0]})",
         live[0] == 200 and ready[0] == 503 and b'"unavailable"' in ready[1],
     )
+    # only the exact route name selects liveness (the front passes "live" / "ready" verbatim)
+    near = [controller._health_answer(which)[0] for which in ("LIVE", " live", "live ")]
+    check(f"only the exact name 'live' selects liveness ({near})", near == [503, 503, 503])
     controller._supervision.ready = True
     both = controller._health_answer("live")[0], controller._health_answer("ready")[0]
     check(f"live and ready: both 200 ({both})", both == (200, 200))
@@ -951,7 +992,7 @@ def relay_target_proof() -> None:
 
     real = socket.create_connection
     targets: list[object] = []
-
+    connect_timeouts: list[object] = []
     fronts: set[int] = set()
 
     def spy(address: Any, *args: Any, **kwargs: Any) -> socket.socket:
@@ -959,6 +1000,7 @@ def relay_target_proof() -> None:
         # outbound connections (anything but a connection to the front) are its relay targets
         if not (isinstance(address, tuple) and address[1] in fronts):
             targets.append(address)
+            connect_timeouts.append(kwargs.get("timeout", args[0] if args else None))
         return real(address, *args, **kwargs)
 
     held = ScriptedUpstream(
@@ -993,6 +1035,13 @@ def relay_target_proof() -> None:
         check(
             f"(3) an engine redirect is relayed as-is and never followed ({status}, {len(targets)} connect)",
             status == 307 and len(targets) == 1,
+        )
+        # the engine connect is bounded by what is left of the request's deadline (3 s here)
+        check(
+            f"the engine connect is bounded by the remaining deadline ({connect_timeouts})",
+            len(connect_timeouts) == 1
+            and isinstance(connect_timeouts[0], float)
+            and 0 < connect_timeouts[0] <= 3.0,
         )
     finally:
         front.close()
@@ -1042,6 +1091,68 @@ def relay_target_proof() -> None:
         )
     finally:
         front.close()
+
+
+def controller_never_writes_front_port() -> None:
+    """The H027 sweep's relay exclusion pins the port's single store inside serving_front.py; the
+    module that builds the front (the controller) never writes the front's engine port after
+    construction -- by attribute, by name or by keyword: it reaches the front only as its
+    constructor argument."""
+    import ast
+
+    def writes(source: str) -> list[str]:
+        return [
+            ast.unparse(node)
+            for node in ast.walk(ast.parse(source))
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "_engine_port"
+                and isinstance(node.ctx, ast.Store | ast.Del)
+            )
+            or (isinstance(node, ast.Constant) and node.value == "_engine_port")
+            or (isinstance(node, ast.keyword) and node.arg == "_engine_port")
+        ]
+
+    source = Path(vc.__file__).read_text(encoding="utf-8")
+    check(
+        f"the controller never writes the front's engine port ({writes(source)})",
+        writes(source) == []
+        and writes(source + "\nfront._engine_port = 8001\n") != []
+        and writes(source + "\nsetattr(front, '_engine_port', 1)\n") != []
+        and writes(source + "\nfront.__dict__.update(_engine_port=1)\n") != [],
+    )
+
+
+def listeners_close_promptly() -> None:
+    """The front and the controller's health endpoint poll their listeners every 0.05 s, so
+    closing either returns within one short poll (socketserver's default is 0.5 s)."""
+    import socketserver
+    from unittest import mock
+
+    original = socketserver.BaseServer.serve_forever
+    polls: list[tuple[str, float]] = []
+
+    def recording(server: Any, poll_interval: float = 0.5) -> None:
+        polls.append((type(server).__name__, poll_interval))
+        original(server, poll_interval)
+
+    with mock.patch.object(socketserver.BaseServer, "serve_forever", recording):
+        front, _events, _port = standalone(p2.free_port())
+        started = p2.eventually(lambda: any(kind == "_Server" for kind, _ in polls), timeout=2.0)
+        check("the front's listener loop started", started)
+        if started:
+            front.close()
+        else:  # shutdown() would wait for a loop that never ran: release the socket only
+            front._server.server_close()
+        with world() as (fx, gate, factory):
+            case = p2.Case(fx, gate, factory)
+            health = case.controller._serve_health()
+            health.shutdown()
+            health.server_close()
+    check(
+        f"the front and the health endpoint poll every 0.05 s ({polls})",
+        sorted(interval for _, interval in polls) == [0.05, 0.05],
+    )
 
 
 def answer_tracking() -> None:
@@ -1532,6 +1643,13 @@ def front_review_findings() -> None:
                     conn.setblocking(True)
                     if data == b"" or data.startswith(b"HTTP/1.1"):
                         closed_at = time.monotonic() - began
+                        if label == "a slow body":
+                            # the read deadline shuts only the read side, so the front still
+                            # answers its typed refusal before it closes (never a bare close)
+                            check(
+                                f"slow body: the deadline answers a typed 400 request_incomplete ({data[:60]!r})",
+                                data.startswith(b"HTTP/1.1 400") and b"request_incomplete" in data,
+                            )
                         break
                 except BlockingIOError:
                     conn.setblocking(True)
@@ -1583,11 +1701,13 @@ def front_fails_closed() -> None:
         text=True,
     )
     assert process.stdout is not None
-    check("fail closed: the front listens", process.stdout.readline().strip() == "listening")
-    status, _ = call(port, "GET", "/health/live", auth=False)
-    check(f"fail closed: answering while its process lives ({status})", status == 200)
-    os.kill(process.pid, signal.SIGKILL)
-    process.wait(10)
+    try:
+        check("fail closed: the front listens", process.stdout.readline().strip() == "listening")
+        status, _ = call(port, "GET", "/health/live", auth=False)
+        check(f"fail closed: answering while its process lives ({status})", status == 200)
+    finally:
+        os.kill(process.pid, signal.SIGKILL)
+        process.wait(10)
     try:
         socket.create_connection(("127.0.0.1", port), timeout=2).close()
         refused = False
@@ -1597,23 +1717,27 @@ def front_fails_closed() -> None:
 
 
 def main() -> None:
-    lifecycle_evidence()
-    refusal_evidence()
-    failure_evidence()
-    cli_evidence()
-    front_allow_list_and_bounds()
-    front_deadline_and_capacity()
-    front_fails_closed()
-    front_review_findings()
-    answer_completion()
-    answer_tracking()
-    relay_target_proof()
+    # Cheapest first (measured): under MUTATION_GATE_MUTANT a mutant stops at its first failed
+    # check, so the sections that cost under a second run before the deadline-bound front proofs.
+    controller_never_writes_front_port()
     health_answer_split()
+    listeners_close_promptly()
     deadline_edge()
     health_checks_through_front()
+    refusal_evidence()
+    cli_evidence()
+    front_fails_closed()
+    answer_tracking()
     escaped_fault()
     watchdogs_released()
+    lifecycle_evidence()
+    failure_evidence()
+    answer_completion()
+    relay_target_proof()
     request_line_bound()
+    front_allow_list_and_bounds()
+    front_deadline_and_capacity()
+    front_review_findings()
     failures = FAILURES + p2.FAILURES
     if failures:
         print("\n".join(failures))

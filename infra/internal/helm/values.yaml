@@ -1,0 +1,164 @@
+# FTF-R008-P2a -- values for the INTERNAL_PRODUCTION placement (FINE_TUNING_FACTORY_RELEASE_1.md
+# Section 71.1, 79.2). Every third-party image is pinned by digest; the Factory's own images are
+# built from this repository at a release tag. Every credential is a reference to a Secret the
+# operator creates from the organisation's secret store, never a value in this file.
+
+# The Factory's own images (infra/internal/factory, infra/internal/web), built from this repository.
+# `tag` is the release (or, in CI, the commit) the images were built from.
+images:
+  factory: {repository: sovra-internal-factory-api, tag: ""}
+  web: {repository: sovra-internal-factory-web, tag: ""}
+  # The in-cluster components built from this repository (FTF-R008-P2a2a): infra/internal/mlflow
+  # (MLflow 3.18.0 behind the deployment's default-deny gate) and infra/internal/openbao.
+  mlflow: {repository: sovra-internal-mlflow, tag: ""}
+  openbao: {repository: sovra-internal-openbao, tag: ""}
+  pullPolicy: IfNotPresent
+  # Third-party images, by digest only (the static check refuses a tag).
+  postgres: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+  seaweedfs: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
+
+# Section 71.1: at least two replicas of the API and the web UI, each with a PodDisruptionBudget,
+# spread over nodes.
+replicas:
+  api: 2
+  web: 2
+
+# Control-plane ruling D3: the replicated PostgreSQL and object store are the organisation's
+# (provided dependencies, HA owner: organisation). The chart reaches them over TLS verified against
+# the placement CA bundle, with one role / one identity per component.
+provided:
+  postgres:
+    host: postgres
+    port: 5432
+  objectStore:
+    factory:
+      host: seaweedfs-factory
+      port: 8333
+    # MLflow's artifact store: its own identity and bucket (mlflow-artifacts), never the Factory's.
+    mlflow:
+      host: seaweedfs-mlflow
+      port: 8333
+  # The organisation's identity provider (its token and JWKS endpoints, called by the API) and
+  # LiteLLM gateway, declared on the boundary's `identity` and `gateway` surfaces. They must be
+  # inside the boundary: settings.oidc.tokenEndpoint / jwksUri and settings.litellm.gatewayUrl
+  # must name exactly these, port written out (https://idp.example:443/token), or the chart refuses
+  # to render (the API would refuse to start).
+  # Each has its own `network` (CIDR): the boundary's endpoint network and the API's egress ipBlock.
+  identityProvider:
+    scheme: https
+    host: ""
+    port: 443
+    network: ""
+  modelGateway:
+    scheme: https
+    host: ""
+    port: 4000
+    network: ""
+  # The network (CIDR) the provided PostgreSQL and object store resolve in: the private boundary
+  # admits nothing else on their surfaces, and without the stand-ins every store link's egress
+  # NetworkPolicy is an ipBlock of exactly this network. Required; never 0.0.0.0/0.
+  network: ""
+  # A Secret (key ca.crt) holding the CA that signed the provided services' certificates. Empty:
+  # they are verified against the placement CA (the stand-ins are issued by it).
+  caSecret: ""
+
+# Single-instance stand-ins for the provided stores, labelled `provided-stand-in`, used to prove
+# the per-component contract on a cluster without the organisation's services (kind in CI). They
+# make no replication or failover claim. Never enable them in a production install.
+providedStandIn:
+  enabled: false
+
+# The operator's Secrets (created from the organisation's secret store before the install). Each
+# key holds one value; nothing here is a credential.
+secrets:
+  # keys: factory_migrate, sovra_app; with the stand-in also superuser, temporal, mlflow, argilla
+  database: sovra-database
+  # keys: access_key, secret_key
+  objectStoreFactory: sovra-object-store-factory
+  # keys: access_key, secret_key (MLflow's own object-store identity)
+  objectStoreMlflow: sovra-object-store-mlflow
+  # keys: admin_password, factory_password, flask_secret_key, kek_passphrase
+  mlflow: sovra-mlflow
+  # key: token -- the API's scoped OpenBao token, created by the operator AFTER initialising and
+  # unsealing OpenBao (README). Optional at install: until it exists, every route that needs a
+  # secret answers its typed refusal. Never the root token.
+  openbaoApiToken: sovra-openbao-api-token
+  # keys: oidc_client_secret, session_signing_key
+  api: sovra-api
+  # key: sse_c_key
+  evaluation: sovra-evaluation
+
+# The organisation's identity provider and LiteLLM gateway (provided, never deployed here) and the
+# URLs browsers use. Names of settings the Factory already reads.
+settings:
+  environment: production
+  privacyPolicy: standard
+  maxTrainingBudgetUsd: "100"
+  publicApiUrl: ""
+  publicWebOrigin: ""
+  oidc:
+    issuer: ""
+    clientId: ""
+    redirectUri: ""
+    authorizationEndpoint: ""
+    tokenEndpoint: ""
+    jwksUri: ""
+    clientSecretRef: openbao://sovra/oidc-client
+  sessionSigningKeyRef: openbao://sovra/session-signing
+  databasePasswordRef: openbao://sovra/factory-db
+  litellm:
+    gatewayUrl: ""
+    apiKeyRef: openbao://sovra/litellm
+
+# The declared private boundary (packages/security/privacy_boundary.py) the API and workers run
+# under: SOVRA_PRIVATE_BOUNDARY names the rendered manifest.
+boundary:
+  id: sovra-internal-production
+  profile: zero_egress
+  account: ""
+  cluster: ""
+  region: ""
+  operatorIdentities: []
+
+# Optional probe Jobs used by the placement proof (tests/integration/test_internal_production.py).
+probes:
+  trainingWorker: false
+
+# TLS on every link (Control-plane ruling, 2026-12-02). By default the chart issues its own
+# placement CA and one certificate per service at render time (Helm genCA / genSignedCert): the CA
+# key exists only while rendering and is never stored. The set is all-or-nothing: an install that
+# finds every certificate Secret keeps them all; a missing one, or `rotate: true`, regenerates the
+# whole set under a new CA, and every pod rolls (checksum annotation). See README.md, "Limits".
+tls:
+  # Regenerate every certificate under a new CA on the next install or upgrade.
+  rotate: false
+  # Validity of the generated CA and certificates, in days.
+  days: 365
+  # Operators with their own PKI: the name of an existing `kubernetes.io/tls` Secret for every
+  # service below, and of a Secret holding the CA bundle (key `ca.crt`). When `enabled`, the chart
+  # generates nothing and the render fails if any name is missing.
+  existingSecrets:
+    enabled: false
+    caBundle: ""
+    services: {}
+  # The services that terminate TLS, each certificate carrying the service's in-cluster DNS names
+  # (service name, namespace-qualified and cluster-qualified; no wildcard).
+  # With providedStandIn.enabled the stand-ins (postgres, seaweedfs-factory) are added.
+  services:
+    - factory-api
+    - factory-web
+    - mlflow
+    - openbao
+
+# The cluster domain used in certificate names.
+clusterDomain: cluster.local
+# The cluster's DNS resolver: the only DNS egress the NetworkPolicies allow (port 53).
+clusterDns:
+  namespace: kube-system
+  podLabels: {k8s-app: kube-dns}
+# The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
+# `preview` and `browser` endpoints (the API itself) are declared on it. Required.
+clusterServiceNetwork: ""
+# The cluster's pod network (CIDR). Without the stand-ins, provided.network may overlap neither this
+# nor clusterServiceNetwork. Required.
+clusterPodNetwork: ""

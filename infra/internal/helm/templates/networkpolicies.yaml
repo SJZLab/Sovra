@@ -1,0 +1,159 @@
+{{- /*
+FTF-R008-P2a -- the placement's network boundary, default deny (Law 18): every pod of the release
+gets no ingress and no egress except the links below, each by pod label and port. DNS is allowed
+to the cluster resolver only. The front doors (API, web) take ingress from anywhere on their own
+TLS port; the organisation's ingress or load balancer sits in front.
+
+Links (the compact placement's networks, as pod-to-pod rules):
+  (each store link on that store's port: provided.postgres.port, provided.objectStore.factory.port)
+  factory-api      -> postgres:5432, seaweedfs-factory:8333 (none today; declared for the API's routed calls)
+  factory-api      -> mlflow:5443 (the registry client), openbao:8200 (secret references; the only
+                      pods that may reach it, the operator initialises it from inside its own pod)
+  mlflow           -> postgres:5432, seaweedfs-mlflow:8333 (its own role and its own store)
+  mlflow-bucket    -> seaweedfs-mlflow:8333
+  factory-api      -> identity provider (token, JWKS) and LiteLLM gateway: ipBlock of each one's
+                      declared network, its port only (provided.identityProvider / modelGateway)
+  factory-migrate  -> postgres:5432
+  factory-buckets  -> seaweedfs-factory:8333
+  training-worker  -> postgres:5432, seaweedfs-factory:8333
+Without the stand-ins, a store link's egress is an ipBlock of exactly provided.network; with them,
+the stand-ins are reached by pod label.
+*/ -}}
+{{- $root := . }}
+{{- if not .Values.clusterDns.podLabels }}{{ fail "clusterDns.podLabels must name the cluster resolver's pods (an empty selector opens port 53 to every pod in that namespace)" }}{{ end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-default-deny
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-dns
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "clusterDns.namespace" .Values.clusterDns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- required "clusterDns.podLabels" .Values.clusterDns.podLabels | toYaml | nindent 14 }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+{{- range $door := list (dict "name" "factory-api" "port" 8443) (dict "name" "factory-web" "port" 3443) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-%s-front-door" $root.Release.Name $door.name }}
+  labels:
+    {{- include "sovra.labels" (dict "root" $root "name" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" $root "name" $door.name) | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: {{ $door.port }}}
+{{- end }}
+{{- $pgPort := int $root.Values.provided.postgres.port }}
+{{- $s3Port := int $root.Values.provided.objectStore.factory.port }}
+{{- $mlS3Port := int $root.Values.provided.objectStore.mlflow.port }}
+{{- /* Store links reach a provided store (a stand-in by pod label, or else an ipBlock of
+provided.network); component links reach a component this chart deploys (always by pod label, with
+the matching ingress rule on the component). */ -}}
+{{- $links := list
+      (dict "from" "factory-api" "to" "postgres" "port" $pgPort)
+      (dict "from" "factory-api" "to" "seaweedfs-factory" "port" $s3Port)
+      (dict "from" "factory-migrate" "to" "postgres" "port" $pgPort)
+      (dict "from" "factory-buckets" "to" "seaweedfs-factory" "port" $s3Port)
+      (dict "from" "training-worker" "to" "postgres" "port" $pgPort)
+      (dict "from" "training-worker" "to" "seaweedfs-factory" "port" $s3Port)
+      (dict "from" "mlflow" "to" "postgres" "port" $pgPort)
+      (dict "from" "mlflow" "to" "seaweedfs-mlflow" "port" $mlS3Port)
+      (dict "from" "mlflow-bucket" "to" "seaweedfs-mlflow" "port" $mlS3Port)
+      (dict "from" "factory-api" "to" "mlflow" "port" 5443 "component" true)
+      (dict "from" "factory-api" "to" "openbao" "port" 8200 "component" true) }}
+{{- range $l := $links }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-%s-to-%s" $root.Release.Name $l.from $l.to }}
+  labels:
+    {{- include "sovra.labels" (dict "root" $root "name" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" $root "name" $l.from) | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        {{- if or $root.Values.providedStandIn.enabled $l.component }}
+        - podSelector:
+            matchLabels:
+              {{- include "sovra.selector" (dict "root" $root "name" $l.to) | nindent 14 }}
+        {{- else }}
+        - ipBlock:
+            cidr: {{ include "sovra.network" (dict "cidr" $root.Values.provided.network "what" "provided.network") }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: {{ $l.port }}}
+{{- if or $root.Values.providedStandIn.enabled $l.component }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-%s-from-%s" $root.Release.Name $l.to $l.from }}
+  labels:
+    {{- include "sovra.labels" (dict "root" $root "name" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" $root "name" $l.to) | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "sovra.selector" (dict "root" $root "name" $l.from) | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ $l.port }}}
+{{- end }}
+{{- end }}
+{{- range $p := list (dict "to" "identity-provider" "e" $root.Values.provided.identityProvider "what" "provided.identityProvider.network") (dict "to" "model-gateway" "e" $root.Values.provided.modelGateway "what" "provided.modelGateway.network") }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-factory-api-to-%s" $root.Release.Name $p.to }}
+  labels:
+    {{- include "sovra.labels" (dict "root" $root "name" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" $root "name" "factory-api") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ include "sovra.network" (dict "cidr" $p.e.network "what" $p.what) }}
+      ports:
+        - {protocol: TCP, port: {{ int $p.e.port }}}
+{{- end }}

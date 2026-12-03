@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactElement } from "react";
+import { createPortal } from "react-dom";
 
 import { BUSY_AFTER_MS } from "./Pending";
 
@@ -20,10 +21,16 @@ const SR_ONLY: CSSProperties = {
  */
 export function useRequestAnnouncer(testId = "request-status"): {
   region: ReactElement;
-  start: (text: string) => void;
+  start: (text?: string) => void;
   finish: (text: string | null) => void;
 } {
   const [text, setText] = useState("");
+  // FTF-UX07: the region lives at the end of <body>, not inside the screen. A modal dialog hides
+  // everything outside itself from assistive technology except live regions -- and it keeps every
+  // ANCESTOR of a live region visible, so a region inside the screen would leave the screen behind
+  // the dialog exposed. At body level only the region itself stays exposed.
+  const [host, setHost] = useState<HTMLElement | null>(null);
+  useEffect(() => setHost(document.body), []);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
@@ -31,20 +38,24 @@ export function useRequestAnnouncer(testId = "request-status"): {
     },
     [],
   );
-  const start = (busyText: string) => {
+  // With no text, start only clears the region (a screen whose Pending already says the start
+  // phrase): the result that follows is then spoken even when it repeats the previous one.
+  const start = (busyText?: string) => {
     if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
     setText("");
-    timer.current = setTimeout(() => setText(busyText), BUSY_AFTER_MS);
+    if (busyText !== undefined) timer.current = setTimeout(() => setText(busyText), BUSY_AFTER_MS);
   };
   const finish = (doneText: string | null) => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
     setText(doneText ?? "");
   };
-  const region = (
+  const node = (
     <p role="status" aria-live="polite" data-testid={testId} style={SR_ONLY}>
       {text}
     </p>
   );
+  const region = <>{host ? createPortal(node, host) : null}</>;
   return { region, start, finish };
 }
