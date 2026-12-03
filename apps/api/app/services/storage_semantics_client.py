@@ -29,10 +29,11 @@ import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, Final, cast
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
+from packages.security.outbound_guard import HEADER_DEADLINE_S, BodyBudget
 from packages.security.privacy_boundary import (
     PrivateBoundary,
     runtime_private_boundary,
@@ -40,6 +41,14 @@ from packages.security.privacy_boundary import (
 )
 
 _ALGORITHM = "AWS4-HMAC-SHA256"
+# FTF-H012-P3-F1: the Factory's own object store moves bodies of any size (dataset objects up
+# to 10 GiB, multipart parts), so its streams take an explicit large-body budget: a floor of
+# 1 MiB/s over 30 s (a drip is cut) inside a 6 h total, and a request body is given its own
+# upload time at the same floor on top of the guard's header deadline.
+STORAGE_MIN_RATE_BPS: Final = 1024 * 1024
+STORAGE_BODY: Final = BodyBudget(
+    total_s=6 * 3600.0, min_rate_bps=STORAGE_MIN_RATE_BPS, window_s=30.0
+)
 _AWS4_REQUEST = "aws4_request"
 _SERVICE = "s3"
 
@@ -379,8 +388,14 @@ class S3Client:
         (`urlopen_in_boundary`): a non-2xx answer is `urllib.error.HTTPError`, a failed
         connection `urllib.error.URLError`, so every caller's handling is unchanged.
         A boundary refusal is never an outage: it raises its own coded error."""
+        sent = len(request.data) if isinstance(request.data, bytes) else 0
         return urlopen_in_boundary(
-            request, boundary=self._boundary, surface=self._surface, timeout=self._timeout
+            request,
+            boundary=self._boundary,
+            surface=self._surface,
+            timeout=self._timeout,
+            deadline=HEADER_DEADLINE_S + sent / STORAGE_MIN_RATE_BPS,
+            body_budget=STORAGE_BODY,
         )
 
     def _request(
