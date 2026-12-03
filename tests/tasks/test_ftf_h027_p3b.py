@@ -504,6 +504,22 @@ def test_readiness() -> None:
             (),
         ),
         ("no boundary", None, endpoint, "ok", 1, ()),
+        (
+            "no boundary, history",
+            None,
+            stack.ServiceEndpoint("temporal", "127.0.0.1", port, surface="history"),
+            "ok",
+            1,
+            (),
+        ),
+        (
+            "no boundary, gateway",
+            None,
+            stack.ServiceEndpoint("gw", "127.0.0.1", port, surface="gateway", scheme="http"),
+            "ok",
+            1,
+            (),
+        ),
     ]
     for label, boundary, ep, expect, dialled, events in cases:
         before = lis.accepts
@@ -565,6 +581,225 @@ def test_readiness() -> None:
         [(e.surface, e.scheme, e.host, e.port) for e in seen]
         == [("gateway", "http", "gw.internal", 4000)],
     )
+
+
+def test_preflight_and_start() -> None:
+    """The gateway preflight's every branch, exactly (its probe now names the gateway surface),
+    and create_app's gateway start check through the real app factory."""
+    cid = "FTF-H027-P3B-GATEWAY"
+    pf = environment_preflight
+    blocked, available = pf.PreflightStatus.BLOCKED_EXTERNAL, pf.PreflightStatus.AVAILABLE
+    seen: list[stack.ServiceEndpoint] = []
+    healthy = {"value": True}
+
+    def recording(
+        endpoint: stack.ServiceEndpoint, timeout: float = stack.DEFAULT_TIMEOUT_SECONDS
+    ) -> stack.ReadinessResult:
+        seen.append(endpoint)
+        return stack.ReadinessResult(endpoint.service, healthy["value"], "probe-detail")
+
+    original = pf.check_tcp_reachable
+    pf.check_tcp_reachable = recording
+    try:
+        for label, url, ok, expected, probed in (
+            (
+                "unset",
+                None,
+                True,
+                pf.PreflightResult(
+                    "litellm_gateway",
+                    blocked,
+                    "SOVRA_LITELLM_GATEWAY_URL is not set",
+                    "platform operator",
+                    "bind the organization's existing LiteLLM gateway base URL " "(Section 77.3)",
+                ),
+                [],
+            ),
+            (
+                "blank",
+                "  \t",
+                True,
+                pf.PreflightResult(
+                    "litellm_gateway",
+                    blocked,
+                    "SOVRA_LITELLM_GATEWAY_URL is not set",
+                    "platform operator",
+                    "bind the organization's existing LiteLLM gateway base URL " "(Section 77.3)",
+                ),
+                [],
+            ),
+            (
+                "no host",
+                "http://",
+                True,
+                pf.PreflightResult(
+                    "litellm_gateway",
+                    blocked,
+                    "SOVRA_LITELLM_GATEWAY_URL has no host",
+                    "platform operator",
+                    "correct SOVRA_LITELLM_GATEWAY_URL to a real reachable gateway " "URL",
+                ),
+                [],
+            ),
+            (
+                "unreachable",
+                "http://gw.internal:4000",
+                False,
+                pf.PreflightResult(
+                    "litellm_gateway",
+                    blocked,
+                    "configured gateway route is stale/unreachable: probe-detail",
+                    "platform operator",
+                    "restore or repoint the LiteLLM gateway route, then re-run " "preflight",
+                ),
+                [("gateway", "http", "gw.internal", 4000)],
+            ),
+            (
+                "reachable",
+                "http://gw.internal:4000",
+                True,
+                pf.PreflightResult("litellm_gateway", available, "reachable at gw.internal:4000"),
+                [("gateway", "http", "gw.internal", 4000)],
+            ),
+            (
+                "default https port",
+                "https://gw.internal",
+                True,
+                pf.PreflightResult("litellm_gateway", available, "reachable at gw.internal:443"),
+                [("gateway", "https", "gw.internal", 443)],
+            ),
+            (
+                "surrounding whitespace",
+                "\u00a0http://gw.internal:4000 ",
+                True,
+                pf.PreflightResult("litellm_gateway", available, "reachable at gw.internal:4000"),
+                [("gateway", "http", "gw.internal", 4000)],
+            ),
+        ):
+            seen.clear()
+            healthy["value"] = ok
+            env = {} if url is None else {"SOVRA_LITELLM_GATEWAY_URL": url}
+            out = _outcome(lambda e=env: pf.check_litellm_gateway(e))
+            got = [(e.surface, e.scheme, e.host, e.port) for e in seen]
+            check(
+                cid,
+                f"gateway preflight, {label}: {expected} ({out!r}, {got})",
+                out == expected and got == probed,
+            )
+    finally:
+        pf.check_tcp_reachable = original
+
+    from packages.security.boundary_database import PlatformDatabaseNotPermittedError
+
+    idp = {
+        "name": "idp",
+        "scheme": "https",
+        "host": "idp.internal.example",
+        "port": 443,
+        "network": "10.0.0.0/8",
+    }
+    gw = {
+        "name": "litellm",
+        "scheme": "https",
+        "host": "litellm.internal.example",
+        "port": 443,
+        "network": "10.0.0.0/8",
+    }
+    app_env = {
+        "SOVRA_ENVIRONMENT": "staging",
+        "SOVRA_DATABASE_URL": "postgresql+psycopg://sovra_app:s3cr3t@db.internal:5432/sovra",
+        "SOVRA_LITELLM_GATEWAY_URL": "https://litellm.internal.example:443",
+        "SOVRA_PRIVACY_POLICY": "standard",
+        "SOVRA_TLS_VERIFY": "true",
+        "SOVRA_MAX_TRAINING_BUDGET_USD": "500.00",
+        "SOVRA_LITELLM_API_KEY_SECRET_REF": "vault://sovra/litellm-api-key",
+        "SOVRA_DATABASE_PASSWORD_SECRET_REF": "openbao://sovra/db-password",
+        "SOVRA_OIDC_ISSUER": "https://idp.internal.example",
+        "SOVRA_OIDC_CLIENT_ID": "sovra-factory",
+        "SOVRA_OIDC_CLIENT_SECRET_REF": "vault://sovra/oidc-client-secret",
+        "SOVRA_OIDC_REDIRECT_URI": "https://factory.internal.example/auth/callback",
+        "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": "https://idp.internal.example/authorize",
+        "SOVRA_OIDC_TOKEN_ENDPOINT": "https://idp.internal.example:443/token",
+        "SOVRA_OIDC_JWKS_URI": "https://idp.internal.example:443/jwks",
+        "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "vault://sovra/session-signing-key",
+        "SOVRA_OIDC_ALLOWED_ORIGIN": "https://factory.internal.example",
+        "SOVRA_OIDC_CLIENT_SECRET_VALUE": "not-a-real-secret",
+        "SOVRA_SESSION_SIGNING_KEY_VALUE": "not-a-real-signing-key",
+    }
+    old = {k: os.environ.get(k) for k in app_env}
+    os.environ.update(app_env)
+    try:
+        import app.main as main_module
+
+        for label, boundary, expected in (
+            (
+                "identity declared, no gateway",
+                _boundary(identity=[idp]),
+                gateway_transport.GatewayNotPermittedError,
+            ),
+            # past the gateway check, the next refusal is the undeclared platform database
+            (
+                "identity and gateway declared",
+                _boundary(identity=[idp], gateway=[gw]),
+                PlatformDatabaseNotPermittedError,
+            ),
+        ):
+            with _ProcessBoundary(boundary):
+                out = _outcome(main_module.create_app)
+            check(cid, f"create_app, {label}: {expected.__name__} ({out!r})", type(out) is expected)
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    err = gateway_transport.GatewayNotPermittedError()
+    check(
+        cid,
+        "the refusal's message is the stated one",
+        str(err) == "the LiteLLM gateway host is not permitted by the private boundary",
+    )
+
+
+def test_connect_inputs() -> None:
+    """connect_in_boundary refuses a malformed destination before anything else, recorded."""
+    cid = "FTF-H027-P3B-READINESS"
+    boundary = _boundary()
+    for label, host, port in (
+        ("port 0", "127.0.0.1", 0),
+        ("port 65536", "127.0.0.1", 65536),
+        ("an empty host", "", 5432),
+        ("a non-string host", 7, 5432),
+        ("a non-integer port", "127.0.0.1", "5432"),
+    ):
+        before = len(pb.refusal_events())
+        out = _outcome(
+            lambda h=host, p=port: pb.connect_in_boundary(boundary, "data", "tcp", h, p, 1.0)
+        )
+        events = pb.refusal_events()[before:]
+        check(
+            cid,
+            f"connect_in_boundary, {label}: refused as not a host and port ({out!r})",
+            type(out) is pb.DestinationOutsideBoundaryError
+            and str(out) == "destination is not a host and port"
+            and len(events) == 1
+            and events[0][0] == "data",
+        )
+    config = stack.StackConfig.from_env()
+    check(
+        cid,
+        "with no mapping given, the stack configuration reads the process environment",
+        config.postgres.host == os.environ.get("SOVRA_STACK_POSTGRES_HOST", "postgres"),
+    )
+    os.environ["SOVRA_STACK_POSTGRES_HOST"] = "pg.from-environ"
+    try:
+        check(
+            cid,
+            "the process environment's host is used",
+            stack.StackConfig.from_env().postgres.host == "pg.from-environ",
+        )
+    finally:
+        os.environ.pop("SOVRA_STACK_POSTGRES_HOST", None)
 
 
 FAULTS: list[tuple[Path, str, str, str]] = [
