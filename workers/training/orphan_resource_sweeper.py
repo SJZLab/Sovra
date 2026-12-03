@@ -73,7 +73,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Final, Literal, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 from workers.training import verified_termination as vt
 from workers.training.local_nvidia_provider import LeaseStoreRefused
@@ -1195,7 +1195,7 @@ async def _local_lease_row(leases: LocalLeases | None, lease_id: str) -> tuple[s
     a malformed row is `lease_store_unavailable`; a lease the store does not hold is
     `lease_record_missing`."""
     try:
-        row = await asyncio.to_thread(leases.get, uuid.UUID(lease_id))
+        row = await asyncio.to_thread(cast(Any, leases).get, uuid.UUID(lease_id))
     except LeaseStoreRefused:
         return "lease_record_missing"
     except Exception:  # noqa: BLE001
