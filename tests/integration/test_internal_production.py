@@ -2255,10 +2255,10 @@ def mlflow_live(creds: dict[str, dict[str, str]]) -> None:
     out = exec_py(
         "factory-api",
         f"""
-import base64, json, urllib.error, urllib.request
+import base64, ipaddress, json, urllib.error, urllib.request
 from packages.integrations.mlflow.client import MlflowClient
 from packages.security.url_policy import ConnectionPolicy
-policy = ConnectionPolicy(name="mlflow-binding", allowed_schemes=frozenset({{"https"}}), allowed_ports=frozenset({{5443}}), explicit_private_allowlist=("10.96.0.0/12",))
+policy = ConnectionPolicy(name="mlflow-binding", allowed_schemes=frozenset({{"https"}}), allowed_ports=frozenset({{5443}}), explicit_private_allowlist=(ipaddress.ip_network("10.96.0.0/12"),))
 c = MlflowClient("https://mlflow:5443", policy, basic=("sovra-factory", {ml["factory_password"]!r}))
 try:
     eid = c.get_or_create_experiment("chart-proof-{tag}")
@@ -2267,7 +2267,7 @@ try:
     c.create_model_version("chart-proof-{tag}", source="s3://sovra-training/models/{tag}", run_id=rid, tags={{}}, approved_source_prefixes=("s3://sovra-training/models/",))
     print("client=ok")
 except Exception as e:
-    print("client=error:" + type(e).__name__)
+    print("client=error:" + type(e).__name__ + ":" + str(e)[:200])
 def call(method, path, user=None, password=None, body=None):
     req = urllib.request.Request("https://mlflow:5443" + path, method=method, data=None if body is None else json.dumps(body).encode(), headers={{"Content-Type": "application/json"}})
     if user:
