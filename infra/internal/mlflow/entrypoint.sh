@@ -10,6 +10,32 @@ secret() {
 	printf '%s' "$value"
 }
 
+# The placement's settings (FTF-R008-P2a2a). Unset, each keeps the compact placement's value; set
+# but empty is a misconfiguration and stops the start (fail closed), never "use the default".
+setting() {
+	if eval "[ \"\${$1+set}\" = set ]"; then
+		eval "value=\$$1"
+		[ -n "$value" ] || { echo "$1 is set but empty" >&2; exit 1; }
+		printf '%s' "$value"
+	else
+		printf '%s' "$2"
+	fi
+}
+db_host=$(setting SOVRA_MLFLOW_DB_HOST postgres)
+db_port=$(setting SOVRA_MLFLOW_DB_PORT 5432)
+s3_endpoint=$(setting SOVRA_MLFLOW_S3_ENDPOINT http://seaweedfs-mlflow:8333)
+allowed_host=$(setting SOVRA_MLFLOW_ALLOWED_HOST mlflow:5000)
+listen_port=$(setting SOVRA_MLFLOW_PORT 5000)
+case "$db_port$listen_port" in *[!0-9]*) echo "SOVRA_MLFLOW_DB_PORT and SOVRA_MLFLOW_PORT must be numbers" >&2; exit 1 ;; esac
+# TLS at the listener (INTERNAL_PRODUCTION): both files or neither; one without the other stops it.
+tls_cert="${SOVRA_MLFLOW_TLS_CERT_FILE:-}"
+tls_key="${SOVRA_MLFLOW_TLS_KEY_FILE:-}"
+if [ -n "$tls_cert$tls_key" ] && { [ ! -s "$tls_cert" ] || [ ! -r "$tls_key" ] || [ ! -s "$tls_key" ]; }; then
+	echo "SOVRA_MLFLOW_TLS_CERT_FILE and SOVRA_MLFLOW_TLS_KEY_FILE must both name non-empty files" >&2
+	exit 1
+fi
+export SOVRA_MLFLOW_S3_ENDPOINT="$s3_endpoint"
+
 # `bucket` (the mlflow-bucket one-shot): create MLflow's artifact bucket on its own SeaweedFS
 # instance with its own identity, waiting (bounded) until the storage answers a signed request;
 # bucket.py reads the keys from the secret files itself and prints every attempt's reason.
@@ -20,14 +46,14 @@ urlpart() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.a
 
 db_password=$(urlpart "$(secret sovra_db_mlflow)")
 # Passed in the environment, never on the command line (a command line is visible to `ps`).
-MLFLOW_BACKEND_STORE_URI="postgresql://mlflow:${db_password}@postgres:5432/mlflow"
+MLFLOW_BACKEND_STORE_URI="postgresql://mlflow:${db_password}@${db_host}:${db_port}/mlflow"
 export MLFLOW_BACKEND_STORE_URI
 
 # Object storage: MLflow's own SeaweedFS instance, whose only identity is mlflow (mlflow-artifacts).
 AWS_ACCESS_KEY_ID=$(secret sovra_s3_mlflow_access_key)
 AWS_SECRET_ACCESS_KEY=$(secret sovra_s3_mlflow_secret_key)
 export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
-export MLFLOW_S3_ENDPOINT_URL=http://seaweedfs-mlflow:8333 AWS_DEFAULT_REGION=us-east-1
+export MLFLOW_S3_ENDPOINT_URL="$s3_endpoint" AWS_DEFAULT_REGION=us-east-1
 
 # Built-in authentication: no anonymous access, an admin from a secret, permissions in Postgres.
 admin_password=$(secret sovra_mlflow_admin_password)
@@ -35,7 +61,7 @@ umask 077
 cat > /tmp/mlflow-auth.ini <<INI
 [mlflow]
 default_permission = NO_PERMISSIONS
-database_uri = postgresql://mlflow:${db_password}@postgres:5432/mlflow_auth
+database_uri = postgresql://mlflow:${db_password}@${db_host}:${db_port}/mlflow_auth
 admin_username = sovra-admin
 admin_password = ${admin_password}
 authorization_function = mlflow.server.auth:authenticate_request_basic_auth
@@ -61,7 +87,7 @@ unset admin_password
 # The same step keeps the Factory's own MLflow user (FTF-R008-P1b): `sovra-factory`, not an admin,
 # with the password from its secret (re-applied on every start, so a rotated secret takes effect).
 # Under default_permission NO_PERMISSIONS it reaches only the experiments and models it creates.
-MLFLOW_AUTH_DB_URI="postgresql://mlflow:${db_password}@postgres:5432/mlflow_auth" \
+MLFLOW_AUTH_DB_URI="postgresql://mlflow:${db_password}@${db_host}:${db_port}/mlflow_auth" \
 	SOVRA_FACTORY_PW="$(secret sovra_mlflow_factory_password)" python3 -c '
 import os
 from mlflow.server.auth.sqlalchemy_store import SqlAlchemyStore
@@ -78,9 +104,14 @@ unset db_password
 # is localhost and private addresses). Exactly the one name the placement uses: mlflow:5000.
 # `sovra-gate` is MLflow's basic-auth app behind the deployment's default-deny gate
 # (gate/sovra_mlflow_gate.py): a route outside its pinned policy is refused before MLflow sees it.
+if [ -n "$tls_cert" ]; then
+	set -- --uvicorn-opts "--ssl-certfile $tls_cert --ssl-keyfile $tls_key"
+else
+	set --
+fi
 exec mlflow server \
 	--app-name sovra-gate \
-	--allowed-hosts mlflow:5000 \
+	--allowed-hosts "$allowed_host" \
 	--artifacts-destination s3://mlflow-artifacts \
 	--serve-artifacts \
-	--host 0.0.0.0 --port 5000
+	--host 0.0.0.0 --port "$listen_port" "$@"
