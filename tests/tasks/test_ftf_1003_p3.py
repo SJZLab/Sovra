@@ -658,19 +658,37 @@ def front_deadline_and_capacity() -> None:
         )
         check("front: deadline events", len(sink.logs("response_deadline_exceeded")) == 2)
 
-        # one relay slot (max_num_queued_reqs = 1): a second request while one is held -> 503
+        # one relay slot (max_num_queued_reqs = 1): a second request while one is held -> 503.
+        # No fixed sleep: the held request is admitted with retries (the readiness probe can hold
+        # the slot for an instant) and the second is sent until it meets the held slot.
+        outcome: dict[str, Any] = {}
         held = __import__("threading").Thread(
-            target=lambda: call(port, "POST", "/v1/chat/completions", chat(stand_in={"hold": 0.8})),
+            target=lambda: outcome.update(
+                held=admitted(
+                    lambda: call(port, "POST", "/v1/chat/completions", chat(stand_in={"hold": 3}))
+                )
+            ),
             daemon=True,
         )
         held.start()
-        time.sleep(0.3)
-        status, payload = call(port, "POST", "/v1/chat/completions", chat())
+        status, payload = None, None
+        stop_at = time.monotonic() + 2.5
+        while time.monotonic() < stop_at:
+            status, payload = call(port, "POST", "/v1/chat/completions", chat())
+            if status == 503:
+                break
+            time.sleep(0.02)
         check(
             f"front: past the relay bound -> 503 front_queue_full ({status} {payload!r})",
             status == 503 and code(payload) == "front_queue_full",
         )
-        held.join(5)
+        held.join(10)
+        # admitted, held the slot past this fixture's 1 s deadline, then answered 504 (not 503)
+        held_status, held_payload, _took = outcome.get("held", (None, None, 0.0))
+        check(
+            f"front: the held request was admitted and held the slot ({held_status} {held_payload!r})",
+            held_status == 504 and code(held_payload) == "response_deadline_exceeded",
+        )
         status, _ = call(port, "POST", "/v1/chat/completions", chat())
         check(f"front: the slot is free again ({status})", status == 200)
 
@@ -786,7 +804,7 @@ def health_checks_through_front() -> None:
     def http(method: str, url: str, headers: Any = None, body: Any = None) -> tuple[int, bytes]:
         host, _, path = url.removeprefix("http://").partition("/")
         calls.append((host, "/" + path))
-        if host == "127.0.0.1:2":  # the engine
+        if host.startswith("127.0.0.1:"):  # an engine (loopback)
             return (200, b"") if path == "health" else (404, b"")
         if path == "v1/models":
             return (200, b'{"data": [{"id": "m"}]}') if headers else (401, b"")
@@ -804,6 +822,21 @@ def health_checks_through_front() -> None:
         and engine_paths[0] == "/health"
         and engine_paths[1].startswith("/health-")
         and front_paths == ["/v1/models", "/v1/models", "/v1/chat/completions"],
+    )
+    # discrimination is cached per engine address, not per serving address: a different engine
+    # behind the same front is discriminated again; the same engine is not
+    probe = shc.ServingHealthChecks(http=http)
+    for engine in ("127.0.0.1:2", "127.0.0.1:2", "127.0.0.1:3"):
+        probe.probe("10.0.0.9:1", "m", "k", engine=engine)
+    calls.clear()
+    probe.probe("10.0.0.9:1", "m", "k", engine="127.0.0.1:4")
+    again = [path for _, path in calls if path.startswith("/health-")]
+    calls.clear()
+    probe.probe("10.0.0.9:1", "m", "k", engine="127.0.0.1:2")
+    cached = [path for _, path in calls if path.startswith("/health-")]
+    check(
+        f"discrimination keyed by the engine address ({again} {cached})",
+        len(again) == 1 and cached == [],
     )
 
 
