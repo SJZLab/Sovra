@@ -270,6 +270,14 @@ def part_n() -> None:
         f"a sized body cut short of its Content-Length is IncompleteRead ({type(cut).__name__})",
         isinstance(cut, og.IncompleteRead),
     )
+    with opener(None, "short") as short_stream:
+        short_part = short_stream.read(4096)
+    check(
+        cid,
+        f"a sized read of a cut body returns what arrived, as urllib's own read does "
+        f"({len(short_part)})",
+        short_part == BODY[:100],
+    )
     missing = outcome(lambda: opener(None, "missing"))
     check(
         cid,

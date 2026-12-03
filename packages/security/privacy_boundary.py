@@ -1508,7 +1508,10 @@ class _PlainURLResponse(AbstractContextManager["_PlainURLResponse"]):
         return getattr(self._response, name)
 
     def read(self, amt: int | None = None) -> bytes:
-        if amt is None and self._response.length is not None:
+        # As urllib's own `read`: a whole read of a sized body raises IncompleteRead when it is
+        # cut short, a sized `read(n)` returns what arrived (its caller checks the length).
+        whole = amt is None
+        if whole and self._response.length is not None:
             amt = self._response.length
         parts: list[bytes] = []
         got = 0
@@ -1530,7 +1533,7 @@ class _PlainURLResponse(AbstractContextManager["_PlainURLResponse"]):
             parts.append(chunk)
             got += len(chunk)
         data = b"".join(parts)
-        if amt is not None and len(data) < amt and (self._response.length or 0) > 0:
+        if whole and (self._response.length or 0) > 0:
             raise IncompleteRead(data, self._response.length)
         return data
 
