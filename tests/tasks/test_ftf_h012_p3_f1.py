@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import dataclasses
 import ipaddress
+import json
 import math
 import os
 import socket
@@ -45,6 +46,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -381,6 +383,24 @@ def part_g() -> None:
     check(
         cid,
         f"600 bytes in the last 1 s window is under a 1000 B/s floor ({type(got).__name__})",
+        isinstance(got, og.BodyTooSlowError),
+    )
+    # The floor is a rate over the whole window: 1500 bytes in a 2 s window is under 1000 B/s
+    # (a floor read as "bytes per window" would pass it).
+    fake = [1000.0]
+    og.time.monotonic = lambda: fake[0]
+    try:
+        two_s = og.BodyMeter(
+            lambda: None, og.BodyBudget(total_s=60.0, min_rate_bps=1000, window_s=2.0)
+        )
+        fake[0] = 1002.0
+        got = outcome(lambda: two_s.check(1500))
+    finally:
+        og.time.monotonic = saved_monotonic
+        two_s.stop()
+    check(
+        cid,
+        f"1500 bytes over a 2 s window is under a 1000 B/s floor ({type(got).__name__})",
         isinstance(got, og.BodyTooSlowError),
     )
     # The floor is judged from the first full window on, inclusive.
@@ -978,6 +998,23 @@ def part_b() -> None:
         f"BoundaryTransportError ({perform_kinds})",
         perform_kinds == ["BoundaryDeadlineError", "BoundaryTransportError"],
     )
+    before_floor_fetch = SERVER_STATS["connections"]
+    floored_fetch = outcome(
+        lambda: pb.boundary_fetch(
+            declared,
+            "source",
+            f"{BASE}/fast",
+            body_budget=og.BodyBudget(total_s=30.0, min_rate_bps=1000, window_s=0.5),
+            **PROFILES,
+        )
+    )
+    check(
+        cid,
+        f"boundary_fetch refuses a rate floor (its body is one read) before any socket "
+        f"({type(floored_fetch).__name__})",
+        type(floored_fetch) is pb.InvalidBoundaryRequestError
+        and SERVER_STATS["connections"] == before_floor_fetch,
+    )
     # Every entry point refuses a body budget that is not a BodyBudget, before any socket.
     not_a_budget: Any = (1.0, None, 20.0)
     refusers: tuple[tuple[str, Callable[[], Any]], ...] = (
@@ -1471,6 +1508,63 @@ def part_r() -> None:
 
 def part_e() -> None:
     cid = "FTF-H012-P3-F1 E"
+    # The live step passes its own clock's soft stop to the extract loop.
+    from app.datasets import dataset_source_ingestion_service as live
+
+    made: list[si.StepClock] = []
+    handed: dict[str, Any] = {}
+
+    class _Stop(Exception):
+        pass
+
+    def spy(_chunks: Any, _progress: Any, **kwargs: Any) -> Any:
+        handed.update(kwargs)
+        raise _Stop
+
+    def step_clock() -> si.StepClock:
+        made.append(si.StepClock(10.0))
+        return made[-1]
+
+    live_runtime = cast(
+        Any,
+        types.SimpleNamespace(
+            step_clock=step_clock,
+            storage=types.SimpleNamespace(client=lambda: None, bucket="b"),
+            max_parts_per_step=3,
+            clock=lambda: None,
+        ),
+    )
+    live_plan = cast(
+        Any,
+        types.SimpleNamespace(
+            watermark=si.ExtractProgress(position=None).to_json(),
+            upload_id=None,
+            part_size=si.MIN_PART_BYTES,
+            key="k",
+            ids=(),
+            token="t",
+        ),
+    )
+    saved_live = (live.advance_extract, live._reader, live._ensure_upload)
+    setattr(live, "advance_extract", spy)  # noqa: B010 -- a spy on the live module
+    setattr(live, "_reader", lambda *_a: (lambda _p: iter(()), None))  # noqa: B010
+    setattr(live, "_ensure_upload", lambda _r, _p, progress: ("u", progress))  # noqa: B010
+    try:
+        outcome(
+            lambda: live._advance(
+                cast(Any, None), cast(Any, None), live_plan, live_runtime, cast(Any, None)
+            )
+        )
+    finally:
+        live.advance_extract, live._reader, live._ensure_upload = saved_live
+    stop = handed.get("should_stop")
+    check(
+        cid,
+        f"the live step stops the extract at its own clock's soft stop ({stop})",
+        len(made) == 1
+        and getattr(stop, "__self__", None) is made[0]
+        and getattr(stop, "__func__", None) is si.StepClock.past_soft_stop,
+    )
     # The runtime hands each transport the step's own clock, or a fresh one on its budget.
     from app.datasets import dataset_source_ingestion_service as svc
 
@@ -1768,6 +1862,39 @@ def part_p() -> None:
 
 def part_x() -> None:
     cid = "FTF-H012-P3-F1 X"
+    # A Hugging Face model file is read whole: its body total is what is left of the 200 MiB
+    # acquisition budget at 1 MiB/s; the small revision lookup keeps the default.
+    from app.artifacts import hugging_face_artifact_resolver as hf
+
+    budgets: list[tuple[str, Any]] = []
+
+    def hub(url: str, _policy: Any, **kwargs: Any) -> og.GuardedResponse:
+        budgets.append((url.rsplit("/", 1)[-1], kwargs.get("body_budget")))
+        body = (
+            json.dumps({"sha": "a" * 40, "siblings": [{"rfilename": "model.safetensors"}]}).encode()
+            if "/api/models/" in url
+            else b"x" * 1024
+        )
+        return og.GuardedResponse(status=200, headers={}, body=body, final_url=url)
+
+    outcome(
+        lambda: hf.resolve_huggingface_snapshot(
+            "org/model",
+            "a" * 40,
+            trust_remote_code_allowed=False,
+            fetch=hub,
+            security_profile="standard",
+        )
+    )
+    check(
+        cid,
+        f"a Hugging Face model file gets the acquisition budget at 1 MiB/s; the revision lookup "
+        f"the default ({budgets})",
+        len(budgets) == 2
+        and budgets[0][1] is None
+        and getattr(budgets[1][1], "total_s", None) == 200.0
+        and getattr(budgets[1][1], "min_rate_bps", 0) is None,
+    )
     from packages.litellm_client import gateway_transport as gt
 
     from app.artifacts import private_s3_artifact_resolver as art
@@ -1860,6 +1987,7 @@ PARTS_BY_FILE: dict[str, str] = {
     "packages/litellm_client/gateway_transport.py": "x",
     "apps/api/app/services/storage_semantics_client.py": "x",
     "apps/api/app/artifacts/private_s3_artifact_resolver.py": "x",
+    "apps/api/app/artifacts/hugging_face_artifact_resolver.py": "x",
 }
 
 

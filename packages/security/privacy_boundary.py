@@ -1037,6 +1037,8 @@ def _fetch(
     # The deadline is checked by _open, before any socket.
     if type(body_budget) is not BodyBudget:
         raise InvalidBoundaryRequestError("body_budget must be a BodyBudget")
+    if body_budget.min_rate_bps is not None:
+        raise InvalidBoundaryRequestError("a buffered fetch takes a total only (one read)")
     status, response_headers, raw = _perform(
         cast(str, url),
         endpoint,
