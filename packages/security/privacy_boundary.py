@@ -1478,7 +1478,7 @@ def _refuse_if_plain_deadline_fired(conn: HTTPConnection) -> None:
     as soon as the socket exists: the connection is closed and the call fails."""
     fired = getattr(conn, "_sovra_fired", None)
     if fired is not None and fired.is_set():
-        conn.close()
+        # urllib's opener closes the connection on this error.
         raise OSError("call deadline exceeded before the connection was established")
 
 

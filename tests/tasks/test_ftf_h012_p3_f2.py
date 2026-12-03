@@ -528,6 +528,17 @@ def part_h() -> None:
         try:
             got, took = timed(partial(tls, "hdrip", deadline=0.5))
             whole = outcome(lambda: drain(tls("fast")))
+            real_gai = socket.getaddrinfo
+
+            def slow_gai(*args: Any, **kwargs: Any) -> Any:
+                time.sleep(0.8)
+                return real_gai(*args, **kwargs)
+
+            socket.getaddrinfo = slow_gai
+            try:
+                slow_got, slow_took = timed(partial(tls, "hdrip", deadline=0.5))
+            finally:
+                socket.getaddrinfo = real_gai
         finally:
             if saved is None:
                 os.environ.pop("SSL_CERT_FILE", None)
@@ -539,6 +550,14 @@ def part_h() -> None:
             isinstance(got, urllib.error.URLError)
             and isinstance(got.reason, TimeoutError)
             and took < 2.0,
+        )
+        check(
+            cid,
+            f"HTTPS: a deadline spent during a slow lookup ends the call once the socket exists "
+            f"({type(slow_got).__name__}, {slow_took:.2f} s)",
+            isinstance(slow_got, urllib.error.URLError)
+            and isinstance(slow_got.reason, TimeoutError)
+            and slow_took < 2.0,
         )
         size = len(whole) if isinstance(whole, bytes) else whole
         check(cid, f"HTTPS: a whole body over a trusted certificate ({size!r})", whole == BODY)
