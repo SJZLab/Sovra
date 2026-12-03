@@ -2253,7 +2253,7 @@ try:
     eid = c.get_or_create_experiment("chart-proof-{tag}")
     rid = c.create_run(eid, run_name="chart-proof", tags={{"proof": "{tag}"}})
     c.ensure_registered_model("chart-proof-{tag}", tags={{}})
-    c.create_model_version("chart-proof-{tag}", source="s3://sovra-training/models/{tag}", run_id=rid, tags={{}})
+    c.create_model_version("chart-proof-{tag}", source="s3://sovra-training/models/{tag}", run_id=rid, tags={{}}, approved_source_prefixes=("s3://sovra-training/models/",))
     print("client=ok")
 except Exception as e:
     print("client=error:" + type(e).__name__)
