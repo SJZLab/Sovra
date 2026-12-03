@@ -95,10 +95,10 @@ def compatibility_tuple(
     del view[_NOT_A_FINGERPRINT]  # the observation time is not a fingerprint
     view[INSPECT_VERSION_KEY] = result.inspect_version
     view[INSPECT_LOCK_KEY] = result.inspect_ai_lock_sha256
-    for key, value in (model_evidence or {}).items():
-        if key in view:
-            raise BridgeError(CODE_INVALID_REQUEST, "model evidence key")
-        view[key] = value
+    evidence = dict(model_evidence or {})
+    if evidence.keys() & view.keys():
+        raise BridgeError(CODE_INVALID_REQUEST, "model evidence key")
+    view.update(evidence)
     return tuple(sorted(view.items()))
 
 
