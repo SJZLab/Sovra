@@ -168,6 +168,8 @@ REFUSAL_CODES: tuple[str, ...] = (
     "logs_not_available",
     # FTF-0808-F1: the job's lease was released or superseded before (or while) it was created.
     "lease_not_active",
+    # FTF-0802-F1: a verified termination named another fencing epoch than the Job's lease.
+    "stale_epoch",
 )
 # BLOCKED: the cluster could not be shown to be safe or its state could not be read.
 BLOCKED_CODES: tuple[str, ...] = (
@@ -1273,7 +1275,9 @@ class JobLeaseStore(Protocol):
 
     def get(self, lease_record_id: uuid.UUID) -> JobLeaseRow: ...
 
-    def release(self, lease_record_id: uuid.UUID) -> tuple[JobLeaseRow, bool]: ...
+    def release(
+        self, lease_record_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> tuple[JobLeaseRow, bool]: ...
 
     def find(self, resource_id: str) -> JobLeaseRow | None: ...
 
@@ -2343,7 +2347,21 @@ class BYOCKubernetesProvider:
     def _release_after(self, result: ProvisionResult, held: JobLeaseRow) -> ProvisionResult:
         """Release a lease whose Job does not run; a release that fails is reported with it."""
         try:
-            cast(JobLeaseStore, self._job_leases).release(uuid.UUID(held.lease_record_id))
+            cast(JobLeaseStore, self._job_leases).release(
+                uuid.UUID(held.lease_record_id),
+                holder_ref=held.holder_ref,
+                fencing_epoch=held.fencing_epoch,
+            )
+        except LeaseStoreRefused as refused:
+            if refused.code in ("stale_epoch", "lease_holder_mismatch") and (
+                getattr(result, "code", None) == "lease_not_active"
+            ):
+                # FTF-0802-F1: the fence already found the lease superseded; the bound release
+                # rightly refuses to touch the newer lease. The cause stays the fence's.
+                return result
+            code = getattr(result, "code", getattr(result, "status", ""))
+            detail = f"{code}; the job lease could not be released: LeaseStoreRefused"
+            return _blocked("provision", "lease_store_unavailable", detail)
         except Exception as exc:  # noqa: BLE001 -- the lease stays active until FTF-0802 expiry
             code = getattr(result, "code", getattr(result, "status", ""))
             detail = f"{code}; the job lease could not be released: {type(exc).__name__}"
@@ -2503,7 +2521,11 @@ class BYOCKubernetesProvider:
         if left:
             return "active"
         try:
-            store.release(uuid.UUID(row.lease_record_id))
+            store.release(
+                uuid.UUID(row.lease_record_id),
+                holder_ref=row.holder_ref,
+                fencing_epoch=row.fencing_epoch,
+            )
         except Exception:  # noqa: BLE001 -- the lease stays active; nothing is cleared
             return "unknown"
         # FTF-0808-F1: a provision may have created the Job between the list above and the
@@ -2577,18 +2599,26 @@ class BYOCKubernetesProvider:
             scope=scope_digest(PROVIDER_KIND, uid, self._namespace), jobs=tuple(jobs)
         )
 
-    async def terminate(self, lease_id: str) -> TerminateResult:
-        """Section 18 `terminate`: delete the Job and its pods, then verify none remains."""
-        return await asyncio.to_thread(self.terminate_now, lease_id)
+    async def terminate(
+        self, lease_id: str, *, fencing_epoch: int | None = None
+    ) -> TerminateResult:
+        """Section 18 `terminate`: delete the Job and its pods, then verify none remains. With
+        `fencing_epoch` (FTF-0802-F1, verified termination always passes it), a Job whose lease
+        is at another epoch is refused `stale_epoch` before anything is deleted."""
+        return await asyncio.to_thread(self.terminate_now, lease_id, fencing_epoch=fencing_epoch)
 
     @_observed("terminate")
-    def terminate_now(self, lease_id: str) -> TerminateResult:
+    def terminate_now(self, lease_id: str, *, fencing_epoch: int | None = None) -> TerminateResult:
         job = self._job_for("terminate", lease_id)
         if not isinstance(job, dict):
             return job
         metadata = job.get("metadata") or {}
         name, uid = str(metadata.get("name")), str(metadata.get("uid"))
         record = _dict(metadata.get("annotations")).get(LEASE_RECORD_ANNOTATION)
+        if fencing_epoch is not None:
+            stale = self._epoch_refusal(record, fencing_epoch)
+            if stale is not None:
+                return stale
         # Stopping the compute comes first, whatever the lease store's state.
         unverified = self._delete_and_verify(name, lease_id)
         if unverified is not None:
@@ -2609,6 +2639,23 @@ class BYOCKubernetesProvider:
             lease_released=True,
         )
 
+    def _epoch_refusal(
+        self, record: object, fencing_epoch: int
+    ) -> KubernetesJobRefused | KubernetesJobBlocked | None:
+        """None when the Job's signed lease record is at `fencing_epoch`."""
+        if self._job_leases is None:
+            return _blocked(
+                "terminate", "lease_store_not_configured", "the job lease cannot be read (no store)"
+            )
+        try:
+            row = self._job_leases.get(uuid.UUID(str(record)))
+        except Exception as exc:  # noqa: BLE001 -- an unreadable lease terminates nothing
+            detail = f"the job lease could not be read: {type(exc).__name__}"
+            return _blocked("terminate", "lease_store_unavailable", detail)
+        if row.fencing_epoch != fencing_epoch:
+            return _refused("terminate", "stale_epoch", "the job lease is at another fencing epoch")
+        return None
+
     def _release_job_lease(self, record: object, lease_id: str) -> KubernetesJobBlocked | None:
         """Release the lease the deleted Job carried, after checking it is this Job's lease."""
         gone = "the job was deleted and verified gone, but its lease"
@@ -2623,7 +2670,9 @@ class BYOCKubernetesProvider:
                 return _blocked(
                     "terminate", "lease_store_unavailable", f"{gone} record is another job's"
                 )
-            self._job_leases.release(record_id)
+            self._job_leases.release(
+                record_id, holder_ref=row.holder_ref, fencing_epoch=row.fencing_epoch
+            )
         except Exception as exc:  # noqa: BLE001 -- the lease stays active until FTF-0802 expiry
             detail = f"{gone} could not be released: {type(exc).__name__}"
             return _blocked("terminate", "lease_store_unavailable", detail)

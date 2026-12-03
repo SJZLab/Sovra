@@ -30,16 +30,33 @@ from app.compute.lease_heartbeat_store import (
     claim_reap,
     expired_leases,
     lease_facts,
+    lease_reap_due,
     record_heartbeat,
     unbeaten_leases,
 )
+from app.compute.lease_trainer_store import LeaseTrainerError, record_trainer, trainers_for
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+from workers.training.process_identity import TrainerIdentity
 from workers.training.worker_heartbeat import HeartbeatRefused
 
-__all__ = ["DATABASE_URL_ENV", "WORKER_ACTOR_ID", "SqlHeartbeatStore"]
+__all__ = [
+    "DATABASE_URL_ENV",
+    "STORE_CONNECT_ARGS",
+    "WORKER_ACTOR_ID",
+    "SqlHeartbeatStore",
+    "SqlTrainerFacts",
+]
 
 DATABASE_URL_ENV = "SOVRA_DATABASE_URL"
 WORKER_ACTOR_ID = "training-worker"
+# FTF-0802-F1 (A4): a beat must not hang on the database. Connecting and every statement are
+# bounded (5 s, never above the shortest allowed interval); the supervisor's deadline-bounded
+# beat thread is the second, independent bound.
+STORE_TIMEOUT_SECONDS = 5
+STORE_CONNECT_ARGS: dict[str, object] = {
+    "connect_timeout": STORE_TIMEOUT_SECONDS,
+    "options": f"-c statement_timeout={STORE_TIMEOUT_SECONDS * 1000}",
+}
 
 
 class SqlHeartbeatStore:
@@ -76,7 +93,7 @@ class SqlHeartbeatStore:
             settings = HeartbeatSettings.from_environment(env)
         except LeaseHeartbeatError as refused:
             raise ValueError(refused.code) from None
-        engine = create_platform_engine(url)
+        engine = create_platform_engine(url, connect_args=STORE_CONNECT_ARGS)
         install_tenant_pool_reset_guard(engine)
         return cls(
             sessionmaker(bind=engine),
@@ -128,3 +145,80 @@ class SqlHeartbeatStore:
         )
         assert isinstance(claimed, ExpiredLease)
         return claimed
+
+
+class SqlTrainerFacts:
+    """FTF-0802-F1: the local terminate's `TerminationFacts` and the supervisor's trainer record,
+    for one organization (each call its own tenant-scoped unit of work as `sovra_app`)."""
+
+    def __init__(
+        self,
+        session_factory: Callable[[], Session],
+        organization_id: uuid.UUID,
+        *,
+        settings: HeartbeatSettings,
+        request_id: str,
+    ) -> None:
+        self._session_factory = session_factory
+        self._context = TenantContext(organization_id=organization_id)
+        self._settings = settings
+        self._actor = DeviceLeaseActor(
+            actor_type="worker", actor_id=WORKER_ACTOR_ID, request_id=request_id
+        )
+
+    @classmethod
+    def from_environment(
+        cls, env: Mapping[str, str], organization_id: uuid.UUID, *, request_id: str
+    ) -> SqlTrainerFacts:
+        url = env.get(DATABASE_URL_ENV, "")
+        if not url:
+            raise ValueError(f"{DATABASE_URL_ENV} is not set")
+        try:
+            settings = HeartbeatSettings.from_environment(env)
+        except LeaseHeartbeatError as refused:
+            raise ValueError(refused.code) from None
+        engine = create_platform_engine(url, connect_args=STORE_CONNECT_ARGS)
+        install_tenant_pool_reset_guard(engine)
+        return cls(
+            sessionmaker(bind=engine), organization_id, settings=settings, request_id=request_id
+        )
+
+    def trainers(self, lease_id: uuid.UUID) -> list[TrainerIdentity]:
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            found = trainers_for(session, self._context, lease_id)
+        return [
+            TrainerIdentity(
+                host_id=t.host_id,
+                boot_id=t.boot_id,
+                pgid=t.pgid,
+                leader_pid=t.leader_pid,
+                leader_start_ticks=t.leader_start_ticks,
+            )
+            for t in found
+        ]
+
+    def reap_due(self, lease_id: uuid.UUID) -> bool:
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            return lease_reap_due(session, self._context, lease_id, settings=self._settings)
+
+    def recorder(
+        self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> Callable[[TrainerIdentity], None]:
+        """The supervisor's `record_trainer` for one lease: a refusal raises (no trainer starts)."""
+
+        def record(identity: TrainerIdentity) -> None:
+            try:
+                with tenant_scoped_session_for(self._session_factory, self._context) as session:
+                    record_trainer(
+                        session,
+                        self._context,
+                        lease_id,
+                        holder_ref=holder_ref,
+                        fencing_epoch=fencing_epoch,
+                        identity=identity,
+                        actor=self._actor,
+                    )
+            except LeaseTrainerError as refused:
+                raise HeartbeatRefused(refused.code) from None
+
+        return record

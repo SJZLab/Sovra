@@ -40,7 +40,7 @@ import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -199,7 +199,11 @@ def main() -> None:
         org_a, org_b = orgs[0].id, orgs[1].id
     server_key = os.urandom(32)
     other_key = os.urandom(32)
-    leases = SqlLeaseStore(factory, org_a, request_id="req-0802")
+    # Each lease's first-beat window is the acquiring worker's expiry (FAST), as in production
+    # (FTF-0802-F1, 0058).
+    leases = SqlLeaseStore(
+        factory, org_a, request_id="req-0802", first_beat_seconds=FAST.expiry_seconds
+    )
 
     def device(n: int) -> Any:
         return lp.InventoryDevice(
@@ -501,8 +505,13 @@ def main() -> None:
     time.sleep(max(0.0, wait) + 1.0)
     seq_before = row(lid)["seq"]
     check(
-        "a late beat cannot revive an expired lease: the heartbeater stops (LeaseLost lease_expired)",
-        refusal(lambda: hb1.beat("running")) == "LOST:lease_expired",
+        "F1: past its own deadline (one interval before the expiry) the heartbeater stops without "
+        "sending (LeaseLost heartbeat_unconfirmed)",
+        refusal(lambda: hb1.beat("running")) == "LOST:heartbeat_unconfirmed",
+    )
+    check(
+        "a late signed beat cannot revive an expired lease: the store refuses it lease_expired",
+        refusal(lambda: a_store.beat(token(l1, 2**45))) == "lease_expired",
     )
     check("...and the stored beat is unchanged", row(lid)["seq"] == seq_before)
     check(
@@ -515,9 +524,27 @@ def main() -> None:
         ).find("lease_heartbeat_expired")
         >= 0,
     )
+    early = {e.lease_id for e in a_store.expired("local_nvidia")}
+    check(
+        "F1: within the reap grace (expired, but not yet expires_at + interval) nothing is listed",
+        lid not in early,
+    )
+    check(
+        "F1: ...and a raw claim inside the grace is refused not_expired by the 0058 trigger",
+        (
+            env.app_fails(
+                org_a,
+                f"UPDATE {TABLE} SET reaped_at = now(), reap_request_id = 'early' WHERE lease_id = CAST(:l AS uuid)",
+                l=lid,
+            )
+            or ""
+        ).find("lease_heartbeat_not_expired")
+        >= 0,
+    )
+    time.sleep(5.5)  # the grace: one interval (5 s) past the expiry
     expired = {e.lease_id: e for e in a_store.expired("local_nvidia")}
     check(
-        "expired leases include l1 and l2 and l4 (their recorded 10 s window), unclaimed",
+        "expired leases include l1 and l2 and l4 (their recorded 10 s window + 5 s grace), unclaimed",
         {lid, l2.lease_id, l4.lease_id} <= set(expired)
         and not expired[lid].claimed
         and expired[lid].project_id == project,
@@ -572,13 +599,30 @@ def main() -> None:
         "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "10",
     }
 
+    class SimulatedGpuHost:
+        """FTF-0802-F1: the reap's local termination verifies the device free on THIS host. The
+        simulated GPU (CLAUDE.md "GPU evidence until release"): nvidia-smi lists the leased
+        simulated devices and no compute process on them; no trainer was recorded for these
+        leases, so the termination also needs each past its expiry plus the grace (database)."""
+
+        def run(self, argv: Any, timeout: float) -> Any:
+            from workers.training.nvidia_environment_validation import CommandResult
+
+            if "--query-gpu=uuid" in argv:
+                return CommandResult(0, "".join(f"{device(n).uuid}\n" for n in range(10)), "")
+            if "--query-compute-apps=gpu_uuid,pid" in argv:
+                return CommandResult(0, "", "")
+            return CommandResult(None, "", "unexpected")
+
     def cli(*argv: str) -> tuple[int, dict[str, Any]]:
         out, err = io.StringIO(), io.StringIO()
         saved = cli_module.BYOC_IDENTITY_KEY
         cli_module.BYOC_IDENTITY_KEY = lambda environ: server_key  # the secret manager, swapped
         try:
             with redirect_stdout(out), redirect_stderr(err):
-                rc = cli_module.main(["device-lease", *argv], cli_env)
+                rc = cli_module.main(
+                    ["device-lease", *argv], cli_env, host=cast(Any, SimulatedGpuHost())
+                )
         finally:
             cli_module.BYOC_IDENTITY_KEY = saved
         try:
@@ -658,9 +702,11 @@ def main() -> None:
         rc3 == 0 and beat_new.get("status") == "ACCEPTED",
     )
     check(
-        "the old worker's beat of its old lease is refused",
-        refusal(lambda: hb1.beat("running"))
-        in ("LOST:lease_reaped", "LOST:lease_not_active", "LOST:lease_expired"),
+        "the old worker stops on its own deadline (F1), and a signed beat of its old lease is "
+        "refused by the store",
+        refusal(lambda: hb1.beat("running")) == "LOST:heartbeat_unconfirmed"
+        and refusal(lambda: a_store.beat(token(l1, 2**49)))
+        in ("lease_reaped", "lease_not_active", "lease_expired"),
     )
     old_on_new = token(l1b, 2**48, epoch=l1.fencing_epoch)
     check(
@@ -692,6 +738,58 @@ def main() -> None:
     )
 
     # --- the expiry boundary: hammered beats and claims never both take effect ---
+    # --- A1 (F1): every guard rule refused through raw SQL as sovra_app, not only via the store ---
+    def raw_insert(held: Any, *, lease_id: str | None = None, epoch: int | None = None) -> str:
+        return (
+            env.app_fails(
+                org_a,
+                f"INSERT INTO {TABLE} (lease_id, organization_id, project_id, job_id, provider, "
+                "holder_ref, fencing_epoch, worker_id, seq, last_state, sent_at, valid_until, "
+                "interval_seconds, expiry_seconds, beat_sha256) VALUES (CAST(:l AS uuid), "
+                "CAST(:o AS uuid), CAST(:p AS uuid), CAST(:j AS uuid), 'local_nvidia', :h, :e, "
+                "'worker-raw', 1, 'running', now(), now() + interval '10 seconds', 5, 10, :sha)",
+                l=lease_id or held.lease_id,
+                o=str(org_a),
+                p=project,
+                j=job,
+                h=held.holder_ref,
+                e=held.fencing_epoch if epoch is None else epoch,
+                sha="0" * 64,
+            )
+            or ""
+        )
+
+    def raw_update(lease_id: str, assignment: str) -> str:
+        return (
+            env.app_fails(
+                org_a,
+                f"UPDATE {TABLE} SET {assignment} WHERE lease_id = CAST(:l AS uuid)",
+                l=lease_id,
+            )
+            or ""
+        )
+
+    l9, l10 = acquire("holder-l9", 8), acquire("holder-l10", 9)
+    beater(l9, a_store).beat("running")
+    raw_rules = {
+        "lease_not_found": raw_insert(l10, lease_id=str(uuid.uuid4())),
+        "stale_epoch": raw_insert(l10, epoch=l10.fencing_epoch + 1),
+        "stale_seq": raw_update(l9.lease_id, "seq = seq"),
+        "immutable": raw_update(l9.lease_id, "reap_request_id = 'raw-reap'"),
+        "reaped": raw_update(lid, "seq = seq + 1"),
+    }
+    leases.release(uuid.UUID(l9.lease_id), holder_ref=l9.holder_ref, fencing_epoch=l9.fencing_epoch)
+    raw_rules["lease_not_active"] = raw_update(l9.lease_id, "seq = seq + 1")
+    for rule, error in raw_rules.items():
+        check(
+            f"A1: raw SQL as sovra_app is refused lease_heartbeat_{rule} by the guard ({error[:60]})",
+            f"lease_heartbeat_{rule}" in error,
+        )
+    check(
+        "A1: no refused raw write left a row for the never-beaten lease",
+        row(l10.lease_id) is None,
+    )
+
     def boundary(
         holder: str, n: int, offset: float
     ) -> tuple[int, int, dict[str, Any], list[tuple[str, Any]]]:
@@ -740,7 +838,8 @@ def main() -> None:
 
     for label, holder, n, offset in (
         ("starting 0.3 s before expiry", "holder-l6", 5, -0.3),
-        ("starting just after expiry", "holder-l7", 6, 0.05),
+        ("starting just after expiry, inside the reap grace", "holder-l8", 7, 0.05),
+        ("starting just after expiry + the grace", "holder-l7", 6, 5.05),
     ):
         n_claims, n_beats, final, won = boundary(holder, n, offset)
         reaped = final["reaped_at"]
@@ -748,6 +847,13 @@ def main() -> None:
             f"boundary {label}: at most one claim ({n_claims} claims, {n_beats} beats)",
             n_claims <= 1 and (n_claims == 1) == (reaped is not None),
         )
+        if 0 < offset < 5:
+            check(
+                f"boundary {label}: F1 -- neither wins: beats are expired, the claim waits for "
+                f"the grace ({n_claims} claims, {n_beats} beats)",
+                reaped is None and n_claims == 0 and n_beats == 0,
+            )
+            continue
         check(
             f"boundary {label}: never both -- "
             + (
