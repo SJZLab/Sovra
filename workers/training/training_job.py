@@ -1,0 +1,373 @@
+"""`training-job run`: one compiled job run under its device lease (FTF-R003-P4; FINE_TUNING_FACTORY
+_RELEASE_1.md Sections 16, 17, 19, 70, 78.1).
+
+The training worker's entry point for a job that is already compiled (`compile_axolotl_inputs`
+wrote `<job>/axolotl/` and its manifest `compiled.json`, whose digest the caller recorded). It is
+the command FTF-0801's activity will invoke. In this order, every refusal BLOCKED with a stable
+code and nothing launched:
+
+  1. what needs no lease: `load_compiled_inputs` against `--inputs-sha256` (`inputs_missing` /
+     `inputs_tampered`; the wall-clock budget is the one recorded at compile time, never a flag);
+     the organization and project the compile recorded, when it recorded them, must be the
+     request's (`inputs_not_this_project`); `--device cpu` only for a job compiled for one --
+     fp32 LoRA, else `cpu_proof_not_eligible` (the base-model size cap stays with the stage that
+     compiles a `cpu_proof` job, `run_training_job`);
+  2. the lease, read only: the job identity key is resolved by reference through the secret
+     manager (FTF-0202, never a plain value) and the heartbeat store opened as the app role; the
+     lease must be this organization's (row-level security), `local_nvidia`, ACTIVE and held by
+     `holder_ref`. The lease is the job's authority and fence -- holder, fencing epoch,
+     heartbeat -- so every run needs it, `--device cpu` included;
+  3. `cuda`: the latest unexpired SUPPORTED FTF-0705 hardware profile this worker recorded for
+     the organization must qualify the leased device (`profile_missing`); its GPU is the leased
+     one only;
+  4. what is published: a publication of another config, or one with no intact checkpoint left
+     to resume from, is refused (`resume_incompatible`);
+  5. the first beat (`starting`), a real beat of the run about to start: it binds the lease to
+     this project, job and worker (FTF-0802's first-beat rule) or is refused. An unknown lease and
+     one of another organization, provider, holder, project or job all answer exactly
+     `lease_not_found`;
+  6. a complete publication is not run again (`ALREADY_PUBLISHED`, exit 0: the caller may
+     retry); one whose later files are gone resumes from its latest intact published checkpoint
+     (`resume_axolotl_run`); none runs the job (`supervise_axolotl_run`), inside
+     `worker_heartbeat.beating`: every supervised child beats on the interval and a lost lease
+     kills it (`lease_lost`).
+
+Every refusal is BLOCKED with nothing launched. A refusal before step 5 sends no beat: the lease is
+left exactly as it was. After step 5 the command sends no further beat once it returns (a complete
+publication, a finished or failed run), so the lease stops beating and expires by FTF-0802's rules,
+where `reap-expired` takes it through verified termination.
+
+It acquires, releases and reserves nothing: the caller owns the lease's life. Disclosed remainder
+(FTF-0801): the signed job-spec receive, admission, the prepare and compile that produce the job
+directory (`run_training_job`, not yet called from production), the Temporal activity that invokes
+this command, retries and cancellation, the training-run state transitions; and a project column on
+the lease itself -- until then the project binding is the heartbeat row's, made by the first beat.
+The BYOC Job that would invoke this command is FTF-0804 / FTF-0801.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final, Protocol
+
+from workers.training import worker_heartbeat as wh
+from workers.training.adapters.axolotl_adapter.config_compiler import (
+    AxolotlConfigError,
+    load_compiled_inputs,
+)
+from workers.training.adapters.axolotl_adapter.supervisor import (
+    AxolotlRunError,
+    EngineRunReceipt,
+    QualifiedGpu,
+    published_state,
+    resume_axolotl_run,
+    supervise_axolotl_run,
+)
+from workers.training.nvidia_environment_validation import SupportedNvidiaProfile
+
+__all__ = [
+    "DEVICES",
+    "LEASE_PROVIDER",
+    "HardwareProfiles",
+    "JobOutcome",
+    "JobRequest",
+    "LeaseFactsPort",
+    "run_compiled_job",
+]
+
+LEASE_PROVIDER: Final = "local_nvidia"
+DEVICES: Final = ("cpu", "cuda")
+ACTIVE: Final = "active"
+# A heartbeat refusal that means "not this caller's lease": it answers like an unknown lease.
+_NOT_FOUND: Final = frozenset({"lease_not_found", "worker_mismatch"})
+
+
+@dataclass(frozen=True)
+class JobRequest:
+    organization_id: uuid.UUID
+    project_id: str
+    job_id: str
+    lease_id: str
+    holder_ref: str
+    worker_id: str
+    job_directory: Path
+    inputs_sha256: str
+    device: str
+
+
+@dataclass(frozen=True)
+class JobOutcome:
+    """What the command prints: `COMPLETED` (exit 0), `ALREADY_PUBLISHED` (exit 0, nothing run),
+    `BLOCKED` (exit 3, nothing launched) or `FAILED` (exit 3, the run failed or lost its lease)."""
+
+    status: str
+    code: str | None = None
+    reason: str | None = None
+    receipt: Mapping[str, Any] | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status in ("COMPLETED", "ALREADY_PUBLISHED")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {k: v for k, v in asdict(self).items() if v is not None}
+
+
+class LeaseFactsPort(Protocol):
+    """The heartbeat store's view of a lease (`SqlHeartbeatStore`): `lease`, plus the `beat`
+    and `settings` a `Heartbeater` needs."""
+
+    settings: Any
+
+    def lease(self, lease_id: uuid.UUID) -> Any: ...
+
+    def beat(self, token: str) -> Any: ...
+
+
+class HardwareProfiles(Protocol):
+    def leased_gpu(self, worker_id: str, device_uuid: str) -> QualifiedGpu | None: ...
+
+
+def _blocked(code: str, reason: str | None = None) -> JobOutcome:
+    return JobOutcome(status="BLOCKED", code=code, reason=reason)
+
+
+def _receipt(receipt: EngineRunReceipt) -> dict[str, Any]:
+    return {
+        "status": receipt.status,
+        "training_config_sha256": receipt.training_config_sha256,
+        "config_sha256": receipt.config_sha256,
+        "device": receipt.device,
+        "gpu_indices": list(receipt.gpu_indices),
+        "global_step": receipt.global_step,
+        "final_loss": receipt.final_loss,
+        "artifact_manifest_sha256": receipt.artifact.manifest_sha256,
+        "publication_sha256": receipt.publication_sha256,
+        "publication_generation": receipt.publication_generation,
+        "resumed_from_step": receipt.resumed_from_step,
+    }
+
+
+def _cpu_eligible(config: Mapping[str, Any]) -> bool:
+    return (
+        config.get("adapter") == "lora"
+        and config.get("load_in_4bit", False) is False
+        and config.get("bf16") is False
+        and config.get("fp16") is False
+    )
+
+
+def _lease_facts(request: JobRequest, store: LeaseFactsPort) -> Any:
+    """The stored lease, read only (no beat): this caller's ACTIVE local_nvidia lease at its
+    holder, or a refusal. Anything not this caller's reads `lease_not_found`."""
+    try:
+        facts = store.lease(uuid.UUID(request.lease_id))
+    except wh.HeartbeatRefused as refused:
+        return _blocked("lease_not_found" if refused.code in _NOT_FOUND else refused.code)
+    if (facts.provider, facts.resource_id, facts.holder_ref) != (
+        LEASE_PROVIDER,
+        None,
+        request.holder_ref,
+    ):
+        return _blocked("lease_not_found")
+    if facts.state != ACTIVE:
+        return _blocked("lease_not_active")
+    return facts
+
+
+def _first_beat(
+    request: JobRequest, store: LeaseFactsPort, server_key: bytes, facts: Any
+) -> wh.Heartbeater | JobOutcome:
+    """The run's first real beat (`starting`), sent only once every read-only check passed and
+    the run is about to start: it binds the lease to this project, job and worker (FTF-0802's
+    first-beat rule) or is refused. After it nothing is refused before the run starts; a run that
+    ends (or a complete publication) sends no further beat, so the lease goes stale by FTF-0802's
+    expiry and the reaper (`reap-expired`) takes it."""
+    from packages.component_contracts.lease_heartbeat import derive_lease_key
+
+    binding = wh.LeaseBinding(
+        organization_id=str(request.organization_id),
+        project_id=request.project_id,
+        job_id=request.job_id,
+        lease_id=request.lease_id,
+        provider=LEASE_PROVIDER,
+        holder_ref=facts.holder_ref,
+        fencing_epoch=facts.fencing_epoch,
+        worker_id=request.worker_id,
+    )
+    key = derive_lease_key(
+        server_key, request.organization_id, uuid.UUID(request.lease_id), facts.fencing_epoch
+    )
+    try:
+        beater = wh.Heartbeater(
+            binding,
+            key,
+            store,
+            interval_seconds=store.settings.interval_seconds,
+            expiry_seconds=store.settings.expiry_seconds,
+        )
+        first = beater.beat("starting")
+    except wh.LeaseLost as lost:
+        return _blocked("lease_not_found" if lost.code in _NOT_FOUND else lost.code)
+    except ValueError:
+        return _blocked("invalid_heartbeat_settings")
+    if first.status != "ACCEPTED":
+        return _blocked("heartbeat_unconfirmed", getattr(first, "code", None))
+    return beater
+
+
+def run_compiled_job(
+    request: JobRequest,
+    *,
+    server_key: bytes | None,
+    store: LeaseFactsPort | None,
+    leased_device_uuid: Callable[[], str | None],
+    profiles: Callable[[], HardwareProfiles | None],
+    interpreter: str,
+) -> JobOutcome:
+    """Runs one compiled job under its lease; see the module docstring. Every refusal that needs
+    no lease (the device, the inputs and their owner, CPU eligibility) comes first, then the
+    read-only lease and profile checks and the publication; the first beat is the last step
+    before the run."""
+    if request.device not in DEVICES:
+        return _blocked("device_invalid")
+    try:
+        job = load_compiled_inputs(request.job_directory, request.inputs_sha256)
+    except AxolotlConfigError as refused:
+        return _blocked(refused.code, refused.reason)
+    compiled = job.inputs
+    recorded = (
+        (job.organization_id, str(request.organization_id)),
+        (job.project_id, request.project_id),
+    )
+    if any(owner is not None and owner != claimed for owner, claimed in recorded):
+        # The compile recorded whom the inputs are for (P5's `prepare` always does): a run claimed
+        # for another organization or project never starts.
+        return _blocked("inputs_not_this_project", "compiled_for_another_organization_or_project")
+    if request.device == "cpu" and not _cpu_eligible(compiled.config):
+        # `cpu` is a real CPU run of a job compiled for one (fp32 LoRA), never a GPU job's stand-in.
+        return _blocked("cpu_proof_not_eligible", "cpu_runs_fp32_lora_only")
+    if server_key is None:
+        return _blocked("key_not_configured")
+    if store is None:
+        return _blocked("heartbeat_store_not_configured")
+    facts = _lease_facts(request, store)
+    if isinstance(facts, JobOutcome):
+        return facts
+    gpus: tuple[QualifiedGpu, ...] = ()
+    if request.device == "cuda":
+        device_uuid = leased_device_uuid()
+        reader = profiles()
+        gpu = (
+            None
+            if device_uuid is None or reader is None
+            else reader.leased_gpu(request.worker_id, device_uuid)
+        )
+        if gpu is None:
+            return _blocked("profile_missing")
+        gpus = (gpu,)
+    try:
+        state = published_state(request.job_directory, compiled.training_config_sha256)
+    except AxolotlRunError as refused:
+        return _blocked(refused.code, refused.reason)
+    beater = _first_beat(request, store, server_key, facts)
+    if isinstance(beater, JobOutcome):
+        return beater
+    if state is not None and state.complete:
+        return JobOutcome(
+            status="ALREADY_PUBLISHED",
+            code="publication_complete",
+            receipt={"publication_generation": state.generation},
+        )
+    try:
+        with wh.beating(beater):
+            if state is None:
+                receipt = supervise_axolotl_run(
+                    compiled,
+                    job_directory=request.job_directory,
+                    device=request.device,
+                    gpus=gpus,
+                    wall_clock_seconds=job.max_wall_clock_seconds,
+                    interpreter=interpreter,
+                )
+            else:
+                assert state.resume_step is not None
+                receipt = resume_axolotl_run(
+                    compiled,
+                    job_directory=request.job_directory,
+                    step=state.resume_step,
+                    device=request.device,
+                    gpus=gpus,
+                    wall_clock_seconds=job.max_wall_clock_seconds,
+                    interpreter=interpreter,
+                )
+    except (AxolotlRunError, AxolotlConfigError) as failed:
+        status = "BLOCKED" if failed.state == "blocked" else "FAILED"
+        return JobOutcome(status=status, code=failed.code, reason=failed.reason)
+    return JobOutcome(status="COMPLETED", receipt=_receipt(receipt))
+
+
+# -- the stored FTF-0705 hardware profile (app role, row-level security) -----------------------
+
+
+class SqlHardwareProfiles:
+    """The latest unexpired `worker_hardware_profiles` row this worker recorded for the
+    organization, read in its tenant-scoped session; the leased device must be one it qualified."""
+
+    def __init__(
+        self,
+        session_factory: Callable[[], Any],
+        organization_id: uuid.UUID,
+        *,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._factory = session_factory
+        self._org = organization_id
+        self._now = now
+
+    def leased_gpu(self, worker_id: str, device_uuid: str) -> QualifiedGpu | None:
+        from sqlalchemy import select
+
+        from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
+        from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+        from app.training.auto_inputs_store import WorkerHardwareProfileRow
+        from workers.training.auto_input_derivation import hardware_profile_from_dict
+
+        statement = (
+            select(WorkerHardwareProfileRow)
+            .where(
+                WorkerHardwareProfileRow.organization_id == self._org,
+                WorkerHardwareProfileRow.worker_id == worker_id,
+            )
+            .order_by(
+                WorkerHardwareProfileRow.recorded_at.desc(), WorkerHardwareProfileRow.id.desc()
+            )
+            .limit(1)
+        )
+        with tenant_scoped_session_for(
+            self._factory, TenantContext(organization_id=self._org)
+        ) as session:
+            row = execute_tenant_scoped(session, self._org, statement).scalars().first()
+            if row is None:
+                return None
+            expires = row.expires_at
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=UTC)
+            if expires <= self._now() or row.status != "SUPPORTED":
+                return None
+            try:
+                profile = hardware_profile_from_dict(row.profile_json)
+            except (KeyError, TypeError, ValueError):
+                return None
+        if not isinstance(profile, SupportedNvidiaProfile):
+            return None
+        for gpu in profile.gpus:
+            if gpu.uuid == device_uuid and gpu.index in profile.qualified_device_indices:
+                return QualifiedGpu(
+                    index=gpu.index, name=gpu.name, memory_total_bytes=gpu.memory_total_bytes
+                )
+        return None

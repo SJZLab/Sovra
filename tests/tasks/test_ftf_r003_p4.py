@@ -1,0 +1,810 @@
+#!/usr/bin/env python3
+# ci-extra: axolotl
+"""FTF-R003-P4: `python -m workers.training training-job run` -- one compiled job run under its
+device lease, through the worker's real entry point (`workers.training.__main__.main`).
+
+Proven here (CPU stand-in trainer; the real Axolotl CPU run through the same command is
+tests/integration/test_ftf_r003_p4_real_run.py, the real lease and heartbeat store
+tests/integration/test_ftf_r003_p4_lease.py):
+
+  - inputs: the compile writes `axolotl/compiled.json`; `load_compiled_inputs` rebuilds the job only
+    when the manifest hashes to the recorded `--inputs-sha256` and every file it names is
+    unchanged; a missing, changed or extra file, a rewritten manifest, a renamed job directory,
+    a symlink and a relative path are refused before anything runs;
+  - the lease: every refusal is BLOCKED with nothing launched; an unknown lease and one of another
+    provider, holder, organization or project answer exactly alike (`lease_not_found`); a lease
+    not ACTIVE, an unresolved key, no store and an unconfirmed first beat are refused; the beats
+    are real signed beats bound to the request's organization, project, job, worker and the
+    lease's fencing epoch, sent while the trainer runs;
+  - the device: `cuda` without the worker's stored qualified profile for the leased device is
+    `profile_missing`;
+  - the run: COMPLETED with its receipt; a second run on a complete publication does nothing
+    (`ALREADY_PUBLISHED`); with the later published files gone it resumes from the latest intact
+    published checkpoint (generation 2); with none intact it is refused; a lease lost while the
+    trainer runs ends it FAILED `lease_lost` with nothing published.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import logging
+import os
+import shutil
+import sys
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location(
+    "ftf_r003_p3_task", ROOT / "tests" / "tasks" / "test_ftf_r003_p3.py"
+)
+assert _spec is not None and _spec.loader is not None
+t3: Any = importlib.util.module_from_spec(_spec)
+sys.modules["ftf_r003_p3_task"] = t3
+_spec.loader.exec_module(t3)  # helpers only; its suites do not run
+t2 = t3.t2
+
+from packages.component_contracts.lease_heartbeat import verify_heartbeat  # noqa: E402
+from workers.training import __main__ as cli  # noqa: E402
+from workers.training import training_job as tj  # noqa: E402
+from workers.training import worker_heartbeat as wh  # noqa: E402
+from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
+from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
+
+CID = "FTF-R003-P4"
+FAILURES: list[str] = []
+KEY = b"k" * 48
+ORG = "aaaaaaaa-1111-4111-8111-111111111111"
+PROJECT = "22222222-2222-4222-8222-222222222222"
+JOB = "33333333-3333-4333-8333-333333333333"
+LEASE = "44444444-4444-4444-8444-444444444444"
+OTHER_PROJECT = "55555555-5555-4555-8555-555555555555"
+HOLDER = "holder-1"
+WORKER = "worker-1"
+
+
+def check(description: str, condition: bool) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            print(FAILURES[-1])
+            sys.exit(1)
+
+
+def expect(label: str, action: Callable[[], object], code: str, reason: str | None = None) -> None:
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001
+        got = getattr(exc, "code", type(exc).__name__)
+        check(f"{label}: {code} (got {got})", got == code)
+        if reason is not None:
+            said = getattr(exc, "reason", None)
+            check(f"{label}: reason {reason} (got {said})", said == reason)
+        return
+    check(f"{label}: {code} (got no refusal)", False)
+
+
+# -- the heartbeat store: the real signature check, the real binding rule -----------------------
+
+
+class Store:
+    """The heartbeat store as the command sees it (`SqlHeartbeatStore`'s `lease` / `beat` /
+    `settings`). Every token is verified with the server's own `verify_heartbeat`; like the real
+    store, the first accepted beat binds the lease to its project, job and worker and a later
+    beat for another is `worker_mismatch`; `fail_after` beats it answers `lease_not_active`."""
+
+    def __init__(
+        self,
+        *,
+        facts: Any = None,
+        bound: tuple[str, str, str] | None = None,
+        refuse: str | None = None,
+        fail_after: int | None = None,
+    ) -> None:
+        self.facts = facts or SimpleNamespace(
+            provider="local_nvidia",
+            resource_id=None,
+            holder_ref=HOLDER,
+            fencing_epoch=7,
+            state="active",
+        )
+        self.settings = SimpleNamespace(interval_seconds=1, expiry_seconds=3)
+        self.bound = bound
+        self.refuse = refuse
+        self.fail_after = fail_after
+        self.beats: list[Any] = []
+        self.asked: list[uuid.UUID] = []
+
+    def lease(self, lease_id: uuid.UUID) -> Any:
+        self.asked.append(lease_id)
+        if isinstance(self.facts, BaseException):
+            raise self.facts
+        return self.facts
+
+    def beat(self, token: str) -> Any:
+        message = verify_heartbeat(token, KEY)
+        if self.refuse is not None:
+            raise wh.HeartbeatRefused(self.refuse)
+        if self.fail_after is not None and len(self.beats) >= self.fail_after:
+            raise wh.HeartbeatRefused("lease_not_active")
+        binding = (str(message.project_id), str(message.job_id), message.worker_id)
+        if self.bound is None:
+            self.bound = binding
+        elif self.bound != binding:
+            raise wh.HeartbeatRefused("worker_mismatch")
+        self.beats.append(message)
+        return "accepted"
+
+
+class Profiles:
+    def __init__(self, gpu: Any = None) -> None:
+        self.gpu = gpu
+        self.asked: list[tuple[str, str]] = []
+
+    def leased_gpu(self, worker_id: str, device_uuid: str) -> Any:
+        self.asked.append((worker_id, device_uuid))
+        return self.gpu
+
+
+def run_command(
+    job: Path,
+    digest: str,
+    *,
+    store: Any = None,
+    key: Any = KEY,
+    interpreter: str = "",
+    device: str = "cpu",
+    profiles: Any = None,
+    device_uuid: str | None = "GPU-leased",
+    **over: str,
+) -> tuple[int, dict[str, Any]]:
+    flags = {
+        "--job-directory": str(job),
+        "--inputs-sha256": digest,
+        "--organization-id": ORG,
+        "--project-id": PROJECT,
+        "--job-id": JOB,
+        "--lease-id": LEASE,
+        "--holder-ref": HOLDER,
+        "--worker-id": WORKER,
+        "--device": device,
+    }
+    flags.update({f"--{k.replace('_', '-')}": v for k, v in over.items()})
+    argv = ["training-job", "run"] + [x for pair in flags.items() for x in pair]
+    lease_rows = SimpleNamespace(get=lambda _id: SimpleNamespace(device_uuid=device_uuid))
+    patches: dict[str, Any] = {
+        "BYOC_IDENTITY_KEY": lambda environ: key,
+        "HEARTBEAT_STORE": lambda environ, org, server_key: store,
+        "LEASE_STORE": lambda environ, org: lease_rows,
+        "HARDWARE_PROFILES": lambda environ, org: profiles,
+        "TRAINING_INTERPRETER": lambda: interpreter,
+    }
+    saved = {name: getattr(cli, name) for name in patches}
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        for name, value in patches.items():
+            setattr(cli, name, value)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv, env={})
+    finally:
+        for name, value in saved.items():
+            setattr(cli, name, value)
+    text = out.getvalue().strip()
+    return code, (json.loads(text) if text else {"stderr": err.getvalue()})
+
+
+def launches(record: Path) -> list[str]:
+    path = record / "launches"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def compiled() -> tuple[Any, Path, str]:
+    _case, comp, job = t2.compiled_job()
+    return comp, job, cc.inputs_sha256(comp)
+
+
+# -- inputs -------------------------------------------------------------------------------------
+
+
+def inputs_suite() -> None:
+    comp, job, digest = compiled()
+    manifest = job / "axolotl" / "compiled.json"
+    check("the compile writes its manifest", manifest.is_file())
+    check(
+        "inputs_sha256 is the manifest's sha256",
+        digest == hashlib.sha256(manifest.read_bytes()).hexdigest(),
+    )
+    job_read = cc.load_compiled_inputs(job, digest)
+    loaded, seconds = job_read.inputs, job_read.max_wall_clock_seconds
+    check(
+        "a compile that was not told its owner records none",
+        (job_read.organization_id, job_read.project_id) == (None, None),
+    )
+    check(
+        "the loaded job is the compiled one",
+        (loaded.config_path, loaded.config_sha256, loaded.training_config_sha256)
+        == (comp.config_path, comp.config_sha256, comp.training_config_sha256)
+        and loaded.datasets == comp.datasets
+        and dict(loaded.config) == dict(comp.config)
+        and dict(loaded.effective_hyperparameters) == dict(comp.effective_hyperparameters)
+        and dict(loaded.dependency_tuple) == dict(comp.dependency_tuple),
+    )
+    budget = json.loads(manifest.read_text())["max_wall_clock_seconds"]
+    check("the budget is the compiled one", seconds == budget and seconds > 0)
+    resume = job / "axolotl" / "resume-4.yml"
+    resume.write_text("{}\n")
+    check(
+        "a resume config written later belongs",
+        cc.load_compiled_inputs(job, digest).inputs.config_sha256 == comp.config_sha256,
+    )
+    resume.unlink()
+
+    expect(
+        "another digest",
+        lambda: cc.load_compiled_inputs(job, "0" * 64),
+        "inputs_tampered",
+        "manifest_differs_from_recorded_digest",
+    )
+    expect(
+        "the digest in upper case",
+        lambda: cc.load_compiled_inputs(job, digest.upper()),
+        "inputs_tampered",
+    )
+    expect(
+        "a relative job directory",
+        lambda: cc.load_compiled_inputs(Path(os.path.relpath(job)), digest),
+        "inputs_missing",
+    )
+
+    def edited(edit: Callable[[Path], object], code: str, reason: str, label: str) -> None:
+        _c, j, d = compiled()
+        edit(j)
+        expect(label, lambda: cc.load_compiled_inputs(j, d), code, reason)
+
+    edited(
+        lambda j: (j / "axolotl" / "compiled.json").unlink(),
+        "inputs_missing",
+        "compiled_inputs_not_found",
+        "manifest missing",
+    )
+    edited(
+        lambda j: shutil.rmtree(j / "axolotl"),
+        "inputs_missing",
+        "compiled_inputs_not_found",
+        "compile directory missing",
+    )
+    edited(
+        lambda j: (j / "axolotl" / "train.jsonl").write_text("[]\n"),
+        "inputs_tampered",
+        "compiled_file_changed",
+        "a dataset file changed",
+    )
+    edited(
+        lambda j: (j / "axolotl" / "config.yml").write_text("{}\n"),
+        "inputs_tampered",
+        "compiled_file_changed",
+        "the config changed",
+    )
+    edited(
+        lambda j: (j / "axolotl" / "validation.jsonl").unlink(),
+        "inputs_missing",
+        "compiled_file_missing",
+        "a dataset file missing",
+    )
+    edited(
+        lambda j: (j / "axolotl" / "extra.jsonl").write_text("{}\n"),
+        "inputs_tampered",
+        "file_the_compile_never_wrote",
+        "a file the compile never wrote",
+    )
+    edited(
+        lambda j: (j / "axolotl" / "resume-04.yml").write_text("{}\n"),
+        "inputs_tampered",
+        "file_the_compile_never_wrote",
+        "a resume config name the supervisor never writes",
+    )
+
+    def swap_config(j: Path) -> None:
+        config = j / "axolotl" / "config.yml"
+        moved = j / "config-target.yml"
+        config.rename(moved)
+        config.symlink_to(moved)
+
+    edited(swap_config, "inputs_missing", "compiled_file_missing", "the config is a symlink")
+
+    # The manifest and a file rewritten together: consistent with each other, not with the digest.
+    _c, j, d = compiled()
+    train = j / "axolotl" / "train.jsonl"
+    train.write_text(train.read_text().splitlines()[0] + "\n")
+    document = json.loads((j / "axolotl" / "compiled.json").read_text())
+    document["datasets"][0]["sha256"] = hashlib.sha256(train.read_bytes()).hexdigest()
+    (j / "axolotl" / "compiled.json").write_text(json.dumps(document))
+    expect(
+        "the manifest rewritten with the file",
+        lambda: cc.load_compiled_inputs(j, d),
+        "inputs_tampered",
+        "manifest_differs_from_recorded_digest",
+    )
+    # The same compiled files under another job's directory name.
+    _c, j, d = compiled()
+    moved = j.parent / ("f" * 64)
+    shutil.copytree(j, moved, symlinks=True)
+    expect(
+        "the compiled job under another config's directory",
+        lambda: cc.load_compiled_inputs(moved, d),
+        "inputs_tampered",
+        "job_directory_is_not_this_config",
+    )
+    # Manifest values of the wrong type or shape never rebuild a job.
+    for label, change in (
+        ("a non-float budget", lambda m: m.__setitem__("max_wall_clock_seconds", 900)),
+        ("a zero budget", lambda m: m.__setitem__("max_wall_clock_seconds", 0.0)),
+        ("another format", lambda m: m.__setitem__("format", 2)),
+        ("another config file", lambda m: m["config"].__setitem__("file", "other.yml")),
+        ("datasets reordered", lambda m: m["datasets"].reverse()),
+        ("an upper-case organization id", lambda m: m.__setitem__("organization_id", ORG.upper())),
+        ("a project id that is not a UUID", lambda m: m.__setitem__("project_id", "p")),
+        ("no datasets key", lambda m: m.pop("datasets")),
+    ):
+        _c, j, _d = compiled()
+        path = j / "axolotl" / "compiled.json"
+        document = json.loads(path.read_text())
+        change(document)
+        path.write_text(json.dumps(document))
+        expect(
+            f"manifest with {label} (digest recorded for it)",
+            functools_partial(cc.load_compiled_inputs, j, t2.sha(path)),
+            "inputs_tampered",
+            "manifest_unreadable",
+        )
+
+
+def functools_partial(fn: Callable[..., object], *args: object) -> Callable[[], object]:
+    return lambda: fn(*args)
+
+
+# -- the lease ----------------------------------------------------------------------------------
+
+
+def lease_suite() -> None:
+    record = t3.scratch("rec")
+    comp, job, digest = compiled()
+    source = t2.synthetic_output(t3.scratch("syn") / "output")
+    interp = t3.trainer(source, job / "output", record)
+
+    def refused(label: str, code: str, **kwargs: Any) -> dict[str, Any]:
+        exit_code, result = run_command(job, digest, interpreter=interp, **kwargs)
+        check(
+            f"{label}: BLOCKED {code} (got {result})",
+            exit_code == cli.EXIT_BLOCKED
+            and result.get("status") == "BLOCKED"
+            and result.get("code") == code,
+        )
+        check(f"{label}: nothing launched", launches(record) == [])
+        check(
+            f"{label}: nothing written in the job",
+            not (job / "output").exists() and not (job / "publication.json").exists(),
+        )
+        return result
+
+    def facts(**change: Any) -> Any:
+        base = {
+            "provider": "local_nvidia",
+            "resource_id": None,
+            "holder_ref": HOLDER,
+            "fencing_epoch": 7,
+            "state": "active",
+        }
+        base.update(change)
+        return SimpleNamespace(**base)
+
+    not_found = [
+        refused(
+            "an unknown lease (or another organization's: row-level security)",
+            "lease_not_found",
+            store=Store(facts=wh.HeartbeatRefused("lease_not_found")),
+        ),
+        refused(
+            "another provider's lease",
+            "lease_not_found",
+            store=Store(facts=facts(provider="byoc_kubernetes")),
+        ),
+        refused(
+            "a lease with a resource (a BYOC Job)",
+            "lease_not_found",
+            store=Store(facts=facts(resource_id="job-1")),
+        ),
+        refused(
+            "another holder's lease", "lease_not_found", store=Store(facts=facts(holder_ref="h2"))
+        ),
+        refused(
+            "a lease bound to another project by its heartbeat",
+            "lease_not_found",
+            store=Store(bound=(OTHER_PROJECT, JOB, WORKER)),
+        ),
+        refused(
+            "a lease bound to another job",
+            "lease_not_found",
+            store=Store(bound=(PROJECT, OTHER_PROJECT, WORKER)),
+        ),
+        refused(
+            "a lease the store refuses as another tenant's beat (signed for another organization)",
+            "lease_not_found",
+            store=Store(refuse="lease_not_found"),
+        ),
+    ]
+    check(
+        "every lease that is not this caller's answers exactly alike",
+        all(r == not_found[0] for r in not_found)
+        and not_found[0]
+        == {
+            "code": "lease_not_found",
+            "status": "BLOCKED",
+        },
+    )
+    quiet = Store(facts=facts(provider="byoc_kubernetes"))
+    run_command(job, digest, store=quiet, interpreter=interp)
+    check("no beat is sent for a lease that is not this caller's", quiet.beats == [])
+    refused("a released lease", "lease_not_active", store=Store(facts=facts(state="released")))
+    refused("an expired lease", "lease_expired", store=Store(refuse="lease_expired"))
+    refused("a stale fencing epoch", "stale_epoch", store=Store(refuse="stale_epoch"))
+    refused("the first beat not confirmed", "heartbeat_unconfirmed", store=Store(refuse="busy"))
+    refused("no identity key (unresolved reference)", "key_not_configured", key=None)
+    refused("no heartbeat store (no database)", "heartbeat_store_not_configured", store=None)
+    # cuda: the worker's stored qualified profile for the leased device, or nothing runs.
+    nothing = Profiles()
+    refused("cuda with no stored profile", "profile_missing", store=Store(), device="cuda")
+    refused(
+        "cuda with a profile that does not qualify the leased device",
+        "profile_missing",
+        store=Store(),
+        device="cuda",
+        profiles=nothing,
+    )
+    check(
+        "the profile is asked for this worker and the leased device",
+        nothing.asked == [(WORKER, "GPU-leased")],
+    )
+    refused(
+        "cuda with no leased device",
+        "profile_missing",
+        store=Store(),
+        device="cuda",
+        profiles=Profiles(gpu="gpu"),
+        device_uuid=None,
+    )
+    # `cpu` runs only a job compiled for one: never a GPU job's stand-in.
+    for label, change in (
+        ("bf16", {"bf16": True}),
+        ("fp16", {"fp16": True}),
+        ("qlora", {"adapter": "qlora", "load_in_4bit": True}),
+        ("4-bit lora", {"load_in_4bit": True}),
+    ):
+        _c, j, _d = compiled()
+        config = j / "axolotl" / "config.yml"
+        document = {**json.loads(config.read_text()), **change}
+        config.write_text(json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n")
+        manifest = j / "axolotl" / "compiled.json"
+        recorded = json.loads(manifest.read_text())
+        recorded["config"]["sha256"] = t2.sha(config)
+        manifest.write_text(json.dumps(recorded))
+        exit_code, result = run_command(j, t2.sha(manifest), store=Store(), interpreter=interp)
+        check(
+            f"a {label} job with --device cpu: BLOCKED cpu_proof_not_eligible (got {result})",
+            exit_code == cli.EXIT_BLOCKED and result.get("code") == "cpu_proof_not_eligible",
+        )
+        check(f"a {label} job with --device cpu: nothing launched", launches(record) == [])
+    check("the compiled fp32 LoRA job is cpu-eligible", tj._cpu_eligible(comp.config))
+    # The inputs are checked after the lease: a tampered job never runs, even under a good lease.
+    untouched = Store()
+    refused("a wrong inputs digest", "inputs_tampered", store=untouched, inputs_sha256="0" * 64)
+    check(
+        "refused before the lease is read or beaten: the lease is left exactly as it was",
+        untouched.asked == [] and untouched.beats == [] and untouched.bound is None,
+    )
+    for label, kwargs in (
+        ("an unknown lease", {"facts": wh.HeartbeatRefused("lease_not_found")}),
+        ("another holder's lease", {"facts": facts(holder_ref="h2")}),
+        ("a released lease", {"facts": facts(state="released")}),
+    ):
+        read_only = Store(**kwargs)
+        run_command(job, digest, store=read_only, interpreter=interp)
+        check(f"{label}: read only, no beat sent", bool(read_only.asked) and read_only.beats == [])
+    no_profile = Store()
+    run_command(job, digest, store=no_profile, interpreter=interp, device="cuda")
+    check("cuda with no profile: no beat sent", no_profile.beats == [])
+    for label, argv in (
+        ("an organization id that is not a canonical UUID", {"organization_id": ORG.upper()}),
+        ("a project id that is not a UUID", {"project_id": "p"}),
+        ("a relative job directory", {"job_directory": "relative/job"}),
+    ):
+        exit_code, _r = run_command(job, digest, store=Store(), interpreter=interp, **argv)
+        check(f"{label}: usage error", exit_code == cli.EXIT_USAGE)
+        check(f"{label}: nothing launched", launches(record) == [])
+
+
+# -- running, idempotence, resume, a lost lease ------------------------------------------------
+
+
+def run_suite() -> None:
+    record = t3.scratch("rec")
+    _c, job, digest = compiled()
+    out = job / "output"
+    first = t2.synthetic_output(t3.scratch("syn") / "output", steps=(4, 8))
+    slow = t3.trainer(first, out, record)
+    store = Store()
+    exit_code, result = run_command(job, digest, store=store, interpreter=slow)
+    receipt = result.get("receipt", {})
+    check(
+        f"a cpu run under its lease: COMPLETED (got {result})",
+        exit_code == cli.EXIT_SUPPORTED
+        and result.get("status") == "COMPLETED"
+        and receipt.get("device") == "cpu"
+        and receipt.get("global_step") == 8
+        and receipt.get("publication_generation") == 1
+        and receipt.get("resumed_from_step") is None,
+    )
+    publication = job / "publication.json"
+    check(
+        "the receipt names the publication by hash",
+        receipt.get("publication_sha256") == t2.sha(publication),
+    )
+    check("the trainer was launched once", len(launches(record)) == 1)
+    beat = store.beats[0] if store.beats else None
+    check(
+        "the beats are signed for this organization, project, job, lease, holder, epoch and worker",
+        beat is not None
+        and (
+            str(beat.organization_id),
+            str(beat.project_id),
+            str(beat.job_id),
+            str(beat.lease_id),
+            beat.provider,
+            beat.holder_ref,
+            beat.fencing_epoch,
+            beat.worker_id,
+            beat.last_state,
+        )
+        == (ORG, PROJECT, JOB, LEASE, "local_nvidia", HOLDER, 7, WORKER, "starting"),
+    )
+    check(
+        "the first beat is the run's own (`starting`), then `running` while the children run",
+        all(b.last_state == "running" for b in store.beats[1:]),
+    )
+    check(
+        "each beat has a new sequence number",
+        [b.seq for b in store.beats] == sorted({b.seq for b in store.beats}),
+    )
+
+    # Idempotent: a complete publication is not run again.
+    before = t2.sha(publication)
+    exit_code, again = run_command(job, digest, store=store, interpreter=slow)
+    check(
+        f"a second run on a complete publication: ALREADY_PUBLISHED (got {again})",
+        exit_code == cli.EXIT_SUPPORTED
+        and again.get("status") == "ALREADY_PUBLISHED"
+        and again.get("code") == "publication_complete"
+        and again.get("receipt") == {"publication_generation": 1},
+    )
+    check("...nothing launched", len(launches(record)) == 1)
+    check("...the publication is untouched", t2.sha(publication) == before)
+    check(
+        "...one beat proved the lease is this project's, and none after it",
+        store.beats[-1].last_state == "starting",
+    )
+
+    # Killed after checkpoint 4: the later published files are gone; the command resumes.
+    shutil.rmtree(out / "checkpoint-8")
+    for path in out.iterdir():
+        if path.is_file():
+            path.unlink()
+    full = t2.synthetic_output(t3.scratch("syn") / "output", steps=(4, 8))
+    shutil.rmtree(full / "checkpoint-4")
+    shutil.copytree(out / "checkpoint-4", full / "checkpoint-4")
+    exit_code, resumed = run_command(
+        job, digest, store=store, interpreter=t3.trainer(full, out, record)
+    )
+    receipt = resumed.get("receipt", {})
+    check(
+        f"the later published files gone: resumed from step 4 (got {resumed})",
+        exit_code == cli.EXIT_SUPPORTED
+        and resumed.get("status") == "COMPLETED"
+        and receipt.get("resumed_from_step") == 4
+        and receipt.get("global_step") == 8
+        and receipt.get("publication_generation") == 2,
+    )
+    check(
+        "the resume launched the trainer on the resume config",
+        launches(record)[-1].split()
+        == ["-I", "-m", sv.ENTRY_MODULE, str(job / "axolotl" / "resume-4.yml")],
+    )
+    exit_code, third = run_command(job, digest, store=store, interpreter=slow)
+    check(
+        "after the resume the publication is complete again",
+        third.get("status") == "ALREADY_PUBLISHED"
+        and third.get("receipt") == {"publication_generation": 2},
+    )
+
+    # Nothing published left intact: never a silent restart over published work.
+    shutil.rmtree(out)
+    count = len(launches(record))
+    exit_code, gone = run_command(job, digest, store=store, interpreter=slow)
+    check(
+        f"no published checkpoint intact: BLOCKED resume_incompatible (got {gone})",
+        exit_code == cli.EXIT_BLOCKED
+        and gone.get("status") == "BLOCKED"
+        and gone.get("code") == "resume_incompatible",
+    )
+    check("...nothing launched", len(launches(record)) == count)
+
+    # A lease lost while the trainer runs: killed, FAILED lease_lost, nothing published.
+    record = t3.scratch("rec")
+    _c, job, digest = compiled()
+    source = t2.synthetic_output(t3.scratch("syn") / "output")
+    hang = t3.script(
+        f'case "$2" in *preflight_step.py) exec {sys.executable} {t2.PREFLIGHT_STUB} "$3";; esac\n'
+        f'if [ "$2" = "-m" ]; then echo "$@" >> {record}/launches; sleep 30; '
+        f"cp -r {source}/. {job}/output/; exit 0; fi\nexit 0\n"
+    )
+    lost = Store(fail_after=2)
+    exit_code, failed = run_command(job, digest, store=lost, interpreter=hang)
+    check(
+        f"a lease lost while training: FAILED lease_lost (got {failed})",
+        exit_code == cli.EXIT_BLOCKED
+        and failed.get("status") == "FAILED"
+        and failed.get("code") == "lease_lost",
+    )
+    check("...the trainer had been launched", len(launches(record)) == 1)
+    check(
+        "...the lease beat (`running`) while the trainer ran",
+        [b.last_state for b in lost.beats] == ["starting", "running"],
+    )
+    check("...nothing published", not (job / "publication.json").exists())
+
+
+def owned_job(organization_id: str | None, project_id: str | None) -> tuple[Path, str]:
+    from workers.training.training_job_preparation import prepare_training_job
+
+    case = t2.fix.build()
+    prepared = prepare_training_job(
+        case.config,
+        case.artifact,
+        connection=t2.fix.fx.CONNECTION,
+        workspace_root=case.root,
+        mount_datasets=t2.fix.mount,
+        training_conversations=lambda _m: case.train,
+        fetch=case.store.fetch,
+    )
+    comp = cc.compile_axolotl_inputs(
+        case.config,
+        job_directory=prepared.job_directory,
+        base_directory=prepared.base.directory,
+        renderer=prepared.chat_renderer,
+        splits=case.splits(),
+        organization_id=organization_id,
+        project_id=project_id,
+    )
+    return prepared.job_directory, cc.inputs_sha256(comp)
+
+
+def owner_suite() -> None:
+    """The inputs are bound to whom they were compiled for, when the compile knew it."""
+    job, digest = owned_job(ORG, PROJECT)
+    read = cc.load_compiled_inputs(job, digest)
+    check(
+        "the compile records the organization and project it was told",
+        (read.organization_id, read.project_id) == (ORG, PROJECT),
+    )
+    record = t3.scratch("rec")
+    source = t2.synthetic_output(t3.scratch("syn") / "output")
+    interp = t3.trainer(source, job / "output", record)
+    for label, over in (
+        ("another project", {"project_id": OTHER_PROJECT}),
+        ("another organization", {"organization_id": OTHER_PROJECT}),
+    ):
+        untouched = Store()
+        exit_code, result = run_command(job, digest, store=untouched, interpreter=interp, **over)
+        check(
+            f"inputs compiled for this project, run claimed for {label}: BLOCKED "
+            f"inputs_not_this_project (got {result})",
+            exit_code == cli.EXIT_BLOCKED and result.get("code") == "inputs_not_this_project",
+        )
+        check(
+            f"{label}: nothing launched, the lease neither read nor beaten",
+            launches(record) == [] and untouched.asked == [] and untouched.beats == [],
+        )
+    exit_code, result = run_command(job, digest, store=Store(), interpreter=interp)
+    check(
+        f"inputs compiled for this project, run for it: COMPLETED (got {result})",
+        exit_code == cli.EXIT_SUPPORTED and result.get("status") == "COMPLETED",
+    )
+    only_project, digest2 = owned_job(None, PROJECT)
+    exit_code, result = run_command(only_project, digest2, store=Store(), project_id=OTHER_PROJECT)
+    check(
+        "a project recorded alone still binds",
+        result.get("code") == "inputs_not_this_project",
+    )
+    for label, value in (("upper case", ORG.upper()), ("not a UUID", "org")):
+        expect(
+            f"a compile told an owner id that is {label}",
+            lambda v=value: owned_job(v, PROJECT),  # type: ignore[misc]
+            "config_value_invalid",
+            "owner_id_is_not_a_canonical_uuid",
+        )
+
+
+def wiring_suite() -> None:
+    check(
+        "the command's production hooks are the real ones",
+        cli.HARDWARE_PROFILES is cli._sql_hardware_profiles
+        and cli.HEARTBEAT_STORE is cli._sql_heartbeat_store
+        and cli.BYOC_IDENTITY_KEY is cli._resolve_identity_key
+        and cli.TRAINING_INTERPRETER() == sys.executable,
+    )
+    check(
+        "without a database there is no hardware profile reader",
+        cli._sql_hardware_profiles({}, uuid.UUID(ORG)) is None,
+    )
+    check(
+        "the run handler is registered",
+        cli._parser()
+        .parse_args(
+            [
+                "training-job",
+                "run",
+                *sum(
+                    (
+                        [f, "x"]
+                        for f in (
+                            "--job-directory",
+                            "--inputs-sha256",
+                            "--organization-id",
+                            "--project-id",
+                            "--job-id",
+                            "--lease-id",
+                            "--holder-ref",
+                            "--worker-id",
+                        )
+                    ),
+                    [],
+                ),
+                "--device",
+                "cpu",
+            ]
+        )
+        .handler
+        is cli._training_job_run,
+    )
+    check(
+        "JobOutcome ok only for COMPLETED and ALREADY_PUBLISHED",
+        [
+            tj.JobOutcome(status=s).ok
+            for s in ("COMPLETED", "ALREADY_PUBLISHED", "BLOCKED", "FAILED")
+        ]
+        == [True, True, False, False],
+    )
+
+
+def main() -> None:
+    logging.disable(logging.CRITICAL)
+    inputs_suite()
+    lease_suite()
+    run_suite()
+    owner_suite()
+    wiring_suite()
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"{len(FAILURES)} {CID} check(s) failed")
+        sys.exit(1)
+    print(f"{CID} training-job run: all checks passed")
+
+
+if __name__ == "__main__":
+    main()

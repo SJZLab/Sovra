@@ -3592,6 +3592,10 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p3.py
       - name: Prove real CPU training (tensors, gradients, artifact, full-state resume) (FTF-R003-P3)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py
+      - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
+      - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
+        run: uv run --no-sync python3 tests/integration/test_ftf_r003_p4_real_run.py
 
   axolotl-network-denied-training-integration:
     # FTF-R003-P3: the same real supervised Axolotl CPU run with every trainer child inside a
@@ -5970,6 +5974,8 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0802_heartbeat.py
       - name: Prove the FTF-0809-P2 claim of never-beaten leases (migration 0057, both race interleavings, device-lease sweep) against the live database
         run: uv run python3 tests/integration/test_ftf_0809_p2_unbeaten.py
+      - name: Prove training-job run's lease, project binding and hardware profile checks against the live database (FTF-R003-P4)
+        run: uv run python3 tests/integration/test_ftf_r003_p4_lease.py
 
   zero-egress-judge-integration:
     # FTF-0617: real Postgres proof of the zero-egress judge policy's database half --
