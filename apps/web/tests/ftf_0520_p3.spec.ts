@@ -245,7 +245,8 @@ test("L17 a failed export (409 with the row) reads Failed with the reason and ne
 test("L17 refusals before any export row: reason, code and next step; nothing claimed as done", async () => {
   for (const [status, code, next] of [
     [503, "argilla_not_configured", "bind an Argilla workspace"],
-    [403, "role_not_authorized", "Ask an organization admin"],
+    // FTF-UX07 (N1): the shared access text's next step.
+    [403, "role_not_authorized", "Ask an administrator for access."],
     [409, "purpose_not_granted", "Choose a purpose the source connection grants"],
     [400, "target_purpose_refused", "Choose training, validation or candidate development"],
   ] as const) {

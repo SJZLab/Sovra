@@ -561,3 +561,56 @@ test("F2-14 a field the user moved into after pressing submit keeps focus when t
   await act(async () => undefined);
   expect(document.activeElement).toBe(successor);
 });
+
+// FTF-UX07 (certifier N1): every access refusal uses the shared map, in both languages, and is
+// never worded as retryable.
+import { RBAC_CODES, rbacText } from "../components/ui";
+
+test("F2-15 each backend access-refusal code shows the shared recovery text (en and ar), never 'retry'", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const code of RBAC_CODES) {
+      cleanup();
+      replies = defaults();
+      replies["GET quality-report"] = {
+        ok: false,
+        status: code === "not_authenticated" ? 401 : 403,
+        body: { detail: code },
+      };
+      mount({ locale });
+      fireEvent.click(screen.getByRole("button", { name: M0516.loadReport[locale] }));
+      await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+      const text = screen.getByRole("alert").textContent ?? "";
+      expect(text, `${locale} ${code}`).toBe(rbacText(code, locale));
+      expect(text).not.toMatch(/retried|unexpected|does not recognise|لا تتعرّف/);
+    }
+  }
+});
+
+// FTF-UX07 (PR A advisory A2): start() clears the region, so a result identical to the last one is
+// set fresh (and spoken again) rather than left unchanged (which assistive technology ignores).
+import { useRequestAnnouncer } from "../components/ui";
+
+test("F2-16 start() empties the region; the same result is then set again", async () => {
+  let api: ReturnType<typeof useRequestAnnouncer> | null = null;
+  function Probe() {
+    api = useRequestAnnouncer("probe-status");
+    return api.region;
+  }
+  render(createElement(Probe));
+  await waitFor(() => expect(screen.getByTestId("probe-status")).toBeTruthy());
+  const seen: string[] = [];
+  const observer = new MutationObserver(() =>
+    seen.push(screen.getByTestId("probe-status").textContent ?? ""),
+  );
+  observer.observe(screen.getByTestId("probe-status"), {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  });
+  await act(async () => api!.finish("Loaded: 1."));
+  await act(async () => api!.start());
+  expect(screen.getByTestId("probe-status").textContent).toBe("");
+  await act(async () => api!.finish("Loaded: 1."));
+  observer.disconnect();
+  expect(seen.filter((t) => t === "Loaded: 1.").length).toBe(2);
+});

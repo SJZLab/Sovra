@@ -79,8 +79,9 @@ import {
   kindForStatus,
   networkError,
   uiError,
-  useRefocusAfter,
+  useRequestAnnouncer,
   type UiError,
+  accessError,
 } from "../ui";
 import { dirFor, phrase, PHRASES, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -159,6 +160,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
   try {
     const body = await response.json();
     if (body && typeof body.detail === "string") {
+      // FTF-UX07 (N1): an access refusal is the shared text, never the raw code.
+      const access = accessError(body.detail, locale);
+      if (access) return access;
       if (body.detail === "not_found")
         return uiError(phrase("compatNotFoundMessage", locale), kind);
       if (body.detail === "gateway_unavailable") {
@@ -380,10 +384,13 @@ export function CapabilityCompatibilityUI({
 
   const capabilities = result;
 
-  const armFocus = useRefocusAfter(loading);
+  // FTF-UX07: the check button stays focusable while busy (focus is kept on it); Pending says the
+  // start phrase, the announcer says the result.
+  const announcer = useRequestAnnouncer("compat-request-status");
 
   async function handleLoad() {
-    armFocus();
+    announcer.start();
+    let checked = false;
     const request = ++latestRequest.current;
     const stale = () => request !== latestRequest.current;
     setLoading(true);
@@ -415,10 +422,14 @@ export function CapabilityCompatibilityUI({
         return;
       }
       setResult(body);
+      checked = true;
     } catch (caught) {
       if (!stale()) setError(networkError(caught, locale));
     } finally {
-      if (!stale()) setLoading(false);
+      if (!stale()) {
+        setLoading(false);
+        announcer.finish(checked ? phrase("compatCheckedResult", locale) : null);
+      }
     }
   }
 
@@ -427,10 +438,9 @@ export function CapabilityCompatibilityUI({
 
   return (
     <section
-      // Not routed through phrase(): a certified FTF-0309 test queries this section by this exact
-      // English label even under locale="ar" (`getByLabelText("Capability compatibility")`), so
-      // this one string is pinned English-only by that already-certified behavior.
-      aria-label="Capability compatibility"
+      // FTF-0309-F1: the accessible name is in the page's language.
+      aria-label={phrase("capabilityCompatibilityLabel", locale)}
+      data-testid="capability-compatibility-ui"
       lang={resolveLocale(locale)}
       dir={dirFor(locale)}
       style={{ overflowWrap: "anywhere" }}
@@ -438,7 +448,8 @@ export function CapabilityCompatibilityUI({
       <h2>
         {phrase("compatibilityHeadingPrefix", locale)} <bdi>{modelName}</bdi>
       </h2>
-      <Button onClick={handleLoad} disabled={loading} aria-busy={loading}>
+      {announcer.region}
+      <Button onClick={handleLoad} busy={loading}>
         {loading ? phrase("checkingCompatibility", locale) : phrase("checkCompatibility", locale)}
       </Button>
       {loading ? <Pending label={phrase("checkingCompatibility", locale)} locale={locale} /> : null}

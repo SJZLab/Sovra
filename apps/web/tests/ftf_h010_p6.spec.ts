@@ -496,7 +496,9 @@ test("H010P6-R7: a non-admin's current_production attempt shows the server's 403
   fireEvent.click(screen.getByTestId("dialog-confirm"));
   await waitFor(() => screen.getByTestId("role-error"));
   expect(screen.getByTestId("role-error").textContent).toBe(
-    "The role was not assigned. Your role in this organization cannot make this change. (forbidden)",
+    // FTF-UX07 (N1): the shared access reason (was this screen's own wording).
+    // FTF-UX07 B1 (Control plane 11:18Z): the raw code is no longer repeated after the shared text.
+    "The role was not assigned. You do not have permission for this action.",
   );
   expect(screen.getByTestId("role-error-recovery").textContent).toMatch(/access|permission/i);
 });

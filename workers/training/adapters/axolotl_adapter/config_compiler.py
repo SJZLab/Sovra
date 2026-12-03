@@ -338,6 +338,10 @@ _VALUE_CHECKS: Final[Mapping[str, Any]] = MappingProxyType(
         "val_set_size": lambda v: v == 0.0 and type(v) is float,
         "eval_strategy": _one_of(frozenset({"epoch", "no"})),
         "logging_steps": _int_between(1, 1000000),
+        # FTF-0708-P2: the trainer's default (true) replaces a NaN or infinite step loss with the
+        # running average before logging it, so the per-step series could never show it; every
+        # compiled config logs the real loss, and a config that turns the filter on is refused.
+        "logging_nan_inf_filter": _is_false,
         "dataloader_num_workers": lambda v: v == 0 and type(v) is int,
         "dataset_num_proc": lambda v: v == 1 and type(v) is int,
         "auto_resume_from_checkpoints": _is_false,
@@ -359,7 +363,14 @@ _DATASET_FILES: Final = MappingProxyType(
 )
 _DATASET_LIST_KEYS: Final = tuple(_DATASET_FILES)
 _REQUIRED_KEYS: Final = frozenset(
-    {"base_model", "output_dir", "dataset_prepared_path", "datasets", "test_datasets"}
+    {
+        "base_model",
+        "output_dir",
+        "dataset_prepared_path",
+        "datasets",
+        "test_datasets",
+        "logging_nan_inf_filter",
+    }
 )
 # path key -> the one location under `<job>/` it may name (the supervisor publishes checkpoints
 # only from `<job>/output/` and empties `<job>/prepared/` around every launch)
@@ -690,6 +701,7 @@ def _axolotl_config(
         "val_set_size": 0.0,
         "eval_strategy": "epoch",
         "logging_steps": 1,
+        "logging_nan_inf_filter": False,
         "dataloader_num_workers": 0,
         "dataset_num_proc": 1,
         "auto_resume_from_checkpoints": False,
