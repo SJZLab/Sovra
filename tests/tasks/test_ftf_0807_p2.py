@@ -1456,7 +1456,7 @@ def part_d_binding() -> None:
 
 
 # --- E: the compute-cost entry ------------------------------------------------------------------
-ENV = {"SOVRA_DATABASE_URL": "postgresql://unused"}
+ENV = {"SOVRA_DATABASE_URL": "postgresql+psycopg://unused:unused@localhost:1/unused"}
 
 
 def part_e2_live_wiring() -> None:

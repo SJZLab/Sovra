@@ -812,7 +812,10 @@ def part_l_entry() -> None:
             *extra,
         ]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = entry.main(argv, {"SOVRA_DATABASE_URL": "postgresql://unused"})
+            code = entry.main(
+                argv,
+                {"SOVRA_DATABASE_URL": "postgresql+psycopg://unused:unused@localhost:1/unused"},
+            )
         text = out.getvalue().strip()
         return code, (json.loads(text) if text else None), err.getvalue()
 
@@ -1059,7 +1062,9 @@ def part_m_survivors() -> None:
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 return entry._compute_cost(
-                    args, {"SOVRA_DATABASE_URL": "postgresql://unused"}, None
+                    args,
+                    {"SOVRA_DATABASE_URL": "postgresql+psycopg://unused:unused@localhost:1/unused"},
+                    None,
                 )
         finally:
             entry._cost_inputs_loader = saved_loader
