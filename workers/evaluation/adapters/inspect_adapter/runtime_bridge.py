@@ -290,6 +290,10 @@ class BridgeHook:
     parity_checks: int = 0
     _evidence: list[AttemptEvidence] = field(default_factory=list)
     _model_failures: list[str] = field(default_factory=list)
+    # P3-F1: model requests answered and filtered; and, of the failures, those refused before the
+    # transport was called (screen, route, request shape) -- the rest failed in or after it
+    _model_succeeded: int = 0
+    _model_refused: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def screen_request(self, body: object) -> None:
@@ -358,6 +362,16 @@ class BridgeHook:
         with self._lock:
             return tuple(self._model_failures)
 
+    def model_request_counts(self) -> dict[str, int]:
+        """How many model requests of the run were answered, failed, or refused before sending."""
+        with self._lock:
+            refused = self._model_refused
+            return {
+                "succeeded": self._model_succeeded,
+                "failed": len(self._model_failures) - refused,
+                "refused": refused,
+            }
+
     def model_request(self, body: Mapping[str, object]) -> FilterOutcome:
         """FTF-0614-P3: the only way a bridged adapter reaches its model. The request is screened
         (P2) first; only then, and only for the duration of `transport`, does the run's guard
@@ -365,19 +379,25 @@ class BridgeHook:
         before the run. The response's attempted calls are captured and filtered (P2).
         P3-F1: a request that fails or is refused, at any step, is counted with its code before
         the error reaches the adapter -- an adapter that catches it cannot make the run pass."""
+        sent: list[bool] = []
         try:
-            return self._model_request(body)
+            outcome = self._model_request(body, sent)
         except Exception as exc:
             code = getattr(exc, "code", None)
             if type(code) is not str or not code:
                 code = CODE_MODEL_TRANSPORT_FAILED
             with self._lock:
                 self._model_failures.append(code)
+                if not sent:
+                    self._model_refused += 1
             if self.on_model_failure is not None:
                 self.on_model_failure(code)
             raise
+        with self._lock:
+            self._model_succeeded += 1
+        return outcome
 
-    def _model_request(self, body: Mapping[str, object]) -> FilterOutcome:
+    def _model_request(self, body: Mapping[str, object], sent: list[bool]) -> FilterOutcome:
         route, transport = self.route, self.transport
         if route is None or transport is None:
             raise BridgeError(CODE_ROUTE_NOT_ADMITTED)
@@ -393,6 +413,7 @@ class BridgeHook:
             raise BridgeError(CODE_PROVIDER_DENIED, ",".join(steering))
         self.screen_request(request)
         _IN_FLIGHT.request = _InFlight(route)
+        sent.append(True)
         try:
             response = transport(route, request)
         finally:

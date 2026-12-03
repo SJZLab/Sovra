@@ -30,8 +30,9 @@ belongs to the run's pinned target, never to the caller: `target_model_route` re
 target's own records, tenant-scoped, before any secret or DNS is touched --
 
 * a baseline catalog entry: its `litellm_connection_id` and `public_model_name`;
-* a model version: its `external_provider_model_ref` and the `litellm_connection_id` of the
-  import job whose result it is (only an external-endpoint import records a connection).
+* a model version: its `external_provider_model_ref` and the `litellm_connection_id` of the one
+  import job whose result it is (only an external-endpoint import records a connection; zero
+  such jobs, or more than one, is no route).
 
 A target with no route recorded is refused (`target_route_not_recorded`), never defaulted; a
 target that is not the organization's (or not in the run's project) is `target_not_found`.
@@ -274,9 +275,9 @@ def target_model_route(
     )
     if version is None:
         raise GatewayRouteBlocked(CODE_TARGET_NOT_FOUND)
-    # the connection of the import whose result this version is: one external-endpoint import
-    # records exactly one; a version with none (or with disagreeing records) has no route
-    connections = set(
+    # the connection of the one import whose result this version is (a job names a result only
+    # once it has succeeded: a database CHECK); none, or more than one, is no route
+    connections = list(
         execute_tenant_scoped(
             session,
             org,
@@ -288,10 +289,9 @@ def target_model_route(
         ).scalars()
     )
     alias = version.external_provider_model_ref
-    if alias is None or len(connections) != 1 or None in connections:
+    if alias is None or len(connections) != 1 or connections[0] is None:
         raise GatewayRouteBlocked(CODE_TARGET_ROUTE_NOT_RECORDED)
-    (connection_id,) = connections
-    return TargetRoute(connection_id, alias)
+    return TargetRoute(connections[0], alias)
 
 
 def chat_transport(

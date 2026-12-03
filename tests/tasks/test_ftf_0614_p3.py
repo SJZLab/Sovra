@@ -1108,6 +1108,57 @@ def free_port() -> int:
 # ------------------------------------------------------- E: the runner end to end (rulings a, c)
 
 
+MODEL_EVIDENCE_KEYS = (
+    "model_route",
+    "model_route_connection_id",
+    "model_requests_succeeded",
+    "model_requests_failed",
+    "model_requests_refused",
+)
+
+
+def store_compat(h: Any) -> dict[str, Any]:
+    """The run's compatibility tuple as the real store validates it (`invalid_evaluation_run`
+    for a key or value it would refuse)."""
+    from app.evaluation import evaluation_run_store as store
+
+    return store._compatibility(h.sink[-1][0].compatibility_tuple)
+
+
+class _StoredRun:
+    """A stored run's columns for the store's two read views (unused columns read as None)."""
+
+    def __init__(self, compatibility: dict[str, Any]) -> None:
+        self.compatibility_tuple = compatibility
+        self.blocking_codes: list[str] = []
+
+    def __getattr__(self, _name: str) -> Any:
+        return None
+
+
+def check_evidence_views(pairs: Any) -> None:
+    """The consumers of a stored run today -- the run's hashed result document and the
+    engine-evidence view the API serves (`get_evaluation_engine_evidence`) -- both carry the
+    model evidence. No report or promotion input reads runs yet: FTF-0907 onward must gate on
+    `model_requests_succeeded` (a model-less run is no evidence of its target's model)."""
+    from app.evaluation import evaluation_run_store as store
+
+    compat = store._compatibility(pairs)
+    run = _StoredRun(compat)
+    for name, view in (
+        ("result document", store.result_document(run, [])),
+        ("engine-evidence view", store._full_view(run, [], with_artifacts=False)),
+    ):
+        served = view["compatibility_tuple"]
+        check(
+            "EVIDENCE",
+            f"the {name} serves the run's model evidence",
+            set(MODEL_EVIDENCE_KEYS) <= set(compat)
+            and {k: served.get(k, "absent") for k in MODEL_EVIDENCE_KEYS}
+            == {k: compat[k] for k in MODEL_EVIDENCE_KEYS},
+        )
+
+
 def part_e() -> None:
     p2 = _p2()
     model_fp = build_model_turn_adapter().attest().source_fingerprint
@@ -1336,6 +1387,28 @@ def part_e() -> None:
             [case for case, _ in turns] == ["c-01", "c-02", "c-03"]
             and all(hasattr(outcome, "evidence") for _, outcome in turns),
         )
+        stored = dict(h.sink[-1][0].compatibility_tuple) if h.sink else {}
+        check(
+            "EVIDENCE",
+            f"the recorded run stores the route it used and its model requests ({ {k: v for k, v in stored.items() if k.startswith('model_')} })",
+            {k: stored.get(k) for k in MODEL_EVIDENCE_KEYS}
+            == {
+                "model_route": "eval-route",
+                "model_route_connection_id": str(CONN),
+                "model_requests_succeeded": "3",
+                "model_requests_failed": "0",
+                "model_requests_refused": "0",
+            }
+            and set(MODEL_EVIDENCE_KEYS) <= set(stored),
+        )
+        check(
+            "EVIDENCE",
+            "the store accepts the stored evidence as the run's compatibility tuple",
+            {k: store_compat(h)[k] for k in MODEL_EVIDENCE_KEYS}
+            == {k: stored[k] for k in MODEL_EVIDENCE_KEYS}
+            if set(MODEL_EVIDENCE_KEYS) <= set(stored)
+            else False,
+        )
         check(
             "RUNNER",
             "the cases still ran their tool call and passed",
@@ -1429,6 +1502,21 @@ def part_e() -> None:
             h.trace(c).get("refused_outside_cases") == stated for c in ("c-01", "c-02", "c-03")
         ),
     )
+    stored = dict(h.sink[-1][0].compatibility_tuple) if h.sink else {}
+    check(
+        "EVIDENCE",
+        f"a model-less recorded run says so where it is stored: no route, no model request ({ {k: v for k, v in stored.items() if k.startswith('model_')} })",
+        {k: stored.get(k, "absent") for k in MODEL_EVIDENCE_KEYS}
+        == {
+            "model_route": None,
+            "model_route_connection_id": None,
+            "model_requests_succeeded": "0",
+            "model_requests_failed": "0",
+            "model_requests_refused": "0",
+        },
+    )
+    if h.sink:
+        check_evidence_views(h.sink[-1][0].compatibility_tuple)
 
 
 def build_model_turn_adapter() -> Any:
@@ -1661,6 +1749,47 @@ def part_f_hook() -> None:
             and h.requests_screened == 0,
         )
 
+    told.clear()
+    h = hook(route, answering(_OK_COMPLETION))
+    attempt(h, {"messages": [{"role": "user", "content": "x"}]})
+    attempt(h, {"messages": [{"role": "user", "content": "x"}], "metadata": {}})
+    attempt(h, {"api_key": "x"})
+    h.transport = answering(gr.GatewayCallError("gateway_call_failed"))
+    attempt(h, {"messages": [{"role": "user", "content": "x"}]})
+    h.transport = answering(_OK_COMPLETION)
+    attempt(h, {"messages": [{"role": "user", "content": "x"}]})
+    check(
+        "EVIDENCE",
+        f"the hook counts answered, failed (in or after the transport) and refused (before it) requests ({h.model_request_counts()})",
+        h.model_request_counts() == {"succeeded": 2, "failed": 1, "refused": 2},
+    )
+    check(
+        "EVIDENCE",
+        "a hook that made no request counts none",
+        hook(route).model_request_counts() == {"succeeded": 0, "failed": 0, "refused": 0},
+    )
+    from workers.evaluation.adapters.inspect_adapter import evaluation_run_recorder as recorder
+
+    attested = SimpleNamespace(
+        pinned_attestation=jr.build_isolated_tool_backend_adapter().attest(),
+        inspect_version="v",
+        inspect_ai_lock_sha256="h",
+    )
+    try:
+        recorder.compatibility_tuple(attested, {"source_fingerprint": "forged"})  # type: ignore[arg-type]
+        collided = None
+    except rb.BridgeError as exc:
+        collided = exc.code
+    merged = dict(recorder.compatibility_tuple(attested, {"model_route": None}))  # type: ignore[arg-type]
+    check(
+        "EVIDENCE",
+        f"model evidence never replaces an attested key ({collided}); a new key is added",
+        collided == "bridge_invalid_request"
+        and "model_route" in merged
+        and merged["model_route"] is None
+        and merged["source_fingerprint"] == attested.pinned_attestation.source_fingerprint,
+    )
+
     limited = jr.LimitedRuntimeAdapter(
         jr.build_isolated_tool_backend_adapter(),
         jr.RunLimits(
@@ -1852,8 +1981,8 @@ def part_f_target() -> None:
         job(session, same, CONN)
         check(
             "TARGET",
-            "two imports recording the same connection are that connection",
-            route_of(session, vid=same) == gr.TargetRoute(CONN, "vendor/model"),
+            "two imports of the version (even naming one connection) are no route: one is required",
+            route_of(session, vid=same) == "target_route_not_recorded",
         )
         for label, kw in (
             ("another organization", {"org": other_org}),

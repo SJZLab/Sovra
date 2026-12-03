@@ -91,7 +91,10 @@ FTF-0614-P3-F1 (Control-plane rulings on the P3 certification):
   pinned model version or catalog entry, and the two request fields are only the run's opt-in
   to model turns and an assertion that must equal them -- any mismatch is
   `model_route_target_mismatch`, a target with no recorded route `target_route_not_recorded`,
-  both refused before any secret is read or any name resolved. The route used is the derived one;
+  both refused before any secret is read or any name resolved. The route used is the derived one.
+  Without the two fields the run is model-less (nothing admitted), and says so where it is
+  stored: its compatibility tuple carries `model_route` (None) and its model request counts, so
+  a run with no answered model request never reads as an evaluation of its target's model;
 * a model request that fails or is refused (screening, transport, gateway status, response) is
   counted by the hook with its code (Law 17). The case whose worker made it cannot pass
   (`model_request_failed`), and the run is blocked with that code -- never recorded as a pass,
@@ -372,6 +375,22 @@ def _resolve_route(
             )
     except GatewayRouteBlocked as exc:
         return JobResult(status=_ROUTE_BLOCK_STATUS.get(exc.code, "blocked"), code=exc.code)
+
+
+def _model_evidence(route: GatewayRoute | None, hook: BridgeHook) -> dict[str, str | None]:
+    """What the run did with a model, stored with the run (its compatibility tuple, P3-F1): the
+    route it used (None for a model-less run) and its model requests. A run with no succeeded
+    model request is no evidence of any model's quality, whatever its target: every consumer of
+    a run's results (FTF-0907 onward; today only the engine-evidence view reads them) must gate on
+    `model_requests_succeeded`."""
+    counts = hook.model_request_counts()
+    return {
+        "model_route": None if route is None else route.alias,
+        "model_route_connection_id": None if route is None else str(route.connection_id),
+        "model_requests_succeeded": str(counts["succeeded"]),
+        "model_requests_failed": str(counts["failed"]),
+        "model_requests_refused": str(counts["refused"]),
+    }
 
 
 def _jsonable(value: object) -> Any:
@@ -1087,6 +1106,7 @@ def run_development_suite(
             baseline_catalog_entry_id=request.baseline_catalog_entry_id,
             case_artifacts=artifacts,
             artifact_bucket=storage.bucket,
+            model_evidence=_model_evidence(route, hook),
         )
     except (ResultReaderError, BridgeError, EvaluationRunError) as exc:
         return JobResult(status="blocked", code=exc.code, case_outcomes=outcomes)
