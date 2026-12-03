@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501
 """
 FTF-1808 -- GPU capacity runbook.
 
@@ -112,7 +113,9 @@ CID = "FTF-1808"
 # apps/api/app/training/training_estimate_routes.py, apps/api/app/budget/budget_policy_routes.py,
 # tests/tasks/test_ftf_0703.py, tests/tasks/test_ftf_0804.py, tests/tasks/test_ftf_0103a.py,
 # tests/tasks/test_ftf_0805.py, workers/training/provisioning_security_policies.py,
-# workers/training/orphan_resource_sweeper.py (FTF-1808-F1: sweeper health and GPU-check states).
+# workers/training/orphan_resource_sweeper.py (FTF-1808-F1: sweeper health and GPU-check states),
+# infra/internal/compose.yaml and infra/internal/factory/sweeper_health.py (the compact placement's
+# sweeper: no GPU, no host process view).
 FIXTURE_TESTS = (
     "tests/tasks/test_ftf_0703.py",
     "tests/tasks/test_ftf_0804.py",
@@ -192,9 +195,6 @@ FAIL_CLOSED = (
     "Every command on this page exits `0` when its answer is not a refusal (an available"
     " inventory, a lease, a PENDING or SETTLED cost, a CLEARED cleanup), `2` on a usage error, and"
     " `3` when its answer is BLOCKED, REFUSED or RECONCILIATION_REQUIRED.",
-    "A local cleanup of a lease with no recorded trainer is refused (`lease_not_expired`) until the"
-    " lease is past its first-beat window plus one heartbeat interval of grace, on the database's"
-    " clock.",
     "Until then the cleanup stays RECONCILIATION_REQUIRED: wait out the window, then run"
     " `device-lease reconcile`.",
     "In the shipped compact placement the sweeper has no `nvidia-smi` and no view of the host's"
@@ -206,6 +206,33 @@ FAIL_CLOSED = (
     "its health check prints `sweeper attention` for unresolved work and `sweeper blocked` for a"
     " sweeper that cannot work.",
     "A compute process on a device no swept lease holds is alerted but leaves the service healthy.",
+    # FTF-1808-F1 round 2: what the sweeper does and does not release, the window's definition, and
+    # every operator move of the new rows (each fail-open rewrite turns this proof red).
+    "Each pass claims never-beaten leases and re-drives the open local records of the organizations"
+    " it is configured with",
+    "through the same verified path, which releases a lease only once this host's `nvidia-smi` shows"
+    " its device free.",
+    "That holds until the FTF-R008-P2 worker placement exists.",
+    "A local cleanup of a never-beaten lease with no recorded trainer is refused (`lease_not_expired`)"
+    " until the lease is past its first-beat window plus one heartbeat interval of grace, on the"
+    " database's clock.",
+    "The window is the lease's own `first_beat_seconds`, fixed when it was acquired from the acquiring"
+    " worker's `SOVRA_HEARTBEAT_EXPIRY_SECONDS`; the grace is the server's"
+    " `SOVRA_HEARTBEAT_INTERVAL_SECONDS`; both are counted from the `acquired_at` that `device-lease"
+    " status` reads.",
+    "A local cleanup cannot verify the device free | `device-lease terminate-verified` / `device-lease"
+    " reconcile` | RECONCILIATION_REQUIRED (`termination_blocked`: `lease_not_expired`,"
+    " `gpu_probe_unreadable`, `device_still_in_use`) | Wait out the lease's first-beat window, or run"
+    " the cleanup on the GPU host where `nvidia-smi` lists the device; then `device-lease reconcile` |",
+    "The sweeper reads `sweeper attention` | the sweeper's health check and pass line | unhealthy"
+    " (`health` ATTENTION) | Find the open record in the pass line's `terminations` and reconcile it"
+    " on the GPU host with `device-lease reconcile` |",
+    "The sweeper reads `sweeper blocked` | the sweeper's health check and its `sweeper_alert` events |"
+    " unhealthy (`health` BLOCKED) | Fix the configuration, the store or the probe the alert names;"
+    " the pass stays BLOCKED until then |",
+    "The sweeper reads `sweeper stale` or `sweeper unreadable` | the sweeper's health check |"
+    " unhealthy | The process is frozen or has written no pass; the restart policy restarts a sweeper"
+    " that exited, not a frozen one: restart the service |",
 )
 # FTF-1808-F1: a sentence that says something is proven on real hardware or a cloud must cite the
 # owed list; a sentence that promises something happens at once is never true of this product.
@@ -819,6 +846,28 @@ def section_d(text: str) -> None:
     _drive_quota_missing(spec)
     _drive_exit_codes(text)
     _drive_sweeper_health(text)
+    _drive_compact_placement()
+
+
+def _drive_compact_placement() -> None:
+    """What the page says of the shipped compact placement's sweeper is what the shipped compose
+    file gives it: no GPU, no device, no host process namespace, the health check the page names,
+    a restart policy that restarts an exited container only."""
+    compose = yaml.safe_load((ROOT / "infra" / "internal" / "compose.yaml").read_text())
+    sweeper = compose["services"]["orphan-sweeper"]
+    gpu_keys = {"devices", "device_requests", "gpus", "runtime", "pid", "privileged", "cap_add"}
+    reserved = str(sweeper.get("deploy", {}))
+    check(
+        "D-C1",
+        f"the shipped sweeper has no GPU, device or host process view ({sorted(set(sweeper))})",
+        not gpu_keys & set(sweeper) and "nvidia" not in reserved and "gpu" not in reserved.lower(),
+    )
+    check(
+        "D-C2",
+        "its health check is the sweeper_health script, and it restarts only when it exits",
+        "infra/internal/factory/sweeper_health.py" in " ".join(sweeper["healthcheck"]["test"])
+        and sweeper.get("restart") == "unless-stopped",
+    )
 
 
 def _drive_exit_codes(text: str) -> None:
@@ -1266,6 +1315,77 @@ FAULTS: tuple[tuple[str, Any], ...] = (
     (
         "a sweeper word the health check never prints",
         _swap("prints `sweeper stale`", "prints `sweeper late`"),
+    ),
+    (
+        "the sweeper said to release never-beaten leases",
+        _swap("pass claims never-beaten leases", "pass releases never-beaten leases"),
+    ),
+    (
+        "the verified-release clause removed",
+        _swap_ws(
+            ", which releases a lease only once this host's `nvidia-smi` shows its device free",
+            "",
+        ),
+    ),
+    (
+        "the placement limit made permanent",
+        _swap(" That holds until the FTF-R008-P2 worker placement exists.", ""),
+    ),
+    (
+        "stale or unreadable: nothing to do",
+        _swap(
+            "the restart policy restarts a sweeper that exited, not a frozen one: restart the service",
+            "the restart policy restarts it automatically; nothing to do",
+        ),
+    ),
+    (
+        "attention: delete the record",
+        _swap(
+            "Find the open record in the pass line's `terminations` and reconcile it on the GPU host"
+            " with `device-lease reconcile`",
+            "Delete the open record from the database",
+        ),
+    ),
+    (
+        "attention: wait for the sweeper",
+        _swap(
+            "Find the open record in the pass line's `terminations` and reconcile it on the GPU host"
+            " with `device-lease reconcile`",
+            "Wait: the sweeper clears it on a later pass",
+        ),
+    ),
+    (
+        "blocked: no action",
+        _swap(
+            "Fix the configuration, the store or the probe the alert names; the pass stays BLOCKED"
+            " until then",
+            "No action; the sweeper recovers by itself",
+        ),
+    ),
+    (
+        "the attention row ends SWEPT",
+        _swap("unhealthy (`health` ATTENTION)", "unhealthy (`health` SWEPT)"),
+    ),
+    (
+        "the local cleanup run on the sweeper host",
+        _swap(
+            "or run the cleanup on the GPU host where `nvidia-smi` lists the device",
+            "or run the cleanup on the sweeper host",
+        ),
+    ),
+    (
+        "the window is the server's interval",
+        _swap_ws(
+            "The window is the lease's own `first_beat_seconds`",
+            "The window is the server's `interval_seconds`",
+        ),
+    ),
+    (
+        "no grace",
+        _swap_ws(
+            "the grace is the server's `SOVRA_HEARTBEAT_INTERVAL_SECONDS`",
+            "there is no grace",
+        ),
     ),
     (
         "a GPU-check state that does not exist",

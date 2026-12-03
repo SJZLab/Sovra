@@ -131,12 +131,13 @@ FTF-H018 lands.
   touched. A local cleanup also kills and verifies the lease's trainer and needs this host's
   `nvidia-smi` to list the device with no compute process on it; anything it cannot verify stays
   RECONCILIATION_REQUIRED.
-- **A lease that never beat.** A local cleanup of a lease with no recorded trainer is refused
-  (`lease_not_expired`) until the lease is past its first-beat window plus one heartbeat interval
-  of grace, on the database's clock. The window is the lease's own `first_beat_seconds`, fixed when
-  it was acquired from the acquiring worker's heartbeat expiry; the grace is the heartbeat
-  `interval_seconds`. Until then the cleanup stays RECONCILIATION_REQUIRED: wait out the window,
-  then run `device-lease reconcile`.
+- **A lease that never beat.** A local cleanup of a never-beaten lease with no recorded trainer is
+  refused (`lease_not_expired`) until the lease is past its first-beat window plus one heartbeat
+  interval of grace, on the database's clock. The window is the lease's own `first_beat_seconds`,
+  fixed when it was acquired from the acquiring worker's `SOVRA_HEARTBEAT_EXPIRY_SECONDS`; the grace
+  is the server's `SOVRA_HEARTBEAT_INTERVAL_SECONDS`; both are counted from the `acquired_at` that
+  `device-lease status` reads. Until then the cleanup stays RECONCILIATION_REQUIRED: wait out the
+  window, then run `device-lease reconcile`.
 - **Orphan sweeper.** The `orphan-sweeper` service sweeps local leases on a fixed interval. Each
   pass claims never-beaten leases and re-drives the open local records of the organizations it is
   configured with (TERMINATING or RECONCILIATION_REQUIRED, for example left by a pass or a cleanup
@@ -152,12 +153,12 @@ FTF-H018 lands.
   attention and the service turns unhealthy: its health check prints `sweeper attention` for
   unresolved work and `sweeper blocked` for a sweeper that cannot work. A compute process on a
   device no swept lease holds is alerted but leaves the service healthy. A last pass older than
-  its deadline prints `sweeper stale`, and a missing or garbled liveness file prints `sweeper
-  unreadable`. Each pass line reports `gpu_processes.check`: `checked`, `BLOCKED_EXTERNAL` (this
+  `LIVENESS_STALE_FACTOR` intervals prints `sweeper stale`, and a missing or garbled liveness file
+  prints `sweeper unreadable`. Each pass line reports `gpu_processes.check`: `checked`, `BLOCKED_EXTERNAL` (this
   host has no NVIDIA tool, as in the compact placement), `inventory_unreadable` or
   `lease_store_unavailable` (either makes the pass BLOCKED), or `not_run` (nothing to check). A
-  pass that overruns its deadline writes one `pass_overrun` alert to stderr and exits, and the
-  restart policy applies. Coverage limits: a host sweeps only the organizations listed in its
+  pass that runs longer than `PASS_DEADLINE_FACTOR` intervals writes one `pass_overrun` alert to
+  stderr and exits, and the restart policy applies. Coverage limits: a host sweeps only the organizations listed in its
   SOVRA_SWEEP_ORGANIZATIONS, so an organization not listed for any host is not swept. The
   deployment must set that list; an empty list is unhealthy by design.
 
@@ -182,7 +183,7 @@ column; none of the moves substitutes fake capacity or lowers the declared scale
 | Cleanup not verified | `terminate-verified` / `reconcile` | RECONCILIATION_REQUIRED (`attempts_exhausted`, `deadline_exceeded`, `termination_refused`, `termination_blocked`, `reconciliation_record_unwritten`) | `reconcile` until CLEARED; the pending charge stays open meanwhile |
 | A local cleanup cannot verify the device free | `device-lease terminate-verified` / `device-lease reconcile` | RECONCILIATION_REQUIRED (`termination_blocked`: `lease_not_expired`, `gpu_probe_unreadable`, `device_still_in_use`) | Wait out the lease's first-beat window, or run the cleanup on the GPU host where `nvidia-smi` lists the device; then `device-lease reconcile` |
 | The sweeper reads `sweeper attention` | the sweeper's health check and pass line | unhealthy (`health` ATTENTION) | Find the open record in the pass line's `terminations` and reconcile it on the GPU host with `device-lease reconcile` |
-| The sweeper reads `sweeper blocked` | the sweeper's health check and its `sweeper_alert` events | unhealthy (`health` BLOCKED) | Fix the configuration, the store or the probe the alert names; nothing is swept meanwhile |
+| The sweeper reads `sweeper blocked` | the sweeper's health check and its `sweeper_alert` events | unhealthy (`health` BLOCKED) | Fix the configuration, the store or the probe the alert names; the pass stays BLOCKED until then |
 | The sweeper reads `sweeper stale` or `sweeper unreadable` | the sweeper's health check | unhealthy | The process is frozen or has written no pass; the restart policy restarts a sweeper that exited, not a frozen one: restart the service |
 
 ## 5. Measured alternatives
