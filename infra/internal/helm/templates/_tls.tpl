@@ -20,7 +20,7 @@ and fails the render if any name is missing.
 {{- define "sovra.tls.serviceList" -}}
 {{- $list := .Values.tls.services -}}
 {{- if .Values.providedStandIn.enabled -}}
-{{- $list = concat $list (list "postgres" "seaweedfs-factory") -}}
+{{- $list = concat $list (list "postgres" "seaweedfs-factory" "seaweedfs-mlflow") -}}
 {{- end -}}
 {{- $list | uniq | toJson -}}
 {{- end -}}
@@ -77,7 +77,7 @@ and fails the render if any name is missing.
 {{- range $svc := $services -}}
 {{- $names := include "sovra.tls.dnsNames" (dict "root" $root "service" $svc) | fromJsonArray -}}
 {{- $ips := list -}}
-{{- if eq $svc "seaweedfs-factory" -}}
+{{- if hasPrefix "seaweedfs-" $svc -}}
 {{- /* SeaweedFS's master, volume server and filer talk gRPC to each other on the pod's own
        loopback with this same certificate: loopback only, never an external name. */ -}}
 {{- $names = append $names "localhost" -}}

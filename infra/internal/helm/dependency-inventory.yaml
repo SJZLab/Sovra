@@ -9,8 +9,8 @@
 # labelled `provided-stand-in` to prove the per-component contract; they make no replication or
 # failover claim, and that evidence is owed on the organisation's infrastructure.
 #
-# The in-cluster components (MLflow, Argilla with its Redis and OpenSearch, OpenBao, Temporal) are
-# FTF-R008-P2a2; the GPU workers and serving are FTF-R008-P2c. The placement CA is the chart's
+# MLflow and OpenBao are FTF-R008-P2a2a; Argilla with its Redis and OpenSearch, and Temporal, are
+# FTF-R008-P2a2b; the GPU workers and serving are FTF-R008-P2c. The placement CA is the chart's
 # own render-time material (templates/_tls.tpl), not a workload.
 schema_version: 1
 placement_profile: INTERNAL_PRODUCTION
@@ -92,6 +92,18 @@ entries:
     notes: >-
       One database, one role and one connection limit per component, hostssl only, clients
       verify-full. Replication and failover are owed on the organisation's infrastructure.
+  - id: object-store-mlflow
+    kind: object_store
+    owner: mlflow
+    provision: provided
+    declared_by: [provided.objectStore.mlflow.host, provided.objectStore.mlflow.port, provided.network, provided.caSecret]
+    placement: isolated
+    ha_owner: organisation
+    auth: {method: s3_signature, principals: [mlflow], tls: true}
+    backup: organisation (replicated object store)
+    license: Apache-2.0
+    notes: >-
+      MLflow's artifact store (bucket mlflow-artifacts), its own identity only, S3 over HTTPS.
   - id: object-store-factory
     kind: object_store
     owner: factory
@@ -133,17 +145,24 @@ entries:
   - id: mlflow
     kind: component_service
     owner: mlflow
-    provision: deferred
-    deferred_to: FTF-R008-P2a2
+    provision: deployed
     placement: isolated
+    workloads: [mlflow, mlflow-bucket]
+    image: build:infra/internal/mlflow
     auth: {method: http_basic, principals: [sovra-admin, sovra-factory], tls: true}
-    backup: deferred
+    backup: organisation (its PostgreSQL databases and its object store are provided)
     license: Apache-2.0
+    notes: >-
+      FTF-R008-P2a2a. The compact placement's image: MLflow 3.18.0 behind the deployment's
+      default-deny gate (sovra-gate), built-in authentication, the AI Gateway off with its key
+      passphrase from a Secret. TLS at the pod; reached only by the Factory API (mlflow:5443);
+      its own PostgreSQL role (mlflow, databases mlflow and mlflow_auth) and its own object-store
+      identity and bucket (object-store-mlflow), which cannot read a Factory bucket.
   - id: argilla
     kind: component_service
     owner: argilla
     provision: deferred
-    deferred_to: FTF-R008-P2a2
+    deferred_to: FTF-R008-P2a2b
     placement: isolated
     auth: {method: api_key, principals: [sovra-owner], tls: true}
     backup: deferred
@@ -152,7 +171,7 @@ entries:
     kind: component_service
     owner: temporal
     provision: deferred
-    deferred_to: FTF-R008-P2a2
+    deferred_to: FTF-R008-P2a2b
     placement: isolated
     auth: {method: mutual_tls, principals: [sovra-factory], tls: true}
     backup: deferred
@@ -160,12 +179,19 @@ entries:
   - id: openbao
     kind: secret_store
     owner: platform
-    provision: deferred
-    deferred_to: FTF-R008-P2a2
+    provision: deployed
     placement: shared
-    auth: {method: vault_token, tls: true}
-    backup: deferred
+    workloads: [openbao]
+    image: build:infra/internal/openbao
+    auth: {method: vault_token, principals: [factory-api], tls: true}
+    backup: raft snapshot (`bao operator raft snapshot save`) kept with the unseal keys, outside the deployment
     license: MPL-2.0
+    notes: >-
+      FTF-R008-P2a2a. Server mode only, raft on its own volume, TLS at the pod. Starts sealed and
+      uninitialised; the chart never initialises or unseals it and stores no unseal key or root
+      token. Ready only when initialised and unsealed. Only the Factory API may reach port 8200;
+      the operator initialises and unseals it from inside its pod and gives the API a scoped
+      policy token (README.md, "OpenBao").
   - id: vllm
     kind: component_service
     owner: vllm
@@ -188,7 +214,7 @@ entries:
     kind: component_package
     owner: inspect_ai
     provision: deferred
-    deferred_to: FTF-R008-P2a2
+    deferred_to: FTF-R008-P2a2b
     placement: not_applicable
     auth: {method: not_a_network_service}
     backup: none (a pinned package inside the evaluation-worker image)
@@ -198,7 +224,7 @@ entries:
     kind: search_engine
     owner: argilla
     provision: deferred
-    deferred_to: FTF-R008-P2a2
+    deferred_to: FTF-R008-P2a2b
     placement: isolated
     auth: {method: http_basic, principals: [admin, argilla], tls: true}
     backup: deferred (Argilla rebuilds its indices from PostgreSQL)
@@ -207,7 +233,7 @@ entries:
     kind: job_queue
     owner: argilla
     provision: deferred
-    deferred_to: FTF-R008-P2a2
+    deferred_to: FTF-R008-P2a2b
     placement: isolated
     auth: {method: acl_password, principals: [argilla], tls: true}
     backup: deferred (Argilla's transient job queue)

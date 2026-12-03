@@ -15,6 +15,8 @@ C5 apps/web/tests/live_build/styles.livebuild.ts: every browser context comes fr
 C6 the HTTPS real-build run cannot silently become HTTP: .github/workflows/ci.yml's
    web-live-build job runs the suite with LIVE_BUILD_SERVER exactly "https" (and once unset), the
    suite refuses any other set value and asserts its base URL is https://.
+C7 no Factory code (apps/, packages/, workers/) initialises or unseals OpenBao (sys/init,
+   sys/unseal, `operator init|unseal`): only the operator does, from inside its pod.
 C4 migrate.main with alembic and the connection faked: both use the configured host and port.
 C3 buckets.main with a fake S3 client and clock: only a missing bucket is created (names compared
    exactly); a not-ready store is retried; a final refusal stops at once; the wait is bounded, to
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -478,6 +481,35 @@ def c6_https_run_pinned() -> None:
         check("C6", f"fault: {label} is caught", bool(https_step_errors(ci_f, suite_f)))
 
 
+INIT_CALL = re.compile(r"sys/init|operator\s+init|sys/unseal|operator\s+unseal")
+CODE_ROOTS = ("apps", "packages", "workers")
+
+
+def init_calls(files: dict[str, str]) -> list[str]:
+    """Files of the Factory's own code that would initialise or unseal OpenBao."""
+    return sorted(path for path, text in files.items() if INIT_CALL.search(text))
+
+
+def c7_no_init_path() -> None:
+    """FTF-R008-P2a2a (Control-plane ruling): only the operator initialises and unseals OpenBao,
+    from inside its pod. The Factory's code never calls sys/init or sys/unseal (the API pods are
+    the only ones that can reach port 8200)."""
+    files = {}
+    for root in CODE_ROOTS:
+        for path in (ROOT / root).rglob("*"):
+            if (
+                path.suffix in (".py", ".ts", ".tsx", ".mjs", ".js")
+                and "node_modules" not in path.parts
+            ):
+                files[str(path.relative_to(ROOT))] = path.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+    found = init_calls(files)
+    check("C7", "no Factory code initialises or unseals OpenBao", bool(files) and not found, found)
+    planted = {**files, "packages/x/planted.py": 'url = base + "/v1/sys/init"'}
+    check("C7", "a planted sys/init call is caught (fault)", bool(init_calls(planted)))
+
+
 def main() -> int:
     sys.path.insert(0, str(ROOT))
     c1_buckets()
@@ -486,6 +518,7 @@ def main() -> int:
     c4_migrate_main()
     c5_live_build_contexts()
     c6_https_run_pinned()
+    c7_no_init_path()
     if FAILURES:
         print(f"\nFTF-R008-P2a jobs: {len(FAILURES)} FAILED")
         return 1
