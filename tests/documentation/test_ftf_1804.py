@@ -71,7 +71,7 @@ import re
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -339,11 +339,14 @@ LOCAL_MODULES: Mapping[str, str] = {
     ),
     "select": "waits for a descriptor the code already holds to become ready (the Axolotl "
     "supervisor's guard status pipe); it opens no descriptor and no connection",
-    "ctypes": "loads local shared libraries (the NVIDIA probe); no network API",
-    "subprocess": "runs local programs; the one network client binary it runs (kubectl) is "
-    "covered by cluster_clients",
-    "importlib": "imports local modules; a dynamic import of a network library is a limit of "
-    "this static scan (docs section 5)",
+    "subprocess": "runs local child programs: kubectl (a cluster client, its own rule "
+    "cluster_clients), git with local subcommands only (version, rev-parse, the local "
+    "repository connector's reads), the node helper scripts of the TypeScript/JavaScript "
+    "discovery, nvidia-smi, the Axolotl trainer and its guard, the vLLM engine and the vLLM "
+    "probe interpreter; a child's own sockets are outside this static scan (docs section 5)",
+    "importlib": "importlib.metadata reads installed package versions; a literal "
+    "import_module/__import__ is judged as an import of the module it names (FTF-1804-F2-F1), "
+    "and a computed name is outside this static scan (docs section 5)",
     "logging": "local log records; its network paths, `logging.handlers` and the "
     "`logging.config.listen` socket, are network libraries",
     "urllib.parse": "parses URLs; opens nothing",
@@ -359,6 +362,15 @@ LOCAL_MODULES: Mapping[str, str] = {
     "safetensors": "reads and writes tensor files; opens nothing",
     "torch": "tensors on the local device; the network paths it has that this code could "
     "reach (`torch.hub`, `torch.distributed`, `torch.utils.model_zoo`) are network libraries",
+}
+# Local modules allowed only in the importers named here (importer, module) -> why: a foreign
+# function call can reach libc's socket API directly, which this static scan cannot follow, so
+# each importer is a reviewed decision.
+SCOPED_LOCAL_MODULES: Mapping[tuple[str, str], str] = {
+    ("workers.training.adapters.axolotl_adapter.trainer_guard", "ctypes"): "calls libc's prctl "
+    "(PR_SET_PDEATHSIG) on the trainer guard's own process; no socket",
+    ("workers.evaluation.adapters.inspect_adapter.runtime_bridge", "ctypes"): "reads libc's "
+    "`environ` (the C environment a child inherits) to check what git will see; no socket",
 }
 # Libraries that make network calls of their own (a model hub download, an evaluation
 # provider, an inbound server) which this map does not inventory: listed so each is a
@@ -1149,6 +1161,8 @@ class Derived:
     # each scoped exclusion that no longer matches a use.
     unruled_network_uses: list[str] = field(default_factory=list)
     unclassified_imports: list[str] = field(default_factory=list)
+    stale_scoped_locals: list[str] = field(default_factory=list)
+    unparsable: list[str] = field(default_factory=list)
     stale_exclusions: list[str] = field(default_factory=list)
 
 
@@ -1246,6 +1260,10 @@ def derive_network_uses(files: Files) -> tuple[list[str], list[str]]:
             ):
                 continue
             judge(me, _qualified(node, names, modules))
+        # A module imported by a literal name: its uses cannot be followed, so the import
+        # itself is judged as a use of the module (FTF-1804-F2-F1).
+        for module in _literal_imports(tree, names, modules):
+            judge(me, module)
     stale = sorted(f"{m}: {n}" for m, n in set(SCOPED_NON_NETWORK) - used_scoped)
     return sorted(unruled), stale
 
@@ -1274,6 +1292,8 @@ def derive_unclassified_imports(files: Files) -> list[str]:
     out: set[str] = set()
     for rel, tree in _trees(files).items():
         me = module_name(rel)
+        names, modules = _import_maps(tree)
+        literal = list(_literal_imports(tree, names, modules))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 imported = [a.name for a in node.names]
@@ -1282,10 +1302,67 @@ def derive_unclassified_imports(files: Files) -> list[str]:
             else:
                 continue
             for module in imported:
-                if module.split(".")[0] in first_party or _module_rule(module):
-                    continue
-                out.add(f"{me}: {module}")
+                if not _classified(me, module, first_party):
+                    out.add(f"{me}: {module}")
+        for module in literal:
+            if not _classified(me, module, first_party):
+                out.add(f"{me}: {module} (imported by name)")
     return sorted(out)
+
+
+def _classified(me: str, module: str, first_party: set[str]) -> bool:
+    if module.split(".")[0] in first_party:
+        return True
+    if (me, module.split(".")[0]) in SCOPED_LOCAL_MODULES:
+        return True
+    return _module_rule(module) is not None
+
+
+def derive_stale_scoped_locals(files: Files) -> list[str]:
+    """A scoped local entry whose importer no longer imports the module."""
+    seen: set[tuple[str, str]] = set()
+    for rel, tree in _trees(files).items():
+        me = module_name(rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                seen |= {(me, a.name.split(".")[0]) for a in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                seen.add((me, node.module.split(".")[0]))
+    return sorted(f"{m}: {n}" for m, n in set(SCOPED_LOCAL_MODULES) - seen)
+
+
+def derive_unparsable(files: Files) -> list[str]:
+    """FTF-1804-F2-F1: a scanned file that does not parse is RED with its path, never skipped."""
+    out: list[str] = []
+    for rel, text in files.items():
+        try:
+            ast.parse(text)
+        except SyntaxError as exc:
+            out.append(f"{rel}: line {exc.lineno}")
+    return sorted(out)
+
+
+def _literal_imports(
+    tree: ast.Module, names: Mapping[str, str], modules: Mapping[str, str]
+) -> Iterator[str]:
+    """FTF-1804-F2-F1: `importlib.import_module("m")` (any import spelling) and
+    `__import__("m")` with a literal absolute name import "m" as surely as `import m` does."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        first = node.args[0]
+        if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+            continue
+        if first.value.startswith(".") or not first.value:
+            continue
+        func = node.func
+        target = (
+            _qualified(func, names, modules) if isinstance(func, ast.Name | ast.Attribute) else None
+        )
+        if target == "importlib.import_module" or (
+            isinstance(func, ast.Name) and func.id == "__import__" and func.id not in names
+        ):
+            yield first.value
 
 
 def derive(files: Files) -> Derived:
@@ -1302,6 +1379,8 @@ def derive(files: Files) -> Derived:
         public_sites=derive_public_sites(files, sites),
         unruled_network_uses=unruled,
         unclassified_imports=derive_unclassified_imports(files),
+        stale_scoped_locals=derive_stale_scoped_locals(files),
+        unparsable=derive_unparsable(files),
         stale_exclusions=stale,
     )
 
@@ -1648,10 +1727,21 @@ def check_document(
         f"RUNTIME_LIBRARIES, with the reason): {d.unclassified_imports[:4]}",
     )
     check(
+        "M15",
+        not d.unparsable,
+        f"scanned files that do not parse (the scan cannot see them): {d.unparsable[:4]}",
+    )
+    check(
+        "M15",
+        not d.stale_scoped_locals,
+        f"scoped local entries no importer needs any more: {d.stale_scoped_locals[:4]}",
+    )
+    check(
         "M15", not d.stale_exclusions, f"exclusions no use needs any more: {d.stale_exclusions[:4]}"
     )
     reasons = [*NON_NETWORK.values(), *SCOPED_NON_NETWORK.values()]
     reasons += [*LOCAL_MODULES.values(), *RUNTIME_LIBRARIES.values()]
+    reasons += [*SCOPED_LOCAL_MODULES.values()]
     reasons += [r for _, r in CLOSED_NETWORK_NAMES.values()]
     check(
         "M15", all(isinstance(r, str) and r.strip() for r in reasons), "an exclusion with no reason"
@@ -2469,6 +2559,107 @@ FAULTS: list[Fault] = [
             "workers/training/rendezvous.py",
             "import torch.distributed\n\n\ndef join(url):\n"
             '    torch.distributed.init_process_group("gloo", init_method=url)\n',
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    # FTF-1804-F2-F1 (certifier r1): from-imports, literal imports by name, parse failures,
+    # and ctypes scoped to its reviewed importers.
+    (
+        "an unclassified module reached only by a from-import",
+        None,
+        _add_file(
+            "workers/data/curl_pull.py",
+            "from pycurl import Curl\n\n\ndef handle():\n    return Curl()\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "an unclassified module reached only by a dotted from-import",
+        None,
+        _add_file(
+            "workers/data/feed_api.py",
+            "from feedparser.api import parse\n\n\ndef pull(url):\n    return parse(url)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a network library imported by a literal name (importlib.import_module)",
+        None,
+        _add_file(
+            "workers/data/dyn_requests.py",
+            "import importlib\n\n\ndef pull(url):\n"
+            '    return importlib.import_module("requests").get(url)\n',
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a network library imported by a literal name (from importlib import import_module)",
+        None,
+        _add_file(
+            "workers/data/dyn_urllib.py",
+            "from importlib import import_module\n\n\ndef pull(url):\n"
+            '    return import_module("urllib.request").urlopen(url)\n',
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a network library imported by a literal name (__import__)",
+        None,
+        _add_file(
+            "workers/data/dyn_socket.py",
+            'def dial(host):\n    return __import__("socket").create_connection((host, 80))\n',
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "an unclassified module imported by a literal name",
+        None,
+        _add_file(
+            "workers/data/dyn_feed.py",
+            "import importlib\n\n\ndef pull(url):\n"
+            '    return importlib.import_module("feedparser").parse(url)\n',
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a scanned file that does not parse",
+        None,
+        _add_file("workers/data/broken.py", "def pull(:\n    return None\n"),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "ctypes in a module its scoped entry does not name",
+        None,
+        _add_file(
+            "workers/data/libc_call.py",
+            "import ctypes\n\n\ndef libc():\n    return ctypes.CDLL(None)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a scoped ctypes entry its importer no longer needs",
+        None,
+        _code(
+            "workers/training/adapters/axolotl_adapter/trainer_guard.py",
+            lambda x: _mutate(x, "import ctypes\n", "\n"),
         ),
         None,
         None,
