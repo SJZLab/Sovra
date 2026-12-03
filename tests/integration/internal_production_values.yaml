@@ -6,6 +6,7 @@ images:
 providedStandIn:
   enabled: true
 clusterServiceNetwork: 10.96.0.0/12
+clusterPodNetwork: 10.244.0.0/16
 provided:
   # The stand-ins are Services, so they resolve in the cluster's Service network.
   network: 10.96.0.0/12
