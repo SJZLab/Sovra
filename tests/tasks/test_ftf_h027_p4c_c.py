@@ -849,6 +849,32 @@ def test_declared_containment() -> None:
                 ),
                 hf.HuggingFaceDestinationRefusedError,
             ),
+            # Control-plane advisory A1 (P4c-C certification): the composed sub-resolvers
+            # tighten too when called directly with an explicit policy.
+            (
+                "GitHub commit tree",
+                lambda p: snapshot.fetch_commit_tree_sha(
+                    token="ghs_test",
+                    repository_identity="o/r",
+                    commit_sha=SHA,
+                    base_url=base,
+                    policy=p,
+                    security_profile="zero_egress",
+                ),
+                token_mod.GitHubDestinationRefusedError,
+            ),
+            (
+                "GitHub tree listing",
+                lambda p: snapshot.list_tree_recursive(
+                    token="ghs_test",
+                    repository_identity="o/r",
+                    tree_sha=TREE,
+                    base_url=base,
+                    policy=p,
+                    security_profile="zero_egress",
+                ),
+                token_mod.GitHubDestinationRefusedError,
+            ),
             (
                 "base-model digest",
                 lambda p: digest.verify_or_compute_weights_digest(
@@ -1470,6 +1496,18 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         "a tcp declaration admitted as a read",
         r"except pb\.InvalidBoundaryRequestError:\n                pass",
         "except pb.InvalidBoundaryRequestError:\n                return effective, None",
+    ),
+    (
+        SNAPSHOT,
+        "the commit-tree resolver drops the caller's explicit policy",
+        r"(?s)(def fetch_commit_tree_sha\(.*?GitHubDestinationRefusedError, )policy\)",
+        r"\1None)",
+    ),
+    (
+        SNAPSHOT,
+        "the tree-listing resolver drops the caller's explicit policy",
+        r"(?s)(def list_tree_recursive\(.*?GitHubDestinationRefusedError, )policy\)",
+        r"\1None)",
     ),
     (
         SNAPSHOT,
