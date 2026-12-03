@@ -1224,9 +1224,17 @@ describe("[UX05-BROWSER] round 3, point 3: MISSING-STATES", () => {
   ])("%s: a visible busy indicator after 1 s and an aria-busy trigger", async (id, trigger) => {
     const { page } = await openState(byId(id), "en", "light");
     try {
-      await page.locator('[role="status"]').waitFor({ state: "visible", timeout: 5000 });
+      // The visible busy indicator (Pending); the screen's announcer region is a second status.
+      await page
+        .locator('[role="status"][aria-busy="true"]')
+        .waitFor({ state: "visible", timeout: 5000 });
       expect(await page.getByTestId(trigger).getAttribute("aria-busy")).toBe("true");
-      expect(await page.getByTestId(trigger).isDisabled()).toBe(true);
+      // FTF-UX07: busy, not natively disabled, so keyboard focus is kept.
+      // (Playwright's isDisabled() also counts aria-disabled, so read the DOM property.)
+      expect(
+        await page.getByTestId(trigger).evaluate((el) => (el as HTMLButtonElement).disabled),
+      ).toBe(false);
+      expect(await page.getByTestId(trigger).getAttribute("aria-disabled")).toBe("true");
     } finally {
       await page.close();
     }

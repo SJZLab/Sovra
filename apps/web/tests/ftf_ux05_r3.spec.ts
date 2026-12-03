@@ -671,11 +671,19 @@ describe("0308 empty / loading states", () => {
       renderMapping();
       fireEvent.click(screen.getByTestId(testId));
       expect(screen.getByTestId(testId).getAttribute("aria-busy")).toBe("true");
-      expect((screen.getByTestId(testId) as HTMLButtonElement).disabled).toBe(true);
+      // FTF-UX07: busy, not natively disabled (focus stays on it).
+      expect((screen.getByTestId(testId) as HTMLButtonElement).disabled).toBe(false);
+      expect(screen.getByTestId(testId).getAttribute("aria-disabled")).toBe("true");
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1300);
       });
-      expect(screen.getByRole("status").textContent).toContain(label);
+      // Pending says it; the screen's announcer region is a second (empty) status.
+      expect(
+        screen
+          .getAllByRole("status")
+          .map((el) => el.textContent)
+          .join(" "),
+      ).toContain(label);
     },
   );
 });
@@ -998,7 +1006,7 @@ describe("named faults now pinned", () => {
     fireEvent.click(screen.getByTestId("confirm-change-button"));
     await waitFor(() => expect(screen.getByTestId("mapping-notice")).toBeTruthy());
     expect(screen.getByTestId("mapping-notice").getAttribute("role")).toBe("status");
-    expect(screen.getByRole("status").textContent).toContain("2 -> 3");
+    expect(screen.getByTestId("mapping-notice").textContent).toContain("2 -> 3");
   });
 
   test("R3-focus 0308: a failed write puts focus on the announced write-error (the Confirm button disables while writing); success lands on the changed state", async () => {

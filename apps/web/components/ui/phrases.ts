@@ -292,6 +292,16 @@ export const PHRASES = {
 
   // FTF-0308 (model-to-artifact mapping).
   mappingLoadMapping: { en: "Load mapping", ar: "تحميل الربط" },
+  // FTF-UX07: results announced at any speed ("label: N" needs no number agreement).
+  mappingLoadedResult: { en: "Mapping loaded.", ar: "تم تحميل الربط." },
+  mappingArtifactsResult: {
+    en: "Artifacts loaded: {n}.",
+    ar: "تم تحميل المصنفات، عددها: {n}.",
+  },
+  mappingChangesResult: {
+    en: "Changes loaded: {n}.",
+    ar: "تم تحميل التغييرات، عددها: {n}.",
+  },
   mappingStateMapped: {
     en: "Mapped to a trainable artifact",
     ar: "مرتبط بمصنف قابل للتدريب",
