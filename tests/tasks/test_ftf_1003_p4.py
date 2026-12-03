@@ -910,6 +910,7 @@ def run_in_thread(
         return launched[-1]
 
     stop, result = threading.Event(), []
+    documents: list[Any] = []
     run_dir = Path(pod.fx.base) / f"track-{uuid.uuid4().hex[:6]}"
     runner = threading.Thread(
         target=lambda: result.append(
@@ -922,7 +923,7 @@ def run_in_thread(
                 stop=stop,
                 run_dir=run_dir,
                 events=lambda event: None,
-                emit=lambda document: None,
+                emit=documents.append,
                 probe_interval_s=interval,
                 startup_timeout_s=30.0,
                 stop_grace_s=2.0,
@@ -932,6 +933,7 @@ def run_in_thread(
     )
     runner.stop = stop  # type: ignore[attr-defined]
     runner.run_dir = run_dir  # type: ignore[attr-defined]
+    runner.documents = documents  # type: ignore[attr-defined]
     runner.start()
     return pod, runner, launched, result
 
@@ -1111,9 +1113,12 @@ def pod_fail_closed(fx: Any) -> None:
             check("pod: unverifiable stop: ready", wait_ready(pod.front_port))
             runner.stop.set()  # type: ignore[attr-defined]
             runner.join(40)
+            last = runner.documents[-1] if runner.documents else {}  # type: ignore[attr-defined]
             check(
-                f"pod: an engine group not verified gone after a stop -> FAILED termination_unverified ({result})",
-                result == [sp.EXIT_FAILED],
+                f"pod: an engine group not verified gone after a stop -> FAILED termination_unverified ({result} {last})",
+                result == [sp.EXIT_FAILED]
+                and last.get("status") == "FAILED"
+                and last.get("code") == "termination_unverified",
             )
         finally:
             for process in launched:
