@@ -17,6 +17,10 @@ tests/integration/test_internal_placement.py P04 and statically by its S16):
   G5 the admin's writes are not parameter-checked by the gate (MLflow's own rules apply).
   G6 a Factory bucket-name prefix that is empty, malformed, or covers, equals or is covered by
      MLflow's artifact bucket, no prefix at all, or equal user names refuse to start.
+  G8 spelling and method variants: a lower- or mixed-case method is 403 before classification; on
+     the two checked routes any body key outside the exact proto-name allowlist (a camelCase alias
+     such as artifactLocation, runLink, modelId, runId, or an unknown key) is refused; a run_id is
+     checked as readable even when the source is a Factory bucket.
   G7 fail closed: an unreadable or malformed policy table, or a missing setting, stops the app
      factory (the server never answers, its health check fails).
 C1-C3 drive packages/integrations/mlflow/client.py's ensure_registered_model against a scripted
@@ -79,9 +83,10 @@ class FakePolicy:
         ("POST", "/api/3.0/mlflow/gateway/secrets/create"): "deny",
     }
 
-    def classify(self, method: str, path: str) -> tuple[str, str] | None:
-        cls = self.TABLE.get((method, path))
-        return (cls, path) if cls else None
+    def classify(self, method: str, path: str) -> tuple[str, str, str] | None:
+        # Like werkzeug's Map, matching upper-cases the method; the rule's own method is returned.
+        cls = self.TABLE.get((method.upper(), path))
+        return (cls, path, method.upper()) if cls else None
 
 
 class Inner:
@@ -517,9 +522,99 @@ def g7() -> None:
                 os.environ[k] = v
 
 
+def g8() -> None:
+    f = basic("sovra-factory")
+    mv = "/api/2.0/mlflow/model-versions/create"
+    ex = "/api/2.0/mlflow/experiments/create"
+    for label, method, path, body, want in (
+        ("a lower-case post", "post", mv, {"name": "m", "source": RUN_URI}, (403, "denied")),
+        (
+            "a mixed-case Post",
+            "Post",
+            ex,
+            {"name": "e", "artifact_location": "s3://mlflow-artifacts/1"},
+            (403, "denied"),
+        ),
+        ("a lower-case get", "get", "/api/2.0/mlflow/runs/get", None, (403, "denied")),
+        (
+            "artifactLocation",
+            "POST",
+            ex,
+            {"name": "e", "artifactLocation": "s3://mlflow-artifacts/1"},
+            (400, "refused"),
+        ),
+        ("an unknown experiment key", "POST", ex, {"name": "e", "x": 1}, (400, "refused")),
+        (
+            "runLink",
+            "POST",
+            mv,
+            {"name": "m", "source": "s3://sovra-training/m", "runLink": "http://x"},
+            (400, "refused"),
+        ),
+        (
+            "modelId",
+            "POST",
+            mv,
+            {"name": "m", "source": "s3://sovra-training/m", "modelId": "m-1"},
+            (400, "refused"),
+        ),
+        (
+            "runId (an alias the gate would not check)",
+            "POST",
+            mv,
+            {"name": "m", "source": RUN_URI, "runId": RUN},
+            (400, "refused"),
+        ),
+        (
+            "a Factory bucket with an unreadable run_id",
+            "POST",
+            mv,
+            {"name": "m", "source": "s3://sovra-training/m", "run_id": OTHER_RUN},
+            (400, "refused"),
+        ),
+        (
+            "a Factory bucket with a malformed run_id",
+            "POST",
+            mv,
+            {"name": "m", "source": "s3://sovra-training/m", "run_id": "x"},
+            (400, "refused"),
+        ),
+        (
+            "a Factory bucket with a readable run_id",
+            "POST",
+            mv,
+            {"name": "m", "source": "s3://sovra-training/m", "run_id": RUN, "tags": []},
+            (200, ""),
+        ),
+        (
+            "every allowed key",
+            "POST",
+            mv,
+            {
+                "name": "m",
+                "source": RUN_URI,
+                "run_id": RUN,
+                "tags": [],
+                "description": "d",
+            },
+            (200, ""),
+        ),
+    ):
+        inner = Inner()
+        got = request(make(inner), method, path, f, body)
+        forwarded = [c for c in inner.calls if c[1] == path]
+        check(
+            "G8",
+            f"{label}: {want[0]}",
+            got == want and bool(forwarded) == (want[0] == 200),
+            (got, inner.calls),
+        )
+
+
 def main() -> int:
     g1_g2()
     g3_g5()
+    g8()
     g6()
     g7()
     c1_c3()

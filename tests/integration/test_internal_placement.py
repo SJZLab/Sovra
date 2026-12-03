@@ -150,6 +150,7 @@ SOURCES = {
 GATE_DENY_FAMILIES = re.compile(
     r"/gateway|/skills|/mcp-servers|/scorers?(/|$)|/genai|/prompt-optimization|/assistant|/jobs"
     r"|/webhooks|/demo|/ui-telemetry|^/v1/traces|/unified-traces|/get-online-trace-details"
+    r"|/issues/invoke|/issues/schedule"
 )
 
 
@@ -1702,15 +1703,24 @@ def gate_verdict_faults() -> int:
         },
         "factory_fields": {
             **{f"GET /api/2.0/mlflow/r{i}": ["name"] for i in range(10)},
-            "POST /api/2.0/mlflow/experiments/create": ["artifact_location", "name", "tags"],
+            "POST /api/2.0/mlflow/experiments/create": [
+                "artifactLocation",
+                "artifact_location",
+                "name",
+                "tags",
+            ],
             "POST /api/2.0/mlflow/model-versions/create": [
+                "modelId",
                 "model_id",
                 "name",
+                "runId",
+                "runLink",
                 "run_id",
                 "run_link",
                 "source",
             ],
         },
+        "variants": dict(GATE_VARIANTS),
         "factory_bucket_served": [500, False],
     }
 
@@ -1759,6 +1769,23 @@ def gate_verdict_faults() -> int:
             )
         ),
         "the factory routes' request messages not read": out(alter(factory_fields={})),
+        "a factory route gaining a camelCase location field": out(
+            alter(
+                factory_fields={
+                    **clean["factory_fields"],
+                    "GET /api/2.0/mlflow/r1": ["name", "artifactUri"],
+                }
+            )
+        ),
+        "an artifactLocation alias accepted": out(
+            alter(variants={**GATE_VARIANTS, "artifactLocation": [200, ""]})
+        ),
+        "a runLink alias accepted": out(alter(variants={**GATE_VARIANTS, "runLink": [200, ""]})),
+        "a lower-case post let through": out(alter(variants={**GATE_VARIANTS, "post": [400, ""]})),
+        "a Factory-bucket source with a foreign run_id accepted": out(
+            alter(variants={**GATE_VARIANTS, "bucket with foreign run_id": [200, ""]})
+        ),
+        "the variants not probed": out(alter(variants={})),
         "a Factory-bucket source served back by MLflow": out(
             alter(factory_bucket_served=[200, True])
         ),
@@ -1977,11 +2004,28 @@ def isolation_control() -> tuple[bool | None, bool | None]:
 
 GATE_PROBE = ROOT / "tests/integration/placement_mlflow_gate_probe.py"
 # The factory routes' request fields that carry a source or location, read from MLflow 3.18.0's own
-# request messages: exactly the ones the gate checks. A release adding one turns P04 red.
-LOCATION_FIELD = re.compile(r"source|location|link|uri|path|model_id|artifact")
+# request messages under both spellings MLflow parses (proto name and camelCase json_name): exactly
+# the ones the gate checks. A release adding one turns P04 red.
+LOCATION_FIELD = re.compile(r"source|location|link|uri|path|model_?id|artifact", re.IGNORECASE)
 GATE_CHECKED_FIELDS = {
-    "POST /api/2.0/mlflow/experiments/create": ["artifact_location"],
-    "POST /api/2.0/mlflow/model-versions/create": ["model_id", "run_link", "source"],
+    "POST /api/2.0/mlflow/experiments/create": ["artifactLocation", "artifact_location"],
+    "POST /api/2.0/mlflow/model-versions/create": [
+        "modelId",
+        "model_id",
+        "runLink",
+        "run_link",
+        "source",
+    ],
+}
+# Each variant of the attack and the status the gate must give it.
+GATE_VARIANTS = {
+    "artifactLocation": [400, "refused"],
+    "modelId": [400, "refused"],
+    "runLink": [400, "refused"],
+    "runId alias": [400, "refused"],
+    "post": [403, "denied"],
+    "Post": [403, "denied"],
+    "bucket with foreign run_id": [400, "refused"],
 }
 FACTORY_ROUTE_COUNT = 12
 
@@ -2033,6 +2077,10 @@ def mlflow_gate_verdict(out: str) -> dict[str, bool]:
         ),
         "an attacker-owned model version with a foreign source is refused (400)": bool(g["attack"])
         and all(v == [400, "refused"] for v in g["attack"].values()),
+        "every spelling, method-case and foreign-run variant of the attack is refused": g.get(
+            "variants"
+        )
+        == GATE_VARIANTS,
         "the foreign artifact is never read back": bool(g["reads"])
         and all(v[0] in (401, 403, 404) and not v[2] for v in g["reads"].values()),
         "a foreign artifact_location is refused (400)": g["artifact_location"] == [400, "refused"],

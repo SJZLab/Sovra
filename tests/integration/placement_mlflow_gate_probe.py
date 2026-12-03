@@ -95,8 +95,9 @@ def served() -> list[list[str]]:
 
 
 def request_fields(routes: list[list[str]]) -> dict[str, list[str]]:
-    """For each factory route, the fields of MLflow's own request message (its protobuf), so the
-    proof can pin which of them carry a source or location."""
+    """For each factory route, the fields of MLflow's own request message (its protobuf), under both
+    spellings MLflow's parser accepts (the proto name and the camelCase json_name), so the proof can
+    pin which of them carry a source or location."""
     from mlflow.protos import databricks_pb2, model_registry_pb2, service_pb2
 
     wanted = {(m, r) for m, r in routes}
@@ -107,7 +108,9 @@ def request_fields(routes: list[list[str]]) -> dict[str, list[str]]:
             for ep in rpc.endpoints:
                 key = (ep.method, f"/api/{ep.since.major}.{ep.since.minor}{ep.path}")
                 if key in wanted:
-                    found[f"{key[0]} {key[1]}"] = sorted(f.name for f in method.input_type.fields)
+                    found[f"{key[0]} {key[1]}"] = sorted(
+                        {n for f in method.input_type.fields for n in (f.name, f.json_name)}
+                    )
     return found
 
 
@@ -166,6 +169,61 @@ def main() -> int:
             body["run_id"] = rid
         status, gate, _ = call("POST", "/api/2.0/mlflow/model-versions/create", FACTORY, body)
         attack[label] = [status, gate]
+    # Spelling and method variants of the same attack: a json_name alias of a refused field, a
+    # lower-case method (werkzeug upper-cases it), a Factory-bucket source carrying a foreign run.
+    variants: dict[str, list[object]] = {}
+    variant_cases: list[tuple[str, str, str, dict[str, object]]] = [
+        (
+            "artifactLocation",
+            "POST",
+            "/api/2.0/mlflow/experiments/create",
+            {
+                "name": f"sovra-factory-camel-{tag}",
+                "artifactLocation": f"s3://mlflow-artifacts/{eid}",
+            },
+        ),
+        (
+            "modelId",
+            "POST",
+            "/api/2.0/mlflow/model-versions/create",
+            {
+                "name": model,
+                "source": "s3://sovra-training/models/m2",
+                "modelId": "m-0123456789abcdef0123456789abcdef",
+            },
+        ),
+        (
+            "runLink",
+            "POST",
+            "/api/2.0/mlflow/model-versions/create",
+            {"name": model, "source": "s3://sovra-training/models/m2", "runLink": uri},
+        ),
+        (
+            "runId alias",
+            "POST",
+            "/api/2.0/mlflow/model-versions/create",
+            {"name": model, "source": uri, "runId": rid},
+        ),
+        ("post", "post", "/api/2.0/mlflow/model-versions/create", {"name": model, "source": uri}),
+        (
+            "Post",
+            "Post",
+            "/api/2.0/mlflow/experiments/create",
+            {
+                "name": f"sovra-factory-case-{tag}",
+                "artifact_location": f"s3://mlflow-artifacts/{eid}",
+            },
+        ),
+        (
+            "bucket with foreign run_id",
+            "POST",
+            "/api/2.0/mlflow/model-versions/create",
+            {"name": model, "source": "s3://sovra-training/models/m2", "run_id": rid},
+        ),
+    ]
+    for label, method, route, variant in variant_cases:
+        status, gate, _ = call(method, route, FACTORY, variant)
+        variants[label] = [status, gate]
     reads = {}
     for label, p in (
         (
@@ -234,6 +292,7 @@ def main() -> int:
     ]
     report.update(
         attack=attack,
+        variants=variants,
         reads=reads,
         artifact_location=artifact_location,
         gateway=gateway,

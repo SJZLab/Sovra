@@ -19,13 +19,19 @@ Identity is the HTTP Basic user name; MLflow's own basic-auth app, behind this l
 the password and its per-experiment permissions. No credential: 401 (only /health is open). Any
 other user name than the two the deployment declares: 403.
 
+Requests: only exact upper-case methods (a lower-case `post` would match werkzeug's rule yet miss
+the parameter checks below); the (method, rule) used for every decision is the matched rule's.
+
 Parameter rules for a non-admin caller. The factory routes whose MLflow request message carries a
-source or location field are exactly two (the placement proof pins this against MLflow's own
-request messages): experiments/create (`artifact_location`) and model-versions/create (`source`,
-`run_link`, `model_id`). Every other route that takes one (model-version update, logged-model
+source or location field, under its proto name or its camelCase json_name, are exactly two (the
+placement proof pins both spellings against MLflow's own request messages): experiments/create
+(`artifact_location`) and model-versions/create (`source`, `run_link`, `model_id`). On those two the
+body may hold only an exact allowlist of proto field names; any other key, an alias included, is
+refused. Every other route that takes one (model-version update, logged-model
 registration, the ajax variants, ...) is not a factory route, so a non-admin never reaches it.
-  * experiments/create: an `artifact_location` is refused (400).
-  * model-versions/create: a `run_link` or `model_id` is refused; the `source` is normalised
+  * experiments/create: only `name` and `tags` (so no artifact location in any spelling).
+  * model-versions/create: only `name`, `source`, `run_id`, `tags`, `description`; a `run_id`, when
+    sent, must be a run the caller can read whatever the source; the `source` is normalised
     first (printable ASCII only; no `%`, `\\`, `?`, `#` or whitespace; no empty, `.` or `..`
     path segment) and then accepted in exactly two cases, compared exactly and case-sensitively:
       (i)  it is the artifact URI of the `run_id` given in the same request, or that URI followed
@@ -67,6 +73,16 @@ GATE_HEADER = b"x-sovra-gate"
 MAX_BODY = 1024 * 1024
 MODEL_VERSION_CREATE = ("POST", "/api/2.0/mlflow/model-versions/create")
 EXPERIMENT_CREATE = ("POST", "/api/2.0/mlflow/experiments/create")
+# The only body keys a non-admin may send on the two routes whose MLflow message carries a source
+# or location. Exact proto field names: MLflow also accepts each field's camelCase json_name, so
+# any other key -- an alias of a refused field included -- is refused, never interpreted.
+ALLOWED_KEYS = {
+    EXPERIMENT_CREATE: frozenset({"name", "tags"}),
+    MODEL_VERSION_CREATE: frozenset({"name", "source", "run_id", "tags", "description"}),
+}
+# Exact, upper-case HTTP methods only: werkzeug and Flask upper-case a method before matching, so
+# a lower-case one would match a rule yet miss the gate's own (method, rule) parameter checks.
+METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 _BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 _NAME_PREFIX = re.compile(r"[a-z0-9][a-z0-9.-]{0,61}")
 _UNSAFE = re.compile(r"[^\x21-\x7e]|[%\\?#]")
@@ -166,8 +182,8 @@ class Policy:
         data = json.loads(path.read_text(encoding="utf-8"))
         return cls({k: data[k] for k in CLASSES})
 
-    def classify(self, method: str, path: str) -> tuple[str, str] | None:
-        """(class, rule) for a request, or None when no pinned route matches it."""
+    def classify(self, method: str, path: str) -> tuple[str, str, str] | None:
+        """(class, rule, rule method) for a request, or None when no pinned route matches it."""
         from werkzeug.exceptions import HTTPException
         from werkzeug.routing import RequestRedirect
 
@@ -177,7 +193,7 @@ class Policy:
         except (HTTPException, RequestRedirect):
             return None
         m, rule = str(endpoint).split(" ", 1)
-        return self.classes[(m, rule)], rule
+        return self.classes[(m, rule)], rule, m
 
 
 def _basic_user(headers: Iterable[tuple[bytes, bytes]]) -> str | None:
@@ -234,6 +250,9 @@ class SovraGate:
             await send({"type": "websocket.close", "code": 1008})
             return
         method, path = scope["method"], scope["path"]
+        if method not in METHODS:
+            await _reply(send, 403, "PERMISSION_DENIED", "method not permitted", b"denied")
+            return
         if path == "/health" and method in ("GET", "HEAD"):
             await self.app(scope, receive, send)
             return
@@ -250,7 +269,7 @@ class SovraGate:
             await _reply(send, 403, "PERMISSION_DENIED", "route not permitted", b"denied")
             return
         assert match is not None
-        key = (method, match[1])
+        key = (match[2], match[1])
         if user == self.admin_user or key not in (MODEL_VERSION_CREATE, EXPERIMENT_CREATE):
             await self.app(scope, receive, send)
             return
@@ -271,24 +290,28 @@ class SovraGate:
             return "body is not JSON"
         if not isinstance(request, dict):
             return "body is not a JSON object"
+        extra = sorted(set(request) - ALLOWED_KEYS[key])
+        if extra:
+            # artifact_location / artifactLocation, model_id / modelId, run_link / runLink, any
+            # other alias or unknown field: refused before MLflow can interpret it.
+            return "field not permitted: " + ",".join(k[:40] for k in extra)[:200]
         if key == EXPERIMENT_CREATE:
-            if request.get("artifact_location"):
-                return "artifact_location is not permitted"
             return None
-        if request.get("model_id"):
-            return "a logged-model reference is not permitted"
-        if request.get("run_link"):
-            return "a run link is not permitted"
         source = request.get("source")
         if not isinstance(source, str) or not source or _UNSAFE.search(source):
             return "source is not permitted"
+        run_id = request.get("run_id")
+        uri = None
+        if run_id is not None:
+            # A run id is checked whatever the source: the caller must be able to read the run.
+            if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+                return "run_id is not permitted"
+            uri = await self._readable_run_uri(run_id, scope)
+            if not uri:
+                return "run_id is not permitted"
         s3 = _s3(source)
         if s3 is not None and s3[0].startswith(self.bucket_prefixes):
             return None
-        run_id = request.get("run_id")
-        if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
-            return "source is not permitted"
-        uri = await self._readable_run_uri(run_id, scope)
         if not uri:
             return "source is not permitted"
         if source == uri:

@@ -1,5 +1,5 @@
 {
- "_comment": "FTF-R008-P1-F2: every (method, route) MLflow 3.18.0 serves, classified for sovra_mlflow_gate.py. factory: exactly what packages/integrations/mlflow/client.py calls; admin: the operator's UI and API; deny: denied to everyone. A route not listed here is denied, and tests/integration/test_internal_placement.py fails until it is classified.",
+ "_comment": "FTF-R008-P1-F2: every (method, route) MLflow 3.18.0 serves, classified for sovra_mlflow_gate.py. factory: exactly what packages/integrations/mlflow/client.py calls; admin: the operator's UI and API; deny: denied to everyone (AI Gateway and proxy, scorers, GenAI evaluation, issue detection that calls an LLM, prompt optimisation, assistant, MCP and skill registries, jobs, webhooks, demo, OTLP ingest). A route not listed here is denied, and tests/integration/test_internal_placement.py fails until it is classified.",
  "mlflow_version": "3.18.0",
  "factory": [
   [
@@ -487,14 +487,6 @@
   [
    "PATCH",
    "/ajax-api/3.0/mlflow/issues/<issue_id>"
-  ],
-  [
-   "POST",
-   "/ajax-api/3.0/mlflow/issues/invoke"
-  ],
-  [
-   "POST",
-   "/ajax-api/3.0/mlflow/issues/schedule/state"
   ],
   [
    "POST",
@@ -1621,6 +1613,14 @@
   [
    "POST",
    "/ajax-api/3.0/mlflow/genai/evaluate/invoke"
+  ],
+  [
+   "POST",
+   "/ajax-api/3.0/mlflow/issues/invoke"
+  ],
+  [
+   "POST",
+   "/ajax-api/3.0/mlflow/issues/schedule/state"
   ],
   [
    "GET",
