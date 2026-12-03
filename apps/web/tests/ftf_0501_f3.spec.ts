@@ -463,7 +463,10 @@ test("F3-6 an unknown rejection reason names the next step in English too, the c
   });
   await waitFor(() => expect(screen.getByTestId("upload-rejected-text")).toBeTruthy());
   const alert = screen.getByTestId("upload-rejected-text");
-  expect(alert.textContent).toBe(M0501.rejectedUnknown.en.replace("{code}", "brand_new"));
+  // FTF-0501-F4 (F9): the English next-step sentence itself, as a literal.
+  expect(alert.textContent).toBe(
+    "The upload was rejected for a reason this screen does not recognise (brand_new). Start a new upload; if this happens again, give this reference to an administrator.",
+  );
   expect(alert.querySelectorAll("bdi")).toHaveLength(1);
   expect(alert.textContent!.split("brand_new")).toHaveLength(2);
   cleanup();
@@ -501,5 +504,27 @@ test("F4-1 role_not_authorized, tenant_mismatch and not_authenticated name their
       expect(text, `${locale} ${code}`).toContain(phrase(key, locale));
       expect(text, `${locale} ${code}`).not.toMatch(/retried|إعادة المحاولة/);
     }
+  }
+});
+
+test("F4-2 a rejection with no reason names the next step (en and ar)", async () => {
+  for (const [locale, want] of [
+    [
+      "en",
+      "The upload was rejected. Start a new upload; if this happens again, ask an administrator.",
+    ],
+    ["ar", "رُفض الرفع. ابدأ رفعًا جديدًا؛ وإن تكرر ذلك فاطلب المساعدة من مسؤول النظام."],
+  ] as const) {
+    cleanup();
+    replies = {};
+    window.localStorage.clear();
+    seedDraft();
+    render(createElement(ResumableDatasetUploadUI, { ...PROPS, locale }));
+    enqueue("GET", SESSION_URL, ok(session({ status: "rejected", rejection_reason: null })));
+    fireEvent.change(screen.getByTestId("upload-resume-file-input"), {
+      target: { files: [testFile(FILE_BYTES)] },
+    });
+    await waitFor(() => expect(screen.getByTestId("upload-rejected-text").textContent).toBe(want));
+    expect(screen.getByTestId("upload-new-button")).toBeTruthy();
   }
 });

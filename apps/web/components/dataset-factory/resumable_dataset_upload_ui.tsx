@@ -1237,7 +1237,7 @@ function UploadInner({
       const reason = current.rejection_reason;
       setErrorMessage(
         reason === null
-          ? txt("rejected")
+          ? txt("rejectedNoReason")
           : (codeText(reason) ?? txtData("rejectedUnknown", { code: reason })),
       );
       setPhase("rejected");
