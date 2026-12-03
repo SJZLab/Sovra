@@ -47,6 +47,8 @@ def _endpoint(environ: dict[str, str]) -> str:
     if scheme not in ("http", "https") or not port.isdigit():
         raise SystemExit("SOVRA_STORAGE_S3_SCHEME must be http or https and the port a number")
     return f"{scheme}://{parts['SOVRA_STORAGE_S3_HOST']}:{port}"
+
+
 # The storage is up but not yet usable: these are worth waiting for. Anything else is final.
 RETRY_CODES = frozenset(
     {"InvalidAccessKeyId", "ServiceUnavailable", "SlowDown", "InternalError", "RequestTimeout"}
