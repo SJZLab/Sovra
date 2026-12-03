@@ -334,7 +334,8 @@ class BodyMeter:
         window = self._budget.window_s
         self._samples.append((now, self._read))
         cutoff = now - window
-        while len(self._samples) >= 2 and self._samples[1][0] <= cutoff:
+        # The newest sample is `now`, never at or before the cutoff, so two always remain.
+        while self._samples[1][0] <= cutoff:
             self._samples.popleft()
         if now - self._started >= window and self._read - self._samples[0][1] < rate * window:
             self.stop()

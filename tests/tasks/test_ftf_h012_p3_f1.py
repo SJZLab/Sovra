@@ -178,6 +178,9 @@ class _Drip(socketserver.BaseRequestHandler):
                     + b"\r\nConnection: close\r\n\r\n"
                     + huge
                 )
+            elif mode == "stall":
+                self.request.sendall(head + body[:1])
+                time.sleep(30.0)
             elif mode == "pause":
                 self.request.sendall(head)
                 time.sleep(1.0)
@@ -868,6 +871,113 @@ def part_b() -> None:
     with pb.open_boundary_stream(declared, "source", f"{BASE}/fast", **PROFILES) as sized:
         first = sized.read(10)
     check(cid, f"a sized read returns exactly its size ({len(first)})", first == BODY[:10])
+    # The header deadline does not shorten the body's reads in the boundary either.
+    paused_stream = outcome(
+        lambda: drain(
+            pb.open_boundary_stream(
+                declared, "source", f"{BASE}/pause", timeout=3.0, deadline=0.6, **PROFILES
+            )
+        )
+    )
+    paused_fetch = outcome(
+        lambda: pb.boundary_fetch(
+            declared, "source", f"{BASE}/pause", timeout=3.0, deadline=0.6, **PROFILES
+        ).body
+    )
+    check(
+        cid,
+        f"in-boundary bodies that pause past the header deadline but within the read timeout "
+        f"are read whole ({type(paused_stream).__name__}, {type(paused_fetch).__name__})",
+        paused_stream == BODY and paused_fetch == BODY,
+    )
+    # boundary_fetch: a sized or a close-delimited body past its total is a deadline.
+    for dripped in ("bdrip", "cdrip"):
+        got, took = timed(
+            partial(
+                pb.boundary_fetch,
+                declared,
+                "source",
+                f"{BASE}/{dripped}",
+                body_budget=og.BodyBudget(total_s=0.5),
+                **PROFILES,
+            )
+        )
+        check(
+            cid,
+            f"boundary_fetch: a {dripped} body past its total is BoundaryDeadlineError "
+            f"({type(got).__name__}, {took:.2f} s)",
+            type(got) is pb.BoundaryDeadlineError and took < 2.0,
+        )
+    # A boundary stream read broken after the watchdog fired is a deadline; before, a failure.
+    stream_kinds = []
+    for expire in (True, False):
+
+        class _BrokenResponse:
+            length = None
+
+            def read1(self, _size: int) -> bytes:
+                raise og.IncompleteRead(b"")
+
+        broken_stream = object.__new__(pb.BoundaryStream)
+        broken_stream._response = _BrokenResponse()  # type: ignore[assignment]
+        broken_stream._meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=60.0))
+        broken_stream._meter.expired = expire
+        stream_kinds.append(type(outcome(partial(broken_stream.read, 10))).__name__)
+        broken_stream._meter.stop()
+    check(
+        cid,
+        f"a boundary stream read broken after the watchdog is BoundaryDeadlineError, before it "
+        f"BoundaryTransportError ({stream_kinds})",
+        stream_kinds == ["BoundaryDeadlineError", "BoundaryTransportError"],
+    )
+
+    # A buffered read that the watchdog breaks with an error (as TLS does when its socket is
+    # shut down) is a deadline; the same error inside the budget is a transport failure.
+    class _BrokenRead:
+        status = 200
+        length = None
+
+        def read(self, _n: int) -> bytes:
+            time.sleep(0.4)
+            raise ConnectionResetError("the socket was shut down")
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return []
+
+    class _NoSock:
+        sock = None
+
+        def close(self) -> None:
+            pass
+
+    real_open_fn = pb._open
+    pb._open = lambda *_a, **_k: (_NoSock(), _BrokenRead())  # type: ignore[assignment]
+    try:
+        perform_kinds = [
+            type(
+                outcome(
+                    partial(
+                        pb._perform,
+                        f"{BASE}/x",
+                        cast(Any, None),
+                        "GET",
+                        {},
+                        None,
+                        5.0,
+                        body_budget=og.BodyBudget(total_s=total),
+                    )
+                )
+            ).__name__
+            for total in (0.2, 30.0)
+        ]
+    finally:
+        pb._open = real_open_fn
+    check(
+        cid,
+        f"a buffered read broken after the watchdog is BoundaryDeadlineError, inside the budget "
+        f"BoundaryTransportError ({perform_kinds})",
+        perform_kinds == ["BoundaryDeadlineError", "BoundaryTransportError"],
+    )
     # Every entry point refuses a body budget that is not a BodyBudget, before any socket.
     not_a_budget: Any = (1.0, None, 20.0)
     refusers: tuple[tuple[str, Callable[[], Any]], ...] = (
@@ -948,6 +1058,26 @@ def part_b() -> None:
             type(floored) is og.OutboundGuardError
             and "total only" in str(floored)
             and SERVER_STATS["connections"] == before_floor,
+        )
+        # After the first byte the meter keeps watching: a body that then stalls is cut at
+        # its total, not left to the socket timeout.
+        got, took = timed(
+            lambda: drain(
+                pb.guarded_stream_fetch_in_boundary(
+                    f"{BASE}/stall",
+                    POLICY,
+                    surface="source",
+                    method="GET",
+                    timeout=10.0,
+                    body_budget=og.BodyBudget(total_s=0.5),
+                )
+            )
+        )
+        check(
+            cid,
+            f"in-boundary stream: a body that stalls after its first byte is BodyTooSlowError at "
+            f"its total ({type(got).__name__}, {took:.2f} s)",
+            isinstance(got, og.BodyTooSlowError) and took < 2.0,
         )
         for name, call in refusers:
             before_refusal = SERVER_STATS["connections"]
