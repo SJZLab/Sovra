@@ -49,6 +49,15 @@ complete, loadable artifact. In order:
      produced adapter from local files only and runs the same token ids through both; it must
      exit 0 with finite logits and a non-zero change (`artifact_load_failed` /
      `artifact_not_updated`);
+  5a. metrics (FTF-0708-P1): the trainer's own per-step series from the last checkpoint's
+     `log_history` (`training_metrics`): one record per step 1..global_step with a finite loss,
+     gradient norm, learning rate and epoch and a supervised-token count that rises every step,
+     or `metrics_series_invalid` / `non_finite_loss` / `no_supervised_tokens`; it is on the receipt;
+  6a. frozen base (FTF-0708-P1): the base directory's manifest (`base_manifest_sha256`) taken
+     before anything ran must be unchanged after load-back (`base_modified` otherwise); the
+     manifest is on the receipt and in the publication. (During training the checkpoints' content
+     check already holds optimizer state for exactly the adapter tensors: no base parameter
+     trained.)
   7. publication: only now are the checkpoint and artifact files hashed and one manifest
      (`<job>/publication.json`, written to a temporary file then renamed) records them.
      A failed run publishes nothing; its output directory is moved to `<job>/quarantine/`.
