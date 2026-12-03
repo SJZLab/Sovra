@@ -1489,7 +1489,8 @@ def _gpu_compute_devices(host: HostAccess) -> frozenset[str]:
         raise sweeper.GpuProcessesAbsent()
     if done.timed_out or done.returncode != 0:
         raise RuntimeError("the GPU process list could not be read")
-    devices = {line.strip() for line in done.stdout.splitlines() if line.strip()}
+    stripped = [line.strip() for line in done.stdout.splitlines()]
+    devices = {line for line in stripped if line}
     if not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):
         raise RuntimeError("the GPU process list is malformed")
     return frozenset(devices)

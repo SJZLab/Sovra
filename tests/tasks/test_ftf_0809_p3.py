@@ -42,7 +42,7 @@ import types
 import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -276,7 +276,7 @@ def section_g(module: Any = sw) -> list[bool]:
         ("only the lease reader", {"active_devices_for": lambda org: frozenset()}),
     ):
         w = t9.world()
-        holders: dict[str, Any] = {}
+        holders = {}
         claims = t9.Claims(holders=holders)
         try:
             half = asyncio.run(
@@ -784,7 +784,7 @@ def section_s() -> None:
         dlb.tenant_scoped_session_for = scoped
         dlb.list_active_device_leases = lambda session, context: listed
         try:
-            return dlb.SqlLeaseStore(lambda: None, org_a, request_id="r").active_device_uuids()
+            return dlb.SqlLeaseStore(cast(Any, lambda: None), org_a, request_id="r").active_device_uuids()
         except Exception as exc:  # noqa: BLE001
             return exc
         finally:
@@ -839,18 +839,18 @@ def section_m() -> None:
         ),
         (
             "M3 absent treated as unreadable",
-            "    except GpuProcessesAbsent:\n        return GPU_NOT_PRESENT, 0\n",
+            "    except GpuProcessesAbsent:\n        return GPU_NOT_PRESENT, 0, False\n",
             "",
         ),
         (
             "M4 an unreadable list read as empty",
-            '        await alert("inventory_unreadable")\n        return "inventory_unreadable", 0\n    if not isinstance(running',
-            '        return "checked", 0\n    if not isinstance(running',
+            '        await alert("inventory_unreadable")\n        return "inventory_unreadable", 0, True\n    if not isinstance(running',
+            '        return "checked", 0, False\n    if not isinstance(running',
         ),
         (
             "M5 the GPU check never BLOCKED",
-            '_GPU_CHECK_BLOCKED: Final = ("inventory_unreadable", "lease_store_unavailable")',
-            "_GPU_CHECK_BLOCKED: Final = ()",
+            '        return "inventory_unreadable", 0, True\n    leased',
+            '        return "inventory_unreadable", 0, False\n    leased',
         ),
         (
             "M6 the device not in the alert",
@@ -874,7 +874,7 @@ def section_m() -> None:
         ),
         (
             "M10 a lease store fault attributes",
-            '            await alert("lease_store_unavailable")\n            return "lease_store_unavailable", 0\n        if not isinstance(held',
+            '            await alert("lease_store_unavailable")\n            return "lease_store_unavailable", 0, True\n        if not isinstance(held',
             "            held = frozenset()\n        if not isinstance(held",
         ),
     ):

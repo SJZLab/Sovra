@@ -991,8 +991,6 @@ class LocalSweepResult:
         }
 
 
-# FTF-0809-P3: GPU-process check outcomes that make the pass BLOCKED.
-_GPU_CHECK_BLOCKED: Final = ("inventory_unreadable", "lease_store_unavailable")
 GPU_NOT_PRESENT: Final = "BLOCKED_EXTERNAL"
 # An NVIDIA GPU UUID as `nvidia-smi` prints it (also a bounded telemetry id).
 GPU_UUID: Final = re.compile(r"GPU-[0-9a-fA-F-]{8,64}")
@@ -1091,9 +1089,9 @@ async def sweep_local(
                 ),
             )
         )
-    check, unattributed = "not_run", 0
+    check, unattributed, blocked = "not_run", 0, False
     if gpu_devices is not None and active_devices_for is not None:
-        check, unattributed = await _gpu_check(
+        check, unattributed, blocked = await _gpu_check(
             organizations, gpu_devices, active_devices_for, cluster_alert
         )
     return LocalSweepResult(
@@ -1102,7 +1100,7 @@ async def sweep_local(
         undelivered,
         gpu_check=check,
         unattributed_devices=unattributed,
-        gpu_blocked=check in _GPU_CHECK_BLOCKED,
+        gpu_blocked=blocked,
     )
 
 
@@ -1111,35 +1109,35 @@ async def _gpu_check(
     gpu_devices: Callable[[], frozenset[str]],
     active_devices_for: Callable[[str], frozenset[str]],
     alert: Callable[..., Awaitable[None]],
-) -> tuple[str, int]:
+) -> tuple[str, int, bool]:
     """FTF-0809-P3: alert each device running a GPU compute process that no active lease of the
     swept organizations holds. Read after this pass's terminations, so a device it just freed is
     judged as it is now."""
     try:
         running = await asyncio.to_thread(gpu_devices)
     except GpuProcessesAbsent:
-        return GPU_NOT_PRESENT, 0
+        return GPU_NOT_PRESENT, 0, False
     except Exception:  # noqa: BLE001 -- an unreadable process list is never "no processes"
         await alert("inventory_unreadable")
-        return "inventory_unreadable", 0
+        return "inventory_unreadable", 0, True
     if not isinstance(running, frozenset) or not all(isinstance(d, str) for d in running):
         await alert("inventory_unreadable")
-        return "inventory_unreadable", 0
+        return "inventory_unreadable", 0, True
     leased: set[str] = set()
     for org in organizations:
         try:
             held = await asyncio.to_thread(active_devices_for, org)
         except Exception:  # noqa: BLE001 -- an unreadable lease list attributes nothing
             await alert("lease_store_unavailable")
-            return "lease_store_unavailable", 0
+            return "lease_store_unavailable", 0, True
         if not isinstance(held, frozenset):
             await alert("lease_store_unavailable")
-            return "lease_store_unavailable", 0
+            return "lease_store_unavailable", 0, True
         leased |= held
     unattributed = sorted(running - leased)
     for device in unattributed:
         await alert("unattributed_gpu_process", device)
-    return "checked", len(unattributed)
+    return "checked", len(unattributed), False
 
 
 async def _sweep_local_org(
