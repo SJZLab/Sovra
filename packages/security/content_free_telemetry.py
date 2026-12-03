@@ -119,6 +119,8 @@ SWEEPER_ALERT_CODES: tuple[str, ...] = (
     "scope_org_not_bound",
     "unsigned_job_claims_lease",
     "organizations_not_configured",
+    # FTF-0809-P3: a GPU compute process on a device no lease of the swept organizations holds.
+    "unattributed_gpu_process",
 )
 
 WORKFLOW_STATES: tuple[str, ...] = (
@@ -337,6 +339,9 @@ _SWEEPER_ALERT_SCHEMA: Mapping[str, _FieldSpec] = MappingProxyType(
         "provider": _FieldSpec("enum", required=True, enum=COMPUTE_PROVIDERS),
         "code": _FieldSpec("enum", required=True, enum=SWEEPER_ALERT_CODES),
         "lease_id": _FieldSpec("id"),
+        # FTF-0809-P3: the device of an `unattributed_gpu_process` (its UUID; never a pid or a
+        # command line).
+        "device_uuid": _FieldSpec("id"),
     }
 )
 
