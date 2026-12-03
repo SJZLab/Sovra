@@ -282,6 +282,13 @@ const routes: Route[] = [
     ok: () => [200, manifest("locked")],
     refuse: [409, { detail: "manifest_missing_required_fields" }],
   },
+  // FTF-04A22: the mandate editor reads the project's critical-behavior requirements.
+  {
+    method: "GET",
+    path: new RegExp(`^${PROJECT_PATH}/requirements$`),
+    ok: () => [200, []],
+    refuse: [404, { detail: "project_not_found" }],
+  },
   // FTF-H011: the mapping wizard reads a sample of the file, then previews the mapping.
   {
     method: "GET",

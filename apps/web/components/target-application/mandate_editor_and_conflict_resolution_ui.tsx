@@ -572,6 +572,14 @@ export function MandateEditorAndConflictResolutionUI({
   const [saved, setSaved] = useState(false);
   const [refreshFailure, setRefreshFailure] = useState<Failure | null>(null);
   const [saving, setSaving] = useState(false);
+  // FTF-UX07 PR B1: the outcome of Save or Refresh takes focus only from the busy trigger or
+  // <body> (useFocusNext); it is made focusable on demand.
+  const focusOutcome = (testId: string) =>
+    focusNext(() => {
+      const target = document.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+      target?.setAttribute("tabindex", "-1");
+      return target;
+    });
   const [refreshing, setRefreshing] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const discardCloseFocus = useRef<string | null>(null);
@@ -786,6 +794,7 @@ export function MandateEditorAndConflictResolutionUI({
   async function handleSave() {
     if (!manifest || !editable || !dirty) return;
     const started = identityRef.current;
+    let ok = false;
     setSaving(true);
     setSaveFailure(null);
     setSaved(false);
@@ -839,15 +848,22 @@ export function MandateEditorAndConflictResolutionUI({
       setListDrafts({});
       setDirty(false);
       setSaved(true);
+      ok = true;
     } catch {
       if (identityRef.current === started) setSaveFailure(NETWORK_FAILURE);
     } finally {
-      if (identityRef.current === started) setSaving(false);
+      if (identityRef.current === started) {
+        // FTF-UX07 PR B1: the outcome takes focus (Save is disabled once nothing is unsaved),
+        // asked for before the busy flag clears.
+        focusOutcome(ok ? "mandate-saved-notice" : "mandate-save-error");
+        setSaving(false);
+      }
     }
   }
 
   async function handleRefreshEnforcement() {
     const started = identityRef.current;
+    let ok = false;
     setRefreshing(true);
     setRefreshFailure(null);
     try {
@@ -868,10 +884,14 @@ export function MandateEditorAndConflictResolutionUI({
         return;
       }
       setRequirements(body);
+      ok = true;
     } catch {
       if (identityRef.current === started) setRefreshFailure(NETWORK_FAILURE);
     } finally {
-      if (identityRef.current === started) setRefreshing(false);
+      if (identityRef.current === started) {
+        if (!ok) focusOutcome("refresh-enforcement-error");
+        setRefreshing(false);
+      }
     }
   }
 
@@ -1132,7 +1152,8 @@ export function MandateEditorAndConflictResolutionUI({
           <div>
             <Button
               data-testid="refresh-enforcement-button"
-              disabled={busy}
+              busy={refreshing}
+              disabled={saving}
               onClick={() => void handleRefreshEnforcement()}
             >
               {refreshing ? t("refreshing") : t("refresh")}
@@ -1199,7 +1220,8 @@ export function MandateEditorAndConflictResolutionUI({
               <Button
                 variant="primary"
                 data-testid="mandate-save-button"
-                disabled={!dirty || busy}
+                busy={saving}
+                disabled={!dirty || refreshing}
                 disabledReason={!dirty && !busy ? t("saveNothing") : undefined}
                 onClick={() => void handleSave()}
               >

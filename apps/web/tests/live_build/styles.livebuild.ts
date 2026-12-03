@@ -1608,6 +1608,62 @@ test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the 
   await context.close();
 }, 300_000);
 
+test("FTF-UX07 PR B1 04A22 real build: mandate Save and Refresh enforcement stay focused and busy while running, then hand focus to their outcome (en and ar)", async () => {
+  const active = (page: Page) =>
+    page.evaluate(() => {
+      const el = document.activeElement;
+      if (!el || el === document.body) return "BODY";
+      if (!el.isConnected) return "DETACHED";
+      return el.getAttribute("data-testid") ?? el.tagName;
+    });
+  for (const locale of ["en", "ar"] as const) {
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    const where = (step: string) => `04A22 ${locale}: ${step}`;
+    ux07.mode = "fast";
+    await page.goto(`${base}/mandate-editor?${uxQuery(locale)}&manifestId=${MANIFEST_UX}`, {
+      waitUntil: "networkidle",
+    });
+    const field = page.locator('[data-testid="mandate-fields-section"] textarea').first();
+    const save = page.getByTestId("mandate-save-button");
+    for (const [mode, outcome] of [
+      ["slowrefuse", "mandate-save-error"],
+      ["slow", "mandate-saved-notice"],
+    ] as const) {
+      await field.fill(`Sweep goal ${mode}`);
+      ux07.mode = mode;
+      await save.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(700);
+      expect(await active(page), where(`${mode} Save: focus while running`)).toBe(
+        "mandate-save-button",
+      );
+      expect(await save.getAttribute("aria-busy"), where(`${mode} Save: busy`)).toBe("true");
+      expect(
+        await save.evaluate((el) => (el as HTMLButtonElement).disabled),
+        where("not native-disabled"),
+      ).toBe(false);
+      await expect
+        .poll(() => active(page), { message: where(`${mode} Save: focus after`), timeout: 5000 })
+        .toBe(outcome);
+    }
+    // Refresh enforcement: busy in place; a refusal hands focus to its error.
+    const refresh = page.getByTestId("refresh-enforcement-button");
+    ux07.mode = "slowrefuse";
+    await refresh.focus();
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(700);
+    expect(await active(page), where("Refresh: focus while running")).toBe(
+      "refresh-enforcement-button",
+    );
+    expect(await refresh.getAttribute("aria-busy"), where("Refresh: busy")).toBe("true");
+    await expect
+      .poll(() => active(page), { message: where("Refresh: focus after"), timeout: 5000 })
+      .toBe("refresh-enforcement-error");
+    await context.close();
+  }
+}, 120_000);
+
 test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user moved into a field or to another control is announced and never pulls focus (0602 Save and Import, H011 Save mapping; en and ar)", async () => {
   const row = {
     case_key: "imported-1",

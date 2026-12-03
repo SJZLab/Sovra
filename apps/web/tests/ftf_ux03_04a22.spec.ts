@@ -450,7 +450,10 @@ describe("[UX03-04A22-LOADING] busy states are announced", () => {
     );
     const save = screen.getByTestId("mandate-save-button") as HTMLButtonElement;
     expect(save.textContent).toBe(mandateT("saving", "en"));
-    expect(save.disabled).toBe(true);
+    // FTF-UX07 PR B1: busy in place (aria-busy + aria-disabled), not natively disabled.
+    expect(save.getAttribute("aria-busy")).toBe("true");
+    expect(save.getAttribute("aria-disabled")).toBe("true");
+    expect(save.disabled).toBe(false);
     release(reply(200, manifestBody(sentBody)));
     await waitFor(() => expect(screen.getByTestId("mandate-saved-notice")).toBeTruthy());
     expect(screen.getByTestId("mandate-editor-ui").getAttribute("aria-busy")).toBeNull();
