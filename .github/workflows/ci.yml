@@ -3661,6 +3661,10 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p4_real_run.py
+      - name: Prove the per-step metrics series and the post-run frozen-base check (FTF-0708-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0708_p1.py
+      - name: Prove the metrics series and frozen base on a real CPU training run (FTF-0708-P1)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0708_real_run.py
 
   axolotl-network-denied-training-integration:
     # FTF-R003-P3: the same real supervised Axolotl CPU run with every trainer child inside a
