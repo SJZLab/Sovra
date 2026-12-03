@@ -45,6 +45,7 @@ import {
   useSingleFlight,
   type UiError,
   useFocusNext,
+  accessError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -523,6 +524,9 @@ function detailOf(body: unknown): string | null {
 /** The localized server error for a failed reply: `<lead> <reason>` with the code kept visible. */
 function replyError(lead: string, reply: Reply, locale: Locale): UiError {
   const code = detailOf(reply.body);
+  // FTF-UX07 (N1): an access refusal is the shared text (reason, then its next step).
+  const access = accessError(code, locale);
+  if (access) return { ...access, message: `${lead} ${access.message} (${code})` };
   const message = code ? `${lead} ${reasonText(code, locale)} (${code})` : lead;
   return uiError(message, kindForStatus(reply.status));
 }

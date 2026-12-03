@@ -165,6 +165,7 @@ import {
   useRequestAnnouncer,
   useSingleFlight,
   type UiError,
+  accessError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -278,6 +279,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
   try {
     const body = await response.json();
     if (body && typeof body.detail === "string") {
+      // FTF-UX07 (N1): an access refusal is the shared text, never the raw code.
+      const access = accessError(body.detail, locale);
+      if (access) return access;
       return uiError(body.detail, kind);
     }
   } catch {

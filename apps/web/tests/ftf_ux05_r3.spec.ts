@@ -1236,7 +1236,9 @@ describe("the recovery step fits the failure", () => {
         method: "POST",
         path: PROBE_PATH,
         status: 403,
-        body: { detail: "role_not_authorized" },
+        // FTF-UX07: role_not_authorized now has the shared access text (pinned in the sweep); a
+        // 403 with a code the map does not know keeps the status-based recovery tested here.
+        body: { detail: "probe_denied" },
       });
       fireEvent.click(screen.getByTestId(`probe-button-${MODEL_A}`));
       fireEvent.click(screen.getByTestId(`confirm-probe-button-${MODEL_A}`));

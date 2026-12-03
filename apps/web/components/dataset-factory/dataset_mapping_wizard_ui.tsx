@@ -47,6 +47,7 @@ import {
   type ErrorSummaryItem,
   type StatusState,
   type UiError,
+  accessError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -1487,6 +1488,9 @@ export function replyError(
       code: null,
     };
   }
+  // FTF-UX07 (N1): an access refusal is the shared text (reason, then its next step).
+  const access = accessError(code, locale);
+  if (access) return { error: access, code };
   const known = code !== null ? errorText(code, locale) : null;
   // 5xx (and anything unexpected) is retryable and keeps every field (Law 17): never terminal.
   let kind = reply.status >= 500 ? "retry" : kindForStatus(reply.status);

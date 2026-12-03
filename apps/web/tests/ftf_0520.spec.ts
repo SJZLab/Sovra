@@ -418,7 +418,8 @@ test("STATES error: a 403 on the dataset is a permission error with its code; ot
   const alert = screen.getByTestId("dataset-error");
   expect(alert.getAttribute("role")).toBe("alert");
   expect(alert.textContent).toBe(
-    "Could not load the dataset. Your role cannot read this. (role_not_authorized)",
+    // FTF-UX07 (N1): the shared access reason (was this screen's own wording).
+    "Could not load the dataset. You do not have permission for this action. (role_not_authorized)",
   );
   expect(screen.getByTestId("dataset-error-recovery").textContent).toBeTruthy();
   expect(screen.getByTestId("lineage-waiting")).toBeTruthy();

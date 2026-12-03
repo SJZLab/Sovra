@@ -232,7 +232,12 @@ test("negative_acceptance: a real 403 (viewer cannot run a paid probe) is surfac
   await waitFor(() => expect(screen.getByTestId(`confirm-probe-${MODEL_A}`)).toBeTruthy());
   fireEvent.click(screen.getByTestId(`confirm-probe-button-${MODEL_A}`));
 
-  await waitFor(() => expect(screen.getByTestId("probe-error").textContent).toContain("forbidden"));
+  // FTF-UX07 (N1): the shared access text (was this screen's own wording or the bare code).
+  await waitFor(() =>
+    expect(screen.getByTestId("probe-error").textContent).toBe(
+      "You do not have permission for this action.",
+    ),
+  );
   expect(screen.queryByTestId(`probe-result-${MODEL_A}`)).toBeNull();
 });
 

@@ -113,6 +113,7 @@ import {
   useRequestAnnouncer,
   useSingleFlight,
   type UiError,
+  accessError,
 } from "../ui";
 import { dirFor, phrase, PHRASES, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -217,6 +218,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
   try {
     const body = await response.json();
     if (body && typeof body.detail === "string") {
+      // FTF-UX07 (N1): an access refusal is the shared text, never the raw code.
+      const access = accessError(body.detail, locale);
+      if (access) return access;
       const key = ERROR_PHRASE_KEYS[body.detail as keyof typeof ERROR_PHRASE_KEYS];
       // An unrecognized code is raw backend data (its language is the backend's choice, not this
       // component's) and is returned verbatim, never mistranslated.

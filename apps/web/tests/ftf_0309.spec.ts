@@ -798,7 +798,7 @@ test("UX05 round 2: locale='ar' translates the 503/404 error messages the compon
 });
 
 test("UX05 round 2: an unrecognized error detail is data (shown verbatim, no mistranslation) even under locale='ar'", async () => {
-  reply = { ok: false, status: 403, body: { detail: "role_not_authorized" } };
+  reply = { ok: false, status: 403, body: { detail: "brand_new_backend_code" } };
   render(
     createElement(CapabilityCompatibilityUI, {
       apiBaseUrl: API_BASE,
@@ -811,7 +811,7 @@ test("UX05 round 2: an unrecognized error detail is data (shown verbatim, no mis
   );
   fireEvent.click(screen.getByRole("button", { name: "فحص التوافق" }));
   await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
-  expect(screen.getByRole("alert").textContent).toBe("role_not_authorized");
+  expect(screen.getByRole("alert").textContent).toBe("brand_new_backend_code");
 });
 
 // -- UX05 round 2 (second L2 return, PR #972) -----------------------------------------------

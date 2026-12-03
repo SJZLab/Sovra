@@ -1534,41 +1534,44 @@ test("FTF-UX07 sweep: every registered action keeps focus off <body> while busy 
   expect(red, red.join("\n")).toEqual([]);
 }, 900_000);
 
-test("FTF-UX07 sweep: a 403 role_not_authorized shows the shared access text on every journey (en and ar)", async () => {
+test("FTF-UX07 sweep: an access refusal shows the shared access text on every journey (role_not_authorized, not_authenticated, csrf_token_mismatch; en and ar)", async () => {
   const red: string[] = [];
-  for (const locale of ["en", "ar"] as const) {
-    // Both parts of the shared text: what happened, and what to do (a screen may put the code
-    // between them, as the review screen does).
-    const want = rbacParts("role_not_authorized", locale)!;
-    for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
-      const context = await newContext({ viewport: { width: 1280, height: 900 } });
-      const page = await context.newPage();
-      try {
-        ux07.mode = "rbac";
-        await page.goto(sweepUrl(slug, locale), { waitUntil: "networkidle" });
-        // Whitespace-normalised: a screen may show the reason and the next step as two elements.
-        const shows = () =>
-          page.evaluate(({ reason, next }) => {
-            const all = document.body.innerText.replace(/\s+/g, " ");
-            return all.includes(reason) && all.includes(next);
-          }, want);
-        if (!(await shows())) {
-          const action = actions[0]!;
-          const trigger = page.locator(action.trigger).first();
-          if (await trigger.isVisible()) {
-            await action.setup?.(page);
-            await trigger.click();
-            await page.waitForTimeout(800);
+  for (const code of ["role_not_authorized", "not_authenticated", "csrf_token_mismatch"]) {
+    for (const locale of ["en", "ar"] as const) {
+      // Both parts of the shared text: what happened, and what to do (a screen may put a lead
+      // before it or the code between them, as the review screen does).
+      const want = rbacParts(code, locale)!;
+      for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
+        const context = await newContext({ viewport: { width: 1280, height: 900 } });
+        const page = await context.newPage();
+        try {
+          ux07.mode = "rbac";
+          ux07.rbacCode = code;
+          await page.goto(sweepUrl(slug, locale), { waitUntil: "networkidle" });
+          const shows = () =>
+            page.evaluate(({ reason, next }) => {
+              const all = document.body.innerText.replace(/\s+/g, " ");
+              return all.includes(reason) && all.includes(next);
+            }, want);
+          if (!(await shows())) {
+            const action = actions[0]!;
+            const trigger = page.locator(action.trigger).first();
+            if (await trigger.isVisible()) {
+              await action.setup?.(page);
+              await trigger.click();
+              await page.waitForTimeout(800);
+            }
           }
+          if (!(await shows())) red.push(`${code} ${locale} ${slug}`);
+        } finally {
+          await context.close();
         }
-        if (!(await shows())) red.push(`${locale} ${slug}`);
-      } finally {
-        await context.close();
       }
     }
   }
+  ux07.rbacCode = "role_not_authorized";
   expect(red, `no shared access text on: ${red.join(", ")}`).toEqual([]);
-}, 600_000);
+}, 1_200_000);
 
 test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the visited screen's live regions, none stale", async () => {
   const context = await newContext({ viewport: { width: 1280, height: 900 } });

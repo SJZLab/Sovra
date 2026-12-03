@@ -11,7 +11,7 @@ import { JSON_FIELDS } from "../../components/target-application/manifest_review
 // not_found after the mode's delay (the sweep's "slow, then refused" case).
 export type Ux07Mode = "fast" | "slow" | "refuse" | "rbac" | "slowrefuse";
 export const UX07_MODES: readonly Ux07Mode[] = ["fast", "slow", "refuse"];
-export const ux07 = { mode: "fast" as Ux07Mode };
+export const ux07 = { mode: "fast" as Ux07Mode, rbacCode: "role_not_authorized" };
 const DELAY: Record<Ux07Mode, number> = {
   fast: 300,
   slow: 1500,
@@ -373,7 +373,7 @@ export async function handleUx07(req: IncomingMessage, res: ServerResponse): Pro
   await new Promise((ok) => setTimeout(ok, DELAY[mode]));
   const [status, reply]: Reply =
     mode === "rbac"
-      ? [403, { detail: "role_not_authorized" }]
+      ? [ux07.rbacCode === "not_authenticated" ? 401 : 403, { detail: ux07.rbacCode }]
       : !route
         ? [404, { detail: "not_found" }]
         : mode === "refuse" || mode === "slowrefuse"

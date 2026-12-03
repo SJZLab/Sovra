@@ -1672,8 +1672,9 @@ describe("[UX05-BROWSER] pre-review round 1: fetch failure under ar, unreadable 
   test("a 403 probe and a 409 mapping conflict get their own recovery sentences", async () => {
     const probe = await openState(byId("0214 probe 403"), "en", "light");
     try {
+      // FTF-UX07 (N1): the shared access text, reason in the alert and its next step here.
       expect(await probe.page.getByTestId("probe-error-recovery").innerText()).toBe(
-        "You do not have permission for this action. Ask an administrator for access.",
+        "Ask an administrator for access.",
       );
     } finally {
       await probe.page.close();
