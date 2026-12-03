@@ -525,6 +525,16 @@ export const PHRASES = {
     en: "This model alias has not been mapped, changed or removed yet. Reload the history after the first change.",
     ar: "لم يتم ربط اسم هذا النموذج أو تغييره أو إزالته بعد. أعد تحميل السجل بعد أول تغيير.",
   },
+  // FTF-UX07: the platform's security check (CSRF) refused the request: reloading fetches a fresh token.
+  recoverySecurityCheck: {
+    en: "The page's security check failed. Reload the page, then try again.",
+    ar: "فشل فحص الأمان في الصفحة. أعد تحميل الصفحة ثم حاول مرة أخرى.",
+  },
+  // FTF-UX07: an account whose membership is not active cannot act until an administrator restores it.
+  recoveryMembership: {
+    en: "Your membership in this organization is not active. Ask an administrator to restore it.",
+    ar: "عضويتك في هذه المؤسسة غير نشطة. اطلب من المسؤول استعادتها.",
+  },
   recoverySignIn: {
     en: "Your session may have expired. Sign in again, or ask an administrator for access.",
     ar: "ربما انتهت جلستك. سجّل الدخول مرة أخرى أو اطلب الوصول من المسؤول.",

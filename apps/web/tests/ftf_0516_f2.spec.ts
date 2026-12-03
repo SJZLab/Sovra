@@ -561,3 +561,27 @@ test("F2-14 a field the user moved into after pressing submit keeps focus when t
   await act(async () => undefined);
   expect(document.activeElement).toBe(successor);
 });
+
+// FTF-UX07 (certifier N1): every access refusal uses the shared map, in both languages, and is
+// never worded as retryable.
+import { RBAC_CODES, rbacText } from "../components/ui";
+
+test("F2-15 each backend access-refusal code shows the shared recovery text (en and ar), never 'retry'", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    for (const code of RBAC_CODES) {
+      cleanup();
+      replies = defaults();
+      replies["GET quality-report"] = {
+        ok: false,
+        status: code === "not_authenticated" ? 401 : 403,
+        body: { detail: code },
+      };
+      mount({ locale });
+      fireEvent.click(screen.getByRole("button", { name: M0516.loadReport[locale] }));
+      await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+      const text = screen.getByRole("alert").textContent ?? "";
+      expect(text, `${locale} ${code}`).toBe(rbacText(code, locale));
+      expect(text).not.toMatch(/retried|unexpected|does not recognise|لا تتعرّف/);
+    }
+  }
+});

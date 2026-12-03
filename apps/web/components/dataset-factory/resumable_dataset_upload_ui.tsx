@@ -78,6 +78,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 
 import { Button, Dialog } from "../ui";
 import { dirFor, type Locale, phrase, resolveLocale } from "../ui/phrases";
+import { rbacText } from "../ui/rbac";
 import { journeyHref } from "./journey_href";
 import { ERRORS_0501, M0501, purposeLabel0501, type M0501Key } from "./strings_0501";
 
@@ -672,17 +673,12 @@ function txtData(key: M0501Key, vars: Record<string, string>): Txt {
   return { en: fill(M0501[key].en), ar: fill(M0501[key].ar) };
 }
 
-// FTF-0501-F4 (N1): a refusal for who the user is (no permission, another tenant, signed out) is
-// never worded as retryable: it names the recovery that applies, in both languages.
-const ACCESS_RECOVERY: Record<string, "recoveryPermission" | "recoverySignIn"> = {
-  role_not_authorized: "recoveryPermission",
-  tenant_mismatch: "recoveryPermission",
-  not_authenticated: "recoverySignIn",
-};
+// FTF-0501-F4 (N1) / FTF-UX07: an access refusal (signed out, another tenant, no permission, a
+// failed security check) names its recovery from the shared map in components/ui, never "retry".
 function accessRecovery(detail: string | null): Txt | null {
-  if (detail === null || !Object.hasOwn(ACCESS_RECOVERY, detail)) return null;
-  const key = ACCESS_RECOVERY[detail]!;
-  return { en: phrase(key, "en"), ar: phrase(key, "ar") };
+  const en = rbacText(detail, "en");
+  const ar = rbacText(detail, "ar");
+  return en === null || ar === null ? null : { en, ar };
 }
 
 function describeText(status: number, detail: string | null): Txt {
