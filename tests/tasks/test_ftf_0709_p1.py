@@ -438,6 +438,43 @@ def gate_suite() -> None:
             "model_facts_chat_template_missing",
             "failed",
         )
+    # The overrun that comes only from activations: a 7B base, micro batch 4 x 4096 tokens and
+    # gradient checkpointing OFF needs ~73.9 GiB under FTF-0702's rule, more than the 72 GiB an
+    # 80 GiB card may use; the same job with checkpointing ON needs ~14.4 GiB and fits. The gate
+    # must read the job's own checkpointing setting (pre-review F13).
+    off = doc(
+        hyperparameters={
+            "micro_batch_size": 4,
+            "max_seq_length": 4096,
+            "gradient_checkpointing": False,
+        }
+    )
+    on = doc(
+        hyperparameters={
+            "micro_batch_size": 4,
+            "max_seq_length": 4096,
+            "gradient_checkpointing": True,
+        }
+    )
+    seven_b = facts(parameter_count=7_000_000_000)
+    check(
+        "G7d the activation-only case straddles the usable bytes",
+        peak(on, seven_b) <= usable < peak(off, seven_b),
+    )
+    refused(
+        "G7d with checkpointing off the activations overrun the card",
+        "qlora_memory_overrun",
+        "peak_bytes_exceed_usable_device_memory",
+        "blocked",
+        off,
+        seven_b,
+        headers(),
+        profile,
+    )
+    check(
+        "G7e the same job with checkpointing on fits",
+        judge(on, seven_b, headers(), profile).required_bytes == peak(on, seven_b),
+    )
     # order: the model is judged before the memory (a model that cannot be quantized is not a
     # memory question), the device before the model
     refused(
