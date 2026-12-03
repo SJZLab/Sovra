@@ -1,0 +1,290 @@
+{{- /*
+FTF-R008-P2a -- the Factory: the schema and bucket jobs, the API and the web UI. The API and the
+web serve TLS only at the pod (D1: the web's custom https server; the API's uvicorn ssl), with
+at least two replicas each, a PodDisruptionBudget and a spread over nodes (Section 71.1). The API
+and the jobs reach the provided PostgreSQL with verify-full and the object store over HTTPS, under
+the declared private boundary.
+*/ -}}
+{{- $root := . }}
+{{- $factoryImage := include "sovra.factoryImage" (dict "Values" .Values "image" "factory") }}
+{{- $webImage := include "sovra.factoryImage" (dict "Values" .Values "image" "web") }}
+{{- $dbUrl := printf "postgresql+psycopg://sovra_app@%s:%v/factory" .Values.provided.postgres.host .Values.provided.postgres.port }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: factory-migrate
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "factory-migrate") | nindent 4 }}
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "factory-migrate") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: migrate
+          image: {{ $factoryImage }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          env:
+            - {name: SOVRA_FACTORY_ROLE, value: migrate}
+            {{- include "sovra.pgEnv" . | nindent 12 }}
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "database" "key" "factory_migrate" "file" "sovra_db_factory_migrate")
+              (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app"))) | nindent 8 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: factory-buckets
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "factory-buckets") | nindent 4 }}
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "factory-buckets") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: buckets
+          image: {{ $factoryImage }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          env:
+            - {name: SOVRA_FACTORY_ROLE, value: buckets}
+            {{- include "sovra.s3Env" . | nindent 12 }}
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "objectStoreFactory" "key" "access_key" "file" "sovra_s3_factory_access_key")
+              (dict "secret" "objectStoreFactory" "key" "secret_key" "file" "sovra_s3_factory_secret_key"))) | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: factory-api
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "factory-api") | nindent 4 }}
+spec:
+  selector:
+    {{- include "sovra.selector" (dict "root" . "name" "factory-api") | nindent 4 }}
+  ports:
+    - {name: https, port: 8443, targetPort: 8443}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: factory-api
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "factory-api") | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "factory-api") | nindent 6 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: factory-api
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "factory-api") | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas.api }}
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "factory-api") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "factory-api") | nindent 8 }}
+      annotations:
+        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "factory-api") }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          # Spread each revision on its own: counted with the old ReplicaSet's pods, a rollout's
+          # surge pod could never be placed on two nodes and the rollout would hang.
+          matchLabelKeys: [pod-template-hash]
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              {{- include "sovra.selector" (dict "root" . "name" "factory-api") | nindent 14 }}
+      containers:
+        - name: api
+          image: {{ $factoryImage }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          env:
+            - {name: SOVRA_FACTORY_ROLE, value: api}
+            - {name: SOVRA_API_PORT, value: "8443"}
+            - {name: SOVRA_API_TLS_CERT_FILE, value: /etc/sovra/tls/tls.crt}
+            - {name: SOVRA_API_TLS_KEY_FILE, value: /etc/sovra/tls/tls.key}
+            - {name: SOVRA_ENVIRONMENT, value: {{ .Values.settings.environment | quote }}}
+            - {name: SOVRA_DATABASE_URL, value: {{ $dbUrl | quote }}}
+            - {name: SOVRA_DATABASE_PASSWORD_SECRET_REF, value: {{ .Values.settings.databasePasswordRef | quote }}}
+            - {name: SOVRA_LITELLM_GATEWAY_URL, value: {{ required "settings.litellm.gatewayUrl" .Values.settings.litellm.gatewayUrl | quote }}}
+            - {name: SOVRA_LITELLM_API_KEY_SECRET_REF, value: {{ .Values.settings.litellm.apiKeyRef | quote }}}
+            - {name: SOVRA_PRIVACY_POLICY, value: {{ .Values.settings.privacyPolicy | quote }}}
+            - {name: SOVRA_TLS_VERIFY, value: "true"}
+            - {name: SOVRA_MAX_TRAINING_BUDGET_USD, value: {{ .Values.settings.maxTrainingBudgetUsd | quote }}}
+            - {name: SOVRA_OIDC_ISSUER, value: {{ required "settings.oidc.issuer" .Values.settings.oidc.issuer | quote }}}
+            - {name: SOVRA_OIDC_CLIENT_ID, value: {{ required "settings.oidc.clientId" .Values.settings.oidc.clientId | quote }}}
+            - {name: SOVRA_OIDC_CLIENT_SECRET_REF, value: {{ .Values.settings.oidc.clientSecretRef | quote }}}
+            - {name: SOVRA_OIDC_REDIRECT_URI, value: {{ required "settings.oidc.redirectUri" .Values.settings.oidc.redirectUri | quote }}}
+            - {name: SOVRA_OIDC_AUTHORIZATION_ENDPOINT, value: {{ required "settings.oidc.authorizationEndpoint" .Values.settings.oidc.authorizationEndpoint | quote }}}
+            - {name: SOVRA_OIDC_TOKEN_ENDPOINT, value: {{ required "settings.oidc.tokenEndpoint" .Values.settings.oidc.tokenEndpoint | quote }}}
+            - {name: SOVRA_OIDC_JWKS_URI, value: {{ required "settings.oidc.jwksUri" .Values.settings.oidc.jwksUri | quote }}}
+            - {name: SOVRA_OIDC_ALLOWED_ORIGIN, value: {{ required "settings.publicWebOrigin" .Values.settings.publicWebOrigin | quote }}}
+            - {name: SOVRA_SESSION_SIGNING_KEY_SECRET_REF, value: {{ .Values.settings.sessionSigningKeyRef | quote }}}
+            {{- include "sovra.pgEnv" . | nindent 12 }}
+            {{- include "sovra.boundaryEnv" . | nindent 12 }}
+          ports:
+            - {name: https, containerPort: 8443}
+          readinessProbe:
+            httpGet: {path: /openapi.json, port: 8443, scheme: HTTPS}
+            periodSeconds: 5
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: boundary, mountPath: /etc/sovra/boundary, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        {{- include "sovra.tlsVolume" (dict "root" . "service" "factory-api") | nindent 8 }}
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.boundaryVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app")
+              (dict "secret" "api" "key" "oidc_client_secret" "file" "sovra_oidc_client_secret")
+              (dict "secret" "api" "key" "session_signing_key" "file" "sovra_session_signing_key"))) | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: factory-web
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "factory-web") | nindent 4 }}
+spec:
+  selector:
+    {{- include "sovra.selector" (dict "root" . "name" "factory-web") | nindent 4 }}
+  ports:
+    - {name: https, port: 3443, targetPort: 3443}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: factory-web
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "factory-web") | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "factory-web") | nindent 6 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: factory-web
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "factory-web") | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas.web }}
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "factory-web") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "factory-web") | nindent 8 }}
+      annotations:
+        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "factory-web") }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          # Spread each revision on its own: counted with the old ReplicaSet's pods, a rollout's
+          # surge pod could never be placed on two nodes and the rollout would hang.
+          matchLabelKeys: [pod-template-hash]
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              {{- include "sovra.selector" (dict "root" . "name" "factory-web") | nindent 14 }}
+      containers:
+        - name: web
+          image: {{ $webImage }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          # D1: the custom Next https server; it refuses to start without its certificate and key.
+          command: [node, /srv/sovra/apps/web/server/https.mjs]
+          env:
+            - {name: PORT, value: "3443"}
+            - {name: HOSTNAME, value: 0.0.0.0}
+            - {name: SOVRA_WEB_TLS_CERT_FILE, value: /etc/sovra/tls/tls.crt}
+            - {name: SOVRA_WEB_TLS_KEY_FILE, value: /etc/sovra/tls/tls.key}
+          ports:
+            - {name: https, containerPort: 3443}
+          readinessProbe:
+            httpGet: {path: /, port: 3443, scheme: HTTPS}
+            periodSeconds: 5
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: next-cache, mountPath: /srv/sovra/apps/web/.next/cache}
+            - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: next-cache, emptyDir: {}}
+        {{- include "sovra.tlsVolume" (dict "root" . "service" "factory-web") | nindent 8 }}

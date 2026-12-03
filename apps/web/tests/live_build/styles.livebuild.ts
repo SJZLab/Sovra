@@ -10,10 +10,12 @@
 // `var(--color-…)` and resolve to nothing). It also checks the pre-rendered `<html lang>` and walks
 // "/" -> report (ar) -> review -> back to the report, staying Arabic.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer, get as httpsGet } from "node:https";
 import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 import { chromium, type Browser, type Page } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
@@ -71,6 +73,62 @@ const WEB = resolve(__dirname, "../..");
 const LONG_CODE = `unrecognised_${"x".repeat(100)}_${"y".repeat(60)}`;
 const LONG_FILE = `${"z".repeat(160)}.jsonl`;
 const NEXT_BIN = resolve(WEB, "node_modules/next/dist/bin/next");
+// FTF-R008-P2a (ruling D1): LIVE_BUILD_SERVER=https runs the same suite against the production
+// placement's web front door, apps/web/server/https.mjs (TLS at the pod), with the stub API on
+// HTTPS too so the page has no mixed content. Unset: `next start`, as the compact placement.
+const HTTPS = process.env.LIVE_BUILD_SERVER === "https";
+const HTTPS_SERVER = resolve(WEB, "server/https.mjs");
+let tls: { cert: string; key: string; certFile: string; keyFile: string } | undefined;
+
+/** A self-signed certificate for 127.0.0.1, made with the runner's openssl. */
+function makeCertificate(): NonNullable<typeof tls> {
+  const dir = mkdtempSync(join(tmpdir(), "livebuild-tls-"));
+  const certFile = join(dir, "cert.pem");
+  const keyFile = join(dir, "key.pem");
+  const made = spawnSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-keyout",
+      keyFile,
+      "-out",
+      certFile,
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+    ],
+    { encoding: "utf8" },
+  );
+  if (made.status !== 0) throw new Error(`openssl failed: ${made.stderr}`);
+  return {
+    cert: readFileSync(certFile, "utf8"),
+    key: readFileSync(keyFile, "utf8"),
+    certFile,
+    keyFile,
+  };
+}
+
+/** GET `url` and read the body; over HTTPS it trusts only this run's certificate. */
+function getText(url: string): Promise<{ ok: boolean; text: string }> {
+  if (!url.startsWith("https:")) {
+    return fetch(url).then(async (r) => ({ ok: r.ok, text: await r.text() }));
+  }
+  return new Promise((ok, fail) => {
+    httpsGet(url, { ca: tls?.cert }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (c: string) => (text += c));
+      res.on("end", () => ok({ ok: (res.statusCode ?? 0) < 400, text }));
+    }).on("error", fail);
+  });
+}
 
 const TOKENS = {
   light: {
@@ -93,6 +151,14 @@ type Scheme = keyof typeof TOKENS;
 let api: Server;
 let web: ChildProcess | undefined;
 let browser: Browser;
+/**
+ * Every page in this suite opens through here: over HTTPS the front door serves this run's own
+ * throwaway certificate, which the browser cannot be told to trust, so certificate errors are
+ * ignored for the page (the certificate itself is checked by `getText`, which trusts only it).
+ */
+function newContext(options: Parameters<Browser["newContext"]>[0] = {}) {
+  return browser.newContext({ ...options, ignoreHTTPSErrors: HTTPS });
+}
 let base = "";
 export let buildSeconds = 0;
 
@@ -123,8 +189,9 @@ beforeAll(async () => {
       { detail: LONG_CODE },
     ],
   };
+  if (HTTPS) tls = makeCertificate();
   let apiBase = "";
-  api = createServer(async (req, res) => {
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
     const origin = req.headers.origin ?? "*";
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
@@ -144,12 +211,13 @@ beforeAll(async () => {
     const hit = (req.method === "GET" ? routes : postRoutes)[req.url ?? ""];
     const [status, body] = hit ?? [404, { detail: "not_found" }];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-  });
+  };
+  api = tls ? createHttpsServer({ cert: tls.cert, key: tls.key }, handler) : createServer(handler);
   const apiPort = await listen(api);
-  apiBase = `http://127.0.0.1:${apiPort}`;
+  apiBase = `${tls ? "https" : "http"}://127.0.0.1:${apiPort}`;
   const env = {
     ...process.env,
-    NEXT_PUBLIC_API_BASE_URL: `http://127.0.0.1:${apiPort}`,
+    NEXT_PUBLIC_API_BASE_URL: `${tls ? "https" : "http"}://127.0.0.1:${apiPort}`,
     NEXT_TELEMETRY_DISABLED: "1",
   };
   const started = Date.now();
@@ -161,19 +229,31 @@ beforeAll(async () => {
   buildSeconds = (Date.now() - started) / 1000;
   if (build.status !== 0) throw new Error(`next build failed:\n${build.stdout}\n${build.stderr}`);
   const port = await freePort();
-  base = `http://127.0.0.1:${port}`;
-  web = spawn(process.execPath, [NEXT_BIN, "start", "-p", String(port), "-H", "127.0.0.1"], {
-    cwd: WEB,
-    env,
-    stdio: "ignore",
-  });
+  base = `${tls ? "https" : "http"}://127.0.0.1:${port}`;
+  web = tls
+    ? spawn(process.execPath, [HTTPS_SERVER], {
+        cwd: WEB,
+        env: {
+          ...env,
+          SOVRA_WEB_TLS_CERT_FILE: tls.certFile,
+          SOVRA_WEB_TLS_KEY_FILE: tls.keyFile,
+          PORT: String(port),
+          HOSTNAME: "127.0.0.1",
+        },
+        stdio: "ignore",
+      })
+    : spawn(process.execPath, [NEXT_BIN, "start", "-p", String(port), "-H", "127.0.0.1"], {
+        cwd: WEB,
+        env,
+        stdio: "ignore",
+      });
   for (let i = 0; ; i++) {
     try {
-      if ((await fetch(`${base}/`)).ok) break;
+      if ((await getText(`${base}/`)).ok) break;
     } catch {
       /* not up yet */
     }
-    if (i > 120) throw new Error("next start did not answer");
+    if (i > 120) throw new Error(`${tls ? "the HTTPS front door" : "next start"} did not answer`);
     await new Promise((r) => setTimeout(r, 250));
   }
   browser = await chromium.launch(browserLaunchOptions());
@@ -190,7 +270,7 @@ const q = (dataset: string, extra = "") =>
   `organizationId=${ORG}&projectId=${PROJECT}&datasetId=${dataset}${extra}`;
 
 async function open(scheme: Scheme, path: string, ready: string): Promise<Page> {
-  const context = await browser.newContext({
+  const context = await newContext({
     colorScheme: scheme,
     viewport: { width: 1280, height: 900 },
   });
@@ -297,7 +377,7 @@ describe.each(["light", "dark"] as const)("real build, %s", (scheme) => {
 });
 
 test("the pre-rendered HTML declares its language before any script runs", async () => {
-  const html = await (await fetch(`${base}/`)).text();
+  const { text: html } = await getText(`${base}/`);
   expect(html).toMatch(/<html lang="en" dir="ltr"/);
 });
 
@@ -375,7 +455,7 @@ test("(5) axe on the real build: every journey, en and ar, light and dark", asyn
       for (const scheme of ["light", "dark"] as const) {
         const query = new URLSearchParams(j.params.map((p, i) => [p.name, sample(p.name, i + 1)]));
         query.set(LANG_PARAM, locale);
-        const context = await browser.newContext({
+        const context = await newContext({
           colorScheme: scheme,
           viewport: { width: 1280, height: 900 },
         });
@@ -470,7 +550,7 @@ test("FTF-0501-F1 dataset-upload on the real build: the file input is named, axe
   for (const locale of ["en", "ar"] as const) {
     for (const scheme of ["light", "dark"] as const) {
       for (const width of [1280, 390, 320]) {
-        const context = await browser.newContext({
+        const context = await newContext({
           colorScheme: scheme,
           viewport: { width, height: 900 },
         });
@@ -529,7 +609,7 @@ test("FTF-0501-F1 dataset-upload with long unbroken data (resume banner file nam
               (document.body.style as unknown as { zoom: string }).zoom = String(z);
             }, zoom);
       // The resume banner names the draft's file.
-      let context = await browser.newContext({ viewport: { width, height: 900 } });
+      let context = await newContext({ viewport: { width, height: 900 } });
       let page = await context.newPage();
       await page.addInitScript(([k, v]) => window.localStorage.setItem(k!, v!), [draftKey, draft]);
       await page.goto(upload(locale), { waitUntil: "networkidle" });
@@ -539,7 +619,7 @@ test("FTF-0501-F1 dataset-upload with long unbroken data (resume banner file nam
       expect(await sideways(page), `${where} resume banner`).toBeLessThanOrEqual(0);
       await context.close();
       // Creating the session is refused with an unknown code: the alert shows it.
-      context = await browser.newContext({ viewport: { width, height: 900 } });
+      context = await newContext({ viewport: { width, height: 900 } });
       page = await context.newPage();
       await page.goto(upload(locale), { waitUntil: "networkidle" });
       await zoomIn(page);
@@ -567,7 +647,7 @@ test("FTF-0516-F1 dataset-issues loaded on the real build: no sideways scroll at
       [320, 1],
       [640, 2],
     ] as const) {
-      const context = await browser.newContext({
+      const context = await newContext({
         viewport: { width, height: 900 },
         deviceScaleFactor: zoom,
       });
@@ -619,7 +699,7 @@ test("FTF-0516-F1 dataset-issues loaded on the real build: no sideways scroll at
 
 test("FTF-0516-F2 real build: Load report, Load more and Record decision keep focus while running, move it to the new content after, and announce start and outcome (en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     await page.goto(`${base}/dataset-issues?${q(DATASET_F2, `&lang=${locale}`)}`, {
       waitUntil: "networkidle",
@@ -737,7 +817,7 @@ const uxQuery = (locale: string) =>
 test("FTF-UX07 FTF-04A03 real build: Load repositories and Load more keep focus while busy, land on the new list, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       await page.goto(`${base}/github-repositories?${uxQuery(locale)}`, {
         waitUntil: "networkidle",
@@ -787,7 +867,7 @@ test("FTF-UX07 FTF-04A03 real build: Load repositories and Load more keep focus 
 test("FTF-UX07 FTF-04A04 real build: Load branches, Load more and Resolve keep focus while busy, land on the new content, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       await page.goto(
         `${base}/github-branch?${uxQuery(locale)}&targetApplicationConnectionId=${PROJECT_UX}`,
@@ -860,7 +940,7 @@ test("FTF-UX07 FTF-04A04 real build: Load branches, Load more and Resolve keep f
 test("FTF-UX07 FTF-04A18 real build: Load, Reload (empty) and Select keep focus while busy, land on the new content, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `04A18 ${locale}`;
       const common = {
@@ -933,7 +1013,7 @@ test("FTF-UX07 FTF-04A18 real build: Load, Reload (empty) and Select keep focus 
 
 test("FTF-0501-F3 real build: every upload step takes focus and is announced; the end offers a way on (en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     await page.goto(
       `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${FLOW_CONNECTION}&lang=${locale}`,
@@ -992,7 +1072,7 @@ test("FTF-0501-F3 real build: every upload step takes focus and is announced; th
 
 test("FTF-0516-F2 r1 real build: a Load more that finishes after the user moved to the rationale never takes focus; typing is not lost (en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     await page.goto(`${base}/dataset-issues?${q(DATASET_F2, `&lang=${locale}`)}`, {
       waitUntil: "networkidle",
@@ -1017,7 +1097,7 @@ test("FTF-0516-F2 r1 real build: a Load more that finishes after the user moved 
 test("FTF-UX07 FTF-04A21 real build: Retry, Save draft, Submit for review and Lock keep focus while busy, land on the outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `04A21 ${locale}`;
       const tt = (key: Parameters<typeof t04a21>[0]) => t04a21(key, locale);
@@ -1098,7 +1178,7 @@ test("FTF-UX07 FTF-0602 real build: Load cases, Load more, Import and Save keep 
   };
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `0602 ${locale}`;
       const tt = (key: Parameters<typeof t0602>[0], vars?: Record<string, number>) =>
@@ -1177,7 +1257,7 @@ test("FTF-UX07 FTF-0602 real build: Load cases, Load more, Import and Save keep 
 test("FTF-UX07 FTF-0603 real build: Load suite (from the empty state) and Lock (after Confirm) keep focus while busy, land on the summary or the outcome, and announce the result (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `0603 ${locale}`;
       await page.goto(`${base}/suite-validation?${uxQuery(locale)}&suiteId=${SUITE_LOCK}`, {
@@ -1254,7 +1334,7 @@ test("FTF-UX07 FTF-0603 real build: Load suite (from the empty state) and Lock (
 test("FTF-UX07 FTF-H011 real build: Read file and Preview keep focus while busy (Preview hands it to step 3's own busy Preview), land on the next step or the result, and announce it (fast, slow, refused; en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
     for (const mode of UX07_MODES) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const context = await newContext({ viewport: { width: 1280, height: 900 } });
       const page = await context.newPage();
       const where = `H011 ${locale}`;
       const m = (key: keyof typeof STRINGS_H011, n?: number) =>
@@ -1337,7 +1417,7 @@ test("FTF-UX07 FTF-H011 real build: Read file and Preview keep focus while busy 
 }, 240_000);
 
 test("FTF-0501-F3 real build: a refused create, a finalize retry, Check status, a malformed reply, Back and the resume file each move focus to their outcome", async () => {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const context = await newContext({ viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   const active = () =>
     page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? "BODY");
