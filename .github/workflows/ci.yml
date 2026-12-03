@@ -1720,7 +1720,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install the pinned MLflow server
-        run: pip install --quiet 'mlflow[auth]==3.18.0' 'sqlalchemy>=2.0,<2.1'
+        run: pip install --quiet 'mlflow==3.18.0' 'sqlalchemy>=2.0,<2.1'
+      - name: Install MLflow's basic-auth extra (FTF-R008-P1-F2 - the server runs behind the deployment gate and MLflow's auth app)
+        run: pip install --quiet 'mlflow[auth]==3.18.0'
       - name: Prove the real MLflow projection against a live server
         run: python3 tests/integration/test_mlflow_projection.py
 
@@ -1762,7 +1764,9 @@ jobs:
       - name: Install Python dependencies (apps/api workspace member)
         run: uv sync --all-packages
       - name: Install the pinned MLflow server into the uv environment
-        run: uv pip install --quiet 'mlflow[auth]==3.18.0' 'sqlalchemy>=2.0,<2.1'
+        run: uv pip install --quiet 'mlflow==3.18.0' 'sqlalchemy>=2.0,<2.1'
+      - name: Install MLflow's basic-auth extra (FTF-R008-P1-F2 - the server runs behind the deployment gate and MLflow's auth app)
+        run: uv pip install --quiet 'mlflow[auth]==3.18.0'
       - name: Prove the durable outbox, drift and registry status against a live server and database
         run: MLFLOW_BIN="$PWD/.venv/bin/mlflow" .venv/bin/python tests/integration/test_mlflow_durable_outbox.py
 
