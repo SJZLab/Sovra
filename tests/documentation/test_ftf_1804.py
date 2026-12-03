@@ -332,6 +332,8 @@ LOCAL_MODULES: Mapping[str, str] = {
         ),
         "standard library: computation, files, processes and the interpreter -- no network API",
     ),
+    "select": "waits for a descriptor the code already holds to become ready (the Axolotl "
+    "supervisor's guard status pipe); it opens no descriptor and no connection",
     "ctypes": "loads local shared libraries (the NVIDIA probe); no network API",
     "subprocess": "runs local programs; the one network client binary it runs (kubectl) is "
     "covered by cluster_clients",
