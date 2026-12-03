@@ -145,3 +145,50 @@ refuses them.
 {{- fail "with providedStandIn.enabled the store ports are the stand-ins' own (postgres 5432, object store 8333)" -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+sovra.cidrBounds: "<first address as an integer> <size>" of an IPv4 CIDR already checked by
+sovra.network.
+*/ -}}
+{{- define "sovra.cidrBounds" -}}
+{{- $parts := splitList "/" . -}}
+{{- $o := splitList "." (first $parts) -}}
+{{- $addr := add (mul (atoi (index $o 0)) 16777216) (mul (atoi (index $o 1)) 65536) (mul (atoi (index $o 2)) 256) (atoi (index $o 3)) -}}
+{{- $size := 1 -}}
+{{- range until (sub 32 (atoi (last $parts)) | int) }}{{ $size = mul $size 2 }}{{ end -}}
+{{- printf "%d %d" (sub $addr (mod $addr $size)) $size -}}
+{{- end -}}
+
+{{- /*
+sovra.productionGuards: what the static proof checks on the CI values, enforced for any values.
+- the API and the web run at least two replicas (Section 71.1);
+- every third-party image is pinned by digest;
+- without the stand-ins, none of the provided networks (stores, identity provider, gateway)
+  overlaps the cluster's Service or pod network (an ipBlock egress there would reach in-cluster
+  pods).
+*/ -}}
+{{- define "sovra.productionGuards" -}}
+{{- if or (lt (int .Values.replicas.api) 2) (lt (int .Values.replicas.web) 2) -}}
+{{- fail "replicas.api and replicas.web must each be at least 2" -}}
+{{- end -}}
+{{- range $name := list "postgres" "seaweedfs" -}}
+{{- if not (regexMatch "^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$" (index $.Values.images $name)) -}}
+{{- fail (printf "images.%s must be pinned by digest (name@sha256:...)" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- if not .Values.providedStandIn.enabled -}}
+{{- $outside := list (dict "cidr" .Values.provided.network "what" "provided.network") (dict "cidr" .Values.provided.identityProvider.network "what" "provided.identityProvider.network") (dict "cidr" .Values.provided.modelGateway.network "what" "provided.modelGateway.network") -}}
+{{- $inside := list (dict "cidr" .Values.clusterServiceNetwork "what" "clusterServiceNetwork") (dict "cidr" .Values.clusterPodNetwork "what" "clusterPodNetwork") -}}
+{{- range $out := $outside -}}
+{{- $a := include "sovra.cidrBounds" (include "sovra.network" $out) | splitList " " -}}
+{{- range $net := $inside -}}
+{{- $b := include "sovra.cidrBounds" (include "sovra.network" $net) | splitList " " -}}
+{{- $s1 := atoi (index $a 0) -}}{{- $e1 := add $s1 (atoi (index $a 1)) -}}
+{{- $s2 := atoi (index $b 0) -}}{{- $e2 := add $s2 (atoi (index $b 1)) -}}
+{{- if and (lt $s1 $e2) (lt $s2 $e1) -}}
+{{- fail (printf "%s overlaps %s: the API's egress there would reach in-cluster addresses" $out.what $net.what) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
