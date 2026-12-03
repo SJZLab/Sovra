@@ -11,8 +11,9 @@ NEVER beat and was acquired an hour ago (past any first-beat window).
   the container reports unhealthy, and the lease is left exactly as it was.
 - U (FTF-0802-F1, unverifiable): this placement has no NVIDIA tool, so with nobody invoking
   anything a never-beaten lease is claimed but never released: RECONCILIATION_REQUIRED with the
-  charge open, an alert, the pass BLOCKED (a local lease is released only once this host's
-  nvidia-smi lists its device free).
+  charge open, a reconciliation_alert naming the reason (`termination_blocked`), the pass BLOCKED
+  and the service unhealthy until an operator reconciles (a local lease is released only once
+  this host's nvidia-smi lists its device free).
 - C (configured, --every 10, nothing to sweep): the container is healthy;
   the liveness file holds the time and status only (tmpfs); the pass reports the GPU-process check
   BLOCKED_EXTERNAL (no NVIDIA tool in this placement) and SWEPT.
@@ -328,6 +329,29 @@ def unverifiable_case(base: dict[str, str]) -> None:
         and lines[-1].get("gpu_processes")
         == {"check": "BLOCKED_EXTERNAL", "unattributed_devices": 0},
         lines[-1:] if lines else lines,
+    )
+    cid = container(env, "orphan-sweeper")
+    # start_period 60 s, then two failed checks 15 s apart (as the R case).
+    unhealthy = wait_for(lambda: health(cid) == "unhealthy", 150)
+    check(
+        "C2c",
+        "...so the deployed service reports unhealthy until an operator reconciles",
+        unhealthy,
+        health(cid),
+    )
+    reasons = {a.get("code") for a in alerts}
+    broken = {
+        a.get("code")
+        for a in event_lines(env, "sweeper_alert")
+        if a.get("code")
+        in ("organizations_not_configured", "inventory_unreadable", "lease_store_unavailable")
+    }
+    check(
+        "C2d",
+        "...and names its reason on stderr: the lease's reconciliation_alert says "
+        "termination_blocked (an unresolved orphan), with no sweeper-broken alert",
+        reasons == {"termination_blocked"} and not broken,
+        (reasons, broken),
     )
 
 
