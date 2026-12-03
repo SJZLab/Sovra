@@ -255,8 +255,15 @@ HARDWARE_CLAIM = re.compile(
 OWED = "docs/certifications/gpu-owed.md"
 # FTF-1808-F2: citing the owed list excuses only a sentence that says the thing is NOT proven (or is
 # owed or blocked), read with its code spans removed (so the file name's "owed" never counts).
+# The negation must govern the claim: "not", "never", "nothing", "none" or "no" within a few words
+# before the claim verb ("Nothing on this page is proven ...", "is not yet proven ..."), or the
+# claim's own predicate is "unproven" or "owed". A negation elsewhere in the sentence ("with no
+# fallback", "it is not slow") or a bare "blocked" excuses nothing.
 NOT_PROVEN = re.compile(
-    r"\b(?:not|never|nothing|none|no|unproven|owed|blocked|BLOCKED_EXTERNAL)\b", re.I
+    r"\b(?:not|never|nothing|none|no)\b(?:\s+[\w'-]+){0,4}?\s+"
+    r"(?:proven|tested|verified|validated|qualified|certified)\b"
+    r"|\b(?:unproven|owed)\b",
+    re.I,
 )
 AT_ONCE = re.compile(r"\b(?:immediate\w*|instant\w*|at once|right away|straight away)\b", re.I)
 # The sweeper's unhealthy reasons and the decision-table rows the page must hold for them.
@@ -1553,6 +1560,26 @@ FAULTS: tuple[tuple[str, Any], ...] = (
         "a positive hardware claim that cites the owed list",
         _append(
             "The sweeper is proven on real NVIDIA hardware (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with an unrelated 'no'",
+        _append(
+            "The sweeper is proven on real NVIDIA hardware, with no fallback"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with an unrelated 'not'",
+        _append(
+            "The lease path is verified on real NVIDIA hardware; it is not slow"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with an unrelated 'blocked'",
+        _append(
+            "A blocked lease is proven on real NVIDIA hardware (`docs/certifications/gpu-owed.md`)."
         ),
     ),
     (
