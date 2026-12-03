@@ -187,6 +187,7 @@ x-byoc-kubernetes:
     - job_not_found
     - logs_not_available
     - lease_not_active
+    - stale_epoch
   blocked_codes:
     - admission_not_configured
     - admission_blocked
