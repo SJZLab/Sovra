@@ -255,8 +255,8 @@ HARDWARE_CLAIM = re.compile(
 OWED = "docs/certifications/gpu-owed.md"
 # FTF-1808-F2: citing the owed list excuses a sentence only when EVERY hardware claim in it is itself
 # negated, read with its code spans removed (so the file name's "owed" never counts). A claim is a
-# claim verb followed, before the next claim verb, by its `on|against|with|in ... hardware/cloud`
-# part. It is negated when "not", "never", "nothing", "none" or "no" stands within four words before
+# claim verb followed, anywhere later in the sentence, by an `on|against|with|in ... hardware/cloud`
+# part (so "verified, not just tested, on ..." is two claims and the first is not negated). It is negated when "not", "never", "nothing", "none" or "no" stands within four words before
 # its own verb with no punctuation between ("Nothing on this page is proven ...", "is not yet proven
 # ...", "has never been tested ..."), or when its verb is "unproven" or "owed" ("is owed a proof on
 # ..."). A negation or "owed" anywhere else in the sentence ("with no fallback", "what else is owed
@@ -275,9 +275,8 @@ NEGATED_BEFORE = re.compile(r"\b(?:not|never|nothing|none|no)\b(?:\s+[\w'-]+){0,
 def _all_claims_negated(words: str) -> bool:
     verbs = list(CLAIM_VERB.finditer(words))
     claims = 0
-    for k, verb in enumerate(verbs):
-        end = verbs[k + 1].start() if k + 1 < len(verbs) else len(words)
-        if not CLAIM_TARGET.search(words[verb.end() : end]):
+    for verb in verbs:
+        if not CLAIM_TARGET.search(words[verb.end() :]):
             continue
         claims += 1
         if verb.group(0).lower() in {"unproven", "owed"}:
@@ -1622,6 +1621,20 @@ FAULTS: tuple[tuple[str, Any], ...] = (
         "a positive claim citing the owed list after a negated claim on no hardware",
         _append(
             "Not every branch is tested here, but the sweeper is proven on real NVIDIA hardware"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim beside a negated one sharing its target",
+        _append(
+            "The lease path is verified, not just tested, on real NVIDIA hardware"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim with a parenthetical 'not merely owed'",
+        _append(
+            "The sweeper is proven (not merely owed) on real NVIDIA hardware"
             " (`docs/certifications/gpu-owed.md`)."
         ),
     ),
