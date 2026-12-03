@@ -257,6 +257,11 @@ NETWORK_LIBRARIES = (
     "multiprocessing.connection",
     "multiprocessing.managers",
     "torch.hub",
+    "torch.distributed",
+    "torch.utils.model_zoo",
+    "xml.sax",
+    "logging.config",
+    "tokenizers",
     "nntplib",
     "telnetlib",
     "webbrowser",
@@ -330,20 +335,21 @@ LOCAL_MODULES: Mapping[str, str] = {
     "covered by cluster_clients",
     "importlib": "imports local modules; a dynamic import of a network library is a limit of "
     "this static scan (docs section 5)",
-    "logging": "local log records; its network handlers are `logging.handlers`, a network library",
+    "logging": "local log records; its network paths, `logging.handlers` and the "
+    "`logging.config.listen` socket, are network libraries",
     "urllib.parse": "parses URLs; opens nothing",
     "urllib.error": "exception types",
     "http": "status codes (http.HTTPStatus); `http.client` and `http.server` are network libraries",
-    "xml": "parses XML text; opens nothing",
+    "xml": "parses XML text (xml.etree, xml.parsers); `xml.sax`, which can open a system ID "
+    "by URL, is a network library",
     "yaml": "parses YAML text; opens nothing",
     "jinja2": "renders templates; opens nothing",
     "itsdangerous": "signs and verifies tokens; opens nothing",
     "authlib.jose": "JOSE / JWT cryptography; the OIDC calls go through urlopen_in_boundary",
     "fastapi": "the inbound API framework; this map documents outbound paths",
     "safetensors": "reads and writes tensor files; opens nothing",
-    "tokenizers": "local tokenization; opens nothing",
-    "torch": "tensors on the local device; its one network path, `torch.hub`, is a network "
-    "library here",
+    "torch": "tensors on the local device; its network paths (`torch.hub`, "
+    "`torch.distributed`, `torch.utils.model_zoo`) are network libraries",
 }
 # Libraries that make network calls of their own (a model hub download, an evaluation
 # provider, an inbound server) which this map does not inventory: listed so each is a
@@ -362,6 +368,11 @@ RUNTIME_LIBRARIES: Mapping[str, str] = {
 # Libraries judged by a closed list instead of name by name: only these names open a
 # connection, so everything else they export is not a network use.
 CLOSED_NETWORK_NAMES: Mapping[str, tuple[frozenset[str], str]] = {
+    "tokenizers": (
+        frozenset({"from_pretrained"}),
+        "tokenizers reaches the network only to download a tokenizer from the Hugging Face hub "
+        "(from_pretrained); from_file, from_str, encode and the rest work on local data",
+    ),
     "asyncio": (
         frozenset({"open_connection", "start_server", "open_unix_connection", "start_unix_server"}),
         "asyncio opens a connection or a listener only through these functions and the event "
@@ -1274,7 +1285,11 @@ def check_document(
 
     # A merge conflict: inside the generated block --write resolves it, so say so (M14);
     # anywhere else a person resolves it (M01).
-    markers = [m.start() for m in CONFLICT_MARKER.finditer(text)]
+    # Only a page with a conflict's opening marker counts, so a seven-`=` setext underline
+    # on its own is not a conflict.
+    markers = (
+        [m.start() for m in CONFLICT_MARKER.finditer(text)] if CONFLICT_START.search(text) else []
+    )
     if markers:
         span = generated_span(text)
         inside = span is not None and all(span[0] <= at < span[1] for at in markers)
@@ -1638,7 +1653,8 @@ WRITE_FIX = (
     "run `python3 tests/documentation/test_ftf_1804.py --write` "
     "(it also resolves a merge conflict in the block)"
 )
-CONFLICT_MARKER = re.compile(r"^(?:<{7}|={7}|>{7})(?: |$)", re.M)
+CONFLICT_MARKER = re.compile(r"^(?:<{7}|\|{7}|={7}|>{7})(?: |$)", re.M)
+CONFLICT_START = re.compile(r"^<{7}(?: |$)", re.M)
 GEN_SECTIONS = ("route_groups", "entry_points", "call_sites", "cluster_clients")
 HAND_FIELDS: Mapping[str, tuple[str, ...]] = {
     "route_groups": ("category", "flows"),
@@ -2306,6 +2322,40 @@ FAULTS: list[Fault] = [
         _add_file(
             "workers/data/feed_pull.py",
             "import feedparser\n\n\ndef pull(url):\n    return feedparser.parse(url)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a dotted import whose root only starts with a local module's name",
+        None,
+        _add_file(
+            "workers/data/report_pull.py",
+            "import reportlab.pdfgen\n\n\ndef draw(path):\n    return reportlab.pdfgen.canvas.Canvas(path)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a tokenizer downloaded from the hub",
+        None,
+        _add_file(
+            "workers/data/hub_tokenizer.py",
+            "from tokenizers import Tokenizer\n\n\ndef load(repo):\n    return Tokenizer.from_pretrained(repo)\n",
+        ),
+        None,
+        None,
+        "M15",
+    ),
+    (
+        "a torch distributed rendezvous",
+        None,
+        _add_file(
+            "workers/training/rendezvous.py",
+            "import torch.distributed\n\n\ndef join(url):\n"
+            '    torch.distributed.init_process_group("gloo", init_method=url)\n',
         ),
         None,
         None,

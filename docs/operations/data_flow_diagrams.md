@@ -242,11 +242,14 @@ These are the limits of this map. They are not claims about the product.
   `connect = psycopg.connect` counts).
 
   The scan fails closed on network-capable libraries (FTF-1804-F2). The test lists them in
-  `NETWORK_LIBRARIES`, among them `socket`, `ssl`, `http.client`, `http.server`, `urllib.request`,
+  `NETWORK_LIBRARIES`, including the network paths inside otherwise local libraries
+  (`torch.hub`, `torch.distributed`, `torch.utils.model_zoo`, `xml.sax`, `logging.handlers`,
+  `logging.config`), among them `socket`, `ssl`, `http.client`, `http.server`, `urllib.request`,
   `psycopg`, `sqlalchemy`, `asyncio`, httpx, requests, aiohttp, boto3 and grpc. Every name the
   code uses from one of them must be a transport, or be excluded with the reason it opens nothing.
   Exclusions are of two kinds:
-  - for asyncio and SQLAlchemy, a closed list of the only names that open a connection;
+  - for asyncio, SQLAlchemy and tokenizers, a closed list of the only names that open a
+    connection (tokenizers' is `from_pretrained`, a hub download);
   - for the others, one entry per name, some of them scoped to one module.
 
   A `from <library> import X` counts as a use of X, so a name imported only to be re-exported
