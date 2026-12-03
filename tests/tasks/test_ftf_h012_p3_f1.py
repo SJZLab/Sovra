@@ -963,6 +963,7 @@ def part_b() -> None:
             f"({type(got).__name__}, {took:.2f} s)",
             type(got) is pb.BoundaryDeadlineError and took < 2.0,
         )
+
     # A stand-in response with no read1 (its body in memory) is read with read.
     class _NoRead1:
         length = 5
