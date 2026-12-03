@@ -264,6 +264,27 @@ class World:
         return self.leases.active()
 
 
+def starting_stays_starting(factory: Any) -> None:
+    """While the Job runs and its pod is not Ready yet, a starting record stays starting (it
+    never reads as unknown before it was ever ready)."""
+    w = World(factory)
+    seen: list[str] = []
+
+    def first_poll() -> None:
+        ids = [e["deployment"]["id"] for e in w.events if e.get("event") == "starting"]
+        row = w.store.get(p2.PROJECT, uuid.UUID(ids[0])) if ids else None
+        seen.append(row.state if row is not None else "none")
+        w.k.set_job(active=1, ready=1)
+
+    w.k.set_job(active=1, ready=0)
+    w.on_sleep.append(first_poll)
+    w.start(key="starts-slowly")
+    check(
+        f"status: a running Job whose pod is not Ready keeps a starting record starting ({seen})",
+        seen[:1] == ["starting"],
+    )
+
+
 def happy(factory: Any) -> None:
     w = World(factory)
     w.ready_on_first_poll()
@@ -375,6 +396,13 @@ def happy(factory: Any) -> None:
     check(
         "status: ready again",
         status.observed_state == "ready" and status.deployment.state == "ready",
+    )
+    # an unchanged reading writes nothing: no transition, no event
+    before = len(w.events)
+    again = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"status: ready read again -> no transition, no event ({w.events[before:]})",
+        again.observed_state == "ready" and w.events[before:] == [],
     )
     for label, change in (
         (
@@ -1815,6 +1843,7 @@ def main() -> None:
     with p2.sqlite_world() as (factory, _audit, gate):
         gate.artifact.source_uri = "models/support-agent-v7"
         happy(factory)
+        starting_stays_starting(factory)
         lifetimes(factory)
         plan_binding(factory)
         withdrawal(factory)

@@ -91,6 +91,15 @@ _KEY: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _DIGEST_IMAGE: Final = re.compile(r"[a-z0-9./_:-]{1,255}@sha256:[0-9a-f]{64}")
 # what each Job reading means for a live record
 _LIVE: Final = frozenset({"starting", "ready", "unknown"})
+# Past the `_LIVE` guard a record's state is one of these exact strings, so what a not-ready
+# reading means for it, and whether a reading leaves it unchanged, are table lookups on the
+# canonical value (no second comparison that could tolerate a non-canonical spelling).
+_NOT_READY: Final[Mapping[str, str]] = {
+    "starting": "starting",
+    "ready": "unknown",
+    "unknown": "unknown",
+}
+_UNCHANGED: Final = frozenset((state, state) for state in _LIVE)
 _CLOSED: Final[Mapping[str, bool]] = {"terminated": True}
 TEMPLATE_REF_PREFIX: Final = "serving-template:sha256:"
 
@@ -646,8 +655,8 @@ class ByocServingController:
         ready = (
             job.state == "running" and job.ready >= 1 and self._provider.pod_ready(row.provider_ref)
         )
-        target = "ready" if ready else ("starting" if row.state == "starting" else "unknown")
-        if target != row.state:
+        target = "ready" if ready else _NOT_READY[row.state]
+        if (target, row.state) not in _UNCHANGED:
             row = self._store.transition(
                 project_id, deployment_id, observed=row.state, state=target
             )
