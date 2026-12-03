@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
 from app.compute.device_lease_store import (
+    MAX_LISTED_JOB_LEASES,
     ComputeDeviceLease,
     DeviceCandidate,
     DeviceLeaseActor,
@@ -35,6 +36,7 @@ from app.compute.device_lease_store import (
     find_job_lease,
     get_device_lease,
     get_job_lease,
+    list_active_device_leases,
     list_active_job_leases,
     release_device_lease,
     release_job_lease,
@@ -157,6 +159,15 @@ class SqlLeaseStore:
                 return _row(released.lease), released.already_released
         except DeviceLeaseError as refused:
             raise LeaseStoreRefused(refused.code) from None
+
+    def active_device_uuids(self) -> frozenset[str]:
+        """FTF-0809-P3: the devices this organization's active local leases hold (read-only).
+        A list cut at the store's bound is refused (`ValueError`), never read as complete."""
+        with tenant_scoped_session_for(self._session_factory, self._context) as session:
+            rows = list_active_device_leases(session, self._context)
+        if len(rows) > MAX_LISTED_JOB_LEASES:
+            raise ValueError("too many active device leases to attribute")
+        return frozenset(str(row.device_uuid) for row in rows if row.device_uuid)
 
 
 def _job_row(lease: ComputeDeviceLease) -> JobLeaseRow:

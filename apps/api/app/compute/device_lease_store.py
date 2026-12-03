@@ -523,3 +523,16 @@ def list_active_job_leases(session: Session, context: TenantContext) -> list[Com
         .limit(MAX_LISTED_JOB_LEASES + 1)
     )
     return list(execute_tenant_scoped(session, context.organization_id, statement).scalars())
+
+
+def list_active_device_leases(session: Session, context: TenantContext) -> list[ComputeDeviceLease]:
+    """FTF-0809-P3: this organization's active `local_nvidia` leases, oldest first, at most
+    `MAX_LISTED_JOB_LEASES` + 1 (the caller refuses a cut list). Read-only under the same
+    row-level security as every other read here; no policy is added or widened."""
+    statement = (
+        select(ComputeDeviceLease)
+        .filter_by(organization_id=context.organization_id, provider=PROVIDER, state=ACTIVE)
+        .order_by(ComputeDeviceLease.fencing_epoch)
+        .limit(MAX_LISTED_JOB_LEASES + 1)
+    )
+    return list(execute_tenant_scoped(session, context.organization_id, statement).scalars())

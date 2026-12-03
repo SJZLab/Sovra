@@ -66,6 +66,8 @@ exist and FTF-0808's activity lives in `workers/training/`, so this module does 
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -138,6 +140,7 @@ ALERT_CODES: Final = (
     "scope_org_not_bound",
     "unsigned_job_claims_lease",
     "organizations_not_configured",
+    "unattributed_gpu_process",
 )
 
 # A signed Job's class that also raises an alert (and which alert).
@@ -193,6 +196,8 @@ class SweepAlert:
     code: str
     lease_id: str | None = None
     provider: str = PROVIDER
+    # FTF-0809-P3: the device of an `unattributed_gpu_process` alert (a GPU UUID).
+    device_uuid: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {"request_id": self.request_id, "provider": self.provider}
@@ -205,6 +210,8 @@ class SweepAlert:
         out["code"] = self.code
         if self.lease_id is not None:
             out["lease_id"] = self.lease_id
+        if self.device_uuid is not None:
+            out["device_uuid"] = self.device_uuid
         return out
 
 
@@ -949,6 +956,12 @@ class LocalSweepResult:
     organizations: tuple[tuple[str, SweepResult], ...]
     alerts: tuple[str, ...]
     alerts_undelivered: int
+    # FTF-0809-P3: the host's GPU compute processes against the swept organizations' leases.
+    # `not_run` (no probe given, or no organization), `checked`, `BLOCKED_EXTERNAL` (no NVIDIA
+    # tool on this host: nothing to read, said as such), `inventory_unreadable` or
+    # `lease_store_unavailable` (either: nothing attributed, the pass is BLOCKED).
+    gpu_check: str = "not_run"
+    unattributed_devices: int = 0
 
     @property
     def needs_attention(self) -> bool:
@@ -961,6 +974,7 @@ class LocalSweepResult:
             "status": BLOCKED
             if not self.organizations
             or any((r.status,) == (BLOCKED,) for _org, r in self.organizations)
+            or self.gpu_check in _GPU_CHECK_BLOCKED
             else SWEPT,
             "provider": LOCAL,
             "organizations": [
@@ -968,7 +982,40 @@ class LocalSweepResult:
             ],
             "alerts": list(self.alerts),
             "alerts_undelivered": self.alerts_undelivered,
+            "gpu_processes": {
+                "check": self.gpu_check,
+                "unattributed_devices": self.unattributed_devices,
+            },
         }
+
+
+# FTF-0809-P3: GPU-process check outcomes that make the pass BLOCKED.
+_GPU_CHECK_BLOCKED: Final = ("inventory_unreadable", "lease_store_unavailable")
+GPU_NOT_PRESENT: Final = "BLOCKED_EXTERNAL"
+# An NVIDIA GPU UUID as `nvidia-smi` prints it (also a bounded telemetry id).
+GPU_UUID: Final = re.compile(r"GPU-[0-9a-fA-F-]{8,64}")
+# FTF-0809-P3: the deployed sweeper is healthy while its last pass ended SWEPT no longer than
+# LIVENESS_STALE_FACTOR times --every ago (the container healthcheck reads the liveness file).
+LIVENESS_STALE_FACTOR: Final = 3
+
+
+def liveness_healthy(text: str, now: float, every: float) -> bool:
+    """FTF-0809-P3: whether a liveness file's content says the sweeper is alive and swept."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or set(data) != {"at", "status"}:
+        return False
+    at, status = data["at"], data["status"]
+    if isinstance(at, bool) or not isinstance(at, int | float):
+        return False
+    return status == SWEPT and 0 <= now - at <= every * LIVENESS_STALE_FACTOR
+
+
+class GpuProcessesAbsent(Exception):
+    """FTF-0809-P3: this host has no NVIDIA tool to list GPU compute processes with (not an
+    unreadable inventory: there is nothing to read here)."""
 
 
 async def sweep_local(
@@ -984,21 +1031,37 @@ async def sweep_local(
     monotonic: Callable[[], float] = time.monotonic,
     on_event: Callable[[Mapping[str, object]], None] = _discard,
     max_attempts: int = vt.DEFAULT_MAX_ATTEMPTS,
+    gpu_devices: Callable[[], frozenset[str]] | None = None,
+    active_devices_for: Callable[[str], frozenset[str]] | None = None,
 ) -> LocalSweepResult:
     """One pass over the configured organizations' local device leases that NEVER beat (FTF-0802
     reaps the ones that stopped beating). Each is claimed first (0057: the claim and a late first
     beat collide on one primary key, the first commit wins) and only a claimed lease is
     terminated, through FTF-0808's verified path. Coverage limit: an organization this host's
-    configuration does not list is not swept by this host."""
+    configuration does not list is not swept by this host.
+
+    FTF-0809-P3: with `gpu_devices` (the host's GPU compute processes, as the device UUIDs they
+    run on) and `active_devices_for`, a device that runs a compute process while no active lease
+    of the swept organizations holds it is alerted (`unattributed_gpu_process`, its UUID only).
+    Nothing is killed: a device leased by an organization this host does not sweep looks the
+    same. No NVIDIA tool on the host is `BLOCKED_EXTERNAL`; an unreadable process list or lease
+    store attributes nothing and makes the pass BLOCKED."""
     raised: list[str] = []
     undelivered = 0
 
-    async def cluster_alert(code: str) -> None:
+    async def cluster_alert(code: str, device_uuid: str | None = None) -> None:
         nonlocal undelivered
         raised.append(code)
         try:
             await alerts.raise_alert(
-                SweepAlert(None, None, request_id=request_id, code=code, provider=LOCAL)
+                SweepAlert(
+                    None,
+                    None,
+                    request_id=request_id,
+                    code=code,
+                    provider=LOCAL,
+                    device_uuid=device_uuid,
+                )
             )
         except Exception:  # noqa: BLE001 -- reported in the result, never hidden
             undelivered += 1
@@ -1026,7 +1089,54 @@ async def sweep_local(
                 ),
             )
         )
-    return LocalSweepResult(tuple(outcomes), tuple(raised), undelivered)
+    check, unattributed = "not_run", 0
+    if gpu_devices is not None and active_devices_for is not None:
+        check, unattributed = await _gpu_check(
+            organizations, gpu_devices, active_devices_for, cluster_alert
+        )
+    return LocalSweepResult(
+        tuple(outcomes),
+        tuple(raised),
+        undelivered,
+        gpu_check=check,
+        unattributed_devices=unattributed,
+    )
+
+
+async def _gpu_check(
+    organizations: tuple[str, ...],
+    gpu_devices: Callable[[], frozenset[str]],
+    active_devices_for: Callable[[str], frozenset[str]],
+    alert: Callable[..., Awaitable[None]],
+) -> tuple[str, int]:
+    """FTF-0809-P3: alert each device running a GPU compute process that no active lease of the
+    swept organizations holds. Read after this pass's terminations, so a device it just freed is
+    judged as it is now."""
+    try:
+        running = await asyncio.to_thread(gpu_devices)
+    except GpuProcessesAbsent:
+        return GPU_NOT_PRESENT, 0
+    except Exception:  # noqa: BLE001 -- an unreadable process list is never "no processes"
+        await alert("inventory_unreadable")
+        return "inventory_unreadable", 0
+    if not isinstance(running, frozenset) or not all(isinstance(d, str) for d in running):
+        await alert("inventory_unreadable")
+        return "inventory_unreadable", 0
+    leased: set[str] = set()
+    for org in organizations:
+        try:
+            held = await asyncio.to_thread(active_devices_for, org)
+        except Exception:  # noqa: BLE001 -- an unreadable lease list attributes nothing
+            await alert("lease_store_unavailable")
+            return "lease_store_unavailable", 0
+        if not isinstance(held, frozenset):
+            await alert("lease_store_unavailable")
+            return "lease_store_unavailable", 0
+        leased |= held
+    unattributed = sorted(running - leased)
+    for device in unattributed:
+        await alert("unattributed_gpu_process", device)
+    return "checked", len(unattributed)
 
 
 async def _sweep_local_org(
