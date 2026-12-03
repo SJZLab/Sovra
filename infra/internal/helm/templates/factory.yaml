@@ -144,6 +144,10 @@ spec:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
+          # Spread each revision on its own: counted with the old ReplicaSet's pods, a rollout's
+          # surge pod could never be placed on two nodes and the rollout would hang.
+          matchLabelKeys: [pod-template-hash]
+          nodeTaintsPolicy: Honor
           labelSelector:
             matchLabels:
               {{- include "sovra.selector" (dict "root" . "name" "factory-api") | nindent 14 }}
@@ -251,6 +255,10 @@ spec:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
+          # Spread each revision on its own: counted with the old ReplicaSet's pods, a rollout's
+          # surge pod could never be placed on two nodes and the rollout would hang.
+          matchLabelKeys: [pod-template-hash]
+          nodeTaintsPolicy: Honor
           labelSelector:
             matchLabels:
               {{- include "sovra.selector" (dict "root" . "name" "factory-web") | nindent 14 }}

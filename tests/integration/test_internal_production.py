@@ -265,9 +265,11 @@ def check_rendered(docs: Docs) -> list[str]:
             any(
                 s.get("topologyKey") == "kubernetes.io/hostname"
                 and s.get("whenUnsatisfiable") == "DoNotSchedule"
+                and "pod-template-hash" in (s.get("matchLabelKeys") or [])
+                and s.get("nodeTaintsPolicy") == "Honor"
                 for s in spread
             ),
-            f"{door}: replicas not spread over nodes",
+            f"{door}: replicas not spread over nodes per revision (a rollout would hang)",
         )
 
     # R03 exact-value pod rules
@@ -1054,6 +1056,13 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         "R04",
         "a plaintext service port",
         lambda d: _first(d, "Service", "factory-api")["spec"]["ports"][0].update(name="http"),
+    ),
+    (
+        "R02",
+        "the spread counting every revision (a rollout's surge pod never schedules)",
+        lambda d: _first(d, "Deployment", "factory-web")["spec"]["template"]["spec"][
+            "topologySpreadConstraints"
+        ][0].pop("matchLabelKeys"),
     ),
     ("R05", "a private key in a ConfigMap", _cm_key),
     ("R06", "a certificate from another CA", _foreign_cert),
