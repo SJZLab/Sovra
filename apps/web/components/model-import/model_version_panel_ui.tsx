@@ -44,6 +44,7 @@ import {
   uiError,
   useSingleFlight,
   type UiError,
+  useFocusNext,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -567,9 +568,12 @@ function Inner({
   const [version, setVersion] = useState<Loaded<VersionItem>>({ state: "loading" });
   const [roles, setRoles] = useState<Loaded<RoleRow[]>>({ state: "loading" });
   const [actions, setActions] = useState<Loaded<Decision[]>>({ state: "loading" });
+  const [reloading, setReloading] = useState<string | null>(null);
+  const focusNext = useFocusNext();
 
-  const loadVersion = useCallback(async () => {
-    setVersion({ state: "loading" });
+  const loadVersion = useCallback(async (inPlace = false) => {
+    // FTF-UX07: a "Load again" keeps the error and its busy button on screen until it settles.
+    if (!inPlace) setVersion({ state: "loading" });
     try {
       const r = await send(modelVersionUrl(...args));
       if (!alive.current) return;
@@ -805,10 +809,30 @@ function Inner({
     );
   };
 
-  const loadError = (error: UiError, testId: string, reload: () => void) => (
+  // FTF-UX07: "Load again" stays on screen and busy while it runs (focus is kept); when the section
+  // loads, focus moves to its heading; when it fails again, it stays on the button.
+  const loadError = (error: UiError, testId: string, reload: () => Promise<unknown>) => (
     <div>
       <AlertMessage error={error} locale={locale} testId={testId} />
-      <Button onClick={reload}>{tr("reload", locale)}</Button>
+      <Button
+        busy={reloading === testId}
+        onClick={(event) => {
+          const section = event.currentTarget.closest("section");
+          setReloading(testId);
+          void reload().finally(() => {
+            if (!alive.current) return;
+            setReloading(null);
+            focusNext(() => {
+              if (section?.querySelector(`[data-testid="${testId}"]`)) return null;
+              const heading = section?.querySelector<HTMLElement>("h2, h3") ?? null;
+              heading?.setAttribute("tabindex", "-1");
+              return heading;
+            });
+          });
+        }}
+      >
+        {tr("reload", locale)}
+      </Button>
     </div>
   );
 
@@ -860,7 +884,7 @@ function Inner({
             {tr("loadingLineage", locale)}
           </p>
         ) : version.state === "error" ? (
-          loadError(version.error, "lineage-error", () => void loadVersion())
+          loadError(version.error, "lineage-error", () => loadVersion(true))
         ) : (
           lineage(version.value)
         )}
@@ -893,7 +917,7 @@ function Inner({
             {tr("loadingRoles", locale)}
           </p>
         ) : roles.state === "error" ? (
-          loadError(roles.error, "roles-error", () => void loadRoles())
+          loadError(roles.error, "roles-error", () => loadRoles())
         ) : (
           <DataTable
             caption={tr("rolesCaption", locale)}
@@ -1001,7 +1025,7 @@ function Inner({
             {tr("loadingActions", locale)}
           </p>
         ) : actions.state === "error" ? (
-          loadError(actions.error, "actions-error", () => void loadActions())
+          loadError(actions.error, "actions-error", () => loadActions())
         ) : (
           <DataTable
             caption={tr("actionsCaption", locale)}
