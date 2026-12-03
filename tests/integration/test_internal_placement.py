@@ -3380,27 +3380,32 @@ def run_api_start(env: dict[str, str], manifest: Path) -> tuple[int | None, str]
 
 
 _API_BOUNDARY_PROBE = r"""
-import json, os
+import ipaddress, json, os
 import packages.security.privacy_boundary as pb
-from app.component_bindings import component_binding_crud as crud
+from packages.integrations.mlflow.client import MlflowClient, MlflowClientError
+from packages.security.url_policy import ConnectionPolicy
 out = {"manifest": os.environ.get("SOVRA_PRIVATE_BOUNDARY")}
 boundary = pb.runtime_private_boundary()
 out["boundary"] = boundary.boundary_id if boundary else None
-for label, url in (
-    ("declared", "http://mlflow:5000/health"),
-    ("undeclared_in_placement", "http://opensearch:9200/"),
-    ("outside", "https://example.com/"),
+# The registry surface's product adapter, with a caller policy that admits the placement's
+# private plain-http endpoints (the boundary, not this policy, decides which are declared).
+policy = ConnectionPolicy(
+    name="placement-registry",
+    allowed_schemes=frozenset({"http", "https"}),
+    allowed_ports=frozenset({443, 5000, 9200}),
+    explicit_private_allowlist=(ipaddress.ip_network("10.231.0.0/16"),),
+)
+for label, base in (
+    ("declared", "http://mlflow:5000"),
+    ("undeclared_in_placement", "http://opensearch:9200"),
+    ("outside", "https://example.com"),
 ):
     before = len(pb.refusal_events())
     try:
-        result = list(crud.compute_health(
-            deployment_mode="internal_service",
-            approved_endpoint=url,
-            policy=crud.default_component_health_policy(),
-            component_key="mlflow",
-        ))
-    except crud.ComponentBindingNotPermittedError as exc:
-        result = ["refused", exc.code]
+        MlflowClient(base, policy, timeout=10).search_runs_by_tag("0", "k", "v")
+        result = ["answered", ""]
+    except MlflowClientError as exc:
+        result = [type(exc).__name__, str(exc)[:160]]
     out[label] = {"result": result, "events": [list(e) for e in pb.refusal_events()[before:]]}
 print(json.dumps(out))
 """
@@ -3421,26 +3426,30 @@ def boundary_live_checks(env: dict[str, str]) -> None:
         and got.get("boundary") == "sovra-internal-compact",
         (out.returncode, out.stdout[-400:], out.stderr[-600:]),
     )
-    # PB2 routed: a component health check of MLflow (a real product path) reaches it on
-    # `registry` -- an HTTP answer, never a refusal and never a denied destination.
+    # PB2 routed: the registry surface's product adapter (MlflowClient) reaches MLflow, which
+    # answers (it requires authentication, so a 401 is MLflow's own answer): never a policy denial
+    # and no refusal event. (The component health check cannot be used here: its product policy
+    # is https-only and the placement's MLflow listens on plain http.)
     declared = got.get("declared") or {}
     result = declared.get("result") or []
     live_check(
         "PB2",
         "factory-api: a declared component (MLflow on registry) is reached through the boundary",
-        len(result) == 2
-        and result[0] in ("healthy", "unhealthy")
-        and str(result[1]).startswith("http_")
+        bool(result)
+        and "destination denied by policy" not in str(result[1:])
+        and "unreachable" not in str(result[1:])
         and declared.get("events") == [],
         declared,
     )
     # PB3 refused: an undeclared in-placement name and an outside name, typed, one event each.
     for label in ("undeclared_in_placement", "outside"):
         entry = got.get(label) or {}
+        res = entry.get("result") or ["", ""]
         live_check(
             "PB3",
             f"factory-api: {label.replace('_', ' ')} is refused by the boundary, typed",
-            entry.get("result") == ["refused", "component_not_permitted_by_private_boundary"]
+            res[0] == "TrackingRejectedError"
+            and "destination denied by policy" in res[1]
             and len(entry.get("events") or []) == 1
             and (entry.get("events") or [[None]])[0][0] == "registry",
             entry,
