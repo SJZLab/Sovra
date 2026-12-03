@@ -963,9 +963,13 @@ def store_suite() -> None:
     """The read-only binding read and the profile reader, over a recording session (the live
     database half is tests/integration/test_ftf_r003_p4_lease.py)."""
     from sqlalchemy.dialects import postgresql
-    from workers.training import heartbeat_binding as binding_mod
+    from workers.training import heartbeat_binding as binding_module
 
-    from app.compute import lease_heartbeat_store as store
+    from app.compute import lease_heartbeat_store as store_module
+
+    # Typed loosely on purpose: these suites swap module functions for recorders.
+    store: Any = store_module
+    binding_mod: Any = binding_module
 
     org, lease = uuid.UUID(ORG), uuid.UUID(LEASE)
     calls: list[tuple[Any, str, dict[str, Any]]] = []
@@ -1104,8 +1108,11 @@ NOW = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
 def profiles_suite() -> None:
     from sqlalchemy.dialects import postgresql
 
-    import app.auth.tenant_isolation_query_guards as guards
-    import app.db.tenant_context as tenant_context
+    import app.auth.tenant_isolation_query_guards as guards_module
+    import app.db.tenant_context as tenant_context_module
+
+    guards: Any = guards_module
+    tenant_context: Any = tenant_context_module
 
     org = uuid.UUID(ORG)
     calls: list[tuple[Any, str, dict[str, Any]]] = []
