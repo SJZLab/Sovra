@@ -127,6 +127,14 @@ type Scheme = keyof typeof TOKENS;
 let api: Server;
 let web: ChildProcess | undefined;
 let browser: Browser;
+/**
+ * Every page in this suite opens through here: over HTTPS the front door serves this run's own
+ * throwaway certificate, which the browser cannot be told to trust, so certificate errors are
+ * ignored for the page (the certificate itself is checked by `getText`, which trusts only it).
+ */
+function newContext(options: Parameters<Browser["newContext"]>[0] = {}) {
+  return browser.newContext({ ...options, ignoreHTTPSErrors: HTTPS });
+}
 let base = "";
 export let buildSeconds = 0;
 
@@ -236,10 +244,9 @@ const q = (dataset: string, extra = "") =>
   `organizationId=${ORG}&projectId=${PROJECT}&datasetId=${dataset}${extra}`;
 
 async function open(scheme: Scheme, path: string, ready: string): Promise<Page> {
-  const context = await browser.newContext({
+  const context = await newContext({
     colorScheme: scheme,
     viewport: { width: 1280, height: 900 },
-    ignoreHTTPSErrors: HTTPS,
   });
   const page = await context.newPage();
   await page.goto(`${base}${path}`);
@@ -422,10 +429,9 @@ test("(5) axe on the real build: every journey, en and ar, light and dark", asyn
       for (const scheme of ["light", "dark"] as const) {
         const query = new URLSearchParams(j.params.map((p, i) => [p.name, sample(p.name, i + 1)]));
         query.set(LANG_PARAM, locale);
-        const context = await browser.newContext({
+        const context = await newContext({
           colorScheme: scheme,
           viewport: { width: 1280, height: 900 },
-          ignoreHTTPSErrors: HTTPS,
         });
         const page = await context.newPage();
         await page.goto(`${base}/${j.slug}?${query.toString()}`, { waitUntil: "networkidle" });
@@ -518,7 +524,7 @@ test("FTF-0501-F1 dataset-upload on the real build: the file input is named, axe
   for (const locale of ["en", "ar"] as const) {
     for (const scheme of ["light", "dark"] as const) {
       for (const width of [1280, 390, 320]) {
-        const context = await browser.newContext({
+        const context = await newContext({
           colorScheme: scheme,
           viewport: { width, height: 900 },
         });
@@ -577,7 +583,7 @@ test("FTF-0501-F1 dataset-upload with long unbroken data (resume banner file nam
               (document.body.style as unknown as { zoom: string }).zoom = String(z);
             }, zoom);
       // The resume banner names the draft's file.
-      let context = await browser.newContext({ viewport: { width, height: 900 } });
+      let context = await newContext({ viewport: { width, height: 900 } });
       let page = await context.newPage();
       await page.addInitScript(([k, v]) => window.localStorage.setItem(k!, v!), [draftKey, draft]);
       await page.goto(upload(locale), { waitUntil: "networkidle" });
@@ -587,7 +593,7 @@ test("FTF-0501-F1 dataset-upload with long unbroken data (resume banner file nam
       expect(await sideways(page), `${where} resume banner`).toBeLessThanOrEqual(0);
       await context.close();
       // Creating the session is refused with an unknown code: the alert shows it.
-      context = await browser.newContext({ viewport: { width, height: 900 } });
+      context = await newContext({ viewport: { width, height: 900 } });
       page = await context.newPage();
       await page.goto(upload(locale), { waitUntil: "networkidle" });
       await zoomIn(page);
@@ -615,7 +621,7 @@ test("FTF-0516-F1 dataset-issues loaded on the real build: no sideways scroll at
       [320, 1],
       [640, 2],
     ] as const) {
-      const context = await browser.newContext({
+      const context = await newContext({
         viewport: { width, height: 900 },
         deviceScaleFactor: zoom,
       });
@@ -667,7 +673,7 @@ test("FTF-0516-F1 dataset-issues loaded on the real build: no sideways scroll at
 
 test("FTF-0516-F2 real build: Load report, Load more and Record decision keep focus while running, move it to the new content after, and announce start and outcome (en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     await page.goto(`${base}/dataset-issues?${q(DATASET_F2, `&lang=${locale}`)}`, {
       waitUntil: "networkidle",
@@ -780,7 +786,7 @@ test("FTF-0516-F2 real build: Load report, Load more and Record decision keep fo
 
 test("FTF-0501-F3 real build: every upload step takes focus and is announced; the end offers a way on (en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     await page.goto(
       `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${FLOW_CONNECTION}&lang=${locale}`,
@@ -839,7 +845,7 @@ test("FTF-0501-F3 real build: every upload step takes focus and is announced; th
 
 test("FTF-0516-F2 r1 real build: a Load more that finishes after the user moved to the rationale never takes focus; typing is not lost (en and ar)", async () => {
   for (const locale of ["en", "ar"] as const) {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     await page.goto(`${base}/dataset-issues?${q(DATASET_F2, `&lang=${locale}`)}`, {
       waitUntil: "networkidle",
@@ -862,7 +868,7 @@ test("FTF-0516-F2 r1 real build: a Load more that finishes after the user moved 
 }, 60_000);
 
 test("FTF-0501-F3 real build: a refused create, a finalize retry, Check status, a malformed reply, Back and the resume file each move focus to their outcome", async () => {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const context = await newContext({ viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   const active = () =>
     page.evaluate(() => document.activeElement?.getAttribute("data-testid") ?? "BODY");
