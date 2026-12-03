@@ -1468,8 +1468,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         HELPER,
         "a tcp declaration admitted as a read",
-        r"endpoint_policy = pb\.endpoint_connection_policy\(endpoint\)",
-        "endpoint_policy = pb.endpoint_connection_policy(endpoint) if False else None",
+        r"except pb\.InvalidBoundaryRequestError:\n                pass",
+        "except pb.InvalidBoundaryRequestError:\n                return effective, None",
     ),
     (
         SNAPSHOT,
