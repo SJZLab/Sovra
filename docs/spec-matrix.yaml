@@ -11415,14 +11415,12 @@ FTF-1005:
   notes: >-
     kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-1001, FTF-1003.
     workers/deploy/adapters/vllm_adapter/serving_health_checks.py: ServingHealthChecks, the default
-    probe of ServingController (live caller). The report's engine liveness (the pinned release's own
-    native /health, taken from NATIVE_HEALTH_PATHS keyed by the exact pinned version; an unrecorded
-    version is refused at construction; a front that answers 200 for an absent route is not live) is
-    separate from readiness; the controller consumes readiness only, and its /health/live is
-    process liveness, not this engine-native answer. Readiness: unauthenticated /v1/models refused,
-    exactly the served model listed, one bounded uncached chat completion whose answer names the
-    served model with an assistant choice, a finish reason and non-zero prompt and completion token
-    usage, no cached prompt tokens. Reports are
+    probe of ServingController (live caller). Liveness (the pinned release's own native /health,
+    taken from NATIVE_HEALTH_PATHS keyed by the exact pinned version; an unrecorded version is
+    refused at construction; a front that answers 200 for an absent route is not live) is separate
+    from readiness (unauthenticated /v1/models refused, exactly the served model listed, one bounded
+    uncached chat completion whose answer names the served model with an assistant choice, a finish
+    reason and non-zero prompt and completion token usage, no cached prompt tokens). Reports are
     content-free with per-step timings. The real pinned engine's /health and inference answers on a
     GPU are proven against a simulated engine and owed on real hardware (the Control plane records
     the gpu-owed row at certification). LoraEngineProbe (FTF-1004) keeps its own /health literal;
