@@ -606,7 +606,8 @@ test("FTF-0501-F3 real build: every upload step takes focus and is announced; th
     await page.getByTestId("upload-file-input").setInputFiles({
       name: "data.jsonl",
       mimeType: "application/jsonl",
-      buffer: Buffer.from("0123456789abcdefghij"), // 20 bytes: 5 parts of 4
+      // 66 bytes: 17 parts of 4 -- enough that announcing every part (17) breaks the <= 5 rule.
+      buffer: Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRST"),
     });
     await page.getByTestId("upload-start-button").focus();
     await page.keyboard.press("Enter");

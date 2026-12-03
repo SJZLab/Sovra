@@ -327,7 +327,7 @@ test("F3-3 nothing moves focus before the user acts", () => {
   expect(document.activeElement).toBe(document.body);
 });
 
-test("F3-4 the progress announcement is throttled: start, each further quarter, the end", async () => {
+test("F3-4 the progress announcement is throttled: the start and each further quarter (the end is "All parts uploaded")", async () => {
   const TEN = new Uint8Array(Array.from({ length: 10 }, (_, i) => i + 1));
   const digest = Array.from(
     new Uint8Array(await crypto.subtle.digest("SHA-256", TEN as BufferSource)),
@@ -355,18 +355,24 @@ test("F3-4 the progress announcement is throttled: start, each further quarter, 
       })),
     });
   });
-  // Each part takes a moment, as on a real network, so every step renders.
+  // Each part's PUT is released by hand once the screen shows the previous count, so the
+  // sequence of announcements is the throttle's, not the test machine's timing.
+  const releases: Array<() => void> = [];
   for (let n = 1; n <= 10; n++)
     enqueue(
       "PUT",
       `https://storage.example/p${n}`,
-      new Promise<Plain>((r) => setTimeout(() => r(ok({})), 10 * n)),
+      new Promise<Plain>((r) => {
+        releases[n] = () => r(ok({}));
+      }),
     );
   const seen: string[] = [];
   let announcerRole: string | null = null;
+  let announcerInBusy = false;
   const observer = new MutationObserver(() => {
     const el = document.querySelector('[data-testid="upload-progress-announce"]');
     if (el) announcerRole = el.getAttribute("role");
+    if (el?.closest('[aria-busy="true"]')) announcerInBusy = true;
     const t = el?.textContent;
     if (t && seen[seen.length - 1] !== t) seen.push(t);
   });
@@ -375,13 +381,24 @@ test("F3-4 the progress announcement is throttled: start, each further quarter, 
     target: { files: [new File([TEN as BlobPart], "ten.jsonl", { type: "application/jsonl" })] },
   });
   fireEvent.click(screen.getByTestId("upload-start-button"));
+  for (let n = 1; n <= 10; n++) {
+    await waitFor(() =>
+      expect(screen.getByTestId("upload-progress-text").textContent).toBe(
+        `Uploaded ${n - 1} of 10 parts.`,
+      ),
+    );
+    releases[n]!();
+  }
   await waitFor(() => expect(screen.getByTestId("upload-all-parts-uploaded")).toBeTruthy());
   observer.disconnect();
   expect(screen.queryByTestId("upload-progress-announce")).toBeNull();
   const done = seen.map((t) => Number(/Uploaded (\d+) of 10/.exec(t)?.[1]));
   expect(announcerRole).toBe("status");
+  // Not inside the aria-busy section: assistive technology may hold back a busy subtree.
+  expect(announcerInBusy).toBe(false);
   expect(done.length, seen.join(" | ")).toBeLessThanOrEqual(5);
-  expect(done[0], seen.join(" | ")).toBe(0);
+  // Start, then each further quarter of the parts (the end is "All parts uploaded", role=status).
+  expect(done.slice(0, 4), seen.join(" | ")).toEqual([0, 3, 5, 8]);
   for (const d of done) expect([0, 3, 5, 8, 10]).toContain(d);
   expect(screen.getByTestId("upload-all-parts-uploaded").getAttribute("role")).toBe("status");
 });

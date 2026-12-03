@@ -936,7 +936,11 @@ function UploadInner({
       (phase === "ready_to_finalize"
         ? rootRef.current?.querySelector<HTMLElement>('[data-testid="upload-dataset-name-input"]')
         : null);
-    if (target && document.activeElement !== target) target.focus();
+    // Never take focus from somewhere else on the page: only from <body> (a control that just
+    // unmounted) or from inside this component.
+    const active = document.activeElement;
+    const ours = !active || active === document.body || !!rootRef.current?.contains(active);
+    if (target && ours && active !== target) target.focus();
   }, [phase, errorMessage]);
 
   // FTF-0501-F3 (WCAG 4.1.3): the progress is announced politely and throttled -- at the start,
@@ -1558,12 +1562,16 @@ function UploadInner({
             aria-valuemax={100}
             aria-valuenow={partCount ? Math.floor((uploadedCount / partCount) * 100) : 0}
           />
-          <p role="status" data-testid="upload-progress-announce" style={SR_ONLY}>
-            {announcedDone !== null && partCount
-              ? t("progress", { done: announcedDone, total: partCount })
-              : ""}
-          </p>
         </section>
+      )}
+      {/* FTF-0501-F3: the progress announcer sits outside the aria-busy section, so assistive
+          technology does not hold its updates back. */}
+      {(phase === "creating" || phase === "uploading") && (
+        <p role="status" data-testid="upload-progress-announce" style={SR_ONLY}>
+          {announcedDone !== null && partCount
+            ? t("progress", { done: announcedDone, total: partCount })
+            : ""}
+        </p>
       )}
 
       {phase === "interrupted" && session && (
