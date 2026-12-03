@@ -1,0 +1,135 @@
+{{- /*
+FTF-R008-P2a -- a single-instance PostgreSQL labelled `provided-stand-in` (Control-plane ruling D3):
+it stands in for the organisation's replicated PostgreSQL so the per-component contract (one
+database, one role and one connection limit per component, RLS for the Factory, TLS only) can be
+proven on a cluster without it. It makes no replication or failover claim.
+
+TLS only: every TCP connection must be hostssl (hostnossl is rejected first), with the stand-in's
+certificate from the placement CA; clients use verify-full. The superuser never logs in over TCP.
+The init script and its role/database layout are the compact placement's, copied byte for byte
+(tests/integration/test_internal_production.py checks the copy).
+*/ -}}
+{{- if .Values.providedStandIn.enabled }}
+{{- $name := "postgres" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-postgres-config
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" $name) | nindent 4 }}
+    sovra.dev/provision: provided-stand-in
+data:
+  init-databases.sh: |-
+{{ .Files.Get "files/postgres/init-databases.sh" | indent 4 }}
+  pg_hba.conf: |-
+{{ .Files.Get "files/postgres/pg_hba.conf" | indent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" $name) | nindent 4 }}
+    sovra.dev/provision: provided-stand-in
+spec:
+  selector:
+    {{- include "sovra.selector" (dict "root" . "name" $name) | nindent 4 }}
+  ports:
+    - {name: postgres, port: 5432, targetPort: 5432}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" $name) | nindent 4 }}
+    sovra.dev/provision: provided-stand-in
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" $name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" $name) | nindent 8 }}
+        sovra.dev/provision: provided-stand-in
+      annotations:
+        sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" $name) }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: postgres
+          image: {{ .Values.images.postgres }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - -c
+            - hba_file=/etc/sovra/postgres/pg_hba.conf
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/etc/sovra/tls/tls.crt
+            - -c
+            - ssl_key_file=/etc/sovra/tls/tls.key
+            - -c
+            - ssl_min_protocol_version=TLSv1.2
+            - -c
+            - password_encryption=scram-sha-256
+          env:
+            - name: POSTGRES_PASSWORD_FILE
+              value: /run/secrets/sovra_db_superuser
+            - name: POSTGRES_INITDB_ARGS
+              value: --auth-local=peer --auth-host=reject
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - {name: postgres, containerPort: 5432}
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, /var/run/postgresql, -U, postgres]
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: run, mountPath: /var/run/postgresql}
+            - {name: tmp, mountPath: /tmp}
+            - {name: config, mountPath: /etc/sovra/postgres, readOnly: true}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+            - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: run, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-postgres-config
+            items: [{key: pg_hba.conf, path: pg_hba.conf}]
+        - name: init
+          configMap:
+            name: {{ .Release.Name }}-postgres-config
+            items: [{key: init-databases.sh, path: init-databases.sh}]
+        {{- include "sovra.tlsVolume" (dict "root" . "service" $name) | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "database" "key" "superuser" "file" "sovra_db_superuser")
+              (dict "secret" "database" "key" "factory_migrate" "file" "sovra_db_factory_migrate")
+              (dict "secret" "database" "key" "temporal" "file" "sovra_db_temporal")
+              (dict "secret" "database" "key" "mlflow" "file" "sovra_db_mlflow")
+              (dict "secret" "database" "key" "argilla" "file" "sovra_db_argilla"))) | nindent 8 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+{{- end }}

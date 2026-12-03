@@ -1,0 +1,295 @@
+# FTF-R008-P2a -- dependency inventory of the INTERNAL_PRODUCTION placement (Section 79.1, 79.2),
+# validated against ../dependency-inventory.schema.json and checked against what the chart renders
+# by tests/integration/test_internal_production.py: a rendered workload missing here, or an entry
+# marked deployed that the chart does not render, is RED. Every network link is TLS (S12: no
+# `tls: false` in INTERNAL_PRODUCTION).
+#
+# The replicated PostgreSQL and object store are the organisation's (Control-plane ruling D3,
+# ha_owner: organisation). On a cluster without them the chart runs single-instance stand-ins
+# labelled `provided-stand-in` to prove the per-component contract; they make no replication or
+# failover claim, and that evidence is owed on the organisation's infrastructure.
+#
+# The in-cluster components (MLflow, Argilla with its Redis and OpenSearch, OpenBao, Temporal) are
+# FTF-R008-P2a2; the GPU workers and serving are FTF-R008-P2c. The placement CA is the chart's
+# own render-time material (templates/_tls.tpl), not a workload.
+schema_version: 1
+placement_profile: INTERNAL_PRODUCTION
+host_count: 3
+entries:
+  # -- The Factory's own processes ---------------------------------------------------------------
+  - id: factory-api
+    kind: factory_process
+    owner: factory
+    provision: deployed
+    placement: isolated
+    workloads: [factory-api]
+    image: build:infra/internal/factory
+    auth: {method: organization_managed, tls: true}
+    database: {databases: [factory], roles: {factory_migrate: 5}, role_creator: factory_migrate, migration_roles: {sovra_app: 40}}
+    ha_owner: placement
+    backup: the provided PostgreSQL's database factory (organisation backup)
+    license: proprietary
+    notes: >-
+      Two replicas over two nodes with a PodDisruptionBudget; TLS at the pod (uvicorn ssl, 8443);
+      runs as sovra_app under the declared private boundary.
+  - id: factory-web
+    kind: factory_process
+    owner: factory
+    provision: deployed
+    placement: isolated
+    workloads: [factory-web]
+    image: build:infra/internal/web
+    auth: {method: organization_managed, tls: true}
+    ha_owner: placement
+    backup: none (static build; state is in the API)
+    license: proprietary
+    notes: Two replicas over two nodes with a PodDisruptionBudget; the D1 https server on 3443.
+  - id: factory-migrate
+    kind: one_shot_job
+    owner: factory
+    provision: deployed
+    placement: not_applicable
+    workloads: [factory-migrate]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (migrates the factory database and grants sovra_app CONNECT, then exits)
+    license: proprietary
+  - id: factory-buckets
+    kind: one_shot_job
+    owner: factory
+    provision: deployed
+    placement: not_applicable
+    workloads: [factory-buckets]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (creates the sovra-training and sovra-evaluation buckets and exits)
+    license: proprietary
+  - id: training-worker
+    kind: factory_process
+    owner: factory
+    provision: deferred
+    deferred_to: FTF-R008-P2c
+    placement: isolated
+    auth: {method: not_a_network_service}
+    backup: none (a command-line job; state is in PostgreSQL and the object store)
+    license: proprietary
+    notes: >-
+      Its GPU reservation, quotas and the serving-protection proof are P2c. The chart's optional
+      training-worker-probe Job runs its CPU environment check under the boundary (BLOCKED
+      without an NVIDIA GPU).
+
+  # -- Provided by the organisation (D3) ------------------------------------------------------------
+  - id: postgres
+    kind: relational_store
+    owner: platform
+    provision: provided
+    declared_by: [provided.postgres.host, provided.postgres.port, provided.network, provided.caSecret]
+    placement: shared
+    ha_owner: organisation
+    auth: {method: scram_password, principals: [factory_migrate, sovra_app], tls: true}
+    backup: organisation (replicated PostgreSQL)
+    license: PostgreSQL
+    notes: >-
+      One database, one role and one connection limit per component, hostssl only, clients
+      verify-full. Replication and failover are owed on the organisation's infrastructure.
+  - id: object-store-factory
+    kind: object_store
+    owner: factory
+    provision: provided
+    declared_by: [provided.objectStore.factory.host, provided.objectStore.factory.port, provided.network, provided.caSecret]
+    placement: isolated
+    ha_owner: organisation
+    auth: {method: s3_signature, principals: [factory], tls: true}
+    backup: organisation (replicated object store)
+    license: Apache-2.0
+    notes: >-
+      The Factory's identity only, S3 over HTTPS. Replication and failover are owed on the
+      organisation's infrastructure.
+  - id: identity-provider
+    kind: identity_provider
+    owner: platform
+    provision: provided
+    declared_by: [provided.identityProvider, settings.oidc.issuer, settings.oidc.tokenEndpoint, settings.oidc.jwksUri]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: proprietary
+    notes: >-
+      Declared on the boundary's identity surface (its own network); the API's only egress to it is
+      an ipBlock of that network on its port. A provider outside the boundary stops the API at start.
+  - id: litellm
+    kind: model_gateway
+    owner: litellm
+    provision: provided
+    declared_by: [provided.modelGateway, settings.litellm.gatewayUrl, settings.litellm.apiKeyRef]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation (the existing gateway is not deployed or replaced here)
+    license: MIT
+    notes: >-
+      Declared on the boundary's gateway surface (its own network); the API's only egress to it is
+      an ipBlock of that network on its port.
+  # -- In-cluster components: FTF-R008-P2a2 ---------------------------------------------------------
+  - id: mlflow
+    kind: component_service
+    owner: mlflow
+    provision: deferred
+    deferred_to: FTF-R008-P2a2
+    placement: isolated
+    auth: {method: http_basic, principals: [sovra-admin, sovra-factory], tls: true}
+    backup: deferred
+    license: Apache-2.0
+  - id: argilla
+    kind: component_service
+    owner: argilla
+    provision: deferred
+    deferred_to: FTF-R008-P2a2
+    placement: isolated
+    auth: {method: api_key, principals: [sovra-owner], tls: true}
+    backup: deferred
+    license: Apache-2.0
+  - id: temporal
+    kind: component_service
+    owner: temporal
+    provision: deferred
+    deferred_to: FTF-R008-P2a2
+    placement: isolated
+    auth: {method: mutual_tls, principals: [sovra-factory], tls: true}
+    backup: deferred
+    license: MIT
+  - id: openbao
+    kind: secret_store
+    owner: platform
+    provision: deferred
+    deferred_to: FTF-R008-P2a2
+    placement: shared
+    auth: {method: vault_token, tls: true}
+    backup: deferred
+    license: MPL-2.0
+  - id: vllm
+    kind: component_service
+    owner: vllm
+    provision: deferred
+    deferred_to: FTF-R008-P2c
+    placement: isolated
+    auth: {method: api_key, principals: [sovra-vllm], tls: true}
+    backup: deferred
+    license: Apache-2.0
+  - id: axolotl
+    kind: component_package
+    owner: axolotl
+    provision: deferred
+    deferred_to: FTF-R008-P2c
+    placement: not_applicable
+    auth: {method: not_a_network_service}
+    backup: none (a pinned package inside the training-worker image)
+    license: Apache-2.0
+  - id: inspect-ai
+    kind: component_package
+    owner: inspect_ai
+    provision: deferred
+    deferred_to: FTF-R008-P2a2
+    placement: not_applicable
+    auth: {method: not_a_network_service}
+    backup: none (a pinned package inside the evaluation-worker image)
+    license: MIT
+  # -- Argilla's search and background-job dependencies: FTF-R008-P2a2, serving Argilla only --------
+  - id: opensearch
+    kind: search_engine
+    owner: argilla
+    provision: deferred
+    deferred_to: FTF-R008-P2a2
+    placement: isolated
+    auth: {method: http_basic, principals: [admin, argilla], tls: true}
+    backup: deferred (Argilla rebuilds its indices from PostgreSQL)
+    license: Apache-2.0
+  - id: redis
+    kind: job_queue
+    owner: argilla
+    provision: deferred
+    deferred_to: FTF-R008-P2a2
+    placement: isolated
+    auth: {method: acl_password, principals: [argilla], tls: true}
+    backup: deferred (Argilla's transient job queue)
+    license: BSD-3-Clause
+
+  # -- Supporting platform dependencies --------------------------------------------------------------
+  - id: organization-ca
+    kind: certificate_authority
+    owner: platform
+    provision: provided
+    declared_by: [provided.caSecret, tls.existingSecrets.caBundle]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: >-
+      Trust for the provided stores (provided.caSecret) and, with tls.existingSecrets, the
+      operator's own PKI. Without it the chart's placement CA is render-time material
+      (templates/_tls.tpl, not a workload): kept across upgrades, regenerated whole otherwise (L10).
+  - id: cluster-dns
+    kind: dns
+    owner: platform
+    provision: provided
+    declared_by: [clusterDns.namespace, clusterDns.podLabels]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: >-
+      The cluster's resolver (kube-system/kube-dns, the only DNS egress the NetworkPolicies allow);
+      the stores, identity provider and gateway are named, and resolved, inside the boundary.
+  - id: time-source
+    kind: time
+    owner: platform
+    provision: provided
+    provided_by: cluster
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: The cluster nodes' synchronised clock; every pod reads its node's time. The chart sets no time source.
+  - id: observability
+    kind: observability
+    owner: platform
+    provision: provided
+    provided_by: cluster
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: >-
+      The cluster's own log collection of the pods' content-free stdout. The boundary's telemetry
+      surface is empty, so no process sends telemetry to a collector.
+  - id: image-mirror
+    kind: mirror
+    owner: platform
+    provision: provided
+    declared_by: [images.factory.repository, images.web.repository, images.postgres, images.seaweedfs]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: Third-party images by digest (the static check refuses a tag), so a mirror serves the same bytes.
+  - id: package-mirror
+    kind: mirror
+    owner: platform
+    provision: provided
+    declared_by: [images.factory.repository, images.web.repository]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: >-
+      Serves the build of the Factory images from hash-locked requirements before the install;
+      nothing installs a package at run time.
+  - id: model-mirror
+    kind: mirror
+    owner: platform
+    provision: deferred
+    deferred_to: FTF-R008-P2c
+    placement: shared
+    auth: {method: organization_managed}
+    backup: deferred
+    license: organization
+    notes: Model weights for training and serving arrive with the GPU workers and vLLM (P2c).

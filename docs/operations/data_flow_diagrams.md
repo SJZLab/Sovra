@@ -102,6 +102,20 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   The placement starts with `SOVRA_PRIVATE_BOUNDARY` unset, so the API logs that the boundary is
   not enforced. Its own manifest, network policies and egress limits are FTF-R008-P2 (FTF-0902
   templates). Until then this map's strict-privacy verdict does not describe that placement.
+- **Production placement (FTF-R008-P2a).** `infra/internal/helm/` runs the same API and web front
+  doors with TLS at the pod (the API on 8443, the web's https server on 3443), two replicas each:
+  - the API, the migration and bucket jobs and the training worker reach the provided PostgreSQL
+    (verify-full) and object store (HTTPS); the API also reaches the organisation's identity
+    provider (F02) and LiteLLM gateway, each on its own declared network and port; a default-deny
+    NetworkPolicy admits exactly those links and DNS;
+  - the API and the training worker run with `SOVRA_PRIVATE_BOUNDARY` naming the chart's rendered
+    manifest, which declares those stores, the identity provider (`identity`), the gateway
+    (`gateway`) and the API itself on their surfaces;
+  - `tests/integration/test_internal_production.py` computes this map's strict-privacy verdict
+    for that manifest with the same function as this page (`strict_privacy_blockers`). It is
+    blocked at least by `map_not_for_this_manifest`, because this map is bound to the committed
+    manifest, and by the chart's identity and gateway endpoints this map does not document; no
+    strict-privacy claim is made for the chart.
 - **Customer deployments.** A customer deployment ships its own manifest. This map is bound to the
   committed manifest's digest, so a different manifest makes the strict-privacy statement blocked
   (`map_not_for_this_manifest`) until the map is rewritten for it.
@@ -421,6 +435,7 @@ entry_points:
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
   - {module: workers.training.adapters.axolotl_adapter.preflight_step, commands: [], local: "builds the trainer from local files and runs one forward and backward pass; no network"}
+  - {module: workers.training.adapters.axolotl_adapter.trainer_guard, commands: [], local: "the trainer's parent-death guard leader (FTF-0802-F1); starts the trainer locally only after its identity is recorded; no network"}
 call_sites:
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_and_verify_huggingface_artifact, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_huggingface_snapshot, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
@@ -489,6 +504,7 @@ call_sites:
   - {module: workers.training.device_lease_binding, symbol: SqlJobLeaseStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.device_lease_binding, symbol: SqlLeaseStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.heartbeat_binding, symbol: SqlHeartbeatStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
+  - {module: workers.training.heartbeat_binding, symbol: SqlTrainerFacts, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.object_store_probe, symbol: _open, transports: [urlopen, urlopen_in_boundary], route: boundary_or_guard, surface: training, flow: F16, wiring: live}
   - {module: workers.training.reconciliation_binding, symbol: SqlReconciliationStore, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
 cluster_clients:

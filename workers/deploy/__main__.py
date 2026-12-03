@@ -124,6 +124,7 @@ def main(
     secrets_source: Any = None,
     object_store: Any = None,
     controller_options: Mapping[str, Any] | None = None,
+    termination_facts: Any = None,
 ) -> int:
     """Every command answers one typed JSON result: a database that cannot be reached is BLOCKED
     `store_unavailable` (exit 3), never a driver traceback."""
@@ -139,6 +140,7 @@ def main(
             secrets_source=secrets_source,
             object_store=object_store,
             controller_options=controller_options,
+            termination_facts=termination_facts,
         )
     except (StoreUnavailable, OperationalError, InterfaceError):
         _print({"status": "BLOCKED", "code": "store_unavailable"})
@@ -155,6 +157,7 @@ def _main(
     secrets_source: Any,
     object_store: Any,
     controller_options: Mapping[str, Any] | None,
+    termination_facts: Any,
 ) -> int:
     environ = os.environ if env is None else env
     try:
@@ -178,6 +181,14 @@ def _main(
             lease_store = SqlLeaseStore.from_environment(
                 environ, organization_id, request_id=request_id
             )
+        if termination_facts is None:
+            # FTF-0802-F1: what the provider's kill-and-verify release reads (recorded trainers,
+            # the reap-due clock) from the same database.
+            from workers.training.heartbeat_binding import SqlTrainerFacts
+
+            termination_facts = SqlTrainerFacts.from_environment(
+                environ, organization_id, request_id=request_id
+            )
         from workers.training.local_nvidia_provider import ApprovedLocalPaths, LocalNvidiaProvider
         from workers.training.object_store_probe import probe_from_environment
 
@@ -190,6 +201,7 @@ def _main(
             else probe_from_environment(environ),
             host=host,
             lease_store=lease_store,
+            termination_facts=termination_facts,
         )
         serving: dict[str, object] = {}
         if args.starting:
