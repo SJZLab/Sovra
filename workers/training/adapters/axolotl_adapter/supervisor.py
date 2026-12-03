@@ -49,6 +49,15 @@ complete, loadable artifact. In order:
      produced adapter from local files only and runs the same token ids through both; it must
      exit 0 with finite logits and a non-zero change (`artifact_load_failed` /
      `artifact_not_updated`);
+  5a. metrics (FTF-0708-P1): the trainer's own per-step series from the last checkpoint's
+     `log_history` (`training_metrics`): one record per step 1..global_step with a finite loss,
+     gradient norm, learning rate and epoch and a supervised-token count that rises every step,
+     or `metrics_series_invalid` / `non_finite_loss` / `no_supervised_tokens`; it is on the receipt;
+  6a. frozen base (FTF-0708-P1): the base directory's manifest (`base_manifest_sha256`) taken
+     before anything ran must be unchanged after load-back (`base_modified` otherwise); the
+     manifest is on the receipt and in the publication. (During training the checkpoints' content
+     check already holds optimizer state for exactly the adapter tensors: no base parameter
+     trained.)
   7. publication: only now are the checkpoint and artifact files hashed and one manifest
      (`<job>/publication.json`, written to a temporary file then renamed) records them.
      A failed run publishes nothing; its output directory is moved to `<job>/quarantine/`.
@@ -123,6 +132,10 @@ __all__ = [
     "supervise_axolotl_run",
     "trusted_resume_checkpoint",
     "verify_run_outputs",
+    "training_metrics",
+    "base_manifest_sha256",
+    "MetricPoint",
+    "EvalPoint",
 ]
 
 STATE_FAILED: Final = "failed"
@@ -153,6 +166,7 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "artifact_load_failed",
     "artifact_missing",
     "artifact_not_updated",
+    "base_modified",
     "checkpoint_missing",
     "child_failed",
     "child_killed",
@@ -163,6 +177,8 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "device_invalid",
     "gpu_unavailable",
     "lease_lost",
+    "metrics_series_invalid",
+    "no_supervised_tokens",
     "non_finite_loss",
     "output_directory_exists",
     "partial_checkpoint",
@@ -226,6 +242,25 @@ class QualifiedGpu:
 
 
 @dataclass(frozen=True)
+class MetricPoint:
+    """One optimizer step as the trainer logged it (`trainer_state.json` `log_history`)."""
+
+    step: int
+    epoch: float
+    loss: float
+    grad_norm: float
+    learning_rate: float
+    # supervised (label != -100) tokens trained on so far; it rises on every step
+    trainable_tokens: int
+
+
+@dataclass(frozen=True)
+class EvalPoint:
+    step: int
+    eval_loss: float
+
+
+@dataclass(frozen=True)
 class EngineRunReceipt:
     status: Literal["completed"]
     training_config_sha256: str
@@ -247,6 +282,12 @@ class EngineRunReceipt:
     preflight_loss: float
     adapter_gradient_norms: Mapping[str, float]
     resumed_from_step: int | None
+    # FTF-0708-P1: the trainer's own per-step series (every step 1..global_step, as it logged it)
+    metrics: tuple[MetricPoint, ...]
+    eval_metrics: tuple[EvalPoint, ...]
+    # FTF-0708-P1: the base model directory's file manifest, identical before launch and after
+    # the run (`base_modified` otherwise)
+    base_manifest_sha256: str
 
 
 # -- the child's environment ---------------------------------------------------------------------
@@ -512,6 +553,104 @@ def verify_run_outputs(output_directory: Path) -> tuple[list[tuple[int, Path]], 
         if not (output_directory / name).is_file():
             raise _fail("artifact_missing", "final_adapter_not_saved")
     return checkpoints, last_step, losses[-1]
+
+
+# -- the trainer's own metrics and the frozen base (FTF-0708-P1) ---------------------------------
+
+# keys of a training step's `log_history` record (the pinned Axolotl logs every step: logging_steps
+# is 1) and the cumulative supervised-token count its callback adds to it
+_STEP_KEYS: Final = ("epoch", "loss", "grad_norm", "learning_rate")
+_STEP_KEY_SET: Final = frozenset(_STEP_KEYS)
+_TRAINABLE_TOKENS: Final = "tokens/trainable"
+
+
+def _metrics_invalid(reason: str) -> AxolotlRunError:
+    return _fail("metrics_series_invalid", reason)
+
+
+def _finite_number(value: object) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except OverflowError:  # an integer too large for a float is not a finite metric
+        return None
+    return number if math.isfinite(number) else None
+
+
+def training_metrics(
+    checkpoint: Path, last_step: int
+) -> tuple[tuple[MetricPoint, ...], tuple[EvalPoint, ...]]:
+    """The trainer's own per-step series from `<checkpoint>/trainer_state.json` (`log_history`),
+    never a value this worker computes: exactly one training record per optimizer step 1..
+    `last_step` in order (`metrics_series_invalid` for a gap, a duplicate, a step past the end or a
+    missing field), each with a finite loss, gradient norm, learning rate and a non-decreasing
+    epoch (`non_finite_loss`), and a supervised-token count that rises on every step
+    (`no_supervised_tokens`: a step whose batch had every label masked trained on nothing). The
+    evaluation records (step, finite `eval_loss`) are returned beside them."""
+    history = _trainer_state(checkpoint).get("log_history")
+    if type(history) is not list:
+        raise _metrics_invalid("log_history_missing")
+    points: list[MetricPoint] = []
+    evals: list[EvalPoint] = []
+    for record in history:
+        if type(record) is not dict:
+            raise _fail("partial_checkpoint", "trainer_state_log_malformed")
+        step = record.get("step")
+        if type(step) is not int or not 0 <= step <= last_step:
+            raise _metrics_invalid("record_step_invalid")
+        if "loss" not in record:
+            if "eval_loss" not in record:
+                # A run summary (train_runtime, train_loss, ...) is not a metric of a step, but a
+                # loss it reports must be finite too: never a silently skipped non-finite row.
+                for key, value in record.items():
+                    if "loss" in key and _finite_number(value) is None:
+                        raise _fail("non_finite_loss", "logged_summary_loss_not_finite")
+                continue
+            eval_loss = _finite_number(record["eval_loss"])
+            if eval_loss is None:
+                raise _fail("non_finite_loss", "logged_eval_loss_not_finite")
+            evals.append(EvalPoint(step=step, eval_loss=eval_loss))
+            continue
+        values = [_finite_number(record.get(key)) for key in _STEP_KEYS]
+        if not _STEP_KEY_SET.issubset(record):
+            raise _metrics_invalid("step_metric_missing")
+        epoch, loss, grad_norm, learning_rate = values
+        if epoch is None or loss is None or grad_norm is None or learning_rate is None:
+            raise _fail("non_finite_loss", "logged_step_metric_not_finite")
+        tokens = record.get(_TRAINABLE_TOKENS)
+        if type(tokens) is not int:
+            raise _metrics_invalid("trainable_tokens_missing")
+        previous = points[-1] if points else None
+        if step != (previous.step + 1 if previous else 1):
+            raise _metrics_invalid("training_steps_not_contiguous")
+        if previous is not None and epoch < previous.epoch:
+            raise _metrics_invalid("epoch_went_backwards")
+        if tokens <= (previous.trainable_tokens if previous else 0):
+            raise _fail("no_supervised_tokens", "step_trained_on_no_supervised_token")
+        points.append(MetricPoint(step, epoch, loss, grad_norm, learning_rate, tokens))
+    if not points or points[-1].step != last_step:
+        raise _metrics_invalid("training_steps_not_contiguous")
+    if [e.step for e in evals] != sorted(e.step for e in evals):
+        raise _metrics_invalid("eval_steps_out_of_order")
+    return tuple(points), tuple(evals)
+
+
+def base_manifest_sha256(base_directory: Path) -> str:
+    """The sha256 of the base model directory's manifest: every file (recursively, by relative
+    path in sorted order) with its size and sha256. A symbolic link or anything but a regular file
+    or directory is `base_modified` (the verified base is plain files only)."""
+    entries = []
+    for path in sorted(base_directory.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise _fail("base_modified", "base_entry_not_a_regular_file")
+        if path.is_file():
+            relative = path.relative_to(base_directory).as_posix()
+            entries.append([relative, path.stat().st_size, _sha256_file(path)])
+    if not entries:
+        raise _fail("base_modified", "base_directory_empty")
+    body = json.dumps(entries, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
 
 
 def _remaining(deadline: float, cap: float) -> float:
@@ -1126,6 +1265,10 @@ def _launch_and_publish(
     deadline = time.monotonic() + wall_clock_seconds
     resumed_from: int | None = None
     generation = 1
+    # FTF-0708-P1: the base the trainer is handed, fixed before anything runs; it must be the same
+    # after the run (`base_modified`), so nothing the trainer did changed the frozen base on disk.
+    base_directory = Path(config["base_model"])
+    base_before = base_manifest_sha256(base_directory)
     if "resume_from_checkpoint" in config:
         # `_check_inputs` already trusted this checkpoint's hashes and the publication naming it;
         # its contents are verified here, before anything is launched.
@@ -1166,6 +1309,7 @@ def _launch_and_publish(
         if not output_directory.is_dir():
             raise _fail("artifact_missing", "trainer_wrote_no_output")
         checkpoints, step, loss = verify_run_outputs(output_directory)
+        metrics, eval_metrics = training_metrics(checkpoints[-1][1], step)
         _check_checkpoints(
             deadline=deadline,
             interpreter=interpreter,
@@ -1178,12 +1322,14 @@ def _launch_and_publish(
         delta = _load_back(
             deadline=deadline,
             interpreter=interpreter,
-            base_directory=Path(config["base_model"]),
+            base_directory=base_directory,
             output_directory=output_directory,
             ids=json.loads(first_row)["input_ids"],
             environment=environment,
             run_directory=run_directory,
         )
+        if not hmac.compare_digest(base_manifest_sha256(base_directory), base_before):
+            raise _fail("base_modified", "base_files_changed_during_the_run")
     except BaseException as exc:
         _quarantine(job_directory, output_directory)
         if isinstance(exc, OSError):
@@ -1198,6 +1344,7 @@ def _launch_and_publish(
         "training_config_sha256": compiled.training_config_sha256,
         "config_sha256": compiled.config_sha256,
         "component_lock_sha256": lock_sha256,
+        "base_manifest_sha256": base_before,
         "artifact": {"manifest_sha256": artifact.manifest_sha256, "files": artifact.files},
         "checkpoints": [
             {"step": c.step, "manifest_sha256": c.manifest_sha256, "files": c.files}
@@ -1233,6 +1380,9 @@ def _launch_and_publish(
         preflight_loss=preflight_loss,
         adapter_gradient_norms=MappingProxyType(gradients),
         resumed_from_step=resumed_from,
+        metrics=metrics,
+        eval_metrics=eval_metrics,
+        base_manifest_sha256=base_before,
     )
 
 

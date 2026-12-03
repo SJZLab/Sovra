@@ -3,11 +3,11 @@
 """FTF-0708-P2 -- every compiled training config logs the trainer's real step loss.
 
 Hugging Face Trainer's `logging_nan_inf_filter` defaults to true (so does the pinned Axolotl
-0.21.1: `axolotl/utils/schemas/config.py` line 1358, `default=True`): a NaN or infinite step loss
+0.21.1: `axolotl/utils/schemas/config.py` line 1359, `default=True`): a NaN or infinite step loss
 is replaced by the running average before it is logged, so FTF-0708-P1's per-step series could
 never show it. The compiler now emits `logging_nan_inf_filter: false` in every compiled config
 (the pinned Axolotl passes a non-None value through to the trainer arguments:
-`axolotl/core/builders/base.py` line 743), and the default-deny guard that runs on every config
+`axolotl/core/builders/base.py` line 744), and the default-deny guard that runs on every config
 before launch (`check_axolotl_config`, also on the file on disk) refuses it true, absent or of any
 other type.
 
