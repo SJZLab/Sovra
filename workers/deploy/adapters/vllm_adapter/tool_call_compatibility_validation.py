@@ -2,8 +2,8 @@
 through the engine AND through the organization's LiteLLM route (FINE_TUNING_FACTORY_RELEASE_1.md
 Sections 34-36, 68, 77, 81)?
 
-Refined from the packet path `services/serving-controller/vllm/tool_call_compatibility_validation.py`;
-it sits beside the FTF-1003/1004/1005 adapters in this package.
+Refined from the packet path `services/serving-controller/vllm/`; it sits beside the
+FTF-1003/1004/1005 adapters in this package.
 
 A tool call is a protocol fact, not a text pattern. The check sends one bounded, synthetic request
 that advertises a fixed tool and forces it (`tool_choice` names it), then judges only the structured
@@ -69,7 +69,8 @@ TOOL_ARGUMENTS_SCHEMA: Final[Mapping[str, object]] = {
 MAX_TOKENS: Final = 256
 PROBE_STEPS: Final = ("tool_call", "tool_result")
 
-_PYTHON_TYPES: Final[Mapping[str, type]] = {"string": str, "boolean": bool}
+# the Python type each property of TOOL_ARGUMENTS_SCHEMA must have (a bool is not an int here)
+_PROPERTY_TYPES: Final[Mapping[str, type]] = {"order_id": str, "include_history": bool}
 _FINISH_AFTER_CALL: Final = frozenset({"tool_calls", "stop"})
 _TEXT_CALL: Final = re.compile(
     r"<tool_call|<function_call|\[TOOL_CALLS\]|<\|python_tag\|>|\"(?:name|function)\"\s*:",
@@ -125,27 +126,19 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _refuse_constant(_: str) -> Any:
-    raise ValueError("non_finite")
-
-
 def _arguments(raw: object, nonce: str) -> None:
     """`raw` is the call's `arguments`: a JSON string of an object matching the fixed schema."""
     bad = _Refused("tool_arguments_invalid")
     if type(raw) is not str or len(raw) > _MAX_TEXT:
         raise bad
     try:
-        parsed = json.loads(raw, object_pairs_hook=_no_duplicates, parse_constant=_refuse_constant)
+        parsed = json.loads(raw, object_pairs_hook=_no_duplicates)
     except (ValueError, RecursionError):
         raise bad from None
-    properties = TOOL_ARGUMENTS_SCHEMA["properties"]
-    required = TOOL_ARGUMENTS_SCHEMA["required"]
-    if not isinstance(parsed, dict) or not isinstance(properties, dict):
-        raise bad
-    if set(parsed) != set(required):  # type: ignore[arg-type]
+    if not isinstance(parsed, dict) or set(parsed) != set(_PROPERTY_TYPES):
         raise bad
     for key, value in parsed.items():
-        if type(value) is not _PYTHON_TYPES[properties[key]["type"]]:
+        if type(value) is not _PROPERTY_TYPES[key]:
             raise bad
     if parsed["order_id"] != nonce:
         raise bad
