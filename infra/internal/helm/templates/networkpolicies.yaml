@@ -11,6 +11,9 @@ Links (the compact placement's networks, as pod-to-pod rules):
                       pods that may reach it, the operator initialises it from inside its own pod)
   mlflow           -> postgres:5432, seaweedfs-mlflow:8333 (its own role and its own store)
   mlflow-bucket    -> seaweedfs-mlflow:8333
+  factory-api      -> argilla:6900 (the review client), temporal:7233 (mTLS, its own client certificate)
+  argilla, argilla-worker -> postgres:5432, redis:6379, opensearch:9200 (their own role and users)
+  temporal, temporal-schema -> postgres:5432 (its own role and databases)
   factory-api      -> identity provider (token, JWKS) and LiteLLM gateway: ipBlock of each one's
                       declared network, its port only (provided.identityProvider / modelGateway)
   factory-migrate  -> postgres:5432
@@ -89,7 +92,17 @@ the matching ingress rule on the component). */ -}}
       (dict "from" "mlflow" "to" "seaweedfs-mlflow" "port" $mlS3Port)
       (dict "from" "mlflow-bucket" "to" "seaweedfs-mlflow" "port" $mlS3Port)
       (dict "from" "factory-api" "to" "mlflow" "port" 5443 "component" true)
-      (dict "from" "factory-api" "to" "openbao" "port" 8200 "component" true) }}
+      (dict "from" "factory-api" "to" "openbao" "port" 8200 "component" true)
+      (dict "from" "factory-api" "to" "argilla" "port" 6900 "component" true)
+      (dict "from" "factory-api" "to" "temporal" "port" 7233 "component" true)
+      (dict "from" "argilla" "to" "postgres" "port" $pgPort)
+      (dict "from" "argilla" "to" "redis" "port" 6379 "component" true)
+      (dict "from" "argilla" "to" "opensearch" "port" 9200 "component" true)
+      (dict "from" "argilla-worker" "to" "postgres" "port" $pgPort)
+      (dict "from" "argilla-worker" "to" "redis" "port" 6379 "component" true)
+      (dict "from" "argilla-worker" "to" "opensearch" "port" 9200 "component" true)
+      (dict "from" "temporal" "to" "postgres" "port" $pgPort)
+      (dict "from" "temporal-schema" "to" "postgres" "port" $pgPort) }}
 {{- range $l := $links }}
 ---
 apiVersion: networking.k8s.io/v1
