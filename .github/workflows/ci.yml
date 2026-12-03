@@ -3641,6 +3641,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p3.py
       - name: Prove real CPU training (tensors, gradients, artifact, full-state resume) (FTF-R003-P3)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py
+      - name: Prove the QLoRA eligibility gate and the in-trainer 4-bit probe (FTF-0709-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0709_p1.py
 
   axolotl-network-denied-training-integration:
     # FTF-R003-P3: the same real supervised Axolotl CPU run with every trainer child inside a
