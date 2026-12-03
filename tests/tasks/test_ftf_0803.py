@@ -2341,6 +2341,31 @@ def part_d_isolation() -> None:
                     lambda c, s_=svc, k_=key, v_=value: c["services"][s_].update({k_: v_}),
                 )
             )
+    # FTF-H027-P3b: the boundary manifest's mount and the internal networks' fixed subnets.
+    p1b_faults += [
+        (
+            "D-P3b-1",
+            lambda c: c["services"]["training-worker"]["volumes"][0].update(read_only=False),
+        ),
+        (
+            "D-P3b-2",
+            lambda c: c["services"]["factory-api"]["volumes"][0].update(source="/etc"),
+        ),
+        (
+            "D-P3b-3",
+            lambda c: c["services"]["evaluation-worker"].pop("volumes"),
+        ),
+        (
+            "D-P3b-4",
+            lambda c: c["networks"]["control"]["ipam"]["config"][0].update(subnet="0.0.0.0/0"),
+        ),
+        (
+            "D-P3b-5",
+            lambda c: c["services"]["factory-migrate"].update(
+                volumes=[{"type": "bind", "source": "./boundary.json", "target": "/etc/x"}]
+            ),
+        ),
+    ]
     for tag, mutate in p1b_faults:
         faulty = copy.deepcopy(internal_doc)
         mutate(faulty)
