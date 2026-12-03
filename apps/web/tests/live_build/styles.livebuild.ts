@@ -1491,6 +1491,7 @@ test("FTF-UX07 sweep registry: exactly the journeys, at least one action each (f
 // Stub state a test sets for itself never reaches the next test, even after a failure.
 afterEach(() => {
   ux07.mode = "fast";
+  ux07.rbacCode = "role_not_authorized";
   ux07.requirements = false;
   resetUx07Mappings();
 });
@@ -1808,19 +1809,14 @@ test("FTF-UX07 PR B1 H011 real build: worksheet Try again, Preview version, Appr
       })
       .toBe(true);
     await page.unroute("**/reject");
-    // Approve succeeds after the user moved to a control outside the wizard step: the notice is
-    // shown and announced (role=status) but focus stays where the user went.
-    await page.evaluate(() => {
-      const b = document.createElement("button");
-      b.textContent = "elsewhere";
-      b.setAttribute("data-testid", "ux07-elsewhere-button");
-      document.body.appendChild(b);
-    });
+    // Approve succeeds after the user moved to a control inside the wizard but outside the step
+    // (the step-1 navigation; pre-review r3): the notice is shown and announced (role=status) but
+    // focus stays where the user went.
     ux07.mode = "slow";
     await page.getByTestId("approve-button").focus();
     await page.keyboard.press("Enter");
     await page.waitForTimeout(500);
-    await page.getByTestId("ux07-elsewhere-button").focus();
+    await page.getByTestId("step-1").focus();
     await expect
       .poll(() => page.getByTestId("mapping-notice").textContent(), {
         message: where("approve: notice shown"),
@@ -1829,7 +1825,7 @@ test("FTF-UX07 PR B1 H011 real build: worksheet Try again, Preview version, Appr
       .not.toBe("");
     await page.waitForTimeout(300);
     expect(await active(page), where("approve notice: focus stays where the user went")).toBe(
-      "ux07-elsewhere-button",
+      "step-1",
     );
     // A recorded rejection: the dialog closes, Reject is gone, focus lands on the notice.
     ux07.mode = "fast";
