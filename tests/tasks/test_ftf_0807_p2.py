@@ -131,6 +131,78 @@ def blocked(result: Any, code: str) -> bool:
 
 
 # --- A: the P1 reviewer nits --------------------------------------------------------------------
+def part_a2_recorded_floor() -> None:
+    """The ledger's latest accrual is a floor: a later reconciliation cannot lower a charge."""
+    rec = {"recorded_accrual": D("10.0000"), "recorded_currency": "USD"}
+    byoc = {"invoice_required": True, "provider": "byoc_kubernetes"}
+    five = ac.ProviderInvoice("inv-5", D("5"), "USD", True)
+    got = ac.reconcile_actual_cost(req(invoice=five, **byoc, **rec))
+    check(
+        "R1",
+        "a final invoice BELOW the recorded accrual stays PENDING with the difference outstanding",
+        got.status == "PENDING"
+        and "invoice_below_accrual" in got.pending_reasons
+        and got.accrued_cost == D("10.0000")
+        and got.outstanding == D("5.0000")
+        and got.settled_cost is None,
+    )
+    check(
+        "R2",
+        "without the recorded floor the same invoice would settle at 5 (the floor is what holds it)",
+        ac.reconcile_actual_cost(req(invoice=five, **byoc)).status == "SETTLED",
+    )
+    none = ac.reconcile_actual_cost(req(lifetime=life(1, verified=False), **rec))
+    check(
+        "R3",
+        "a reconciliation with no facts keeps the recorded charge (accrued and outstanding)",
+        none.accrued_cost == D("10.0000") and none.outstanding == D("10.0000"),
+    )
+    stale = ac.ProviderMeter(D("3"), "USD", T0 + timedelta(hours=1))
+    got = ac.reconcile_actual_cost(req(lifetime=life(1, verified=False), meter=stale, **rec))
+    check(
+        "R4",
+        "a lower, stale meter reading cannot lower the recorded charge",
+        got.accrued_cost == D("10.0000") and got.outstanding == D("10.0000"),
+    )
+    got = ac.reconcile_actual_cost(
+        req(invoice=ac.ProviderInvoice("inv-9", D("12"), "USD", True), **byoc, **rec)
+    )
+    check(
+        "R5",
+        "a final invoice at or above the recorded accrual settles at the invoice",
+        got.status == "SETTLED" and got.settled_cost == D("12.0000"),
+    )
+    check(
+        "R6",
+        "a recorded accrual of zero and no record are the same (nothing to floor)",
+        ac.reconcile_actual_cost(req(recorded_accrual=D("0"), recorded_currency="USD")).accrued_cost
+        == ac.reconcile_actual_cost(req()).accrued_cost,
+    )
+    check(
+        "R7",
+        "a recorded accrual in another currency is BLOCKED currency_mismatch",
+        blocked(
+            ac.reconcile_actual_cost(req(recorded_accrual=D("1"), recorded_currency="EUR")),
+            "currency_mismatch",
+        ),
+    )
+    for tag, kw in (
+        ("negative", {"recorded_accrual": D("-1"), "recorded_currency": "USD"}),
+        ("float", {"recorded_accrual": 1.5, "recorded_currency": "USD"}),
+        ("not finite", {"recorded_accrual": D("NaN"), "recorded_currency": "USD"}),
+        ("no currency", {"recorded_accrual": D("1"), "recorded_currency": None}),
+        ("bad currency", {"recorded_accrual": D("1"), "recorded_currency": "usd"}),
+    ):
+        check(
+            "R8",
+            f"a {tag} recorded accrual is BLOCKED amount_invalid",
+            blocked(ac.reconcile_actual_cost(req(**kw)), "amount_invalid"),
+        )
+    a = ac.reconcile_actual_cost(req(lifetime=life(1, verified=False), **rec)).to_dict()
+    b = ac.reconcile_actual_cost(req(lifetime=life(1, verified=False), **rec)).to_dict()
+    check("R9", "the same recorded floor gives the same result (replay is idempotent)", a == b)
+
+
 def part_a_nits() -> None:
     big = ac.ProviderInvoice("inv-9", D("5"), "USD", True)
     check(
@@ -595,7 +667,7 @@ def part_c_store() -> None:
             and s.execute(text("SELECT count(*) FROM compute_cost_bindings")).scalar() == 0,
         )
     with world() as (s, ctx, state):
-        bad = {
+        bad: dict[str, Any] = {
             "lease_id": "x",
             "project_id": "x",
             "cost_profile_id": "x",
@@ -896,7 +968,10 @@ def part_d_binding() -> None:
         binding.read_record,
         binding.get_cost_profile,
         binding.get_cost_binding,
+        binding.read_cost_entries,
     )
+    state["entries"] = []
+    binding.read_cost_entries = lambda session, context, lease: state["entries"]
     binding.tenant_scoped_session_for = scoped
     binding.get_device_lease = binding.get_job_lease = lambda session, context, lease: state[
         "lease"
@@ -993,6 +1068,22 @@ def part_d_binding() -> None:
             refusal(job_id="JOB-1") == "cost ledger refused: cost_binding_mismatch",
         )
         check(
+            "D6e",
+            "no ledger row means no floor",
+            load().recorded_accrual is None and load().recorded_currency is None,
+        )
+        state["entries"] = [
+            SimpleNamespace(accrued_cost=D("4.0000"), currency="USD"),
+            SimpleNamespace(accrued_cost=D("10.0000"), currency="USD"),
+        ]
+        got_floor = load()
+        check(
+            "D6f",
+            "the floor is the LATEST ledger row's accrual and currency",
+            got_floor.recorded_accrual == D("10.0000") and got_floor.recorded_currency == "USD",
+        )
+        state["entries"] = []
+        check(
             "D7",
             "a caller that does not name the project is not refused for it",
             load(project_id=None).bound is True,
@@ -1005,6 +1096,7 @@ def part_d_binding() -> None:
             binding.read_record,
             binding.get_cost_profile,
             binding.get_cost_binding,
+            binding.read_cost_entries,
         ) = saved
 
     # the record key moves with every fact it covers
@@ -1234,7 +1326,14 @@ def part_d_binding() -> None:
     saved_load = binding.load_cost_inputs
     try:
         stored_ok = binding.StoredCostInputs(
-            life(1), rate(), False, cost_profile_id=PROFILE, gpu_count=2, bound=True
+            life(1),
+            rate(),
+            False,
+            cost_profile_id=PROFILE,
+            gpu_count=2,
+            bound=True,
+            recorded_accrual=D("50.0000"),
+            recorded_currency="USD",
         )
         seen: list[Any] = []
 
@@ -1261,6 +1360,7 @@ def part_d_binding() -> None:
             and got.gpu_count == 2
             and got.cancelled is True
             and got.components["meter"] == "1"
+            and got.accrued_cost == D("50.0000")
             and seen[0][0] == ORG1
             and seen[0][1]["lease_id"] == LEASE
             and seen[0][1]["project_id"] == PROJECT
@@ -1547,6 +1647,18 @@ def part_f_migration() -> None:
         and "status = 'PENDING' AND settled_cost IS NULL" in up,
     )
     check(
+        "F7b",
+        "concurrent writers of one lease are serialised (advisory lock) and one SETTLED row per lease is "
+        "a partial unique index",
+        "pg_advisory_xact_lock(hashtextextended(NEW.lease_id::text, 0))" in up
+        and re.search(
+            r"CREATE UNIQUE INDEX uq_compute_cost_ledger_settled ON compute_cost_ledger "
+            r"\(organization_id, lease_id\) WHERE status = 'SETTLED'",
+            up,
+        )
+        is not None,
+    )
+    check(
         "F8",
         "a lease of another organization cannot be written to (composite foreign key)",
         up.count("REFERENCES compute_device_leases (organization_id, id) ON DELETE RESTRICT") == 2,
@@ -1720,6 +1832,7 @@ def part_g_contract() -> None:
 
 
 def main() -> None:
+    part_a2_recorded_floor()
     part_a_nits()
     part_b_get_cost()
     part_c_store()

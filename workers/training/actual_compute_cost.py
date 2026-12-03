@@ -179,6 +179,11 @@ class CostRequest:
     pending_charges_open: bool = False
     cancelled: bool = False
     estimate: EstimatedMoney | None = None
+    # The accrual the ledger already holds for this lease (its latest row, FTF-0807-P2): a floor, so
+    # a later reconciliation can never lower a recorded charge (a stale meter, no facts at all) and
+    # a final invoice below it stays PENDING. Same currency as the amount, or BLOCKED.
+    recorded_accrual: Decimal | None = None
+    recorded_currency: str | None = None
 
 
 @dataclass(frozen=True)
@@ -390,6 +395,10 @@ def _check_amounts(request: CostRequest) -> BlockedCost | None:
         or type(inv.final) is not bool
     ):
         return _blocked("invoice_invalid", "invoice id or final flag is malformed")
+    if request.recorded_accrual is not None and (
+        not _amount_ok(request.recorded_accrual) or not _currency_ok(request.recorded_currency)
+    ):
+        return _blocked("amount_invalid", "the recorded accrual is not a non-negative amount")
     if request.estimate is not None and (
         not isinstance(request.estimate, EstimatedMoney)
         or type(request.estimate.amount) is not Decimal
@@ -443,11 +452,13 @@ def _reconcile(request: CostRequest) -> ActualCost | BlockedCost:
             Decimal(seconds) * checked.rate_amount * request.gpu_count / Decimal(3600)
         )
         rate_id, currency = checked.profile_id, checked.currency
-    for item in (request.meter, request.invoice, request.committed_minimum):
-        if item is None:
-            continue
-        currency = item.currency if currency is None else currency
-        if item.currency != currency:
+    recorded = request.recorded_accrual
+    for item_currency in (
+        *(i.currency for i in (request.meter, request.invoice, request.committed_minimum) if i),
+        *(() if recorded is None else (request.recorded_currency,)),
+    ):
+        currency = item_currency if currency is None else currency
+        if item_currency != currency:
             return _blocked("currency_mismatch", "an amount is not in the rate profile's currency")
     if (
         request.estimate is not None
@@ -464,7 +475,7 @@ def _reconcile(request: CostRequest) -> ActualCost | BlockedCost:
         return _blocked("invoice_invalid", "a final invoice of zero for a started instance")
     meter_amount = Decimal(0) if meter is None else meter.amount
     floor_amount = Decimal(0) if floor is None else floor.amount
-    accrued = max(lifetime_cost, meter_amount)
+    accrued = max(lifetime_cost, meter_amount, Decimal(0) if recorded is None else recorded)
     if life.never_started and meter_amount > 0:
         return _blocked("lifetime_invalid", "a provider meter charge contradicts never_started")
     if life.never_started and invoice is not None and invoice.amount > 0:

@@ -602,7 +602,9 @@ def part_k_binding_and_facts() -> None:
         binding.read_record,
         binding.get_cost_profile,
         binding.get_cost_binding,
+        binding.read_cost_entries,
     )
+    binding.read_cost_entries = lambda session, context, lease_id: []
     binding.get_cost_binding = lambda session, context, lease_id: state["binding"]
     binding.tenant_scoped_session_for = scoped
     binding.get_device_lease, binding.get_job_lease = make_getter("local"), make_getter("byoc")
@@ -719,6 +721,7 @@ def part_k_binding_and_facts() -> None:
             binding.read_record,
             binding.get_cost_profile,
             binding.get_cost_binding,
+            binding.read_cost_entries,
         ) = saved
 
     facts = binding.parse_declared_facts(

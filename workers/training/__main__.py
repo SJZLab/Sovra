@@ -1921,6 +1921,8 @@ def _compute_cost(
         pending_charges_open=stored.pending_charges_open,
         cancelled=args.cancelled,
         estimate=facts.estimate,
+        recorded_accrual=stored.recorded_accrual,
+        recorded_currency=stored.recorded_currency,
     )
     result = reconcile_actual_cost(request)
     document = result.to_dict()

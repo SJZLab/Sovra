@@ -108,7 +108,9 @@ FTF-H018 lands.
   from that binding and naming a different one is refused (`cost_binding_mismatch`). A BLOCKED cost
   (its `code` is printed, exit 3) writes nothing. Recording the same reconciliation again adds
   nothing, a SETTLED entry is final, and a late or partial bill stays PENDING with its outstanding
-  charge. Real provider invoices are BLOCKED_EXTERNAL: pass the meter and invoice you hold in
+  charge. The lease's latest recorded accrual is a floor: a later reconciliation (no facts, a stale
+  meter, a final invoice below it) can never lower it, and a final invoice below it stays PENDING
+  (`invoice_below_accrual`). Real provider invoices are BLOCKED_EXTERNAL: pass the meter and invoice you hold in
   `--facts`; none is invented.
 - **Clean up.** `device-lease terminate-verified` or `byoc-kubernetes terminate-verified` stops the
   compute, verifies nothing remains, and keeps a durable record (FTF-0808). A cleanup that cannot be

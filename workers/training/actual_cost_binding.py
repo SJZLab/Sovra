@@ -33,6 +33,7 @@ from app.compute.cost_ledger_store import (
     append_cost_entry,
     bind_cost_profile,
     get_cost_binding,
+    read_cost_entries,
     record_key_for,
 )
 from app.compute.device_lease_store import DeviceLeaseError, get_device_lease, get_job_lease
@@ -78,6 +79,9 @@ class StoredCostInputs:
     cost_profile_id: uuid.UUID | None = None
     gpu_count: int = 1
     bound: bool = False
+    # The latest ledger row's accrual for the lease: the floor no later reconciliation may undercut.
+    recorded_accrual: Decimal | None = None
+    recorded_currency: str | None = None
 
 
 @dataclass(frozen=True)
@@ -194,6 +198,12 @@ def load_cost_inputs(
         except CostProfileNotFoundError:
             rate = None
         lifetime = InstanceLifetime(lease.acquired_at, lease.released_at, verified)
+        try:
+            entries = read_cost_entries(session, context, lease_id)
+        except CostLedgerError as refused:
+            raise ValueError(f"cost ledger refused: {refused}") from None
+        recorded_accrual = entries[-1].accrued_cost if entries else None
+        recorded_currency = entries[-1].currency if entries else None
     return StoredCostInputs(
         lifetime=lifetime,
         rate_profile=rate,
@@ -201,6 +211,8 @@ def load_cost_inputs(
         cost_profile_id=cost_profile_id,
         gpu_count=1 if gpu_count is None else gpu_count,
         bound=binding is not None,
+        recorded_accrual=recorded_accrual,
+        recorded_currency=recorded_currency,
     )
 
 
@@ -337,5 +349,7 @@ class SqlCostReader:
                 pending_charges_open=stored.pending_charges_open,
                 cancelled=query.cancelled,
                 estimate=query.estimate,
+                recorded_accrual=stored.recorded_accrual,
+                recorded_currency=stored.recorded_currency,
             )
         )

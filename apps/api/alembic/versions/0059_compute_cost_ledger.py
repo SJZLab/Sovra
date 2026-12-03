@@ -24,8 +24,9 @@ cost is its latest row and appending the same reconciliation twice can never add
   new one.
 - A SETTLED row is final: the trigger refuses UPDATE and DELETE of any row (the application role
   also has no UPDATE or DELETE grant), and refuses a new row for a lease that already has a
-  SETTLED one (`cost_ledger_lease_settled`). A PENDING row keeps its `outstanding` until a later
-  row of the same lease settles it.
+  SETTLED one (`cost_ledger_lease_settled`), after taking a per-lease advisory lock so two
+  concurrent writers are serialised; a partial unique index on SETTLED rows is the backstop. A
+  PENDING row keeps its `outstanding` until a later row of the same lease settles it.
 - A row's shape is CHECKed: SETTLED has `settled_cost = accrued_cost` and `outstanding = 0`, PENDING
   has no `settled_cost` and at least one reason, every amount is non-negative, a 3-letter currency.
 - Only a lease of the row's organization and provider can be written to
@@ -81,6 +82,9 @@ LEDGER_GUARD_SQL = (
     f"CREATE OR REPLACE FUNCTION {LEDGER_GUARD}() RETURNS trigger AS $$ "
     "DECLARE b record; BEGIN "
     "IF TG_OP <> 'INSERT' THEN " + _raise("cost_ledger_immutable") + " END IF; "
+    # One writer per lease at a time: a concurrent transaction waits here until the first commits,
+    # so the SETTLED check below sees its row (READ COMMITTED takes a new snapshot per statement).
+    "PERFORM pg_advisory_xact_lock(hashtextextended(NEW.lease_id::text, 0)); "
     "SELECT organization_id, project_id, job_id, provider, gpu_count, cost_profile_id "
     f"INTO b FROM {BINDINGS} WHERE lease_id = NEW.lease_id; "
     "IF NOT FOUND OR b.organization_id IS DISTINCT FROM NEW.organization_id THEN "
@@ -208,6 +212,14 @@ def upgrade() -> None:
     )
     op.create_index(f"ix_{LEDGER}_organization_id", LEDGER, ["organization_id"])
     op.create_index(f"ix_{LEDGER}_lease", LEDGER, ["organization_id", "lease_id", "seq"])
+    # The backstop under the guard: a lease has at most one SETTLED row, whatever the timing.
+    op.create_index(
+        f"uq_{LEDGER}_settled",
+        LEDGER,
+        ["organization_id", "lease_id"],
+        unique=True,
+        postgresql_where=sa.text("status = 'SETTLED'"),
+    )
     op.execute(LEDGER_GUARD_SQL)
     op.execute(
         f"CREATE TRIGGER {LEDGER_GUARD} BEFORE INSERT OR UPDATE OR DELETE ON {LEDGER} "

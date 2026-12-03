@@ -53,7 +53,7 @@ def _load(name: str, rel: str) -> Any:
 
 p2 = _load("ftf0803p2_real_for_0807", "tests/integration/test_ftf_0803_p2_device_leases.py")
 
-from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from workers.training import actual_cost_binding as binding  # noqa: E402
 
@@ -390,6 +390,107 @@ def check_ledger(
     check(
         f"B recording A's lease answers exactly like a missing lease ({err_f!r})",
         code_f == 2 and code_m == 2 and err_f == err_m and "lease_not_found" in err_f,
+    )
+    # --- a recorded charge is never lowered by a later reconciliation ---------------------------
+    now_iso = datetime.now(UTC).isoformat()
+    big = facts("big", {"meter": {"amount": "10.0", "currency": "USD", "as_of": now_iso}})
+    stale = facts("stale", {"meter": {"amount": "3.0", "currency": "USD", "as_of": now_iso}})
+    code, r1, e1 = entry(
+        "local_nvidia", org_a, "job-open", open_id, None, "--record", "--facts", big
+    )
+    code2, r2, e2 = entry("local_nvidia", org_a, "job-open", open_id, None, "--record")
+    code3, r3, e3 = entry(
+        "local_nvidia", org_a, "job-open", open_id, None, "--record", "--facts", stale
+    )
+    open_rows = rows("compute_cost_ledger", open_id)
+    check(
+        f"floor: a meter of 10, then no facts, then a stale meter of 3 never lower the recorded "
+        f"charge ({r1 and r1['accrued_cost']} {r2 and r2['accrued_cost']} {r3 and r3['accrued_cost']} {e1}{e2}{e3})",
+        code == code2 == code3 == 0
+        and Decimal(r1["accrued_cost"]) == Decimal("10")
+        and Decimal(r2["accrued_cost"]) >= Decimal("10")
+        and Decimal(r3["accrued_cost"]) >= Decimal("10")
+        and all(row["outstanding"] >= Decimal("10") for row in open_rows[-3:]),
+    )
+    # --- SETTLED is final under concurrency ----------------------------------------------------
+    import threading
+
+    race_params = {
+        "lease": b_lease_id,
+        "project": uuid.UUID(int=9),
+        "job": "job-b",
+        "provider": "local_nvidia",
+        "status": "SETTLED",
+        "outstanding": Decimal("0"),
+        "reasons": [],
+    }
+    holder = factory()
+    holder.execute(
+        text("SELECT set_config('app.current_organization_id', :o, true)"), {"o": str(org_b)}
+    )
+    holder.execute(
+        text(LEDGER_INSERT),
+        {
+            **race_params,
+            "oid": org_b,
+            "key": "a1" * 32,
+            "accrued": Decimal("7"),
+            "settled": Decimal("7"),
+        },
+    )
+    outcome: dict[str, Any] = {}
+
+    def second() -> None:
+        outcome["err"] = env.app_fails(
+            org_b,
+            LEDGER_INSERT,
+            oid=org_b,
+            **{**race_params, "key": "b2" * 32, "accrued": Decimal("9"), "settled": Decimal("9")},
+        )
+        outcome["done"] = True
+
+    thread = threading.Thread(target=second)
+    thread.start()
+    thread.join(timeout=3)
+    blocked_while_open = thread.is_alive()
+    holder.commit()
+    holder.close()
+    thread.join(timeout=20)
+    settled = env.rows(
+        "SELECT settled_cost FROM compute_cost_ledger WHERE lease_id = :l AND status = 'SETTLED'",
+        l=b_lease_id,
+    )
+    check(
+        f"race: two concurrent SETTLED writers are serialised: the second waits for the first, "
+        f"then is refused cost_ledger_lease_settled ({outcome.get('err')!r})",
+        blocked_while_open
+        and outcome.get("done") is True
+        and "cost_ledger_lease_settled" in (outcome.get("err") or "")
+        and [r["settled_cost"] for r in settled] == [Decimal("7")],
+    )
+    check(
+        "race: the database also holds one SETTLED row per lease by a partial unique index",
+        env.rows(
+            "SELECT count(*) AS n FROM pg_indexes WHERE indexname = 'uq_compute_cost_ledger_settled'"
+        )[0]["n"]
+        == 1,
+    )
+    check(
+        "bindings: a local lease cannot be bound as byoc_kubernetes (the trigger checks the provider)",
+        "cost_binding_lease_not_found"
+        in (
+            env.app_fails(
+                org_a,
+                "INSERT INTO compute_cost_bindings (lease_id, organization_id, project_id, job_id, "
+                "provider, cost_profile_id, gpu_count) VALUES (:l, :o, :p, 'job-x', "
+                "'byoc_kubernetes', :c, 1)",
+                l=open_id,
+                o=org_a,
+                p=uuid.UUID(int=9),
+                c=profile_id,
+            )
+            or ""
+        ),
     )
     params = {
         "lease": local_id,
