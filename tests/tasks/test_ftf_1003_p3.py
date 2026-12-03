@@ -725,7 +725,9 @@ def front_deadline_and_capacity() -> None:
             f"front: the held request was admitted and held the slot ({held_status} {held_payload!r})",
             held_status == 504 and code(held_payload) == "response_deadline_exceeded",
         )
-        status, _ = call(port, "POST", "/v1/chat/completions", chat())
+        # the held request's 504 reaches its client just before the relay's slot is released:
+        # admitted() retries a front_queue_full for that instant, then the slot must serve
+        status, _, _ = admitted(lambda: call(port, "POST", "/v1/chat/completions", chat()))
         check(f"front: the slot is free again ({status})", status == 200)
 
         # thread bound: 1 relay + HEALTH_SLOTS connections; the next is answered and closed
@@ -933,7 +935,7 @@ def health_answer_split() -> None:
         row,
         running,
         1,
-        "l",
+        p2.compute_lease(),
         last_ready_at=10.0,
         ready=False,
     )
