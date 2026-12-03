@@ -13,5 +13,6 @@ export * from "./focus";
 export * from "./Pending";
 export * from "./StatusBadge";
 export * from "./phrases";
+export * from "./rbac";
 export * from "./singleflight";
 export * from "./text";

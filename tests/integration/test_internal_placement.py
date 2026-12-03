@@ -3266,6 +3266,9 @@ EOF""",
 
     # PB1-PB5 (FTF-H027-P3b) the placement runs with its private boundary enforced.
     boundary_live_checks(env)
+    # PB6-PB8 (FTF-H027-P4c-B3) component health for stored bindings; it stops MLflow and
+    # Argilla, so it runs last.
+    health_live_checks(env)
 
     # P13 (FTF-R008-P2a2b-F1) no start step passes a secret on a command line.
     argv_live_checks(env)
@@ -3564,6 +3567,81 @@ print(json.dumps(out))
 """
 
 
+# FTF-H027-P4c-B3: the product's own component health, for STORED bindings, in the API container.
+# argv[1]: "seed" creates an organization and an MLflow and an Argilla binding through the product's
+# create path (the write path admits their plain-http endpoints only because the loaded boundary
+# declares them on the kind's surface) and validates both; "removed" first points the process at
+# a copy of the mounted manifest without those two surface entries, then validates the same stored
+# bindings and tries one more create; "stopped" validates them with the components stopped.
+_API_HEALTH_PROBE = r"""
+import json, os, sys, tempfile, uuid
+phase = sys.argv[1]
+if phase == "removed":
+    doc = json.load(open(os.environ["SOVRA_PRIVATE_BOUNDARY"]))
+    doc["surfaces"]["registry"] = []
+    doc["surfaces"]["review"] = []
+    path = os.path.join(tempfile.mkdtemp(), "boundary.json")
+    with open(path, "w") as f:
+        json.dump(doc, f)
+    os.environ["SOVRA_PRIVATE_BOUNDARY"] = path
+import packages.security.privacy_boundary as pb
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from app.auth.organization_workspace_schema import Organization, set_tenant_context
+from app.component_bindings import component_binding_crud as crud
+from app.component_bindings.component_binding_schema import ComponentBindingValidationError
+from app.db.tenant_context import TenantContext
+env = dict(x.split("=", 1) for x in open("/proc/1/environ").read().split("\0") if "=" in x)
+engine = create_engine(env["SOVRA_DATABASE_URL"], connect_args={"password": env["PGPASSWORD"]})
+actor = crud.ActorInfo(actor_type="system", actor_id="placement-b3", request_id="placement-b3")
+ENDPOINTS = {"mlflow": "http://mlflow:5000/health", "argilla": "http://argilla-server:6900/api/v1/version"}
+out = {}
+with Session(engine) as s:
+    if phase == "seed":
+        org = uuid.uuid4()
+        set_tenant_context(s, org)
+        s.add(Organization(id=org, name="Placement B3", slug="placement-b3-" + org.hex[:8]))
+        s.flush()
+        ids = {}
+        for key, url in ENDPOINTS.items():
+            b = crud.create_component_binding(
+                s, TenantContext(organization_id=org), component_key=key,
+                deployment_mode="internal_service", approved_endpoint=url, actor=actor,
+            )
+            ids[key] = str(b.id)
+        s.commit()
+        out["org"], out["ids"] = str(org), ids
+    else:
+        org = uuid.UUID(sys.argv[2])
+        ids = json.loads(sys.argv[3])
+    for key, bid in ids.items():
+        set_tenant_context(s, org)
+        before = len(pb.refusal_events())
+        try:
+            b = crud.validate_component_binding(
+                s, TenantContext(organization_id=org), uuid.UUID(bid), actor=actor
+            )
+            result = [b.health_result, b.health_detail]
+            s.commit()
+        except crud.ComponentBindingNotPermittedError as exc:
+            s.rollback()
+            result = ["refused", type(exc).__name__]
+        out[key] = {"result": result, "events": [list(e) for e in pb.refusal_events()[before:]]}
+    if phase == "removed":
+        set_tenant_context(s, org)
+        try:
+            crud.create_component_binding(
+                s, TenantContext(organization_id=org), component_key="mlflow",
+                deployment_mode="internal_service", approved_endpoint=ENDPOINTS["mlflow"], actor=actor,
+            )
+            out["create"] = "created"
+        except ComponentBindingValidationError as exc:
+            out["create"] = getattr(exc, "code", type(exc).__name__)
+        s.rollback()
+print(json.dumps(out))
+"""
+
+
 def boundary_live_checks(env: dict[str, str]) -> None:
     """FTF-H027-P3b: the placement runs with its private boundary enforced."""
     # PB1 the API process runs with the mounted manifest, and the boundary is loaded.
@@ -3660,6 +3738,67 @@ def boundary_live_checks(env: dict[str, str]) -> None:
                 code not in (None, 0) and reason in text,
                 (code, text[-800:]),
             )
+
+
+def health_live_checks(env: dict[str, str]) -> None:
+    """FTF-H027-P4c-B3: the product's own health function for stored MLflow and Argilla bindings,
+    in the API container with the operator manifest."""
+
+    def run_probe(*args: str) -> dict[str, Any]:
+        res = compose(env, "exec", "-T", "factory-api", "python", "-c", _API_HEALTH_PROBE, *args)
+        try:
+            got: dict[str, Any] = json.loads(res.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            got = {"_raw": (res.returncode, res.stdout[-600:], res.stderr[-1200:])}
+        return got
+
+    seed = run_probe("seed")
+    # PB6 declared: both stored bindings are created over plain http (declared on their own
+    # surfaces) and are healthy through the boundary, with no refusal event.
+    for key in ("mlflow", "argilla"):
+        entry = seed.get(key) or {}
+        live_check(
+            "PB6",
+            f"factory-api: the stored {key} binding (declared http) is healthy, no refusal event",
+            entry.get("result") == ["healthy", "http_200"] and entry.get("events") == [],
+            seed,
+        )
+    org, ids = seed.get("org"), seed.get("ids")
+    if not (isinstance(org, str) and isinstance(ids, dict)):
+        live_check("PB6", "factory-api: the stored bindings were created", False, seed)
+        return
+    # PB7 the committed manifest's surface entry removed: the boundary refusal, one event on the
+    # kind's surface; a new create over plain http is refused at write time.
+    removed = run_probe("removed", org, json.dumps(ids))
+    for key, surface in (("mlflow", "registry"), ("argilla", "review")):
+        entry = removed.get(key) or {}
+        live_check(
+            "PB7",
+            f"factory-api: {key} with its {surface} entry removed is the boundary refusal, one event",
+            entry.get("result") == ["refused", "ComponentBindingNotPermittedError"]
+            and [e[0] for e in entry.get("events") or []] == [surface],
+            removed,
+        )
+    live_check(
+        "PB7",
+        "factory-api: a new plain-http MLflow binding is refused at write time when undeclared",
+        removed.get("create") == "approved_endpoint_http_not_declared",
+        removed,
+    )
+    # PB8 declared but stopped: unhealthy, connection failed, no refusal event (Law 17).
+    stop = compose(env, "stop", "mlflow", "argilla-server", timeout=300)
+    stopped = run_probe("stopped", org, json.dumps(ids))
+    for key in ("mlflow", "argilla"):
+        entry = stopped.get(key) or {}
+        live_check(
+            "PB8",
+            f"factory-api: the stored {key} binding with the component stopped is unhealthy "
+            "(connection failed), no refusal event",
+            stop.returncode == 0
+            and entry.get("result") == ["unhealthy", "connection_failed"]
+            and entry.get("events") == [],
+            (stop.returncode, stopped),
+        )
 
 
 def run_live() -> int:

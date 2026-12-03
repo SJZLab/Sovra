@@ -25,6 +25,7 @@ import {
   datasetSourceAuthorizeUrl,
   datasetSourceConnectionsUrl,
 } from "../components/dataset-factory/dataset_source_selector_purpose_authorization_ui";
+import { vocabLabel } from "../components/dataset-factory/dataset_source_selector_purpose_authorization_ui";
 
 const API_BASE = "http://localhost:8000";
 const ORG_ID = "11111111-1111-1111-1111-111111111111";
@@ -1116,7 +1117,9 @@ test("FTF-UX02 r2 pre-review r2 finding 4 (SERVER-DETAIL-ENGLISH-IN-AR): a not-g
   fireEvent.click(screen.getByTestId("dataset-source-check-authorization-button"));
   await waitFor(() => {
     const text = screen.getByTestId("dataset-source-authorization-result-denied").textContent!;
-    expect(text).toBe("هذا الاتصال غير مُفوَّض للغرض: baseline_only");
+    // FTF-0500A-F1: the purpose in its Arabic term (it was the raw code, the defect).
+    expect(text).toBe(`هذا الاتصال غير مُفوَّض للغرض: ${vocabLabel("baseline_only", "ar")}`);
+    expect(text).not.toContain("baseline_only");
     expect(text).not.toContain("is not granted");
   });
 });
@@ -1532,4 +1535,34 @@ test("FTF-UX02 r2 pre-review r1 finding 5 (LABELS-ABOVE-FIELDS misclaimed): the 
   await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
   const label = document.querySelector('label[for="dataset-source-credential"]');
   expect(label?.textContent?.replace(/\s+/g, " ").trim()).toBe("Credential (optional)");
+});
+
+// FTF-0500A-F1 / FTF-UX07: the bare codes are worded in English too, and an access refusal names
+// its recovery from the shared map (both were shown raw).
+test("F1 English: not_found and project_not_found are sentences; role_not_authorized names the permission recovery", async () => {
+  for (const [status, detail, want] of [
+    [404, "not_found", "The connection could not be found."],
+    [404, "project_not_found", "The project could not be found."],
+    [
+      403,
+      "role_not_authorized",
+      "You do not have permission for this action. Ask an administrator for access.",
+    ],
+  ] as const) {
+    cleanup();
+    vi.stubGlobal(
+      "fetch",
+      mockFetch({ list: () => ({ ok: false, status, json: async () => ({ detail }) }) }),
+    );
+    render(
+      createElement(DatasetSourceSelectorPurposeAuthorizationUi, {
+        apiBaseUrl: API_BASE,
+        organizationId: ORG_ID,
+        projectId: PROJECT_ID,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("dataset-source-list-error").textContent, detail).toBe(want),
+    );
+  }
 });

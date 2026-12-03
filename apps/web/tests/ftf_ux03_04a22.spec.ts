@@ -450,7 +450,10 @@ describe("[UX03-04A22-LOADING] busy states are announced", () => {
     );
     const save = screen.getByTestId("mandate-save-button") as HTMLButtonElement;
     expect(save.textContent).toBe(mandateT("saving", "en"));
-    expect(save.disabled).toBe(true);
+    // FTF-UX07 PR B1: busy in place (aria-busy + aria-disabled), not natively disabled.
+    expect(save.getAttribute("aria-busy")).toBe("true");
+    expect(save.getAttribute("aria-disabled")).toBe("true");
+    expect(save.disabled).toBe(false);
     release(reply(200, manifestBody(sentBody)));
     await waitFor(() => expect(screen.getByTestId("mandate-saved-notice")).toBeTruthy());
     expect(screen.getByTestId("mandate-editor-ui").getAttribute("aria-busy")).toBeNull();
@@ -1648,4 +1651,38 @@ describe("[UX03-04A22-R2] bound organization and snapshot on save; real backend 
       noLeak(text, locale);
     });
   }
+});
+
+// FTF-UX07 PR B1 (pre-review advisory): a Retry overtaken by a different manifest never leaves
+// the next load's Retry stuck busy.
+test("FTF-UX07 B1: a Retry cancelled by a manifest change settles; the next Retry is not busy", async () => {
+  let release: () => void = () => {};
+  let hold = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      if (hold) await new Promise<void>((ok) => (release = ok));
+      return reply(503, { detail: "upstream_down" });
+    }),
+  );
+  const view = mount();
+  await waitFor(() => expect(screen.getByTestId("mandate-load-retry")).toBeTruthy());
+  hold = true;
+  fireEvent.click(screen.getByTestId("mandate-load-retry"));
+  await waitFor(() =>
+    expect(screen.getByTestId("mandate-load-retry").getAttribute("aria-busy")).toBe("true"),
+  );
+  hold = false;
+  view.rerender(
+    createElement(MandateEditorAndConflictResolutionUI, {
+      apiBaseUrl: API_BASE,
+      organizationId: ORG,
+      projectId: PROJECT,
+      manifestId: OTHER_MANIFEST,
+    }),
+  );
+  await act(async () => release());
+  await waitFor(() => expect(screen.getByTestId("mandate-load-retry")).toBeTruthy());
+  await new Promise((ok) => setTimeout(ok, 50));
+  expect(screen.getByTestId("mandate-load-retry").getAttribute("aria-busy")).toBeNull();
 });

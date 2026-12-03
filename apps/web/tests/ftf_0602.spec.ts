@@ -199,7 +199,10 @@ test("a plain role_not_authorized listing is an error, not an empty list", async
   enqueue("GET", LIST_URL, fail(403, { detail: "role_not_authorized" }));
   fireEvent.click(screen.getByTestId("load-cases-button"));
   await waitFor(() => expect(screen.getByTestId("list-error")).toBeTruthy());
-  expect(screen.getByTestId("list-error").textContent).toContain("role may not");
+  // FTF-UX07 (N1): the shared access text (was this screen's own wording).
+  expect(screen.getByTestId("list-error").textContent).toContain(
+    "You do not have permission for this action. Ask an administrator for access.",
+  );
   expect(screen.queryByTestId("case-list")).toBeNull();
 });
 
@@ -581,7 +584,10 @@ test("a 403 role_not_authorized on import is an error: no success notice, list u
   typeImport(JSON.stringify([importRow("c1")]));
   clickImport();
   await waitFor(() => expect(screen.getByTestId("import-error")).toBeTruthy());
-  expect(screen.getByTestId("import-error").textContent).toContain("role");
+  // FTF-UX07 B1: the shared access text, with its own next step (was "... change your role").
+  expect(screen.getByTestId("import-error").textContent).toBe(
+    "You do not have permission for this action. Ask an administrator for access.",
+  );
   expect(screen.queryByTestId("notice")).toBeNull();
   expect(screen.queryByTestId("restricted-notice")).toBeNull();
   expect(calls("POST", LIST_URL).length).toBe(1);
@@ -600,9 +606,30 @@ test("a 403 role_not_authorized on save is an error: no 'Saved', row unchanged",
   setField("field-severity", "low");
   clickSave();
   await waitFor(() => expect(screen.getByTestId("edit-error")).toBeTruthy());
-  expect(screen.getByTestId("edit-error").textContent).toContain("role");
+  // FTF-UX07 B1: the shared access text, with its own next step (was "... change your role").
+  expect(screen.getByTestId("edit-error").textContent).toBe(
+    "You do not have permission for this action. Ask an administrator for access.",
+  );
   expect(screen.queryByTestId("notice")).toBeNull();
   expect(screen.queryByTestId("restricted-notice")).toBeNull();
   expect(screen.queryByText(/Saved/)).toBeNull();
   expect(screen.getByTestId(`case-row-${CASE_A}`).textContent).toContain("high");
+});
+
+// FTF-UX07 PR B1 r2 (pre-review FA2): the user stays inside the import area -- the alert takes
+// focus from the Import button that raised it (no request: a validation error).
+test("FTF-UX07 B1: an import validation error raised from the focused Import button takes focus", async () => {
+  renderUI();
+  typeImport("[{");
+  const button = screen.getByTestId("import-button");
+  button.focus();
+  clickImport();
+  await waitFor(() => expect(screen.getByTestId("import-error")).toBeTruthy());
+  await waitFor(() =>
+    expect(
+      document.activeElement === screen.getByTestId("import-error") ||
+        screen.getByTestId("import-error").contains(document.activeElement),
+    ).toBe(true),
+  );
+  expect(totalCalls()).toBe(0);
 });

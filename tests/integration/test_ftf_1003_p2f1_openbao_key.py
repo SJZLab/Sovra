@@ -135,6 +135,7 @@ def main() -> None:
             "SSL_CERT_FILE": ca,
             "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
             "SOVRA_SERVING_PORT": str(free_port()),
+            "SOVRA_SERVING_ENGINE_PORT": str(free_port()),
             "SOVRA_SERVING_HEALTH_PORT": str(free_port()),
             "SOVRA_SERVING_API_KEY_REF": ref,
             "SOVRA_SERVING_APPROVED_ROOTS": str(fx.root),

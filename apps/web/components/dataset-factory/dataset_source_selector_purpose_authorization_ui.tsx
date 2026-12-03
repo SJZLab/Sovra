@@ -64,7 +64,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import { Button, EmptyState, Field, PendingView } from "../ui";
+import { Button, EmptyState, Field, PendingView, rbacText, useFocusNext } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
 // Section 6.8F's own literal enumeration -- redeclared to match
@@ -208,7 +208,11 @@ function translateServerDetailToArabic(detail: string): string {
   }
   const purposeMatch = detail.match(/is not granted for purpose '([^']+)'/);
   if (purposeMatch) {
-    return phrase("detailPurposeNotGranted", "ar").replace("{purpose}", purposeMatch[1]!);
+    // FTF-0500A-F1: the purpose in its Arabic term, not the raw code.
+    return phrase("detailPurposeNotGranted", "ar").replace(
+      "{purpose}",
+      vocabLabel(purposeMatch[1]!, "ar"),
+    );
   }
   const requiredMatch = detail.match(/^(\w+) (?:is required and must be|must be)/);
   const labelKey = requiredMatch ? FIELD_LABEL_PHRASE[requiredMatch[1]!] : undefined;
@@ -222,6 +226,16 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<stri
   try {
     const body = await response.json();
     if (body && typeof body.detail === "string") {
+      // FTF-UX07 (N1): an access refusal names its recovery from the shared map.
+      const access = rbacText(body.detail, locale);
+      if (access !== null) return access;
+      // FTF-0500A-F1: the two bare codes are worded in English too (they were shown raw).
+      if (locale !== "ar" && body.detail === "not_found") {
+        return phrase("detailConnectionNotFound", "en");
+      }
+      if (locale !== "ar" && body.detail === "project_not_found") {
+        return phrase("detailProjectNotFound", "en");
+      }
       return locale === "ar" ? translateServerDetailToArabic(body.detail) : body.detail;
     }
   } catch {
@@ -264,6 +278,10 @@ function DatasetSourceSelectorInner({
 }: DatasetSourceSelectorPurposeAuthorizationProps) {
   const [connections, setConnections] = useState<DatasetSourceConnectionSummary[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
+  // FTF-UX07: a Retry keeps the error and a busy Retry on screen until the reload settles (it used
+  // to unmount at once, dropping keyboard focus to <body>); success moves focus to the list section.
+  const [listRetrying, setListRetrying] = useState(false);
+  const focusNext = useFocusNext();
 
   // Guards every state update after an `await` so a request from an identity this component has
   // since remounted away from (key change above) can never write into the new instance's state --
@@ -336,10 +354,20 @@ function DatasetSourceSelectorInner({
   }, [listError]);
 
   async function refreshConnections(options?: { focusRetryOnFailure?: boolean }) {
-    setListError(null);
+    const inPlace = options?.focusRetryOnFailure === true;
+    if (inPlace) setListRetrying(true);
+    else setListError(null);
     const failed = (message: string) => {
+      setListRetrying(false);
       setListError(message);
       if (options?.focusRetryOnFailure) pendingRetryFocusRef.current = true;
+      // The same message again does not re-run the effect above: hand focus to the Retry that
+      // stayed on screen (a no-op when it already has it).
+      if (inPlace) {
+        focusNext(() =>
+          document.querySelector<HTMLElement>('[data-testid="dataset-source-list-retry-button"]'),
+        );
+      }
     };
     try {
       const response = await fetch(
@@ -363,7 +391,17 @@ function DatasetSourceSelectorInner({
         failed(phrase("responseMalformedRetryable", locale));
         return;
       }
+      setListRetrying(false);
+      setListError(null);
       setConnections(body);
+      if (inPlace) {
+        focusNext(() => {
+          // Made focusable only when focus is sent to it (it is not a Tab stop).
+          const heading = document.querySelector<HTMLElement>("#dataset-source-list-heading");
+          heading?.setAttribute("tabindex", "-1");
+          return heading;
+        });
+      }
     } catch (caught) {
       if (!aliveRef.current) return;
       // A thrown fetch (offline, DNS failure, a dropped connection) used to leave the loading
@@ -517,7 +555,7 @@ function DatasetSourceSelectorInner({
   return (
     <div data-testid="dataset-source-selector" lang={resolveLocale(locale)} dir={dirFor(locale)}>
       <section data-testid="dataset-source-list-section">
-        <h2>{phrase("datasetSourceHeading", locale)}</h2>
+        <h2 id="dataset-source-list-heading">{phrase("datasetSourceHeading", locale)}</h2>
         {listError && (
           <div data-testid="dataset-source-list-error-section">
             <p role="alert" data-testid="dataset-source-list-error">
@@ -526,6 +564,7 @@ function DatasetSourceSelectorInner({
             <Button
               variant="secondary"
               data-testid="dataset-source-list-retry-button"
+              busy={listRetrying}
               onClick={() => void refreshConnections({ focusRetryOnFailure: true })}
             >
               {phrase("retry", locale)}

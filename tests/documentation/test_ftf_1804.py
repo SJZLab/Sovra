@@ -423,6 +423,8 @@ NON_NETWORK: Mapping[str, str] = {
     "socket.AF_UNIX": "an address-family constant",
     "socket.IPPROTO_TCP": "a protocol constant",
     "socket.SHUT_RDWR": "a shutdown-mode constant",
+    "socket.SHUT_RD": "a shutdown-mode constant",
+    "socket.MSG_DONTWAIT": "a receive-flag constant",
     "socket.SOCK_STREAM": "a socket-type constant",
     "socket.SOL_SOCKET": "a socket-option level constant",
     "socket.SO_ACCEPTCONN": "a socket-option constant",
@@ -465,6 +467,14 @@ SCOPED_NON_NETWORK: Mapping[tuple[str, str], str] = {
     ): "the "
     "controller's inbound health listener; this map documents outbound paths, and ingress is "
     "governed by the network policy (FTF-0902)",
+    (
+        "workers.deploy.adapters.vllm_adapter.serving_front",
+        "http.server.ThreadingHTTPServer",
+    ): "the bounded serving front's inbound listener (FTF-1003-P3); its one outbound path is "
+    "the loopback relay to its own engine (create_connection, flow F37, loopback proven); "
+    "ingress is governed by the network policy (FTF-0902)",
+    ("workers.deploy.adapters.vllm_adapter.serving_front", "socket.socket"): "annotates "
+    "sockets the listener accepted or create_connection opened; it neither connects nor listens",
     # FTF-H027-P3b: only the type of the connection the readiness probe opened (annotations);
     # the connection itself is socket.create_connection / connect_in_boundary.
     ("app.config.docker_local_stack", "socket.socket"): "annotates the connection a probe "

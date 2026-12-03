@@ -93,6 +93,7 @@ import {
   resolveLocale,
   type ErrorSummaryItem,
   type Locale,
+  useFocusNext,
 } from "../ui";
 import {
   MALFORMED_FAILURE,
@@ -548,6 +549,11 @@ export function MandateEditorAndConflictResolutionUI({
   const [requirements, setRequirements] = useState<CriticalBehaviorRequirementView[]>([]);
   const [loadFailure, setLoadFailure] = useState<Failure | null>(null);
   const [loadNonce, setLoadNonce] = useState(0);
+  // FTF-UX07: a Retry keeps the error and a busy Retry on screen until the load settles (the reset
+  // below used to unmount it at once, dropping keyboard focus to <body>).
+  const retryingRef = useRef(false);
+  const [retrying, setRetrying] = useState(false);
+  const focusNext = useFocusNext();
 
   const [mandate, setMandate] = useState<MandateContent>(emptyMandateContent());
   const [forbiddenActions, setForbiddenActions] = useState<ForbiddenActionEntry[]>([]);
@@ -566,6 +572,14 @@ export function MandateEditorAndConflictResolutionUI({
   const [saved, setSaved] = useState(false);
   const [refreshFailure, setRefreshFailure] = useState<Failure | null>(null);
   const [saving, setSaving] = useState(false);
+  // FTF-UX07 PR B1: the outcome of Save or Refresh takes focus only from the busy trigger or
+  // <body> (useFocusNext); it is made focusable on demand.
+  const focusOutcome = (testId: string) =>
+    focusNext(() => {
+      const target = document.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+      target?.setAttribute("tabindex", "-1");
+      return target;
+    });
   const [refreshing, setRefreshing] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const discardCloseFocus = useRef<string | null>(null);
@@ -579,7 +593,20 @@ export function MandateEditorAndConflictResolutionUI({
     // A different organization, project or manifest never shows the previous one's data or edits.
     setManifest(null);
     setRequirements([]);
-    setLoadFailure(null);
+    const retry = retryingRef.current;
+    retryingRef.current = false;
+    if (!retry) setLoadFailure(null);
+    const settle = (ok: boolean) => {
+      if (!retry || cancelled) return;
+      setRetrying(false);
+      focusNext(() => {
+        const target = document.querySelector<HTMLElement>(
+          ok ? '[data-testid="mandate-title"]' : '[data-testid="mandate-load-error"]',
+        );
+        target?.setAttribute("tabindex", "-1");
+        return target;
+      });
+    };
     setMandate(emptyMandateContent());
     setForbiddenActions([]);
     setMandateBase({});
@@ -610,11 +637,13 @@ export function MandateEditorAndConflictResolutionUI({
         if (!manifestResponse.ok) {
           const failure = await failureFromResponse(manifestResponse);
           if (!cancelled) setLoadFailure(failure);
+          settle(false);
           return;
         }
         if (!requirementsResponse.ok) {
           const failure = await failureFromResponse(requirementsResponse);
           if (!cancelled) setLoadFailure(failure);
+          settle(false);
           return;
         }
         const manifestRaw = await readBody(manifestResponse);
@@ -624,23 +653,29 @@ export function MandateEditorAndConflictResolutionUI({
         const requirementsBody = parseRequirements(requirementsRaw);
         if (!manifestBody || !requirementsBody) {
           setLoadFailure(MALFORMED_FAILURE);
+          settle(false);
           return;
         }
+        setLoadFailure(null);
         setManifest(manifestBody);
         setRequirements(requirementsBody);
         setMandate(parseMandateContent(manifestBody.mandate_json));
         setForbiddenActions(parseForbiddenActions(manifestBody.forbidden_actions_json));
         setMandateBase(mandateBaseOf(manifestBody.mandate_json));
         setForbiddenBase(forbiddenBaseOf(manifestBody.forbidden_actions_json));
+        settle(true);
       } catch {
         // A rejected fetch is a visible, retryable failure, never a blank
         // page and never an empty "no conflicts" state (Law 17).
         if (!cancelled) setLoadFailure(NETWORK_FAILURE);
+        settle(false);
       }
     }
     void load();
     return () => {
       cancelled = true;
+      // A Retry overtaken by a different manifest settles here, never left busy.
+      if (retry) setRetrying(false);
     };
   }, [base, organizationId, projectId, manifestId, loadNonce]);
 
@@ -761,6 +796,7 @@ export function MandateEditorAndConflictResolutionUI({
   async function handleSave() {
     if (!manifest || !editable || !dirty) return;
     const started = identityRef.current;
+    let ok = false;
     setSaving(true);
     setSaveFailure(null);
     setSaved(false);
@@ -814,15 +850,22 @@ export function MandateEditorAndConflictResolutionUI({
       setListDrafts({});
       setDirty(false);
       setSaved(true);
+      ok = true;
     } catch {
       if (identityRef.current === started) setSaveFailure(NETWORK_FAILURE);
     } finally {
-      if (identityRef.current === started) setSaving(false);
+      if (identityRef.current === started) {
+        // FTF-UX07 PR B1: the outcome takes focus (Save is disabled once nothing is unsaved),
+        // asked for before the busy flag clears.
+        focusOutcome(ok ? "mandate-saved-notice" : "mandate-save-error");
+        setSaving(false);
+      }
     }
   }
 
   async function handleRefreshEnforcement() {
     const started = identityRef.current;
+    let ok = false;
     setRefreshing(true);
     setRefreshFailure(null);
     try {
@@ -843,10 +886,14 @@ export function MandateEditorAndConflictResolutionUI({
         return;
       }
       setRequirements(body);
+      ok = true;
     } catch {
       if (identityRef.current === started) setRefreshFailure(NETWORK_FAILURE);
     } finally {
-      if (identityRef.current === started) setRefreshing(false);
+      if (identityRef.current === started) {
+        if (!ok) focusOutcome("refresh-enforcement-error");
+        setRefreshing(false);
+      }
     }
   }
 
@@ -862,7 +909,12 @@ export function MandateEditorAndConflictResolutionUI({
           <Button
             variant="primary"
             data-testid="mandate-load-retry"
-            onClick={() => setLoadNonce((n) => n + 1)}
+            busy={retrying}
+            onClick={() => {
+              retryingRef.current = true;
+              setRetrying(true);
+              setLoadNonce((n) => n + 1);
+            }}
           >
             {t("retry")}
           </Button>
@@ -889,7 +941,7 @@ export function MandateEditorAndConflictResolutionUI({
           data-testid="mandate-fields-section"
           style={{ display: "grid", gap: "var(--space-3)" }}
         >
-          <h2>{t("title")}</h2>
+          <h2 data-testid="mandate-title">{t("title")}</h2>
           {!statusEditable && (
             <div data-testid="mandate-readonly-notice">
               <Banner kind="info" locale={locale}>
@@ -1102,7 +1154,8 @@ export function MandateEditorAndConflictResolutionUI({
           <div>
             <Button
               data-testid="refresh-enforcement-button"
-              disabled={busy}
+              busy={refreshing}
+              disabled={saving}
               onClick={() => void handleRefreshEnforcement()}
             >
               {refreshing ? t("refreshing") : t("refresh")}
@@ -1169,7 +1222,8 @@ export function MandateEditorAndConflictResolutionUI({
               <Button
                 variant="primary"
                 data-testid="mandate-save-button"
-                disabled={!dirty || busy}
+                busy={saving}
+                disabled={!dirty || refreshing}
                 disabledReason={!dirty && !busy ? t("saveNothing") : undefined}
                 onClick={() => void handleSave()}
               >
