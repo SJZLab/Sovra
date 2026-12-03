@@ -27,6 +27,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -360,6 +361,27 @@ def part_runner() -> None:
             ),
         },
     )
+
+    # the fourth no-result case: an assistant loop that raised (the runner scores it
+    # loop_detected) on an unobserved backend -- invoked, no result, so no count either
+    class _UnobservedLoopRaises(t15.Unobserved):
+        runtime: Any = None
+
+        def invoke(self, request: Any) -> Any:
+            trace = self.runtime._case_by_thread[threading.get_ident()]
+            trace.assistant_loops = 1  # what the model hook records for a repeated answer
+            raise RuntimeError("assistant loop refused")
+
+    looping = _UnobservedLoopRaises()
+    w = jr.LimitedRuntimeAdapter(looping, p2.limits())
+    looping.runtime = w
+    w.invoke(p2._req("k1"))
+    check(
+        "RUNNER",
+        f"an assistant loop that raised on an unobserved backend: loop_detected, no count exists ({w.case_termination('k1')})",
+        w.case_termination("k1")
+        == Term("loop_detected", "calls_unobserved", None, "reported_tool_call", None),
+    )
     w = jr.LimitedRuntimeAdapter(t15.Unobserved(), p2.limits(max_steps=5))
     w.invoke(p2._req("c-01"))
     check(
@@ -642,11 +664,27 @@ def part_store() -> None:
         )
 
 
+def part_store_loop_no_result() -> None:
+    with r5.sqlite_world() as w:
+        terms = (
+            *_TERMS[:2],
+            # an assistant loop that raised on an unobserved backend: no count exists
+            Term("loop_detected", "calls_unobserved", None, "reported_tool_call", None),
+            *_TERMS[3:],
+        )
+        check(
+            "STORE",
+            "accepted: an assistant loop that raised on an unobserved backend, with no count",
+            r5.code_of(lambda: r5.record(w, _with_terms(w, terms))) is None,
+        )
+
+
 def main() -> None:
     part_sets()
     part_migration()
     part_runner()
     part_store()
+    part_store_loop_no_result()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
