@@ -152,11 +152,13 @@ def run_training_job(
     supported = isinstance(probed, SupportedNvidiaProfile)
     environment_code = "supported" if supported else str(getattr(probed, "code", "blocked"))
     gpus: tuple[QualifiedGpu, ...] = ()
+    gpu_profile: SupportedNvidiaProfile | None = None
     if on_gpu:
         if not isinstance(probed, SupportedNvidiaProfile):
             raise TrainingRunError(
                 "gpu_unavailable", "no_supported_nvidia_profile", state="blocked"
             )
+        gpu_profile = probed
         gpus = _qualified_gpus(probed)
     if not on_gpu and (config.method, config.doc["precision"]["compute_dtype"]) != ("lora", "fp32"):
         raise TrainingRunError("cpu_proof_not_eligible", "cpu_proof_runs_fp32_lora_only")
@@ -184,14 +186,11 @@ def run_training_job(
                 )
         qlora: QloraEligibility | None = None
         if config.method == "qlora":
-            # Only a GPU job reaches here (the CPU proof refuses QLoRA above), so `probed` is the
-            # SUPPORTED profile whose qualified GPUs the supervisor will launch on.
-            if not isinstance(probed, SupportedNvidiaProfile):
-                raise TrainingRunError(
-                    "gpu_unavailable", "no_supported_nvidia_profile", state="blocked"
-                )
+            # Only a GPU job reaches here (the CPU proof refuses QLoRA above), so the profile is the
+            # SUPPORTED one whose qualified GPUs the supervisor will launch on; the gate refuses a
+            # missing one itself.
             try:
-                qlora = qlora_eligibility_of(config.doc, prepared.base, probed)
+                qlora = qlora_eligibility_of(config.doc, prepared.base, gpu_profile)
             except QloraIneligible as refused:
                 raise TrainingRunError(refused.code, refused.reason, state=refused.state) from None
         compiled = compile_axolotl_inputs(

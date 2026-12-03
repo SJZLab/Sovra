@@ -737,7 +737,12 @@ def check_quantization_facts(
     if type(facts) is not dict or set(facts) != modules:
         raise _preflight_refused("quantization_facts_missing")
     four_bit = config.get("load_in_4bit") is True
-    dtype = "bf16" if config.get("bf16") is True else "fp16" if config.get("fp16") is True else ""
+    # the one dtype a 4-bit layer may compute in (none when the config names neither 16-bit dtype)
+    expected: tuple[str, ...] = ()
+    if config.get("bf16") is True:
+        expected = (_TORCH_DTYPE["bf16"],)
+    elif config.get("fp16") is True:
+        expected = (_TORCH_DTYPE["fp16"],)
     for name in sorted(modules):
         layer = facts[name]
         if type(layer) is not dict:
@@ -755,7 +760,7 @@ def check_quantization_facts(
             raise _not_quantized("weight_not_nf4_quantized")
         if layer.get("weight_device") != "cuda":
             raise _not_quantized("quantized_weight_not_on_gpu")
-        if dtype not in _TORCH_DTYPE or layer.get("compute_dtype") != _TORCH_DTYPE[dtype]:
+        if layer.get("compute_dtype") not in expected:
             raise _not_quantized("compute_dtype_differs_from_config")
 
 

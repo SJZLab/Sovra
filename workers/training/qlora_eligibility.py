@@ -50,6 +50,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final
 
 from app.model_versions.import_artifact_validators import SafetensorsHeader
@@ -73,7 +74,9 @@ __all__ = [
 ]
 
 QLORA_MIN_COMPUTE_CAPABILITY: Final = (7, 5)
-QLORA_COMPUTE_DTYPES: Final = ("bf16", "fp16")
+# qualified QLoRA compute dtype -> whether it needs bf16 proven on the qualified devices
+_NEEDS_BF16_PROOF: Final = MappingProxyType({"bf16": True, "fp16": False})
+QLORA_COMPUTE_DTYPES: Final = tuple(_NEEDS_BF16_PROOF)
 QLORA_QUANT_TYPE: Final = "nf4"
 # 4-bit NF4 quantizes floating-point input only (the `model_facts.v1` rule's own set).
 _UNQUANTIZED_DTYPES: Final = frozenset({"BF16", "F16", "F32"})
@@ -141,9 +144,10 @@ def judge_qlora_eligibility(
     if doc["method"] != "qlora" or precision["quantization"] != QLORA_QUANT_TYPE:
         raise _refuse("qlora_config_invalid", "qlora_requires_nf4_quantization")
     dtype = precision["compute_dtype"]
-    if dtype not in QLORA_COMPUTE_DTYPES:
+    needs_bf16_proof = _NEEDS_BF16_PROOF.get(dtype)
+    if needs_bf16_proof is None:
         raise _refuse("qlora_compute_dtype_unsupported", "qlora_computes_in_bf16_or_fp16_only")
-    if dtype == "bf16" and profile.bf16_supported is not True:
+    if needs_bf16_proof and profile.bf16_supported is not True:
         raise _refuse("qlora_compute_dtype_unsupported", "bf16_not_proven_on_qualified_devices")
     by_index = {gpu.index: gpu for gpu in profile.gpus}
     qualified = [by_index[i] for i in profile.qualified_device_indices if i in by_index]
@@ -187,10 +191,13 @@ def judge_qlora_eligibility(
 
 
 def qlora_eligibility_of(
-    doc: Mapping[str, Any], base: LoadedBaseArtifact, profile: SupportedNvidiaProfile
+    doc: Mapping[str, Any], base: LoadedBaseArtifact, profile: SupportedNvidiaProfile | None
 ) -> QloraEligibility:
     """The gate on a prepared job: the base artifact's `model_facts.v1` facts are derived from its
-    verified bytes here (an underivable fact is `qlora_model_unsupported`, never a default)."""
+    verified bytes here (an underivable fact is `qlora_model_unsupported`, never a default). With
+    no SUPPORTED profile (`None`) there is no qualified GPU: `qlora_device_unsupported`."""
+    if profile is None:
+        raise _refuse("qlora_device_unsupported", "no_qualified_gpu")
     try:
         facts = derive_model_facts(base)
     except AutoInputDerivationError as error:
