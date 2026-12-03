@@ -2785,7 +2785,17 @@ def section_m() -> None:
         seen == [org, org_b]
         and [o for o, _r in result.organizations] == [org, org_b]
         and set(result.to_dict())
-        == {"status", "provider", "organizations", "alerts", "alerts_undelivered", "gpu_processes"}
+        == {
+            "status",
+            "provider",
+            "organizations",
+            "alerts",
+            "alerts_undelivered",
+            "gpu_processes",
+            # FTF-0809-P3-F1: the pass's health (SWEPT/ATTENTION/BLOCKED) and needs_attention.
+            "health",
+            "needs_attention",
+        }
         and result.to_dict()["gpu_processes"] == {"check": "not_run", "unattributed_devices": 0}
         and result.to_dict()["organizations"][1]["organization_id"] == org_b,
     )

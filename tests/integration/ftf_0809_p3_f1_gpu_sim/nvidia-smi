@@ -1,0 +1,17 @@
+#!/bin/sh
+# TEST HARNESS ONLY (FTF-0809-P3-F1): a simulated nvidia-smi, mounted into the orphan-sweeper
+# container only by the `docker compose run -v ... -e PATH=...` command line of
+# tests/integration/test_ftf_0809_p3_f1_sweeper_service.py, and nowhere else.
+# The GPU is simulated in this test by the owner rule of 2026-12-02 (CLAUDE.md "GPU evidence until
+# release"); the real-host command is owed in docs/certifications/gpu-owed.md. It answers only
+# the two queries the Factory asks, from listings the test writes:
+#   --query-gpu=uuid                   -> $SIM/gpus  (one device UUID per line)
+#   --query-compute-apps=gpu_uuid,pid  -> $SIM/apps  (`<device>, <pid>` per process)
+# Anything else, or a missing listing, fails (an unreadable probe, never an empty answer).
+SIM=/run/sovra-gpu-sim
+[ "$2" = "--format=csv,noheader" ] && [ "$#" -eq 2 ] || { echo "simulated nvidia-smi: unsupported" >&2; exit 2; }
+case "$1" in
+  --query-gpu=uuid) exec cat "$SIM/gpus" ;;
+  --query-compute-apps=gpu_uuid,pid) exec cat "$SIM/apps" ;;
+  *) echo "simulated nvidia-smi: unsupported query" >&2; exit 2 ;;
+esac

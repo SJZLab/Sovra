@@ -121,6 +121,8 @@ SWEEPER_ALERT_CODES: tuple[str, ...] = (
     "organizations_not_configured",
     # FTF-0809-P3: a GPU compute process on a device no lease of the swept organizations holds.
     "unattributed_gpu_process",
+    # FTF-0809-P3-F1: a deployed sweep pass overran its deadline and the process ended.
+    "pass_overrun",
 )
 
 WORKFLOW_STATES: tuple[str, ...] = (

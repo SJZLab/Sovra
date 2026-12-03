@@ -121,11 +121,13 @@ __all__ = [
     "AxolotlRunError",
     "EngineRunReceipt",
     "PublishedFiles",
+    "PublishedState",
     "QualifiedGpu",
     "check_checkpoint_facts",
     "check_preflight_report",
     "check_quantization_facts",
     "child_environment",
+    "published_state",
     "resume_axolotl_run",
     "supervise_axolotl_run",
     "trusted_resume_checkpoint",
@@ -1068,6 +1070,60 @@ def trusted_resume_checkpoint(
     if [list(f) for f in current.files] != entries[0].get("files"):
         raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
     return checkpoint
+
+
+@dataclass(frozen=True)
+class PublishedState:
+    """What a job's publication says about running it again (FTF-R003-P4, for a caller that may
+    retry): `complete` when every published file is present and unchanged (nothing to do), else
+    `resume_step`, the latest published checkpoint still intact below the published end."""
+
+    generation: int
+    complete: bool
+    resume_step: int | None
+
+
+def _intact(directory: Path, step: int | None, files: object) -> bool:
+    if directory.is_symlink() or not directory.is_dir():
+        return False
+    try:
+        current = _publish(directory, step)
+    except OSError:
+        return False
+    return [list(f) for f in current.files] == files
+
+
+def published_state(job_directory: Path, training_config_sha256: str) -> PublishedState | None:
+    """The job's publication (`<job>/publication.json`) checked against its output: None when
+    nothing was published. A publication of another training config, or one with no published
+    checkpoint left intact to resume from, is `resume_incompatible` (Section 17: never a silent
+    restart over published work)."""
+    path = job_directory / "publication.json"
+    if not path.exists():
+        return None
+    try:
+        document = json.loads(path.read_text("ascii"))
+        generation = int(document["generation"])
+        artifact_files = document["artifact"]["files"]
+        entries = sorted(
+            ((int(c["step"]), c["files"]) for c in document["checkpoints"]), key=lambda e: e[0]
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        raise _fail("resume_incompatible", "publication_unreadable") from None
+    if not same_digest(document.get("training_config_sha256"), training_config_sha256):
+        raise _fail("resume_incompatible", "checkpoint_from_another_training_config")
+    if not entries:
+        raise _fail("resume_incompatible", "no_published_checkpoint")
+    output = job_directory / "output"
+    intact = [
+        step for step, files in entries if _intact(output / f"checkpoint-{step}", step, files)
+    ]
+    if len(intact) == len(entries) and _intact(output, None, artifact_files):
+        return PublishedState(generation=generation, complete=True, resume_step=None)
+    below_end = [step for step in intact if step < entries[-1][0]]
+    if not below_end:
+        raise _fail("resume_incompatible", "no_intact_published_checkpoint_to_resume_from")
+    return PublishedState(generation=generation, complete=False, resume_step=below_end[-1])
 
 
 def _check_inputs(compiled: CompiledAxolotlInputs, config: Mapping[str, Any], job: Path) -> None:
