@@ -72,6 +72,24 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    **A new surface updates the data-flow map.** A PR that adds a route group, a worker entry
    point or sub-command, or an outbound call site updates docs/operations/data_flow_diagrams.md
    in the same PR; its test runs on every source change.
+   After merging main, run tests/documentation/test_ftf_1804.py: every imported module under the
+   source roots is classified (network, local with a true reason, or runtime with a control) and
+   an unclassified import is RED; the derived rows of the page are a generated block, rewritten
+   only with `--write` and never by hand. On a conflict in that page take main's block, then
+   `--write`.
+   **Run the fast checks before every push.** `mypy .`, `ruff check`, `ruff format --check`, and
+   every task and PostgreSQL integration proof the change can reach, on the tree with main merged
+   (2026-12-03: one pull request lost two full CI rounds to a pinned migration head and a type
+   error that a one-minute local run shows).
+   **A migration proof never pins itself as the head.** Assert one head and your revision on its
+   chain, plus your own parent; the next migration must not redden your proof.
+   **In-place fault runs set `PYTHONDONTWRITEBYTECODE=1`.** A mutant's bytecode with the size and
+   modification second of the restored file is otherwise loaded for the next run (2026-12-03: a
+   restored tree gave a false local result).
+   **A test fixture never adds a compose-shaped file.** The placement proof refuses any it has not
+   pinned, and its allow-list is not widened for a test. Start a stand-in from the test with
+   `docker run`, or the shipped service with `docker compose run` and a read-only mount; assert it
+   is in no shipped file and that nothing is left after teardown.
 4. **Review, then merge, then certify.** The worker runs ONE bounded review by a fresh subagent
    that wrote none of the code (docs/operations/l2-review-brief.md), fixes only its numbered
    blocking items, and merges on a green `ci-verdict` as PROVISIONAL. The Control plane then
@@ -101,4 +119,8 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    An overlap under (a) is checked, not assumed: when the two changes merge cleanly and the
    merged tree's proofs pass locally, the green head merges as it is. A PR that must land after
    another open PR merges that PR's branch, pushes once, and is merged in order.
+   The Control plane makes that check at merge time. A worker does not merge main into a pull
+   request that is green and ready: each push costs a full round. Where the overlap reaches a
+   live proof the Control plane cannot run, the worker runs it on a local merge without pushing
+   and reports the merged tree's hash, which the Control plane compares with its own.
 8. **Capacity.** About five workers at once, on tasks with different parents.
