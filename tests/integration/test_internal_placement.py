@@ -3434,10 +3434,9 @@ def boundary_live_checks(env: dict[str, str]) -> None:
     result = declared.get("result") or []
     live_check(
         "PB2",
-        "factory-api: a declared component (MLflow on registry) is reached through the boundary",
+        "factory-api: a declared component (MLflow on registry) answers through the boundary",
         bool(result)
-        and "destination denied by policy" not in str(result[1:])
-        and "unreachable" not in str(result[1:])
+        and (result[0] == "answered" or str(result[1]).startswith("MLflow returned HTTP"))
         and declared.get("events") == [],
         declared,
     )

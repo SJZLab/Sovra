@@ -218,12 +218,17 @@ def test_manifest() -> None:
 
 def coverage_violations(compose: dict[str, Any]) -> list[str]:
     found: list[str] = []
-    factory = {
-        name
-        for name, svc in compose["services"].items()
-        if isinstance(svc.get("build"), dict)
-        and svc["build"].get("dockerfile") == FACTORY_DOCKERFILE
-    }
+
+    def from_factory(svc: dict[str, Any]) -> bool:
+        build = svc.get("build")
+        return (
+            (isinstance(build, dict) and build.get("dockerfile") == FACTORY_DOCKERFILE)
+            # the built Factory image by name, or a service extending another one
+            or "factory" in str(svc.get("image") or "")
+            or "extends" in svc
+        )
+
+    factory = {name for name, svc in compose["services"].items() if from_factory(svc)}
     unclassified = factory - CARRIERS - set(SETUP_JOBS)
     found += [
         f"{n}: a Factory service that is neither a boundary carrier nor a named setup job"
@@ -260,6 +265,17 @@ def test_coverage() -> None:
         f"every Factory service is a boundary carrier or a named setup job ({found})",
         found == [],
     )
+    for label, svc in (
+        ("named by the built image", {"image": "sovra-internal-factory-api"}),
+        ("extending a Factory service", {"extends": {"service": "training-worker"}}),
+    ):
+        other = json.loads(json.dumps(compose))
+        other["services"]["new-worker"] = svc
+        check(
+            cid,
+            f"a new Factory service {label} without the boundary is RED",
+            any("new-worker" in v for v in coverage_violations(other)),
+        )
     extra = json.loads(json.dumps(compose))
     extra["services"]["new-factory-worker"] = {
         "build": {"context": "../..", "dockerfile": FACTORY_DOCKERFILE}
@@ -540,6 +556,43 @@ def test_readiness() -> None:
             f"{reached}, {got_events})",
             ok and reached == dialled and (got_events == events or boundary == "broken"),
         )
+    # The connection goes to the one validated address, never to the declared name again (a
+    # second resolution could answer outside the declared network).
+    import unittest.mock
+
+    name = "pg.p3b.test"
+    real_getaddrinfo, real_connect = socket.getaddrinfo, socket.create_connection
+    dials: list[Any] = []
+
+    def getaddrinfo(host: Any, port_: Any, *args: Any, **kwargs: Any) -> Any:
+        if host == name:
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port_))
+            ]
+        return real_getaddrinfo(host, port_, *args, **kwargs)
+
+    def create_connection(address: Any, *args: Any, **kwargs: Any) -> Any:
+        dials.append(address)
+        return real_connect(address, *args, **kwargs)
+
+    named_ep = {
+        "name": "pg",
+        "scheme": "tcp",
+        "host": name,
+        "port": port,
+        "network": "127.0.0.1/32",
+    }
+    with (
+        unittest.mock.patch("socket.getaddrinfo", getaddrinfo),
+        unittest.mock.patch("socket.create_connection", create_connection),
+        _ProcessBoundary(_boundary(data=[named_ep])),
+    ):
+        out = stack.check_tcp_reachable(stack.ServiceEndpoint("postgres", name, port), timeout=5.0)
+    check(
+        cid,
+        f"a declared name is dials at its pinned address only ({out}, {dials})",
+        out.healthy and dials == [("127.0.0.1", port)],
+    )
     probe = socket.socket()
     probe.bind(("127.0.0.1", 0))
     free_port = probe.getsockname()[1]
@@ -890,6 +943,12 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         r"\1except BOUNDARY_REFUSALS as exc:\n",
     ),
     (PREFLIGHT, "the gateway preflight probed on data", r'surface="gateway",', 'surface="data",'),
+    (
+        BOUNDARY,
+        "the probe dials the declared name instead of the pinned address",
+        r"socket\.create_connection\(\(pinned, endpoint\.port\)",
+        "socket.create_connection((host, endpoint.port)",
+    ),
 ]
 
 
