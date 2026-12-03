@@ -225,6 +225,16 @@ def check_rendered(docs: Docs) -> list[str]:
         )
         for v in spec.get("volumes") or []:
             check("R03", "hostPath" not in v, f"{name}: hostPath volume {v.get('name')}")
+        # Secret files are mode 0440 root:<fsGroup>: a pod that mounts one must set fsGroup to its
+        # own group, or its non-root user cannot read its credentials and certificates.
+        mounts_secret = any("secret" in v or "projected" in v for v in spec.get("volumes") or [])
+        psc = spec.get("securityContext") or {}
+        if mounts_secret:
+            check(
+                "R03",
+                psc.get("fsGroup") is not None and psc.get("fsGroup") == psc.get("runAsGroup"),
+                f"{name}: mounts secrets without fsGroup equal to its runAsGroup",
+            )
         for c in spec["containers"] + spec.get("initContainers", []):
             sc = c.get("securityContext") or {}
             check(
@@ -787,6 +797,13 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         lambda d: _container(d, "Deployment", "factory-api").update(
             resources={"limits": {"nvidia.com/gpu": 1}}
         ),
+    ),
+    (
+        "R03",
+        "a pod mounting secrets without fsGroup",
+        lambda d: _first(d, "Deployment", "factory-web")["spec"]["template"]["spec"][
+            "securityContext"
+        ].pop("fsGroup"),
     ),
     (
         "R03",

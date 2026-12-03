@@ -68,7 +68,7 @@ spec:
       containers:
         - name: postgres
           image: {{ .Values.images.postgres }}
-          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          imagePullPolicy: IfNotPresent
           args:
             - -c
             - hba_file=/etc/sovra/postgres/pg_hba.conf

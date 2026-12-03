@@ -61,7 +61,7 @@ spec:
       containers:
         - name: seaweedfs
           image: {{ .Values.images.seaweedfs }}
-          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          imagePullPolicy: IfNotPresent
           command: [/bin/sh, /etc/sovra/seaweedfs/start.sh, factory]
           ports:
             - {name: s3-https, containerPort: 8333}
