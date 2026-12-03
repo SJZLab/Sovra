@@ -65,6 +65,7 @@ __all__ = [
     "LeaseFacts",
     "claim_reap",
     "expired_leases",
+    "lease_binding",
     "lease_facts",
     "record_heartbeat",
     "unbeaten_leases",
@@ -304,6 +305,26 @@ def lease_facts(session: Session, context: TenantContext, lease_id: uuid.UUID) -
         resource_id=lease.resource_id,
         state=lease.state,
     )
+
+
+def lease_binding(
+    session: Session, context: TenantContext, lease_id: uuid.UUID
+) -> tuple[str, str, str] | None:
+    """The (project, job, worker) a lease's first accepted beat bound it to, read only; None for a
+    lease of this organization that never beat (or whose only row is an unbeaten-lease claim).
+    FTF-R003-P4 compares it before anything else about the lease is answered."""
+    if not isinstance(lease_id, uuid.UUID):
+        return None
+    statement: Any = select(
+        LeaseHeartbeatRow.project_id, LeaseHeartbeatRow.job_id, LeaseHeartbeatRow.worker_id
+    ).where(
+        LeaseHeartbeatRow.organization_id == context.organization_id,
+        LeaseHeartbeatRow.lease_id == lease_id,
+    )
+    row = execute_tenant_scoped(session, context.organization_id, statement).first()
+    if row is None or row[1] is None:
+        return None
+    return (str(row[0]), str(row[1]), str(row[2]))
 
 
 def _locked_row(

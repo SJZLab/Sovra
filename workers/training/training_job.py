@@ -125,6 +125,8 @@ class LeaseFactsPort(Protocol):
 
     def lease(self, lease_id: uuid.UUID) -> Any: ...
 
+    def binding(self, lease_id: uuid.UUID) -> tuple[str, str, str] | None: ...
+
     def beat(self, token: str) -> Any: ...
 
 
@@ -173,6 +175,14 @@ def _lease_facts(request: JobRequest, store: LeaseFactsPort) -> Any:
         None,
         request.holder_ref,
     ):
+        return _blocked("lease_not_found")
+    # Bound by an earlier first beat to another project, job or worker: not this caller's lease,
+    # answered before its state (or the profile or publication) could tell it apart.
+    try:
+        bound = store.binding(uuid.UUID(request.lease_id))
+    except wh.HeartbeatRefused:
+        return _blocked("lease_not_found")
+    if bound is not None and bound != (request.project_id, request.job_id, request.worker_id):
         return _blocked("lease_not_found")
     if facts.state != ACTIVE:
         return _blocked("lease_not_active")

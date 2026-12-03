@@ -1078,6 +1078,7 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
             or type(seconds) is not float
             or not math.isfinite(seconds)
             or seconds <= 0
+            or type(manifest["format"]) is not int
             or manifest["format"] != INPUTS_FORMAT
             or config_entry["file"] != CONFIG_NAME
             or [e["file"] for e in entries] != ["train.jsonl", "validation.jsonl"]

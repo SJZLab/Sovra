@@ -35,6 +35,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -127,6 +128,10 @@ class Store:
         if isinstance(self.facts, BaseException):
             raise self.facts
         return self.facts
+
+    def binding(self, lease_id: uuid.UUID) -> tuple[str, str, str] | None:
+        self.asked.append(lease_id)
+        return self.bound
 
     def beat(self, token: str) -> Any:
         message = verify_heartbeat(token, KEY)
@@ -347,6 +352,7 @@ def inputs_suite() -> None:
         ("a non-float budget", lambda m: m.__setitem__("max_wall_clock_seconds", 900)),
         ("a zero budget", lambda m: m.__setitem__("max_wall_clock_seconds", 0.0)),
         ("another format", lambda m: m.__setitem__("format", 2)),
+        ("a boolean format", lambda m: m.__setitem__("format", True)),
         ("another config file", lambda m: m["config"].__setitem__("file", "other.yml")),
         ("datasets reordered", lambda m: m["datasets"].reverse()),
         ("an upper-case organization id", lambda m: m.__setitem__("organization_id", ORG.upper())),
@@ -364,6 +370,17 @@ def inputs_suite() -> None:
             "inputs_tampered",
             "manifest_unreadable",
         )
+
+
+def _broken_publication() -> tuple[Path, str]:
+    """A compiled job whose publication has no intact checkpoint left (resume_incompatible)."""
+    _c, job, digest = compiled()
+    out = job / "output"
+    t2.supervise(
+        _c, job, t3.trainer(t2.synthetic_output(t3.scratch("syn") / "o"), out, t3.scratch("r"))
+    )
+    shutil.rmtree(out)
+    return job, digest
 
 
 def functools_partial(fn: Callable[..., object], *args: object) -> Callable[[], object]:
@@ -449,6 +466,26 @@ def lease_suite() -> None:
             "status": "BLOCKED",
         },
     )
+    # Bound to another project or job: nothing about the lease is told apart from an unknown one,
+    # whatever would have refused next (its state, the profile, the publication).
+    elsewhere = (OTHER_PROJECT, JOB, WORKER)
+    broken_job, broken_digest = _broken_publication()
+    bound_cases: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("cuda with no profile", {"device": "cuda"}),
+        ("released", {"store": Store(bound=elsewhere, facts=facts(state="released"))}),
+        ("a broken publication", {"job": broken_job, "digest": broken_digest}),
+        ("another worker", {"store": Store(bound=(PROJECT, JOB, "worker-2"))}),
+    )
+    for label, kwargs in bound_cases:
+        kwargs.setdefault("store", Store(bound=elsewhere))
+        target = kwargs.pop("job", job)
+        target_digest = kwargs.pop("digest", digest)
+        code, answer = run_command(target, target_digest, interpreter=interp, **kwargs)
+        check(
+            f"a lease bound elsewhere, {label}: exactly lease_not_found (got {code} {answer})",
+            code == cli.EXIT_BLOCKED and answer == not_found[0],
+        )
+        check(f"a lease bound elsewhere, {label}: no beat", kwargs["store"].beats == [])
     quiet = Store(facts=facts(provider="byoc_kubernetes"))
     run_command(job, digest, store=quiet, interpreter=interp)
     check("no beat is sent for a lease that is not this caller's", quiet.beats == [])
@@ -509,11 +546,12 @@ def lease_suite() -> None:
         "refused before the lease is read or beaten: the lease is left exactly as it was",
         untouched.asked == [] and untouched.beats == [] and untouched.bound is None,
     )
-    for label, kwargs in (
+    read_only_cases: tuple[tuple[str, dict[str, Any]], ...] = (
         ("an unknown lease", {"facts": wh.HeartbeatRefused("lease_not_found")}),
         ("another holder's lease", {"facts": facts(holder_ref="h2")}),
         ("a released lease", {"facts": facts(state="released")}),
-    ):
+    )
+    for label, kwargs in read_only_cases:
         read_only = Store(**kwargs)
         run_command(job, digest, store=read_only, interpreter=interp)
         check(f"{label}: read only, no beat sent", bool(read_only.asked) and read_only.beats == [])
@@ -669,6 +707,102 @@ def run_suite() -> None:
     check("...nothing published", not (job / "publication.json").exists())
 
 
+def budget_suite() -> None:
+    """The run's wall clock is the budget the compile recorded, on the fresh and the resume path."""
+    for path in ("fresh", "resume"):
+        _c, job, _d = compiled()
+        record = t3.scratch("rec")
+        if path == "resume":
+            out = job / "output"
+            first = t2.synthetic_output(t3.scratch("syn") / "output", steps=(4, 8))
+            t2.supervise(_c, job, t3.trainer(first, out, record))
+            shutil.rmtree(out / "checkpoint-8")
+            for leftover in out.iterdir():
+                if leftover.is_file():
+                    leftover.unlink()
+        manifest = job / "axolotl" / "compiled.json"
+        document = json.loads(manifest.read_text())
+        document["max_wall_clock_seconds"] = 3.0
+        manifest.write_text(json.dumps(document))
+        sleeper = t3.script(
+            f'case "$2" in *preflight_step.py) exec {sys.executable} {t2.PREFLIGHT_STUB} "$3";;\n'
+            "  *checkpoint_check.py) shift 2; "
+            f'exec {sys.executable} {t2.CHECKPOINT_STUB} "$@";; esac\n'
+            f'if [ "$2" = "-m" ]; then sleep 60; fi\nexit 0\n'
+        )
+        started = time.monotonic()
+        code, result = run_command(job, t2.sha(manifest), store=Store(), interpreter=sleeper)
+        took = time.monotonic() - started
+        check(
+            f"{path}: a 3-second compiled budget stops the trainer, time_limit_exceeded "
+            f"(got {result})",
+            code == cli.EXIT_BLOCKED
+            and result.get("status") == "FAILED"
+            and result.get("code") == "time_limit_exceeded",
+        )
+        check(f"{path}: at the compiled budget ({took:.1f}s), not a default", took < 30)
+
+
+def published_suite() -> None:
+    """`published_state` never calls work done that is not intact, nor another config's."""
+    _c, job, _d = compiled()
+    out = job / "output"
+    t2.supervise(
+        _c, job, t3.trainer(t2.synthetic_output(t3.scratch("syn") / "o"), out, t3.scratch("r"))
+    )
+    sha = _c.training_config_sha256
+    check("nothing published: None", sv.published_state(t3.scratch("empty"), sha) is None)
+    complete = sv.published_state(job, sha)
+    check(
+        "intact: complete, generation 1",
+        complete is not None and complete.complete and complete.generation == 1,
+    )
+    expect(
+        "a publication of another training config",
+        lambda: sv.published_state(job, "f" * 64),
+        "resume_incompatible",
+        "checkpoint_from_another_training_config",
+    )
+    late = out / "checkpoint-8" / "trainer_state.json"
+    saved = late.read_bytes()
+    late.write_bytes(saved + b" ")
+    state = sv.published_state(job, sha)
+    check(
+        "the last checkpoint changed: not complete, resume from the intact step 4",
+        state is not None and not state.complete and state.resume_step == 4,
+    )
+    late.write_bytes(saved)
+    early = out / "checkpoint-4" / "trainer_state.json"
+    kept = early.read_bytes()
+    early.write_bytes(kept + b" ")
+    expect(
+        "only the last checkpoint intact: nothing below it to resume from",
+        lambda: sv.published_state(job, sha),
+        "resume_incompatible",
+        "no_intact_published_checkpoint_to_resume_from",
+    )
+    early.write_bytes(kept)
+    artifact = out / "adapter_model.safetensors"
+    artifact_bytes = artifact.read_bytes()
+    artifact.write_bytes(artifact_bytes + b" ")
+    state = sv.published_state(job, sha)
+    check(
+        "the artifact changed, every checkpoint intact: resume from step 4, not complete",
+        state is not None and not state.complete and state.resume_step == 4,
+    )
+    artifact.write_bytes(artifact_bytes)
+    # Through the command: a publication of another config in the job is never "done".
+    publication = job / "publication.json"
+    document = json.loads(publication.read_text())
+    document["training_config_sha256"] = "f" * 64
+    publication.write_text(json.dumps(document))
+    code, result = run_command(job, _d, store=Store(), interpreter="/nonexistent")
+    check(
+        f"another config's publication through the command: resume_incompatible (got {result})",
+        code == cli.EXIT_BLOCKED and result.get("code") == "resume_incompatible",
+    )
+
+
 def owned_job(organization_id: str | None, project_id: str | None) -> tuple[Path, str]:
     from workers.training.training_job_preparation import prepare_training_job
 
@@ -797,6 +931,8 @@ def main() -> None:
     inputs_suite()
     lease_suite()
     run_suite()
+    budget_suite()
+    published_suite()
     owner_suite()
     wiring_suite()
     if FAILURES:

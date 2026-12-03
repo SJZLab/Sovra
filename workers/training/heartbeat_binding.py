@@ -29,6 +29,7 @@ from app.compute.lease_heartbeat_store import (
     LeaseHeartbeatError,
     claim_reap,
     expired_leases,
+    lease_binding,
     lease_facts,
     record_heartbeat,
     unbeaten_leases,
@@ -109,6 +110,12 @@ class SqlHeartbeatStore:
         facts = self._run(lambda s: lease_facts(s, self._context, lease_id))
         assert isinstance(facts, LeaseFacts)
         return facts
+
+    def binding(self, lease_id: uuid.UUID) -> tuple[str, str, str] | None:
+        """The project, job and worker the lease's first beat bound it to (read only), or None."""
+        found = self._run(lambda s: lease_binding(s, self._context, lease_id))
+        assert found is None or isinstance(found, tuple)
+        return found
 
     def expired(self, provider: str) -> list[ExpiredLease]:
         found = self._run(lambda s: expired_leases(s, self._context, provider=provider))

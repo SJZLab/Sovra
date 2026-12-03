@@ -29,6 +29,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -64,7 +65,9 @@ from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: 
 from workers.training.device_lease_binding import SqlLeaseStore  # noqa: E402
 from workers.training.heartbeat_binding import SqlHeartbeatStore  # noqa: E402
 from workers.training.nvidia_environment_validation import (  # noqa: E402
+    BlockedEnvironment,
     GpuDevice,
+    ProbeOutcome,
     SupportedNvidiaProfile,
 )
 from workers.training.training_job import SqlHardwareProfiles  # noqa: E402
@@ -305,6 +308,27 @@ def main() -> None:
         == (project, job, "worker-r003p4"),
     )  # fmt: skip
     check("...the last accepted beat is the second run's", bound[0]["seq"] > first_seq)
+    # Whatever would refuse next, a lease bound to another project answers only lease_not_found.
+    broken, broken_digest = _published_job()
+    shutil.rmtree(broken / "output")
+    rc, own_broken = run(job_directory=str(broken), inputs_sha256=broken_digest)
+    check(
+        f"this project, a broken publication: resume_incompatible ({own_broken})",
+        own_broken.get("code") == "resume_incompatible",
+    )
+    rc, own_cuda = run(device="cuda")
+    check(f"this project, cuda with no profile: profile_missing ({own_cuda})",
+          own_cuda == {"status": "BLOCKED", "code": "profile_missing"})  # fmt: skip
+    for label, over in (
+        ("cuda with no profile", {"device": "cuda"}),
+        ("a broken publication", {"job_directory": str(broken), "inputs_sha256": broken_digest}),
+    ):
+        rc, answer = run(project_id=other, **over)
+        check(
+            f"another project, {label}: exactly lease_not_found ({rc} {answer})",
+            rc == cli_module.EXIT_BLOCKED
+            and answer == {"status": "BLOCKED", "code": "lease_not_found"},
+        )
 
     # A lease refused before its first beat stays never-beaten; one beaten and left goes stale.
     never, _ = leases.acquire("holder-r003p4-b", 10 * GIB, (device(1),))
@@ -344,6 +368,12 @@ def main() -> None:
         f"a released lease: BLOCKED lease_not_active ({rc} {released})",
         rc == cli_module.EXIT_BLOCKED
         and released == {"status": "BLOCKED", "code": "lease_not_active"},
+    )
+    rc, elsewhere = run(project_id=other)
+    check(
+        f"the released lease asked for by another project: lease_not_found ({rc} {elsewhere})",
+        rc == cli_module.EXIT_BLOCKED
+        and elsewhere == {"status": "BLOCKED", "code": "lease_not_found"},
     )
 
     # --- the stored FTF-0705 profile of the leased device ---
@@ -393,7 +423,43 @@ def main() -> None:
         )
         is not None,
     )
+    # The latest profile decides: a newer BLOCKED one leaves nothing qualified.
+    recording.record_hardware_profile_result(
+        factory, org_b, _blocked(), worker_id="worker-r003p4", request_id="req-r003p4"
+    )
+    check(
+        "a newer BLOCKED profile after a SUPPORTED one gives nothing",
+        SqlHardwareProfiles(factory, org_b).leased_gpu(
+            "worker-r003p4", f"GPU-sim-r003p4-{suffix}-0"
+        )
+        is None,
+    )
+    # Expiry is exclusive of its instant: at expires_at the profile is already expired.
+    latest = env.rows(
+        "SELECT expires_at FROM worker_hardware_profiles WHERE organization_id = :o "
+        "ORDER BY recorded_at DESC, id DESC LIMIT 1",
+        o=org_a,
+    )[0]["expires_at"]
+    at = SqlHardwareProfiles(factory, org_a, now=lambda: latest)
+    before = SqlHardwareProfiles(factory, org_a, now=lambda: latest - timedelta(microseconds=1))
+    device1 = f"GPU-sim-r003p4-{suffix}-1"
+    check(
+        "a profile is read until its expiry instant and not at it",
+        before.leased_gpu("worker-r003p4", device1) is not None
+        and at.leased_gpu("worker-r003p4", device1) is None,
+    )
     finish()
+
+
+def _blocked() -> BlockedEnvironment:
+    return BlockedEnvironment(
+        status="BLOCKED",
+        failed_probe="nvidia_smi",
+        code="nvidia_smi_missing",
+        detail="nvidia-smi is not installed",
+        failed_probes=("nvidia_smi",),
+        probes=(ProbeOutcome(probe="nvidia_smi", status="failed", code="nvidia_smi_missing"),),
+    )
 
 
 def finish() -> None:
