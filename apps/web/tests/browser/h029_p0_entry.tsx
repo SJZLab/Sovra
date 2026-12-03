@@ -4,6 +4,7 @@ import { createElement } from "react";
 import { createRoot } from "react-dom/client";
 
 import DatasetIssuesPage from "../../pages/dataset-issues";
+import DatasetUploadPage from "../../pages/dataset-upload";
 import DatasetReportPage from "../../pages/dataset-report";
 import DatasetReviewPage from "../../pages/dataset-review";
 import Home from "../../pages/index";
@@ -13,6 +14,7 @@ const PAGES = {
   "dataset-report": DatasetReportPage,
   "dataset-review": DatasetReviewPage,
   "dataset-issues": DatasetIssuesPage,
+  "dataset-upload": DatasetUploadPage,
 };
 
 function mount(page: keyof typeof PAGES, query: Record<string, string>) {

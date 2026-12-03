@@ -45,6 +45,7 @@ import json
 import secrets
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -82,6 +83,15 @@ PART = 5 * MIB
 BAO_ADDRESS = "http://127.0.0.1:18513"
 BAO_TOKEN = f"sovra-h012p2-{uuid.uuid4().hex}"
 
+# Each write privilege on its own (table-level UPDATE, DELETE, TRUNCATE; a column-level UPDATE):
+# any one of them makes the grant writable.
+WRITE_GRANTS = {
+    "w_update": "UPDATE",
+    "w_delete": "DELETE",
+    "w_truncate": "TRUNCATE",
+    "w_column": "UPDATE (v)",
+}
+
 
 def _load(name: str) -> Any:
     spec = importlib.util.spec_from_file_location(name[:-3], HERE / name)
@@ -96,6 +106,7 @@ p1 = _load("test_ftf_0501_p1_dataset_uploads.py")
 s3lab = _load("test_ftf_0501_direct_upload_s3.py")
 bao = _load("test_ftf_0500_dataset_source_connection.py")
 h1 = _load("test_ftf_h012_p1_s3_ingestion.py")
+tls = _load("h012_tls_fixture.py")
 
 
 def check(description: str, condition: bool) -> None:
@@ -202,6 +213,11 @@ def _seed_source(owner_dsn: str, suffix: str) -> dict[str, Any]:
                 "INSERT INTO app.uuidkeys VALUES (%s, %s)", [(r["u"], r["v"]) for r in uuid_rows]
             )
         conn.execute("CREATE TABLE app.sink (n int)")
+        conn.execute("CREATE TABLE app.writable (id bigint PRIMARY KEY, v text)")
+        conn.execute("INSERT INTO app.writable VALUES (1, 'a')")
+        for name in WRITE_GRANTS:
+            conn.execute(f"CREATE TABLE app.{name} (id bigint PRIMARY KEY, v text)")
+            conn.execute(f"INSERT INTO app.{name} VALUES (1, 'a')")
         conn.execute(
             "CREATE FUNCTION app.side_effect(n int) RETURNS int LANGUAGE plpgsql VOLATILE AS "
             "$$ BEGIN INSERT INTO app.sink VALUES (n); RETURN n; END $$"
@@ -211,6 +227,9 @@ def _seed_source(owner_dsn: str, suffix: str) -> dict[str, Any]:
         )
         conn.execute(f"GRANT USAGE ON SCHEMA app TO {role}")
         conn.execute(f"GRANT SELECT (id, subject, body, team) ON app.tickets TO {role}")
+        conn.execute(f"GRANT SELECT, INSERT ON app.writable TO {role}")
+        for name, privilege in WRITE_GRANTS.items():
+            conn.execute(f"GRANT SELECT, {privilege} ON app.{name} TO {role}")
         for table in ("dupes", "nullkey", "numkey", "textkeys", "uuidkeys", "writer"):
             conn.execute(f"GRANT SELECT ON app.{table} TO {role}")
         conn.execute(f"GRANT INSERT ON app.sink TO {role}")
@@ -247,6 +266,18 @@ def _run(migration_url: str, app_password: str) -> None:
     # Both loopbacks (as in the P1 proof): on a CI runner `localhost` is also ::1, and FTF-H006 requires
     # every resolved address to be allowed. The grants here name 127.0.0.1 literally.
     loopback = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
+    # Never plaintext (Control-plane TLS ruling): the server runs its own TLS with a test-CA
+    # certificate, and every source connection is `require` inside the declared private network.
+    tls_dir = Path(tempfile.mkdtemp(prefix="h012p2-tls-"))
+    certs = tls.make_ca(tls_dir)
+    tls.enable_server_tls(owner_dsn, certs["cert"], certs["key"])
+    # ...and refuses the source role on any connection without TLS, so a plaintext source
+    # connection anywhere below would fail the proof.
+    tls.reject_plaintext(
+        owner_dsn,
+        src["role"],
+        f"postgresql://{src['role']}:{src['password']}@127.0.0.1:{src['port']}/{src['database']}",
+    )
 
     def runtime(**changes: Any) -> IngestionRuntime:
         args: dict[str, Any] = {
@@ -356,7 +387,7 @@ def _run(migration_url: str, app_password: str) -> None:
                 "columns": ["id", "subject", "body", "team"],
                 "key_column": "id",
                 "filters": [{"column": "team", "op": "eq", "value": "a"}],
-                "sslmode": "disable",
+                "sslmode": "require",
             }
             config.update(changes)
             return config
@@ -534,7 +565,7 @@ def _run(migration_url: str, app_password: str) -> None:
         )
 
         # ---- J3: a connection cut mid-extract, then resumed -----------------------------------
-        proxy = h1.CuttingProxy((src["host"], src["port"]))
+        proxy = tls.CutRelay((src["host"], src["port"]))
         conn3 = connect(grant(host="127.0.0.1", port=proxy.port))
         status, created = start(conn3, "j3-key-0001")
         first = run(conn3, created["id"])[1]
@@ -625,6 +656,37 @@ def _run(migration_url: str, app_password: str) -> None:
                 {},
             ),
             ("a closed port", connect(grant(port=1)), 503, "source_unavailable", {}),
+            (
+                "plaintext (sslmode disable)",
+                connect(grant(sslmode="disable")),
+                422,
+                "source_config_invalid",
+                {},
+            ),
+            (
+                "verify-full against a certificate the trust store does not verify",
+                connect(grant(sslmode="verify-full")),
+                422,
+                "source_tls_unverified",
+                {},
+            ),
+            (
+                "a role that can write to the granted table",
+                connect(grant(table="writable", columns=["id", "v"], filters=[])),
+                422,
+                "source_role_can_write",
+                {},
+            ),
+            *(
+                (
+                    f"a role holding only {privilege} besides SELECT",
+                    connect(grant(table=name, columns=["id", "v"], filters=[])),
+                    422,
+                    "source_role_can_write",
+                    {},
+                )
+                for name, privilege in WRITE_GRANTS.items()
+            ),
             (
                 "a read that would write",
                 connect(grant(table="writer", columns=["id", "v"], filters=[])),

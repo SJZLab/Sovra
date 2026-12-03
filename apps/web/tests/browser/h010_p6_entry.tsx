@@ -24,8 +24,12 @@ export interface Route {
 }
 
 function stubFetch(routes: Route[]): void {
+  const w = window as unknown as { __writes: string[] };
+  w.__writes = [];
   window.fetch = ((url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
+    // FTF-H010-F1: every non-GET request is recorded, so a test can pin "nothing was sent".
+    if (method !== "GET") w.__writes.push(`${method} ${new URL(url).pathname}`);
     const pathname = new URL(url).pathname;
     for (const route of routes) {
       if (route.method !== method || !pathname.endsWith(route.path)) continue;
