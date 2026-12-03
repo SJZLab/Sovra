@@ -40,6 +40,7 @@
 
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 
+import { Button, EmptyState, useFocusNext, useRequestAnnouncer } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
 import { error0516, t0516, vocab0516, type M0516Key } from "./strings_0516";
 
@@ -155,8 +156,8 @@ export function resolveUrl(base: string): string {
  * a server code (known: its message; unknown: the localized "unexpected answer" with the code once,
  * in <bdi>), or one of the screen's own messages.
  */
-// `cause` (network errors only): what kind of failure it was, so Arabic can say it in Arabic --
-// never the browser's or the JSON parser's English text (that is shown under English only).
+// `cause` (network errors only): what kind of failure it was, said in words in both languages --
+// never the browser's or the JSON parser's own text (FTF-0516-F2 r1: English as well as Arabic).
 type ErrorView =
   | { code: string }
   | {
@@ -184,9 +185,7 @@ function networkError(caught: unknown, write = false): ErrorView {
       : caught instanceof TypeError
         ? "unreachable"
         : "other";
-  return caught instanceof Error && caught.message
-    ? { key: "networkError", vars: { reason: caught.message }, cause }
-    : { key: "networkError", cause };
+  return { key: "networkError", cause };
 }
 
 /** `{name}` placeholders filled with nodes (data stays isolated in <bdi> where the caller says). */
@@ -551,25 +550,27 @@ export function DatasetIssueResolutionUI({
     if ("code" in e) {
       const known = error0516(e.code, lang);
       if (known !== null) return known;
-      // A code this screen does not know: under English the code itself, exactly as certified;
-      // under Arabic the localized "unexpected answer" with the code once, as data.
-      return lang === "en"
-        ? e.code
-        : fill(`${tr("unexpectedAnswer")} ({code})`, { code: data(e.code) });
+      // FTF-0516-F2: a code this screen does not know gets a lead sentence, in both languages,
+      // with the code once as data (English used to show the bare code).
+      return (
+        <>
+          {tr("unexpectedAnswer").replace(/\.$/, "")} (<bdi>{e.code}</bdi>).
+        </>
+      );
     }
-    // FTF-0516-F1 r1: under Arabic a network failure is described in Arabic (unreachable, an
-    // unreadable reply, or unknown), the way ui/errors.ts networkError does; English is unchanged.
-    if (lang !== "en" && e.key === "networkError") {
-      if (e.cause === "unreadable") return tr("unreadableReply");
-      // A write whose reply could not be read may have been recorded: never "nothing was changed".
-      if (e.cause === "unreadable-write") return tr("unreadableWriteReply");
+    // FTF-0516-F2: an unreadable reply is said in words in both languages (never the parser's
+    // text); an unreadable decision reply may or may not be recorded.
+    if (e.key === "networkError" && e.cause === "unreadable-write")
+      return tr("unreadableWriteReply");
+    if (e.key === "networkError" && e.cause === "unreadable") return tr("unreadableReply");
+    // A network failure says what kind it was (unreachable or unknown) in the page's language.
+    if (e.key === "networkError") {
       return fill(tr("networkError"), {
         reason: tr(e.cause === "unreachable" ? "unreachable" : "unknownError"),
       });
     }
     const vars: Record<string, ReactNode> = {};
     for (const [k, v] of Object.entries(e.vars ?? {})) vars[k] = data(v);
-    if (e.key === "networkError" && !e.vars) vars.reason = tr("unknownError");
     return fill(tr(e.key), vars);
   };
   const identity = JSON.stringify([apiBaseUrl, organizationId, projectId, datasetId]);
@@ -577,6 +578,10 @@ export function DatasetIssueResolutionUI({
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState<ErrorView | null>(null);
   const [loading, setLoading] = useState(false);
+  // FTF-0516-F2: focus follows each action; one polite announcer says start (after 1 s) and outcome.
+  const rootRef = useRef<HTMLElement>(null);
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("issues-status");
   const [selected, setSelected] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [submitting, setSubmitting] = useState(false);
@@ -600,6 +605,8 @@ export function DatasetIssueResolutionUI({
   useEffect(() => {
     latestRequest.current += 1;
     attempt.current = null;
+    // A pending "Loading" phrase belongs to the old dataset: cancel it (FTF-0516-F2 r1).
+    announcer.finish(null);
   }, [identity]);
 
   async function fetchJson(
@@ -610,11 +617,14 @@ export function DatasetIssueResolutionUI({
     return { ok: true, body: await response.json() };
   }
 
-  async function load(): Promise<boolean> {
+  async function load(focusReport = true): Promise<boolean> {
     const request = ++latestRequest.current;
     const stale = () => request !== latestRequest.current;
     setLoading(true);
     setError(null);
+    if (focusReport) announcer.start(tr("loading"));
+    let outcome: "report" | "error" | null = null;
+    let shownCount = 0;
     try {
       const [reportReply, issuesReply, resolutionsReply] = await Promise.all([
         fetchJson(qualityReportUrl(base)),
@@ -647,6 +657,8 @@ export function DatasetIssueResolutionUI({
         return false;
       }
       setLoaded({ report, issues: page.items, next: page.next, resolutions });
+      shownCount = page.items.length;
+      outcome = "report";
       return true;
     } catch (caught) {
       if (!stale()) {
@@ -655,7 +667,24 @@ export function DatasetIssueResolutionUI({
       }
       return false;
     } finally {
-      if (!stale()) setLoading(false);
+      if (!stale()) {
+        setLoading(false);
+        // FTF-0516-F2: focus to the loaded report's heading, or to the failure.
+        if (outcome === null) outcome = "error";
+        if (focusReport || outcome === "error") {
+          announcer.finish(
+            outcome === "report" ? tr("reportLoaded").replace("{n}", num(shownCount)) : null,
+          );
+          focusNext(
+            () =>
+              rootRef.current?.querySelector<HTMLElement>(
+                outcome === "report"
+                  ? '[data-testid="report-heading"]'
+                  : '[data-testid="issues-error"]',
+              ) ?? null,
+          );
+        }
+      }
     }
   }
 
@@ -665,6 +694,9 @@ export function DatasetIssueResolutionUI({
     const stale = () => request !== latestRequest.current;
     setLoading(true);
     setError(null);
+    announcer.start(tr("loading"));
+    let firstNew: string | null = null;
+    let added = 0;
     try {
       const reply = await fetchJson(issuesUrl(base, loaded.next));
       if (stale()) return;
@@ -682,10 +714,22 @@ export function DatasetIssueResolutionUI({
         return;
       }
       setLoaded({ ...loaded, issues: [...loaded.issues, ...page.items], next: page.next });
+      firstNew = page.items[0]?.issue_id ?? null;
+      added = page.items.length;
     } catch (caught) {
       if (!stale()) setError(networkError(caught));
     } finally {
-      if (!stale()) setLoading(false);
+      if (!stale()) {
+        setLoading(false);
+        // FTF-0516-F2: focus to the first appended issue (or the failure), and say how many.
+        announcer.finish(firstNew ? tr("moreLoaded").replace("{n}", num(added)) : null);
+        focusNext(
+          () =>
+            rootRef.current?.querySelector<HTMLElement>(
+              firstNew ? `[data-testid="issue-${firstNew}"]` : '[data-testid="issues-error"]',
+            ) ?? null,
+        );
+      }
     }
   }
 
@@ -713,7 +757,9 @@ export function DatasetIssueResolutionUI({
     if (needsSuccessor && !successorOk) problems.push(tr("successorRequired"));
   }
   // A submit during a reload would supersede it (stuck "Loading..."); decide on settled data only.
-  const canSubmit = !!issue && !!loaded && problems.length === 0 && !submitting && !loading;
+  // FTF-0516-F2: `submitting` no longer disables the button (it is `busy`: focusable, inert).
+  const canDecide = !!issue && !!loaded && problems.length === 0 && !loading;
+  const canSubmit = canDecide && !submitting;
 
   function buildBody(report: DatasetQualityReport, target: DatasetQualityIssue): string {
     const item: Record<string, unknown> = {
@@ -759,6 +805,8 @@ export function DatasetIssueResolutionUI({
     setSubmitting(true);
     setError(null);
     setRecorded(null);
+    announcer.start(tr("submitting"));
+    let settled: "recorded" | "error" = "error";
     try {
       const response = await fetch(resolveUrl(base), {
         method: "POST",
@@ -797,14 +845,31 @@ export function DatasetIssueResolutionUI({
       attempt.current = null;
       setRecorded(decision);
       setSelected(null);
+      settled = "recorded";
       // Reload so the state, evidence and resolution version shown are the server's, not ours.
       setSubmitting(false);
-      await load();
+      announcer.finish(null);
+      // FTF-0516-F2: focus to the recorded outcome (a role=status region). If the reload that follows
+      // fails, its error is announced (role=alert) and focus stays on the recorded outcome.
+      focusNext(
+        () =>
+          rootRef.current?.querySelector<HTMLElement>('[data-testid="recorded-decision"]') ?? null,
+      );
+      await load(false);
       return;
     } catch (caught) {
       if (!stale()) setError(networkError(caught, true));
     } finally {
-      if (!stale()) setSubmitting(false);
+      if (!stale()) {
+        setSubmitting(false);
+        if (settled === "error") {
+          announcer.finish(null);
+          focusNext(
+            () =>
+              rootRef.current?.querySelector<HTMLElement>('[data-testid="issues-error"]') ?? null,
+          );
+        }
+      }
     }
   }
 
@@ -820,23 +885,24 @@ export function DatasetIssueResolutionUI({
   return (
     // Long hashes and ids wrap instead of widening the page (WCAG 1.4.10 reflow at 320 px).
     <section
+      ref={rootRef}
       aria-label={tr("region")}
       lang={lang}
       dir={dirFor(lang)}
       style={{ overflowWrap: "anywhere", minInlineSize: 0, maxInlineSize: "100%" }}
     >
       <h2>{tr("heading")}</h2>
-      <button
-        style={TARGET}
-        type="button"
-        onClick={() => void load()}
-        disabled={loading || submitting}
-      >
+      {announcer.region}
+      <Button busy={loading} disabled={submitting} onClick={() => void load()}>
         {loading ? tr("loading") : tr("loadReport")}
-      </button>
-      {error ? <p role="alert">{renderError(error)}</p> : null}
+      </Button>
+      {error ? (
+        <p role="alert" data-testid="issues-error" tabIndex={-1}>
+          {renderError(error)}
+        </p>
+      ) : null}
       {recorded ? (
-        <div role="status" data-testid="recorded-decision">
+        <div role="status" data-testid="recorded-decision" tabIndex={-1}>
           <p>
             {fill(tr("recorded"), {
               action: word(recorded.action),
@@ -855,6 +921,9 @@ export function DatasetIssueResolutionUI({
       ) : null}
       {loaded ? (
         <div>
+          <h3 data-testid="report-heading" tabIndex={-1}>
+            {tr("reportHeading")}
+          </h3>
           <dl data-testid="report">
             <dt>{tr("datasetVersion")}</dt>
             <dd>{num(loaded.report.dataset_version)}</dd>
@@ -880,11 +949,28 @@ export function DatasetIssueResolutionUI({
             <dt>{tr("resolutionVersion")}</dt>
             <dd>{num(loaded.report.resolution_version)}</dd>
           </dl>
-          {/* The server's own disclosure text: data, shown as sent. */}
-          <p data-testid="residual-risk">{data(loaded.report.residual_risk_disclosure)}</p>
+          {/* The server's own disclosure text: data, shown as sent, in its own language (English;
+              WCAG 3.1.2), under a label in the page's language (FTF-0516-F2). */}
+          <p data-testid="residual-risk">
+            {tr("residualRiskLabel")}{" "}
+            <bdi lang="en" data-testid="residual-risk-text">
+              {loaded.report.residual_risk_disclosure}
+            </bdi>
+          </p>
+          {loaded.issues.length === 0 ? (
+            <EmptyState
+              title={tr("noIssuesTitle")}
+              why={tr("noIssuesWhy")}
+              action={
+                <Button busy={loading} disabled={submitting} onClick={() => void load()}>
+                  {tr("loadReport")}
+                </Button>
+              }
+            />
+          ) : null}
           <ul aria-label={tr("issues")}>
             {loaded.issues.map((entry) => (
-              <li key={entry.issue_id} data-testid={`issue-${entry.issue_id}`}>
+              <li key={entry.issue_id} data-testid={`issue-${entry.issue_id}`} tabIndex={-1}>
                 <span>
                   {fill(tr("issueLine"), {
                     severity: word(entry.severity),
@@ -928,14 +1014,9 @@ export function DatasetIssueResolutionUI({
             ))}
           </ul>
           {loaded.next !== null ? (
-            <button
-              style={TARGET}
-              type="button"
-              onClick={() => void loadMore()}
-              disabled={loading || submitting}
-            >
+            <Button busy={loading} disabled={submitting} onClick={() => void loadMore()}>
               {tr("loadMore")}
-            </button>
+            </Button>
           ) : null}
           {issue ? (
             <form
@@ -1010,9 +1091,9 @@ export function DatasetIssueResolutionUI({
                       ))}
                     </ul>
                   ) : null}
-                  <button style={TARGET} type="submit" disabled={!canSubmit}>
+                  <Button variant="primary" type="submit" busy={submitting} disabled={!canDecide}>
                     {submitting ? tr("submitting") : tr("recordDecision")}
-                  </button>
+                  </Button>
                 </div>
               )}
             </form>

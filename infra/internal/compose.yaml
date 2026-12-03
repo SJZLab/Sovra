@@ -40,8 +40,11 @@ services:
       - ./postgres/init-databases.sh:/docker-entrypoint-initdb.d/10-databases.sh:ro
       - postgres_data:/var/lib/postgresql/data
     networks: [data]
+    # Over TCP (FTF-R008-P1-F2, advisory R2-A1): the image's first-start init server listens on the
+    # Unix socket only, so a socket probe passed during init and temporal-schema raced it. Only
+    # the real server listens on TCP; pg_isready counts the pg_hba reject as "accepting".
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -126,6 +129,7 @@ services:
       - sovra_mlflow_admin_password
       - sovra_mlflow_factory_password
       - sovra_mlflow_flask_secret_key
+      - sovra_mlflow_kek_passphrase
     depends_on:
       postgres: {condition: service_healthy}
       mlflow-bucket: {condition: service_completed_successfully}
@@ -463,6 +467,7 @@ secrets:
   sovra_mlflow_admin_password: {environment: SOVRA_MLFLOW_ADMIN_PASSWORD}
   sovra_mlflow_factory_password: {environment: SOVRA_MLFLOW_FACTORY_PASSWORD}
   sovra_mlflow_flask_secret_key: {environment: SOVRA_MLFLOW_FLASK_SECRET_KEY}
+  sovra_mlflow_kek_passphrase: {environment: SOVRA_MLFLOW_KEK_PASSPHRASE}
   sovra_redis_argilla: {environment: SOVRA_REDIS_ARGILLA_PASSWORD}
   sovra_opensearch_admin: {environment: SOVRA_OPENSEARCH_ADMIN_PASSWORD}
   sovra_opensearch_argilla: {environment: SOVRA_OPENSEARCH_ARGILLA_PASSWORD}

@@ -934,7 +934,8 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     // region. It appears after the indicator's own one-second delay; a fixed 1.1 s sleep lost
     // that race on a loaded runner (2026-12-02), so wait for it instead of sampling once.
     await waitFor(() => expect(document.querySelector('[role="status"]')).toBeTruthy(), {
-      timeout: 5_000,
+      // #1255 review advisory: 2 s is ample over the indicator's 1 s delay.
+      timeout: 2_000,
     });
     pending.release({
       ok: true,
@@ -955,7 +956,8 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     // region. It appears after the indicator's own one-second delay; a fixed 1.1 s sleep lost
     // that race on a loaded runner (2026-12-02), so wait for it instead of sampling once.
     await waitFor(() => expect(document.querySelector('[role="status"]')).toBeTruthy(), {
-      timeout: 5_000,
+      // #1255 review advisory: 2 s is ample over the indicator's 1 s delay.
+      timeout: 2_000,
     });
     pending.release({
       ok: true,
