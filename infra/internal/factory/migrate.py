@@ -37,7 +37,7 @@ if not HOST:
     raise SystemExit("SOVRA_DB_HOST is set but empty")
 # Its port (SOVRA_DB_PORT): 5432 when unset; set but empty or not a number is refused.
 PORT = os.environ.get("SOVRA_DB_PORT", "5432")
-if not PORT.isdigit():
+if not PORT.isdigit() or not 1 <= int(PORT) <= 65535:
     raise SystemExit("SOVRA_DB_PORT must be a port number")
 
 

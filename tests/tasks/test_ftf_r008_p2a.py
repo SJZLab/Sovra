@@ -225,6 +225,8 @@ def c2_migrate() -> None:
             "HOST=pg.sovra.svc PORT=5432",
         ),
         ("set: the provided port", {"SOVRA_DB_PORT": "6432"}, "HOST=postgres PORT=6432"),
+        ("the lowest port", {"SOVRA_DB_PORT": "1"}, "HOST=postgres PORT=1"),
+        ("the highest port", {"SOVRA_DB_PORT": "65535"}, "HOST=postgres PORT=65535"),
     ):
         base = {k: v for k, v in os.environ.items() if k not in ("SOVRA_DB_HOST", "SOVRA_DB_PORT")}
         out = subprocess.run(
@@ -250,7 +252,12 @@ def c2_migrate() -> None:
         and "HOST=" not in out.stdout,
         (out.returncode, out.stderr[-300:]),
     )
-    for label, port in (("set but empty", ""), ("not a number", "64x2")):
+    for label, port in (
+        ("set but empty", ""),
+        ("not a number", "64x2"),
+        ("zero", "0"),
+        ("above 65535", "65536"),
+    ):
         out = subprocess.run(
             [sys.executable, "-c", code],
             env={**os.environ, "SOVRA_DB_HOST": "pg", "SOVRA_DB_PORT": port},

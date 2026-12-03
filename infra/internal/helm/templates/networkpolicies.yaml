@@ -16,6 +16,7 @@ Without the stand-ins, a store link's egress is an ipBlock of exactly provided.n
 the stand-ins are reached by pod label.
 */ -}}
 {{- $root := . }}
+{{- if not .Values.clusterDns.podLabels }}{{ fail "clusterDns.podLabels must name the cluster resolver's pods (an empty selector opens port 53 to every pod in that namespace)" }}{{ end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

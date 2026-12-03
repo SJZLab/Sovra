@@ -765,6 +765,11 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         "a prefix of 8 to 32 bits",
     ),
     (
+        "no DNS pod selector",
+        ["--set", "clusterDns.podLabels=null"],
+        "clusterDns.podLabels must name the cluster resolver's pods",
+    ),
+    (
         "the stand-ins in a production install",
         ["--set", "providedStandIn.enabled=true"],
         "providedStandIn.enabled is refused",
@@ -1288,6 +1293,27 @@ def run_static() -> int:
         hit = bool(check_production(faulty, inventory))
         print(f"ok   fault '{label}' -> RED (R12)" if hit else f"FAIL fault '{label}' not detected")
         missed += 0 if hit else 1
+    # With the stand-ins (the CI values), a store port other than theirs is refused.
+    for label, extra, refusal in (
+        (
+            "a database port other than the stand-in's",
+            ["--set", "provided.postgres.port=6432"],
+            "the store ports are the stand-ins' own",
+        ),
+        (
+            "an object-store port other than the stand-in's",
+            ["--set", "provided.objectStore.factory.port=443"],
+            "the store ports are the stand-ins' own",
+        ),
+    ):
+        rc, err = try_render(extra, VALUES)
+        refused = rc != 0 and refusal in err
+        print(
+            f"ok   R12 render refused: {label}"
+            if refused
+            else f"FAIL R12 render not refused as expected: {label} (rc={rc}) {err.strip()[-300:]}"
+        )
+        missed += 0 if refused else 1
     for label, extra, refusal in RENDER_REFUSALS:
         rc, err = try_render(extra, VALUES_PROVIDED)
         refused = rc != 0 and refusal in err
@@ -1306,7 +1332,7 @@ def run_static() -> int:
     if missed:
         print(f"FTF-R008-P2a static: {missed} fault(s) not detected")
         return 1
-    total = len(FAULTS) + len(INVENTORY_FAULTS) + len(PRODUCTION_FAULTS) + len(RENDER_REFUSALS) + 2
+    total = len(FAULTS) + len(INVENTORY_FAULTS) + len(PRODUCTION_FAULTS) + len(RENDER_REFUSALS) + 4
     print(f"ok   static: {total} faults RED")
     return 0
 
