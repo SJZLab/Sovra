@@ -252,9 +252,16 @@ FAIL_CLOSED = (
 # pinned here. Citing docs/certifications/gpu-owed.md excuses nothing and no negation is parsed: a new
 # or edited claim sentence is RED until a reviewed change adds it to this list.
 CLAIM_WORD = re.compile(r"\b(?:proven|tested|verified|validated|qualified|certified)\b", re.I)
+# A hardware word counts inside a code span too (`local_nvidia`, `nvidia.com/gpu`, `nvidia-smi`), so
+# its boundaries are alphanumeric only; the claim word is read with code spans removed, so a command
+# such as `terminate-verified` is not a claim. Invisible characters are removed before either match.
 HARDWARE_WORD = re.compile(
-    r"\b(?:hardware|nvidia|gpus?|a100|h100|l4|eks|gke|aks|aws|azure|gcp|cloud|clusters?)\b", re.I
+    r"(?<![a-z0-9])(?:hardware|nvidia|gpus?|a100|h100|l4|eks|gke|aks|aws|azure|gcp|cloud|clusters?"
+    r"|kubernetes|byoc|k8s)"
+    r"(?![a-z0-9])",
+    re.I,
 )
+INVISIBLE = re.compile(r"[\u200b-\u200d\u2060\u00ad]|&shy;", re.I)
 CLAIM_SENTENCES = (
     "Nothing on this page is proven on real NVIDIA hardware or a real cloud yet: what a real GPU must"
     " still show is listed in `docs/certifications/gpu-owed.md`.",
@@ -264,6 +271,10 @@ CLAIM_SENTENCES = (
     "The cluster has no GPU capacity for the job | `byoc-kubernetes submit` / `estimate` |"
     " `BLOCKED_EXTERNAL` (`gpu_capacity_unavailable`) | Another validated cluster or namespace, or"
     " wait; never a CPU fallback",
+    "Each pass claims never-beaten leases and re-drives the open local records of the organizations"
+    " it is configured with (TERMINATING or RECONCILIATION_REQUIRED, for example left by a pass or a"
+    " cleanup killed before CLEARED) through the same verified path, which releases a lease only once"
+    " this host's `nvidia-smi` shows its device free.",
 )
 
 
@@ -712,7 +723,12 @@ def _claims(prose: str) -> list[str]:
     found: list[str] = []
     for text in sentences(prose):
         words = SPAN.sub(" ", text)  # a command such as `terminate-verified` is not a claim
-        if CLAIM_WORD.search(words) and HARDWARE_WORD.search(words) and text not in CLAIM_SENTENCES:
+        bare = INVISIBLE.sub("", text)
+        if (
+            CLAIM_WORD.search(INVISIBLE.sub("", words))
+            and HARDWARE_WORD.search(bare)
+            and text not in CLAIM_SENTENCES
+        ):
             found.append(f"a hardware or cloud claim sentence that is not pinned: {text!r}")
         if AT_ONCE.search(words):
             found.append(f"a promise that something happens at once: {text!r}")
@@ -1618,6 +1634,22 @@ FAULTS: tuple[tuple[str, Any], ...] = (
             "The sweeper is proven (not merely owed) on real NVIDIA hardware"
             " (`docs/certifications/gpu-owed.md`)."
         ),
+    ),
+    (
+        "a claim whose hardware word is in a code span",
+        _append("Each paid start is verified on a node that offers `nvidia.com/gpu`."),
+    ),
+    (
+        "a claim naming the local NVIDIA provider in a code span",
+        _append("The cleanup path is tested against the `local_nvidia` provider."),
+    ),
+    (
+        "a claim naming the BYOC Kubernetes provider in a code span",
+        _append("The submit path is validated against the `byoc_kubernetes` provider."),
+    ),
+    (
+        "a claim word split by a zero-width space",
+        _append("The sweeper is pro\u200bven on real NVIDIA hardware."),
     ),
     (
         "a pinned claim sentence edited by a word",
