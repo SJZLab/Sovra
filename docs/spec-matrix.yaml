@@ -8805,12 +8805,20 @@ FTF-0515:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0515.py
 FTF-0516:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset issue resolution UI
-  evidence_hash: ''
+  evidence_hash: b46e6b3f5c256e7857d72e1a9e559cbbc20af52c
   implementation_state: IMPLEMENTED
   notes: >-
+    RECERTIFIED 2026-12-03 (Control plane; evidence b46e6b3f = merge of PR #1268, slice
+    FTF-0516-F2): the web certifier re-ran its reproduction on the real build at that commit, by
+    keyboard, in English and Arabic, with a delayed success, a sub-second success and a refusal
+    for each action: focus stays on the busy button and then moves to the new content, a
+    successful load is announced with its result at any speed, refusals focus the alert, and no
+    severity 3 or 4 finding remains on the issues screen (13 of 13 own faults RED on the shared
+    Button busy state, announcer and focus helper). Open at severity 2, follow-up in FTF-UX07:
+    a permission refusal reads as an unrecognised answer with no next step. History:
     DECERTIFIED 2026-12-03 (Law 2 and Law 15; earlier evidence 90698aa6): slice FTF-0516-F1
     (PR #1254, merge daf40cbb) changed this screen, and its review on the real build returned it
     with a severity 3 finding that predates the slice: Load quality report, Load more and Record
@@ -8853,7 +8861,7 @@ FTF-0516:
     CI job dataset-quality-ui-real-api-integration) running the component against
     build_dataset_quality_router on PostgreSQL 16 as sovra_app. Fault table:
     docs/certifications/submissions/2026-10-13T1420Z-FTF-0516-r5.md.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: DatasetIssueResolutionUI
   proving_test: apps/web/tests/ftf_0516.spec.ts, apps/web/tests/ftf_wire_pages.spec.ts
 FTF-0517:
