@@ -5,6 +5,7 @@ to the cluster resolver only. The front doors (API, web) take ingress from anywh
 TLS port; the organisation's ingress or load balancer sits in front.
 
 Links (the compact placement's networks, as pod-to-pod rules):
+  (each store link on that store's port: provided.postgres.port, provided.objectStore.factory.port)
   factory-api      -> postgres:5432, seaweedfs-factory:8333 (none today; declared for the API's routed calls)
   factory-api      -> identity provider (token, JWKS) and LiteLLM gateway: ipBlock of each one's
                       declared network, its port only (provided.identityProvider / modelGateway)
@@ -42,10 +43,10 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
+              kubernetes.io/metadata.name: {{ required "clusterDns.namespace" .Values.clusterDns.namespace }}
           podSelector:
             matchLabels:
-              k8s-app: kube-dns
+              {{- required "clusterDns.podLabels" .Values.clusterDns.podLabels | toYaml | nindent 14 }}
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
@@ -66,13 +67,15 @@ spec:
     - ports:
         - {protocol: TCP, port: {{ $door.port }}}
 {{- end }}
+{{- $pgPort := int $root.Values.provided.postgres.port }}
+{{- $s3Port := int $root.Values.provided.objectStore.factory.port }}
 {{- $links := list
-      (dict "from" "factory-api" "to" "postgres" "port" 5432)
-      (dict "from" "factory-api" "to" "seaweedfs-factory" "port" 8333)
-      (dict "from" "factory-migrate" "to" "postgres" "port" 5432)
-      (dict "from" "factory-buckets" "to" "seaweedfs-factory" "port" 8333)
-      (dict "from" "training-worker" "to" "postgres" "port" 5432)
-      (dict "from" "training-worker" "to" "seaweedfs-factory" "port" 8333) }}
+      (dict "from" "factory-api" "to" "postgres" "port" $pgPort)
+      (dict "from" "factory-api" "to" "seaweedfs-factory" "port" $s3Port)
+      (dict "from" "factory-migrate" "to" "postgres" "port" $pgPort)
+      (dict "from" "factory-buckets" "to" "seaweedfs-factory" "port" $s3Port)
+      (dict "from" "training-worker" "to" "postgres" "port" $pgPort)
+      (dict "from" "training-worker" "to" "seaweedfs-factory" "port" $s3Port) }}
 {{- range $l := $links }}
 ---
 apiVersion: networking.k8s.io/v1

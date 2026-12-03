@@ -59,6 +59,10 @@
           "items": {"type": "string", "pattern": "^(SOVRA_[A-Z0-9_]+|[a-z][A-Za-z0-9]*(\\.[a-z][A-Za-z0-9]*)+)$"},
           "description": "For a provided dependency: the settings (or, for the chart, the values) through which the deployment names it. A provided dependency that nothing declares would be a hidden external control plane."
         },
+        "provided_by": {
+          "enum": ["cluster"],
+          "description": "INTERNAL_PRODUCTION: a provided dependency the Kubernetes cluster itself supplies to every pod with no setting (the nodes' clock, the collection of the pods' stdout); used instead of declared_by, and only for time and observability."
+        },
         "placement": {"enum": ["shared", "isolated", "not_applicable"]},
         "compose_services": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
         "image": {"type": "string", "pattern": "^([a-z0-9./_-]+@sha256:[0-9a-f]{64}|build:infra/internal/[a-z0-9_/-]+)$"},
@@ -148,7 +152,7 @@
       },
       "allOf": [
         {"if": {"properties": {"provision": {"const": "deferred"}}}, "then": {"required": ["deferred_to"]}},
-        {"if": {"properties": {"provision": {"const": "provided"}}}, "then": {"required": ["declared_by"]}},
+        {"if": {"properties": {"provision": {"const": "provided"}}}, "then": {"anyOf": [{"required": ["declared_by"]}, {"required": ["provided_by"]}]}},
         {"if": {"properties": {"provision": {"const": "deployed"}}}, "then": {"required": ["image"], "anyOf": [{"required": ["compose_services"]}, {"required": ["workloads"]}]}}
       ]
     }

@@ -127,15 +127,25 @@ CI_PROVIDED_LINKS = {
     ("factory-api", "cidr:10.244.0.0/16", 4000),
 }
 # R12: the production shape renders no stand-in, so every link is an ipBlock of a declared network.
+# Derived from that values file (its store ports are deliberately not the defaults).
+_P = yaml.safe_load(VALUES_PROVIDED.read_text(encoding="utf-8"))["provided"]
+PROVIDED_PG_PORT = int(_P["postgres"]["port"])
+PROVIDED_S3_PORT = int(_P["objectStore"]["factory"]["port"])
 PROVIDED_LINKS = {
-    ("factory-api", "cidr:10.20.0.0/16", 5432),
-    ("factory-api", "cidr:10.20.0.0/16", 8333),
-    ("factory-migrate", "cidr:10.20.0.0/16", 5432),
-    ("factory-buckets", "cidr:10.20.0.0/16", 8333),
-    ("training-worker", "cidr:10.20.0.0/16", 5432),
-    ("training-worker", "cidr:10.20.0.0/16", 8333),
-    ("factory-api", "cidr:10.30.1.0/24", 443),
-    ("factory-api", "cidr:10.30.2.0/24", 4000),
+    *(
+        (src, "cidr:" + _P["network"], PROVIDED_PG_PORT)
+        for src in ("factory-api", "factory-migrate", "training-worker")
+    ),
+    *(
+        (src, "cidr:" + _P["network"], PROVIDED_S3_PORT)
+        for src in ("factory-api", "factory-buckets", "training-worker")
+    ),
+    (
+        "factory-api",
+        "cidr:" + _P["identityProvider"]["network"],
+        int(_P["identityProvider"]["port"]),
+    ),
+    ("factory-api", "cidr:" + _P["modelGateway"]["network"], int(_P["modelGateway"]["port"])),
 }
 # Section 79.1 / 79.2: every supporting kind the inventory must list (as provided, deployed or
 # deferred): a seven-container inventory is incomplete.
@@ -678,6 +688,12 @@ def check_inventory(docs: Docs, inv: dict[str, Any]) -> list[str]:
         if e["provision"] != "provided":
             continue
         declared = e.get("declared_by") or []
+        if e.get("provided_by") == "cluster":
+            # The cluster supplies it to every pod with no setting: only the nodes' clock and the
+            # collection of stdout may be that; anything else must be named by a value.
+            if e["kind"] not in ("time", "observability") or declared:
+                errors.append(f"R11: {e['id']} cannot be provided by the cluster without a value")
+            continue
         if not declared:
             errors.append(f"R11: {e['id']} is provided but nothing in the chart declares it")
         for path in declared:
@@ -699,6 +715,16 @@ def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
         if labels.get("sovra.dev/provision") == "provided-stand-in":
             errors.append(f"R12: {d['metadata']['name']} is a stand-in in the production render")
     inner = check_network_policies(docs, PROVIDED_LINKS) + check_boundary(docs)
+    # Every Factory process that reaches the stores is given their configured ports.
+    for name, tmpl in workloads(docs):
+        e = env_of(tmpl["spec"]["containers"][0])
+        if "SOVRA_DB_HOST" in e and e.get("SOVRA_DB_PORT") != str(PROVIDED_PG_PORT):
+            errors.append(f"R12: {name} is not given the database port")
+        if "SOVRA_STORAGE_S3_HOST" in e and e.get("SOVRA_STORAGE_S3_PORT") != str(PROVIDED_S3_PORT):
+            errors.append(f"R12: {name} is not given the object store port")
+        url = e.get("SOVRA_DATABASE_URL", "")
+        if url and f":{PROVIDED_PG_PORT}/" not in url:
+            errors.append(f"R12: {name}'s database URL is not on the database port")
     inner += check_inventory(docs, inv)
     errors.extend("R12: " + e for e in inner)
     return errors
@@ -732,6 +758,11 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         "a plaintext gateway",
         ["--set", "provided.modelGateway.scheme=http"],
         "provided.modelGateway.scheme must be https",
+    ),
+    (
+        "a store network that is not a CIDR",
+        ["--set", "provided.network=999.1.1.1/99"],
+        "a prefix of 8 to 32 bits",
     ),
     (
         "the stand-ins in a production install",
@@ -1110,7 +1141,17 @@ def _store_by_label(docs: Docs) -> None:
     ]
 
 
+def _store_port_default(docs: Docs) -> None:
+    p = _first(docs, "NetworkPolicy", "factory-buckets-to-seaweedfs-factory")
+    p["spec"]["egress"][0]["ports"][0]["port"] = 8333
+
+
 PRODUCTION_FAULTS: list[tuple[str, Callable[[Docs], None]]] = [
+    ("a store link on the default port, not the configured one", _store_port_default),
+    (
+        "the migrate job not given the database port",
+        lambda d: _set_env(d, "Job", "factory-migrate", "SOVRA_DB_PORT", "5432"),
+    ),
     ("the identity-provider link widened to 10.0.0.0/8", _widen_idp),
     ("a store reached by pod label (a stand-in) in production", _store_by_label),
     (
@@ -1156,7 +1197,11 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
     ),
     (
         "a provided dependency nothing declares",
-        lambda i: _entry(i, "time-source").update(declared_by=[]),
+        lambda i: _entry(i, "cluster-dns").update(declared_by=[]),
+    ),
+    (
+        "a provided store passed off as supplied by the cluster",
+        lambda i: _entry(i, "postgres").update(provided_by="cluster", declared_by=[]),
     ),
     (
         "the stand-in's store marked deployed",

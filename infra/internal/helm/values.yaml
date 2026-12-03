@@ -134,6 +134,10 @@ tls:
 
 # The cluster domain used in certificate names.
 clusterDomain: cluster.local
+# The cluster's DNS resolver: the only DNS egress the NetworkPolicies allow (port 53).
+clusterDns:
+  namespace: kube-system
+  podLabels: {k8s-app: kube-dns}
 # The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
 # `preview` and `browser` endpoints (the API itself) are declared on it. Required.
 clusterServiceNetwork: ""

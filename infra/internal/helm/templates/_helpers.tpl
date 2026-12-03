@@ -58,6 +58,8 @@ capabilities:
   value: /etc/sovra/provided-ca/ca.crt
 - name: SOVRA_DB_HOST
   value: {{ .Values.provided.postgres.host | quote }}
+- name: SOVRA_DB_PORT
+  value: {{ .Values.provided.postgres.port | int | toString | quote }}
 {{- end -}}
 
 {{/* Object store settings for the Factory's S3 clients: HTTPS verified against the provided CA. */}}
@@ -124,8 +126,9 @@ the whole address space.
 */ -}}
 {{- define "sovra.network" -}}
 {{- $c := required (printf "%s is required (the network the private boundary admits)" .what) .cidr -}}
-{{- if or (not (regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$" $c)) (hasSuffix "/0" $c) -}}
-{{- fail (printf "%s must be an IPv4 CIDR narrower than /0" .what) -}}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" -}}
+{{- if not (regexMatch (printf "^%s(\\.%s){3}/(8|9|[12][0-9]|3[0-2])$" $octet $octet) $c) -}}
+{{- fail (printf "%s must be an IPv4 CIDR narrower than /0 (a prefix of 8 to 32 bits)" .what) -}}
 {{- end -}}
 {{- $c -}}
 {{- end -}}
@@ -137,5 +140,8 @@ refuses them.
 {{- define "sovra.standInGuard" -}}
 {{- if and .Values.providedStandIn.enabled (eq .Values.settings.environment "production") -}}
 {{- fail "providedStandIn.enabled is refused when settings.environment is production (the stand-ins make no replication claim)" -}}
+{{- end -}}
+{{- if and .Values.providedStandIn.enabled (or (ne (int .Values.provided.postgres.port) 5432) (ne (int .Values.provided.objectStore.factory.port) 8333)) -}}
+{{- fail "with providedStandIn.enabled the store ports are the stand-ins' own (postgres 5432, object store 8333)" -}}
 {{- end -}}
 {{- end -}}

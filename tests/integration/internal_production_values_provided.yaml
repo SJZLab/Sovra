@@ -5,11 +5,14 @@
 # here describes a real installation.
 clusterServiceNetwork: 10.96.0.0/12
 provided:
+  # Non-default ports on purpose: every link, setting and boundary entry must follow them.
   postgres:
     host: db.sovra.invalid
+    port: 6432
   objectStore:
     factory:
       host: s3.sovra.invalid
+      port: 443
   network: 10.20.0.0/16
   caSecret: sovra-provided-ca
   identityProvider:

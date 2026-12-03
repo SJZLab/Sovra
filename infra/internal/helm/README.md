@@ -39,6 +39,10 @@ NetworkPolicies allow exactly those links:
 | `provided.modelGateway` (`host`, `port`, `network`) | `gateway` | the API only, an ipBlock of its network on its port |
 | `clusterServiceNetwork` | `preview`, `browser` (the API itself) | none |
 
+`provided.network` must be the network the stores' addresses are actually in: an egress ipBlock
+matches the address a pod connects to after any Service translation, so a store fronted by an
+in-cluster ClusterIP Service needs its endpoints' network, not the Service network.
+
 The chart refuses to render when a network is missing or `/0`, when `settings.oidc.tokenEndpoint`,
 `settings.oidc.jwksUri` or `settings.litellm.gatewayUrl` is not exactly `https://<host>:<port>/...`
 of its declared endpoint (port written out, no user info), when the gateway is not https, or when

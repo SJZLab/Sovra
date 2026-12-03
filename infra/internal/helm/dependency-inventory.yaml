@@ -231,7 +231,7 @@ entries:
     kind: dns
     owner: platform
     provision: provided
-    declared_by: [boundary.cluster]
+    declared_by: [clusterDns.namespace, clusterDns.podLabels]
     placement: shared
     auth: {method: organization_managed}
     backup: organisation
@@ -243,7 +243,7 @@ entries:
     kind: time
     owner: platform
     provision: provided
-    declared_by: [boundary.cluster]
+    provided_by: cluster
     placement: shared
     auth: {method: organization_managed}
     backup: organisation
@@ -253,7 +253,7 @@ entries:
     kind: observability
     owner: platform
     provision: provided
-    declared_by: [boundary.cluster]
+    provided_by: cluster
     placement: shared
     auth: {method: organization_managed}
     backup: organisation

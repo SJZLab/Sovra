@@ -9,3 +9,6 @@ description: Sovra Model Factory, INTERNAL_PRODUCTION placement
 type: application
 version: 0.1.0
 appVersion: "r1"
+# The front doors' spread constraint needs matchLabelKeys and nodeTaintsPolicy (on by default from
+# 1.27); an older API server drops them silently and a rollout can hang.
+kubeVersion: ">=1.27.0-0"

@@ -98,14 +98,17 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
 - **Production placement (FTF-R008-P2a).** `infra/internal/helm/` runs the same API and web front
   doors with TLS at the pod (the API on 8443, the web's https server on 3443), two replicas each:
   - the API, the migration and bucket jobs and the training worker reach the provided PostgreSQL
-    (verify-full) and object store (HTTPS) only; a default-deny NetworkPolicy admits exactly those
-    links and DNS;
+    (verify-full) and object store (HTTPS); the API also reaches the organisation's identity
+    provider (F02) and LiteLLM gateway, each on its own declared network and port; a default-deny
+    NetworkPolicy admits exactly those links and DNS;
   - the API and the training worker run with `SOVRA_PRIVATE_BOUNDARY` naming the chart's rendered
-    manifest, which declares only those stores (and the API itself) on their surfaces;
+    manifest, which declares those stores, the identity provider (`identity`), the gateway
+    (`gateway`) and the API itself on their surfaces;
   - `tests/integration/test_internal_production.py` computes this map's strict-privacy verdict
     for that manifest with the same function as this page (`strict_privacy_blockers`). It is
     blocked at least by `map_not_for_this_manifest`, because this map is bound to the committed
-    manifest, and by the routes the placement still sends outside (identity provider, gateway).
+    manifest, and by the chart's identity and gateway endpoints this map does not document; no
+    strict-privacy claim is made for the chart.
 - **Customer deployments.** A customer deployment ships its own manifest. This map is bound to the
   committed manifest's digest, so a different manifest makes the strict-privacy statement blocked
   (`map_not_for_this_manifest`) until the map is rewritten for it.

@@ -7,8 +7,10 @@ that is set but empty, never falling back to a default.
 C1 infra/internal/factory/buckets.py: unset parts give the compact endpoint
    (http://seaweedfs-factory:8333); the chart's https endpoint is used as given; a part set but
    empty, a scheme other than http/https (in any case) and a non-numeric port are each refused.
-C2 infra/internal/factory/migrate.py: SOVRA_DB_HOST unset keeps `postgres`; set to a host it is
-   used; set but empty the job stops before any connection.
+C2 infra/internal/factory/migrate.py: SOVRA_DB_HOST / SOVRA_DB_PORT unset keep `postgres` / 5432;
+   set, they are used; a host set but empty, or a port set but empty or not a number, stops the
+   job before any connection.
+C4 migrate.main with alembic and the connection faked: both use the configured host and port.
 C3 buckets.main with a fake S3 client and clock: only a missing bucket is created (names compared
    exactly); a not-ready store is retried; a final refusal stops at once; the wait is bounded, to
    the second.
@@ -213,13 +215,18 @@ def c2_migrate() -> None:
         f"spec = importlib.util.spec_from_file_location('m', {str(FACTORY / 'migrate.py')!r})\n"
         "m = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(m)\n"
-        "print('HOST=' + m.HOST)\n"
+        "print('HOST=' + m.HOST + ' PORT=' + m.PORT)\n"
     )
     for label, env, want in (
-        ("unset keeps the compact host", {}, "HOST=postgres"),
-        ("set: the provided host", {"SOVRA_DB_HOST": "pg.sovra.svc"}, "HOST=pg.sovra.svc"),
+        ("unset keeps the compact host and port", {}, "HOST=postgres PORT=5432"),
+        (
+            "set: the provided host",
+            {"SOVRA_DB_HOST": "pg.sovra.svc"},
+            "HOST=pg.sovra.svc PORT=5432",
+        ),
+        ("set: the provided port", {"SOVRA_DB_PORT": "6432"}, "HOST=postgres PORT=6432"),
     ):
-        base = {k: v for k, v in os.environ.items() if k != "SOVRA_DB_HOST"}
+        base = {k: v for k, v in os.environ.items() if k not in ("SOVRA_DB_HOST", "SOVRA_DB_PORT")}
         out = subprocess.run(
             [sys.executable, "-c", code],
             env={**base, **env},
@@ -243,6 +250,83 @@ def c2_migrate() -> None:
         and "HOST=" not in out.stdout,
         (out.returncode, out.stderr[-300:]),
     )
+    for label, port in (("set but empty", ""), ("not a number", "64x2")):
+        out = subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, "SOVRA_DB_HOST": "pg", "SOVRA_DB_PORT": port},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        check(
+            "C2",
+            f"a database port {label} stops the job before any connection",
+            out.returncode != 0
+            and "SOVRA_DB_PORT must be a port number" in out.stderr
+            and "HOST=" not in out.stdout,
+            (out.returncode, out.stderr[-300:]),
+        )
+
+
+def c4_migrate_main() -> None:
+    """migrate.main with alembic and the database faked: both reach the configured host:port."""
+    old = {k: os.environ.get(k) for k in ("SOVRA_DB_HOST", "SOVRA_DB_PORT")}
+    os.environ.update(SOVRA_DB_HOST="db.sovra.invalid", SOVRA_DB_PORT="6432")
+    try:
+        migrate: Any = load("migrate")
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    seen: dict[str, Any] = {"statements": 0}
+
+    def fake_run(args: list[str], **kw: Any) -> Any:
+        seen["url"] = kw["env"]["SOVRA_DATABASE_URL"]
+        return type("Done", (), {"returncode": 0})()
+
+    class Conn:
+        def __enter__(self) -> Conn:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def execute(self, statement: object) -> None:
+            seen["statements"] += 1
+
+    def fake_connect(**kw: Any) -> Conn:
+        seen["connect"] = kw
+        return Conn()
+
+    migrate.subprocess = type("S", (), {"run": staticmethod(fake_run)})
+    migrate.psycopg = type("P", (), {"connect": staticmethod(fake_connect)})
+    migrate._secret = lambda name: "not-a-real-password"
+    rc = migrate.main()
+    connect = seen.get("connect") or {}
+    check(
+        "C4",
+        "alembic and the role grants both reach the configured host and port",
+        rc == 0
+        and seen.get("url") == "postgresql+psycopg://factory_migrate@db.sovra.invalid:6432/factory"
+        and connect.get("host") == "db.sovra.invalid"
+        and connect.get("port") == 6432
+        and seen["statements"] == 3,
+        seen,
+    )
+    seen.clear()
+    seen["statements"] = 0
+    migrate.subprocess = type(
+        "S", (), {"run": staticmethod(lambda args, **kw: type("Done", (), {"returncode": 1})())}
+    )
+    rc = migrate.main()
+    check(
+        "C4",
+        "a failed alembic upgrade stops the job (exit 1, no role grant)",
+        rc == 1 and "connect" not in seen and seen["statements"] == 0,
+        (rc, seen),
+    )
 
 
 def main() -> int:
@@ -250,6 +334,7 @@ def main() -> int:
     c1_buckets()
     c2_migrate()
     c3_buckets_main()
+    c4_migrate_main()
     if FAILURES:
         print(f"\nFTF-R008-P2a jobs: {len(FAILURES)} FAILED")
         return 1
