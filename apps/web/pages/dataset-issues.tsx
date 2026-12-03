@@ -10,11 +10,9 @@ export default function DatasetIssuesPage(): ReactElement {
   return (
     <JourneyPage
       journey={journey}
-      // FTF-H029-P0: DatasetIssueResolutionUI (FTF-0516) has no `locale` prop yet; the journey is
-      // declared English-only (journeys.ts `locales`), so the shell keeps it en/ltr. Pinned by
-      // ftf_wire_pages.spec.ts.
-      render={(v, apiBaseUrl) => (
+      render={(v, apiBaseUrl, locale) => (
         <DatasetIssueResolutionUI
+          locale={locale}
           apiBaseUrl={apiBaseUrl}
           organizationId={v("organizationId")}
           projectId={v("projectId")}

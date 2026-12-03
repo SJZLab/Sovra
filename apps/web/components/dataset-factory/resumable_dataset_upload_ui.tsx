@@ -74,10 +74,11 @@
  * FTF-H029.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button, Dialog } from "../ui";
-import { dirFor, type Locale, phrase } from "../ui/phrases";
+import { dirFor, type Locale, phrase, resolveLocale } from "../ui/phrases";
+import { ERRORS_0501, M0501, purposeLabel0501, type M0501Key } from "./strings_0501";
 
 // Redeclared from the server's own closed vocabularies (no shared TS/Python
 // contract package for domain enums exists yet -- see this file's docstring).
@@ -581,33 +582,10 @@ function chunk<T>(items: T[], size: number): T[][] {
 // Typed HTTP failures (UI CHECKLIST e, Law 17)
 // ---------------------------------------------------------------------------
 
-const ERROR_MESSAGES: Record<string, string> = {
-  upload_session_not_open: "This upload session is no longer open.",
-  upload_incomplete: "Not every part has been uploaded yet.",
-  dataset_version_conflict:
-    "A dataset with this name and version already exists; choose another name. The upload is kept.",
-  upload_expired: "This upload session expired before it was finalized.",
-  size_mismatch: "The uploaded bytes do not match the declared size; nothing was created.",
-  sha256_mismatch: "The uploaded bytes do not match the declared SHA-256; nothing was created.",
-  content_type_mismatch:
-    "The uploaded content does not match the declared type; nothing was created.",
-  part_size_mismatch: "One or more uploaded parts have the wrong size; nothing was created.",
-  unsafe_archive: "The uploaded spreadsheet archive was refused as unsafe; nothing was created.",
-  unexpected_part: "An unexpected part was found in storage; nothing was created.",
-  unsupported_content_type: "The declared content type is not supported; nothing was created.",
-  source_revoked:
-    "The dataset source connection no longer grants this purpose; nothing was created.",
-  verification_mismatch: "Verification failed; nothing was created.",
-  storage_unavailable: "Storage is temporarily unavailable; this upload can be retried.",
-  storage_not_configured: "Storage is not configured; this upload can be retried once it is.",
-  invalid_body: "The request was rejected as malformed.",
-  invalid_part_numbers: "The requested part numbers were rejected.",
-  not_found: "The upload session was not found.",
-  purpose_forbidden: "Your role may not upload for this purpose.",
-  purpose_not_granted: "The dataset source connection does not grant this purpose.",
-  not_an_upload_source: "The dataset source connection is not an upload source.",
-  unsupported_media_type: "The declared content type is not supported.",
-};
+// The certified English text of each typed code (strings_0501.ts holds both languages).
+const ERROR_MESSAGES: Record<string, string> = Object.fromEntries(
+  Object.entries(ERRORS_0501).map(([code, m]) => [code, m.en]),
+);
 
 // Codes after which the server has closed (or never had) the session: the
 // draft no longer points at anything resumable.
@@ -637,6 +615,62 @@ type FailureKind =
 interface Failure {
   kind: FailureKind;
   message: string;
+  /** FTF-0501-F1: the same message in both languages (`message` is its English, as certified). */
+  text: Txt;
+}
+
+/** FTF-0501-F1: a message in both languages. English is a plain string, exactly as certified;
+ * Arabic may hold nodes (server data isolated in <bdi>). */
+export type Txt = { en: string; ar: ReactNode };
+
+const arNumber = (n: number): string => new Intl.NumberFormat("ar").format(n);
+
+/** `{name}` placeholders: English gets the plain values; Arabic numbers in Arabic formatting and
+ * strings (server data) in <bdi>. */
+function txt(key: M0501Key, vars: Record<string, string | number> = {}): Txt {
+  const en = M0501[key].en.replace(/\{(\w+)\}/g, (whole, name: string) =>
+    Object.hasOwn(vars, name) ? String(vars[name]) : whole,
+  );
+  const parts: ReactNode[] = [];
+  M0501[key].ar.split(/(\{\w+\})/).forEach((piece, i) => {
+    const m = /^\{(\w+)\}$/.exec(piece);
+    if (m && Object.hasOwn(vars, m[1]!)) {
+      const v = vars[m[1]!]!;
+      parts.push(typeof v === "number" ? arNumber(v) : <bdi key={i}>{v}</bdi>);
+    } else if (piece) parts.push(piece);
+  });
+  return { en, ar: <>{parts}</> };
+}
+
+function codeText(detail: string): Txt | null {
+  const m = Object.hasOwn(ERRORS_0501, detail) ? ERRORS_0501[detail] : undefined;
+  return m ? { en: m.en, ar: m.ar } : null;
+}
+
+/** An unrecognised server code under Arabic: the localized "unexpected answer", the code once, as
+ * data. (English keeps the certified wording, which never named the code.) */
+function unexpected(code: string): ReactNode {
+  return (
+    <>
+      {M0501.unexpectedAnswer.ar} (<bdi>{code}</bdi>)
+    </>
+  );
+}
+
+function describeText(status: number, detail: string | null): Txt {
+  const known = detail === null ? null : codeText(detail);
+  if (known) return known;
+  const base = txt("requestFailed", { status });
+  return detail === null
+    ? base
+    : {
+        en: base.en,
+        ar: (
+          <>
+            {base.ar} {unexpected(detail)}
+          </>
+        ),
+      };
 }
 
 async function readDetail(response: Response): Promise<string | null> {
@@ -660,33 +694,46 @@ function describeFailure(status: number, detail: string | null): string {
  * known code on an unexpected status -- is retryable and keeps all state. */
 export function classifyFailure(status: number, detail: string | null): Failure {
   const message = describeFailure(status, detail);
-  if (detail === null) return { kind: "retryable", message };
-  if (status === 410 && detail === "upload_expired") return { kind: "expired", message };
+  const text = describeText(status, detail);
+  if (detail === null) return { kind: "retryable", message, text };
+  if (status === 410 && detail === "upload_expired") return { kind: "expired", message, text };
   if (status === 503 && (detail === "storage_unavailable" || detail === "storage_not_configured")) {
-    return { kind: "storage_unavailable", message };
+    return { kind: "storage_unavailable", message, text };
   }
-  if (status === 409 && detail === "upload_incomplete") return { kind: "incomplete", message };
-  if (status === 409 && detail === "dataset_version_conflict") return { kind: "conflict", message };
-  if (status === 409 && detail === "upload_session_not_open") return { kind: "closed", message };
-  if (status === 404 && detail === "not_found") return { kind: "closed", message };
-  if (status === 422 && CLOSED_CODES.has(detail)) return { kind: "closed", message };
+  if (status === 409 && detail === "upload_incomplete")
+    return { kind: "incomplete", message, text };
+  if (status === 409 && detail === "dataset_version_conflict")
+    return { kind: "conflict", message, text };
+  if (status === 409 && detail === "upload_session_not_open")
+    return { kind: "closed", message, text };
+  if (status === 404 && detail === "not_found") return { kind: "closed", message, text };
+  if (status === 422 && CLOSED_CODES.has(detail)) return { kind: "closed", message, text };
   if (
     (status === 400 && (detail === "invalid_body" || detail === "invalid_part_numbers")) ||
     (status === 403 && (detail === "purpose_forbidden" || detail === "purpose_not_granted")) ||
     (status === 409 && detail === "not_an_upload_source")
   ) {
-    return { kind: "refused", message };
+    return { kind: "refused", message, text };
   }
-  return { kind: "retryable", message };
+  return { kind: "retryable", message, text };
 }
 
-function networkErrorMessage(caught: unknown): string {
+function networkErrorMessage(caught: unknown, write: boolean): Txt {
   const reason = caught instanceof Error && caught.message ? caught.message : "unknown error";
-  return `network error: ${reason}`;
+  // English: the certified text. Arabic: what kind of failure it was, in Arabic -- never the
+  // browser's or the JSON parser's English; an unreadable reply to a WRITE never says nothing
+  // changed (the request may have been recorded).
+  const ar: ReactNode =
+    caught instanceof SyntaxError
+      ? M0501[write ? "unreadableWrite" : "unreadableRead"].ar
+      : M0501.networkError.ar.replace(
+          "{reason}",
+          caught instanceof TypeError ? M0501.unreachable.ar : M0501.unknownError.ar,
+        );
+  return { en: `network error: ${reason}`, ar };
 }
 
-const MALFORMED_MESSAGE =
-  "The server's reply could not be verified against what was requested, so it was not used.";
+const MALFORMED_MESSAGE: Txt = { en: M0501.malformed.en, ar: M0501.malformed.ar };
 
 type Phase =
   | "idle"
@@ -752,7 +799,12 @@ function UploadInner({
   const [file, setFile] = useState<File | null>(null);
   const [session, setSession] = useState<UploadSession | null>(null);
   const [uploadedParts, setUploadedParts] = useState<number[]>([]);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<Txt | null>(null);
+  // FTF-0501-F1: English renders exactly the certified strings; Arabic the translations.
+  const lang = resolveLocale(locale);
+  const say = (t: Txt): ReactNode => (lang === "ar" ? t.ar : t.en);
+  const t = (key: M0501Key, vars?: Record<string, string | number>): ReactNode =>
+    say(txt(key, vars));
   const [dataset, setDataset] = useState<UploadedDataset | null>(null);
   const [datasetName, setDatasetName] = useState("");
 
@@ -823,7 +875,7 @@ function UploadInner({
   /** A failed read or upload step on an existing session. Retryable failures
    * keep the draft and offer Resume; terminal ones clear it. */
   function applyUploadFailure(failure: Failure) {
-    setErrorMessage(failure.message);
+    setErrorMessage(failure.text);
     if (failure.kind === "expired") {
       clearDraft(storageKey);
       setPhase("expired");
@@ -908,7 +960,9 @@ function UploadInner({
           const putResponse = await fetch(grant.url, { method: "PUT", body: slice });
           if (!aliveRef.current) return;
           if (!putResponse.ok) {
-            setErrorMessage(`part ${grant.part_number} upload failed (${putResponse.status})`);
+            setErrorMessage(
+              txt("partFailed", { part: grant.part_number, status: putResponse.status }),
+            );
             setPhase("interrupted");
             return;
           }
@@ -918,7 +972,7 @@ function UploadInner({
         }
       }
       if (uploaded.size !== activeSession.part_count) {
-        setErrorMessage("not every part was uploaded");
+        setErrorMessage(txt("notEveryPart"));
         setPhase("interrupted");
         return;
       }
@@ -927,14 +981,14 @@ function UploadInner({
       // A thrown fetch is a dropped connection, not a rejection: the
       // session and its draft both stay in place so Resume can continue.
       if (!aliveRef.current) return;
-      setErrorMessage(networkErrorMessage(caught));
+      setErrorMessage(networkErrorMessage(caught, true));
       setPhase("interrupted");
     }
   }
 
   async function startUpload() {
     if (!file) {
-      setErrorMessage("choose a file first");
+      setErrorMessage(txt("chooseFile"));
       return;
     }
     setPhase("creating");
@@ -959,7 +1013,7 @@ function UploadInner({
       if (!response.ok) {
         const detail = await readDetail(response);
         if (!aliveRef.current) return;
-        setErrorMessage(classifyFailure(response.status, detail).message);
+        setErrorMessage(classifyFailure(response.status, detail).text);
         setPhase("idle");
         return;
       }
@@ -998,7 +1052,7 @@ function UploadInner({
       await uploadMissingParts(created, file);
     } catch (caught) {
       if (!aliveRef.current) return;
-      setErrorMessage(networkErrorMessage(caught));
+      setErrorMessage(networkErrorMessage(caught, true));
       setPhase("idle");
     }
   }
@@ -1019,7 +1073,7 @@ function UploadInner({
       const detail = await readDetail(response);
       if (!aliveRef.current) return;
       const failure = classifyFailure(response.status, detail);
-      setErrorMessage(failure.message);
+      setErrorMessage(failure.text);
       if (failure.kind === "closed") {
         clearDraft(storageKey);
         setPhase("rejected");
@@ -1058,7 +1112,7 @@ function UploadInner({
     }
     if (current.status === "expired") {
       clearDraft(storageKey);
-      setErrorMessage(ERROR_MESSAGES.upload_expired ?? null);
+      setErrorMessage(codeText("upload_expired"));
       setPhase("expired");
       return;
     }
@@ -1066,7 +1120,17 @@ function UploadInner({
       clearDraft(storageKey);
       const reason = current.rejection_reason;
       setErrorMessage(
-        reason !== null ? (ERROR_MESSAGES[reason] ?? `rejected: ${reason}`) : "rejected",
+        reason === null
+          ? txt("rejected")
+          : (codeText(reason) ?? {
+              en: `rejected: ${reason}`,
+              // The upload was rejected for a reason this screen does not know: say both.
+              ar: (
+                <>
+                  {M0501.rejected.ar}: {unexpected(reason)}
+                </>
+              ),
+            }),
       );
       setPhase("rejected");
       return;
@@ -1092,17 +1156,14 @@ function UploadInner({
         recomputed !== resumableDraft.declaredSha256 ||
         pickedFile.size !== resumableDraft.declaredSizeBytes
       ) {
-        setErrorMessage(
-          "the selected file does not match the upload in progress; choose the original file, " +
-            "or abandon this draft to start a new upload",
-        );
+        setErrorMessage(txt("fileMismatch"));
         setPhase("resumable");
         return;
       }
       await loadSessionFromDraft(resumableDraft, pickedFile, "resumable");
     } catch (caught) {
       if (!aliveRef.current) return;
-      setErrorMessage(networkErrorMessage(caught));
+      setErrorMessage(networkErrorMessage(caught, false));
       setPhase("resumable");
     }
   }
@@ -1128,7 +1189,7 @@ function UploadInner({
       );
     } catch (caught) {
       if (!aliveRef.current) return;
-      setErrorMessage(networkErrorMessage(caught));
+      setErrorMessage(networkErrorMessage(caught, false));
       setPhase(phase);
     }
   }
@@ -1188,7 +1249,7 @@ function UploadInner({
       const detail = await readDetail(response);
       if (!aliveRef.current) return;
       const failure = classifyFailure(response.status, detail);
-      setErrorMessage(failure.message);
+      setErrorMessage(failure.text);
       switch (failure.kind) {
         case "incomplete":
           setPhase("incomplete"); // session stays open and resumable; draft is kept.
@@ -1214,7 +1275,7 @@ function UploadInner({
       }
     } catch (caught) {
       if (!aliveRef.current) return;
-      setErrorMessage(networkErrorMessage(caught));
+      setErrorMessage(networkErrorMessage(caught, true));
       setPhase("finalize_retry");
     }
   }
@@ -1227,8 +1288,11 @@ function UploadInner({
   return (
     <div
       data-testid="resumable-dataset-upload-ui"
-      aria-label="Resumable dataset upload"
+      aria-label={M0501.region[lang]}
+      lang={lang}
       dir={dirFor(locale)}
+      // FTF-0501-F1: long unbroken names and codes wrap instead of widening the page (WCAG 1.4.10).
+      style={{ overflowWrap: "anywhere", minInlineSize: 0, maxInlineSize: "100%" }}
     >
       {phase === "resumable" && resumableDraft && (
         <section data-testid="upload-resume-banner">
@@ -1238,17 +1302,20 @@ function UploadInner({
           </p>
           {errorMessage && (
             <p role="alert" data-testid="upload-resume-error">
-              {errorMessage}
+              {errorMessage && say(errorMessage)}
             </p>
           )}
-          <input
-            type="file"
-            data-testid="upload-resume-file-input"
-            onChange={(event) => {
-              const picked = event.target.files?.[0];
-              if (picked) void exclusive(() => resumeFromDraft(picked));
-            }}
-          />
+          <label>
+            {t("originalFile")}{" "}
+            <input
+              type="file"
+              data-testid="upload-resume-file-input"
+              onChange={(event) => {
+                const picked = event.target.files?.[0];
+                if (picked) void exclusive(() => resumeFromDraft(picked));
+              }}
+            />
+          </label>
           <Dialog
             open={confirmingAbandon}
             onOpenChange={setConfirmingAbandon}
@@ -1302,27 +1369,31 @@ function UploadInner({
         <section data-testid="upload-form">
           {errorMessage && (
             <p role="alert" data-testid="upload-error-text">
-              {errorMessage}
+              {errorMessage && say(errorMessage)}
             </p>
           )}
           <label>
-            Purpose
+            {t("purpose")}
             <select
               data-testid="upload-purpose-select"
+              // FTF-0501-F1: a long option (a spreadsheet MIME type) must not widen the page.
+              style={{ maxInlineSize: "100%" }}
               value={purpose}
               onChange={(event) => setPurpose(event.target.value as UploadPurpose)}
             >
               {ALLOWED_PURPOSES.map((value) => (
                 <option key={value} value={value}>
-                  {value}
+                  {purposeLabel0501(value, lang)}
                 </option>
               ))}
             </select>
           </label>
           <label>
-            Content type
+            {t("contentType")}
             <select
               data-testid="upload-content-type-select"
+              // FTF-0501-F1: a long option (a spreadsheet MIME type) must not widen the page.
+              style={{ maxInlineSize: "100%" }}
               value={contentType}
               onChange={(event) => setContentType(event.target.value as UploadContentType)}
             >
@@ -1333,18 +1404,22 @@ function UploadInner({
               ))}
             </select>
           </label>
-          <input
-            type="file"
-            data-testid="upload-file-input"
-            onChange={(event) => setFile(event.target.files?.[0] ?? null)}
-          />
+          {/* FTF-0501-F1: the file input had no accessible name (axe `label`, critical). */}
+          <label>
+            {t("file")}{" "}
+            <input
+              type="file"
+              data-testid="upload-file-input"
+              onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+            />
+          </label>
           <button
             type="button"
             data-testid="upload-start-button"
             disabled={!file}
             onClick={() => void exclusive(startUpload)}
           >
-            Start upload
+            {t("start")}
           </button>
         </section>
       )}
@@ -1352,7 +1427,13 @@ function UploadInner({
       {(phase === "creating" || phase === "uploading") && (
         <section data-testid="upload-progress">
           <p data-testid="upload-progress-text">
-            Uploaded {uploadedCount} of {partCount || "?"} parts.
+            {partCount
+              ? t("progress", { done: uploadedCount, total: partCount })
+              : lang === "ar"
+                ? M0501.progress.ar
+                    .replace("{done}", arNumber(uploadedCount))
+                    .replace("{total}", "?")
+                : `Uploaded ${uploadedCount} of ? parts.`}
           </p>
           <div
             role="progressbar"
@@ -1367,12 +1448,11 @@ function UploadInner({
       {phase === "interrupted" && session && (
         <section data-testid="upload-interrupted">
           <p data-testid="upload-interrupted-text">
-            Upload interrupted after {uploadedCount} of {partCount} parts. The session is still
-            open; resuming only re-uploads the parts storage does not already have.
+            {t("interrupted", { done: uploadedCount, total: partCount })}
           </p>
           {errorMessage && (
             <p role="alert" data-testid="upload-interrupted-reason">
-              {errorMessage}
+              {errorMessage && say(errorMessage)}
             </p>
           )}
           <button
@@ -1380,7 +1460,7 @@ function UploadInner({
             data-testid="upload-resume-button"
             onClick={() => file && void exclusive(() => uploadMissingParts(session, file))}
           >
-            Resume upload
+            {t("resume")}
           </button>
         </section>
       )}
@@ -1388,7 +1468,7 @@ function UploadInner({
       {FINALIZE_PHASES.includes(phase) ? (
         <section data-testid="upload-finalize">
           {allPartsUploaded && phase !== "incomplete" && (
-            <p data-testid="upload-all-parts-uploaded">All parts uploaded.</p>
+            <p data-testid="upload-all-parts-uploaded">{t("allUploaded")}</p>
           )}
           {(!allPartsUploaded || phase === "incomplete") && session && (
             <button
@@ -1396,11 +1476,11 @@ function UploadInner({
               data-testid="upload-recheck-parts-button"
               onClick={() => file && void exclusive(() => uploadMissingParts(session, file))}
             >
-              Re-check uploaded parts and resume
+              {t("recheck")}
             </button>
           )}
           <label>
-            Dataset name
+            {t("datasetName")}
             <input
               type="text"
               data-testid="upload-dataset-name-input"
@@ -1414,31 +1494,32 @@ function UploadInner({
             disabled={!datasetName.trim() || isFinalizing}
             onClick={() => void exclusive(finalize)}
           >
-            Finalize
+            {t("finalize")}
           </button>
         </section>
       ) : null}
 
-      {phase === "finalizing" && <p data-testid="upload-finalizing-text">Finalizing...</p>}
+      {phase === "finalizing" && <p data-testid="upload-finalizing-text">{t("finalizing")}</p>}
 
       {phase === "accepted" && dataset && (
         <section data-testid="upload-accepted" role="status">
-          <p data-testid="upload-accepted-text">Dataset created.</p>
-          <p data-testid="upload-accepted-dataset-id">{dataset.id}</p>
+          <p data-testid="upload-accepted-text">{t("created")}</p>
+          <p data-testid="upload-accepted-dataset-id">
+            <bdi>{dataset.id}</bdi>
+          </p>
         </section>
       )}
 
       {phase === "already_verified" && (
         <p role="status" data-testid="upload-already-verified-text">
-          This upload session was already finalized and verified; its Dataset exists. Nothing more
-          to upload.
+          {t("alreadyVerified")}
         </p>
       )}
 
       {phase === "malformed" && (
         <section data-testid="upload-malformed">
           <p role="alert" data-testid="upload-malformed-text">
-            {errorMessage}
+            {errorMessage && say(errorMessage)}
           </p>
           {session && (
             <button
@@ -1446,52 +1527,52 @@ function UploadInner({
               data-testid="upload-check-status-button"
               onClick={() => void exclusive(checkStatus)}
             >
-              Check upload status
+              {t("checkStatus")}
             </button>
           )}
           <button type="button" data-testid="upload-malformed-back-button" onClick={leaveMalformed}>
-            Back
+            {t("back")}
           </button>
         </section>
       )}
 
       {phase === "incomplete" && (
         <p role="alert" data-testid="upload-incomplete-text">
-          {errorMessage}
+          {errorMessage && say(errorMessage)}
         </p>
       )}
       {phase === "conflict" && (
         <p role="alert" data-testid="upload-conflict-text">
-          {errorMessage}
+          {errorMessage && say(errorMessage)}
         </p>
       )}
       {phase === "finalize_retry" && (
         <>
           <p role="alert" data-testid="upload-finalize-retry-text">
-            {errorMessage}
+            {errorMessage && say(errorMessage)}
           </p>
           <button
             type="button"
             data-testid="upload-check-status-button"
             onClick={() => void exclusive(checkStatus)}
           >
-            Check upload status
+            {t("checkStatus")}
           </button>
         </>
       )}
       {phase === "expired" && (
         <p role="alert" data-testid="upload-expired-text">
-          {errorMessage ?? "This upload session expired."}
+          {errorMessage ? say(errorMessage) : t("expiredFallback")}
         </p>
       )}
       {phase === "rejected" && (
         <p role="alert" data-testid="upload-rejected-text">
-          {errorMessage}
+          {errorMessage && say(errorMessage)}
         </p>
       )}
       {phase === "storage_unavailable" && (
         <p role="alert" data-testid="upload-storage-unavailable-text">
-          {errorMessage}
+          {errorMessage && say(errorMessage)}
         </p>
       )}
     </div>

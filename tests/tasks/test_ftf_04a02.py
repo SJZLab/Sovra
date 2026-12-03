@@ -306,6 +306,7 @@ def test_happy_path_public_repo() -> None:
         token="valid-token-abc",
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A02",
@@ -342,6 +343,7 @@ def test_happy_path_private_repo_within_installation() -> None:
         token="valid-token-abc",
         base_url=_BASE_URL,
         policy=_policy(),
+        security_profile="standard",
     )
     check(
         "FTF-04A02",
@@ -362,6 +364,7 @@ def test_revoked_token_denies_access() -> None:
             token="revoked-token-xyz",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except github_connector.GitHubCredentialRevokedError:
         denied = True
@@ -384,6 +387,7 @@ def test_private_repo_outside_installation_denies_access() -> None:
             token="valid-token-abc",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except github_connector.GitHubRepositoryAccessDeniedError:
         denied = True
@@ -406,6 +410,7 @@ def test_generic_forbidden_denies_access_distinct_from_rate_limit() -> None:
             token="valid-token-abc",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except github_connector.GitHubRepositoryAccessDeniedError:
         denied = True
@@ -427,6 +432,7 @@ def test_rate_limit_exceeded_is_distinct_from_access_denied() -> None:
             token="valid-token-abc",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except github_connector.GitHubRateLimitExceededError:
         rate_limited = True
@@ -449,6 +455,7 @@ def test_full_name_mismatch_is_rejected() -> None:
             token="valid-token-abc",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except github_connector.GitHubConnectionError:
         rejected = True
@@ -471,6 +478,7 @@ def test_missing_default_branch_is_rejected() -> None:
             token="valid-token-abc",
             base_url=_BASE_URL,
             policy=_policy(),
+            security_profile="standard",
         )
     except github_connector.GitHubConnectionError:
         rejected = True
@@ -491,6 +499,7 @@ def test_invalid_repository_identity_refused_before_any_request() -> None:
             token="valid-token-abc",
             base_url=_BASE_URL or "https://127.0.0.1:1",
             policy=_policy() if _BASE_URL else None,
+            security_profile="standard",
         )
     except github_connector.InvalidRepositoryIdentityError:
         refused = True
@@ -512,6 +521,7 @@ def test_unsupported_access_mode_refused_before_any_request() -> None:
             token="valid-token-abc",
             base_url=_BASE_URL or "https://127.0.0.1:1",
             policy=_policy() if _BASE_URL else None,
+            security_profile="standard",
         )
     except github_connector.UnsupportedAccessModeError:
         refused = True
@@ -532,6 +542,7 @@ def test_blank_token_refused_before_any_request() -> None:
             token="   ",
             base_url=_BASE_URL or "https://127.0.0.1:1",
             policy=_policy() if _BASE_URL else None,
+            security_profile="standard",
         )
     except github_connector.GitHubCredentialRevokedError:
         refused = True
@@ -561,6 +572,7 @@ def test_destination_denied_by_policy() -> None:
             token="valid-token-abc",
             base_url=_BASE_URL,
             policy=restrictive_policy,
+            security_profile="standard",
         )
     except OutboundPolicyError:
         denied = True
@@ -611,6 +623,7 @@ def _run_status_guard_fault_injection(
                 token=token,
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
             fabricated_success = True
         except getattr(github_connector, expected_error_name):
@@ -639,6 +652,7 @@ def _run_status_guard_fault_injection(
                 token=token,
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
         except getattr(github_connector, expected_error_name):
             restored_raises = True
@@ -690,6 +704,7 @@ def test_fault_injection_get_only_guarantee_is_load_bearing() -> None:
                 token="valid-token-abc",
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
             still_succeeds = True
         except github_connector.GitHubConnectionError:
@@ -717,6 +732,7 @@ def test_fault_injection_get_only_guarantee_is_load_bearing() -> None:
                 token="valid-token-abc",
                 base_url=_BASE_URL,
                 policy=_policy(),
+                security_profile="standard",
             )
             restored_succeeds = True
         except github_connector.GitHubConnectionError:
