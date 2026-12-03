@@ -784,7 +784,9 @@ def section_s() -> None:
         dlb.tenant_scoped_session_for = scoped
         dlb.list_active_device_leases = lambda session, context: listed
         try:
-            return dlb.SqlLeaseStore(cast(Any, lambda: None), org_a, request_id="r").active_device_uuids()
+            return dlb.SqlLeaseStore(
+                cast(Any, lambda: None), org_a, request_id="r"
+            ).active_device_uuids()
         except Exception as exc:  # noqa: BLE001
             return exc
         finally:
