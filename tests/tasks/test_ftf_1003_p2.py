@@ -786,6 +786,11 @@ class MemoryStore:
 
         binding.tenant_scoped_session_for = scoped
         self.inner = binding.SqlServingStore(factory, ORG, request_id="req-c")
+        # the fixture's database is ONE in-memory SQLite connection (StaticPool) shared by every
+        # thread: two sessions interleaving their transactions on it can miss committed rows (a
+        # CI flake: a test thread's transition read deployment_not_found while the controller
+        # polled). Postgres gives each session its own connection; here calls take turns.
+        self._lock = threading.RLock()
         self.approve_error: str | None = None
         self.create_error: str | None = None
         # the database becoming unreachable, per call kind
@@ -796,22 +801,26 @@ class MemoryStore:
             raise vc.StoreUnavailable
         if self.approve_error:
             raise store.ServingDeploymentError(self.approve_error)
-        return self.inner.approve(project_id, version_id)
+        with self._lock:
+            return self.inner.approve(project_id, version_id)
 
     def create(self, **kw: Any) -> vc.DeploymentRow:
         if "create" in self.unreachable:
             raise vc.StoreUnavailable
         if self.create_error:
             raise store.ServingDeploymentError(self.create_error)
-        return self.inner.create(**kw)
+        with self._lock:
+            return self.inner.create(**kw)
 
     def get(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> vc.DeploymentRow:
-        return self.inner.get(project_id, deployment_id)
+        with self._lock:
+            return self.inner.get(project_id, deployment_id)
 
     def transition(self, *a: Any, **kw: Any) -> vc.DeploymentRow:
         if "transition" in self.unreachable:
             raise vc.StoreUnavailable
-        return self.inner.transition(*a, **kw)
+        with self._lock:
+            return self.inner.transition(*a, **kw)
 
 
 class Secret:
@@ -1721,7 +1730,7 @@ def stop_paths(fx: Any, gate: Gate, factory: Any) -> None:
     result = case.controller.stop(PROJECT, uuid.UUID(row3.id), wait_s=20)
     closer.join(20)
     check(
-        "live controller: SIGTERM, then TERMINATED from the record",
+        f"live controller: SIGTERM, then TERMINATED from the record ({controller.returncode} {result.status} {result.code} {result.deployment and result.deployment.state})",
         controller.returncode == -signal.SIGTERM
         and result.status == "TERMINATED"
         and result.deployment.state == "terminated",
