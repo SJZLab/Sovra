@@ -270,7 +270,7 @@ def resolve_huggingface_snapshot(
     file. Raises one of this module's own error classes for every
     negative_acceptance case; never returns a partial or fabricated
     result."""
-    fetch = acquisition_fetch(fetch, security_profile, HuggingFaceDestinationRefusedError)
+    fetch = acquisition_fetch(fetch, security_profile, HuggingFaceDestinationRefusedError, policy)
     try:
         validate_source_uri("huggingface", repo_id)
     except TrainableArtifactValidationError as exc:
@@ -421,7 +421,7 @@ def resolve_and_verify_huggingface_artifact(
     `trust_remote_code_allowed`. Never writes `weights_digest` or any
     other field back to `artifact` or the database -- see this module's
     own docstring for why that composition belongs to `FTF-0306`."""
-    fetch = acquisition_fetch(fetch, security_profile, HuggingFaceDestinationRefusedError)
+    fetch = acquisition_fetch(fetch, security_profile, HuggingFaceDestinationRefusedError, policy)
     if artifact.source_type != "huggingface":
         raise HuggingFaceResolutionError(
             f"artifact {artifact.id} has source_type {artifact.source_type!r}, not 'huggingface'"
