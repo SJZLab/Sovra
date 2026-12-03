@@ -101,9 +101,10 @@ export const M0516 = {
   networkError: { en: "network error: {reason}", ar: "خطأ في الشبكة: {reason}" },
   unknownError: { en: "unknown error", ar: "خطأ غير معروف" },
   unreachable: { en: "could not reach the server", ar: "تعذّر الوصول إلى الخادم" },
+  // FTF-0516-F2: a decision whose reply could not be read may or may not be recorded.
   unreadableWriteReply: {
-    en: "The server answered, but this page could not read the result.",
-    ar: "ردّ الخادم، لكن تعذّر على هذه الصفحة قراءة النتيجة.",
+    en: "The server answered, but this page could not read the reply. The decision may or may not have been recorded; check the list of decisions before trying again.",
+    ar: "ردّ الخادم، لكن تعذّر على هذه الصفحة قراءة الرد. قد يكون القرار سُجّل وقد لا يكون؛ راجع قائمة القرارات قبل إعادة المحاولة.",
   },
   unreadableReply: {
     en: "The server sent a response this page cannot read. Nothing was changed.",
@@ -119,6 +120,20 @@ export const M0516 = {
     ar: "رد القرار لا يطابق الطلب",
   },
   // A server code this screen does not know: shown once, as a reference, in its own <bdi>.
+  // FTF-0516-F2: the report heading (focus lands here after a load), the outcome announcements,
+  // the residual-risk label and the empty list.
+  reportHeading: { en: "Quality report", ar: "تقرير الجودة" },
+  reportLoaded: { en: "Quality report loaded.", ar: "تم تحميل تقرير الجودة." },
+  moreLoaded: { en: "{n} more issues loaded.", ar: "تم تحميل {n} من المشكلات الإضافية." },
+  residualRiskLabel: {
+    en: "Residual-risk disclosure (server text):",
+    ar: "إفصاح المخاطر المتبقية (نص الخادم بالإنجليزية):",
+  },
+  noIssuesTitle: { en: "No quality issues", ar: "لا توجد مشكلات جودة" },
+  noIssuesWhy: {
+    en: "The quality report lists no issues for this dataset version.",
+    ar: "لا يسرد تقرير الجودة أي مشكلات لإصدار مجموعة البيانات هذا.",
+  },
   unexpectedAnswer: {
     en: "The server gave an answer this screen does not recognise.",
     ar: "أعاد الخادم ردًّا لا تتعرّف عليه هذه الشاشة.",

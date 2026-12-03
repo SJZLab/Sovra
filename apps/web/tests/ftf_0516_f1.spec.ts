@@ -336,7 +336,10 @@ test("AR-4 every known error code reads in Arabic; an unknown code is the locali
   replies["POST resolve-issue"] = { ok: false, status: 500, body: { detail: "brand_new_code" } };
   await submit();
   const alert = screen.getByRole("alert");
-  expect(alert.textContent).toBe(`${M0516.unexpectedAnswer.ar} (brand_new_code)`);
+  // FTF-0516-F2: the code inside the sentence, before its full stop.
+  expect(alert.textContent).toBe(
+    `${M0516.unexpectedAnswer.ar.replace(/\.$/, "")} (brand_new_code).`,
+  );
   expect(alert.querySelector("bdi")?.textContent).toBe("brand_new_code");
   expect(screen.queryByTestId("recorded-decision")).toBeNull();
 });

@@ -19,8 +19,15 @@ import { chromium, type Browser, type Page } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
+import { M0516 } from "../../components/dataset-factory/strings_0516";
 import { browserLaunchOptions } from "../support/browser_launch";
-import { issuesRoutes } from "../support/ftf_0516_fixtures";
+import {
+  DATASET_F2,
+  ISSUE_A,
+  ISSUE_B,
+  handleIssuesFlow,
+  issuesRoutes,
+} from "../support/ftf_0516_fixtures";
 import {
   DATASET,
   ITEM_A,
@@ -91,7 +98,7 @@ beforeAll(async () => {
       { detail: LONG_CODE },
     ],
   };
-  api = createServer((req, res) => {
+  api = createServer(async (req, res) => {
     const origin = req.headers.origin ?? "*";
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
@@ -102,6 +109,8 @@ beforeAll(async () => {
       res.writeHead(204).end();
       return;
     }
+    // FTF-0516-F2: the issues screen's live flow (slow report, a second page, decisions).
+    if (await handleIssuesFlow(req, res)) return;
     const hit = (req.method === "GET" ? routes : postRoutes)[req.url ?? ""];
     const [status, body] = hit ?? [404, { detail: "not_found" }];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -576,3 +585,94 @@ test("FTF-0516-F1 dataset-issues loaded on the real build: no sideways scroll at
     }
   }
 }, 300_000);
+
+test("FTF-0516-F2 real build: Load report, Load more and Record decision keep focus while running, move it to the new content after, and announce start and outcome (en and ar)", async () => {
+  for (const locale of ["en", "ar"] as const) {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    await page.goto(`${base}/dataset-issues?${q(DATASET_F2, `&lang=${locale}`)}`, {
+      waitUntil: "networkidle",
+    });
+    const active = () =>
+      page.evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return "BODY";
+        return (
+          el.getAttribute("data-testid") ??
+          `${el.tagName}${el.getAttribute("aria-busy") === "true" ? "[busy]" : ""}`
+        );
+      });
+    const said = () => page.getByTestId("issues-status").textContent();
+    const where = (step: string) => `${locale}: ${step}`;
+    // Load quality report: focus stays on the busy button while it runs (> 1 s), the start is
+    // announced, then focus lands on the report heading and the outcome is announced.
+    await page.getByRole("button", { name: M0516.loadReport[locale] }).focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Load: busy") }).toBe("BUTTON[busy]");
+    await expect
+      .poll(said, { message: where("Load: start said"), timeout: 3000, interval: 50 })
+      .toBe(M0516.loading[locale]);
+    expect(await active(), where("Load: still on the button")).toBe("BUTTON[busy]");
+    await expect
+      .poll(active, { message: where("Load: done"), timeout: 5000 })
+      .toBe("report-heading");
+    expect(await said()).toBe(M0516.reportLoaded[locale]);
+    // Load more: focus stays, then the first appended issue takes it.
+    await page.getByRole("button", { name: M0516.loadMore[locale] }).focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Load more: busy") }).toBe("BUTTON[busy]");
+    await expect
+      .poll(active, { message: where("Load more: done"), timeout: 5000 })
+      .toBe(`issue-${ISSUE_B}`);
+    expect(await said()).toContain(locale === "en" ? "1 more issues loaded." : "تم تحميل");
+    // Record decision: focus stays on the busy submit, then the recorded outcome takes it.
+    await page.locator(`[data-testid="issue-${ISSUE_A}"] button`).click();
+    await page.locator("form textarea").fill("removed the leaked row");
+    await page.locator('form input[type="checkbox"]').first().check();
+    await page.locator('form button[type="submit"]').focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(active, { message: where("Record: busy") }).toBe("BUTTON[busy]");
+    await expect
+      .poll(active, { message: where("Record: done"), timeout: 5000 })
+      .toBe("recorded-decision");
+    expect(await page.getByTestId("recorded-decision").getAttribute("role")).toBe("status");
+    // A refused decision: focus goes to the alert. (First let the reload after the recorded
+    // decision finish: it replaces the list with the report's first page.)
+    await page.waitForSelector('section > button[aria-busy="true"]', { state: "detached" });
+    await page.locator(`[data-testid="issue-${ISSUE_A}"] button`).click();
+    await page.locator("form textarea").fill("refuse");
+    await page.locator('form input[type="checkbox"]').first().check();
+    await page.locator('form button[type="submit"]').focus();
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(active, { message: where("Record refused"), timeout: 5000 })
+      .toBe("issues-error");
+    expect(await page.getByTestId("issues-error").getAttribute("role")).toBe("alert");
+    // The residual-risk disclosure: labelled in the page's language, the server text in English.
+    expect(await page.getByTestId("residual-risk").innerText()).toContain(
+      M0516.residualRiskLabel[locale],
+    );
+    expect(await page.getByTestId("residual-risk-text").getAttribute("lang")).toBe("en");
+    expect(await axeOn(page), where("axe")).toEqual([]);
+    // The report screen shows the same disclosure: labelled, the server text marked English.
+    await page.goto(`${base}/dataset-report?${q(DATASET, `&lang=${locale}`)}`, {
+      waitUntil: "networkidle",
+    });
+    await page.waitForSelector('[data-testid="quality-residual"]');
+    expect(await page.locator('[data-testid="quality-residual"] bdi').getAttribute("lang")).toBe(
+      "en",
+    );
+    expect(
+      await page.evaluate(
+        () =>
+          document.querySelector('[data-testid="quality-residual"]')?.previousElementSibling
+            ?.textContent,
+      ),
+    ).toBe(
+      locale === "ar"
+        ? "إفصاح المخاطر المتبقية (نص الخادم بالإنجليزية)"
+        : "Residual-risk disclosure (server text)",
+    );
+    await context.close();
+  }
+}, 120_000);

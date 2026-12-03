@@ -817,7 +817,9 @@ test("FTF-0516-H double submit while in flight sends one request", async () => {
   await act(async () => {
     fireEvent.click(submitButton());
   });
-  expect(submitButton().disabled).toBe(true);
+  // FTF-0516-F2: in flight the button is busy -- focusable but inert (aria-disabled), never
+  // native-disabled (which dropped keyboard focus to <body>).
+  expect(submitButton().getAttribute("aria-disabled")).toBe("true");
   fireEvent.submit(screen.getByRole("form", { name: "Resolve issue" }));
   fireEvent.click(submitButton());
   release?.();
@@ -1246,7 +1248,10 @@ test("FTF-0516-O a reload that fails clears the screen instead of leaving stale 
   replies["GET issues"] = { ok: false, status: 500, body: { detail: "down" } };
   fireEvent.click(screen.getByRole("button", { name: "Load quality report" }));
   await waitFor(() => expect(screen.queryByText("Loading...")).toBeNull());
-  expect(screen.getByRole("alert").textContent).toBe("down");
+  // FTF-0516-F2: an unknown code gets a lead sentence, the code once as data.
+  expect(screen.getByRole("alert").textContent).toBe(
+    "The server gave an answer this screen does not recognise (down).",
+  );
   expect(screen.queryByTestId("report")).toBeNull();
   expect(screen.queryByRole("button", { name: /^Review / })).toBeNull();
   replies["GET issues"] = "network";
@@ -1270,7 +1275,10 @@ test("FTF-0516-O when the reload after a recorded decision fails the screen is c
   replies["GET quality-report"] = { ok: false, status: 500, body: { detail: "down" } };
   await submit();
   await waitFor(() => expect(screen.queryByText("Loading...")).toBeNull());
-  expect(screen.getByRole("alert").textContent).toBe("down");
+  // FTF-0516-F2: an unknown code gets a lead sentence, the code once as data.
+  expect(screen.getByRole("alert").textContent).toBe(
+    "The server gave an answer this screen does not recognise (down).",
+  );
   expect(screen.queryByTestId("report")).toBeNull();
   expect(screen.queryByRole("list", { name: "Issues" })).toBeNull();
 });

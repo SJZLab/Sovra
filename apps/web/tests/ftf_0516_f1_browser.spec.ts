@@ -144,8 +144,8 @@ const STATES: UiState[] = [
     id: "loading",
     routes: [{ method: "GET", path: `${P}/quality-report`, pending: true }, ...LOADED.slice(1)],
     steps: [load],
-    ready: () => "section button[disabled]",
-    noControls: true,
+    // FTF-0516-F2: the running Load button stays focusable (busy, aria-disabled).
+    ready: () => 'section button[aria-busy="true"]',
   },
   { id: "loaded", routes: LOADED, steps: [load], ready: () => '[data-testid="report"]' },
   {
