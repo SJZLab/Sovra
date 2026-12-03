@@ -1251,17 +1251,16 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
 
     def read(self, amt: int | None = None) -> bytes:
         data, ended = self._read_metered(amt)
-        if ended and (self._response.length or 0) > 0:
-            raise BoundaryTransportError("in-boundary response ended early") from None
         # http.client's read(amt) returns b"" when the peer closes early, even with
         # bytes of the declared Content-Length still owed: a truncated object would
         # pass as a complete one. That is a transport failure, not an end of data.
         # A read that comes back empty, or short of a sized request (FTF-H027-P4c), while
-        # declared bytes are still owed is a cut-off connection, not the end of the data.
+        # declared bytes are still owed is a cut-off connection, not the end of the data;
+        # so is a read whose metered socket reads reached the end first (FTF-H012-P3-F1).
         if (
             (self._response.length or 0) > 0
             and amt != 0
-            and (not data or (amt is not None and len(data) < amt))
+            and (not data or ended or (amt is not None and len(data) < amt))
         ):
             raise BoundaryTransportError("in-boundary response ended early") from None
         return data
