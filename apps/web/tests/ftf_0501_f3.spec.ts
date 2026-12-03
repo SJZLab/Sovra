@@ -327,7 +327,7 @@ test("F3-3 nothing moves focus before the user acts", () => {
   expect(document.activeElement).toBe(document.body);
 });
 
-test("F3-4 the progress announcement is throttled: the start and each further quarter (the end is "All parts uploaded")", async () => {
+test("F3-4 the progress announcement is throttled: the start and each further quarter (the end is 'All parts uploaded')", async () => {
   const TEN = new Uint8Array(Array.from({ length: 10 }, (_, i) => i + 1));
   const digest = Array.from(
     new Uint8Array(await crypto.subtle.digest("SHA-256", TEN as BufferSource)),
