@@ -237,6 +237,28 @@ def _terminations(h: Any) -> dict[str, Any]:
     return {by_id[str(case.case_id)]: case.termination for case in record.cases}
 
 
+def part_detector_retries() -> None:
+    from workers.evaluation import loop_detector as ld
+
+    def retries(*calls: tuple[str, bool]) -> int:
+        d = ld.ToolLoopDetector()
+        for arg, raised in calls:
+            d.ran(ld.call_key("get_record", {"id": arg}), "s0", raised=raised)
+        return d.retries
+
+    got = (
+        retries(("A", True), ("A", False)),
+        retries(("A", True), ("a", False)),
+        retries(("a", True), (" a", False)),
+        retries(("a", True), ("a", True), ("a", False)),
+    )
+    check(
+        "RUNNER",
+        f"a retry is the exact call that raised, repeated; a call differing only in case or whitespace is a different call ({got})",
+        got == (1, 0, 0, 2),
+    )
+
+
 def part_runner() -> None:
     result, h = t15._run(t15._build(t15.Loops))
     got = _terminations(h) if h.sink else {}
@@ -682,6 +704,7 @@ def part_store_loop_no_result() -> None:
 def main() -> None:
     part_sets()
     part_migration()
+    part_detector_retries()
     part_runner()
     part_store()
     part_store_loop_no_result()
