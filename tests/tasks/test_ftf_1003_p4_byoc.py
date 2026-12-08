@@ -2296,6 +2296,31 @@ def admission_suite(factory: Any) -> None:
             WEIGHTS_REFUSED,
         ),
         (
+            "an init container (nothing mounted)",
+            lambda a: second_container(a, "initContainers"),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "an init container (nothing mounted): no key allowance either",
+            lambda a: second_container(a, "initContainers"),
+            KEY_REFUSED,
+        ),
+        (
+            "readOnly: 1 (not true) on the claim source",
+            lambda a: volume(a)["persistentVolumeClaim"].update(readOnly=1),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "readOnly: 1 (not true) on the mount",
+            lambda a: mount(a).update(readOnly=1),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "a second volume named like the weights volume",
+            add_volume({"emptyDir": {}}, psp.SERVING_WEIGHTS_VOLUME),
+            WEIGHTS_REFUSED,
+        ),
+        (
             "an ephemeral container (nothing mounted)",
             lambda a: second_container(a, "ephemeralContainers"),
             WEIGHTS_REFUSED,

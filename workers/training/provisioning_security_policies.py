@@ -1370,7 +1370,7 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
         kinds = set(volume) - {"name"}
         if kinds == {"emptyDir"} or "hostPath" in kinds:
             continue
-        if serving is not None and volume == serving.volume():
+        if serving is not None and _identical(volume, serving.volume()):
             weights += 1
             continue
         if kinds == {"projected"} and (volume.get("name"),) == (allowed_volume,):
@@ -1404,7 +1404,7 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
             elif (
                 serving is not None
                 and container is main
-                and _without_optional_false(entry) == serving.env()
+                and _identical(_without_optional_false(entry), serving.env())
             ):
                 keys += 1
             elif name not in webhook or "valueFrom" in entry:
@@ -1424,8 +1424,14 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
         if mount.get("name") == SERVING_WEIGHTS_VOLUME
     ]
     devices = [d for container in every for d in container.get("volumeDevices") or []]
-    held = main is not None and (main.get("volumeMounts") or []).count(serving.mount()) == 1
-    if weights != 1 or main is None or not held or mounts != [serving.mount()] or devices:
+    named = [v for v in spec.get("volumes") or [] if v.get("name") == SERVING_WEIGHTS_VOLUME]
+    if (
+        weights != 1
+        or len(named) != 1
+        or main is None
+        or not _identical(mounts, [serving.mount()])
+        or devices
+    ):
         run.find(
             "object_storage",
             "storage_injection_unexpected",
@@ -1436,6 +1442,14 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
         run.find(
             "object_storage", "storage_injection_unexpected", "violated", f"env:{SERVING_KEY_ENV}"
         )
+
+
+def _identical(found: object, declared: object) -> bool:
+    """Equal as JSON, type for type: `readOnly: 1` is not `readOnly: true`."""
+    try:
+        return json.dumps(found, sort_keys=True) == json.dumps(declared, sort_keys=True)
+    except (TypeError, ValueError):
+        return False
 
 
 def _serving_container(spec: dict) -> dict | None:
