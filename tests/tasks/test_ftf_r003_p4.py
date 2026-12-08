@@ -1677,6 +1677,14 @@ def gate_suite() -> None:
         "an fp32 / fp16 LoRA job needs no gate",
         qe.judge_launch_gate(None, {"adapter": "lora", "bf16": False, "fp16": True}, None) is None,
     )
+    check(
+        "...and the compile records none for it (fp32 and fp16 LoRA)",
+        all(
+            qe.gate_inputs_of({"method": "lora", "precision": {"compute_dtype": dtype}}, None)  # type: ignore[arg-type]
+            is None
+            for dtype in ("fp32", "fp16")
+        ),
+    )
 
 
 def code_of_gate(action: Callable[[], object]) -> str | None:
