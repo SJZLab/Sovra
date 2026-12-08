@@ -583,7 +583,12 @@ def main() -> None:
     child_suite()
     judge_suite()
     wiring_suite()
-    if not FAILURES:
+    # The fault matrix proves THIS file's checks can fail on the unmutated source. Against a
+    # mutation-gate mutant it judges nothing new (a second fault on an already faulted source)
+    # and costs most of the run, so the gate's mutant runs stop here: a mutant the three suites
+    # above leave green is then a survivor, never killed by the matrix by accident. The baseline
+    # run (no MUTATION_GATE_MUTANT) is unchanged.
+    if not FAILURES and os.environ.get("MUTATION_GATE_MUTANT") != "1":
         mutant_suite()
     for failure in FAILURES:
         print(failure)
