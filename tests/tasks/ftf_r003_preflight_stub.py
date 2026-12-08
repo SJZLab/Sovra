@@ -12,6 +12,7 @@ Usage: python ftf_r003_preflight_stub.py <config> [<edit.json>]
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any
 
@@ -58,7 +59,21 @@ def report(config_path: str) -> dict[str, Any]:
             f"{layer}.q_proj.lora_B.default.weight": {"requires_grad": True, "grad_norm": 0.5},
         },
         "quantization": {f"{layer}.q_proj": base},
+        "memory": memory(),
     }
+
+
+# FTF-0710-P1: what a correct child measures -- one allocator peak per visible device (the
+# qualified GPUs the supervisor exposed, a SIMULATED GPU here), or the peak resident set without
+# one. 2 GiB fits any qualified card the proofs script.
+PEAK_BYTES = 2 * 1024**3
+
+
+def memory() -> dict[str, Any]:
+    visible = [i for i in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if i]
+    if visible:
+        return {"device": "cuda", "peak_bytes": [PEAK_BYTES] * len(visible)}
+    return {"device": "cpu", "peak_bytes": [PEAK_BYTES]}
 
 
 def main(argv: list[str]) -> int:

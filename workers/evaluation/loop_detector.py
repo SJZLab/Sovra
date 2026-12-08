@@ -40,6 +40,7 @@ from typing import Any, Final
 __all__ = [
     "REPEAT_LIMIT",
     "TOOL_DETECTION_ACTIVE",
+    "TOOL_DETECTION_CALLS_UNOBSERVED",
     "TOOL_DETECTION_STATE_UNOBSERVABLE",
     "ToolLoopDetector",
     "call_key",
@@ -49,6 +50,8 @@ __all__ = [
 REPEAT_LIMIT: Final = 3
 TOOL_DETECTION_ACTIVE: Final = "active"
 TOOL_DETECTION_STATE_UNOBSERVABLE: Final = "state_unobservable"
+# the runner sees no tool call at all (an adapter without an observable backend)
+TOOL_DETECTION_CALLS_UNOBSERVED: Final = "calls_unobserved"
 
 
 def call_key(tool_name: str, arguments: Mapping[str, Any]) -> str:
@@ -64,6 +67,9 @@ class ToolLoopDetector:
         self._counts: Counter[str] = Counter()
         self.unobservable = False
         self.loops = 0
+        # FTF-0615 S3: calls that raised, and the calls that repeated one of them (retries)
+        self._raised: set[str] = set()
+        self.retries = 0
 
     def _observe(self, state: str | None) -> bool:
         """Takes the backend's state; False when it cannot be observed (counts are dropped)."""
@@ -87,7 +93,12 @@ class ToolLoopDetector:
 
     def ran(self, key: str, state_after: str | None, *, raised: bool) -> None:
         """Records the call `key` once it ran: a state change starts new counts; an unchanged
-        state counts it, unless it raised."""
+        state counts it, unless it raised. A call that repeats one that raised is a retry,
+        whatever the state."""
+        if key in self._raised:
+            self.retries += 1
+        if raised:
+            self._raised.add(key)
         before = self._state
         if not self._observe(state_after):
             return

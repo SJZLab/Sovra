@@ -31,6 +31,28 @@ Per case: `score` is 1 for `pass`, 0 for a scored failure (`model_fail`, `tool_f
 Cost, latency, token counts, the uncertainty method and the candidate freeze are not carried by a
 P4 run and stay NULL: nothing is invented.
 
+Case termination (FTF-0615 S3, `0060_case_termination`): a case may carry a `CaseTermination` --
+why it ended (`termination_reason`, the runner's closed outcome set), what the runner could see of
+the run's tool backend (`tool_loop_detection`: `active`, `state_unobservable` -- calls seen, no
+state -- or `calls_unobserved` -- no call seen at all), the steps it used
+(`steps_used`, in `step_unit`: `model_turn` for a model-driven case, `tool_dispatch` -- one real
+tool call -- for a model-less one; Section 25's step is one iteration of the runtime loop) and
+how many real tool calls retried a call that had raised (`retries`; NULL, never a fabricated 0,
+when no call is seen). `steps_used` is never aggregated or compared across `step_unit` values, and
+a `reported_tool_call` count is the adapter's own unverified claim. `steps_used` is NULL where no
+count exists -- a `calls_unobserved` case that was invoked and returned no result
+(`adapter_exception`, `case_deadline_exceeded`, `adapter_contract_violation`, or an assistant
+loop that raised): it reported nothing, and 0 would be invented. A NULL `steps_used` is excluded
+from steps per task, with the denominator stated (FTF-0618). It is the queryable source
+of truth for why a case ended (loop rate, retry rate, steps per task, FTF-0618):
+a loop, a step-limit end, a policy refusal and the model's own refusal all classify REFUSAL and
+all score `model_fail`, so no rate of "model refusals" may be computed from the category or the
+classification alone. A loop or a step-limit end is only ever a `model_fail` (Section 69.2: a
+runaway is a failed outcome, never cancelled or an infrastructure error). The reason, detection
+and unit are set together or not at all, and steps with them except where no count exists; a run
+recorded before the migration has none, and its result document (and `result_sha256`) is
+unchanged.
+
 Case artifacts (FTF-0614-P1, Section 6.19 `raw_output_uri encrypted` / `tool_trace_uri`): a case
 may carry an `ArtifactReference` for its raw model output and for its tool trace -- the `s3://`
 reference and the sha256 of an object the evaluation worker already wrote (encrypted) under the
@@ -93,6 +115,11 @@ from app.projects.project_schema import Project
 
 __all__ = [
     "ARTIFACT_KINDS",
+    "CaseTermination",
+    "TERMINATION_COLUMNS",
+    "TERMINATION_REASONS",
+    "TOOL_LOOP_DETECTION",
+    "STEP_UNITS",
     "ARTIFACT_READ_ROLES",
     "ARTIFACT_RESOURCE_TYPE",
     "ARTIFACT_URI_PATTERN",
@@ -158,6 +185,56 @@ _MAX_COMPAT_ENTRIES: Final = 32
 _MAX_COMPAT_VALUE: Final = 512
 _RESOURCE: Final = "evaluation_run"
 ARTIFACT_KINDS: Final = ("raw_output", "tool_trace")
+# FTF-0615 S3: why a case ended -- the evaluation runner's closed outcome set (job_runner.OUTCOMES)
+TERMINATION_REASONS: Final = (
+    "completed",
+    "error",
+    "preflight_refused",
+    "tool_policy_denied",
+    "tool_policy_violation",
+    "max_steps_exceeded",
+    "unreported_tool_call",
+    "reported_call_not_observed",
+    "case_deadline_exceeded",
+    "run_deadline_exceeded",
+    "cancelled",
+    "adapter_exception",
+    "adapter_contract_violation",
+    "halted_after_hung_case",
+    "halted_after_policy_violation",
+    "model_request_failed",
+    "loop_detected",
+)
+# for the run's tool backend: calls and state seen / calls seen, state not / no call seen at all
+TOOL_LOOP_DETECTION: Final = ("active", "state_unobservable", "calls_unobserved")
+# what one step is (Section 25: one iteration of the runtime loop): a model turn, or, for a
+# model-less case, one real tool call
+STEP_UNITS: Final = ("tool_dispatch", "model_turn", "reported_tool_call")
+# each validated value's role is looked up, never re-compared as a string: once a value is in its
+# closed set, a case- or whitespace-tolerant comparison could not differ, so none is written
+_UNOBSERVED: Final = {"active": False, "state_unobservable": False, "calls_unobserved": True}
+_REPORTS: Final = {"tool_dispatch": False, "model_turn": False, "reported_tool_call": True}
+_TURNS: Final = {"tool_dispatch": False, "model_turn": True, "reported_tool_call": False}
+_DISPATCHES: Final = {"tool_dispatch": True, "model_turn": False, "reported_tool_call": False}
+# a runaway is a scored failure, never cancelled or an infrastructure error (Section 69.2)
+_RUNAWAY: Final = {"loop_detected": True, "max_steps_exceeded": True}
+_MODEL_FAIL: Final = {"model_fail": True}
+_MAX_STEPS_STORED: Final = 1_000_000
+# the reasons of a case that was invoked and returned no AdapterInvokeResult
+_NO_RESULT: Final = {
+    "adapter_exception": True,
+    "case_deadline_exceeded": True,
+    "adapter_contract_violation": True,
+}
+# an assistant loop that raised was invoked with no result too (the runner knows which)
+_MAY_LACK_RESULT: Final = {**_NO_RESULT, "loop_detected": True}
+TERMINATION_COLUMNS: Final = (
+    "termination_reason",
+    "tool_loop_detection",
+    "steps_used",
+    "step_unit",
+    "retries",
+)
 # the FTF-H003 `resource_type` segment of every case-artifact key (the migration checks it too)
 ARTIFACT_RESOURCE_TYPE: Final = "evaluation-case-artifacts"
 _UUID_TEXT: Final = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -216,11 +293,23 @@ class ArtifactReference:
 
 
 @dataclass(frozen=True)
+class CaseTermination:
+    """Why a case ended, and how (FTF-0615 S3; see the module docstring)."""
+
+    reason: str
+    tool_loop_detection: str
+    steps_used: int | None  # None: no count exists (see the module docstring)
+    step_unit: str
+    retries: int | None  # None exactly when calls are unobserved (unknown, never a fabricated 0)
+
+
+@dataclass(frozen=True)
 class CaseResultInput:
     case_id: uuid.UUID
     category: str
     raw_output: ArtifactReference | None = None
     tool_trace: ArtifactReference | None = None
+    termination: CaseTermination | None = None
 
 
 @dataclass(frozen=True)
@@ -299,6 +388,11 @@ class EvaluationCaseResult(Base):
     raw_output_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     tool_trace_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
     tool_trace_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    termination_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tool_loop_detection: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    steps_used: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    step_unit: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    retries: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -363,6 +457,10 @@ def _artifact_columns(case: EvaluationCaseResult) -> dict[str, str | None]:
     }
 
 
+def _termination_columns(case: EvaluationCaseResult) -> dict[str, Any]:
+    return {column: getattr(case, column) for column in TERMINATION_COLUMNS}
+
+
 def _case_document(case: EvaluationCaseResult) -> dict[str, Any]:
     document = {
         "case_id": str(case.case_id),
@@ -377,6 +475,8 @@ def _case_document(case: EvaluationCaseResult) -> dict[str, Any]:
     # present only when set: a run recorded before the case-artifact migration keeps its
     # result_sha256, and a reference added, removed or changed later no longer matches it
     document.update({k: v for k, v in _artifact_columns(case).items() if v is not None})
+    # FTF-0615 S3, the same rule: a run recorded before the termination columns keeps its hash
+    document.update({k: v for k, v in _termination_columns(case).items() if v is not None})
     return document
 
 
@@ -446,13 +546,53 @@ def _artifact(reference: object, case_id: uuid.UUID) -> tuple[str, str] | None:
 _Artifacts = dict[str, tuple[str, str] | None]
 
 
+def _termination(termination: object, category: str) -> dict[str, Any]:
+    """A case's termination as its five columns (all None when the run carried none)."""
+    if termination is None:
+        return dict.fromkeys(TERMINATION_COLUMNS)
+    if type(termination) is not CaseTermination:
+        raise _fail("invalid_evaluation_run")
+    reason, detection = termination.reason, termination.tool_loop_detection
+    steps, unit, retries = termination.steps_used, termination.step_unit, termination.retries
+    if reason not in TERMINATION_REASONS or detection not in TOOL_LOOP_DETECTION:
+        raise _fail("invalid_evaluation_run")
+    if unit not in STEP_UNITS:
+        raise _fail("invalid_evaluation_run")
+    unobserved, reports = _UNOBSERVED[detection], _REPORTS[unit]
+    # a reported count only where the runner sees no call; there, reported calls or (S4) turns
+    if reports is not unobserved and not _TURNS[unit]:
+        raise _fail("invalid_evaluation_run")
+    # retries are unknown exactly when no call is seen: never a fabricated 0
+    if (retries is None) is not unobserved:
+        raise _fail("invalid_evaluation_run")
+    no_result = _NO_RESULT.get(reason, False)
+    if steps is None:
+        # no count exists only where the adapter reported nothing because it was invoked and
+        # returned no result: on the unobserved backend, for a reason that has no result (an
+        # assistant loop that raised is one too); everywhere else the count is known
+        if not reports or not _MAY_LACK_RESULT.get(reason, False):
+            raise _fail("invalid_evaluation_run")
+    elif type(steps) is not int or not 0 <= steps <= _MAX_STEPS_STORED:
+        raise _fail("invalid_evaluation_run")
+    elif reports and no_result:
+        raise _fail("invalid_evaluation_run")  # an invoked case with no result reported no count
+    if retries is not None and (type(retries) is not int or not 0 <= retries <= _MAX_STEPS_STORED):
+        raise _fail("invalid_evaluation_run")
+    if _DISPATCHES[unit] and retries is not None and steps is not None and retries > steps:
+        raise _fail("invalid_evaluation_run")  # a retry is a tool dispatch
+    if _RUNAWAY.get(reason, False) and not _MODEL_FAIL.get(category, False):
+        raise _fail("invalid_evaluation_run")  # a runaway is never cancelled or an infra error
+    return dict(zip(TERMINATION_COLUMNS, (reason, detection, steps, unit, retries), strict=True))
+
+
 def _case_categories(
     cases: object,
-) -> tuple[dict[uuid.UUID, str], dict[uuid.UUID, _Artifacts]]:
+) -> tuple[dict[uuid.UUID, str], dict[uuid.UUID, _Artifacts], dict[uuid.UUID, dict[str, Any]]]:
     if type(cases) is not tuple or not cases:
         raise _fail("invalid_evaluation_run")
     out: dict[uuid.UUID, str] = {}
     artifacts: dict[uuid.UUID, _Artifacts] = {}
+    terminations: dict[uuid.UUID, dict[str, Any]] = {}
     for case in cases:
         if type(case) is not CaseResultInput or type(case.case_id) is not uuid.UUID:
             raise _fail("invalid_evaluation_run")
@@ -461,9 +601,10 @@ def _case_categories(
         refs = {kind: _artifact(getattr(case, kind), case.case_id) for kind in ARTIFACT_KINDS}
         if not _RAN[case.category] and any(ref is not None for ref in refs.values()):
             raise _fail("invalid_evaluation_run")  # a case that never ran has no output
+        terminations[case.case_id] = _termination(case.termination, case.category)
         out[case.case_id] = case.category
         artifacts[case.case_id] = refs
-    return out, artifacts
+    return out, artifacts, terminations
 
 
 def _require_artifact_tenant(
@@ -496,6 +637,7 @@ class _Checked:
     categories: dict[uuid.UUID, str]
     artifacts: dict[uuid.UUID, _Artifacts]
     blocking_codes: list[str]
+    terminations: dict[uuid.UUID, dict[str, Any]]
 
 
 def _checked(record: object) -> tuple[EvaluationRunInput, _Checked]:
@@ -519,12 +661,14 @@ def _checked(record: object) -> tuple[EvaluationRunInput, _Checked]:
     if not _is_hex64(record.log_sha256):
         raise _fail("invalid_evaluation_run")
     compatibility = _compatibility(record.compatibility_tuple)
-    categories, artifacts = _case_categories(record.cases)
+    categories, artifacts, terminations = _case_categories(record.cases)
     incomplete = any(_SCORE[category] is None for category in categories.values())
     blocking = [_INCOMPLETE_RUN] if incomplete else []
     if type(record.blocking_codes) is not tuple or list(record.blocking_codes) != blocking:
         raise _fail("invalid_evaluation_run")
-    return record, _Checked(record.purpose, compatibility, categories, artifacts, blocking)
+    return record, _Checked(
+        record.purpose, compatibility, categories, artifacts, blocking, terminations
+    )
 
 
 # ------------------------------------------------------------------ server-side facts
@@ -726,6 +870,7 @@ def record_evaluation_run(
             output_tokens=None,
             inference_cost=None,
             **_artifact_fields(checked.artifacts[case_id]),
+            **checked.terminations[case_id],
             created_at=now,
         )
         for case_id, category in sorted(checked.categories.items(), key=lambda item: str(item[0]))
@@ -803,6 +948,8 @@ def _case_view(case: EvaluationCaseResult, *, with_artifacts: bool) -> dict[str,
         "input_tokens": case.input_tokens,
         "output_tokens": case.output_tokens,
         "inference_cost": _text(case.inference_cost),
+        # FTF-0615 S3: why the case ended (None for a run recorded before it was stored)
+        **_termination_columns(case),
     }
     if with_artifacts:
         view.update(_artifact_columns(case))
