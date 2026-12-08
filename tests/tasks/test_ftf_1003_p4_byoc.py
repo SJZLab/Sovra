@@ -20,7 +20,7 @@ import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
@@ -86,6 +86,8 @@ class ServingK8s(t804.FakeK8s):
         self.create_fail_kind: set[str] = set()
         # kinds whose objects a (finalizer-held) delete leaves in place while answering success
         self.survive_delete: set[str] = set()
+        # the answer of the Service / policy delete when the API server refuses it
+        self.delete_result: Any = None
 
     def __call__(self, args, *, stdin=None, timeout=60.0):
         args = list(args)
@@ -142,6 +144,8 @@ class ServingK8s(t804.FakeK8s):
                 return self._items(items, selector)
         if "delete" in args and "service,networkpolicy" in args:
             self.calls.append((tuple(args), stdin, timeout))
+            if self.delete_result is not None:
+                return self.delete_result
             selector = args[args.index("-l") + 1]
             gone = [
                 key
@@ -1423,6 +1427,25 @@ def gpu_tolerations(factory: Any) -> None:
 
 def withdrawal(factory: Any) -> None:
     """A delete that answers success but leaves a Service / policy in place is never verified."""
+    for reason, verified in (("Forbidden", False), ("NotFound", True)):
+        w = World(factory)
+        w.ready_on_first_poll()
+        row = w.start(key=f"withdraw-{reason.lower()}").deployment
+        # nothing is listed afterwards either way: only the delete's own answer differs
+        w.k.objects.clear()
+        w.k.delete_result = R(1, "", f"Error from server ({reason}): the delete answered {reason}")
+        stopped = w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"stop when the Service / policy delete answers {reason}: "
+            f"{'TERMINATED (already gone)' if verified else 'BLOCKED termination_unverified'} ({stopped})",
+            (stopped.status, stopped.code)
+            == (("TERMINATED", None) if verified else ("BLOCKED", "termination_unverified")),
+        )
+    w = World(factory)
+    check(
+        "pod_ready of a lease with no verified Job is False, never an error",
+        w.provider.pod_ready("lease-that-was-never-provisioned") is False,
+    )
     for kind in ("service", "networkpolicy"):
         w = World(factory)
         w.ready_on_first_poll()
@@ -1955,13 +1978,24 @@ def start_edges(factory: Any) -> None:
         )
 
     w = World(factory)
-    w.provider.provision_now = lambda job: types.SimpleNamespace(
+    w.provider.provision_now = lambda job: cast(Any, types.SimpleNamespace)(
         status="BLOCKED", code="Holder_Conflict ", blocked_external=False
     )
     result = w.start(key="odd-refusal")
     check(
         f"a lease refusal is read exactly: 'Holder_Conflict ' is not holder_conflict ({result})",
-        (result.status, result.code) == ("BLOCKED", "Holder_Conflict "),
+        (result.status, result.code) == ("BLOCKED", "Holder_Conflict ")
+        and result.to_dict().get("blocked_external") is not True,
+    )
+    w = World(factory)
+    w.provider.provision_now = lambda job: cast(Any, types.SimpleNamespace)(
+        status="BLOCKED", code="cluster_unreachable", blocked_external=True
+    )
+    result = w.start(key="external-refusal")
+    check(
+        f"a lease refusal that is the cluster's keeps blocked_external ({result})",
+        (result.status, result.code) == ("BLOCKED", "cluster_unreachable")
+        and result.to_dict().get("blocked_external") is True,
     )
 
     w = World(factory)
@@ -1973,14 +2007,22 @@ def start_edges(factory: Any) -> None:
         (result.status, result.code) == ("REFUSED", "deployment_not_found"),
     )
 
-    w = World(factory)
-    w.ready_on_first_poll()
-    w.controller._store = OddStore(w.controller._store, state="Ready ")
-    result = w.start(key="odd-state")
-    check(
-        f"a recorded state 'Ready ' is not ready: never STARTED, the start times out and removes everything ({result})",
-        result.status == "TERMINATED" and not w.k.jobs and not w.k.objects,
-    )
+    for odd in ("Ready ", "Failed "):
+        w = World(factory)
+        w.ready_on_first_poll()
+        store = w.controller._store = OddStore(w.controller._store, state=odd)
+        result = w.start(key=f"odd-state-{odd.strip().lower()}")
+        check(
+            f"a recorded state {odd!r} is read exactly (not ready, not failed): the start times out, "
+            f"records startup_timeout and removes everything ({result} {store.transitions})",
+            result.status == "TERMINATED"
+            and not w.k.jobs
+            and not w.k.objects
+            and any(
+                (t.get("state"), t.get("failure_code")) == ("failed", "startup_timeout")
+                for t in store.transitions
+            ),
+        )
 
 
 def main() -> None:

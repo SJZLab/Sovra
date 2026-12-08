@@ -1325,10 +1325,15 @@ def pod_fail_closed(fx: Any) -> None:
     engine's group cannot be verified gone after a stop -> FAILED termination_unverified, never
     TERMINATED with exit 0."""
 
-    for state, status in ((sc.STATE_BLOCKED, "BLOCKED"), (sc.STATE_FAILED, "REFUSED")):
+    for state, status in (
+        (sc.STATE_BLOCKED, "BLOCKED"),
+        (sc.STATE_FAILED, "REFUSED"),
+        (sc.STATE_BLOCKED.title() + " ", "REFUSED"),  # only the exact blocked state is BLOCKED
+    ):
         pod = Pod(fx)
         launched: list[Any] = []
         documents: list[Any] = []
+        logged: list[Any] = []
 
         def refuse(compiled: Any, state: str = state) -> None:
             raise sc.VllmServingConfigError("vllm_engine_not_installed", "test", state=state)
@@ -1347,10 +1352,15 @@ def pod_fail_closed(fx: Any) -> None:
             probe=ScriptedProbe(),
             stop=threading.Event(),
             run_dir=Path(pod.fx.base) / f"refuse-{uuid.uuid4().hex[:6]}",
-            events=lambda event: None,
+            events=logged.append,
             emit=documents.append,
         )
         last = documents[-1] if documents else {}
+        check(
+            f"pod: the refusal is logged once, as an error with its code ({[e.fields for e in logged]})",
+            [(e.kind, e.fields.get("level"), e.fields.get("message_code")) for e in logged]
+            == [("log", "error", "vllm_engine_not_installed")],
+        )
         check(
             f"pod: the engine identity check refuses ({state}) -> {status} vllm_engine_not_installed, nothing launched ({rc} {last} {launched})",
             rc == sp.EXIT_REFUSED
@@ -1364,6 +1374,59 @@ def pod_fail_closed(fx: Any) -> None:
             and set(last) == {"status", "deployment_id", "code", "outcome"}
             and "sk-pod-key" not in json.dumps(finals),
         )
+
+    # the engine's own start time cannot be read: its group could never be verified -> killed
+    pod = Pod(fx)
+    started: list[Any] = []
+    documents = []
+    launch = _load_entry().stand_in_launcher("serve")
+
+    def recording(argv: Any, env: Any, cwd: Path) -> Any:
+        started.append(launch(argv, env, cwd))
+        return started[-1]
+
+    with mock.patch.object(sp, "process_start_time", lambda pid: None):
+        rc = sp.run_pod(
+            pod.plan(),
+            api_key="sk-pod-key",
+            validate=lambda compiled: None,
+            final=lambda document: None,
+            launch=recording,
+            probe=ScriptedProbe(),
+            stop=threading.Event(),
+            run_dir=Path(pod.fx.base) / f"nostart-{uuid.uuid4().hex[:6]}",
+            events=lambda event: None,
+            emit=documents.append,
+        )
+    last = documents[-1] if documents else {}
+    check(
+        f"pod: an engine whose start time cannot be read -> FAILED engine_exited, the engine killed ({rc} {last})",
+        rc == sp.EXIT_FAILED
+        and (last.get("status"), last.get("code")) == ("FAILED", "engine_exited")
+        and len(started) == 1
+        and started[0].poll() is not None,
+    )
+    for process in started:
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+    # the production launcher keeps the engine's stderr in the engine log (the log head is the
+    # controller's fallback for why a pod ended)
+    log_dir = Path(fx.base) / f"launch-{uuid.uuid4().hex[:6]}"
+    log_dir.mkdir()
+    with (
+        mock.patch.object(sp, "ENGINE_PYTHON", Path(sys.executable)),
+        mock.patch.object(sp, "ENGINE_MODULE", ("-c",)),
+    ):
+        engine = sp.launch_pinned_engine(
+            ["import sys; sys.stdout.write('on-out '); sys.stderr.write('on-err')"], {}, log_dir
+        )
+        engine.wait(30)
+    written = (log_dir / "engine.log").read_text()
+    check(
+        f"pod: the production launcher writes the engine's stdout AND stderr to engine.log ({written!r})",
+        "on-out" in written and "on-err" in written,
+    )
 
     probe = ScriptedProbe()
     with mock.patch.object(sp, "stop_process_group", lambda *a, **k: False):
