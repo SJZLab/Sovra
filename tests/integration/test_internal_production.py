@@ -3212,7 +3212,34 @@ def node_digest(image: str) -> str:
         found |= {d.split("@", 1)[1] for d in digests if "@sha256:" in d}
     if len(found) != 1 or not nodes:
         raise SystemExit(f"no single node digest for {image}: {sorted(found)} on {nodes}")
-    return found.pop()
+    digest = found.pop()
+    # A loaded image is named by its tag only: give it its digest reference too (the same content,
+    # the manifest the node runs), so a pod naming repo@digest finds it, and check each node does.
+    repo = image.rsplit(":", 1)[0]
+    for node in nodes:
+        run(
+            [
+                "docker",
+                "exec",
+                node,
+                "ctr",
+                "-n",
+                "k8s.io",
+                "images",
+                "tag",
+                "--force",
+                f"docker.io/library/{image}",
+                f"docker.io/library/{repo}@{digest}",
+            ],
+            timeout=60,
+        )
+        seen = run(
+            ["docker", "exec", node, "crictl", "inspecti", "-o", "json", f"{repo}@{digest}"],
+            timeout=60,
+        )
+        if seen.returncode != 0:
+            raise SystemExit(f"{node} does not resolve {repo}@{digest}: {seen.stderr[-300:]}")
+    return digest
 
 
 def create_secrets() -> dict[str, dict[str, str]]:
