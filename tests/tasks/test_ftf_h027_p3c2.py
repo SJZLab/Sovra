@@ -46,6 +46,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -496,13 +497,15 @@ def test_routed(tmp: Path) -> None:
         "review": _ep("argilla", _dead_port()),
     }
     with _enforced(_document(**{k: [v] for k, v in down.items()}), tmp):
-        got = {k: pbe._dial(k, v["scheme"], "127.0.0.1", v["port"]) for k, v in down.items()}
+        dialled_down = {
+            k: pbe._dial(k, v["scheme"], "127.0.0.1", v["port"]) for k, v in down.items()
+        }
         undeclared = {k: pbe._dial(k, v["scheme"], "127.0.0.1", SERVICE) for k, v in down.items()}
     check(
         cid,
-        f"a declared destination that is down is unreachable, not refused ({got}); an "
+        f"a declared destination that is down is unreachable, not refused ({dialled_down}); an "
         f"undeclared one is refused ({undeclared})",
-        set(got.values()) == {"unreachable"} and set(undeclared.values()) == {"refused"},
+        set(dialled_down.values()) == {"unreachable"} and set(undeclared.values()) == {"refused"},
     )
     ok = zeq.routed_observation_passes
     check(
@@ -1329,7 +1332,7 @@ def test_measurement() -> None:
     # wiring in the data-flow map).
     imported = sorted(
         {
-            node.module if isinstance(node, ast.ImportFrom) else alias.name
+            str(node.module) if isinstance(node, ast.ImportFrom) else alias.name
             for node in ast.walk(tree)
             if isinstance(node, ast.Import | ast.ImportFrom)
             for alias in node.names
@@ -1375,7 +1378,8 @@ def test_measurement() -> None:
         for surface in SURFACES:
             if ENTRY[surface] in ("connect_in_boundary", "require_browser_origin_in_boundary"):
                 continue
-            _outcome(lambda surface=surface: pbe._entry(surface)("http://127.0.0.1:9/", 1.0))
+            call = pbe._entry(surface)
+            _outcome(partial(call, "http://127.0.0.1:9/", 1.0))
     want_calls = [
         (ENTRY[s], s)
         for s in SURFACES
