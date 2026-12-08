@@ -486,6 +486,24 @@ def test_routed(tmp: Path) -> None:
             and pbe._dial("gateway", "http", "127.0.0.1", dead) == "refused"
             and pbe._dial("history", "tcp", "127.0.0.1", SERVICE) == "refused",
         )
+    # A declared destination that is down is "unreachable", never the typed refusal, on every
+    # kind of boundary function; an undeclared one is the refusal.
+    down = {
+        "data": _ep("store", _dead_port()),
+        "telemetry": _ep("collector", _dead_port()),
+        "history": _ep("temporal", _dead_port(), "tcp"),
+        "gateway": _ep("gw", _dead_port()),
+        "review": _ep("argilla", _dead_port()),
+    }
+    with _enforced(_document(**{k: [v] for k, v in down.items()}), tmp):
+        got = {k: pbe._dial(k, v["scheme"], "127.0.0.1", v["port"]) for k, v in down.items()}
+        undeclared = {k: pbe._dial(k, v["scheme"], "127.0.0.1", SERVICE) for k, v in down.items()}
+    check(
+        cid,
+        f"a declared destination that is down is unreachable, not refused ({got}); an "
+        f"undeclared one is refused ({undeclared})",
+        set(got.values()) == {"unreachable"} and set(undeclared.values()) == {"refused"},
+    )
     ok = zeq.routed_observation_passes
     check(
         cid,
@@ -629,6 +647,24 @@ def test_bound(tmp: Path) -> None:
             "bound to the boundary it was collected under: passed",
             _probe(ev)["status"] == "passed",
         )
+    # The manifest replaced after the process loaded its boundary: the evidence says so.
+    changed_ev = tmp / "changed"
+    with _enforced(doc, tmp, "changing.yaml") as changing, _patched(pbe, "_lookup", _no_dns):
+        pb.runtime_private_boundary()
+        changing.write_text(
+            yaml.safe_dump(_document(gateway=[_ep("gw", COLLECTOR_PORT)]), sort_keys=False),
+            encoding="utf-8",
+        )
+        changed = _observed(pbe.collect(changed_ev))
+        pb._RUNTIME.clear()
+        changed_probe = _probe(changed_ev)
+    check(
+        cid,
+        "a manifest changed since the process loaded it is recorded and never passed "
+        f"({changed['manifest_bound']}, {changed_probe['status']})",
+        changed["manifest_bound"] == "manifest_changed_since_start"
+        and changed_probe["status"] == "failed",
+    )
     other = copy.deepcopy(doc)
     other["surfaces"]["gateway"][0]["port"] = SERVICE + 1 if SERVICE < 65535 else SERVICE - 1
     renamed = copy.deepcopy(doc)
@@ -714,6 +750,36 @@ def test_bound(tmp: Path) -> None:
         and stale["status"] == "stale"
         and two["status"] == "failed",
     )
+    # Evidence named for the probe that cannot be read is that probe's, unreadable: never
+    # traded for the not_run reason (a bad digest with or without a usable probe_id).
+    for label, edit in (
+        ("a bad body digest", lambda b: b.__setitem__("body_sha256", "0" * 64)),
+        (
+            "a bad body digest and no probe_id",
+            lambda b: (b.__setitem__("body_sha256", "0" * 64), b.pop("probe_id")),
+        ),
+        (
+            "a bad body digest and a probe_id that is not a string",
+            lambda b: (b.__setitem__("body_sha256", "0" * 64), b.__setitem__("probe_id", 7)),
+        ),
+    ):
+        broken = tmp / ("unreadable-" + re.sub(r"\W+", "-", label))
+        shutil.copytree(ev, broken)
+        body = json.loads((broken / path.name).read_bytes())
+        edit(body)
+        (broken / path.name).write_text(json.dumps(body), encoding="utf-8")
+        with _enforced(doc, tmp):
+            probe = _probe(broken)
+        check(
+            cid,
+            f"{label}: the probe reads unreadable, not not_run ({probe['status']})",
+            probe["status"] == "unreadable",
+        )
+    (tmp / "garbage").mkdir()
+    (tmp / "garbage" / path.name).write_text("{not json", encoding="utf-8")
+    with _enforced(doc, tmp):
+        probe = _probe(tmp / "garbage")
+    check(cid, f"a corrupt file: unreadable ({probe['status']})", probe["status"] == "unreadable")
     # No evidence: the two not_run reasons stay (FTF-H027-P4b), never missing, never passed.
     none = tmp / "none"
     none.mkdir()
@@ -1227,8 +1293,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         COLLECTOR,
         "a surface dialled on another surface's name",
-        r"            url, policy, surface=surface, timeout=t\n",
-        '            url, policy, surface="gateway", timeout=t\n',
+        r"pb\.guarded_fetch_in_boundary\(url, policy, surface=surface, timeout=t\)",
+        'pb.guarded_fetch_in_boundary(url, policy, surface="gateway", timeout=t)',
     ),
     (
         ROOT / "apps" / "api" / "app" / "main.py",
@@ -1269,6 +1335,24 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (
         COLLECTOR,
+        "any connection failure read as the typed refusal",
+        r"    return pb\.BOUNDARY_REFUSALS\n",
+        "    return (*pb.BOUNDARY_REFUSALS, OSError)\n",
+    ),
+    (
+        COLLECTOR,
+        "a failed guarded dial read as the typed refusal",
+        r"        return \(OutboundPolicyError,\)\n",
+        "        return (Exception,)\n",
+    ),
+    (
+        COLLECTOR,
+        "manifest_bound asserted, not observed",
+        r"    bound = reloaded\.digest == boundary\.digest and [^\n]*\n",
+        "    bound = True\n",
+    ),
+    (
+        COLLECTOR,
         "the listener on a declared port",
         r"            if \(_LOOPBACK, sock\.getsockname\(\)\[1\]\) not in declared:\n"
         r"                break\n",
@@ -1303,6 +1387,12 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         "the binding not checked at all",
         r"    elif unbound:\n        status = \"failed\"\n        reasons \+= unbound\n",
         "",
+    ),
+    (
+        REPORT,
+        "unreadable evidence named for the probe dropped for the not_run reason",
+        r"                claimed_id = named if named in PROBES else None\n",
+        "                claimed_id = None\n",
     ),
     (
         REPORT,

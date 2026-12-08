@@ -595,7 +595,14 @@ def _load_probe(
             raise ValueError("not a probe evidence file")
         claimed = body.pop("body_sha256", None)
         if type(claimed) is not str or hashlib.sha256(_canonical(body)).hexdigest() != claimed:
-            return body.get("probe_id") if isinstance(body.get("probe_id"), str) else None, {
+            # FTF-H027-P3c-2: with no usable probe_id the file's own name says whose evidence it
+            # is (as for a corrupt file below), so it is that probe's, unreadable -- never
+            # dropped in favour of a not_run reason.
+            named = path.name.removesuffix(".evidence.json")
+            claimed_id = body.get("probe_id")
+            if not isinstance(claimed_id, str):
+                claimed_id = named if named in PROBES else None
+            return claimed_id, {
                 **entry,
                 "status": "unreadable",
                 "reasons": ["evidence body digest missing or does not match"],
