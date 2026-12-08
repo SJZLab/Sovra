@@ -617,6 +617,16 @@ def plan_suite(fx: Any) -> None:
         and "".join(arguments[1::2]) == text,
     )
     check("plan json: round trip", parsed == pod.plan() and parsed.to_json() == text)
+    import dataclasses
+
+    request = dict(pod.plan().request)
+    reordered = dataclasses.replace(pod.plan(), request=dict(reversed(list(request.items()))))
+    check(
+        f"plan json: one canonical text whatever the request's key order ({len(request)} keys)",
+        len(request) > 1
+        and list(reordered.request) != list(request)
+        and reordered.to_json() == text,
+    )
     document = json.loads(text)
     for label, change in (
         ("unknown key", {"extra": 1}),

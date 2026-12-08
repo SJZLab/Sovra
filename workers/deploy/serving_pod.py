@@ -306,7 +306,8 @@ def run_pod(
             and clock() - state.last_ready_at <= readiness_window_s(probe_interval_s)
         )
         live = state.live and state.engine_running()
-        ok = live if which == "live" else live and state.ready and fresh
+        # a lookup on the front's own route names, never a pattern on them
+        ok = {"live": live}.get(which, live and state.ready and fresh)
         # Unauthenticated (the kubelet's probe): a status only -- no model name, path, digest,
         # identity or key -- and never an engine request: it reads the last answer of the
         # bounded-cadence authenticated probe (`_supervise`), stale after one whole probe round
