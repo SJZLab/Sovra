@@ -422,6 +422,17 @@ def controller(
         job_leases=SqlJobLeaseStore.from_environment(env, org, request_id="ftf1003p4"),
         identity_key=training._resolve_identity_key(env),
     )
+    provision = provider.provision_now
+
+    def provision_shown(job: Any) -> Any:
+        # a refusal's findings never reach the serving outcome (code only): show them here
+        answer = provision(job)
+        if getattr(answer, "status", None) in ("BLOCKED", "REFUSED"):
+            shown = {k: v for k, v in answer.to_dict().items() if k != "evidence"}
+            print(f"provision refused: {json.dumps(shown, default=str)[:4000]}", flush=True)
+        return answer
+
+    provider.provision_now = provision_shown  # type: ignore[method-assign]
     return ByocServingController(
         organization_id=org,
         settings=cfg,
