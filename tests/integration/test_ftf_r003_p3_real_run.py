@@ -260,6 +260,26 @@ def training_suite() -> None:
     )
     check("the preflight scratch directory is removed", not (job / "preflight").exists())
 
+    # FTF-0710-P1: the real child's peak memory. On this CPU run it is the process's peak
+    # resident set, carried into the receipt exactly as the child reported it; the model was
+    # loaded, so it is at least the base model's weight bytes.
+    memory = receipt.preflight_memory
+    weights = sum(
+        f.stat().st_size
+        for f in Path(json.loads(compiled.config_path.read_text())["base_model"]).glob(
+            "*.safetensors"
+        )
+    )
+    check(
+        f"FTF-0710-P1: the receipt carries the real child's CPU peak resident set "
+        f"({memory}, weights {weights} bytes)",
+        memory.device == "cpu"
+        and len(memory.peak_bytes) == 1
+        and report["memory"] == {"device": "cpu", "peak_bytes": list(memory.peak_bytes)}
+        and weights > 0
+        and memory.peak_bytes[0] >= weights,
+    )
+
     # Real updates: both LoRA factors moved from their initialisation.
     final = load_file(job / "output" / "adapter_model.safetensors")
     early = load_file(job / "output" / "checkpoint-4" / "adapter_model.safetensors")
@@ -544,10 +564,23 @@ def _model_files(directory: Path) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()}
 
 
-def gpu_run(method: str, precision: str, base_model: Path | None) -> int:
+def gpu_run(
+    method: str,
+    precision: str,
+    base_model: Path | None,
+    oversize: tuple[int, int] | None = None,
+) -> int:
     """`--profile gpu`: the GPU profile on THIS host -- the real FTF-0705 probe, then the pinned
     Axolotl on CUDA with the preflight. Without a SUPPORTED NVIDIA profile: BLOCKED_EXTERNAL, exit
-    2, never a pass."""
+    2, never a pass.
+
+    FTF-0710-P1: the receipt must carry the preflight's CUDA peak, one per qualified GPU in their
+    order, each positive and within that GPU's qualified headroom. With `--oversize MICRO_BATCH
+    SEQUENCE_LEN` the same job is run with that batch and sequence length and must instead be
+    refused `preflight_memory_exceeded` (state failed) with no trainer started: no checkpoint and
+    no published adapter. The operator picks a size whose preflight peak lies above 90% of the card
+    but still fits it; a size that does not fit is a CUDA out-of-memory in the preflight, which is
+    `preflight_failed` and FAILS this run (pick a smaller size), never a pass."""
     if base_model is not None and not base_model.is_dir():
         print(f"--base-model {base_model} is not a directory")
         return 64
@@ -570,20 +603,70 @@ def gpu_run(method: str, precision: str, base_model: Path | None) -> int:
         )
         return 2
     files = None if base_model is None else _model_files(base_model)
-    case = fix.build(method=method, dtype=precision, files=files)
-    # The fixture's storage stand-in again (see `compiled_job`); the GPU is what this run proves.
-    result = tr.run_training_job(
-        case.config,
-        case.artifact,
-        profile="gpu",
-        environment=requirements(case.root),
-        connection=fix.fx.CONNECTION,
-        workspace_root=case.root,
-        mount_datasets=fix.mount,
-        splits_of=lambda _m: case.splits(),
-        fetch=case.store.fetch,
+    gpus = tr._qualified_gpus(probed)
+
+    def enlarge(doc: dict[str, Any]) -> None:
+        assert oversize is not None
+        doc["hyperparameters"].update(
+            {"micro_batch_size": oversize[0], "max_seq_length": oversize[1]}
+        )
+
+    case = fix.build(
+        method=method, dtype=precision, files=files, edit=None if oversize is None else enlarge
     )
+
+    def run() -> tr.TrainingRun:
+        # The fixture's storage stand-in again (see `compiled_job`); the GPU is what this proves.
+        return tr.run_training_job(
+            case.config,
+            case.artifact,
+            profile="gpu",
+            environment=requirements(case.root),
+            connection=fix.fx.CONNECTION,
+            workspace_root=case.root,
+            mount_datasets=fix.mount,
+            splits_of=lambda _m: case.splits(),
+            fetch=case.store.fetch,
+        )
+
+    if oversize is not None:
+        refused: sv.AxolotlRunError | None = None
+        try:
+            run()
+        except sv.AxolotlRunError as error:
+            refused = error
+        started = [p for p in case.root.rglob("*") if p.name.startswith("checkpoint-")]
+        published = [p for p in case.root.rglob("adapter_model.safetensors")]
+        check(
+            f"gpu {method}/{precision} at micro_batch_size={oversize[0]}, sequence_len="
+            f"{oversize[1]} is refused preflight_memory_exceeded before the trainer starts "
+            f"(got {None if refused is None else refused.code}, {len(started)} checkpoint(s), "
+            f"{len(published)} adapter(s))",
+            refused is not None
+            and refused.code == "preflight_memory_exceeded"
+            and refused.state == sv.STATE_FAILED
+            and not started
+            and not published,
+        )
+        if FAILURES:
+            print("\n".join(FAILURES))
+            return 1
+        print(f"{CID} real GPU {method}/{precision} oversize run: refused as required")
+        return 0
+    result = run()
     receipt = result.receipt
+    memory = receipt.preflight_memory
+    check(
+        f"the preflight's CUDA peak reached the receipt for each of the {len(gpus)} qualified "
+        f"GPU(s), within its qualified headroom ({memory})",
+        memory.device == "cuda"
+        and len(gpus) > 0
+        and len(memory.peak_bytes) == len(gpus)
+        and all(
+            0 < peak <= sv.qualified_headroom_bytes(gpu)
+            for peak, gpu in zip(memory.peak_bytes, gpus, strict=True)
+        ),
+    )
     check(
         f"gpu {method}/{precision} run completed on cuda after a passing preflight",
         result.environment_status == "SUPPORTED"
@@ -601,7 +684,17 @@ def gpu_run(method: str, precision: str, base_model: Path | None) -> int:
     return 0
 
 
-def _gpu_arguments(argv: list[str]) -> tuple[str, str, Path | None] | None:
+def _gpu_arguments(
+    argv: list[str],
+) -> tuple[str, str, Path | None, tuple[int, int] | None] | None:
+    oversize: tuple[int, int] | None = None
+    if "--oversize" in argv:
+        at = argv.index("--oversize")
+        sizes = argv[at + 1 : at + 3]
+        if len(sizes) != 2 or not all(v.isascii() and v.isdigit() and int(v) > 0 for v in sizes):
+            return None
+        oversize = (int(sizes[0]), int(sizes[1]))
+        argv = argv[:at] + argv[at + 3 :]
     options = dict(zip(argv[::2], argv[1::2], strict=False))
     if len(argv) % 2 or options.get("--profile") != "gpu":
         return None
@@ -612,12 +705,13 @@ def _gpu_arguments(argv: list[str]) -> tuple[str, str, Path | None] | None:
     if method not in ("lora", "qlora") or precision not in ("bf16", "fp16", "fp32"):
         return None
     base = options.get("--base-model")
-    return method, precision, None if base is None else Path(base)
+    return method, precision, None if base is None else Path(base), oversize
 
 
 USAGE = (
     "usage: test_ftf_r003_p3_real_run.py [--network-denied [--require-network-denied]] | "
-    "[--profile gpu [--method lora|qlora] [--precision bf16|fp16|fp32] [--base-model DIR]]"
+    "[--profile gpu [--method lora|qlora] [--precision bf16|fp16|fp32] [--base-model DIR]"
+    " [--oversize MICRO_BATCH SEQUENCE_LEN]]"
 )
 
 
