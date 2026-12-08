@@ -117,7 +117,9 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
     manifest, which declares those stores, the identity provider (`identity`), the gateway
     (`gateway`), the in-cluster MLflow (`registry`, behind its default-deny gate) and OpenBao
     (`secrets`, FTF-R008-P2a2a), Argilla (`review`) and Temporal (`history`, mutual TLS under its
-    own CA; FTF-R008-P2a2b) and the API itself on their surfaces; Argilla's Redis and OpenSearch
+    own CA; FTF-R008-P2a2b) and the API itself on their surfaces; Temporal authorizes every call
+    with a token signed by OpenBao's identity issuer, and reaches OpenBao (8200) only for that
+    issuer's public keys (FTF-R008-P2b); Argilla's Redis and OpenSearch
     serve Argilla only and no Factory process reaches them;
   - `tests/integration/test_internal_production.py` computes this map's strict-privacy verdict
     for that manifest with the same function as this page (`strict_privacy_blockers`). It is
@@ -572,21 +574,27 @@ call_sites:
   - {module: packages.security.boundary_database, symbol: create_platform_engine, transports: [create_engine], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.boundary_refusal, symbol: unless_boundary_enforced, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: GuardedStreamResponse, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _DeadlineWatchdog, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _PinnedHTTPConnection, transports: [HTTPConnection, create_connection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _PinnedHTTPSConnection, transports: [HTTPSConnection, create_connection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _abort_connection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _build_connection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.outbound_guard, symbol: _keep_socket, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _prepare_pinned_connection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: _refuse_if_deadline_expired, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: resolve_and_validate, transports: [getaddrinfo], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: BoundaryStream, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _KeptHTTPConnection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _KeptHTTPSConnection, transports: [HTTPSConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _Watchdog, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open_for_caller, transports: [open_boundary_stream], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _plain_urlopen, transports: [HTTPConnection, build_opener], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _refuse_if_plain_deadline_fired, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: connect_in_boundary, transports: [create_connection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_fetch_in_boundary, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_stream_fetch_in_boundary, transports: [guarded_stream_fetch], route: transport, surface: null, flow: null, wiring: live}
-  - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream, urlopen], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream], route: transport, surface: null, flow: null, wiring: live}
   - {module: workers.deploy.adapters.vllm_adapter.serving_front, symbol: ServingFront, transports: [create_connection], route: raw, surface: null, flow: F37, wiring: live, loopback_proof: proven}
   - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}

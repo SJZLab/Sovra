@@ -16,13 +16,17 @@ verdict (`source_config_invalid`, `cross_tenant_prefix`, `versioning_disabled`,
 `snapshot_unstable`, `source_empty`, `source_too_large`, `unsupported_object_type`,
 `unsupported_multi_object_format`, `encoding_not_allowed`, `source_outside_boundary`,
 `source_refused_by_policy`, `source_credential_unavailable`, `source_unexpected_response`); 503
-`source_unavailable` | `secret_manager_unavailable` | `storage_not_configured`.
+`source_unavailable` | `source_too_slow` | `secret_manager_unavailable` | `storage_not_configured`.
 
 Run answers 200 with the ingestion as it now stands -- `capturing` (more to do), `blocked` (an
 outage: `last_error`, resumable by running again), `completed` (`dataset_id`) or `failed`
 (`failure_code`) -- or 404, 409 `ingestion_in_progress` | `lease_lost`, 503
-`storage_not_configured`. Errors are `{"detail": "<stable_code>"}`. No response carries a source
-key, a bucket, an endpoint, a storage key or a credential.
+`storage_not_configured`. A step's source work is bounded (FTF-H012-P3-F1): 240 s per step, and an
+HTTP source body at no less than 32 KiB/s over 20 s (source_ingestion.STEP_BUDGET_S,
+SOURCE_MIN_RATE_BPS); a source slower than that blocks every step as `source_too_slow` and the
+row's `stalled_steps` counts the steps that stored nothing. Errors are
+`{"detail": "<stable_code>"}`. No response carries a source key, a bucket, an endpoint, a storage
+key or a credential.
 """
 
 from __future__ import annotations

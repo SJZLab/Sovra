@@ -63,6 +63,8 @@ spec:
       annotations:
         sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" $ "service" "argilla") }}
         checksum/start: {{ $.Files.Get "files/argilla/start.sh" | sha256sum }}
+        # A rotated OpenSearch password (FTF-R008-P2b) restarts Argilla with it.
+        sovra.dev/opensearch-users-checksum: {{ include "sovra.secretChecksum" (dict "root" $ "secret" "opensearch") }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -99,6 +101,7 @@ spec:
             - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
             {{- end }}
             - {name: placement-ca, mountPath: /etc/sovra/placement-ca, readOnly: true}
+            - {name: opensearch-ca, mountPath: /etc/sovra/opensearch-ca, readOnly: true}
             - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
             - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
       volumes:
@@ -110,6 +113,7 @@ spec:
         {{- include "sovra.tlsVolume" (dict "root" $ "service" "argilla") | nindent 8 }}
         {{- end }}
         {{- include "sovra.caVolume" $ | nindent 8 }}
+        {{- include "sovra.opensearchTls.caVolume" (dict "root" $) | nindent 8 }}
         {{- include "sovra.providedCaVolume" $ | nindent 8 }}
         {{- include "sovra.secretFiles" (dict "root" $ "items" (eq $role "server" | ternary $serverSecrets $workerSecrets)) | nindent 8 }}
 {{- end }}

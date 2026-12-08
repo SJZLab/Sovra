@@ -75,7 +75,14 @@ from collections import deque
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPException, HTTPMessage, HTTPResponse
+from http.client import (
+    HTTPConnection,
+    HTTPException,
+    HTTPMessage,
+    HTTPResponse,
+    HTTPSConnection,
+    IncompleteRead,
+)
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
@@ -87,11 +94,18 @@ from app.services.project_security_profile import (
 )
 from packages.security.content_free_telemetry import ContentRef, TelemetryEvent, emit_event
 from packages.security.outbound_guard import (
+    FETCH_BODY,
+    HEADER_DEADLINE_S,
+    STREAM_BODY,
+    BodyBudget,
+    BodyMeter,
+    BodyTooSlowError,
     GuardedResponse,
     OutboundGuardError,
     StreamCutError,
     _abort_connection,
     _build_connection,
+    _keep_socket,
     check_max_bytes,
     guarded_fetch,
     guarded_stream_fetch,
@@ -308,6 +322,15 @@ class BoundaryTransportError(PrivacyBoundaryError):
     timeout, oversized response). Stays a failure (Law 17)."""
 
     code = "boundary_transport_failed"
+
+
+class BoundaryDeadlineError(BoundaryTransportError):
+    """An in-boundary exchange that ran past its time budget (FTF-H012-P3-F1): the header
+    phase past its `deadline`, or the body past its `BodyBudget`. The H006-shaped entry
+    points raise it as an `OutboundGuardError` with `deadline_expired` set (a body as
+    `BodyTooSlowError`)."""
+
+    code = "boundary_deadline_exceeded"
 
 
 # Every exception by which the boundary refuses a call before it opens a connection:
@@ -862,15 +885,15 @@ def _open(
     body: bytes | None,
     timeout: float,
     caller_policy: ConnectionPolicy | None = None,
-    deadline: float | None = None,
+    deadline: float = HEADER_DEADLINE_S,
 ) -> tuple[HTTPConnection, HTTPResponse]:
     """Validate the request target, pin the endpoint's validated address, send the
     request and return the open connection and response (body not yet read).
 
-    `deadline` (FTF-H027-P4c-B; seconds from entry, `None` = none) is one total budget for
-    connect, TLS, status line and headers -- the plain FTF-H006 path's watchdog: when it
-    expires the connection is shut down and the call fails as a transport failure. It does
-    not bound the body, which the caller reads and bounds itself."""
+    `deadline` (FTF-H027-P4c-B; seconds from entry; FTF-H012-P3-F1: always finite) is one
+    total budget for connect, TLS, status line and headers -- the plain FTF-H006 path's
+    watchdog: when it expires the connection is shut down and the call fails with
+    `BoundaryDeadlineError`. The body is bounded by the caller's `BodyMeter`."""
     started = time.monotonic()
     parsed = urlsplit(url)
     path = parsed.path or "/"
@@ -885,28 +908,39 @@ def _open(
     # A budget already spent before the connection is built needs no separate check: its
     # non-positive socket timeout fails the connect (a transport failure, before any byte is
     # sent) and its watchdog fires at once.
-    remaining = None if deadline is None else deadline - (time.monotonic() - started)
+    if not _valid_deadline(deadline):
+        raise InvalidBoundaryRequestError("deadline must be a positive finite number")
+    remaining: float = deadline - (time.monotonic() - started)
+    if remaining <= 0:
+        # Spent before any socket: a failed call, with no request sent.
+        raise BoundaryTransportError("in-boundary call exceeded its deadline")
     conn: HTTPConnection = _build_connection(
         endpoint.scheme,
         endpoint.host,
         pinned_ip,
         endpoint.port,
-        timeout if remaining is None else min(timeout, remaining),
+        min(timeout, remaining),
     )
     watchdog = None if remaining is None else _Watchdog(conn, remaining)
     try:
         conn.request(method, path, body=body, headers=request_headers)
+        _keep_socket(conn)
         response = conn.getresponse()
     except (OSError, HTTPException, UnicodeError, ValueError):
-        if watchdog is not None:
-            watchdog.finish()
+        fired = watchdog is not None and watchdog.finish()
         conn.close()
+        if fired:
+            raise BoundaryDeadlineError("in-boundary call exceeded its deadline") from None
         # `from None`: the cause's message can carry the server's bytes or the
         # path, and a logged traceback would print it.
         raise BoundaryTransportError("in-boundary connection failed") from None
     if watchdog is not None and watchdog.finish():
         conn.close()
-        raise BoundaryTransportError("in-boundary call exceeded its deadline")
+        raise BoundaryDeadlineError("in-boundary call exceeded its deadline")
+    # The body's per-read timeout is the caller's `timeout` again, not the header remainder.
+    kept = getattr(conn, "_sovra_sock", None)
+    if kept is not None:
+        kept.settimeout(timeout)
     return conn, response
 
 
@@ -943,7 +977,8 @@ class _Watchdog:
 
 
 def _valid_deadline(deadline: object) -> bool:
-    return deadline is None or (
+    # FTF-H012-P3-F1: `None` (no total bound) is no longer a valid deadline.
+    return (
         not isinstance(deadline, bool)
         and isinstance(deadline, int | float)
         and math.isfinite(deadline)
@@ -958,17 +993,25 @@ def _perform(
     headers: dict[str, str],
     body: bytes | None,
     timeout: float,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = FETCH_BODY,
 ) -> tuple[int, dict[str, str], bytes]:
-    conn, response = _open(url, endpoint, method, headers, body, timeout)
+    conn, response = _open(url, endpoint, method, headers, body, timeout, deadline=deadline)
+    meter = BodyMeter(lambda: _abort_connection(conn), body_budget)
     try:
         raw = response.read(_MAX_RESPONSE_BYTES + 1)
         status = response.status
         response_headers = dict(response.getheaders())
         owed = response.length or 0
     except (OSError, HTTPException, UnicodeError, ValueError):
+        if meter.expired:
+            raise BoundaryDeadlineError("in-boundary response exceeded its time budget") from None
         raise BoundaryTransportError("in-boundary connection failed") from None
     finally:
+        meter.stop()
         conn.close()
+    if meter.expired:
+        raise BoundaryDeadlineError("in-boundary response exceeded its time budget")
     # read(amt) stops quietly when the peer closes early; bytes still owed under
     # the declared Content-Length mean a truncated body, never a complete one.
     if owed > 0 and len(raw) <= _MAX_RESPONSE_BYTES:
@@ -1024,6 +1067,8 @@ def _fetch(
     body: object,
     timeout: object,
     allow_telemetry: bool,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = FETCH_BODY,
 ) -> BoundaryFetchResult:
     if type(method) is not str or method not in _FETCH_METHODS:
         raise InvalidBoundaryRequestError("method is not permitted")
@@ -1041,6 +1086,11 @@ def _fetch(
         timeout=timeout,
         allow_telemetry=allow_telemetry,
     )
+    # The deadline is checked by _open, before any socket.
+    if type(body_budget) is not BodyBudget:
+        raise InvalidBoundaryRequestError("body_budget must be a BodyBudget")
+    if body_budget.min_rate_bps is not None:
+        raise InvalidBoundaryRequestError("a buffered fetch takes a total only (one read)")
     status, response_headers, raw = _perform(
         cast(str, url),
         endpoint,
@@ -1048,6 +1098,8 @@ def _fetch(
         request_headers,
         body,
         cast(float, timeout),
+        deadline,
+        body_budget,
     )
     return BoundaryFetchResult(
         name, endpoint.name, status, MappingProxyType(response_headers), raw, decision
@@ -1102,8 +1154,12 @@ def boundary_fetch(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 10.0,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = FETCH_BODY,
 ) -> BoundaryFetchResult:
-    """Perform one in-boundary HTTP(S) effect, or raise a coded refusal before any socket."""
+    """Perform one in-boundary HTTP(S) effect, or raise a coded refusal before any socket.
+    `deadline` bounds connect to headers and `body_budget` the (capped) body; either one
+    spent is `BoundaryDeadlineError` (FTF-H012-P3-F1)."""
     try:
         return _fetch(
             boundary,
@@ -1118,6 +1174,8 @@ def boundary_fetch(
             body=body,
             timeout=timeout,
             allow_telemetry=False,
+            deadline=deadline,
+            body_budget=body_budget,
         )
     except BOUNDARY_REFUSALS as exc:
         _record_refusal(surface, exc)
@@ -1168,6 +1226,10 @@ def send_boundary_telemetry(
     )
 
 
+# One socket read of a metered boundary stream (FTF-H012-P3-F1).
+_READ_STEP = 64 * 1024
+
+
 class BoundaryStream(AbstractContextManager["BoundaryStream"]):
     """An open in-boundary response whose body the caller reads in pieces.
 
@@ -1185,6 +1247,7 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
         decision: EffectDecision,
         conn: HTTPConnection,
         response: HTTPResponse,
+        body_budget: BodyBudget = STREAM_BODY,
     ) -> None:
         self.surface = surface
         self.endpoint_name = endpoint_name
@@ -1194,12 +1257,59 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
         self.headers: HTTPMessage = response.msg
         self._conn = conn
         self._response = response
+        # FTF-H012-P3-F1: the body's time budget and rate floor, on every read.
+        self._meter = BodyMeter(lambda: _abort_connection(conn), body_budget)
+
+    def rebudget(self, body_budget: BodyBudget) -> None:
+        """Replaces the body's budget, from now (the caller's, set right after opening)."""
+        self._meter.stop()
+        self._meter = BodyMeter(lambda: _abort_connection(self._conn), body_budget)
+
+    def _metered(self, data: bytes) -> bytes:
+        """Accounts one read; a read the meter cut short is never a quiet end of data."""
+        try:
+            # check() refuses every read once the watchdog has fired.
+            self._meter.check(len(data))
+        except BodyTooSlowError:
+            raise BoundaryDeadlineError("in-boundary response exceeded its time budget") from None
+        if not data:
+            self._meter.stop()
+        return data
+
+    def _read_one(self, want: int) -> bytes:
+        """One socket read (`read1`); a response object without one (a stand-in that holds its
+        body in memory) is read with `read`."""
+        read1 = getattr(self._response, "read1", None)
+        return bytes(read1(want) if read1 is not None else self._response.read(want))
+
+    def _read_metered(self, amt: int | None) -> bytes:
+        """Reads `amt` bytes (all, for None) one socket read at a time, metering each, so a
+        rate floor binds inside one large read and not only between reads."""
+        parts: list[bytes] = []
+        got = 0
+        while amt is None or got < amt:
+            want = _READ_STEP if amt is None else min(amt - got, _READ_STEP)
+            try:
+                chunk = self._read_one(want)
+            except (OSError, HTTPException, ValueError):
+                if self._meter.expired:
+                    raise BoundaryDeadlineError(
+                        "in-boundary response exceeded its time budget"
+                    ) from None
+                raise BoundaryTransportError("in-boundary read failed") from None
+            self._metered(chunk)
+            if not chunk:
+                break
+            parts.append(chunk)
+            got += len(chunk)
+        return b"".join(parts)
 
     def read(self, amt: int | None = None) -> bytes:
-        try:
-            data = self._response.read(amt)
-        except (OSError, HTTPException, ValueError):
-            raise BoundaryTransportError("in-boundary read failed") from None
+        if amt is None and self._response.length is not None:
+            # A whole-body read of a sized body is a read of its declared size, so its
+            # truncation is the sized-read rule below (FTF-H012-P3-F1).
+            amt = self._response.length
+        data = self._read_metered(amt)
         # http.client's read(amt) returns b"" when the peer closes early, even with
         # bytes of the declared Content-Length still owed: a truncated object would
         # pass as a complete one. That is a transport failure, not an end of data.
@@ -1214,6 +1324,7 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
         return data
 
     def close(self) -> None:
+        self._meter.stop()
         # The response owns the socket file once the server answered
         # `Connection: close`; closing only the connection would leak it.
         self._response.close()
@@ -1237,11 +1348,14 @@ def open_boundary_stream(
     body: bytes | None = None,
     timeout: float = 10.0,
     caller_policy: ConnectionPolicy | None = None,
-    deadline: float | None = None,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = STREAM_BODY,
 ) -> BoundaryStream:
     """Open one in-boundary HTTP(S) exchange and hand back the response stream,
     or raise a coded refusal before any socket. The caller closes the stream.
-    `deadline`: one total budget for connect, TLS, status line and headers (`_open`)."""
+    `deadline`: one total budget for connect, TLS, status line and headers (`_open`);
+    `body_budget`: the body's (FTF-H012-P3-F1). A caller streaming a large body passes its
+    own budget with a rate floor."""
     try:
         return _open_stream(
             boundary,
@@ -1257,6 +1371,7 @@ def open_boundary_stream(
             timeout=timeout,
             caller_policy=caller_policy,
             deadline=deadline,
+            body_budget=body_budget,
         )
     except BOUNDARY_REFUSALS as exc:
         _record_refusal(surface, exc)
@@ -1277,7 +1392,8 @@ def _open_stream(
     body: bytes | None,
     timeout: float,
     caller_policy: ConnectionPolicy | None,
-    deadline: float | None = None,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = STREAM_BODY,
 ) -> BoundaryStream:
     if type(method) is not str or method not in _STREAM_METHODS:
         raise InvalidBoundaryRequestError("method is not permitted")
@@ -1285,8 +1401,9 @@ def _open_stream(
         raise InvalidBoundaryRequestError("body must be bytes")
     if caller_policy is not None and type(caller_policy) is not ConnectionPolicy:
         raise InvalidBoundaryRequestError("caller_policy must be a ConnectionPolicy")
-    if not _valid_deadline(deadline):
-        raise InvalidBoundaryRequestError("deadline must be a positive finite number")
+    # The deadline is checked by _open, before any socket.
+    if type(body_budget) is not BodyBudget:
+        raise InvalidBoundaryRequestError("body_budget must be a BodyBudget")
     name, endpoint, decision, request_headers = _admit(
         boundary,
         surface,
@@ -1302,7 +1419,7 @@ def _open_stream(
     conn, response = _open(
         url, endpoint, method, request_headers, body, float(timeout), caller_policy, deadline
     )
-    return BoundaryStream(name, endpoint.name, decision, conn, response)
+    return BoundaryStream(name, endpoint.name, decision, conn, response, body_budget)
 
 
 def boundary_profiles(boundary: PrivateBoundary) -> dict[str, Any]:
@@ -1345,6 +1462,10 @@ class BoundaryURLResponse(AbstractContextManager["BoundaryURLResponse"]):
     def read(self, amt: int | None = None) -> bytes:
         try:
             return self._stream.read(amt)
+        except BoundaryDeadlineError:
+            # An `OSError`, as urllib callers expect, and a `TimeoutError` so a caller can
+            # tell "too slow" from a failed read.
+            raise TimeoutError("in-boundary read exceeded its time budget") from None
         except BoundaryTransportError:
             raise OSError("in-boundary read failed") from None
 
@@ -1358,16 +1479,172 @@ class BoundaryURLResponse(AbstractContextManager["BoundaryURLResponse"]):
 _MAX_ERROR_BODY_BYTES = 64 * 1024
 
 
+def _refuse_if_plain_deadline_fired(conn: HTTPConnection) -> None:
+    """A deadline that ran out while there was no socket yet (a slow name lookup) is honoured
+    as soon as the socket exists: the connection is closed and the call fails."""
+    fired = getattr(conn, "_sovra_fired", None)
+    if fired is not None and fired.is_set():
+        # urllib's opener closes the connection on this error.
+        raise OSError("call deadline exceeded before the connection was established")
+
+
+class _KeptHTTPConnection(HTTPConnection):
+    """An HTTP connection that keeps its socket after the response takes it over, so a
+    watchdog can still shut it down (FTF-H012-P3-F2)."""
+
+    def connect(self) -> None:
+        super().connect()
+        _keep_socket(self)
+        _refuse_if_plain_deadline_fired(self)
+
+
+class _KeptHTTPSConnection(HTTPSConnection):
+    """`_KeptHTTPConnection` over TLS: the kept socket is the wrapped one."""
+
+    def connect(self) -> None:
+        super().connect()
+        _keep_socket(self)
+        _refuse_if_plain_deadline_fired(self)
+
+
+def _plain_deadline_error() -> urllib.error.URLError:
+    return urllib.error.URLError(TimeoutError("call exceeded its deadline"))
+
+
+class _PlainURLResponse(AbstractContextManager["_PlainURLResponse"]):
+    """urllib's response on the no-boundary path, its body read under the caller's
+    `BodyBudget` one socket read at a time (FTF-H012-P3-F2). A body past its budget is a
+    `TimeoutError`, as on the boundary path; a sized body cut short is `IncompleteRead`, as
+    urllib's own `read` raises. Everything else is urllib's response unchanged."""
+
+    def __init__(self, response: HTTPResponse, meter: BodyMeter) -> None:
+        self._response = response
+        self._meter = meter
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._response, name)
+
+    def read(self, amt: int | None = None) -> bytes:
+        # As urllib's own `read`: a whole read of a sized body raises IncompleteRead when it is
+        # cut short, a sized `read(n)` returns what arrived (its caller checks the length).
+        whole = amt is None
+        parts: list[bytes] = []
+        got = 0
+        while amt is None or got < amt:
+            want = _READ_STEP if amt is None else min(amt - got, _READ_STEP)
+            try:
+                chunk = self._response.read1(want)
+            except (OSError, HTTPException):
+                if self._meter.expired:
+                    raise TimeoutError("read exceeded its time budget") from None
+                raise
+            try:
+                self._meter.check(len(chunk))
+            except BodyTooSlowError:
+                raise TimeoutError("read exceeded its time budget") from None
+            if not chunk:
+                self._meter.stop()
+                break
+            parts.append(chunk)
+            got += len(chunk)
+        data = b"".join(parts)
+        if whole and (self._response.length or 0) > 0:
+            raise IncompleteRead(data, self._response.length)
+        return data
+
+    def close(self) -> None:
+        self._meter.stop()
+        self._response.close()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def _plain_urlopen(
+    request: urllib.request.Request, *, timeout: float, deadline: float, body_budget: BodyBudget
+) -> _PlainURLResponse:
+    """`urllib.request.urlopen` with the FTF-H012-P3-F2 bounds (see `urlopen_in_boundary`)."""
+    if not _valid_deadline(deadline):
+        raise InvalidBoundaryRequestError("deadline must be a positive finite number")
+    if type(body_budget) is not BodyBudget:
+        raise InvalidBoundaryRequestError("body_budget must be a BodyBudget")
+    opened: list[HTTPConnection] = []
+    fired = threading.Event()
+
+    def kept(cls: type[HTTPConnection]) -> Any:
+        def make(host: str, **kwargs: Any) -> HTTPConnection:
+            conn = cls(host, **kwargs)
+            conn._sovra_fired = fired  # type: ignore[attr-defined]
+            opened.append(conn)
+            return conn
+
+        return make
+
+    class _HTTP(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request) -> HTTPResponse:
+            return self.do_open(kept(_KeptHTTPConnection), req)
+
+    class _HTTPS(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> HTTPResponse:
+            return self.do_open(kept(_KeptHTTPSConnection), req, context=self._context)  # type: ignore[attr-defined]
+
+    def abort_all() -> None:
+        for conn in list(opened):
+            _abort_connection(conn)
+
+    # The watchdog and the caller decide under one lock: either the watchdog fires (and
+    # aborts) before the caller finishes the header phase, or it never fires at all.
+    lock = threading.Lock()
+    finished = [False]
+
+    def expire() -> None:
+        with lock:
+            if finished[0]:
+                return
+            fired.set()
+            abort_all()
+
+    def finish() -> bool:
+        with lock:
+            finished[0] = True
+        watchdog.cancel()
+        return fired.is_set()
+
+    watchdog = threading.Timer(deadline, expire)
+    watchdog.daemon = True
+    watchdog.start()
+    opener = urllib.request.build_opener(_HTTP(), _HTTPS())
+    try:
+        response = opener.open(request, timeout=min(timeout, deadline))
+    except BaseException:
+        if finish():
+            raise _plain_deadline_error() from None
+        raise
+    if finish():
+        response.close()
+        raise _plain_deadline_error()
+    # The body's reads wait up to the caller's own `timeout` again, not the header remainder.
+    kept_sock = getattr(opened[-1], "_sovra_sock", None) if opened else None
+    if kept_sock is not None:
+        kept_sock.settimeout(timeout)
+    return _PlainURLResponse(response, BodyMeter(abort_all, body_budget))
+
+
 def urlopen_in_boundary(
     request: urllib.request.Request,
     *,
     boundary: PrivateBoundary | None,
     surface: str,
     timeout: float,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = STREAM_BODY,
 ) -> Any:
     """`urllib.request.urlopen` for code that has one, through the declared boundary.
 
-    No boundary: plain urllib, exactly as before. With one: `open_boundary_stream` on
+    No boundary: urllib's own opener (proxies, redirects, error answers as before), bounded
+    like every other outbound call (FTF-H012-P3-F2): `deadline` covers connect to headers and
+    a watchdog aborts the socket when it is spent, the body is read under `body_budget`, and
+    an invalid deadline or budget is refused before any socket. With one: `open_boundary_stream` on
     `surface` at the boundary's own profile, and the urllib error shapes kept so every
     caller's handling is unchanged -- a non-2xx answer (redirects included: none is
     followed off the declared endpoint) raises `urllib.error.HTTPError`, a failed
@@ -1375,7 +1652,7 @@ def urlopen_in_boundary(
     raises its own coded error (`PrivacyBoundaryError` or FTF-0901's), so it can never
     be read or retried as an outage."""
     if boundary is None:
-        return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310
+        return _plain_urlopen(request, timeout=timeout, deadline=deadline, body_budget=body_budget)
     headers = {k: v for k, v in request.header_items() if k.lower() != "host"}
     try:
         stream = open_boundary_stream(
@@ -1386,8 +1663,14 @@ def urlopen_in_boundary(
             headers=headers,
             body=cast("bytes | None", request.data),
             timeout=timeout,
+            deadline=deadline,
+            body_budget=body_budget,
             **boundary_profiles(boundary),
         )
+    except BoundaryDeadlineError:
+        raise urllib.error.URLError(
+            TimeoutError("in-boundary call exceeded its deadline")
+        ) from None
     except BoundaryTransportError:
         raise urllib.error.URLError("in-boundary connection failed") from None
     if stream.status >= 300:
@@ -1414,7 +1697,8 @@ def _open_for_caller(
     headers: dict[str, str] | None,
     body: bytes | None,
     timeout: float,
-    deadline: float | None = None,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = STREAM_BODY,
 ) -> BoundaryStream:
     """The H006-shaped entry for both caller variants (FTF-H027-P4c): the caller's policy
     shapes the URL and must admit the pinned address, then the boundary opens the exchange.
@@ -1432,8 +1716,13 @@ def _open_for_caller(
             timeout=timeout,
             caller_policy=policy,
             deadline=deadline,
+            body_budget=body_budget,
             **boundary_profiles(boundary),
         )
+    except BoundaryDeadlineError:
+        exc = OutboundGuardError("in-boundary call exceeded its deadline")
+        exc.deadline_expired = True
+        raise exc from None
     except BoundaryTransportError:
         raise OutboundGuardError("in-boundary connection failed") from None
     except (PrivacyBoundaryError, SecurityProfileEnforcementError):
@@ -1460,16 +1749,27 @@ class BoundaryGuardedStream(AbstractContextManager["BoundaryGuardedStream"]):
         if self._closed:
             return b""
         response = self._stream._response
+        meter = self._stream._meter
         try:
             data = response.read1(size)
         except OSError:
             # A socket failure (timeout, reset, TLS) reaches the caller exactly as it does on
-            # the plain path, so the caller's own classification is unchanged.
+            # the plain path, so the caller's own classification is unchanged -- unless the
+            # meter shut the socket down, which is a body past its budget (FTF-H012-P3-F1).
+            if meter.expired:
+                raise BodyTooSlowError("the response body exceeded its time budget") from None
             raise
         except (HTTPException, ValueError):
+            if meter.expired:
+                raise BodyTooSlowError("the response body exceeded its time budget") from None
             raise StreamCutError("in-boundary stream read failed") from None
+        # A read the meter cut short is never a quiet end of data: check() refuses every read
+        # once the watchdog has fired (FTF-H012-P3-F1).
+        meter.check(len(data))
         if not data and size != 0 and (response.length or 0) > 0:
             raise StreamCutError("in-boundary stream ended before its declared length")
+        if not data:
+            meter.stop()
         return data
 
     def close(self) -> None:
@@ -1491,7 +1791,8 @@ def guarded_stream_fetch_in_boundary(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 10.0,
-    deadline: float | None = None,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = STREAM_BODY,
 ) -> Any:
     """FTF-H006 `guarded_stream_fetch` through the process boundary (FTF-H027-P4c). No
     boundary: `guarded_stream_fetch` itself, unchanged. With one: the caller's H006 policy
@@ -1509,15 +1810,20 @@ def guarded_stream_fetch_in_boundary(
             body=body,
             timeout=timeout,
             deadline=deadline,
+            body_budget=body_budget,
         )
     if not _valid_deadline(deadline):
         # The plain path's own error for a malformed deadline, before any socket.
         raise OutboundGuardError("deadline must be a positive finite number of seconds")
     # FTF-H027-P4c-B: the deadline is enforced through the boundary by the same watchdog
     # as on the plain path (`_open`), never dropped to a per-read timeout.
+    if type(body_budget) is not BodyBudget:
+        raise OutboundGuardError("body_budget must be a BodyBudget")
     stream = _open_for_caller(
         boundary, surface, url, policy, method, headers, body, timeout, deadline
     )
+    # The body's own budget from here on (FTF-H012-P3-F1); the header phase was `deadline`.
+    stream.rebudget(body_budget)
     return BoundaryGuardedStream(stream, url)
 
 
@@ -1531,6 +1837,8 @@ def guarded_fetch_in_boundary(
     body: bytes | None = None,
     timeout: float = 10.0,
     max_bytes: int | None = None,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = FETCH_BODY,
 ) -> GuardedResponse:
     """FTF-H006 `guarded_fetch`'s signature and result, through the process boundary.
 
@@ -1541,6 +1849,10 @@ def guarded_fetch_in_boundary(
     caller's policy must also admit the address the boundary pinned. A refusal
     maps to H006's `OutboundPolicyError` (a policy denial, never an outage) and a
     transport failure to `OutboundGuardError`, so callers keep their handling."""
+    if type(body_budget) is not BodyBudget:
+        raise OutboundGuardError("body_budget must be a BodyBudget")
+    if body_budget.min_rate_bps is not None:
+        raise OutboundGuardError("a non-stream fetch takes a total only (size it from the body)")
     check_max_bytes(max_bytes)
     boundary = runtime_private_boundary()
     if boundary is None:
@@ -1552,8 +1864,12 @@ def guarded_fetch_in_boundary(
             body=body,
             timeout=timeout,
             max_bytes=max_bytes,
+            deadline=deadline,
+            body_budget=body_budget,
         )
-    stream = _open_for_caller(boundary, surface, url, policy, method, headers, body, timeout)
+    stream = _open_for_caller(
+        boundary, surface, url, policy, method, headers, body, timeout, deadline, body_budget
+    )
     try:
         with stream:
             data = read_capped(stream.read, max_bytes)
@@ -1563,5 +1879,7 @@ def guarded_fetch_in_boundary(
                 body=data,
                 final_url=url,
             )
+    except (BoundaryDeadlineError, BodyTooSlowError):
+        raise BodyTooSlowError("in-boundary response exceeded its time budget") from None
     except BoundaryTransportError:
         raise OutboundGuardError("in-boundary read failed") from None

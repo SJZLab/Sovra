@@ -1000,6 +1000,15 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "S18",
     ),
     (
+        "keytool given the keystore password as a bare -storepass",
+        _sub(
+            "script:opensearch/start.sh",
+            "keytool -exportcert -rfc -alias ca -keystore /tmp/ca.p12 -storepass:env KS",
+            'keytool -exportcert -rfc -alias ca -keystore /tmp/ca.p12 -storepass "$KS"',
+        ),
+        "S18",
+    ),
+    (
         "the Temporal schema tool given its password on its command line",
         _sub(
             "script:temporal/schema.sh",
@@ -3296,17 +3305,29 @@ echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
 rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
 """
 
+
+def _still_running(cmd: str, seconds: int) -> str:
+    """A long-running start step (A3): `cmd` runs in the background for `seconds` and passes
+    (step_ok=1) only if it is still running then, its secret-using start-up done and not failed;
+    it is then stopped. Its exit status is not used: images differ in what `timeout` returns (the
+    Postgres image's exits 0 after a smart shutdown)."""
+    return (
+        f"{cmd} > /dev/null 2>&1 & p=$!; sleep {seconds}; "
+        "if kill -0 $p 2>/dev/null; then echo step_ok=1; kill $p; fi; wait $p; echo step_rc=$?"
+    )
+
+
 # (service, the step it runs, run options): each the shipped service through `docker compose run`
 # with its own image, secrets and mounts; a long-running process is stopped after its secret-using
 # start-up steps.
 ARGV_STEPS = (
-    ("temporal-schema", "sh /etc/sovra/schema.sh > /dev/null 2>&1", ()),
-    ("opensearch", "timeout 40 sh /etc/sovra/start.sh > /dev/null 2>&1", ()),
-    ("argilla-server", "timeout 90 bash /etc/sovra/start.sh server > /dev/null 2>&1", ()),
-    ("mlflow", "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1", ()),
+    ("temporal-schema", "sh /etc/sovra/schema.sh > /dev/null 2>&1 && echo step_ok=1", ()),
+    ("opensearch", _still_running("sh /etc/sovra/start.sh", 40), ()),
+    ("argilla-server", _still_running("bash /etc/sovra/start.sh server", 90), ()),
+    ("mlflow", _still_running("sh /opt/mlflow/entrypoint.sh", 60), ()),
     (
         "postgres",
-        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf > /dev/null 2>&1",
+        _still_running("docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf", 60),
         ("-e", "PGDATA=/tmp/sovra-argv-pgdata"),
     ),
 )
@@ -3336,7 +3357,10 @@ def argv_live_checks(env: dict[str, str]) -> None:
     OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding) no process's
     command line holds a mounted secret's value; a step that does put one there is caught."""
     control = argv_sample(
-        env, "temporal-schema", 'sh -c "sleep 3; true" "$(cat /run/secrets/sovra_db_temporal)"', ()
+        env,
+        "temporal-schema",
+        'python3 -c "import time; time.sleep(0.03)" "$(cat /run/secrets/sovra_db_temporal)"',
+        (),
     )
     live_check(
         "P13",
@@ -3349,7 +3373,7 @@ def argv_live_checks(env: dict[str, str]) -> None:
         live_check(
             "P13",
             f"{service}: no command line during its start holds a mounted secret's value",
-            re.search(r"argv_samples=[1-9]\d* argv_hits=0(?!\d)", out),
+            "step_ok=1" in out and re.search(r"argv_samples=[1-9]\d* argv_hits=0(?!\d)", out),
             out,
         )
 

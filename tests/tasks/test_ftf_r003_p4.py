@@ -1424,6 +1424,51 @@ def base_suite() -> None:
 
     changed("file replaced by a symlink to the same bytes", symlinked)
 
+    # FTF-R003-P4-F2: the window after the run's own check. The base changes during the first
+    # beat (after the lease reads); the supervisor, handed the compiled manifest by the live
+    # path, refuses before any child, on the fresh run and on the resume.
+    class BaseChangedAtFirstBeat(Store):
+        def __init__(self, base: Path) -> None:
+            super().__init__()
+            self.base = base
+
+        def beat(self, token: str) -> Any:
+            if not self.beats:
+                first_file(self.base).write_bytes(b"changed during the first beat")
+            return super().beat(token)
+
+    for path in ("fresh run", "resume"):
+        c, j, d = compiled()
+        record = t3.scratch("rec")
+        out = j / "output"
+        source = t2.synthetic_output(t3.scratch("syn") / "output", steps=(4, 8))
+        if path == "resume":
+            t2.supervise(c, j, t3.trainer(source, out, t3.scratch("r")))
+            shutil.rmtree(out / "checkpoint-8")
+            for leftover in out.iterdir():
+                if leftover.is_file():
+                    leftover.unlink()
+        publication = j / "publication.json"
+        before = t2.sha(publication) if publication.exists() else None
+        configs = sorted(x.name for x in (j / "axolotl").iterdir())
+        late = BaseChangedAtFirstBeat(base_of(j))
+        exit_code, result = run_command(
+            j, d, store=late, interpreter=t3.trainer(source, out, record)
+        )
+        check(
+            f"{path}: the base changed during the first beat: base_modified (got {result})",
+            exit_code != cli.EXIT_SUPPORTED
+            and result.get("status") in ("BLOCKED", "FAILED")
+            and result.get("code") == "base_modified",
+        )
+        check(
+            f"{path}: ...after the first beat, no child, nothing published or written",
+            len(late.beats) >= 1
+            and launches(record) == []
+            and (t2.sha(publication) if publication.exists() else None) == before
+            and sorted(x.name for x in (j / "axolotl").iterdir()) == configs,
+        )
+
     # The recorded value edited: the manifest digest refuses it.
     _c, j, d = compiled()
     manifest = j / "axolotl" / "compiled.json"
