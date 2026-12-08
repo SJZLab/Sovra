@@ -1301,13 +1301,24 @@ def part_c() -> None:
             else:
                 w.clock[0] += store.LEASE_TTL + timedelta(seconds=1)
                 w.connections[cid].connection_status = "revoked"
+            api.requests.clear()
+            calls_before = len(w.storage.calls)
             ended = w.run(cid, view["id"], runtime=runtime)
+            during = w.storage.calls[calls_before:]
+            opened = "create" in during
             w.clock[0] = saved_clock
             check(
                 "C",
-                f"a cancel whose step died ends cancelled when {label} "
-                f"({ended['status']}, {ended['failure_code']})",
-                ended["status"] == "cancelled" and ended["failure_code"] is None,
+                f"a cancel whose step died ends cancelled when {label}, calling no source and "
+                f"opening no upload ({ended['status']}, {ended['failure_code']}, "
+                f"{len(api.requests)} requests, {opened})",
+                ended["status"] == "cancelled"
+                and ended["failure_code"] is None
+                and api.requests == []
+                and not opened
+                # The cancel is ended straight away: the extract is removed once, not after a
+                # failed attempt at the step.
+                and during.count("delete") == 1,
             )
 
         # Held-out rows stay invisible to a caller without held-out access.
@@ -1354,6 +1365,35 @@ def part_g() -> None:
         and "Until=2026-12-01T00%3A00%3A00Z" in url
         and "until=" not in url
         and "since=" not in url,
+    )
+    base_trace = p3.traced({**p3.CONFIG})
+    for label, sent, want in (
+        ("a list of the two names", ["start", "end"], "source_config_invalid"),
+        ("only a start", {"start": "since"}, "source_config_invalid"),
+        ("an extra key", {"start": "since", "end": "until", "step": "x"}, "source_config_invalid"),
+        ("two names differing only in case", {"start": "since", "end": "Since"}, None),
+    ):
+        got_params = code_of(
+            lambda sent=sent: rest.parse_rest_source_grant(
+                {**base_trace, "time_params": sent}, p3.CREDENTIAL, source_type="agent_traces"
+            )
+        )
+        check("G", f"time_params as {label}: {want} ({got_params})", got_params == want)
+    mixed = trace_grant(
+        fields=["id", "Label"],
+        trace_schema={
+            "at": "string",
+            "id": sorted(rest.TRACE_TYPES),
+            "Label": sorted(rest.TRACE_TYPES),
+        },
+    )
+    labelled = Paged(n=3, page=3)
+    for r in labelled.records:
+        r["Label"] = r.pop("label")
+    check(
+        "G",
+        "schema fields are matched exactly as declared (a mixed-case field)",
+        code_of(lambda: chunks(mixed, pin(mixed, labelled), labelled)) is None,
     )
     check(
         "G",
@@ -1531,6 +1571,23 @@ def part_g() -> None:
         missing = post(str(uuid.uuid4()))
         box["runtime"] = None
         unconfigured = post(second["id"])
+        from app.auth.tenant_isolation_query_guards import TenantContextError
+
+        saved_cancel = h1.routes.cancel_ingestion
+
+        def no_tenant(*_a: Any, **_k: Any) -> Any:
+            raise TenantContextError("no tenant")
+
+        h1.routes.cancel_ingestion = no_tenant
+        try:
+            tenantless = post(str(uuid.uuid4()))
+        finally:
+            h1.routes.cancel_ingestion = saved_cancel
+        check(
+            "G",
+            f"route: a tenant context error is the same 404 as a missing ingestion ({tenantless})",
+            tenantless == (404, {"detail": "not_found"}),
+        )
         check(
             "G",
             f"route: a viewer 403, the admin 200 cancelled, again 409, unknown 404 "

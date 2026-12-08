@@ -707,10 +707,6 @@ def rest_snapshot_from_json(document: object, sha256: str, captured_at: str) -> 
     return snapshot
 
 
-def _never() -> bool:
-    return False
-
-
 def snapshot_rest_source(
     grant: RestSourceGrant,
     transport: SourceTransport,
@@ -839,7 +835,7 @@ def rest_extract_chunks(
     *,
     sleep: Sleep = time.sleep,
     step: StepClock | None = None,
-    cancelled: Callable[[], bool] = _never,
+    cancelled: Callable[[], bool] | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     on_end: Callable[[int], None] = lambda _dropped: None,
 ) -> Iterator[ExtractChunk]:
@@ -854,8 +850,9 @@ def rest_extract_chunks(
     }
     followed = {bytes(pages[i : i + _DIGEST_BYTES]) for i in range(0, len(pages), _DIGEST_BYTES)}
     clock_ = step or StepClock(sleep=sleep)
-    for _ in range(MAX_PAGES):
-        if cancelled():
+    # Bounded: every page after the first counts against MAX_PAGES (across steps) below.
+    while True:
+        if cancelled is not None and cancelled():
             raise IngestionCancelledAtPage()
         at = _RestPosition(cursor, dropped, keys, pages)
         page = _fetch_page(grant, cursor, transport, clock_, clock)
@@ -901,4 +898,3 @@ def rest_extract_chunks(
             followed.add(here)
             pages += here
         cursor = page.cursor
-    raise SourceIngestionError("source_too_many_pages")
