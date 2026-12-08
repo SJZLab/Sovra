@@ -114,6 +114,24 @@ spec:
         fsGroup: 1000
         seccompProfile: {type: RuntimeDefault}
       initContainers:
+        # FTF-R008-P2b: the server starts only once its schema exists at the version it needs (it
+        # and the temporal-schema Job start together); a schema that never arrives fails this
+        # container visibly, with its reason in its log.
+        - name: schema-wait
+          image: {{ .Values.images.temporalAdminTools }}
+          imagePullPolicy: IfNotPresent
+          command: [/bin/sh, /etc/sovra/start/schema.sh, wait]
+          env:
+            {{- range $env }}
+            - {name: {{ .name }}, value: {{ .value | quote }}}
+            {{- end }}
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: start, mountPath: /etc/sovra/start, readOnly: true}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
         - name: config
           image: {{ .Values.images.temporal }}
           imagePullPolicy: IfNotPresent

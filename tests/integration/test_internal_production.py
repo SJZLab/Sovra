@@ -617,6 +617,27 @@ def check_rendered(docs: Docs) -> list[str]:
         == ["/bin/sh", "/etc/sovra/start/schema.sh"],
         "Temporal's schema is not the explicit Job's (or an auto-setup image is deployed)",
     )
+    # FTF-R008-P2b: the server starts only after its schema-wait init container has seen both
+    # schemas at the newest version the admin-tools image ships, over verified TLS, the password in
+    # psql's environment; a bounded wait fails it visibly.
+    t_tmpl: dict[str, Any] = next((t for n, t in pods if n == "temporal"), {"spec": {}})
+    t_init = t_tmpl["spec"].get("initContainers") or []
+    waiter = [c for c in t_init if c["name"] == "schema-wait"]
+    check(
+        "R04",
+        bool(t_init)
+        and t_init[0]["name"] == "schema-wait"
+        and len(waiter) == 1
+        and waiter[0].get("command") == ["/bin/sh", "/etc/sovra/start/schema.sh", "wait"]
+        and waiter[0].get("image") == (containers.get("temporal-schema") or {}).get("image")
+        and 'if [ "${1:-}" = wait ]; then' in t_schema
+        and "SELECT curr_version FROM schema_version WHERE version_partition = 0" in t_schema
+        and '[ "$have" = "$want" ]' in t_schema
+        and "sslmode=verify-full sslrootcert=/etc/sovra/provided-ca/ca.crt" in t_schema
+        and "limit=${SOVRA_SCHEMA_WAIT_SECONDS:-600}" in t_schema
+        and "PGPASSWORD=$SQL_PASSWORD" in t_schema,
+        "Temporal's server can start before its schema is at the version it needs",
+    )
     check(
         "R04",
         t_env.get("NUM_HISTORY_SHARDS") == "512",
@@ -2054,6 +2075,37 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     ("R06", "Temporal's CA being the placement CA", _temporal_ca_is_placement),
     ("R06", "Temporal's client CA being its server CA", _temporal_client_ca_is_server_ca),
     ("R06", "Argilla mounting OpenSearch's admin certificate", _admin_cert_in_argilla),
+    (
+        "R04",
+        "Temporal's server without its schema-wait init container",
+        lambda d: _first(d, "Deployment", "temporal")["spec"]["template"]["spec"].update(
+            initContainers=[
+                c
+                for c in _first(d, "Deployment", "temporal")["spec"]["template"]["spec"][
+                    "initContainers"
+                ]
+                if c["name"] != "schema-wait"
+            ]
+        ),
+    ),
+    (
+        "R04",
+        "Temporal's schema wait accepting any recorded version",
+        lambda d: _script(
+            d, "-temporal-start", '[ "$have" = "$want" ]', '[ -n "$have" ]', key="schema.sh"
+        ),
+    ),
+    (
+        "R04",
+        "Temporal's schema wait without a bound",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "limit=${SOVRA_SCHEMA_WAIT_SECONDS:-600}",
+            "limit=999999999",
+            key="schema.sh",
+        ),
+    ),
     (
         "R04",
         "the chart creating an OpenBao OIDC role",
@@ -3807,23 +3859,16 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     worker_errors = [
         ln for ln in log.splitlines() if '"service":"worker"' in ln and '"level":"error"' in ln
     ]
-    # The server and the temporal-schema Job start together; a server that starts before the
-    # schema exists exits and is restarted. Such a restart (one, ended before the Job completed)
-    # is the install's ordering, not the authorizer; any other restart fails the check. Its
-    # reason and the earlier container's last log lines are shown either way.
-    early = (
-        restarts == 1
-        and bool(schema_done)
-        and bool(ended.get("finishedAt"))
-        and ended["finishedAt"] <= schema_done
-    )
+    # The server waits for its schema (its schema-wait init container), so it never restarts;
+    # a restart's reason, the earlier container's last log lines and the schema Job's completion
+    # are shown for a failing run.
     if restarts:
         print(f"info L15 Temporal restarted {restarts}x: {ended} schema done {schema_done}")
         print("info L15 earlier container's last log lines:", previous.splitlines()[-5:])
     live_check(
         "L15",
-        "with the authorizer on, Temporal's system worker runs with no restart (beyond one before its schema existed) and no error in its log",
-        (restarts == 0 or early) and not worker_errors,
+        "with the authorizer on, Temporal's system worker runs with no restart and no error in its log",
+        restarts == 0 and not worker_errors,
         {
             "restarts": restarts,
             "last_exit": {k: ended.get(k) for k in ("exitCode", "reason", "finishedAt")},
