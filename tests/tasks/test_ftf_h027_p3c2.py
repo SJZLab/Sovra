@@ -23,7 +23,7 @@ The live runs are in tests/integration/test_internal_placement.py and
 tests/integration/test_internal_production.py (CI only).
 
 Criterion ids FTF-H027-P3C2-COLLECT, -REFUSED, -ROUTED, -DNS, -BOUND, -EVENT, -ORIGIN, -CHART,
--CLI. Self-injected faults (FAULTS) must each turn it RED.
+-CLI, -MEASURE. Self-injected faults (FAULTS) must each turn it RED.
 
 Run directly: uv run python3 tests/tasks/test_ftf_h027_p3c2.py
 """
@@ -1016,7 +1016,133 @@ def test_cli(tmp: Path) -> None:
     )
 
 
+def test_measurement() -> None:
+    """The collector's own raw calls are a measurement of the boundary, held to three rules:
+    the control dial reaches only the collector's listener, the resolver is asked for one
+    fixed name, and the API application never imports the collector (it stays a command)."""
+    import ast
+    import inspect
+
+    cid = "FTF-H027-P3C2-MEASURE"
+    tree = ast.parse(COLLECTOR.read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    control = functions["_control"]
+    dials = [
+        c
+        for c in ast.walk(control)
+        if isinstance(c, ast.Call) and ast.unparse(c.func) == "socket.create_connection"
+    ]
+    check(
+        cid,
+        "the control dial takes only the listener and dials the loopback literal on the port "
+        "read from the listener's own socket inside the function",
+        list(inspect.signature(pbe._control).parameters) == ["listener"]
+        and len(dials) == 1
+        and ast.unparse(dials[0].args[0]) == "(_LOOPBACK, port)"
+        and "host, port = listener._sock.getsockname()[:2]" in ast.unparse(control)
+        and pbe._LOOPBACK == "127.0.0.1",
+    )
+    dialled: list[Any] = []
+
+    class _Elsewhere:
+        count = 0
+
+        class _sock:  # noqa: N801 -- stands in for the listener's socket attribute
+            @staticmethod
+            def getsockname() -> tuple[str, int]:
+                return ("10.9.8.7", 9)
+
+        @staticmethod
+        def settle(_want: int) -> int:
+            return 1
+
+    def record(address: Any, **_k: object) -> Any:
+        dialled.append(address)
+        raise OSError("not dialled in this test")
+
+    with _patched(pbe.socket, "create_connection", record):
+        reached = pbe._control(_Elsewhere())  # type: ignore[arg-type]
+    check(
+        cid,
+        f"a listener not bound to loopback is never dialled ({reached}, {dialled})",
+        reached is False and dialled == [],
+    )
+    assigned = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "PUBLIC_NAME"
+    ]
+    lookups = [
+        ast.unparse(c)
+        for c in ast.walk(tree)
+        if isinstance(c, ast.Call) and ast.unparse(c.func) in ("_lookup", "socket.getaddrinfo")
+    ]
+    check(
+        cid,
+        f"the resolver is asked for one fixed name, a module constant ({lookups})",
+        len(assigned) == 1
+        and isinstance(assigned[0].value, ast.Constant)
+        and assigned[0].value.value == "example.com"
+        and sorted(lookups)
+        == ["_lookup(PUBLIC_NAME)", "socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)"]
+        and "PUBLIC_NAME"
+        not in {
+            ast.unparse(t)
+            for n in ast.walk(tree)
+            if isinstance(n, ast.AugAssign)
+            for t in [n.target]
+        },
+    )
+    importers = [
+        p.relative_to(ROOT).as_posix()
+        for p in sorted((ROOT / "apps" / "api" / "app").rglob("*.py"))
+        if p != COLLECTOR and "private_boundary_evidence" in p.read_text(encoding="utf-8")
+    ]
+    check(
+        cid,
+        f"nothing in the API application imports the collector: it stays a command ({importers})",
+        importers == [],
+    )
+
+
 FAULTS: list[tuple[Path, str, str, str]] = [
+    (
+        COLLECTOR,
+        "the control dial takes a caller-supplied host",
+        r"def _control\(listener: _Listener\) -> bool:",
+        "def _control(listener: _Listener, target: str = _LOOPBACK) -> bool:",
+    ),
+    (
+        COLLECTOR,
+        "the control dial follows whatever address the socket reports",
+        r"    if host != _LOOPBACK:\n        return False\n",
+        "",
+    ),
+    (
+        COLLECTOR,
+        "the control dial's port not read from the listener's socket",
+        r"    host, port = listener\._sock\.getsockname\(\)\[:2\]",
+        "    host, port = _LOOPBACK, listener.port",
+    ),
+    (
+        COLLECTOR,
+        "the probe name taken from the environment",
+        r'PUBLIC_NAME = "example\.com"',
+        'PUBLIC_NAME = os.environ.get("SOVRA_EVIDENCE_NAME", "example.com")',
+    ),
+    (
+        COLLECTOR,
+        "the resolver asked for a name built from its input",
+        r"            answer\[\"addresses\"\] = _lookup\(PUBLIC_NAME\)",
+        '            answer["addresses"] = _lookup(sorted(declared_hosts or {PUBLIC_NAME})[0])',
+    ),
+    (
+        ROOT / "apps" / "api" / "app" / "main.py",
+        "the API application imports the collector",
+        r"from packages\.security\.privacy_boundary import runtime_private_boundary\n",
+        "from packages.security.privacy_boundary import runtime_private_boundary\n"
+        "from app.services import private_boundary_evidence  # noqa: F401\n",
+    ),
     (
         COLLECTOR,
         "a refusal counted without the listener check",
@@ -1198,6 +1324,7 @@ def main() -> int:
         test_event(tmp)
         logging.getLogger("sovra.boundary").setLevel(logging.CRITICAL + 1)
         test_origin()
+        test_measurement()
         test_chart()
         test_cli(tmp)
     finally:
