@@ -5421,7 +5421,9 @@ def classes_live() -> None:
         "a pod with no PriorityClass is refused (default deny)",
         unclassed.returncode != 0
         and "exceeded quota" in unclassed.stderr
-        and f"{RELEASE}-class-none" in unclassed.stderr,
+        # Both refusing quotas (no class: DoesNotExist; NotIn the four classes, which also matches
+        # a pod with no class) admit nothing; the server names whichever it checked first.
+        and any(f"{RELEASE}-class-{q}" in unclassed.stderr for q in ("none", "other")),
         unclassed.stdout + unclassed.stderr,
     )
     # The digest the chart was given is the image the pods run.
