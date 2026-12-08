@@ -48,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -158,6 +159,28 @@ class Api:
                         self.wfile.write(body)
                         self.wfile.flush()
                         self.connection.shutdown(socket.SHUT_RDWR)
+                        return None
+                    if action in ("drip", "hdrip"):
+                        # FTF-H012-P3-F1: a page whose body ("drip") or whose status line and
+                        # headers ("hdrip") arrive one byte every 200 ms, for as long as the
+                        # client stays.
+                        body = b'{"items": [' + b'{"id": 1},' * 2000 + b'{"id": 1}], "next": null}'
+                        head = (
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                            + f"Content-Length: {len(body)}\r\nX-Snapshot-Id: {api.version}\r\n\r\n".encode()
+                        )
+                        dripped, sent = (head, body) if action == "hdrip" else (body, head)
+                        try:
+                            if action == "drip":
+                                self.wfile.write(sent)
+                                self.wfile.flush()
+                            for byte in dripped:
+                                self.wfile.write(bytes([byte]))
+                                self.wfile.flush()
+                                time.sleep(0.2)
+                        except OSError:
+                            pass
+                        self.close_connection = True
                         return None
                     if action == "html":
                         return self._send(200, b"<html>", {"X-Snapshot-Id": api.version})
@@ -559,6 +582,68 @@ def _run(migration_url: str, app_password: str) -> None:
         check(
             f"K3 resumed steps complete with exactly the expected bytes ({last.get('status')})",
             last.get("status") == "completed" and stored(last["dataset_id"]) == expected,
+        )
+
+        # ---- K9: a page that drips (FTF-H012-P3-F1) ------------------------------------------------
+        # A step reads through the real guard with a 3 s budget: a dripped body, then dripped
+        # headers, each end the step as source_too_slow at the budget; the API server keeps
+        # answering while a step reads; the stall count grows and is not progress; resumed, the
+        # export completes exactly.
+        conn9 = connect(grant())
+        status, created9 = start(conn9, "k9-key-0001")
+        check(f"K9 the export pins (got {status})", status == 201)
+        runtime_state["runtime"] = runtime(step_budget_s=3.0)
+        try:
+            api.plan = ["drip"]
+            result9: dict[str, Any] = {}
+            reading = threading.Thread(
+                target=lambda: result9.update(view=run(conn9, created9["id"]))
+            )
+            started = time.monotonic()
+            reading.start()
+            time.sleep(1.0)
+            side_status = route("GET", sources("org1", p1_id), None, who("org1"))[0]
+            side_took = time.monotonic() - started
+            reading.join(60)
+            took = time.monotonic() - started
+            status, dripped = result9["view"]
+            check(
+                f"K9 a dripped page body ends the step as source_too_slow at the budget "
+                f"({status} {dripped.get('status')} {dripped.get('last_error')}, {took:.1f} s)",
+                status == 200
+                and (dripped.get("status"), dripped.get("last_error"))
+                == ("blocked", "source_too_slow")
+                and took < 12.0,
+            )
+            check(
+                f"K9 the API answers another request while a step is reading ({side_status} after {side_took:.1f} s)",
+                side_status == 200 and side_took < took,
+            )
+            api.plan = ["hdrip"]
+            started = time.monotonic()
+            status, headers9 = run(conn9, created9["id"])
+            took = time.monotonic() - started
+            check(
+                f"K9 dripped headers end the step as source_too_slow at the budget "
+                f"({headers9.get('last_error')}, {took:.1f} s); the stall count is 2, not progress "
+                f"({dripped.get('stalled_steps')} then {headers9.get('stalled_steps')}, parts {headers9.get('parts_stored')})",
+                (headers9.get("status"), headers9.get("last_error"))
+                == ("blocked", "source_too_slow")
+                and took < 12.0
+                and dripped.get("stalled_steps") == 1
+                and headers9.get("stalled_steps") == 2
+                and headers9.get("parts_stored") == 0,
+            )
+        finally:
+            api.plan = []
+            runtime_state["runtime"] = runtime()
+        last9 = run_to_end(conn9, created9["id"])[-1][1]
+        check(
+            f"K9 resumed, the export completes with exactly the expected bytes and no stall count "
+            f"({last9.get('status')}, stalled {last9.get('stalled_steps')})",
+            last9.get("status") == "completed"
+            and stored(last9["dataset_id"]) == expected
+            and last9.get("stalled_steps") == 0,
         )
 
         # ---- K4: refusals that store nothing --------------------------------------------------------

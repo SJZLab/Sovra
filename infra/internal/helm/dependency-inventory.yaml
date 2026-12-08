@@ -189,9 +189,11 @@ entries:
       in-cluster workflow check is owed by FTF-0801 (the Temporal SDK and the first workflow). One
       server, no availability claim: while it is down no workflow starts or progresses. The schema is created and upgraded by the
       explicit temporal-schema Job (admin-tools), never auto-setup. Mutual TLS on the frontend
-      (temporal:7233) under Temporal's own CA, which issued its certificate and the Factory API's
-      client certificate and nothing else; its own PostgreSQL role and databases over verified
-      TLS. The history shard count (temporal.numHistoryShards, 512) is fixed at first start.
+      (temporal:7233) with a client certificate from Temporal's client CA, which issued only the
+      Factory API's; Temporal's own CA issued only its server certificate. FTF-R008-P2b: every
+      frontend call is authorized by Temporal's built-in authorizer and JWT claim mapper, tokens
+      signed by OpenBao's identity token issuer with per-namespace roles. Its own PostgreSQL role
+      and databases over verified TLS. The history shard count (temporal.numHistoryShards, 512) is fixed at first start.
   - id: openbao
     kind: secret_store
     owner: platform
@@ -249,7 +251,9 @@ entries:
     notes: >-
       FTF-R008-P2a2b. One node on its own volume (opensearch.storage, 5Gi; heap opensearch.heap,
       512m), no availability claim. Security plugin on, no demo configuration, TLS on HTTP and
-      transport, no anonymous access; reached only by the Argilla server and worker.
+      transport, no anonymous access; reached only by the Argilla server and worker. FTF-R008-P2b:
+      its users and roles are applied at every pod start by its security-admin container with the
+      chart's admin certificate (CN=sovra-opensearch-admin); a changed Secret rolls the pod.
   - id: redis
     kind: job_queue
     owner: argilla

@@ -46,6 +46,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -225,7 +226,21 @@ def _seed_source(owner_dsn: str, suffix: str) -> dict[str, Any]:
         conn.execute(
             "CREATE VIEW app.writer AS SELECT id, app.side_effect(id::int) AS v FROM app.tickets WHERE id <= 3"
         )
+        # FTF-H012-P3-F1: a relation whose every row sleeps while `slow_flag` is on, so a step's
+        # read blocks inside one query for longer than its budget.
+        conn.execute("CREATE TABLE app.slow_flag (flag boolean NOT NULL)")
+        conn.execute("INSERT INTO app.slow_flag VALUES (false)")
+        conn.execute(
+            "CREATE FUNCTION app.pause() RETURNS boolean LANGUAGE plpgsql VOLATILE AS "
+            "$$ BEGIN IF (SELECT flag FROM app.slow_flag) THEN PERFORM pg_sleep(20); END IF; "
+            "RETURN true; END $$"
+        )
+        conn.execute(
+            "CREATE VIEW app.slow AS SELECT id, subject FROM app.tickets WHERE id <= 300 AND app.pause()"
+        )
         conn.execute(f"GRANT USAGE ON SCHEMA app TO {role}")
+        conn.execute(f"GRANT SELECT ON app.slow, app.slow_flag TO {role}")
+        conn.execute(f"GRANT EXECUTE ON FUNCTION app.pause() TO {role}")
         conn.execute(f"GRANT SELECT (id, subject, body, team) ON app.tickets TO {role}")
         conn.execute(f"GRANT SELECT, INSERT ON app.writable TO {role}")
         for name, privilege in WRITE_GRANTS.items():
@@ -587,6 +602,50 @@ def _run(migration_url: str, app_password: str) -> None:
         check(
             f"J3 resumed steps complete with exactly the expected bytes ({last.get('status')})",
             last.get("status") == "completed" and stored(last["dataset_id"]) == expected,
+        )
+
+        # ---- J9: a source that stops answering inside one query (FTF-H012-P3-F1) ---------------
+        # The server's own statement_timeout (30 s) is longer than the 20 s sleep, so only the
+        # Factory's client-side watchdog can end the step: at its 3 s budget, as source_too_slow.
+        conn9 = connect(grant(table="slow", columns=["id", "subject"], filters=[]))
+        status, created9 = start(conn9, "j9-key-0001")
+        check(f"J9 the slow relation pins while it is fast (got {status})", status == 201)
+        source_sql("UPDATE app.slow_flag SET flag = true")
+        runtime_state["runtime"] = runtime(step_budget_s=3.0)
+        try:
+            started = time.monotonic()
+            status, blocked9 = run(conn9, created9["id"])
+            took = time.monotonic() - started
+            check(
+                f"J9 a read blocked past the step budget ends the step as source_too_slow, at the budget "
+                f"and not at the server's sleep ({status} {blocked9.get('status')} {blocked9.get('last_error')}, {took:.1f} s)",
+                status == 200
+                and (blocked9.get("status"), blocked9.get("last_error"))
+                == ("blocked", "source_too_slow")
+                and took < 12.0,
+            )
+            status, again9 = run(conn9, created9["id"])
+            check(
+                f"J9 a second blocked step on the same watermark counts as stalled, not as progress "
+                f"({blocked9.get('stalled_steps')} then {again9.get('stalled_steps')}, parts {again9.get('parts_stored')})",
+                blocked9.get("stalled_steps") == 1
+                and again9.get("stalled_steps") == 2
+                and again9.get("parts_stored") == 0,
+            )
+        finally:
+            source_sql("UPDATE app.slow_flag SET flag = false")
+            runtime_state["runtime"] = runtime()
+        steps = run_to_end(conn9, created9["id"])
+        last9 = steps[-1][1]
+        expected9 = rendered(
+            [{"id": r["id"], "subject": r["subject"]} for r in src["tickets"] if r["id"] <= 300]
+        )
+        check(
+            f"J9 resumed, the ingestion completes with exactly the source rows and no stall count "
+            f"({last9.get('status')}, stalled {last9.get('stalled_steps')})",
+            last9.get("status") == "completed"
+            and stored(last9["dataset_id"]) == expected9
+            and last9.get("stalled_steps") == 0,
         )
 
         # ---- J4: refusals that store nothing ----------------------------------------------------
