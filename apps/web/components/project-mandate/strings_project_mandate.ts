@@ -4,6 +4,7 @@
  * Standard system phrases only (CLAUDE.md "Do without asking"): labels, helper text, validation and
  * error messages, empty-state and loading text. Nothing here is brand, pricing or legal copy.
  */
+import { rbacText } from "../ui/rbac";
 import {
   failureMessage,
   makeT,
@@ -123,6 +124,12 @@ const WORDS = {
   },
   requirementsEmptyAction: { en: "Reload", ar: "إعادة التحميل" },
   retry: { en: "Try again", ar: "حاول مرة أخرى" },
+  // FTF-UX07: a retried load's result, announced at any speed.
+  requirementsResult: {
+    en: "Requirements loaded: {count}.",
+    ar: "تم تحميل المتطلبات، عددها: {count}.",
+  },
+  budgetLoadedResult: { en: "Budget policy loaded.", ar: "تم تحميل سياسة الميزانية." },
   requirementsLoadFailed: {
     en: "The requirements could not be loaded.",
     ar: "تعذّر تحميل المتطلبات.",
@@ -228,6 +235,11 @@ export function mandateFailureMessage(
   area: MandateArea,
   locale: Locale | string = "en",
 ): string {
+  // FTF-UX07 (N1): an access refusal names its recovery from the shared map, never "retry".
+  if (failure.kind === "http") {
+    const access = rbacText(failure.detail, locale);
+    if (access !== null) return access;
+  }
   if (failure.kind !== "http") return failureMessage(failure, locale);
   switch (failure.status) {
     case 401:

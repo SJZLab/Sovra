@@ -330,6 +330,11 @@ services:
       dockerfile: infra/internal/web/Dockerfile
       args:
         NEXT_PUBLIC_API_BASE_URL: ${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}
+        # FTF-H027-P3c-1b: the origin browsers upload dataset parts to, for the web UI's
+        # Content-Security-Policy. It must equal the origin of the API's SOVRA_UPLOAD_S3_ENDPOINT.
+        # This placement sets no upload endpoint on the API, so the default is empty (pinned by
+        # tests/tasks/test_ftf_h027_p3c1b.py): no upload origin is in the policy.
+        NEXT_PUBLIC_UPLOAD_ORIGIN: ${SOVRA_PUBLIC_UPLOAD_ORIGIN:-}
     ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000"]
     networks: [edge]
     healthcheck:

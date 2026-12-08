@@ -161,9 +161,11 @@ import {
   kindForStatus,
   networkError,
   uiError,
-  useRefocusAfter,
+  useFocusNext,
+  useRequestAnnouncer,
   useSingleFlight,
   type UiError,
+  accessError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -277,6 +279,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
   try {
     const body = await response.json();
     if (body && typeof body.detail === "string") {
+      // FTF-UX07 (N1): an access refusal is the shared text, never the raw code.
+      const access = accessError(body.detail, locale);
+      if (access) return access;
       return uiError(body.detail, kind);
     }
   } catch {
@@ -381,10 +386,11 @@ export function ModelCatalogUI({
   // live route until its own "Run probe" button inside the confirm is clicked.
   const [confirmProbeModelId, setConfirmProbeModelId] = useState<string | null>(null);
 
-  // A load trigger disables itself while busy and would drop keyboard focus to <body>: give it back
-  // afterwards (to the trigger if the control that had it was unmounted, e.g. an EmptyState action).
-  const armProjectsFocus = useRefocusAfter(loadingProjects);
-  const armCatalogFocus = useRefocusAfter(loadingCatalog);
+  // FTF-UX07: load triggers stay focusable while busy and keep focus when the load settles (the
+  // certified FTF-UX05 contract for this screen); the projects empty state's Reload hands focus to
+  // the busy Load above it. Pending says the start phrase, the announcer says the result.
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("catalog-request-status");
 
   const projectsFlight = useSingleFlight();
   const catalogFlight = useSingleFlight();
@@ -399,8 +405,9 @@ export function ModelCatalogUI({
 
   async function handleLoadProjects() {
     if (!projectsFlight.begin()) return;
-    armProjectsFocus(() => triggerOf("load-projects-button"));
     setLoadingProjects(true);
+    announcer.start();
+    let count: number | null = null;
     setProjectsError(null);
     setProjectsLoaded(false);
     try {
@@ -421,12 +428,15 @@ export function ModelCatalogUI({
       }
       setProjects(body);
       setProjectsLoaded(true);
+      count = body.length;
     } catch (caught) {
       clearProjects();
       setProjectsError(networkError(caught, locale));
     } finally {
       projectsFlight.end();
       setLoadingProjects(false);
+      const n = count;
+      announcer.finish(n === null ? null : phrase("catalogProjectsResult", locale, { n }));
     }
   }
 
@@ -440,8 +450,9 @@ export function ModelCatalogUI({
       return;
     }
     if (!catalogFlight.begin()) return;
-    armCatalogFocus(() => triggerOf("load-catalog-button"));
     setLoadingCatalog(true);
+    announcer.start();
+    let entries: number | null = null;
     setCatalogError(null);
     setConfirmProbeModelId(null);
     try {
@@ -468,12 +479,15 @@ export function ModelCatalogUI({
         return;
       }
       setCatalog(body);
+      entries = body.entries.length;
     } catch (caught) {
       setCatalog(null);
       setCatalogError(networkError(caught, locale));
     } finally {
       catalogFlight.end();
       setLoadingCatalog(false);
+      const n = entries;
+      announcer.finish(n === null ? null : phrase("catalogEntriesResult", locale, { n }));
     }
   }
 
@@ -554,11 +568,11 @@ export function ModelCatalogUI({
       dir={dirFor(locale)}
       style={{ overflowWrap: "anywhere" }}
     >
+      {announcer.region}
       <section data-testid="project-selection">
         <Button
           data-testid="load-projects-button"
-          disabled={loadingProjects}
-          aria-busy={loadingProjects}
+          busy={loadingProjects}
           onClick={handleLoadProjects}
         >
           {phrase("catalogLoadProjects", locale)}
@@ -574,7 +588,14 @@ export function ModelCatalogUI({
             title={phrase("catalogNoProjectsTitle", locale)}
             why={phrase("catalogNoProjectsWhy", locale)}
             action={
-              <Button data-testid="projects-reload-button" onClick={handleLoadProjects}>
+              <Button
+                data-testid="projects-reload-button"
+                onClick={() => {
+                  // The empty state gives way to the loading state: the busy Load above takes focus.
+                  focusNext(() => triggerOf("load-projects-button"));
+                  void handleLoadProjects();
+                }}
+              >
                 {phrase("catalogLoadProjects", locale)}
               </Button>
             }
@@ -637,8 +658,8 @@ export function ModelCatalogUI({
         </label>
         <Button
           data-testid="load-catalog-button"
-          disabled={!selectedProjectId || loadingCatalog}
-          aria-busy={loadingCatalog}
+          busy={loadingCatalog}
+          disabled={!selectedProjectId}
           onClick={handleLoadCatalog}
         >
           {phrase("catalogLoadCatalog", locale)}
@@ -716,7 +737,11 @@ export function ModelCatalogUI({
               title={phrase("catalogNoEntriesTitle", locale)}
               why={phrase("catalogNoEntriesWhy", locale)}
               action={
-                <Button data-testid="catalog-reload-button" onClick={handleLoadCatalog}>
+                <Button
+                  data-testid="catalog-reload-button"
+                  busy={loadingCatalog}
+                  onClick={handleLoadCatalog}
+                >
                   {phrase("catalogLoadCatalog", locale)}
                 </Button>
               }

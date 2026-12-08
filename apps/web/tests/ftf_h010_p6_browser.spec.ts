@@ -594,11 +594,15 @@ describe("[H010P6-BROWSER] focus, dialogs, wrap and bilingual behaviour in a rea
     }, 60_000);
   }
 
-  test("a refused write is a role=alert with the server's code; a settled write is a role=status", async () => {
+  test("a refused write is a role=alert with the shared access text, no raw code; a settled write is a role=status", async () => {
     let page = await openState(find("assign refused 403"), "en", "light");
     try {
       expect(await page.getByTestId("role-error").getAttribute("role")).toBe("alert");
-      expect(await page.getByTestId("role-error").innerText()).toContain("(forbidden)");
+      // FTF-UX07 B1 (Control plane 11:18Z): the shared access text is the whole message; the raw code is not repeated.
+      expect(await page.getByTestId("role-error").innerText()).toContain(
+        "You do not have permission for this action.",
+      );
+      expect(await page.getByTestId("role-error").innerText()).not.toContain("forbidden");
     } finally {
       await page.close();
     }

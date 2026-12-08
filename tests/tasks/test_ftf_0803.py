@@ -1282,6 +1282,9 @@ PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
     },
     (INTERNAL_COMPOSE, "factory-web"): {
         "build.args.NEXT_PUBLIC_API_BASE_URL": "${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}",
+        # FTF-H027-P3c-1b: the upload origin for the web UI's Content-Security-Policy (empty
+        # by default: no upload origin in the policy).
+        "build.args.NEXT_PUBLIC_UPLOAD_ORIGIN": "${SOVRA_PUBLIC_UPLOAD_ORIGIN:-}",
         "ports.0": "${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000",
     },
     (INTERNAL_COMPOSE, "training-worker"): {
@@ -1344,7 +1347,8 @@ INTERNAL_BUILDS_RAW: dict[str, object] = {
         "context": "../..",
         "dockerfile": "infra/internal/web/Dockerfile",
         "args": {
-            "NEXT_PUBLIC_API_BASE_URL": "${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}"
+            "NEXT_PUBLIC_API_BASE_URL": "${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}",
+            "NEXT_PUBLIC_UPLOAD_ORIGIN": "${SOVRA_PUBLIC_UPLOAD_ORIGIN:-}",
         },
     },
     "training-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
@@ -1357,7 +1361,10 @@ INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
     "factory-web": {
         "context": "",
         "dockerfile": "infra/internal/web/Dockerfile",
-        "args": {"NEXT_PUBLIC_API_BASE_URL": "resolved-config-check"},
+        "args": {
+            "NEXT_PUBLIC_API_BASE_URL": "resolved-config-check",
+            "NEXT_PUBLIC_UPLOAD_ORIGIN": "",
+        },
     },
     "training-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
     "evaluation-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},

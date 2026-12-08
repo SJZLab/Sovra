@@ -4,7 +4,7 @@
 #   * its own PostgreSQL role and database on the provided store (SOVRA_DB_HOST / SOVRA_DB_PORT),
 #     verify-full against the provided CA (PGSSLMODE / PGSSLROOTCERT, read by asyncpg);
 #   * its own Redis user over TLS (rediss://, the certificate and the name `redis` verified);
-#   * its own OpenSearch user over TLS verified against the placement CA;
+#   * its own OpenSearch user over TLS verified against OpenSearch's own CA only (FTF-R008-P2b);
 #   * the server answers HTTPS only, at the pod (uvicorn with the chart's certificate for `argilla`).
 # Nothing comes from the chart's values or this repository. Usage: start.sh server | worker
 set -euo pipefail
@@ -14,23 +14,30 @@ secret() {
 	[ -n "$value" ] || { echo "secret $1 is empty" >&2; exit 1; }
 	printf '%s' "$value"
 }
-q() { python -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+# URL-encode a value read from the environment, never from a command line (visible to every process
+# in the container through /proc/<pid>/cmdline).
+q() { SOVRA_Q_VALUE="$1" python -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["SOVRA_Q_VALUE"], safe=""))'; }
 setting() {
 	local value="${!1-}"
 	[ -n "$value" ] || { echo "setting $1 is not set" >&2; exit 1; }
 	printf '%s' "$value"
 }
 CA=/etc/sovra/placement-ca/ca.crt
+OS_CA=/etc/sovra/opensearch-ca/ca.crt
 [ "$(setting PGSSLMODE)" = verify-full ] || { echo "PGSSLMODE must be verify-full" >&2; exit 1; }
 setting PGSSLROOTCERT > /dev/null
 db="$(setting SOVRA_DB_HOST):$(setting SOVRA_DB_PORT)"
 
-ARGILLA_DATABASE_URL="postgresql://argilla:$(q "$(secret sovra_db_argilla)")@${db}/argilla"
-ARGILLA_REDIS_URL="rediss://argilla:$(q "$(secret sovra_redis_argilla)")@redis:6379/0?ssl_ca_certs=$(q "$CA")&ssl_cert_reqs=required&ssl_check_hostname=true"
-ARGILLA_ELASTICSEARCH="https://argilla:$(q "$(secret sovra_opensearch_argilla)")@opensearch:9200"
+db_pw=$(secret sovra_db_argilla)
+redis_pw=$(secret sovra_redis_argilla)
+search_pw=$(secret sovra_opensearch_argilla)
+ARGILLA_DATABASE_URL="postgresql://argilla:$(q "$db_pw")@${db}/argilla"
+ARGILLA_REDIS_URL="rediss://argilla:$(q "$redis_pw")@redis:6379/0?ssl_ca_certs=$(q "$CA")&ssl_cert_reqs=required&ssl_check_hostname=true"
+ARGILLA_ELASTICSEARCH="https://argilla:$(q "$search_pw")@opensearch:9200"
+unset db_pw redis_pw search_pw
 ARGILLA_AUTH_SECRET_KEY="$(secret sovra_argilla_auth_secret_key)"
 export ARGILLA_DATABASE_URL ARGILLA_REDIS_URL ARGILLA_ELASTICSEARCH ARGILLA_AUTH_SECRET_KEY
-export ARGILLA_ELASTICSEARCH_SSL_VERIFY=true ARGILLA_ELASTICSEARCH_CA_PATH="$CA"
+export ARGILLA_ELASTICSEARCH_SSL_VERIFY=true ARGILLA_ELASTICSEARCH_CA_PATH="$OS_CA"
 export ARGILLA_SEARCH_ENGINE=opensearch ARGILLA_ENABLE_TELEMETRY=0 HF_HUB_DISABLE_TELEMETRY=1
 
 case "${1:-}" in
@@ -39,17 +46,30 @@ server)
 	# user's API key to the log. Every output of the create step is discarded; an existing owner
 	# is not an error (idempotent restart), any other failure stops the start with a fixed message.
 	python -m argilla_server database migrate
-	if ! python -m argilla_server database users create \
-		--first-name sovra-owner --username sovra-owner --role owner --workspace sovra-default \
-		--password "$(secret sovra_argilla_owner_password)" \
-		--api-key "$(secret sovra_argilla_owner_api_key)" > /dev/null 2> /tmp/owner-create.err; then
-		if ! grep -qi "already exists" /tmp/owner-create.err; then
-			: > /tmp/owner-create.err
-			echo "argilla owner user could not be created" >&2
-			exit 1
-		fi
+	# argilla_server's own user creation, called in-process: the password and API key are read from
+	# their Secret files here, never passed on a command line (FTF-R008-P2a2b-F1). It skips an
+	# existing owner (an idempotent restart). Its output names the key, so all of it is discarded;
+	# any failure stops the start with a fixed message.
+	if ! python - > /dev/null 2>&1 <<'PY'
+import asyncio
+from argilla_server.cli.database.users.create import _create
+from argilla_server.models import UserRole
+def read(name):
+    # As the shell's $(cat) does: a trailing newline is not part of the value.
+    value = open("/run/secrets/" + name).read().rstrip("\n")
+    if not value:
+        raise SystemExit(1)
+    return value
+asyncio.run(_create(
+    first_name="sovra-owner", username="sovra-owner", role=UserRole.owner,
+    password=read("sovra_argilla_owner_password"), api_key=read("sovra_argilla_owner_api_key"),
+    workspace=["sovra-default"],
+))
+PY
+	then
+		echo "argilla owner user could not be created" >&2
+		exit 1
 	fi
-	: > /tmp/owner-create.err
 	unset USERNAME PASSWORD API_KEY
 	# HTTPS only: uvicorn reads its settings from UVICORN_* (the upstream script adds --host only).
 	export UVICORN_PORT=6900 UVICORN_SSL_CERTFILE=/etc/sovra/tls/tls.crt UVICORN_SSL_KEYFILE=/etc/sovra/tls/tls.key

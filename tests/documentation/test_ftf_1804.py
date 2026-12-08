@@ -423,6 +423,8 @@ NON_NETWORK: Mapping[str, str] = {
     "socket.AF_UNIX": "an address-family constant",
     "socket.IPPROTO_TCP": "a protocol constant",
     "socket.SHUT_RDWR": "a shutdown-mode constant",
+    "socket.SHUT_RD": "a shutdown-mode constant",
+    "socket.MSG_DONTWAIT": "a receive-flag constant",
     "socket.SOCK_STREAM": "a socket-type constant",
     "socket.SOL_SOCKET": "a socket-option level constant",
     "socket.SO_ACCEPTCONN": "a socket-option constant",
@@ -439,6 +441,10 @@ NON_NETWORK: Mapping[str, str] = {
     "urllib.request.Request": "a request object; opens nothing until a transport sends it",
     "urllib.request.ProxyHandler": "opener configuration; opens nothing",
     "urllib.request.HTTPRedirectHandler": "opener configuration; opens nothing",
+    "urllib.request.HTTPHandler": "opener configuration; the opener (build_opener, a transport) "
+    "sends through it, and the connection class it is given is recorded as its own transport",
+    "urllib.request.HTTPSHandler": "opener configuration; the opener (build_opener, a transport) "
+    "sends through it, and the connection class it is given is recorded as its own transport",
     "urllib.request.OpenerDirector": "the type an opener (build_opener, a transport) returns",
     "psycopg.Error": "an exception type",
     "psycopg.errors": "exception types",
@@ -451,6 +457,9 @@ NON_NETWORK: Mapping[str, str] = {
 # Uses in one module only (module, name) -> why: names that can open a socket in general but
 # provably do not here. A new module using the same name is RED again.
 SCOPED_NON_NETWORK: Mapping[tuple[str, str], str] = {
+    ("app.datasets.source_postgres", "socket.socket"): "wraps a duplicate of libpq's own "
+    "descriptor (socket(fileno=dup)) only to shut it down when the step's time budget is spent "
+    "(FTF-H012-P3-F1); it neither connects nor listens",
     ("workers.evaluation.adapters.inspect_adapter.runtime_bridge", "socket"): "reads the "
     "AF_UNIX constant off the module (getattr); opens nothing",
     ("workers.evaluation.adapters.inspect_adapter.runtime_bridge", "socket.socket"): "wraps an "
@@ -465,6 +474,14 @@ SCOPED_NON_NETWORK: Mapping[tuple[str, str], str] = {
     ): "the "
     "controller's inbound health listener; this map documents outbound paths, and ingress is "
     "governed by the network policy (FTF-0902)",
+    (
+        "workers.deploy.adapters.vllm_adapter.serving_front",
+        "http.server.ThreadingHTTPServer",
+    ): "the bounded serving front's inbound listener (FTF-1003-P3); its one outbound path is "
+    "the loopback relay to its own engine (create_connection, flow F37, loopback proven); "
+    "ingress is governed by the network policy (FTF-0902)",
+    ("workers.deploy.adapters.vllm_adapter.serving_front", "socket.socket"): "annotates "
+    "sockets the listener accepted or create_connection opened; it neither connects nor listens",
     # FTF-H027-P3b: only the type of the connection the readiness probe opened (annotations);
     # the connection itself is socket.create_connection / connect_in_boundary.
     ("app.config.docker_local_stack", "socket.socket"): "annotates the connection a probe "

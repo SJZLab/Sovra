@@ -9946,15 +9946,27 @@ FTF-0707:
   proving_symbol: validate_chat_template
   proving_test: tests/tasks/test_ftf_0707.py
 FTF-0708:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: LoRA integration through Axolotl
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0707, FTF-R003
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 2e910111f8a54de79f3c47290f066ae80d69916e
+  implementation_state: IMPLEMENTED
+  notes: >-
+    CERTIFIED (L2) 2026-12-08, whole task, certifier session_01TEaAUyQHo9Tw6XNHxkAU36 on tree
+    2e910111 (slices FTF-0708-P1 PR #1293, FTF-0708-P2 PR #1305, and FTF-R003-P4 with F1 and F2, PRs
+    #1291, #1316, #1320). A real LoRA run through the pinned Axolotl on CPU updates only adapter
+    tensors, persists its state and exposes the trainer's own per-step series (loss, gradient norm,
+    learning rate, supervised tokens). The base directory's manifest hash is bound at compile and
+    checked by `training-job run` before the first beat, on resume and by the supervisor before the
+    first child and after the run: a changed base is `base_modified`, a non-finite loss or gradient
+    is `non_finite_loss`, a step trained on no supervised token is `no_supervised_tokens`; each gets
+    no receipt, a quarantined output and nothing published. Held on 2026-12-08 for one unexercised
+    supervisor check, closed by FTF-R003-P4-F2. No new real-GPU row: bf16 LoRA on CUDA is owed under
+    FTF-R003 in docs/certifications/gpu-owed.md. Follow-up FTF-0708-F1. kind=retained_feature;
+    requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0707, FTF-R003
+  proof_state: L2-CERTIFIED
+  proving_symbol: training_metrics
+  proving_test: tests/tasks/test_ftf_0708_p1.py
 FTF-0708A:
   certification_state: NONE
   criticality: MUST
@@ -9973,16 +9985,29 @@ FTF-0708A:
   proving_symbol: ''
   proving_test: ''
 FTF-0709:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: QLoRA integration through Axolotl
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705, FTF-0707,
-    FTF-R003
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 407b78c2f498cffca0efbe93aa7c9de6c9eb419b
+  implementation_state: IMPLEMENTED
+  notes: >-
+    CERTIFIED 2026-12-08 as a whole task (L2; certifier session_01TEaAUyQHo9Tw6XNHxkAU36; slice
+    FTF-0709-P1 with fix slices F1 to F3, PRs #1284, #1296, #1301 and #1303, and FTF-R003-P4-F1, PR
+    #1316; evidence 407b78c2): QLoRA through the pinned Axolotl. A compiled QLoRA job is judged for
+    eligibility (compute capability, bf16 proof, single device, memory fit by the FTF-0702 estimate,
+    quantizable target modules) with typed refusals and no full-precision fallback; the trainer
+    itself proves the 4-bit load before training. On the live path `training-job run` judges the
+    gate recorded at compile, under the inputs digest, against the leased GPU's stored profile
+    before the first beat or any child; a 4-bit or bf16 job with no recorded gate is refused. Proven
+    on CPU against the real quantization objects and on a simulated GPU; counted under the owner's
+    instruction of 2026-12-02, with three real-GPU rows owed in docs/certifications/gpu-owed.md (the
+    real run, its memory peak, full-state resume). First reviewed 2026-12-03 and held: the gate was
+    not on the only live path until FTF-R003-P4-F1. Follow-up FTF-0709-F1 (memory fit against total
+    device memory is safe only while the lease is exclusive). kind=retained_feature;
+    requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705, FTF-0707, FTF-R003
+  proof_state: L2-CERTIFIED
+  proving_symbol: judge_qlora_eligibility
+  proving_test: tests/tasks/test_ftf_0709_p1.py
 FTF-0710:
   certification_state: NONE
   criticality: MUST
@@ -11554,16 +11579,26 @@ FTF-1005:
   proving_symbol: ServingHealthChecks
   proving_test: tests/tasks/test_ftf_1005.py
 FTF-1006:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Tool-call compatibility validation
   evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0707, FTF-1001, FTF-1004,
-    FTF-1005
-  proof_state: UNPROVEN
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0707, FTF-1001, FTF-1004,
+    FTF-1005. workers/deploy/adapters/vllm_adapter/tool_call_compatibility_validation.py:
+    ToolCallCompatibility sends one bounded synthetic request that advertises a fixed tool and forces
+    it, to the engine and to the LiteLLM alias, and judges only the structured tool_calls (text JSON or
+    markup in content, a truncated call, a wrong name, arguments that are not a schema-exact JSON
+    string carrying the per-check nonce, and an unconsumed tool result all fail); capable only when both
+    targets pass; the alias is not bound to the engine here (FTF-1008 binds it) and the second turn
+    proves the template renders a tool result, not comprehension. UNWIRED, disclosed: the ModelVersion capability record (FTF-1001) and the staging
+    deployment (FTF-1008) do not call it yet, so there is no proving_symbol. Real parser and template
+    output on a GPU is proven against a simulated engine and owed on real hardware (gpu-owed row in the
+    PR description).
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/tasks/test_ftf_1006.py
 FTF-1007:
   certification_state: NONE
   criticality: MUST
@@ -13971,12 +14006,25 @@ FTF-1807:
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1807.py
 FTF-1808:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: GPU capacity runbook
-  evidence_hash: ''
+  evidence_hash: 6ab1ee0c29fd0909df432ece3a4979aaafab4c6c
   implementation_state: IMPLEMENTED
   notes: >-
+    CERTIFIED 2026-12-08 as a whole task, documentation (L2; certifier
+    session_01TEaAUz1AXRwL9zxD2VBEb7, a fresh session, judged at main 491ed7a6; PRs #1208, #1302 and
+    #1308; evidence 6ab1ee0c), after two returns. The page's steps, routes, fields and branch codes
+    are read from the real code; every prose flag is checked against its command's real parser; the
+    sweeper's limit in the compact placement, the first-beat window and grace, the operator's move
+    per sweeper health state and the exit codes are stated and pinned. Any sentence that joins a
+    claim word with a hardware, GPU, cloud or provider word must be byte-equal to one of four pinned
+    sentences (closed set; no citation exemption, no negation parsing); the earlier wording in this
+    note about a gpu-owed.md citation excusing a claim is superseded by that rule. Stated limit: a
+    claim split over two sentences, a claim word inside a code span, or a paraphrase that avoids the
+    vocabulary is a reviewer's reading (follow-up FTF-1808-F3). Nothing on the page is proven on
+    real hardware: the real-GPU rows in docs/certifications/gpu-owed.md, the FTF-R008-P2 worker
+    placement and FTF-0804's real-cloud runs stay owed. History:
     kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0803, FTF-0804, FTF-0807,
     FTF-H001. PROVISIONAL: docs/operations/gpu_capacity_runbook.md, with no production code (its
     `files` name only the page and its proof). The page's machine-readable steps hold every command
@@ -13996,7 +14044,11 @@ FTF-1808:
     the exit codes and the GPU-check states; the proof checks every prose flag against its command's
     real parser, the sweeper words and GPU-check states against the real code, forbids unbacked
     real-hardware or cloud claims and "immediately", and shows each certifier fault RED.
-  proof_state: L1-PROVEN
+    FTF-1808-F2 (PROVISIONAL, certifier return): the page's "nothing is proven on real hardware"
+    sentence is pinned and a gpu-owed.md citation excuses only a negated or owed claim; the
+    local-cleanup row and sentences say what the CLI really shows (`termination_blocked`, never the
+    provider's reason; driven); every backticked symbol in the prose resolves in the code.
+  proof_state: L2-CERTIFIED
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1808.py
 FTF-1809:

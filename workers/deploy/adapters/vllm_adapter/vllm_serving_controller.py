@@ -76,6 +76,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
 
+from packages.security.content_free_telemetry import TelemetryEvent, emit_event
+
 from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     ENGINE_PYTHON,
     VLLM_PINNED_VERSION,
@@ -86,6 +88,13 @@ from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     check_vllm_arguments,
     compile_serving_inputs,
     validate_with_pinned_vllm,
+)
+
+# ENGINE_HOST: the one loopback literal the engine is launched on and the front connects to
+from workers.deploy.adapters.vllm_adapter.serving_front import (
+    ENGINE_HOST,
+    FrontLimits,
+    ServingFront,
 )
 from workers.training.local_nvidia_provider import (
     ComputeLease,
@@ -129,6 +138,7 @@ _CONTROLLER_KEYS: Final = frozenset(
     {"organization_id", "project_id", "model_version_id", "deployment_id", "host", "port"}
 )
 _PROBE_TIMEOUT_S: Final = 10.0
+_HEALTH_POLL_S: Final = 0.05
 
 
 def readiness_window_s(probe_interval_s: float) -> float:
@@ -224,7 +234,9 @@ class ProbeResult:
 
 
 class EngineProbe(Protocol):
-    def probe(self, endpoint: str, served_model_name: str, api_key: str) -> ProbeResult: ...
+    def probe(
+        self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
+    ) -> ProbeResult: ...
 
 
 # -- settings ------------------------------------------------------------------------------------
@@ -237,6 +249,7 @@ class ServingSettings:
     bind_host: str
     port: int
     health_port: int
+    engine_port: int
     api_key_secret_ref: str
     approved_roots: tuple[Path, ...]
     run_dir: Path
@@ -263,6 +276,7 @@ class ServingSettings:
             bind_host=required("SOVRA_SERVING_BIND_HOST"),
             port=_port(required("SOVRA_SERVING_PORT")),
             health_port=_port(required("SOVRA_SERVING_HEALTH_PORT")),
+            engine_port=_port(required("SOVRA_SERVING_ENGINE_PORT")),
             api_key_secret_ref=required("SOVRA_SERVING_API_KEY_REF"),
             approved_roots=roots,
             run_dir=run_dir,
@@ -272,10 +286,16 @@ class ServingSettings:
             stop_grace_s=_bounded(env, "SOVRA_SERVING_STOP_GRACE_S", 30.0, 0.1, 600.0),
         )
 
+    def __post_init__(self) -> None:
+        if len({self.port, self.health_port, self.engine_port}) != 3:
+            raise ValueError("the serving, health and engine ports must differ")
+
     def declaration(self) -> ServingDeclaration:
+        """The engine's declaration: loopback only, on the engine port. The declared serving
+        address is held by the controller's bounded front (serving_front.py)."""
         return ServingDeclaration(
-            bind_host=self.bind_host,
-            ports=(self.port,),
+            bind_host=ENGINE_HOST,
+            ports=(self.engine_port,),
             api_key_secret_ref=self.api_key_secret_ref,
             approved_roots=self.approved_roots,
         )
@@ -378,6 +398,31 @@ class ServingHealth:
         }
 
 
+_OUTCOME_LEVEL: Final[Mapping[str, str]] = {"refused": "warning", "blocked": "error"}
+_TRANSITION_LEVEL: Final[Mapping[str, str]] = {"failed": "error"}
+
+
+def _answered(status: int) -> str:
+    # an HTTP status, or why there is none: -1 another controller answered, 0 nothing answered
+    return {_FOREIGN: "foreign", 0: "none"}.get(status, str(status))
+
+
+def _answer(
+    result: ServingOutcome | ServingStatus | ServingHealth,
+) -> tuple[str | None, str, str | None]:
+    """(typed code or None, the answer's own code, deployment id) for the evidence events."""
+    if isinstance(result, ServingStatus):
+        return None, result.observation, result.deployment.id
+    if isinstance(result, ServingHealth):
+        return (
+            None,
+            f"health_live_{_answered(result.live_status)}_ready_{_answered(result.ready_status)}",
+            result.deployment_id,
+        )
+    deployment = result.deployment.id if result.deployment is not None else None
+    return result.code, result.status.lower(), deployment
+
+
 def _row_dict(row: DeploymentRow) -> dict[str, object]:
     return {
         "id": row.id,
@@ -433,9 +478,13 @@ class HttpEngineProbe:
     def __init__(self, http: Callable[..., tuple[int, bytes]] = _http) -> None:
         self._http = http
 
-    def probe(self, endpoint: str, served_model_name: str, api_key: str) -> ProbeResult:
+    def probe(
+        self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
+    ) -> ProbeResult:
+        """The engine's own `/health` on its loopback address (`engine`), then the API, the key
+        check and an uncached inference through the serving address (the bounded front)."""
         base = f"http://{endpoint}"
-        status, _ = self._http("GET", f"{base}/health")
+        status, _ = self._http("GET", f"http://{engine or endpoint}/health")
         if status != 200:
             return ProbeResult(False, "engine_health_unavailable")
         status, _ = self._http("GET", f"{base}/v1/models")
@@ -643,6 +692,8 @@ class ServingController:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         emit: Callable[[dict[str, object]], None] = lambda _event: None,
+        events: Callable[[TelemetryEvent], None] = lambda _event: None,
+        timer: Callable[[], float] = time.perf_counter,
     ) -> None:
         self._organization_id = organization_id
         self._settings = settings
@@ -662,14 +713,60 @@ class ServingController:
         self._clock = clock
         self._sleep = sleep
         self._emit = emit
+        self._events = events
+        self._timer = timer
         self._supervision: _Supervision | None = None
         self._stop = threading.Event()
+
+    # -- evidence --------------------------------------------------------------------------------
+
+    def _record(
+        self, operation: str, result: ServingOutcome | ServingStatus | ServingHealth, began: float
+    ) -> None:
+        """One FTF-0903 `span` (timing, ok/error, the typed code) and one `log` (request and
+        deployment identity, the typed answer) per operation: content-free by construction --
+        never a value, a path, a key, a prompt or a count that was not measured."""
+        request_id = str(uuid.uuid4())
+        code, answer, deployment = _answer(result)
+        span: dict[str, object] = {
+            "span_id": request_id,
+            "name": f"vllm_serving_{operation}",
+            "duration_ms": round(max(self._timer() - began, 0.0) * 1000, 3),
+            "status": "ok" if code is None else "error",
+        }
+        if code is not None:
+            span["error_code"] = code
+        self._events(emit_event("span", span))
+        level = _OUTCOME_LEVEL.get(answer, "info") if code is not None else "info"
+        self._log(level, code or answer, deployment, request_id)
+
+    def _log(
+        self, level: str, message_code: str, deployment: str | None, request_id: str | None = None
+    ) -> None:
+        log: dict[str, object] = {"level": level, "message_code": message_code}
+        if request_id is not None:
+            log["request_id"] = request_id
+        if deployment is not None:
+            log["job_id"] = deployment
+        self._events(emit_event("log", log))
 
     # -- start -----------------------------------------------------------------------------------
 
     def start(
         self,
         *,
+        project_id: uuid.UUID,
+        model_version_id: uuid.UUID,
+        deployment_key: str,
+        serving: Mapping[str, object],
+    ) -> ServingOutcome:
+        began = self._timer()
+        result = self._start(project_id, model_version_id, deployment_key, serving)
+        self._record("start", result, began)
+        return result
+
+    def _start(
+        self,
         project_id: uuid.UUID,
         model_version_id: uuid.UUID,
         deployment_key: str,
@@ -712,9 +809,16 @@ class ServingController:
         except OSError:
             return ServingOutcome("REFUSED", "health_port_unavailable")
         try:
-            return self._lease_and_launch(
-                project_id, model_version_id, deployment_key, compiled, api_key
-            )
+            try:
+                front = self._serve_front(compiled)
+            except OSError:
+                return ServingOutcome("REFUSED", "serving_port_unavailable")
+            try:
+                return self._lease_and_launch(
+                    project_id, model_version_id, deployment_key, compiled, api_key
+                )
+            finally:
+                front.close()
         finally:
             server.shutdown()
             server.server_close()
@@ -783,8 +887,8 @@ class ServingController:
             "project_id": approved.project_id,
             "model_version_id": approved.model_version_id,
             "deployment_id": deployment_key,
-            "host": self._settings.bind_host,
-            "port": self._settings.port,
+            "host": ENGINE_HOST,
+            "port": self._settings.engine_port,
         }
         artifact = VerifiedArtifactRef(
             organization_id=approved.organization_id,
@@ -846,6 +950,7 @@ class ServingController:
         self._write_run_file(run_file, row, process.pid, start_time)
         self._supervision = _Supervision(row, process, start_time, lease)
         self._emit({"event": "starting", "deployment": _row_dict(row)})
+        self._log("info", "deployment_starting", row.id)
         try:
             return self._supervise(compiled, api_key)
         except StoreUnavailable:
@@ -906,6 +1011,7 @@ class ServingController:
             failure_code=failure_code,
         )
         self._emit({"event": state, "deployment": _row_dict(moved)})
+        self._log(_TRANSITION_LEVEL.get(state, "info"), f"deployment_{state}", moved.id)
         return moved
 
     def _transition(self, state: str, failure_code: str | None = None) -> None:
@@ -921,7 +1027,12 @@ class ServingController:
         while not self._stop.is_set():
             if supervision.process.poll() is not None:
                 return self._terminate_and_close("engine_exited")
-            result = self._probe.probe(supervision.row.endpoint, served, api_key)
+            result = self._probe.probe(
+                supervision.row.endpoint,
+                served,
+                api_key,
+                engine=_address(ENGINE_HOST, self._settings.engine_port),
+            )
             if result.unsafe:
                 return self._terminate_and_close(result.code)
             if result.ready:
@@ -1034,26 +1145,43 @@ class ServingController:
         )
         return live, live and fresh and supervision.ready
 
+    def _health_answer(self, which: str) -> tuple[int, bytes]:
+        live, ready = self.health()
+        ok = live if which == "live" else ready
+        body = json.dumps(
+            {"status": "ok" if ok else "unavailable", "deployment_id": self.serving_id()}
+        ).encode()
+        return (200 if ok else 503), body
+
+    def _serve_front(self, compiled: CompiledServingInputs) -> ServingFront:
+        limits = compiled.front_limits
+        front = ServingFront(
+            bind_host=self._settings.bind_host,
+            port=self._settings.port,
+            engine_port=self._settings.engine_port,
+            limits=FrontLimits(
+                max_request_bytes=limits["max_request_bytes"],
+                max_output_tokens=limits["max_output_tokens"],
+                max_response_s=float(limits["max_response_s"]),
+                max_in_flight=int(compiled.expected_namespace["max_num_queued_reqs"]),
+            ),
+            health=self._health_answer,
+            event=lambda level, code: self._log(level, code, self.serving_id()),
+        )
+        front.start()
+        return front
+
     def _serve_health(self) -> ThreadingHTTPServer:
         controller = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 -- http.server's hook name
-                live, ready = controller.health()
-                if self.path == "/health/live":
-                    ok = live
-                elif self.path == "/health/ready":
-                    ok = ready
-                else:
+                which = {"/health/live": "live", "/health/ready": "ready"}.get(self.path)
+                if which is None:
                     self.send_error(404)
                     return
-                body = json.dumps(
-                    {
-                        "status": "ok" if ok else "unavailable",
-                        "deployment_id": controller.serving_id(),
-                    }
-                ).encode()
-                self.send_response(200 if ok else 503)
+                status, body = controller._health_answer(which)
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -1065,13 +1193,24 @@ class ServingController:
         host = self._settings.bind_host
         server_class = _V6Server if _is_v6(host) else ThreadingHTTPServer
         server = server_class((host, self._settings.health_port), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        # a short poll: closing the health endpoint returns within one poll, not 0.5 s
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": _HEALTH_POLL_S}, daemon=True
+        )
         thread.start()
         return server
 
     # -- status / stop ---------------------------------------------------------------------------
 
     def status(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID
+    ) -> ServingStatus | ServingOutcome:
+        began = self._timer()
+        result = self._status(project_id, deployment_id)
+        self._record("status", result, began)
+        return result
+
+    def _status(
         self, project_id: uuid.UUID, deployment_id: uuid.UUID
     ) -> ServingStatus | ServingOutcome:
         from app.serving.serving_deployment_store import ServingDeploymentError
@@ -1096,6 +1235,14 @@ class ServingController:
     def observe_health(
         self, project_id: uuid.UUID, deployment_id: uuid.UUID
     ) -> ServingHealth | ServingOutcome:
+        began = self._timer()
+        result = self._observe_health(project_id, deployment_id)
+        self._record("observe_health", result, began)
+        return result
+
+    def _observe_health(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID
+    ) -> ServingHealth | ServingOutcome:
         """The controller's own `/health/live` and `/health/ready` answers, as observed now."""
         from app.serving.serving_deployment_store import ServingDeploymentError
 
@@ -1107,6 +1254,14 @@ class ServingController:
 
     def stop(
         self, project_id: uuid.UUID, deployment_id: uuid.UUID, *, wait_s: float = 60.0
+    ) -> ServingOutcome:
+        began = self._timer()
+        result = self._stop_deployment(project_id, deployment_id, wait_s)
+        self._record("stop", result, began)
+        return result
+
+    def _stop_deployment(
+        self, project_id: uuid.UUID, deployment_id: uuid.UUID, wait_s: float
     ) -> ServingOutcome:
         from app.serving.serving_deployment_store import ServingDeploymentError
 

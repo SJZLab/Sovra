@@ -114,6 +114,9 @@ import {
   Pending,
   useFocusNext,
   useRequestAnnouncer,
+  rbacText,
+  isRbacCode,
+  mayTakeFocus,
 } from "../ui";
 import { dirFor, resolveLocale, t0602, type Locale } from "./strings_0602";
 
@@ -226,6 +229,7 @@ type RecoveryKey =
   | "recoverRestricted"
   | "recoverRetry"
   | "recoverAccess"
+  | "recoverIncluded"
   | "recoverNoFix"
   | "recoverSignIn";
 
@@ -240,12 +244,20 @@ interface Failure {
 /** Overrides the operation's own recovery step: a 403 is fixed by access, a 5xx by retrying. */
 function recoveryFor(detail: string | null, status: number): RecoveryKey | null {
   if (detail === "final_suite_content_restricted") return "recoverRestricted";
-  if (detail === "role_not_authorized" || status === 403) return "recoverAccess";
+  // FTF-UX07 (N1): the shared access text already names its recovery; a second one would repeat
+  // it, or contradict it (a failed security check is fixed by reloading, not by a role change).
+  if (isRbacCode(detail)) return "recoverIncluded";
+  if (status === 403) return "recoverAccess";
   if (detail === "duplicate_case_key") return null; // the file is what needs fixing
   if (detail === "not_authenticated" || status === 401) return "recoverSignIn";
   if (status === 404 || status === 409) return "recoverNoFix";
   if (status >= 500) return "recoverRetry";
   return null;
+}
+
+/** The recovery line; none when the message is the shared access text, which names its own. */
+function recoveryText(key: RecoveryKey, locale: Locale | string): string {
+  return key === "recoverIncluded" ? "" : t0602(key, locale);
 }
 
 /** Splits a localized template around one `{name}` so the value can sit in its own `<bdi>`. */
@@ -373,11 +385,15 @@ async function readFailure(response: Response, locale: Locale | string = "en"): 
   // FTF-UX06 round 2 (NOT-BILINGUAL): an unmapped server `detail` code keeps the exact raw text
   // round 1 shipped at the default English locale, but is never shown raw under Arabic -- a code
   // this build does not recognize degrades to the generic, already-localized `errGeneric` message.
-  const message = key
-    ? t0602(key, locale)
-    : detail && resolveLocale(locale) === "en"
-      ? detail
-      : t0602("errGeneric", locale, { status: response.status });
+  // FTF-UX07 (N1): an access refusal names its recovery from the shared map.
+  const access = rbacText(detail, locale);
+  const message = access
+    ? access
+    : key
+      ? t0602(key, locale)
+      : detail && resolveLocale(locale) === "en"
+        ? detail
+        : t0602("errGeneric", locale, { status: response.status });
   return {
     message,
     fieldErrors,
@@ -551,7 +567,12 @@ function rowOrRequest(index: number | null, locale: Locale | string): string {
 function FocusableAlert({ message, testId }: { message: string; testId: string }) {
   const ref = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
-    ref.current?.focus();
+    // FTF-UX07 PR B (F1): never pull focus out of a field the user moved into while a slow request
+    // ran -- the alert is still announced (role=alert). From a button (the trigger, or a
+    // synchronous validation) or from <body> it takes focus as before.
+    // The action's own area: the list, import or edit region the alert belongs to.
+    const scope = ref.current?.parentElement?.closest("[aria-busy], form") ?? null;
+    if (mayTakeFocus(scope)) ref.current?.focus();
   }, []);
   return (
     <p
@@ -1005,7 +1026,7 @@ export function EvaluationCaseEditorImport({
         {listLoading ? <Pending label={t0602("loadingCases", locale)} locale={lang} /> : null}
         {listError ? (
           <FocusableAlert
-            message={`${listError} ${t0602(listRecovery, locale)}`}
+            message={`${listError} ${recoveryText(listRecovery, locale)}`.trim()}
             testId="list-error"
           />
         ) : null}
@@ -1107,7 +1128,7 @@ export function EvaluationCaseEditorImport({
         {importing ? <Pending label={t0602("importingCases", locale)} locale={lang} /> : null}
         {importError ? (
           <FocusableAlert
-            message={`${importError} ${t0602(importRecovery, locale)}`}
+            message={`${importError} ${recoveryText(importRecovery, locale)}`.trim()}
             testId="import-error"
           />
         ) : null}
@@ -1349,7 +1370,7 @@ export function EvaluationCaseEditorImport({
           {saving ? <Pending label={t0602("savingCase", locale)} locale={lang} /> : null}
           {editError ? (
             <FocusableAlert
-              message={`${editError} ${t0602(editRecovery, locale)}`}
+              message={`${editError} ${recoveryText(editRecovery, locale)}`.trim()}
               testId="edit-error"
             />
           ) : null}

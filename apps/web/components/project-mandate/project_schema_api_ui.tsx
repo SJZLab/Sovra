@@ -378,8 +378,11 @@ function ProjectSetupFormInner({
   // to the action the user took once the request has settled.
   const focusAfter = useRef<string | null>(null);
   useEffect(() => {
+    // FTF-UX07: the pressed button stays focusable while busy, so this only matters when it was
+    // pressed without taking focus: it never takes focus from anywhere the user went.
     if (busy === null && focusAfter.current !== null) {
-      document.getElementById(focusAfter.current)?.focus();
+      const active = document.activeElement;
+      if (!active || active === document.body) document.getElementById(focusAfter.current)?.focus();
       focusAfter.current = null;
     }
   }, [busy]);
@@ -729,7 +732,8 @@ function ProjectSetupFormInner({
           type="submit"
           variant="primary"
           data-testid="project-submit-button"
-          disabled={busy !== null || archived}
+          busy={busy === "submit"}
+          disabled={(busy !== null && busy !== "submit") || archived}
         >
           {submitLabel}
         </Button>
@@ -737,7 +741,8 @@ function ProjectSetupFormInner({
           id="project-save-draft"
           variant="secondary"
           data-testid="project-save-draft-button"
-          disabled={busy !== null || archived}
+          busy={busy === "draft"}
+          disabled={(busy !== null && busy !== "draft") || archived}
           disabledReason={isEdit ? undefined : tm("saveDraftNeedsProject", locale)}
           onClick={() => void handleSaveDraft()}
         >

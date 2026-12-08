@@ -10,15 +10,15 @@
 // `var(--color-…)` and resolve to nothing). It also checks the pre-rendered `<html lang>` and walks
 // "/" -> report (ar) -> review -> back to the report, staying Arabic.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, get as httpsGet } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { chromium, type Browser, type Page } from "@playwright/test";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { chromium, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
 import { M0516 } from "../../components/dataset-factory/strings_0516";
@@ -37,6 +37,7 @@ import {
   SUITE_UX,
   UX07_MODES,
   handleUx07,
+  resetUx07Mappings,
   ux07,
 } from "../support/ux07_stub";
 import { t04a03 } from "../../components/target-application/strings_04a03";
@@ -46,7 +47,9 @@ import { t04a21 } from "../../components/target-application/strings_04a21";
 import { t0602 } from "../../components/evaluation-factory/strings_0602";
 import { STRINGS_0603 } from "../../components/evaluation-factory/suite_validation_locking";
 import { STRINGS_H011 } from "../../components/dataset-factory/dataset_mapping_wizard_ui";
-import { walkAction, walkMovedOn } from "./ux07_walk";
+import { walkAction, walkMovedOn, walkMovedOnRefused } from "./ux07_walk";
+import { UX07_REGISTRY, sweepParams } from "./ux07_registry";
+import { rbacParts } from "../../components/ui/rbac";
 import {
   DATASET_F2,
   ISSUE_A,
@@ -54,7 +57,12 @@ import {
   handleIssuesFlow,
   issuesRoutes,
 } from "../support/ftf_0516_fixtures";
-import { CREATED_DATASET, FLOW_CONNECTION, handleUpload } from "../support/upload_stub";
+import {
+  CREATED_DATASET,
+  FLOW_CONNECTION,
+  handleUpload,
+  setPartOrigin,
+} from "../support/upload_stub";
 import {
   DATASET,
   ITEM_A,
@@ -164,8 +172,40 @@ let browser: Browser;
  * ignored for the page (the certificate itself is checked by `getText`, which trusts only it).
  */
 function newContext(options: Parameters<Browser["newContext"]>[0] = {}) {
-  return browser.newContext({ ...options, ignoreHTTPSErrors: HTTPS });
+  return browser.newContext({ ...options, ignoreHTTPSErrors: HTTPS }).then(watchPolicy);
 }
+async function watchPolicy(context: BrowserContext): Promise<BrowserContext> {
+  // FTF-H027-P3c-1b: every page of every journey reports a Content-Security-Policy violation two
+  // ways -- the browser's own `securitypolicyviolation` event and its console message -- and
+  // `afterEach` fails the test on any. The policy is never bypassed for the suite.
+  await context.exposeBinding("__cspViolation", (_source, directive: string, blocked: string) => {
+    cspViolations.push(`${directive} ${blocked}`);
+  });
+  await context.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (e) => {
+      (window as unknown as { __cspViolation: (d: string, b: string) => void }).__cspViolation(
+        e.violatedDirective,
+        e.blockedURI,
+      );
+    });
+  });
+  context.on("console", (message) => {
+    if (/Content Security Policy/i.test(message.text())) cspConsole.push(message.text());
+  });
+  return context;
+}
+/** Violations seen since the last `afterEach`, as "<violated directive> <blocked URI>". */
+const cspViolations: string[] = [];
+const cspConsole: string[] = [];
+/** The storage origins of this run: parts are served from `declared`, never from the API's. */
+let storage: { declared: string; undeclared: string } = { declared: "", undeclared: "" };
+const extraServers: Server[] = [];
+/** The exact policy this run's build must serve (csp.mjs), written out in full. */
+const expectedPolicy = (apiOrigin: string, uploadOrigin: string) =>
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; " +
+  `font-src 'self'; connect-src 'self' ${apiOrigin} ${uploadOrigin}; frame-ancestors 'none'; ` +
+  "base-uri 'self'; object-src 'none'; form-action 'self'";
+let apiOriginOfRun = "";
 let base = "";
 export let buildSeconds = 0;
 
@@ -214,7 +254,7 @@ beforeAll(async () => {
     // FTF-UX07: the severity-3 screens' actions, fast / slow / refused.
     if (await handleUx07(req, res)) return;
     // FTF-0501-F3: a whole upload, for sessions created on the flow's own connection.
-    if (await handleUpload(req, res, apiBase)) return;
+    if (await handleUpload(req, res, storage.declared)) return;
     const hit = (req.method === "GET" ? routes : postRoutes)[req.url ?? ""];
     const [status, body] = hit ?? [404, { detail: "not_found" }];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -222,9 +262,22 @@ beforeAll(async () => {
   api = tls ? createHttpsServer({ cert: tls.cert, key: tls.key }, handler) : createServer(handler);
   const apiPort = await listen(api);
   apiBase = `${tls ? "https" : "http"}://127.0.0.1:${apiPort}`;
+  apiOriginOfRun = apiBase;
+  // FTF-H027-P3c-1b: two object-store stand-ins on their own origins. The build declares the
+  // first as NEXT_PUBLIC_UPLOAD_ORIGIN; the second is in no policy.
+  const origins: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const s = tls
+      ? createHttpsServer({ cert: tls.cert, key: tls.key }, handler)
+      : createServer(handler);
+    extraServers.push(s);
+    origins.push(`${tls ? "https" : "http"}://127.0.0.1:${await listen(s)}`);
+  }
+  storage = { declared: origins[0]!, undeclared: origins[1]! };
   const env = {
     ...process.env,
     NEXT_PUBLIC_API_BASE_URL: `${tls ? "https" : "http"}://127.0.0.1:${apiPort}`,
+    NEXT_PUBLIC_UPLOAD_ORIGIN: storage.declared,
     NEXT_TELEMETRY_DISABLED: "1",
   };
   const started = Date.now();
@@ -274,6 +327,10 @@ afterAll(async () => {
   await browser?.close();
   web?.kill("SIGTERM");
   api?.closeAllConnections();
+  for (const s of extraServers) {
+    s.closeAllConnections();
+    s.close();
+  }
   await new Promise((ok) => (api ? api.close(ok) : ok(undefined)));
 });
 
@@ -441,7 +498,8 @@ const sample = (name: string, i: number): string =>
             : `0000000${i}-0000-4000-8000-00000000000${i}`.slice(-36);
 
 async function axeOn(page: Page): Promise<string[]> {
-  await page.addScriptTag({ content: AXE_SOURCE });
+  // Evaluated through the debugger, not as an inline <script>: the page's policy allows none.
+  await page.evaluate(AXE_SOURCE);
   return page.evaluate(async (tags) => {
     const axe = (
       window as unknown as {
@@ -1472,5 +1530,651 @@ test("FTF-0501-F3 real build: a refused create, a finalize retry, Check status, 
   await expect
     .poll(active, { message: "resume file (the session is verified by now)" })
     .toBe("upload-already-verified-text");
+  await context.close();
+}, 120_000);
+
+// ---------------------------------------------------------------------------------------------
+// FTF-UX07 PR B: the all-journey sweep (fail-closed registry, no exempt list).
+
+test("FTF-UX07 sweep registry: exactly the journeys, at least one action each (fail-closed)", () => {
+  expect(Object.keys(UX07_REGISTRY).sort()).toEqual(JOURNEYS.map((j) => j.slug).sort());
+  for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
+    expect(actions.length, slug).toBeGreaterThan(0);
+  }
+});
+
+// Stub state a test sets for itself never reaches the next test, even after a failure.
+afterEach(() => {
+  ux07.mode = "fast";
+  ux07.rbacCode = "role_not_authorized";
+  ux07.requirements = false;
+  resetUx07Mappings();
+});
+
+const sweepUrl = (slug: string, locale: "en" | "ar") => {
+  const journey = JOURNEYS.find((j) => j.slug === slug)!;
+  return `${base}/${slug}?${sweepParams(journey.params.map((p) => p.name))}&lang=${locale}`;
+};
+const focusState = (page: Page) =>
+  page.evaluate(() => {
+    const el = document.activeElement;
+    if (!el || el === document.body) return "BODY";
+    if (!el.isConnected) return "DETACHED";
+    return el.getAttribute("data-testid") ?? el.tagName;
+  });
+
+test("FTF-UX07 sweep: every registered action keeps focus off <body> while busy (slow) and after it settles (refused), en and ar", async () => {
+  const red: string[] = [];
+  for (const locale of ["en", "ar"] as const) {
+    for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
+      for (const action of actions) {
+        const where = `${locale} ${slug} :: ${action.name}`;
+        const context = await newContext({ viewport: { width: 1280, height: 900 } });
+        const page = await context.newPage();
+        try {
+          ux07.mode = "slow";
+          await page.goto(sweepUrl(slug, locale), { waitUntil: "networkidle" });
+          const trigger = page.locator(action.trigger).first();
+          try {
+            await trigger.waitFor({ state: "visible", timeout: 10_000 });
+          } catch {
+            red.push(`${where}: trigger not found (${action.trigger})`);
+            continue;
+          }
+          await action.setup?.(page);
+          await trigger.focus();
+          await page.keyboard.press("Enter");
+          // Sampled well inside the stub's 1.5 s delay, and only counted while something is busy:
+          // a sample taken after the action settled would prove nothing (pre-review advisory).
+          await page.waitForTimeout(700);
+          const during = await focusState(page);
+          const busyAtSample = await page.locator('[aria-busy="true"]').count();
+          await expect
+            .poll(() => page.locator('main [aria-busy="true"]').count(), { timeout: 6000 })
+            .toBe(0)
+            .catch(() => undefined);
+          await page.waitForTimeout(150);
+          const after = await focusState(page);
+          if (
+            during === "BODY" ||
+            during === "DETACHED" ||
+            after === "BODY" ||
+            after === "DETACHED"
+          ) {
+            red.push(`${where}: during=${during} after=${after}`);
+          }
+          if (busyAtSample === 0) red.push(`${where}: nothing busy at the during sample`);
+        } finally {
+          await context.close();
+        }
+      }
+    }
+  }
+  expect(red, red.join("\n")).toEqual([]);
+}, 900_000);
+
+test("FTF-UX07 sweep: an access refusal shows the shared access text on every journey, never the raw code or retry wording (role_not_authorized, not_authenticated, csrf_token_mismatch; en and ar)", async () => {
+  const red: string[] = [];
+  for (const code of ["role_not_authorized", "not_authenticated", "csrf_token_mismatch"]) {
+    for (const locale of ["en", "ar"] as const) {
+      // Both parts of the shared text: what happened, and what to do (a screen may put a lead
+      // before it or the code between them, as the review screen does).
+      const want = rbacParts(code, locale)!;
+      for (const [slug, actions] of Object.entries(UX07_REGISTRY)) {
+        const context = await newContext({ viewport: { width: 1280, height: 900 } });
+        const page = await context.newPage();
+        try {
+          ux07.mode = "rbac";
+          ux07.rbacCode = code;
+          await page.goto(sweepUrl(slug, locale), { waitUntil: "networkidle" });
+          const shows = () =>
+            page.evaluate(({ reason, next }) => {
+              const all = document.body.innerText.replace(/\s+/g, " ");
+              return all.includes(reason) && all.includes(next);
+            }, want);
+          if (!(await shows())) {
+            const action = actions[0]!;
+            const trigger = page.locator(action.trigger).first();
+            if (await trigger.isVisible()) {
+              await action.setup?.(page);
+              await trigger.click();
+              await page.waitForTimeout(800);
+            }
+          }
+          if (!(await shows())) {
+            red.push(`${code} ${locale} ${slug}: no shared access text`);
+            continue;
+          }
+          // Control plane 11:18Z (pre-review A1): for every swept code, the map's text is there AND
+          // the screen says neither the raw code nor any "retry" wording. A screen that falls back
+          // to status-only wording for a 403/401 is RED here even where that wording happens to
+          // match the map's (role_not_authorized, not_authenticated).
+          const leak = await page.evaluate(
+            ({ raw, retryEn, retryAr, own }) => {
+              const out: string[] = [];
+              if (document.body.innerText.includes(raw)) out.push(`raw code "${raw}" shown`);
+              // Every non-empty alert is judged with the lines it points to (aria-describedby: a
+              // shared AlertMessage keeps its recovery step in a sibling <p>). A Retry button's
+              // label is not part of the message.
+              const textOf = (el: Element) => {
+                const copy = el.cloneNode(true) as HTMLElement;
+                copy.querySelectorAll("button").forEach((b) => b.remove());
+                return (copy.textContent ?? "").replace(/\s+/g, " ").trim();
+              };
+              for (const alert of Array.from(document.querySelectorAll('[role="alert"]'))) {
+                const own_ = textOf(alert);
+                const parts = [own_];
+                for (const el of [
+                  alert,
+                  ...Array.from(alert.querySelectorAll("[aria-describedby]")),
+                ])
+                  for (const id of (el.getAttribute("aria-describedby") ?? "").split(/\s+/)) {
+                    const target = id ? document.getElementById(id) : null;
+                    if (target && !alert.contains(target)) parts.push(textOf(target));
+                  }
+                const scope = parts.join(" ").trim();
+                if (scope === "") continue;
+                // In this mode every request is refused for access: each alert says the map's
+                // reason in its OWN content -- a live alert announces its content, not its
+                // description, so a status-only alert whose recovery line happens to hold the
+                // map's words still fails a screen-reader user.
+                if (!own_.includes(own.reason))
+                  out.push(
+                    `an alert that does not say the map's reason itself: ${scope.slice(0, 160)}`,
+                  );
+                // The map's own sentences may name a step that ends "then try again" (reload,
+                // then try again): only words the screen adds around them are judged.
+                const added = scope.split(own.reason).join(" ").split(own.next).join(" ");
+                if (new RegExp(retryEn, "i").test(added) || new RegExp(retryAr).test(added))
+                  out.push(`retry wording with the alert: ${scope.slice(0, 160)}`);
+              }
+              return out;
+            },
+            {
+              raw: code,
+              retryEn: "retry|retried|try again",
+              retryAr: "المحاولة|حاول مرة أخرى",
+              own: want,
+            },
+          );
+          for (const l of leak) red.push(`${code} ${locale} ${slug}: ${l}`);
+        } finally {
+          await context.close();
+        }
+      }
+    }
+  }
+  ux07.rbacCode = "role_not_authorized";
+  expect(red, red.join("\n")).toEqual([]);
+}, 1_200_000);
+
+test("FTF-UX07 sweep: navigating between journeys in the app leaves exactly the visited screen's live regions, none stale and none duplicated", async () => {
+  const context = await newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  ux07.mode = "fast";
+  const regions = () =>
+    page.evaluate(() =>
+      Array.from(document.body.children)
+        .filter((el) => el.getAttribute("role") === "status" && el.getAttribute("aria-live"))
+        .map((el) => el.getAttribute("data-testid") ?? "?"),
+    );
+  const fresh: Record<string, string[]> = {};
+  for (const journey of JOURNEYS) {
+    await page.goto(sweepUrl(journey.slug, "en"), { waitUntil: "networkidle" });
+    fresh[journey.slug] = (await regions()).sort();
+  }
+  // Client-side: from one journey to the next through the app's own links, then back again in
+  // reverse, so every journey is also re-entered after it was left: a region the previous journey
+  // left behind is stale, and a second copy on returning is a duplicate. Both are RED.
+  await page.goto(`${base}/`, { waitUntil: "networkidle" });
+  for (const [leg, journey] of [
+    ...JOURNEYS.map((j) => ["forward", j] as const),
+    ...[...JOURNEYS].reverse().map((j) => ["return", j] as const),
+  ]) {
+    await page.evaluate(
+      (href) => {
+        // Next's router, as the app's own links use it.
+        const next = (window as unknown as { next?: { router?: { push: (u: string) => unknown } } })
+          .next;
+        void next?.router?.push(href);
+      },
+      sweepUrl(journey.slug, "en").replace(base, ""),
+    );
+    await page.waitForURL((u) => u.pathname === `/${journey.slug}`, { timeout: 10_000 });
+    await page.waitForLoadState("networkidle");
+    await page.waitForTimeout(150);
+    const now = (await regions()).sort();
+    expect(new Set(now).size, `${leg} ${journey.slug}: duplicated ${now.join(",")}`).toBe(
+      now.length,
+    );
+    expect(now, `${leg} ${journey.slug}: stale or missing`).toEqual(fresh[journey.slug]);
+  }
+  await context.close();
+}, 600_000);
+
+test("FTF-UX07 PR B1 04A22 real build: mandate Save and Refresh enforcement stay focused and busy while running, then hand focus to their outcome (en and ar)", async () => {
+  const active = (page: Page) =>
+    page.evaluate(() => {
+      const el = document.activeElement;
+      if (!el || el === document.body) return "BODY";
+      if (!el.isConnected) return "DETACHED";
+      return el.getAttribute("data-testid") ?? el.tagName;
+    });
+  for (const locale of ["en", "ar"] as const) {
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    const where = (step: string) => `04A22 ${locale}: ${step}`;
+    ux07.requirements = true;
+    ux07.mode = "fast";
+    await page.goto(`${base}/mandate-editor?${uxQuery(locale)}&manifestId=${MANIFEST_UX}`, {
+      waitUntil: "networkidle",
+    });
+    const field = page.locator('[data-testid="mandate-fields-section"] textarea').first();
+    const save = page.getByTestId("mandate-save-button");
+    for (const [mode, outcome] of [
+      ["slowrefuse", "mandate-save-error"],
+      ["slow", "mandate-saved-notice"],
+    ] as const) {
+      await field.fill(`Sweep goal ${mode}`);
+      ux07.mode = mode;
+      await save.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(700);
+      expect(await active(page), where(`${mode} Save: focus while running`)).toBe(
+        "mandate-save-button",
+      );
+      expect(await save.getAttribute("aria-busy"), where(`${mode} Save: busy`)).toBe("true");
+      expect(
+        await save.evaluate((el) => (el as HTMLButtonElement).disabled),
+        where("not native-disabled"),
+      ).toBe(false);
+      await expect
+        .poll(() => active(page), { message: where(`${mode} Save: focus after`), timeout: 5000 })
+        .toBe(outcome);
+    }
+    // Refresh enforcement: busy in place; a refusal hands focus to its error.
+    const refresh = page.getByTestId("refresh-enforcement-button");
+    ux07.mode = "slowrefuse";
+    await refresh.focus();
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(700);
+    expect(await active(page), where("Refresh: focus while running")).toBe(
+      "refresh-enforcement-button",
+    );
+    expect(await refresh.getAttribute("aria-busy"), where("Refresh: busy")).toBe("true");
+    await expect
+      .poll(() => active(page), { message: where("Refresh: focus after"), timeout: 5000 })
+      .toBe("refresh-enforcement-error");
+    await context.close();
+  }
+  ux07.requirements = false;
+}, 120_000);
+
+test("FTF-UX07 PR B1 H011 real build: worksheet Try again, Preview version, Approve and Confirm reject stay focused and busy while running and never drop focus; a success notice never pulls focus from elsewhere (en and ar)", async () => {
+  const active = (page: Page) =>
+    page.evaluate(() => {
+      const el = document.activeElement;
+      if (!el || el === document.body) return "BODY";
+      if (!el.isConnected) return "DETACHED";
+      return el.getAttribute("data-testid") ?? el.getAttribute("role") ?? el.tagName;
+    });
+  const inAlert = (page: Page, testId: string) =>
+    page.evaluate(
+      (id) =>
+        !!document.activeElement?.closest(`[data-testid="${id}"]`) &&
+        !!document.activeElement?.closest('[role="alert"]'),
+      testId,
+    );
+  for (const locale of ["en", "ar"] as const) {
+    resetUx07Mappings();
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    const where = (step: string) => `H011 ${locale}: ${step}`;
+    const m = (key: keyof typeof STRINGS_H011, n?: number) =>
+      STRINGS_H011[key][locale].replace("{n}", String(n ?? ""));
+    const label = (text: string) =>
+      page.getByLabel(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    /** Press `testId` with the keyboard in `mode`; while it runs focus stays on it and it is busy. */
+    const pressBusy = async (testId: string, mode: "slow" | "slowrefuse") => {
+      ux07.mode = mode;
+      await page.getByTestId(testId).focus();
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(700);
+      expect(await active(page), where(`${testId} ${mode}: focus while running`)).toBe(testId);
+      expect(
+        await page.getByTestId(testId).getAttribute("aria-busy"),
+        where(`${testId} ${mode}: busy`),
+      ).toBe("true");
+      await page.waitForTimeout(1300);
+    };
+    ux07.mode = "fast";
+    await page.goto(`${base}/dataset-mapping?${uxQuery(locale)}&datasetId=${DATASET_MAP}`, {
+      waitUntil: "networkidle",
+    });
+    // Worksheets: the listing is refused, Try again stays focused and busy, then lands on the alert.
+    ux07.mode = "refuse";
+    await page.getByRole("radio", { name: m("fmtXlsx") }).check();
+    await page.waitForSelector('[data-testid="sheets-retry"]');
+    await pressBusy("sheets-retry", "slowrefuse");
+    await expect
+      .poll(() => active(page), { message: where("sheets retry: focus after"), timeout: 5000 })
+      .not.toMatch(/^(BODY|DETACHED)$/);
+    // Steps 1-4 (fast), then Save mapping creates version 1.
+    ux07.mode = "fast";
+    await page.getByRole("radio", { name: m("fmtJsonl") }).check();
+    await page.getByTestId("probe-button").click();
+    await page.waitForSelector('[data-testid="mapping-step-map"]');
+    await page.getByRole("radio", { name: m("shapeMessages") }).check();
+    await label(m("messagesPointerLabel")).fill("/conversation");
+    await label(m("roleKeyLabel")).fill("role");
+    await label(m("contentKeyLabel")).fill("content");
+    await label(m("rawRoleLabel", 1)).fill("human");
+    await label(m("roleTargetLabel", 1)).selectOption("user");
+    await page.getByTestId("add-role").click();
+    await label(m("rawRoleLabel", 2)).fill("bot");
+    await label(m("roleTargetLabel", 2)).selectOption("assistant");
+    await page.getByTestId("preview-button").click();
+    await page.waitForSelector('[data-testid="preview-result"]');
+    await page.getByTestId("to-propose").click();
+    await page.getByTestId("save-mapping").click();
+    await page.waitForSelector('[data-testid="mapping-step-approve"]');
+    // Resume version 1 from the list: its preview must be run again (Preview version).
+    await page.waitForSelector('[data-testid="review-version-1"]');
+    await page.getByTestId("review-version-1").click();
+    await page.waitForSelector('[data-testid="preview-version"]');
+    await pressBusy("preview-version", "slow");
+    await expect
+      .poll(() => active(page), { message: where("preview version: focus after"), timeout: 5000 })
+      .not.toMatch(/^(BODY|DETACHED)$/);
+    const approve = page.locator('[data-testid="mapping-step-approve"]');
+    await approve.locator("textarea").fill("Sweep rationale");
+    await page.getByTestId("approve-confirm").check();
+    // Approve refused: busy in place, then focus on the decision alert.
+    await pressBusy("approve-button", "slowrefuse");
+    await expect
+      .poll(() => inAlert(page, "decision-error"), {
+        message: where("approve refused: focus on the alert"),
+        timeout: 5000,
+      })
+      .toBe(true);
+    // Reject -> Confirm reject refused: the dialog closes and focus lands on the decision alert.
+    ux07.mode = "fast";
+    await page.getByTestId("reject-button").click();
+    await page.waitForSelector('[data-testid="confirm-reject"]');
+    await pressBusy("confirm-reject", "slowrefuse");
+    await expect
+      .poll(() => inAlert(page, "decision-error"), {
+        message: where("confirm reject refused: focus on the alert"),
+        timeout: 5000,
+      })
+      .toBe(true);
+    // Pre-review r2 (FA6): Confirm reject fails on the network: the dialog closes onto the alert.
+    ux07.mode = "fast";
+    await page.route("**/reject", (route) => route.abort("connectionreset"));
+    await page.getByTestId("reject-button").click();
+    await page.getByTestId("confirm-reject").click();
+    await expect
+      .poll(() => inAlert(page, "decision-error"), {
+        message: where("confirm reject network failure: focus on the alert"),
+        timeout: 5000,
+      })
+      .toBe(true);
+    await page.unroute("**/reject");
+    // Approve succeeds after the user moved to a control inside the wizard but outside the step
+    // (the step-1 navigation; pre-review r3): the notice is shown and announced (role=status) but
+    // focus stays where the user went.
+    ux07.mode = "slow";
+    await page.getByTestId("approve-button").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(500);
+    await page.getByTestId("step-1").focus();
+    await expect
+      .poll(() => page.getByTestId("mapping-notice").textContent(), {
+        message: where("approve: notice shown"),
+        timeout: 5000,
+      })
+      .not.toBe("");
+    await page.waitForTimeout(300);
+    expect(await active(page), where("approve notice: focus stays where the user went")).toBe(
+      "step-1",
+    );
+    // A recorded rejection: the dialog closes, Reject is gone, focus lands on the notice.
+    ux07.mode = "fast";
+    await page.getByTestId("review-version-1").click();
+    await page.getByTestId("preview-version").click();
+    await page.waitForSelector('[data-testid="preview-version"]', { state: "detached" });
+    await approve.locator("textarea").fill("Sweep rationale");
+    await page.getByTestId("reject-button").click();
+    await page.getByTestId("confirm-reject").click();
+    await expect
+      .poll(() => active(page), { message: where("reject recorded: focus after"), timeout: 5000 })
+      .toBe("mapping-notice");
+    await context.close();
+  }
+  resetUx07Mappings();
+}, 240_000);
+
+test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user moved into a field or to another control is announced and never pulls focus (0602 Save and Import, H011 Save mapping; en and ar)", async () => {
+  const row = {
+    case_key: "imported-1",
+    category: "refunds",
+    severity: "high",
+    language: "en",
+    group_key: "group-imported",
+    input_json: { prompt: "p" },
+    expected_json: { state: "refunded" },
+    grader_type: "exact_match",
+  };
+  for (const locale of ["en", "ar"] as const) {
+    const context = await newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    // 0602: Save and Import, refused while the user is in a field of the same section.
+    ux07.mode = "fast";
+    await page.goto(`${base}/evaluation-cases?${uxQuery(locale)}&suiteId=${SUITE_UX}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByTestId("load-cases-button").click();
+    await page.getByTestId(`edit-case-${CASE_UX(1)}`).click();
+    await page.getByTestId("field-language").fill("fr");
+    await walkMovedOnRefused(page, {
+      where: `0602 ${locale} Save`,
+      trigger: page.getByTestId("save-case-button"),
+      alert: "edit-error",
+      elsewhere: page.getByTestId("field-language"),
+    });
+    await page.getByTestId("import-text").fill(JSON.stringify([row]));
+    await walkMovedOnRefused(page, {
+      where: `0602 ${locale} Import`,
+      trigger: page.getByTestId("import-button"),
+      alert: "import-error",
+      elsewhere: page.getByTestId("import-text"),
+    });
+    // Blocker 4: the user moved to a control outside the import area (a button, not a field).
+    await walkMovedOnRefused(page, {
+      where: `0602 ${locale} Import, moved to Load cases`,
+      trigger: page.getByTestId("import-button"),
+      alert: "import-error",
+      elsewhere: page.getByTestId("load-cases-button"),
+    });
+    // H011: Save mapping (step 4), refused while the user is typing in a field.
+    const m = (key: keyof typeof STRINGS_H011, n?: number) =>
+      STRINGS_H011[key][locale].replace("{n}", String(n ?? ""));
+    const label = (text: string) =>
+      page.getByLabel(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    ux07.mode = "fast";
+    await page.goto(`${base}/dataset-mapping?${uxQuery(locale)}&datasetId=${DATASET_MAP}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("radio", { name: m("fmtJsonl") }).check();
+    await page.getByTestId("probe-button").click();
+    await page.waitForSelector('[data-testid="mapping-step-map"]');
+    await page.getByRole("radio", { name: m("shapeMessages") }).check();
+    await label(m("messagesPointerLabel")).fill("/conversation");
+    await label(m("roleKeyLabel")).fill("role");
+    await label(m("contentKeyLabel")).fill("content");
+    await label(m("rawRoleLabel", 1)).fill("human");
+    await label(m("roleTargetLabel", 1)).selectOption("user");
+    await page.getByTestId("add-role").click();
+    await label(m("rawRoleLabel", 2)).fill("bot");
+    await label(m("roleTargetLabel", 2)).selectOption("assistant");
+    await page.getByTestId("preview-button").click();
+    await page.waitForSelector('[data-testid="preview-result"]');
+    await page.getByTestId("to-propose").click();
+    await page.waitForSelector('[data-testid="save-mapping"]');
+    await walkMovedOnRefused(page, {
+      where: `H011 ${locale} Save mapping`,
+      trigger: page.getByTestId("save-mapping"),
+      alert: "save-error",
+    });
+    // Pre-review r2 (FA3): the user moved to a control inside the wizard but outside the current
+    // step (the step-1 navigation button).
+    await walkMovedOnRefused(page, {
+      where: `H011 ${locale} Save mapping, moved to the step-1 navigation`,
+      trigger: page.getByTestId("save-mapping"),
+      alert: "save-error",
+      elsewhere: page.getByTestId("step-1"),
+    });
+    // Blocker 4: the user moved to a button outside the wizard step.
+    await page.evaluate(() => {
+      const b = document.createElement("button");
+      b.textContent = "elsewhere";
+      b.setAttribute("data-testid", "ux07-elsewhere-button");
+      document.body.appendChild(b);
+    });
+    await walkMovedOnRefused(page, {
+      where: `H011 ${locale} Save mapping, moved to a button`,
+      trigger: page.getByTestId("save-mapping"),
+      alert: "save-error",
+      elsewhere: page.getByTestId("ux07-elsewhere-button"),
+    });
+    await context.close();
+  }
+}, 240_000);
+
+// -- FTF-H027-P3c-1b: the Content-Security-Policy on the real build ---------------------------
+
+afterEach(() => {
+  const seen = [...cspViolations, ...cspConsole];
+  cspViolations.length = 0;
+  cspConsole.length = 0;
+  setPartOrigin(null);
+  expect(seen, "Content-Security-Policy violations in this journey").toEqual([]);
+});
+
+/** Status and CSP header of a GET; over HTTPS it trusts only this run's certificate. */
+function getHeader(url: string): Promise<{ status: number; csp: string | undefined }> {
+  return new Promise((ok, fail) => {
+    const done = (r: IncomingMessage) => {
+      r.resume();
+      ok({ status: r.statusCode ?? 0, csp: r.headers["content-security-policy"] as string });
+    };
+    if (url.startsWith("https:")) httpsGet(url, { ca: tls!.cert }, done).on("error", fail);
+    else void import("node:http").then((h) => h.get(url, done).on("error", fail));
+  });
+}
+
+test("FTF-H027-P3c-1b the served policy is exactly the ruled one on every kind of response", async () => {
+  const want = expectedPolicy(apiOriginOfRun, storage.declared);
+  const chunk = readdirSync(resolve(WEB, ".next/static/chunks")).find((f) => f.endsWith(".js"))!;
+  for (const [path, status] of [
+    ["/", 200],
+    ["/dataset-upload", 200],
+    ["/no-such-page", 404],
+    [`/_next/static/chunks/${chunk}`, 200],
+  ] as const) {
+    const got = await getHeader(`${base}${path}`);
+    expect(got.status, path).toBe(status);
+    expect(got.csp, path).toBe(want);
+  }
+  expect(want).not.toMatch(/script-src[^;]*unsafe/);
+  expect(want).not.toContain("*");
+});
+
+test("FTF-H027-P3c-1b the built pages carry no inline executable script and no inline handler", () => {
+  const dir = resolve(WEB, ".next/server/pages");
+  const pages = readdirSync(dir).filter((f) => f.endsWith(".html"));
+  expect(pages.length).toBeGreaterThan(10);
+  const inline = (html: string) =>
+    [...html.matchAll(/<script\b([^>]*)>/gi)]
+      .map((m) => m[1]!)
+      .filter((attrs) => !/\ssrc=/i.test(attrs) && !/\stype="application\/json"/i.test(attrs))
+      .concat(html.match(/\son[a-z]+="/gi) ?? [], html.match(/(?:href|src)="javascript:/gi) ?? []);
+  for (const f of pages) expect(inline(readFileSync(join(dir, f), "utf8")), f).toEqual([]);
+  // The check itself can fail: each of these is a finding.
+  for (const bad of [
+    "<script>alert(1)</script>",
+    '<script type="module">x()</script>',
+    '<button onclick="x()">',
+    '<a href="javascript:x()">',
+  ]) {
+    expect(inline(`<html>${bad}</html>`), bad).not.toEqual([]);
+  }
+  expect(inline('<script id="__NEXT_DATA__" type="application/json">{}</script>')).toEqual([]);
+});
+
+test("FTF-H027-P3c-1b a blocked request is seen by the run's listener (the listener can fail a journey)", async () => {
+  const context = await newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  await page.goto(`${base}/`, { waitUntil: "networkidle" });
+  const refused = await page.evaluate(async (url) => {
+    try {
+      await fetch(url);
+      return false;
+    } catch {
+      return true;
+    }
+  }, `${storage.undeclared}/storage/1`);
+  expect(refused).toBe(true);
+  await expect.poll(() => cspViolations.length).toBeGreaterThan(0);
+  expect(cspViolations).toEqual([`connect-src ${storage.undeclared}/storage/1`]);
+  expect(cspConsole.join("\n")).toContain("connect-src");
+  cspViolations.length = 0;
+  cspConsole.length = 0;
+  // The same for an inline script: refused, and reported as script-src.
+  await page.evaluate(() => {
+    const s = document.createElement("script");
+    s.textContent = "window.__inlineRan = true";
+    document.head.appendChild(s);
+  });
+  await expect.poll(() => cspViolations.length).toBeGreaterThan(0);
+  expect(cspViolations[0]).toMatch(/^script-src(-elem)? inline$/);
+  expect(await page.evaluate(() => "__inlineRan" in window)).toBe(false);
+  cspViolations.length = 0;
+  cspConsole.length = 0;
+  await context.close();
+});
+
+test("FTF-H027-P3c-1b an upload whose parts are on an undeclared origin is refused by the browser as connect-src; on the declared origin it passes", async () => {
+  const start = async (page: Page) => {
+    await page.goto(
+      `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${FLOW_CONNECTION}`,
+      { waitUntil: "networkidle" },
+    );
+    await page.getByTestId("upload-file-input").setInputFiles({
+      name: "data.jsonl",
+      mimeType: "application/jsonl",
+      buffer: Buffer.from("0123456789abcdef"),
+    });
+    await page.getByTestId("upload-start-button").click();
+  };
+  // Declared (the build's NEXT_PUBLIC_UPLOAD_ORIGIN, not the API's origin): every part arrives.
+  expect(storage.declared).not.toBe(apiOriginOfRun);
+  let context = await newContext({ viewport: { width: 1280, height: 900 } });
+  let page = await context.newPage();
+  await start(page);
+  await page.getByTestId("upload-all-parts-uploaded").waitFor({ timeout: 15_000 });
+  expect(cspViolations).toEqual([]);
+  await context.close();
+  // Undeclared: the browser refuses the first part before any byte leaves.
+  setPartOrigin(storage.undeclared);
+  context = await newContext({ viewport: { width: 1280, height: 900 } });
+  page = await context.newPage();
+  await start(page);
+  await expect.poll(() => cspViolations.length, { timeout: 15_000 }).toBeGreaterThan(0);
+  for (const v of cspViolations)
+    expect(v).toMatch(new RegExp(`^connect-src ${storage.undeclared}/storage/\\d+$`));
+  expect(await page.getByTestId("upload-all-parts-uploaded").count()).toBe(0);
+  cspViolations.length = 0;
+  cspConsole.length = 0;
   await context.close();
 }, 120_000);
