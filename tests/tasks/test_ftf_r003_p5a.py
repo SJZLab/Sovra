@@ -626,6 +626,100 @@ def mount_suite() -> None:
         "source_unreadable",
         lambda s: s.read_error.__setitem__(DS_B, ic.ImportAborted("failed", ABORT_CODE)),
     )
+
+    # Exact spellings only: a row that did not come through AssignmentRow's own validation (or a
+    # store answer in another spelling) is not normalized into acceptance.
+    def tampered(base: AssignmentRow, **fields: Any) -> AssignmentRow:
+        for name, value in fields.items():
+            object.__setattr__(base, name, value)
+        return base
+
+    for spelled in ("Train", " train", "VALIDATION", "validation "):
+        store = refused(
+            f"a row whose role is spelled {spelled!r}",
+            "heldout_split_refused",
+            lambda s: None,
+            [*good_rows(), tampered(row(DS_A, 3, "train", f"{3:064x}"), role=spelled)],
+        )
+        check(f"a row whose role is spelled {spelled!r}: no store call", store.calls == [])
+    for spelled in ("Training", " training", "TRAINING"):
+
+        def approved_as(s: Store, p: str = spelled) -> None:
+            s.approved[DS_A] = p
+
+        refused(
+            f"a mapping whose approved purpose is spelled {spelled!r}",
+            "mapping_purpose_refused",
+            approved_as,
+        )
+    lettered = "ab" + "0" * 62
+
+    def lettered_rows(normalized: str) -> list[AssignmentRow]:
+        rows = good_rows()
+        rows[1] = tampered(row(DS_B, 0, "validation", lettered), normalized_sha256=normalized)
+        return rows
+
+    def lettered_record(normalized: str) -> Callable[[Store], None]:
+        def edit(s: Store) -> None:
+            s.records[DS_B] = [record(DS_B, 0, normalized), *s.records[DS_B][1:]]
+
+        return edit
+
+    refused(
+        "a record whose hash differs from the row's only in letter case",
+        "record_content_changed",
+        lettered_record(lettered.upper()),
+        lettered_rows(lettered),
+    )
+    refused(
+        "a row whose hash differs from the record's only in letter case",
+        "record_content_changed",
+        lettered_record(lettered),
+        lettered_rows(lettered.upper()),
+    )
+    store = Store()
+    lettered_record(lettered)(store)
+    with patched(store):
+        target = data_dir()
+        target.parent.mkdir(parents=True)
+        check(
+            "control: the same row and record with the same hash mount",
+            _raised(lambda: mount_of(lettered_rows(lettered)).mount(target)) is None
+            and target.is_dir(),
+        )
+    # Only the roles the rows hold are written; text outside ASCII is escaped and read back.
+    store = Store()
+    spoken = "caf\u00e9 \u0645\u0631\u062d\u0628\u0627"
+    store.records[DS_A][2] = reader.DatasetRecord(
+        record_id=f"{DS_A}:2",
+        batch_position=2,
+        source_index=2,
+        group_key=None,
+        normalized_sha256=f"{2:064x}",
+        content={"messages": [{"role": "user", "content": spoken}]},
+    )
+    with patched(store):
+        target = data_dir()
+        target.parent.mkdir(parents=True)
+        mount = mount_of([r for r in good_rows() if r.role == "train"])
+        mounted = mount.mount(target)
+        splits = mount.splits_of(mounted)
+        check(
+            "train rows only: one role, one file, one split",
+            mounted.roles == ("train",)
+            and sorted(p.name for p in target.iterdir()) == ["train.jsonl"]
+            and [s.role for s in splits] == ["train"]
+            and [r.record_id for r in splits[0].rows] == [f"{DS_A}:2", f"{DS_A}:0"],
+        )
+        check(
+            "the file is ASCII bytes and the text is read back as it was",
+            all(byte < 128 for byte in (target / "train.jsonl").read_bytes())
+            and splits[0].conversations[0].messages[0]["content"] == spoken,
+        )
+        check(
+            "only the train source was checked and read",
+            {c[2]["dataset_id"] for c in store.calls} == {DS_A},
+        )
     # An existing data/ (or a symlink there) is never written into.
     with patched(Store()):
         target = data_dir()

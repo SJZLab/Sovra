@@ -107,6 +107,10 @@ class TrainingDataMount:
         self._org = organization_id
         self._project = project_id
         self._rows = tuple(rows)
+        # Each role's rows in the manifest's row order (grouped once: no role is compared again).
+        self._by_role: dict[str, list[AssignmentRow]] = {}
+        for row in self._rows:
+            self._by_role.setdefault(row.role, []).append(row)
         self._role_sha256 = dict(role_sha256)
         self._storage = storage
 
@@ -114,7 +118,7 @@ class TrainingDataMount:
 
     def mount(self, data_dir: Path) -> MountedSplits:
         """Reads, binds and writes every training row's conversation; see the module docstring."""
-        if any(row.role not in TRAINING_ROLES for row in self._rows):
+        if any(role not in TRAINING_ROLES for role in self._by_role):
             raise TrainingDataMountError("heldout_split_refused")
         if data_dir.exists() or data_dir.is_symlink():
             raise TrainingDataMountError("mount_directory_exists")
@@ -125,16 +129,14 @@ class TrainingDataMount:
         conversations: dict[str, dict[str, Any]] = {}
         for source in sorted(by_source):
             conversations.update(self._read_source(source, mappings[source], by_source[source]))
-        roles = tuple(role for role in TRAINING_ROLES if any(r.role == role for r in self._rows))
+        roles = tuple(sorted(self._by_role, key=TRAINING_ROLES.index))
         scratch = data_dir.with_name(data_dir.name + ".mounting")
         shutil.rmtree(scratch, ignore_errors=True)
         try:
             scratch.mkdir(mode=0o700)
             for role in roles:
                 lines = [
-                    _canonical(conversations[row.record_id]) + "\n"
-                    for row in self._rows
-                    if row.role == role
+                    _canonical(conversations[row.record_id]) + "\n" for row in self._by_role[role]
                 ]
                 (scratch / f"{role}.jsonl").write_text("".join(lines), "ascii")
             scratch.rename(data_dir)
@@ -161,7 +163,7 @@ class TrainingDataMount:
                         TrainingConversation(messages=d["messages"], tool_schemas=d["tool_schemas"])
                         for d in documents
                     ],
-                    rows=tuple(row for row in self._rows if row.role == role),
+                    rows=tuple(self._by_role[role]),
                 )
             )
         return splits
@@ -206,7 +208,7 @@ class TrainingDataMount:
                 )
             except MappingStoreError as refused:
                 raise TrainingDataMountError(refused.code) from None
-        if resolved.approved_purpose != dataset.purpose:
+        if resolved.approved_purpose not in (dataset.purpose,):
             raise TrainingDataMountError("mapping_purpose_refused")
         return resolved.mapping
 
