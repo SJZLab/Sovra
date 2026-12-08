@@ -69,6 +69,8 @@ def origin_endpoint_url(origin: object) -> str | None:
     written = f"{parsed.scheme}://{host}" + ("" if port is None else f":{port}")
     if origin != written or port == default or netloc.endswith(":"):
         return None
+    if any(ch.isspace() or not ch.isprintable() for ch in origin):
+        return None
     return f"{parsed.scheme}://{host}:{default if port is None else port}/"
 
 

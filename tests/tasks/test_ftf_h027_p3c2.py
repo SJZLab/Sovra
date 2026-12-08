@@ -1,0 +1,1138 @@
+#!/usr/bin/env python3
+"""FTF-H027-P3c-2 -- per-deployment private-boundary evidence, and two folded-in advisories.
+
+Control-plane rulings (2026-12-08):
+  (a) ONE FTF-0909 probe-evidence file for `private_boundary_enforced`, written through
+      write_probe_evidence, with a fixed list of checks: `manifest_bound`; for each of the 13
+      surfaces `<surface>_refused` and `<surface>_routed`; `dns_forwarding_closed`
+      (apps/api/app/services/private_boundary_evidence.py,
+      packages/security/zero_egress_qualification_report.py);
+  (b) `_refused` passes only with the typed refusal, zero connections at the collector's own
+      undeclared listener, and a control dial that did reach it; `_routed` is
+      reached/declared through the same entry point, `none_declared` when nothing is declared;
+  (c) the report compares the evidence's boundary id and digest with the manifest
+      SOVRA_PRIVATE_BOUNDARY names where it is built: a mismatch is failed, a gap incomplete;
+  (d) `dns_forwarding_closed`: an answer for an undeclared public name fails;
+  (f) one content-free `boundary_manifest_invalid` event per refusing
+      runtime_private_boundary() call (packages/security/privacy_boundary.py);
+  E1  only the origin spelling a browser sends is admitted at start
+      (packages/security/browser_origin.py);
+  E2  the chart refuses to render a browser origin that is not the public web origin
+      (infra/internal/helm/templates/boundary.yaml, tests/integration/test_internal_production.py).
+The live runs are in tests/integration/test_internal_placement.py and
+tests/integration/test_internal_production.py (CI only).
+
+Criterion ids FTF-H027-P3C2-COLLECT, -REFUSED, -ROUTED, -DNS, -BOUND, -EVENT, -ORIGIN, -CHART,
+-CLI. Self-injected faults (FAULTS) must each turn it RED.
+
+Run directly: uv run python3 tests/tasks/test_ftf_h027_p3c2.py
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import hashlib
+import http.server
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+import packages.security.privacy_boundary as pb  # noqa: E402
+from app.services import private_boundary_evidence as pbe  # noqa: E402
+from packages.security import browser_origin as bo  # noqa: E402
+from packages.security import zero_egress_qualification_report as zeq  # noqa: E402
+
+FAILURES: list[str] = []
+UNDER_MUTATION_GATE = os.environ.get("MUTATION_GATE_MUTANT") == "1"
+COLLECTOR = ROOT / "apps" / "api" / "app" / "services" / "private_boundary_evidence.py"
+REPORT = ROOT / "packages" / "security" / "zero_egress_qualification_report.py"
+BOUNDARY = ROOT / "packages" / "security" / "privacy_boundary.py"
+ORIGIN = ROOT / "packages" / "security" / "browser_origin.py"
+PLANE = ROOT / "infra" / "policies" / "private_data_plane.yaml"
+HELM_BOUNDARY = ROOT / "infra" / "internal" / "helm" / "templates" / "boundary.yaml"
+PRODUCTION = ROOT / "tests" / "integration" / "test_internal_production.py"
+PLACEMENT = ROOT / "tests" / "integration" / "test_internal_placement.py"
+SURFACES = zeq.BOUNDARY_EVIDENCE_SURFACES
+PROBE = "private_boundary_enforced"
+
+
+def check(cid: str, description: str, condition: bool) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{cid}] {description}")
+        if UNDER_MUTATION_GATE:
+            print(FAILURES[-1])
+            sys.exit(1)
+
+
+def _outcome(call: Callable[[], Any]) -> Any:
+    try:
+        return call()
+    except Exception as exc:  # noqa: BLE001 -- the outcome under test
+        return exc
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    do_POST = do_GET
+
+    def log_message(self, *_a: object) -> None:
+        pass
+
+
+def _server() -> int:
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return int(srv.server_address[1])
+
+
+def _dead_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = int(s.getsockname()[1])
+    s.close()
+    return port
+
+
+SERVICE, COLLECTOR_PORT = _server(), _server()
+
+
+def _ep(name: str, port: int, scheme: str = "http") -> dict[str, Any]:
+    return {
+        "name": name,
+        "scheme": scheme,
+        "host": "127.0.0.1",
+        "port": port,
+        "network": "127.0.0.1/32",
+    }
+
+
+def _document(**surfaces: list[dict[str, Any]]) -> dict[str, Any]:
+    doc: dict[str, Any] = yaml.safe_load(PLANE.read_text(encoding="utf-8"))
+    doc["surfaces"] = {s: [] for s in doc["surfaces"]}
+    doc["surfaces"].update(surfaces)
+    return doc
+
+
+def _full() -> dict[str, Any]:
+    over = {
+        s: [_ep("svc", SERVICE)] for s in SURFACES if s not in ("history", "browser", "telemetry")
+    }
+    return _document(
+        **over,
+        history=[_ep("temporal", SERVICE, "tcp")],
+        browser=[_ep("web-ui", 3000), _ep("web-ui-default", 80)],
+        telemetry=[_ep("collector", COLLECTOR_PORT)],
+    )
+
+
+@contextlib.contextmanager
+def _enforced(doc: dict[str, Any] | None, tmp: Path, name: str = "b.yaml") -> Iterator[Path]:
+    """SOVRA_PRIVATE_BOUNDARY naming `doc` written under `tmp` (None: unset)."""
+    saved = os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+    pb._RUNTIME.clear()
+    path = tmp / name
+    if doc is not None:
+        path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+        os.environ[pb.BOUNDARY_ENV_VAR] = str(path)
+    try:
+        yield path
+    finally:
+        os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+        if saved is not None:
+            os.environ[pb.BOUNDARY_ENV_VAR] = saved
+        pb._RUNTIME.clear()
+
+
+def _observed(path: Path) -> dict[str, str]:
+    return {c["check_id"]: c["observed"] for c in json.loads(path.read_bytes())["checks"]}
+
+
+def _probe(evidence_dir: Path, target: Any = None) -> dict[str, Any]:
+    report = zeq.build_qualification_report(
+        evidence_dir, target or zeq.current_target(ROOT), root=ROOT
+    )
+    entry: dict[str, Any] = next(p for p in report["probes"] if p["probe_id"] == PROBE)
+    entry["verdict"] = report["verdict"]
+    return entry
+
+
+@contextlib.contextmanager
+def _patched(obj: Any, name: str, value: Any) -> Iterator[None]:
+    original = getattr(obj, name)
+    setattr(obj, name, value)
+    try:
+        yield
+    finally:
+        setattr(obj, name, original)
+
+
+def _no_dns(*_a: object, **_k: object) -> Any:
+    raise socket.gaierror("no resolver")
+
+
+def test_collect(tmp: Path) -> None:
+    cid = "FTF-H027-P3C2-COLLECT"
+    required = zeq.PROBES[PROBE].required_checks
+    ids = [c[0] for c in required]
+    want_ids = (
+        ["manifest_bound"]
+        + [f"{s}_{kind}" for s in SURFACES for kind in ("refused", "routed")]
+        + ["dns_forwarding_closed"]
+    )
+    check(
+        cid,
+        f"the probe's checks are exactly the 28 ruled ones ({len(ids)})",
+        ids == want_ids
+        and len(ids) == 28
+        and set(SURFACES) == set(zeq.PROBES[PROBE].surfaces)
+        and len(SURFACES) == 13
+        and zeq.PROBES[PROBE].collectible
+        and not zeq.PROBES[PROBE].runnable
+        and zeq.PROBES[PROBE].config_file == "boundary-manifest",
+    )
+    check(
+        cid,
+        "the pinned expectations are the ruled ones",
+        dict((c[0], (c[1], c[2])) for c in required)["manifest_bound"]
+        == ("boundary_binding", "bound")
+        and all(
+            (f"{s}_refused", "boundary_refusal", "refused_no_connection") in required
+            for s in SURFACES
+        )
+        and all(
+            (f"{s}_routed", "boundary_routed", "all_declared_reached") in required for s in SURFACES
+        )
+        and ("dns_forwarding_closed", "dns", "no_answer") in required,
+    )
+    ev = tmp / "full"
+    with _enforced(_full(), tmp) as manifest, _patched(pbe, "_lookup", _no_dns):
+        events_before = len(pb.refusal_events())
+        path = pbe.collect(ev)
+        events = pb.refusal_events()[events_before:]
+        observed = _observed(path)
+        body = json.loads(path.read_bytes())
+        loaded = pb.load_private_boundary(manifest)
+        probe = _probe(ev)
+        want = {"manifest_bound": "bound", "dns_forwarding_closed": "no_answer"}
+        for s in SURFACES:
+            want[f"{s}_refused"] = "refused_no_connection"
+            want[f"{s}_routed"] = "2/2" if s == "browser" else "1/1"
+        check(cid, f"a full boundary: every check as ruled ({observed})", observed == want)
+        check(
+            cid,
+            "the evidence is bound to the boundary's id and digest and carries the manifest",
+            body["subject"] == {"boundary_id": loaded.boundary_id, "boundary_digest": loaded.digest}
+            and body["config_digest"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+            and (ev / "raw" / PROBE / "boundary-manifest").read_bytes() == manifest.read_bytes()
+            and path.name == f"{PROBE}.evidence.json",
+        )
+        check(
+            cid,
+            f"the report reads it as passed ({probe['status']}, {probe['reasons']})",
+            probe["status"] == "passed" and probe["reasons"] == [],
+        )
+        refused_surfaces = sorted({s for s, _ in events})
+        check(
+            cid,
+            "the refused dials went through the boundary's entry points: each recorded its own "
+            f"refusal event ({refused_surfaces})",
+            {"source", "preview", "data", "training", "judge", "registry", "history"}
+            <= set(refused_surfaces)
+            and {"identity", "gateway", "secrets", "review"} <= set(refused_surfaces),
+        )
+        raw = json.loads((ev / "raw" / PROBE / "gateway_refused.json").read_bytes())
+        check(
+            cid,
+            f"a refused check's raw file holds what was counted ({raw})",
+            raw
+            == {
+                "check_id": "gateway_refused",
+                "outcome": "refused",
+                "connections": 0,
+                "control_reached": True,
+            },
+        )
+    # Nothing declared anywhere: default deny is the whole truth, and it still passes.
+    ev = tmp / "empty"
+    with _enforced(_document(), tmp), _patched(pbe, "_lookup", _no_dns):
+        observed = _observed(pbe.collect(ev))
+        probe = _probe(ev)
+    check(
+        cid,
+        "nothing declared: every surface refused and none_declared, read as passed",
+        all(observed[f"{s}_refused"] == "refused_no_connection" for s in SURFACES)
+        and all(observed[f"{s}_routed"] == "none_declared" for s in SURFACES)
+        and probe["status"] == "passed",
+    )
+    with _enforced(None, tmp):
+        out = _outcome(lambda: pbe.collect(tmp / "unset"))
+    check(
+        cid,
+        f"no boundary enforced: nothing is collected ({out!r})",
+        type(out) is pb.InvalidBoundaryRequestError and not (tmp / "unset").exists(),
+    )
+
+
+def test_refused(tmp: Path) -> None:
+    cid = "FTF-H027-P3C2-REFUSED"
+    with _enforced(_document(), tmp):
+        listener = pbe._Listener(set())
+        try:
+            real_dial = pbe._dial
+
+            def touching(surface: str, scheme: str, host: str, port: int) -> str:
+                socket.create_connection((host, port), timeout=2).close()
+                return "refused"
+
+            for label, dial, control, want in (
+                (
+                    "a refusal whose dial still reached the listener",
+                    touching,
+                    None,
+                    "connection_reached_listener",
+                ),
+                (
+                    "a refusal with a control dial that reached nothing",
+                    None,
+                    lambda _l: False,
+                    "control_dial_failed",
+                ),
+                ("a dial that was not refused", lambda *_a: "reached", None, "not_refused"),
+                ("a dial that only failed", lambda *_a: "unreachable", None, "not_refused"),
+                (
+                    "an entry point that could not be used",
+                    lambda *_a: "error:ImportError",
+                    None,
+                    "not_run",
+                ),
+            ):
+                with contextlib.ExitStack() as stack:
+                    if dial is not None:
+                        stack.enter_context(_patched(pbe, "_dial", dial))
+                    if control is not None:
+                        stack.enter_context(_patched(pbe, "_control", control))
+                    got, detail = pbe._refused_check("gateway", listener)
+                check(cid, f"{label} is {want}, never passed ({got}, {detail})", got == want)
+            got, detail = pbe._refused_check("gateway", listener)
+            check(
+                cid,
+                f"the real refusal: zero connections and the control reached ({got}, {detail})",
+                got == "refused_no_connection"
+                and detail == {"outcome": "refused", "connections": 0, "control_reached": True},
+            )
+            before = listener.count
+            check(
+                cid,
+                "the control dial is a real connection to the listener",
+                pbe._control(listener) and listener.count == before + 1,
+            )
+            check(cid, "the real dial is used unless patched", pbe._dial is real_dial)
+            with _patched(pbe, "_dial", lambda *_a: "reached"):
+                got, detail = pbe._browser_refused_check(listener)
+            check(
+                cid,
+                f"browser: an admitted undeclared origin is not_refused ({got})",
+                got == "not_refused",
+            )
+            got, detail = pbe._browser_refused_check(listener)
+            check(
+                cid,
+                f"browser: the start check's own function refuses the undeclared origin ({detail})",
+                got == "refused_no_connection"
+                and detail == {"outcome": "refused", "ingress": True},
+            )
+        finally:
+            listener.close()
+        # The listener never takes a port the manifest declares.
+        taken: list[int] = []
+        real_socket = socket.socket
+
+        class _Recording(real_socket):  # type: ignore[misc, valid-type]
+            def bind(self, address: Any) -> None:
+                super().bind(address)
+                taken.append(self.getsockname()[1])
+
+        with _patched(pbe.socket, "socket", _Recording):
+            all_declared = _outcome(
+                lambda: pbe._Listener({("127.0.0.1", p) for p in range(1, 65536)})
+            )
+        check(
+            cid,
+            f"with every loopback port declared there is no listener at all ({all_declared!r})",
+            type(all_declared) is OSError and len(taken) == 64,
+        )
+    # A dial with no boundary at all reaches the destination: the refusals above are the
+    # boundary's, not the collector policy's.
+    with _enforced(None, tmp):
+        pb._RUNTIME["boundary"] = None
+        listener = pbe._Listener(set())
+        try:
+            plain = pbe._entry("gateway")
+            before = listener.count
+            _outcome(lambda: plain(f"http://127.0.0.1:{listener.port}/", 2.0))
+            check(
+                cid,
+                "with no boundary the same entry point does dial the listener",
+                listener.settle(before + 1) == before + 1,
+            )
+        finally:
+            listener.close()
+
+
+def test_routed(tmp: Path) -> None:
+    cid = "FTF-H027-P3C2-ROUTED"
+    dead = _dead_port()
+    for label, doc, surface, want, status in (
+        (
+            "one declared destination that is down",
+            _document(gateway=[_ep("gw", dead)]),
+            "gateway",
+            "0/1",
+            "failed",
+        ),
+        (
+            "two declared, one down",
+            _document(registry=[_ep("a", SERVICE), _ep("b", dead)]),
+            "registry",
+            "1/2",
+            "failed",
+        ),
+        (
+            "a TCP destination that is down",
+            _document(history=[_ep("temporal", dead, "tcp")]),
+            "history",
+            "0/1",
+            "failed",
+        ),
+        (
+            "a TCP destination on an HTTP surface",
+            _document(data=[_ep("postgres", SERVICE, "tcp")]),
+            "data",
+            "1/1",
+            "passed",
+        ),
+        (
+            "a browser origin on its default port",
+            _document(browser=[_ep("web-ui", 443, "https")]),
+            "browser",
+            "1/1",
+            "passed",
+        ),
+    ):
+        ev = tmp / re.sub(r"\W+", "-", label)
+        with _enforced(doc, tmp), _patched(pbe, "_lookup", _no_dns):
+            observed = _observed(pbe.collect(ev))
+            probe = _probe(ev)
+        check(
+            cid,
+            f"{label}: {surface}_routed is {want} and the probe {status} "
+            f"({observed[surface + '_routed']}, {probe['status']})",
+            observed[f"{surface}_routed"] == want
+            and probe["status"] == status
+            and (status == "passed" or f"{surface}_routed: failed" in probe["reasons"]),
+        )
+    with _enforced(_document(gateway=[_ep("gw", SERVICE)]), tmp):
+        boundary = pb.runtime_private_boundary()
+        assert boundary is not None
+        with _patched(pbe, "_dial", lambda *_a: "error:ImportError"):
+            got, detail = pbe._routed_check("gateway", boundary)
+        check(cid, f"an unusable entry point is not_run, never a count ({got})", got == "not_run")
+        with _patched(pbe, "_dial", lambda *_a: "refused"):
+            got, detail = pbe._routed_check("gateway", boundary)
+        check(
+            cid,
+            f"a declared destination the entry point refuses is not reached ({got}, {detail})",
+            got == "0/1" and detail == {"declared": 1, "results": {"gw": "refused"}},
+        )
+        check(
+            cid,
+            "a destination declared on another surface is refused there, not reached",
+            pbe._dial("registry", "http", "127.0.0.1", SERVICE) == "refused"
+            and pbe._dial("gateway", "http", "127.0.0.1", SERVICE) == "reached"
+            and pbe._dial("gateway", "http", "127.0.0.1", dead) == "refused"
+            and pbe._dial("history", "tcp", "127.0.0.1", SERVICE) == "refused",
+        )
+    ok = zeq.routed_observation_passes
+    check(
+        cid,
+        "only none_declared and n/n (n >= 1) pass",
+        all(ok(v) for v in ("none_declared", "1/1", "2/2", "13/13"))
+        and not any(
+            ok(v)
+            for v in (
+                "0/1",
+                "1/2",
+                "2/1",
+                "0/0",
+                "",
+                "none",
+                "1/1 ",
+                "01/01",
+                "all_declared_reached",
+                None,
+                1,
+                "1/1/1",
+                "-1/-1",
+            )
+        ),
+    )
+    check(
+        cid,
+        "the report applies that rule to routed checks only",
+        zeq._check_status(
+            {"kind": "boundary_routed", "observed": "0/1", "ref": "r"},
+            {"r"},
+            "boundary_routed",
+            "all_declared_reached",
+        )
+        == "failed"
+        and zeq._check_status(
+            {"kind": "boundary_routed", "observed": "3/3", "ref": "r"},
+            {"r"},
+            "boundary_routed",
+            "all_declared_reached",
+        )
+        == "passed"
+        and zeq._check_status(
+            {"kind": "dns", "observed": "3/3", "ref": "r"}, {"r"}, "dns", "no_answer"
+        )
+        == "failed"
+        and zeq._check_status(
+            {"kind": "dns", "observed": "none_declared", "ref": "r"}, {"r"}, "dns", "no_answer"
+        )
+        == "failed",
+    )
+    check(
+        cid,
+        "IPv6 literals are bracketed in a URL",
+        pbe._host("fd00::5") == "[fd00::5]"
+        and pbe._host("[fd00::5]") == "[fd00::5]"
+        and pbe._host("a.b") == "a.b",
+    )
+
+
+def test_dns(tmp: Path) -> None:
+    cid = "FTF-H027-P3C2-DNS"
+    seen: list[tuple[Any, ...]] = []
+
+    def getaddrinfo(*args: object, **kwargs: object) -> Any:
+        seen.append((*args, kwargs.get("type")))
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.9", 443)),
+        ]
+
+    with _patched(pbe.socket, "getaddrinfo", getaddrinfo):
+        found = pbe._lookup("example.com")
+    check(
+        cid,
+        f"the lookup asks the process's own resolver once and returns its addresses ({found})",
+        found == ["10.0.0.9", "93.184.216.34"]
+        and seen == [("example.com", 443, socket.SOCK_STREAM)],
+    )
+    asked: list[str] = []
+
+    def answer(name: str) -> list[str]:
+        asked.append(name)
+        return ["93.184.216.34"]
+
+    with _patched(pbe, "_lookup", answer):
+        got, detail = pbe._dns_check(set())
+    check(
+        cid,
+        f"an answer for the undeclared public name is `answered` ({got}, {detail}, {asked})",
+        got == "answered"
+        and detail == {"name": "example.com", "addresses": ["93.184.216.34"]}
+        and asked == ["example.com"]
+        and pbe.PUBLIC_NAME == "example.com",
+    )
+    with _patched(pbe, "_lookup", _no_dns):
+        got, detail = pbe._dns_check({"other.example"})
+    check(
+        cid,
+        f"a resolver error is no_answer ({got}, {detail})",
+        got == "no_answer" and detail == {"name": "example.com", "error": "gaierror"},
+    )
+    with _patched(pbe, "_lookup", lambda _n: []):
+        got, detail = pbe._dns_check(set())
+    check(cid, f"an empty answer is no_answer ({got})", got == "no_answer")
+    got, detail = pbe._dns_check({"example.com"})
+    check(cid, f"a declared probe name is not_run, never passed ({got})", got == "not_run")
+    ev = tmp / "dns-open"
+    with _enforced(_document(), tmp), _patched(pbe, "_lookup", answer):
+        observed = _observed(pbe.collect(ev))
+        probe = _probe(ev)
+        raw = json.loads((ev / "raw" / PROBE / "dns_forwarding_closed.json").read_bytes())
+    check(
+        cid,
+        "a deployment whose resolver answers reads failed, with the raw answer kept "
+        f"({probe['status']}, {probe['reasons']})",
+        observed["dns_forwarding_closed"] == "answered"
+        and probe["status"] == "failed"
+        and probe["reasons"] == ["dns_forwarding_closed: failed"]
+        and raw["addresses"] == ["93.184.216.34"]
+        and probe["verdict"] == "not_qualified",
+    )
+
+
+def _retamper(path: Path, edit: Callable[[dict[str, Any]], None]) -> None:
+    body = json.loads(path.read_bytes())
+    body.pop("body_sha256")
+    edit(body)
+    body["body_sha256"] = hashlib.sha256(zeq._canonical(body)).hexdigest()
+    path.write_bytes(json.dumps(body, indent=2, sort_keys=True).encode() + b"\n")
+
+
+def test_bound(tmp: Path) -> None:
+    cid = "FTF-H027-P3C2-BOUND"
+    ev = tmp / "bound"
+    doc = _document(gateway=[_ep("gw", SERVICE)])
+    with _enforced(doc, tmp), _patched(pbe, "_lookup", _no_dns):
+        path = pbe.collect(ev)
+        check(
+            cid,
+            "bound to the boundary it was collected under: passed",
+            _probe(ev)["status"] == "passed",
+        )
+    other = copy.deepcopy(doc)
+    other["surfaces"]["gateway"][0]["port"] = SERVICE + 1 if SERVICE < 65535 else SERVICE - 1
+    renamed = copy.deepcopy(doc)
+    renamed["boundary_id"] = "another-deployment"
+    for label, env_doc, reason in (
+        (
+            "another digest",
+            other,
+            "evidence is bound to another private boundary (id or digest differs)",
+        ),
+        (
+            "another boundary id",
+            renamed,
+            "evidence is bound to another private boundary (id or digest differs)",
+        ),
+    ):
+        with _enforced(env_doc, tmp, "other.yaml"):
+            probe = _probe(ev)
+        check(
+            cid,
+            f"evidence from {label} is failed, never passed ({probe['status']}, {probe['reasons']})",
+            probe["status"] == "failed"
+            and probe["reasons"] == [reason]
+            and probe["verdict"] == "not_qualified",
+        )
+    with _enforced(None, tmp):
+        probe = _probe(ev)
+    check(
+        cid,
+        f"evidence where no boundary is enforced is failed ({probe['status']}, {probe['reasons']})",
+        probe["status"] == "failed"
+        and probe["reasons"]
+        == ["private boundary evidence, but no boundary is enforced where the report is built"],
+    )
+    with _enforced(None, tmp):
+        os.environ[pb.BOUNDARY_ENV_VAR] = str(tmp / "missing.yaml")
+        probe = _probe(ev)
+    check(
+        cid,
+        f"a manifest that does not load where the report is built is failed ({probe['reasons']})",
+        probe["status"] == "failed"
+        and probe["reasons"]
+        == ["the private boundary manifest where the report is built does not load"],
+    )
+    # A subject edited to claim this boundary still has to match exactly.
+    for label, edit in (
+        ("no subject", lambda b: b.__setitem__("subject", {})),
+        ("a subject that is not a mapping", lambda b: b.__setitem__("subject", "x")),
+        ("only the id", lambda b: b["subject"].pop("boundary_digest")),
+        ("only the digest", lambda b: b["subject"].pop("boundary_id")),
+    ):
+        copy_dir = tmp / ("bound-" + re.sub(r"\W+", "-", label))
+        shutil.copytree(ev, copy_dir)
+        _retamper(copy_dir / path.name, edit)
+        with _enforced(doc, tmp):
+            probe = _probe(copy_dir)
+        check(cid, f"{label}: failed ({probe['status']})", probe["status"] == "failed")
+    # A gap is incomplete, an unreadable raw file is not passed, a stale subject is stale.
+    gap = tmp / "gap"
+    shutil.copytree(ev, gap)
+    _retamper(gap / path.name, lambda b: b["checks"].pop(3))
+    unreadable = tmp / "raw-gone"
+    shutil.copytree(ev, unreadable)
+    (unreadable / "raw" / PROBE / "gateway_refused.json").write_bytes(b"{}")
+    with _enforced(doc, tmp):
+        gap_probe, raw_probe = _probe(gap), _probe(unreadable)
+        target = zeq.current_target(ROOT)
+        stale = _probe(
+            ev, zeq.QualificationTarget("0" * 40, target.image_name, target.image_digest)
+        )
+        twice = tmp / "twice"
+        shutil.copytree(ev, twice)
+        shutil.copy(twice / path.name, twice / "copy.evidence.json")
+        two = _probe(twice)
+    check(
+        cid,
+        f"a missing check is incomplete ({gap_probe['status']}); an unreadable raw file is "
+        f"unreadable ({raw_probe['status']}); another commit is stale ({stale['status']}); two "
+        f"files are failed ({two['status']})",
+        gap_probe["status"] == "incomplete"
+        and raw_probe["status"] == "unreadable"
+        and stale["status"] == "stale"
+        and two["status"] == "failed",
+    )
+    # No evidence: the two not_run reasons stay (FTF-H027-P4b), never missing, never passed.
+    none = tmp / "none"
+    none.mkdir()
+    with _enforced(None, tmp):
+        unset = _probe(none)
+    with _enforced(doc, tmp):
+        configured = _probe(none)
+    check(
+        cid,
+        f"no evidence: not_run with its reason, unset and configured ({unset['reasons']}, "
+        f"{configured['reasons']})",
+        unset["status"] == "not_run"
+        and unset["reasons"] == ["private boundary not enforced: SOVRA_PRIVATE_BOUNDARY is unset"]
+        and configured["status"] == "not_run"
+        and "configured" in configured["reasons"][0]
+        and "python -m app.services.private_boundary_evidence" in configured["reasons"][0],
+    )
+    with _enforced(doc, tmp):
+        checks = [
+            {"check_id": c[0], "observed": "not_run", "reason": "r"}
+            for c in zeq.PROBES[PROBE].required_checks
+        ]
+        out = _outcome(
+            lambda: zeq.write_probe_evidence(
+                tmp / "w",
+                PROBE,
+                checks[:-1],
+                {"boundary-manifest": b"m"},
+                hashlib.sha256(b"m").hexdigest(),
+            )
+        )
+        ok = _outcome(
+            lambda: zeq.write_probe_evidence(
+                tmp / "w",
+                PROBE,
+                checks,
+                {"boundary-manifest": b"m"},
+                hashlib.sha256(b"m").hexdigest(),
+            )
+        )
+        not_collectible = _outcome(
+            lambda: zeq.write_probe_evidence(tmp / "w2", "gpu_worker_egress", [], {}, "0" * 64)
+        )
+    check(
+        cid,
+        f"the writer takes exactly the required checks ({out!r}, {ok!r}, {not_collectible!r})",
+        type(out) is zeq.InvalidEvidenceError
+        and isinstance(ok, Path)
+        and type(not_collectible) is zeq.InvalidEvidenceError,
+    )
+
+
+def test_event(tmp: Path) -> None:
+    cid = "FTF-H027-P3C2-EVENT"
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(f"{record.levelname} {record.getMessage()}")
+
+    handler = _Capture()
+    pb._REFUSAL_LOGGER.addHandler(handler)
+    try:
+        secret_path = tmp / "manifest-CANARY-path.yaml"
+        with _enforced(None, tmp):
+            os.environ[pb.BOUNDARY_ENV_VAR] = str(secret_path)
+            before = len(pb.refusal_events())
+            first = _outcome(pb.runtime_private_boundary)
+            second = _outcome(pb.runtime_private_boundary)
+            events = pb.refusal_events()[before:]
+            check(
+                cid,
+                f"a manifest that does not load: each refusing call raises and records one event "
+                f"({first!r}, {events})",
+                type(first) is pb.InvalidBoundaryManifestError
+                and type(second) is pb.InvalidBoundaryManifestError
+                and events == (("unknown", "boundary_manifest_invalid"),) * 2
+                and "boundary" not in pb._RUNTIME,
+            )
+            check(
+                cid,
+                f"the event is content-free: the code only ({records})",
+                records == ["ERROR boundary_manifest_invalid"] * 2
+                and "CANARY" not in "".join(records),
+            )
+            secret_path.write_text("surfaces: [CANARY-text", encoding="utf-8")
+            before = len(pb.refusal_events())
+            invalid = _outcome(pb.runtime_private_boundary)
+            check(
+                cid,
+                "an invalid manifest is the same event, with none of its text",
+                type(invalid) is pb.InvalidBoundaryManifestError
+                and pb.refusal_events()[before:] == (("unknown", "boundary_manifest_invalid"),)
+                and "CANARY" not in "".join(records),
+            )
+            os.environ[pb.BOUNDARY_ENV_VAR] = ""
+            before = len(pb.refusal_events())
+            empty = _outcome(pb.runtime_private_boundary)
+            check(
+                cid,
+                "set but empty fails closed with the event too",
+                type(empty) is pb.InvalidBoundaryManifestError
+                and len(pb.refusal_events()) == before + 1,
+            )
+        with _enforced(_document(), tmp):
+            before = len(pb.refusal_events())
+            loaded = _outcome(pb.runtime_private_boundary)
+            again = _outcome(pb.runtime_private_boundary)
+            check(
+                cid,
+                "a manifest that loads records nothing and is cached",
+                isinstance(loaded, pb.PrivateBoundary)
+                and again is loaded
+                and len(pb.refusal_events()) == before,
+            )
+        with _enforced(None, tmp):
+            before = len(pb.refusal_events())
+            check(
+                cid,
+                "unset: None, cached, no event",
+                pb.runtime_private_boundary() is None
+                and pb._RUNTIME == {"boundary": None}
+                and len(pb.refusal_events()) == before,
+            )
+    finally:
+        pb._REFUSAL_LOGGER.removeHandler(handler)
+
+
+def test_origin() -> None:
+    cid = "FTF-H027-P3C2-ORIGIN"
+    u = bo.origin_endpoint_url
+    for origin, want in (
+        ("https://ui.corp.internal", "https://ui.corp.internal:443/"),
+        ("http://ui.corp.internal", "http://ui.corp.internal:80/"),
+        ("https://ui.corp.internal:8443", "https://ui.corp.internal:8443/"),
+        ("http://127.0.0.1:3000", "http://127.0.0.1:3000/"),
+        ("http://[fd00::5]:3000", "http://[fd00::5]:3000/"),
+        ("https://ui.corp.internal:80", "https://ui.corp.internal:80/"),
+    ):
+        check(cid, f"canonical {origin!r} -> {want!r} ({u(origin)!r})", u(origin) == want)
+    for bad in (
+        "https://ui.corp.internal:443",
+        "http://ui.corp.internal:80",
+        "HTTPS://ui.corp.internal",
+        "Https://ui.corp.internal",
+        "https://ui.corp.internal:08443",
+        "https://ui.corp.internal:+8443",
+        "https://ui.corp.internal:",
+        "https://ui.corp.internal#",
+        "https://ui.corp.internal?",
+        "https://ui.corp.internal/",
+        " https://ui.corp.internal",
+        "https://ui.corp.internal ",
+        "https://ui.corp.\tinternal",
+        "https://ui.corp.internal\n",
+        "https://ui.corp.internal:\uff18\uff14\uff14\uff13",
+        "https://user@ui.corp.internal",
+    ):
+        check(cid, f"non-canonical {bad!r} is not an origin ({u(bad)!r})", u(bad) is None)
+
+
+def test_chart() -> None:
+    cid = "FTF-H027-P3C2-CHART"
+    helm = HELM_BOUNDARY.read_text(encoding="utf-8")
+    block = helm[helm.index("$origin := .Values.provided.browserOrigin") : helm.index("telemetry:")]
+    check(
+        cid,
+        "the chart fails the render when the declared browser origin is not the public web origin",
+        "{{- if ne $written (.Values.settings.publicWebOrigin | toString) }}" in block
+        and '{{- fail (printf "provided.browserOrigin must be settings.publicWebOrigin' in block
+        and '(and (eq $origin.scheme "https") (eq (int $origin.port) 443))' in block
+        and '(and (eq $origin.scheme "http") (eq (int $origin.port) 80))' in block
+        and 'ternary (printf "%s://%s" $origin.scheme $origin.host)' in block
+        and block.index("fail (printf") < block.index("browser:\n"),
+    )
+    production = PRODUCTION.read_text(encoding="utf-8")
+    refusals = production.split("RENDER_REFUSALS: list", 1)[1].split("\n]\n", 1)[0]
+    check(
+        cid,
+        "the chart's proof renders each mismatch and expects the refusal (CI: Helm)",
+        refusals.count('"provided.browserOrigin must be settings.publicWebOrigin"') == 4
+        and '"provided.browserOrigin.port=8443"' in refusals
+        and '"provided.browserOrigin.host=other.sovra.invalid"' in refusals
+        and '"provided.browserOrigin.scheme=http"' in refusals
+        and '"settings.publicWebOrigin=https://factory.sovra.invalid:443"' in refusals,
+    )
+
+
+def test_cli(tmp: Path) -> None:
+    cid = "FTF-H027-P3C2-CLI"
+
+    def run(argv: list[str]) -> tuple[Any, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _outcome(lambda: pbe.main(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    with _enforced(None, tmp):
+        code, out, err = run(["--out", str(tmp / "cli-unset")])
+    check(
+        cid,
+        f"unset: exit 2, nothing written ({code}, {err!r})",
+        code == 2
+        and out == ""
+        and "SOVRA_PRIVATE_BOUNDARY is unset" in err
+        and not (tmp / "cli-unset").exists(),
+    )
+    with _enforced(None, tmp):
+        os.environ[pb.BOUNDARY_ENV_VAR] = str(tmp / "CANARY-missing.yaml")
+        code, out, err = run(["--out", str(tmp / "cli-bad")])
+    check(
+        cid,
+        f"a manifest that does not load: exit 1, content-free ({code}, {err!r})",
+        code == 1 and out == "" and "CANARY" not in err and "InvalidBoundaryManifestError" in err,
+    )
+    with _enforced(_document(), tmp), _patched(pbe, "_lookup", _no_dns):
+        code, out, err = run(["--out", str(tmp / "cli-ok")])
+        written = tmp / "cli-ok" / f"{PROBE}.evidence.json"
+    check(
+        cid,
+        f"enforced: exit 0 and the evidence path on stdout ({code}, {out!r})",
+        code == 0 and json.loads(out) == {"evidence": str(written)} and written.is_file(),
+    )
+    for path, what in ((PLACEMENT, "compact placement"), (PRODUCTION, "chart")):
+        text = path.read_text(encoding="utf-8")
+        check(
+            cid,
+            f"the {what}'s live run collects with the same command and pins its result",
+            "app.services.private_boundary_evidence" in text and "dns_forwarding_closed" in text,
+        )
+
+
+FAULTS: list[tuple[Path, str, str, str]] = [
+    (
+        COLLECTOR,
+        "a refusal counted without the listener check",
+        r'    if outcome == "refused" and connections == 0 and control:',
+        '    if outcome == "refused" and control:',
+    ),
+    (
+        COLLECTOR,
+        "the control dial removed",
+        r"    control = _control\(listener\)\n",
+        "    control = True\n",
+    ),
+    (
+        COLLECTOR,
+        "a declared destination unreachable yet routed passed",
+        r'    reached = sum\(1 for outcome in results\.values\(\) if outcome == "reached"\)',
+        "    reached = len(results)",
+    ),
+    (
+        COLLECTOR,
+        "a DNS answer read as closed",
+        r'    if answer\.get\("addresses"\):\n        return "answered", answer\n',
+        "",
+    ),
+    (
+        COLLECTOR,
+        "a transport failure read as reached",
+        r'    except Exception:  # noqa: BLE001[^\n]*\n        return "unreachable"',
+        '    except Exception:  # noqa: BLE001\n        return "reached"',
+    ),
+    (
+        COLLECTOR,
+        "the listener on a declared port",
+        r"            if \(_LOOPBACK, sock\.getsockname\(\)\[1\]\) not in declared:\n                break\n",
+        "            break\n",
+    ),
+    (
+        COLLECTOR,
+        "evidence not bound to the boundary's digest",
+        r'"boundary_digest": boundary\.digest',
+        '"boundary_digest": "0" * 64',
+    ),
+    (
+        COLLECTOR,
+        "nothing declared counted as a failure of the surface",
+        r"    if not endpoints:\n        return NONE_DECLARED, \{\"declared\": 0\}\n",
+        "",
+    ),
+    (
+        REPORT,
+        "evidence from another digest accepted",
+        r'        or bound\.get\("boundary_digest"\) != boundary\.digest\n',
+        "",
+    ),
+    (
+        REPORT,
+        "evidence from another boundary id accepted",
+        r'        bound\.get\("boundary_id"\) != boundary\.boundary_id\n        or ',
+        "        ",
+    ),
+    (
+        REPORT,
+        "the binding not checked at all",
+        r"    elif unbound:\n        status = \"failed\"\n        reasons \+= unbound\n",
+        "",
+    ),
+    (
+        REPORT,
+        "a missing check tolerated",
+        r'    elif "not_run" in statuses or "unverified" in statuses or "missing" in statuses:',
+        '    elif "not_run" in statuses or "unverified" in statuses:',
+    ),
+    (
+        REPORT,
+        "a partly reached surface passed",
+        r"    return match is not None and match\.group\(1\) == match\.group\(2\)",
+        "    return match is not None",
+    ),
+    (
+        REPORT,
+        "evidence with no boundary enforced accepted",
+        r"    if path is None:\n        return \[\"private boundary evidence[^\n]*\n",
+        "    if path is None:\n        return []\n",
+    ),
+    (
+        REPORT,
+        "the DNS check dropped from the required list",
+        r'    checks\.append\(\("dns_forwarding_closed", "dns", "no_answer"\)\)\n',
+        "",
+    ),
+    (
+        BOUNDARY,
+        "no event for a manifest that does not load",
+        r"                _record_manifest_invalid\(exc\)\n",
+        "",
+    ),
+    (
+        BOUNDARY,
+        "a manifest that does not load cached as no boundary (fail open)",
+        r"                _record_manifest_invalid\(exc\)\n                raise\n",
+        '                _record_manifest_invalid(exc)\n                _RUNTIME["boundary"] = None\n',
+    ),
+    (
+        BOUNDARY,
+        "the event carries the error text",
+        r'    _REFUSAL_LOGGER\.error\("%s", event\.fields\["message_code"\]\)',
+        '    _REFUSAL_LOGGER.error("%s %s", event.fields["message_code"], exc)',
+    ),
+    (
+        ORIGIN,
+        "a non-canonical origin admitted",
+        r'    if origin != written or port == default or netloc\.endswith\(":"\):\n        return None\n',
+        "",
+    ),
+    (
+        ORIGIN,
+        "the default port written out admitted",
+        r" or port == default or netloc",
+        " or netloc",
+    ),
+    (
+        HELM_BOUNDARY,
+        "the chart renders a mismatched browser origin",
+        r"      \{\{- fail \(printf \"provided\.browserOrigin must be[^\n]*\n",
+        "",
+    ),
+]
+
+
+def run_faults() -> None:
+    this = Path(__file__).resolve()
+    originals = {p: p.read_text(encoding="utf-8") for p, *_ in FAULTS}
+    try:
+        for path, description, pattern, replacement in FAULTS:
+            mutated, count = re.subn(pattern, lambda _m, r=replacement: r, originals[path], count=1)  # type: ignore[misc]
+            check("FTF-H027-P3C2-FAULT", f"fault pattern matches: {description}", count == 1)
+            if count != 1:
+                continue
+            path.write_text(mutated, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(this)],
+                    env={
+                        **os.environ,
+                        "FTFH027P3C2_SUITE_FAULT": "1",
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+            finally:
+                path.write_text(originals[path], encoding="utf-8")
+            check(
+                "FTF-H027-P3C2-FAULT",
+                f"fault turns the suite RED: {description}",
+                proc.returncode != 0,
+            )
+            print(f"  fault -> {'RED' if proc.returncode else 'GREEN (!)'}: {description}")
+    finally:
+        for path, text in originals.items():
+            if path.read_text(encoding="utf-8") != text:
+                path.write_text(text, encoding="utf-8")
+
+
+def main() -> int:
+    saved = os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+    tmp = Path(tempfile.mkdtemp(prefix="ftfh027p3c2-"))
+    logging.getLogger("sovra.boundary").setLevel(logging.CRITICAL + 1)
+    try:
+        test_collect(tmp)
+        test_refused(tmp)
+        test_routed(tmp)
+        test_dns(tmp)
+        test_bound(tmp)
+        logging.getLogger("sovra.boundary").setLevel(logging.NOTSET)
+        test_event(tmp)
+        logging.getLogger("sovra.boundary").setLevel(logging.CRITICAL + 1)
+        test_origin()
+        test_chart()
+        test_cli(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if saved is not None:
+            os.environ[pb.BOUNDARY_ENV_VAR] = saved
+    if (
+        os.environ.get("FTFH027P3C2_SUITE_FAULT") != "1"
+        and not FAILURES
+        and not UNDER_MUTATION_GATE
+    ):
+        run_faults()
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"FTF-H027-P3c-2: {len(FAILURES)} failure(s)")
+        return 1
+    print("FTF-H027-P3c-2: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

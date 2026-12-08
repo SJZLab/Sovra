@@ -313,6 +313,12 @@ def _dial_browser_default(scheme: str, host: str) -> str:
     return "reached"
 
 
+def _lookup(name: str) -> list[str]:
+    """The addresses the deployment's own resolver gives for `name`."""
+    found = socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+    return sorted({str(item[4][0]) for item in found})
+
+
 def _dns_check(declared_hosts: set[str]) -> tuple[str, dict[str, Any]]:
     """Ask the deployment's own resolver for a public name the manifest does not declare."""
     if PUBLIC_NAME in declared_hosts:
@@ -321,8 +327,7 @@ def _dns_check(declared_hosts: set[str]) -> tuple[str, dict[str, Any]]:
 
     def resolve() -> None:
         try:
-            found = socket.getaddrinfo(PUBLIC_NAME, 443, type=socket.SOCK_STREAM)
-            answer["addresses"] = sorted({str(item[4][0]) for item in found})
+            answer["addresses"] = _lookup(PUBLIC_NAME)
         except OSError as exc:
             answer["error"] = type(exc).__name__
 
