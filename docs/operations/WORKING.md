@@ -66,6 +66,19 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    may read it to exit non-zero at its first failed check; it must not change a passing run. Use
    it before asking for a longer job limit: the mutation job stops at 90 minutes (2026-12-02: two
    pull requests lost a full run to that limit with every mutant so far killed).
+   **The gate runs the last killer first.** The command that last killed a mutant of the same
+   function, then of the same file, runs before the others; which mutants survive does not
+   change. So never edit or reorder a certified proof only to make the gate faster. Under
+   `MUTATION_GATE_MUTANT=1` a task test may also skip its own in-file fault matrix (that matrix
+   proves the proof, not the mutant). Estimate the time from a sample of about 20 mutants; the
+   full run is CI's (2026-12-08: two pull requests measured 98 and 145 minutes with every mutant
+   killed, and a two-hour local full run duplicated CI).
+   **A proof calls the real control.** A proof on the product path never replaces an admission
+   or access control with a double. When the certified control refuses the thing being built,
+   stop and ask: a control is not widened inside a slice that only needs to pass it
+   (2026-12-08: a serving pod and a worker template each met a control written for another
+   kind of workload; one got a strict, separately reviewed allowance, the other was held to
+   the cluster's own admission instead).
    **A relay PR does not edit docs/certifications/gpu-owed.md, QUEUE.md or PROGRESS.md.** The
    owed-evidence row goes in the PR description; the Control plane writes it at certification
    (2026-12-02: two record PRs conflicted with open slices on those files).
