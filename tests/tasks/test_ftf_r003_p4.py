@@ -1805,13 +1805,13 @@ def main() -> None:
     # Cheapest first: under the mutation gate the first failed check ends the run.
     store_suite()
     wiring_suite()
-    inputs_suite()
     edges_suite()
     lease_suite()
     published_suite()
     owner_suite()
     gate_suite()
     base_suite()
+    inputs_suite()  # ten seconds of real compiles: after every suite that needs none
     budget_suite()
     run_suite()
     if FAILURES:
