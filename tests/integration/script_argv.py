@@ -7,10 +7,11 @@ test_internal_production.py, the chart), each over its own scripts.
 
 Two rules, checked on the script text:
 
-1. A Secret file's value (``$(secret x)`` or ``$(cat /run/secrets/x)``) is read only as the whole
-   value of an assignment, alone on its line or as the environment prefix of one command, or as
-   an argument of the shell builtin ``printf``. It is never inside a command's arguments
-   (``cmd "$(secret x)"``, ``$(fn "$(secret x)")``).
+1. A Secret file's value is read only by a bare read (``$(secret x)``, ``$(cat /run/secrets/x)``
+   or ``$(< /run/secrets/x)``) that is the whole value of an assignment, alone on its line or as
+   the environment prefix of one command, or as an argument of the shell builtin ``printf``. It
+   is never inside a command's arguments (``cmd "$(secret x)"``, ``$(fn "$(secret x)")``,
+   ``$(fn `cat /run/secrets/x`)``).
 2. None of the argument forms that carry a credential appears: ``--pw``, ``--password``,
    ``--api-key``, ``hash.sh -p``, ``-v pw=``, ``-keypass``, ``-kspass``, ``-tspass``, ``pass:``,
    a bare ``-storepass ``, and no inline program reads ``argv`` (a value handed to it as an
@@ -27,8 +28,26 @@ import re
 # A read of a Secret file: the `secret` helper, or any command substitution or backtick
 # expression that names /run/secrets/ (cat, a redirect `$(< …)`, head, a quoted path, `cat --`).
 _READ = re.compile(r"\$\(\s*secret\b|\$\([^()]*/run/secrets/|`[^`]*/run/secrets/")
+# The whole value of an assignment, and nothing but a read: `$(secret x)`, `$(cat /run/secrets/x)`
+# or `$(< /run/secrets/x)` (optionally quoted). A substitution that hands the read to another
+# command (`$(hash "$(secret x)")`, `$(hash `cat /run/secrets/x`)`) is that command's argument.
+_NAME = r"""(?:[A-Za-z0-9_.${}-]+|"[A-Za-z0-9_.${}-]+")"""
+_PATH = r"""(?:/run/secrets/[A-Za-z0-9_.${}-]+|"/run/secrets/[A-Za-z0-9_.${}-]+")"""
+_PURE = (
+    r"""\$\(\s*(?:secret\s+"""
+    + _NAME
+    + r"""|cat\s+(?:--\s+)?"""
+    + _PATH
+    + r"""|<\s*"""
+    + _PATH
+    + r""")\s*\)"""
+)
 _ASSIGN = re.compile(
-    r"""^\s*(?:local\s+|export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:\$\([^()]+\)|"\$\([^()]+\)")(?:\s*$|\s+\S)"""
+    r"""^\s*(?:local\s+|export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"""
+    + _PURE
+    + r"""|"(?:"""
+    + _PURE
+    + r""")")(?:\s*$|\s+\S)"""
 )
 # Argument forms that carry a credential: the CLIs' password flags, Java keystore passwords, an
 # openssl `pass:` source, a bare `-storepass ` (keytool's `-storepass:env` is the safe form), and
