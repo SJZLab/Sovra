@@ -30,6 +30,13 @@ if res["exit"] == 0:
     res["declared"] = {s: len(e) for s, e in boundary.surfaces.items()}
     raw = out / "raw" / "private_boundary_enforced"
     res["raw"] = {p.stem: p.read_text()[:300] for p in sorted(raw.glob("*.json"))}
+    # The report, built in the same container (the evidence's commit and image are this one's).
+    from packages.security import zero_egress_qualification_report as zeq
+    report = zeq.build_qualification_report(out, zeq.current_target())
+    row = next(p for p in report["probes"] if p["probe_id"] == "private_boundary_enforced")
+    res["probe"] = {"status": row["status"], "reasons": row["reasons"]}
+    res["commit"] = body["commit"]
+    res["record"] = Path("/srv/sovra/BUILD_COMMIT").read_text()
 print("EVIDENCE=" + json.dumps(res))
 """
 
@@ -61,7 +68,20 @@ def parse(stdout: str) -> dict[str, Any]:
     return {}
 
 
-def problems(got: dict[str, Any], dns_expected: str) -> list[str]:
+# A commit id no checkout has: the value of the deliberately wrong build (the fault).
+OTHER_COMMIT = "f" * 40
+
+
+def head_commit(root: Any) -> str:
+    """The checkout's commit, which the Factory image must record at build."""
+    import subprocess
+
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def problems(got: dict[str, Any], dns_expected: str, head: str) -> list[str]:
     """What differs from the placement's pinned result (empty: exactly as pinned)."""
     if got.get("exit") != 0:
         return [f"the collector exited {got.get('exit')!r}"]
@@ -83,6 +103,19 @@ def problems(got: dict[str, Any], dns_expected: str) -> list[str]:
             found.append(
                 f"{check_id}: {observed.get(check_id)!r}, pinned {value!r} ({raw.get(check_id)})"
             )
+    if got.get("record") != head or got.get("commit") != head or len(head) != 40:
+        found.append(
+            f"the image's build record {got.get('record')!r} and the evidence's commit "
+            f"{got.get('commit')!r} must be the checkout's {head!r}"
+        )
+    probe = got.get("probe") or {}
+    want_probe = (
+        {"status": "passed", "reasons": []}
+        if dns_expected == "no_answer"
+        else {"status": "failed", "reasons": ["dns_forwarding_closed: failed"]}
+    )
+    if probe != want_probe:
+        found.append(f"the report's probe row is {probe}, pinned {want_probe}")
     if not got.get("subject") or got.get("subject") != got.get("boundary"):
         found.append("the evidence is not bound to the loaded boundary's id and digest")
     return found

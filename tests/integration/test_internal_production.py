@@ -89,6 +89,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import boundary_evidence_probe
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2861,7 +2862,12 @@ def build_and_load(tag: str) -> None:
     secret = ["--secret", f"id=build_ca,src={ca}"] if ca else []
     values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
     for key, dockerfile, extra in (
-        ("factory", "infra/internal/factory/Dockerfile", []),
+        (
+            "factory",
+            "infra/internal/factory/Dockerfile",
+            # FTF-H027-P3c-2: the image records the commit it is built from.
+            ["--build-arg", f"SOVRA_BUILD_COMMIT={boundary_evidence_probe.head_commit(ROOT)}"],
+        ),
         (
             "web",
             "infra/internal/web/Dockerfile",
@@ -3338,18 +3344,51 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
     # chart's rendered manifest and the cluster's own resolver. Every surface refuses an
     # undeclared destination with no connection, every declared destination is reached, and
     # the resolver's answer for an undeclared public name is pinned as observed.
-    import boundary_evidence_probe
-
     out = exec_py("factory-api", boundary_evidence_probe.EVIDENCE_SCRIPT, timeout=600)
-    found = boundary_evidence_probe.problems(
-        boundary_evidence_probe.parse(out), EVIDENCE_DNS_FORWARDING
-    )
+    evidence = boundary_evidence_probe.parse(out)
+    head = boundary_evidence_probe.head_commit(ROOT)
+    found = boundary_evidence_probe.problems(evidence, EVIDENCE_DNS_FORWARDING, head)
     live_check(
         "L05",
         "inside the API pod the collected private-boundary evidence is as pinned "
         f"(dns_forwarding_closed observed {EVIDENCE_DNS_FORWARDING!r})",
         not found,
         (found, out[-1500:]),
+    )
+    # The same judge is RED for an image built with another commit (a cached rebuild of the
+    # last layers under its own tag, never loaded into the cluster; removed afterwards).
+    fault_tag = f"{BUILT['factory']}:commit-fault"
+    built = run(
+        [
+            "docker",
+            "build",
+            "-q",
+            "--build-arg",
+            f"SOVRA_BUILD_COMMIT={boundary_evidence_probe.OTHER_COMMIT}",
+            "-f",
+            "infra/internal/factory/Dockerfile",
+            "-t",
+            fault_tag,
+            str(ROOT),
+        ],
+        timeout=2400,
+    )
+    record = run(
+        ["docker", "run", "--rm", "--entrypoint", "cat", fault_tag, "/srv/sovra/BUILD_COMMIT"]
+    )
+    run(["docker", "rmi", "-f", fault_tag])
+    live_check(
+        "L05",
+        "an image built with another commit is caught: its record is not the checkout's (fault)",
+        built.returncode == 0
+        and record.stdout == boundary_evidence_probe.OTHER_COMMIT
+        and bool(
+            boundary_evidence_probe.problems(
+                {**evidence, "record": record.stdout}, EVIDENCE_DNS_FORWARDING, head
+            )
+        )
+        and not found,
+        (built.returncode, built.stderr[-400:], record.stdout[:80], found),
     )
 
     # L06 NetworkPolicy enforced: an outside pod cannot reach a store; the API can (L02)

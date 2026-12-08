@@ -22,8 +22,13 @@ each check records what was observed, and the report computes the status.
   manifest does not declare. An answer means the resolver carries queries outside (a path the
   boundary does not govern): the check fails.
 
+The evidence is bound to the commit of the code that ran: git's, or in an image (which has no
+git metadata) the commit the image recorded when it was built. A missing or malformed record is
+a refusal; nothing is written on a guess.
+
 Exit status: 0 when the evidence file was written (whatever it shows), 2 when no private
-boundary is enforced (nothing is written), 1 when the boundary or the output cannot be used.
+boundary is enforced (nothing is written), 1 when the boundary, the commit record or the output
+cannot be used.
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ from packages.security.zero_egress_qualification_report import (
     BOUNDARY_MANIFEST_RAW,
     BOUNDARY_PROBE,
     NONE_DECLARED,
+    ZeroEgressReportError,
     write_probe_evidence,
 )
 
@@ -361,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with contextlib.redirect_stdout(sys.stderr):
             path = collect(args.out)
-    except (pb.PrivacyBoundaryError, OSError, ValueError) as exc:
+    except (pb.PrivacyBoundaryError, ZeroEgressReportError, OSError, ValueError) as exc:
         print(f"private boundary evidence not collected: {type(exc).__name__}", file=sys.stderr)
         return 1
     print(json.dumps({"evidence": str(path)}))

@@ -53,6 +53,7 @@ __all__ = [
     "ZeroEgressReportError",
     "AbsoluteClaimError",
     "InvalidEvidenceError",
+    "BuildCommitRecordError",
     "current_target",
     "runtime_image_identity",
     "policy_digest",
@@ -417,14 +418,48 @@ def _canonical(obj: object) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
+# FTF-H027-P3c-2: a deployed image has no git metadata, so it records its own commit when it
+# is built (infra/internal/factory/Dockerfile writes this file from a build argument). It is a
+# build-time claim that CI checks against the checkout, not a signature: whoever builds an
+# image vouches for the value. Exactly 40 lowercase hex characters, nothing else.
+BUILD_COMMIT_FILE = "BUILD_COMMIT"
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+
+
+class BuildCommitRecordError(ZeroEgressReportError):
+    code = "zero_egress_build_commit_invalid"
+
+
+def _recorded_commit(root: Path) -> str | None:
+    """The image's build commit record, None when there is none. A record that is empty,
+    malformed or the all-zero placeholder is a refusal: no evidence is written on a guess."""
+    path = root / BUILD_COMMIT_FILE
+    if not path.exists():
+        return None
+    try:
+        text = path.read_bytes().decode("ascii")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BuildCommitRecordError("the build commit record cannot be read") from exc
+    if _COMMIT_ID.fullmatch(text) is None or text == "0" * 40:
+        raise BuildCommitRecordError("the build commit record is not a commit id")
+    return text
+
+
 def _git_head(root: Path) -> str:
-    """The checked-out commit: the tree the probes actually imported."""
+    """The checked-out commit: the tree the probes actually imported. With git metadata, git
+    decides and a build record that disagrees with it is a refusal (a stale record never
+    overrides a checkout); with none, the image's own build record."""
+    recorded = _recorded_commit(root)
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
         ).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
+        if recorded is not None:
+            return recorded
         raise ZeroEgressReportError("cannot read the git commit being qualified") from exc
+    if recorded is not None and recorded != out[:40]:
+        raise BuildCommitRecordError("the build commit record disagrees with the checkout")
     return out[:40]
 
 

@@ -115,6 +115,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import boundary_evidence_probe
 import jsonschema
 import yaml
 
@@ -3778,8 +3779,6 @@ def boundary_live_checks(env: dict[str, str]) -> None:
     # API image with the committed manifest, on the placement's own networks and resolver. Every
     # surface refuses an undeclared destination with no connection, every declared destination
     # is reached, and the resolver's answer for an undeclared public name is pinned as observed.
-    import boundary_evidence_probe
-
     run = compose(
         {**env, "SOVRA_BOUNDARY_MANIFEST": str(BOUNDARY_MANIFEST)},
         "run",
@@ -3793,13 +3792,51 @@ def boundary_live_checks(env: dict[str, str]) -> None:
         timeout=600,
     )
     evidence = boundary_evidence_probe.parse(run.stdout)
-    found = boundary_evidence_probe.problems(evidence, EVIDENCE_DNS_FORWARDING)
+    found = boundary_evidence_probe.problems(
+        evidence, EVIDENCE_DNS_FORWARDING, boundary_evidence_probe.head_commit(ROOT)
+    )
     live_check(
         "PB9",
         "factory-api image, committed manifest: the collected private-boundary evidence is as "
         f"pinned (dns_forwarding_closed observed {EVIDENCE_DNS_FORWARDING!r})",
         not found,
         (found, run.returncode, run.stdout[-1500:], run.stderr[-800:]),
+    )
+    # The same judge is RED for an image built with another commit (a cached rebuild of the
+    # last layers under its own tag; removed afterwards).
+    fault_tag = f"{PROJECT}-factory-api:commit-fault"
+    built = sh(
+        [
+            "docker",
+            "build",
+            "-q",
+            "--build-arg",
+            f"SOVRA_BUILD_COMMIT={boundary_evidence_probe.OTHER_COMMIT}",
+            "-f",
+            "infra/internal/factory/Dockerfile",
+            "-t",
+            fault_tag,
+            str(ROOT),
+        ],
+        timeout=2400,
+    )
+    record = sh(
+        ["docker", "run", "--rm", "--entrypoint", "cat", fault_tag, "/srv/sovra/BUILD_COMMIT"]
+    )
+    sh(["docker", "rmi", "-f", fault_tag])
+    wrong = {**evidence, "record": record.stdout}
+    live_check(
+        "PB9",
+        "an image built with another commit is caught: its record is not the checkout's (fault)",
+        built.returncode == 0
+        and record.stdout == boundary_evidence_probe.OTHER_COMMIT
+        and bool(
+            boundary_evidence_probe.problems(
+                wrong, EVIDENCE_DNS_FORWARDING, boundary_evidence_probe.head_commit(ROOT)
+            )
+        )
+        and not found,
+        (built.returncode, built.stderr[-400:], record.stdout[:80], found),
     )
 
 
@@ -3899,7 +3936,12 @@ def run_live() -> int:
                 return 1
         sh(["docker", "tag", f"{PROJECT}-mlflow", f"{PROJECT}-mlflow-bucket"])
         for name, dockerfile, extra in (
-            ("factory-api", "infra/internal/factory/Dockerfile", []),
+            (
+                "factory-api",
+                "infra/internal/factory/Dockerfile",
+                # FTF-H027-P3c-2: the image records the commit it is built from.
+                ["--build-arg", f"SOVRA_BUILD_COMMIT={boundary_evidence_probe.head_commit(ROOT)}"],
+            ),
             (
                 "factory-web",
                 "infra/internal/web/Dockerfile",

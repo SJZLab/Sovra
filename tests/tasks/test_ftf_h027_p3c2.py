@@ -23,7 +23,7 @@ The live runs are in tests/integration/test_internal_placement.py and
 tests/integration/test_internal_production.py (CI only).
 
 Criterion ids FTF-H027-P3C2-COLLECT, -REFUSED, -ROUTED, -DNS, -BOUND, -EVENT, -ORIGIN, -CHART,
--CLI, -MEASURE. Self-injected faults (FAULTS) must each turn it RED.
+-CLI, -MEASURE, -COMMIT. Self-injected faults (FAULTS) must each turn it RED.
 
 Run directly: uv run python3 tests/tasks/test_ftf_h027_p3c2.py
 """
@@ -1039,7 +1039,11 @@ def test_cli(tmp: Path) -> None:
         "boundary": {"boundary_id": "b", "boundary_digest": "d"},
         "declared": {s: (2 if s == "data" else 0) for s in SURFACES},
         "observed": {"manifest_bound": "bound", "dns_forwarding_closed": "answered"},
+        "record": "a" * 40,
+        "commit": "a" * 40,
+        "probe": {"status": "failed", "reasons": ["dns_forwarding_closed: failed"]},
     }
+    head = "a" * 40
     for s in SURFACES:
         good["observed"][f"{s}_refused"] = "refused_no_connection"
         good["observed"][f"{s}_routed"] = "2/2" if s == "data" else "none_declared"
@@ -1048,7 +1052,7 @@ def test_cli(tmp: Path) -> None:
         cid,
         "the live judge accepts exactly the pinned result",
         probe.parse(line) == good
-        and probe.problems(good, "answered") == []
+        and probe.problems(good, "answered", head) == []
         and tuple(probe.SURFACES) == tuple(SURFACES),
     )
     for label, edit, dns in (
@@ -1077,6 +1081,21 @@ def test_cli(tmp: Path) -> None:
         ("no subject", lambda g: g.__setitem__("subject", {}), "answered"),
         ("a collector that failed", lambda g: g.__setitem__("exit", 1), "answered"),
         (
+            "a record that is not the checkout's commit",
+            lambda g: g.__setitem__("record", "f" * 40),
+            "answered",
+        ),
+        (
+            "evidence from another commit",
+            lambda g: g.__setitem__("commit", "f" * 40),
+            "answered",
+        ),
+        (
+            "a probe row read passed with the resolver open",
+            lambda g: g.__setitem__("probe", {"status": "passed", "reasons": []}),
+            "answered",
+        ),
+        (
             "a manifest that changed",
             lambda g: g["observed"].__setitem__("manifest_bound", "manifest_changed_since_start"),
             "answered",
@@ -1084,12 +1103,144 @@ def test_cli(tmp: Path) -> None:
     ):
         bad = copy.deepcopy(good)
         edit(bad)
-        check(cid, f"the live judge reports {label}", probe.problems(bad, dns) != [])
+        check(cid, f"the live judge reports {label}", probe.problems(bad, dns, head) != [])
+    closed = copy.deepcopy(good)
+    closed["observed"]["dns_forwarding_closed"] = "no_answer"
+    closed["probe"] = {"status": "passed", "reasons": []}
+    check(
+        cid,
+        "with the resolver closed the pinned probe row is passed, and failed is reported",
+        probe.problems(closed, "no_answer", head) == []
+        and probe.problems({**closed, "probe": good["probe"]}, "no_answer", head) != []
+        and probe.problems(good, "answered", "b" * 40) != [],
+    )
     check(
         cid,
         "no evidence line is a failure",
-        probe.problems(probe.parse("nothing"), "answered") != [],
+        probe.problems(probe.parse("nothing"), "answered", head) != [],
     )
+
+
+def test_commit_record(tmp: Path) -> None:
+    """In an image there is no git metadata: the commit is the image's own build record,
+    exactly 40 lowercase hex characters, or nothing is written."""
+    cid = "FTF-H027-P3C2-COMMIT"
+    good = "0123456789abcdef0123456789abcdef01234567"
+    root = tmp / "image-root"
+    root.mkdir()
+    record = root / "BUILD_COMMIT"
+
+    def no_git(*_a: object, **_k: object) -> Any:
+        raise FileNotFoundError("git")
+
+    class _Git:
+        def __init__(self, head: str) -> None:
+            self.stdout = head + "\n"
+
+    with _patched(zeq.subprocess, "run", no_git):
+        missing = _outcome(lambda: zeq._git_head(root))
+        record.write_bytes(good.encode())
+        check(
+            cid,
+            f"no git metadata: the image's record is the commit; none at all is a refusal "
+            f"({missing!r})",
+            zeq._git_head(root) == good
+            and type(missing) is zeq.ZeroEgressReportError
+            and zeq.current_target(root).commit == good,
+        )
+        for label, content in (
+            ("empty", b""),
+            ("the Dockerfile's placeholder", b"unrecorded"),
+            ("the all-zero placeholder", b"0" * 40),
+            ("a trailing newline", good.encode() + b"\n"),
+            ("upper case", good.upper().encode()),
+            ("39 characters", good[:39].encode()),
+            ("41 characters", good.encode() + b"0"),
+            ("a short id", b"0123456"),
+            ("not ASCII", "\u0660".encode() * 40),
+            ("a space inside", (good[:20] + " " + good[21:]).encode()),
+        ):
+            record.write_bytes(content)
+            out = _outcome(lambda: zeq._git_head(root))
+            check(
+                cid,
+                f"a record that is {label} is a typed refusal ({out!r})",
+                type(out) is zeq.BuildCommitRecordError
+                and out.code == "zero_egress_build_commit_invalid"
+                and good[:8] not in str(out),
+            )
+        record.unlink()
+        record.mkdir()
+        out = _outcome(lambda: zeq._git_head(root))
+        check(
+            cid,
+            f"a record that cannot be read is a refusal ({out!r})",
+            type(out) is zeq.BuildCommitRecordError,
+        )
+        record.rmdir()
+    other = "f" * 40
+    with _patched(zeq.subprocess, "run", lambda *_a, **_k: _Git(good)):
+        check(cid, "git metadata and no record: git's commit", zeq._git_head(root) == good)
+        record.write_bytes(good.encode())
+        check(cid, "git metadata and an equal record: git's commit", zeq._git_head(root) == good)
+        record.write_bytes(other.encode())
+        out = _outcome(lambda: zeq._git_head(root))
+        check(
+            cid,
+            f"a record that disagrees with the checkout is a refusal, git never overridden "
+            f"({out!r})",
+            type(out) is zeq.BuildCommitRecordError,
+        )
+        record.write_bytes(b"unrecorded")
+        out = _outcome(lambda: zeq._git_head(root))
+        check(
+            cid,
+            "a malformed record is a refusal even with git metadata",
+            type(out) is zeq.BuildCommitRecordError,
+        )
+
+    # The collector writes nothing when the commit cannot be established.
+    def refuse(_root: Path = ROOT) -> str:
+        raise zeq.BuildCommitRecordError("the build commit record is not a commit id")
+
+    out_dir = tmp / "no-commit"
+    err = io.StringIO()
+    with (
+        _enforced(_document(), tmp),
+        _patched(pbe, "_lookup", _no_dns),
+        _patched(zeq, "_git_head", refuse),
+        contextlib.redirect_stderr(err),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        code = pbe.main(["--out", str(out_dir)])
+    check(
+        cid,
+        f"no usable commit: the collector exits 1, typed, and writes no evidence ({code}, "
+        f"{err.getvalue()!r})",
+        code == 1
+        and "BuildCommitRecordError" in err.getvalue()
+        and not list(out_dir.glob("*.evidence.json")),
+    )
+    docker = (ROOT / "infra" / "internal" / "factory" / "Dockerfile").read_text(encoding="utf-8")
+    check(
+        cid,
+        "the Factory image writes the record from its build argument, at the fixed path",
+        "ARG SOVRA_BUILD_COMMIT=unrecorded\n"
+        "RUN printf '%s' \"$SOVRA_BUILD_COMMIT\" > /srv/sovra/BUILD_COMMIT\n"
+        in docker
+        and zeq.BUILD_COMMIT_FILE == "BUILD_COMMIT"
+        and not (ROOT / "BUILD_COMMIT").exists(),
+    )
+    for path in (PLACEMENT, PRODUCTION):
+        text = path.read_text(encoding="utf-8")
+        check(
+            cid,
+            f"{path.name}: the Factory image is built with the checkout's commit and a build "
+            "with another value is shown caught",
+            '"--build-arg", f"SOVRA_BUILD_COMMIT={boundary_evidence_probe.head_commit(ROOT)}"'
+            in text
+            and "boundary_evidence_probe.OTHER_COMMIT" in text,
+        )
 
 
 def _sample() -> pb.PrivateBoundary:
@@ -1396,6 +1547,37 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (
         REPORT,
+        "a malformed build commit record accepted",
+        r'    if _COMMIT_ID\.fullmatch\(text\) is None or text == "0" \* 40:\n',
+        "    if not text:\n",
+    ),
+    (
+        REPORT,
+        "the all-zero placeholder accepted as a commit",
+        r' or text == "0" \* 40:',
+        ":",
+    ),
+    (
+        REPORT,
+        "a build record overrides the checkout",
+        r"    if recorded is not None and recorded != out\[:40\]:\n        raise [^\n]*\n",
+        "    if recorded is not None:\n        return recorded\n",
+    ),
+    (
+        REPORT,
+        "no record and no git metadata: a guessed commit",
+        r"        raise ZeroEgressReportError\(\"cannot read the git commit being qualified\"\)"
+        r" from exc\n",
+        '        return "0" * 40\n',
+    ),
+    (
+        ROOT / "infra" / "internal" / "factory" / "Dockerfile",
+        "the image records nothing",
+        r"RUN printf '%s' \"\$SOVRA_BUILD_COMMIT\" > /srv/sovra/BUILD_COMMIT\n",
+        "",
+    ),
+    (
+        REPORT,
         "a missing check tolerated",
         r'    elif "not_run" in statuses or "unverified" in statuses or "missing" in statuses:',
         '    elif "not_run" in statuses or "unverified" in statuses:',
@@ -1508,6 +1690,7 @@ def main() -> int:
         test_event(tmp)
         logging.getLogger("sovra.boundary").setLevel(logging.CRITICAL + 1)
         test_origin()
+        test_commit_record(tmp)
         test_measurement()
         test_chart()
         test_cli(tmp)

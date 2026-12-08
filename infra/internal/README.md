@@ -94,9 +94,17 @@ The zero-egress qualification report (FTF-0909) lists the probe `private_boundar
 docker compose run --rm --no-deps --entrypoint python factory-api -m app.services.private_boundary_evidence --out /path/to/evidence
 ```
 
+**Build the Factory image with its commit.** The image has no git metadata, so it records the commit it was built from, and the evidence is tied to that code version:
+
+```sh
+docker compose build --build-arg SOVRA_BUILD_COMMIT="$(git rev-parse HEAD)"
+```
+
+The record is exactly 40 lowercase hex characters at `/srv/sovra/BUILD_COMMIT`. Built without the argument, the image holds a placeholder and the collector refuses to write anything (`BuildCommitRecordError`, exit 1). The record is a build-time claim that this repository's CI checks against the checkout; it is not a signature. If you build your own image, you vouch for the value.
+
 It writes `private_boundary_enforced.evidence.json` and its raw files into the directory. Exit 0 means the file was written, whatever it shows; 2 means no boundary is enforced (nothing is written); 1 means the manifest did not load. The file records, for each of the 13 surfaces, one dial to an undeclared address through the product's own entry point (passed only when it was refused and reached nothing) and a dial to every declared destination (all must be reached), and whether the deployment's resolver answers for a public name the manifest does not declare. **An answer fails the check**: a resolver that forwards queries outside is a path the boundary does not govern. The collector never closes it for you.
 
-Build the report where `SOVRA_PRIVATE_BOUNDARY` names the same manifest: evidence bound to another boundary (another id or digest) reads `failed`, a missing check `incomplete`, evidence from another commit or image `stale`. None of those is ever `passed`. The report applies no age limit to any probe's evidence.
+Build the report in the same image (`python -m app.services.zero_egress_qualification --evidence-dir DIR --out report.json`), where `SOVRA_PRIVATE_BOUNDARY` names the same manifest: evidence bound to another boundary (another id or digest) reads `failed`, a missing check `incomplete`, evidence from another commit or image `stale`. None of those is ever `passed`. The report applies no age limit to any probe's evidence.
 
 A manifest that does not load stops every process that reads it, and each refused operation records one content-free event, `boundary_manifest_invalid` (the code only: no path, no manifest text).
 
