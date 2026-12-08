@@ -4040,8 +4040,10 @@ sampler=$!
 sleep 1
 STEP || true
 touch /tmp/.sovra-done; wait $sampler
+# The step's last log lines, with every mounted secret's value removed, for a failing run.
+tail -n 6 /tmp/.sovra-step 2>/dev/null | grep -vFf /tmp/.sovra-sv | cut -c1-160 | sed 's/^/step_log: /'
 echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
-rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
+rm -f /tmp/.sovra-step /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
 """
 
 # (kind, workload, container, start step): each workload's own pod template, image, Secrets and
@@ -4051,7 +4053,7 @@ ARGV_STEPS = (
         "job",
         "temporal-schema",
         "schema",
-        "sh /etc/sovra/start/schema.sh > /dev/null 2>&1 && echo step_ok=1",
+        "sh /etc/sovra/start/schema.sh > /tmp/.sovra-step 2>&1 && echo step_ok=1",
     ),
     (
         "statefulset",
@@ -4059,19 +4061,19 @@ ARGV_STEPS = (
         # FTF-R008-P2b: the passwords are hashed by the security-admin container, which then waits
         # for a node that the copy does not run (so it is still waiting when stopped).
         "security-admin",
-        "timeout 60 sh /etc/sovra/start/start.sh admin > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
+        "timeout 60 sh /etc/sovra/start/start.sh admin > /tmp/.sovra-step 2>&1; rc=$?; echo step_rc=$rc; [ $rc -eq 124 ] && echo step_ok=1",
     ),
     (
         "deployment",
         "argilla",
         "server",
-        "timeout 90 bash /etc/sovra/start/start.sh server > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
+        "timeout 90 bash /etc/sovra/start/start.sh server > /tmp/.sovra-step 2>&1; rc=$?; echo step_rc=$rc; [ $rc -eq 124 ] && echo step_ok=1",
     ),
     (
         "deployment",
         "mlflow",
         "mlflow",
-        "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
+        "timeout 60 sh /opt/mlflow/entrypoint.sh > /tmp/.sovra-step 2>&1; rc=$?; echo step_rc=$rc; [ $rc -eq 124 ] && echo step_ok=1",
     ),
     (
         "statefulset",
@@ -4079,7 +4081,7 @@ ARGV_STEPS = (
         "postgres",
         "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/postgres/pg_hba.conf"
         " -c ssl=on -c ssl_cert_file=/etc/sovra/tls/tls.crt -c ssl_key_file=/etc/sovra/tls/tls.key"
-        " > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
+        " > /tmp/.sovra-step 2>&1; rc=$?; echo step_rc=$rc; [ $rc -eq 124 ] && echo step_ok=1",
     ),
 )
 
@@ -4157,8 +4159,28 @@ def argv_copy(kind: str, name: str, container: str, step: str) -> str:
             break
         time.sleep(3)
     logs = kube("logs", pod, "-c", container)
+    detail = ""
+    if phase != "Succeeded" or "step_ok=1" not in logs.stdout:
+        # Why: every container's state (reason, exit code) and the pod's last events.
+        st = kube(
+            "get",
+            "pod",
+            pod,
+            "-o",
+            "jsonpath={range .status.initContainerStatuses[*]}init {.name}: {.state} {.lastState}; {end}"
+            "{range .status.containerStatuses[*]}{.name}: {.state}; {end}node={.spec.nodeName}",
+        )
+        ev = kube(
+            "get",
+            "events",
+            "--field-selector",
+            f"involvedObject.name={pod}",
+            "-o",
+            "jsonpath={range .items[*]}{.reason}: {.message} | {end}",
+        )
+        detail = f" state=[{st.stdout.strip()[-600:]}] events=[{ev.stdout.strip()[-600:]}]"
     kube("delete", "pod", pod, "--ignore-not-found", "--wait=false")
-    return (logs.stdout + logs.stderr).strip()[-400:] + f" phase={phase}"
+    return (logs.stdout + logs.stderr).strip()[-1200:] + f" phase={phase}" + detail
 
 
 def argv_live() -> None:
