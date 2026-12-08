@@ -62,10 +62,10 @@ def origin_endpoint_url(origin: object) -> str | None:
     netloc = parsed.netloc
     host = netloc[: netloc.rindex(":")] if port is not None else netloc
     # Canonical only (FTF-H027-P3c-2, E1): the origin exactly as a browser serialises it --
-    # lower-case scheme, no default port, a decimal port, nothing before or after. The login and CSRF checks
-    # compare the configured value with the browser's `Origin` as strings, so any other spelling
-    # would start the API and then admit no browser. A path, query or fragment is not part of
-    # an origin and fails the same comparison.
+    # lower-case scheme, no default port, a decimal port, nothing before or after. The login
+    # and CSRF checks compare the configured value with the browser's `Origin` as strings, so
+    # any other spelling would start the API and then admit no browser. A path, query or
+    # fragment is not part of an origin and fails the same comparison.
     written = f"{parsed.scheme}://{host}" + ("" if port is None else f":{port}")
     if origin != written or port == default or netloc.endswith(":"):
         return None
