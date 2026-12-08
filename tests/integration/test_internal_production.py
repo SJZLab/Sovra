@@ -2633,9 +2633,10 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
 
 
 def run_static() -> int:
+    selftest_missed = sampler_wait_selftest()
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
-        return 0 if "--allow-missing-helm" in sys.argv else 1
+        return 0 if "--allow-missing-helm" in sys.argv and not selftest_missed else 1
     print("+ helm version:", run(["helm", "version", "--short"]).stdout.strip())
     docs = render()
     inventory = yaml.safe_load(INVENTORY.read_text(encoding="utf-8"))
@@ -2737,6 +2738,7 @@ def run_static() -> int:
         f"info FTF-1804 strict-privacy verdict for the rendered boundary (no claim made): "
         f"{'holds' if not blockers else 'blocked'} {blockers}"
     )
+    missed += selftest_missed
     if missed:
         print(f"FTF-R008-P2a static: {missed} fault(s) not detected")
         return 1
@@ -4208,25 +4210,25 @@ sampler=$!
 sleep 1
 STEP || true
 touch /tmp/.sovra-done; wait $sampler
-# The step's last log lines, with every mounted secret's value removed, for a failing run.
+# The step's last log lines, every mounted secret's value removed, for a failing run.
 tail -n 6 /tmp/.sovra-step 2>/dev/null | grep -vFf /tmp/.sovra-sv | cut -c1-160 | sed 's/^/step_log: /'
 echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
 rm -f /tmp/.sovra-step /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
 """
 
 
+# (kind, workload, container, start step): each workload's own pod template, image, Secrets and
+# mounts, the step run under the sampler; a long-running process stops after its start-up steps.
 def _still_running(cmd: str, seconds: int) -> str:
-    """A long-running start step: `cmd` runs in the background for `seconds`; it passes
-    (step_ok=1) only if it is still running then (its start-up steps done, not failed), and is
-    then stopped. Its exit status is not used: images differ in what `timeout` returns."""
+    """A long-running start step (A3): `cmd` runs in the background for `seconds` and passes
+    (step_ok=1) only if it is still running then, its secret-using start-up done and not failed;
+    it is then stopped. Its exit status is not used: images differ in what `timeout` returns."""
     return (
         f"{cmd} > /tmp/.sovra-step 2>&1 & p=$!; sleep {seconds}; "
         "if kill -0 $p 2>/dev/null; then echo step_ok=1; kill $p; fi; wait $p; echo step_rc=$?"
     )
 
 
-# (kind, workload, container, start step): each workload's own pod template, image, Secrets and
-# mounts, the step run under the sampler; a long-running process stops after its start-up steps.
 ARGV_STEPS = (
     (
         "job",
@@ -4260,11 +4262,92 @@ ARGV_STEPS = (
         ),
     ),
 )
+# A sampler pod's whole budget: image start on its node, the slowest start step (Argilla's 90s,
+# MLflow's database migration inside its 60s) and the sampler's own teardown, with margin.
+SAMPLER_BUDGET = 900
+
+
+def wait_for_end(
+    read_phase: Callable[[], str],
+    budget: float,
+    clock: Callable[[], float] = time.monotonic,
+    pause: Callable[[float], None] = time.sleep,
+) -> tuple[str, float, bool]:
+    """Poll a pod's phase until it is Succeeded or Failed, for at most `budget` seconds:
+    (last phase, seconds waited, whether the budget ran out). A pod still running at the end is
+    reported as such (timed out), never read as a finished step."""
+    start = clock()
+    phase = ""
+    while True:
+        phase = read_phase()
+        if phase in ("Succeeded", "Failed"):
+            return phase, clock() - start, False
+        if clock() - start >= budget:
+            return phase, clock() - start, True
+        pause(3)
+
+
+def sampler_verdict(name: str, out: str) -> tuple[bool, str]:
+    """L17's verdict on one sampler copy: (passed, detail). A copy that did not finish within its
+    budget is its own failure, naming the step and the time waited, never "a leak"."""
+    timed_out = re.search(r"sampler_timeout elapsed=(\d+)s phase=(\w*)", out)
+    if timed_out:
+        return False, (
+            f"{name}: the sampler pod did not finish within {SAMPLER_BUDGET}s"
+            f" (waited {timed_out.group(1)}s, phase {timed_out.group(2) or 'unknown'}): not judged"
+        )
+    if re.search(r"argv_hits=[1-9]", out):
+        return False, f"{name}: a mounted secret's value was on a command line -- {out}"
+    ok = "step_ok=1" in out and re.search(r"argv_samples=[1-9]\d* argv_hits=0 phase=Succeeded", out)
+    return bool(ok), out
+
+
+def sampler_wait_selftest() -> int:
+    """Static: the wait over a deliberately slow step (Running for 600s, then Succeeded) ends
+    Succeeded under the L17 budget, where the earlier fixed 400s read reported it still Running
+    (the #1306 flake); a step that never ends is a typed timeout naming the step, not a leak."""
+    missed = 0
+
+    def fake(
+        seq_seconds: float, end: str
+    ) -> tuple[Callable[[], str], Callable[[], float], Callable[[float], None]]:
+        now = [0.0]
+        return (
+            lambda: end if now[0] >= seq_seconds else "Running",
+            lambda: now[0],
+            lambda d: now.__setitem__(0, now[0] + d),
+        )
+
+    read, clock, pause = fake(600, "Succeeded")
+    phase, _, out_of_time = wait_for_end(read, SAMPLER_BUDGET, clock, pause)
+    ok = phase == "Succeeded" and not out_of_time
+    print(f"{'ok  ' if ok else 'FAIL'} L17 wait: a 600s step is waited for to its end")
+    missed += 0 if ok else 1
+    read, clock, pause = fake(600, "Succeeded")
+    old_phase, _, _ = wait_for_end(read, 400, clock, pause)  # the earlier fixed budget
+    old_red = old_phase == "Running"
+    print(
+        f"{'ok  ' if old_red else 'FAIL'} fault 'the earlier 400s wait' -> RED"
+        " (it read the slow step as still Running)"
+    )
+    missed += 0 if old_red else 1
+    read, clock, pause = fake(10**9, "Succeeded")
+    phase, waited, out_of_time = wait_for_end(read, SAMPLER_BUDGET, clock, pause)
+    passed, detail = sampler_verdict(
+        "mlflow", f"argv_samples=5 argv_hits=0 sampler_timeout elapsed={int(waited)}s phase={phase}"
+    )
+    typed = out_of_time and not passed and "did not finish" in detail and "mlflow" in detail
+    print(f"{'ok  ' if typed else 'FAIL'} L17 wait: a step that never ends is a typed timeout")
+    missed += 0 if typed else 1
+    passed, _ = sampler_verdict("mlflow", "argv_samples=9 argv_hits=0 phase=Succeeded")
+    no_marker = not passed
+    print(f"{'ok  ' if no_marker else 'FAIL'} fault 'a step without its marker' -> RED (A3)")
+    missed += 0 if no_marker else 1
+    return missed
 
 
 def node_of(labels: dict[str, str]) -> str:
-    """The node a running pod with these labels is on ("" if none): a probe copy placed there
-    finds its images already pulled, so it starts within the probe's wait."""
+    """The node a running pod with these labels is on ("" if none)."""
     selector = ",".join(
         f"{k}={labels[k]}"
         for k in ("app.kubernetes.io/instance", "app.kubernetes.io/name")
@@ -4316,6 +4399,7 @@ def argv_copy(kind: str, name: str, container: str, step: str) -> str:
         **{k: v for k, v in tmpl["metadata"]["labels"].items() if k not in controller},
         "sovra.dev/probe": "argv",
     }
+    # On the node of a running pod of the workload: its images are already there.
     node = node_of(tmpl["metadata"]["labels"])
     if node:
         spec["nodeName"] = node
@@ -4327,23 +4411,22 @@ def argv_copy(kind: str, name: str, container: str, step: str) -> str:
     }
     kube("delete", "pod", pod, "--ignore-not-found", "--wait=true", timeout=120)
     kube("apply", "-f", "-", inp=json.dumps(manifest))
-    phase = ""
-    deadline = time.monotonic() + 900
-    while time.monotonic() < deadline:
-        phase = kube("get", "pod", pod, "-o", "jsonpath={.status.phase}").stdout.strip()
-        if phase in ("Succeeded", "Failed"):
-            break
-        time.sleep(3)
+    phase, waited, out_of_time = wait_for_end(
+        lambda: kube("get", "pod", pod, "-o", "jsonpath={.status.phase}").stdout.strip(),
+        SAMPLER_BUDGET,
+    )
     logs = kube("logs", pod, "-c", container)
     detail = ""
-    if phase != "Succeeded" or "step_ok=1" not in logs.stdout:
-        # Why: every container's state (reason, exit code) and the pod's last events.
+    if out_of_time:
+        detail = f" sampler_timeout elapsed={int(waited)}s phase={phase}"
+    if out_of_time or phase != "Succeeded" or "step_ok=1" not in logs.stdout:
+        # Why: every container's state (reason, exit code), its node and the pod's last events.
         st = kube(
             "get",
             "pod",
             pod,
             "-o",
-            "jsonpath={range .status.initContainerStatuses[*]}init {.name}: {.state} {.lastState}; {end}"
+            "jsonpath={range .status.initContainerStatuses[*]}init {.name}: {.state}; {end}"
             "{range .status.containerStatuses[*]}{.name}: {.state}; {end}node={.spec.nodeName}",
         )
         ev = kube(
@@ -4354,9 +4437,9 @@ def argv_copy(kind: str, name: str, container: str, step: str) -> str:
             "-o",
             "jsonpath={range .items[*]}{.reason}: {.message} | {end}",
         )
-        detail = f" state=[{st.stdout.strip()[-600:]}] events=[{ev.stdout.strip()[-600:]}]"
+        detail += f" state=[{st.stdout.strip()[-500:]}] events=[{ev.stdout.strip()[-500:]}]"
     kube("delete", "pod", pod, "--ignore-not-found", "--wait=false")
-    return (logs.stdout + logs.stderr).strip()[-1200:] + f" phase={phase}" + detail
+    return (logs.stdout + logs.stderr).strip()[-800:] + f" phase={phase}" + detail
 
 
 def argv_live() -> None:
@@ -4377,13 +4460,12 @@ def argv_live() -> None:
         control,
     )
     for kind, name, container, step in ARGV_STEPS:
-        out = argv_copy(kind, name, container, step)
+        passed, detail = sampler_verdict(name, argv_copy(kind, name, container, step))
         live_check(
             "L17",
             f"{name}: no command line during its start holds a mounted secret's value",
-            "step_ok=1" in out
-            and re.search(r"argv_samples=[1-9]\d* argv_hits=0 phase=Succeeded", out),
-            out,
+            passed,
+            detail,
         )
 
 
