@@ -746,6 +746,16 @@ def check_rendered(docs: Docs) -> list[str]:
                 f"{d.get('kind')} {d.get('metadata', {}).get('name')}: mentions {word} (the chart never initialises or unseals OpenBao)",
             )
 
+    # R13 (FTF-R008-P2a2b-F1): no script the chart renders passes a secret on a command line
+    # (tests/integration/script_argv.py); the chart's files are checked directly too (check_files).
+    from script_argv import argv_secret_findings
+
+    for d in by_kind(docs, "ConfigMap"):
+        for key, text in (d.get("data") or {}).items():
+            if key.endswith(".sh"):
+                for finding in argv_secret_findings(f"{d['metadata']['name']}/{key}", text):
+                    check("R13", False, finding)
+
     # R06 certificates: own in-cluster names only, one CA
     errors.extend(check_certificates(docs))
 
@@ -1331,7 +1341,12 @@ def check_files() -> list[str]:
     orig = ROOT / "infra/internal/postgres/init-databases.sh"
     if copy_.read_bytes() != orig.read_bytes():
         return ["R10: the stand-in init script differs from the compact placement's"]
-    return []
+    from script_argv import argv_secret_findings
+
+    found = []
+    for path in sorted((CHART / "files").rglob("*.sh")):
+        found += argv_secret_findings(str(path.relative_to(ROOT)), path.read_text(encoding="utf-8"))
+    return ["R13: " + f for f in found]
 
 
 def strict_privacy(docs: Docs) -> list[str]:
@@ -2004,6 +2019,42 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     ),
     ("R05", "a private key in a ConfigMap", _cm_key),
     (
+        "R13",
+        "the Temporal schema Job's password on its command line",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "-u temporal --db $db",
+            "-u temporal --pw $SQL_PASSWORD --db $db",
+            key="schema.sh",
+        ),
+    ),
+    (
+        "R13",
+        "OpenSearch hashing a password given on hash.sh's command line",
+        lambda d: _script(
+            d, "-opensearch-start", "hash.sh -env SOVRA_HASH_INPUT", 'hash.sh -p "$1"'
+        ),
+    ),
+    (
+        "R13",
+        "Argilla URL-encoding a secret read inside a command's arguments",
+        lambda d: _script(
+            d, "-argilla-start", '$(q "$db_pw")', '$(q "$(secret sovra_db_argilla)")'
+        ),
+    ),
+    (
+        "R13",
+        "the stand-in PostgreSQL giving a role's password to psql as an argument",
+        lambda d: _script(
+            d,
+            "-postgres-config",
+            '-v role="$1" -v limit="$3"',
+            '-v role="$1" -v pw="$SOVRA_ROLE_PASSWORD" -v limit="$3"',
+            key="init-databases.sh",
+        ),
+    ),
+    (
         "R05",
         "a Job that initialises OpenBao",
         lambda d: _container(d, "Job", "mlflow-bucket").update(
@@ -2292,7 +2343,9 @@ def kube(
 
 
 def exec_py(target: str, code: str, timeout: float = 120) -> str:
-    out = kube("exec", f"deploy/{target}", "--", "python", "-c", code, timeout=timeout)
+    """Run `code` in the workload's container. The program reaches Python on stdin (`python -`),
+    never on a command line: several carry a credential (FTF-R008-P2b)."""
+    out = kube("exec", "-i", f"deploy/{target}", "--", "python", "-", inp=code, timeout=timeout)
     return (out.stdout + out.stderr).strip()
 
 
@@ -3065,9 +3118,61 @@ except urllib.error.HTTPError as e:
 def bao(
     *args: str, token: str | None = None, inp: str | None = None
 ) -> subprocess.CompletedProcess[str]:
-    """The operator's path: the bao CLI inside the OpenBao pod, against its own loopback."""
-    env = [*BAO_ENV, *([f"BAO_TOKEN={token}"] if token else [])]
-    return kube("exec", "-i", "openbao-0", "--", *env, "bao", *args, inp=inp, timeout=180)
+    """The operator's path: the bao CLI inside the OpenBao pod, against its own loopback. A token
+    reaches it on stdin (its first line, read by the shell into BAO_TOKEN), never on a command
+    line; the rest of stdin is bao's own (for a `key=-` value)."""
+    script = (
+        'if [ "$1" = token ]; then IFS= read -r BAO_TOKEN; export BAO_TOKEN; fi; shift; exec "$@"'
+    )
+    stdin = (token + "\n" if token else "") + (inp or "")
+    return kube(
+        "exec",
+        "-i",
+        "openbao-0",
+        "--",
+        "sh",
+        "-c",
+        script,
+        "sh",
+        "token" if token else "none",
+        *BAO_ENV,
+        "bao",
+        *args,
+        inp=stdin,
+        timeout=180,
+    )
+
+
+UNSEAL = """
+import json, os, ssl, urllib.request
+ctx = ssl.create_default_context(cafile=os.environ["BAO_CACERT"])
+ctx.check_hostname = False
+req = urllib.request.Request("https://127.0.0.1:8200/v1/sys/unseal", data=json.dumps({"key": os.environ["SOVRA_UNSEAL_KEY"]}).encode(), method="PUT")
+print("sealed=" + str(json.load(urllib.request.urlopen(req, context=ctx, timeout=10))["sealed"]).lower())
+"""
+
+
+def unseal(key: str) -> str:
+    """The operator's unseal, inside the OpenBao pod through its HTTP API: the key reaches it on
+    stdin (read by the shell into the environment), never on a command line (`bao operator
+    unseal` takes it only as an argument or from a terminal)."""
+    out = kube(
+        "exec",
+        "-i",
+        "openbao-0",
+        "--",
+        "sh",
+        "-c",
+        'IFS= read -r SOVRA_UNSEAL_KEY; export SOVRA_UNSEAL_KEY; exec "$@"',
+        "sh",
+        "env",
+        "BAO_CACERT=/etc/sovra/placement-ca/ca.crt",
+        "python3",
+        "-c",
+        UNSEAL,
+        inp=key + "\n",
+    )
+    return out.stdout + out.stderr
 
 
 def openbao_ready() -> str:
@@ -3124,11 +3229,11 @@ def openbao_live() -> str | None:
             "L12", "the operator initialises OpenBao from inside its pod", False, init.stderr[-500:]
         )
         return None
-    bao("operator", "unseal", unseal_key)
+    unseal(unseal_key)
     kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
     secret_value = secrets.token_hex(16)
     bao("secrets", "enable", "-path=secret", "kv-v2", token=root)
-    bao("kv", "put", "secret/sovra/chart-proof", f"value={secret_value}", token=root)
+    bao("kv", "put", "secret/sovra/chart-proof", "value=-", token=root, inp=secret_value)
     bao("kv", "put", "secret/other/chart-proof", "value=not-for-the-api", token=root)
     policy = (
         'path "secret/data/sovra/*" { capabilities = ["read"] }\n'
@@ -3195,7 +3300,7 @@ except urllib.error.HTTPError as e:
         and "detail=secret backend request failed" in sealed,
         health + sealed,
     )
-    bao("operator", "unseal", unseal_key)
+    unseal(unseal_key)
     kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
     again = resolve_in_api(ref, secret_value)
     live_check(
@@ -3267,22 +3372,17 @@ def temporal_auth_live(root: str | None) -> None:
     ]
     minter_pw = "Aa1-" + secrets.token_hex(12)
     steps.append(
+        # Every password reaches bao on stdin (`password=-`), never on its command line.
         bao(
             "write",
             "auth/userpass/users/minter",
-            f"password={minter_pw}",
+            "password=-",
             "policies=temporal-mint",
             token=root,
+            inp=minter_pw,
         )
     )
-    login = bao(
-        "login",
-        "-no-store",
-        "-method=userpass",
-        "-field=token",
-        "username=minter",
-        f"password={minter_pw}",
-    )
+    login = bao("write", "-field=token", "auth/userpass/login/minter", "password=-", inp=minter_pw)
     tokens = {}
     for name, _, _ in TEMPORAL_ROLES:
         minted = bao(
@@ -3312,7 +3412,10 @@ def temporal_auth_live(root: str | None) -> None:
     script = (
         'C="--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.crt'
         ' --tls-cert-path /f/tls.crt --tls-key-path /f/tls.key"; '
-        't() { tok=$1; shift; temporal "$@" $C --grpc-meta "authorization=Bearer $(cat /t/$tok)" 2>&1; }; '
+        # Each token reaches the CLI in an environment file (written by the shell builtin printf,
+        # read with --env-file), never on its command line.
+        't() { tok=$1; shift; printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/$tok)" > /tmp/e;'
+        ' temporal "$@" $C --env-file /tmp/e 2>&1; rm -f /tmp/e; }; '
         'echo "create=$(t system-admin operator namespace create sovra | tail -n 1)"; sleep 15; '
         'echo "notoken=$(temporal operator namespace describe sovra $C 2>&1 | tail -n 1)"; '
         'echo "expired=$(t expired operator namespace describe sovra | tail -n 1)"; '
@@ -3412,6 +3515,136 @@ except Exception as e:
         lines.get("search") == "opensearch",
         status,
     )
+
+
+# A sampler in the same container as a start step (FTF-R008-P2a2b-F1): every process's command line,
+# read over and over until the step ends, is compared with every mounted secret's value (fixed
+# strings from a file, never from a command line). It prints counts only, never a value.
+ARGV_SAMPLER = r"""
+for f in /run/secrets/*; do cat "$f"; echo; done | grep -v '^$' > /tmp/.sovra-sv
+rm -f /tmp/.sovra-done
+(
+  n=0
+  while [ ! -e /tmp/.sovra-done ]; do
+    for p in /proc/[0-9]*; do { tr '\000' '\n' < "$p/cmdline"; } 2>/dev/null; echo; done
+    n=$((n + 1)); echo "$n" > /tmp/.sovra-n
+  done | grep -cFf /tmp/.sovra-sv > /tmp/.sovra-hits
+) &
+sampler=$!
+sleep 1
+STEP || true
+touch /tmp/.sovra-done; wait $sampler
+echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
+rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
+"""
+
+# (kind, workload, container, start step): each workload's own pod template, image, Secrets and
+# mounts, the step run under the sampler; a long-running process stops after its start-up steps.
+ARGV_STEPS = (
+    ("job", "temporal-schema", "schema", "sh /etc/sovra/start/schema.sh > /dev/null 2>&1"),
+    (
+        "statefulset",
+        "opensearch",
+        "opensearch",
+        "timeout 40 sh /etc/sovra/start/start.sh > /dev/null 2>&1",
+    ),
+    (
+        "deployment",
+        "argilla",
+        "server",
+        "timeout 90 bash /etc/sovra/start/start.sh server > /dev/null 2>&1",
+    ),
+    ("deployment", "mlflow", "mlflow", "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1"),
+    (
+        "statefulset",
+        "postgres",
+        "postgres",
+        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/postgres/pg_hba.conf"
+        " -c ssl=on -c ssl_cert_file=/etc/sovra/tls/tls.crt -c ssl_key_file=/etc/sovra/tls/tls.key"
+        " > /dev/null 2>&1",
+    ),
+)
+
+
+def argv_copy(kind: str, name: str, container: str, step: str) -> str:
+    """Run `step` under the sampler in a copy of the workload's pod template: one container, its
+    labels (so the NetworkPolicies treat it as the workload), never Ready (so no Service sends it
+    traffic), its claim volumes as empty directories; returns the sampler's counts."""
+    obj = json.loads(kube("get", kind, name, "-o", "json").stdout or "{}")
+    tmpl = obj["spec"]["template"]
+    spec = tmpl["spec"]
+    c = next(x for x in spec["containers"] if x["name"] == container)
+    c["command"] = ["sh", "-c", ARGV_SAMPLER.replace("STEP", step)]
+    c.pop("args", None)
+    c.pop("livenessProbe", None)
+    c["readinessProbe"] = {"exec": {"command": ["false"]}, "periodSeconds": 60}
+    c.pop("ports", None)
+    spec["containers"] = [c]
+    spec["restartPolicy"] = "Never"
+    names = {v["name"] for v in spec.get("volumes") or []}
+    for claim in obj["spec"].get("volumeClaimTemplates") or []:
+        if claim["metadata"]["name"] not in names:
+            spec.setdefault("volumes", []).append(
+                {"name": claim["metadata"]["name"], "emptyDir": {}}
+            )
+    pod = f"argv-{name}"
+    # The workload's own labels (the NetworkPolicies select on them), never a controller's: a Job's
+    # controller-uid and job-name labels are dropped so no controller adopts the copy.
+    controller = {
+        "controller-uid",
+        "batch.kubernetes.io/controller-uid",
+        "job-name",
+        "batch.kubernetes.io/job-name",
+    }
+    labels = {
+        **{k: v for k, v in tmpl["metadata"]["labels"].items() if k not in controller},
+        "sovra.dev/probe": "argv",
+    }
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod, "labels": labels},
+        "spec": spec,
+    }
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=true", timeout=120)
+    kube("apply", "-f", "-", inp=json.dumps(manifest))
+    phase = ""
+    deadline = time.monotonic() + 400
+    while time.monotonic() < deadline:
+        phase = kube("get", "pod", pod, "-o", "jsonpath={.status.phase}").stdout.strip()
+        if phase in ("Succeeded", "Failed"):
+            break
+        time.sleep(3)
+    logs = kube("logs", pod, "-c", container)
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=false")
+    return (logs.stdout + logs.stderr).strip()[-400:] + f" phase={phase}"
+
+
+def argv_live() -> None:
+    """L17 (FTF-R008-P2a2b-F1): during each changed start step (the stand-in PostgreSQL's role init,
+    the Temporal schema tool, OpenSearch's password hashing, Argilla's owner creation, MLflow's
+    URL encoding) no process's command line holds a mounted secret's value; a step that does put
+    one there is caught."""
+    control = argv_copy(
+        "job",
+        "temporal-schema",
+        "schema",
+        'sh -c "sleep 3; true" "$(cat /run/secrets/sovra_db_temporal)"',
+    )
+    live_check(
+        "L17",
+        "the command-line sampler catches a secret placed on a command line (control)",
+        re.search(r"argv_samples=[1-9]\d* argv_hits=[1-9]", control),
+        control,
+    )
+    for kind, name, container, step in ARGV_STEPS:
+        out = argv_copy(kind, name, container, step)
+        live_check(
+            "L17",
+            f"{name}: no command line during its start holds a mounted secret's value",
+            re.search(r"argv_samples=[1-9]\d* argv_hits=0 phase=Succeeded", out),
+            out,
+        )
 
 
 def secret_probe_as_api(name: str, image: str, command: list[str], mounts: dict[str, str]) -> str:
@@ -3706,6 +3939,7 @@ def run_live() -> int:
         mlflow_live(creds)
         argilla_live(creds)
         temporal_live()
+        argv_live()
         root = openbao_live()
         temporal_auth_live(root)
         opensearch_rotation(tag, extra, creds)

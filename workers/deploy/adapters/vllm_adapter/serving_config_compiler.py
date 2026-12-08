@@ -234,6 +234,8 @@ class CompiledServingInputs:
     expected_namespace: Mapping[str, Any]
     expected_engine: Mapping[str, Any]
     serving_config_sha256: str
+    # Section 36 bounds the engine cannot enforce itself, held by the controller's bounded front
+    front_limits: Mapping[str, int]
 
 
 @dataclass(frozen=True)
@@ -269,6 +271,8 @@ _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _LORA_RANKS: Final = frozenset({8, 16, 32, 64, 128, 256})
 _UNSAFE_WEIGHT_SUFFIXES: Final = (".bin", ".pt", ".pth", ".pkl", ".pickle", ".ckpt")
 
+# Section 36 bounds held by the controller's front, never passed to the engine.
+FRONT_LIMIT_KEYS: Final = ("max_request_bytes", "max_output_tokens", "max_response_s")
 _IDENTITY_KEYS: Final = ("organization_id", "project_id", "deployment_id", "model_version_id")
 _REQUIRED_KEYS: Final = frozenset(
     {
@@ -278,14 +282,22 @@ _REQUIRED_KEYS: Final = frozenset(
         "port",
         "max_model_len",
         "max_num_seqs",
+        "max_num_queued_reqs",
         "gpu_memory_utilization",
         "dtype",
         "tensor_parallel_size",
         "seed",
+        *FRONT_LIMIT_KEYS,
     }
 )
 _OPTIONAL_KEYS: Final = frozenset(
-    {"max_num_batched_tokens", "enforce_eager", "adapters", "max_lora_rank"}
+    {
+        "max_num_batched_tokens",
+        "max_num_queued_tokens",
+        "enforce_eager",
+        "adapters",
+        "max_lora_rank",
+    }
 )
 ALLOWED_KEYS: Final = _REQUIRED_KEYS | _OPTIONAL_KEYS
 
@@ -307,6 +319,12 @@ _VALUE_CHECKS: Final = MappingProxyType(
         "served_model_name": lambda v: type(v) is str and _NAME.fullmatch(v) is not None,
         "max_model_len": lambda v: _is_int(v, 16, 131072),
         "max_num_seqs": lambda v: _is_int(v, 1, 256),
+        # Section 36 waiting-queue bound: the pinned engine answers 503 past it
+        "max_num_queued_reqs": lambda v: _is_int(v, 1, 4096),
+        "max_num_queued_tokens": lambda v: _is_int(v, 16, 1048576),
+        "max_request_bytes": lambda v: _is_int(v, 1024, 16 << 20),
+        "max_output_tokens": lambda v: _is_int(v, 1, 131072),
+        "max_response_s": lambda v: _is_int(v, 1, 3600),
         "max_num_batched_tokens": lambda v: _is_int(v, 16, 262144),
         "gpu_memory_utilization": _is_utilization,
         "dtype": lambda v: v in ("auto", "bfloat16", "float16"),
@@ -415,6 +433,12 @@ def _check_values(request: Mapping[str, Any]) -> None:
         raise _fail("serving_value_invalid", "adapter_names_not_unique")
     if ("max_lora_rank" in request) != bool(adapters):
         raise _fail("serving_value_invalid", "max_lora_rank_iff_adapters")
+    if request["max_num_queued_reqs"] < request["max_num_seqs"]:
+        # in-flight cap below concurrency would refuse work the engine could run
+        raise _fail("serving_value_invalid", "queue_bound_below_concurrency")
+    if request["max_output_tokens"] >= request["max_model_len"]:
+        # the output cap must leave room for a prompt inside the context
+        raise _fail("serving_value_invalid", "output_cap_not_below_context")
 
 
 # -- artifacts -----------------------------------------------------------------------------------
@@ -535,6 +559,8 @@ _ARG_CHECKS: Final = MappingProxyType(
         "--max-model-len": str.isdigit,
         "--max-num-seqs": str.isdigit,
         "--max-num-batched-tokens": str.isdigit,
+        "--max-num-queued-reqs": str.isdigit,
+        "--max-num-queued-tokens": str.isdigit,
         "--gpu-memory-utilization": lambda v: re.fullmatch(r"0\.[0-9]+", v) is not None,
         "--dtype": lambda v: v in ("auto", "bfloat16", "float16"),
         "--tensor-parallel-size": lambda v: v in ("1", "2", "4", "8"),
@@ -556,6 +582,7 @@ _REQUIRED_OPTIONS: Final = frozenset(
         "--load-format",
         "--max-model-len",
         "--max-num-seqs",
+        "--max-num-queued-reqs",
         "--gpu-memory-utilization",
         "--dtype",
         "--tensor-parallel-size",
@@ -678,6 +705,7 @@ def compile_serving_inputs(
         "--load-format", "safetensors",
         "--max-model-len", str(config["max_model_len"]),
         "--max-num-seqs", str(config["max_num_seqs"]),
+        "--max-num-queued-reqs", str(config["max_num_queued_reqs"]),
         "--gpu-memory-utilization", repr(config["gpu_memory_utilization"]),
         "--dtype", config["dtype"],
         "--tensor-parallel-size", str(config["tensor_parallel_size"]),
@@ -696,6 +724,8 @@ def compile_serving_inputs(
         "load_format": "safetensors",
         "max_model_len": config["max_model_len"],
         "max_num_seqs": config["max_num_seqs"],
+        "max_num_queued_reqs": config["max_num_queued_reqs"],
+        "max_num_queued_tokens": config.get("max_num_queued_tokens"),
         "gpu_memory_utilization": config["gpu_memory_utilization"],
         "dtype": config["dtype"],
         "tensor_parallel_size": config["tensor_parallel_size"],
@@ -728,6 +758,8 @@ def compile_serving_inputs(
     if "max_num_batched_tokens" in config:
         argv += ["--max-num-batched-tokens", str(config["max_num_batched_tokens"])]
         namespace["max_num_batched_tokens"] = config["max_num_batched_tokens"]
+    if "max_num_queued_tokens" in config:
+        argv += ["--max-num-queued-tokens", str(config["max_num_queued_tokens"])]
     if resolved_adapters:
         count = str(len(resolved_adapters))
         argv += ["--enable-lora", "--max-lora-rank", str(config["max_lora_rank"])]
@@ -747,6 +779,8 @@ def compile_serving_inputs(
             "enable_prefix_caching",
             "max_model_len",
             "max_num_seqs",
+            "max_num_queued_reqs",
+            "max_num_queued_tokens",
             "gpu_memory_utilization",
             "dtype",
             "tensor_parallel_size",
@@ -763,6 +797,7 @@ def compile_serving_inputs(
     compiled_argv = tuple(argv)
     check_vllm_arguments(compiled_argv, declaration)
     adapter_digests = {name: digest for name, _d, digest in resolved_adapters}
+    front_limits = {key: config[key] for key in FRONT_LIMIT_KEYS}
     identity = {
         "argv": list(compiled_argv),
         "environment": dict(ENGINE_ENVIRONMENT),
@@ -771,6 +806,7 @@ def compile_serving_inputs(
         "adapter_digests": adapter_digests,
         "vllm_version": VLLM_PINNED_VERSION,
         "deployment_id": config["deployment_id"],
+        "front_limits": front_limits,
     }
     return CompiledServingInputs(
         argv=compiled_argv,
@@ -782,6 +818,7 @@ def compile_serving_inputs(
         expected_namespace=MappingProxyType(namespace),
         expected_engine=MappingProxyType(engine),
         serving_config_sha256=_sha256(_canonical(identity)),
+        front_limits=MappingProxyType(front_limits),
     )
 
 

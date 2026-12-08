@@ -51,9 +51,13 @@ if [ "${1:-}" = admin ]; then
 	# The image's defaults for the types this chart does not set (action groups, tenants, nodes
 	# DN, allow list, audit); every user, role and mapping below replaces the image's demo ones.
 	cp "$C"/opensearch-security/*.yml "$S/"
-	hash() { /usr/share/opensearch/plugins/opensearch-security/tools/hash.sh -p "$1" 2>/dev/null | tail -n 1; }
-	admin_hash=$(hash "$(secret sovra_opensearch_admin)")
-	argilla_hash=$(hash "$(secret sovra_opensearch_argilla)")
+	# The password reaches hash.sh in its environment (-env), never on its command line.
+	hash() { SOVRA_HASH_INPUT="$1" /usr/share/opensearch/plugins/opensearch-security/tools/hash.sh -env SOVRA_HASH_INPUT 2>/dev/null | tail -n 1; }
+	admin_pw=$(secret sovra_opensearch_admin)
+	argilla_pw=$(secret sovra_opensearch_argilla)
+	admin_hash=$(hash "$admin_pw")
+	argilla_hash=$(hash "$argilla_pw")
+	unset admin_pw argilla_pw
 	cat > "$S/config.yml" <<-'YML'
 	_meta: {type: config, config_version: 2}
 	config:
@@ -106,20 +110,20 @@ if [ "${1:-}" = admin ]; then
 	done
 	# securityadmin reads PKCS#8 only; the chart's keys are PKCS#1 (RSA). Wrap the key in its
 	# PKCS#8 envelope (the rsaEncryption algorithm identifier), in this container's /tmp only.
-	python3 - /etc/sovra/opensearch-admin/tls.key "$S/admin.key" <<'PY'
-import base64, sys
+	SOVRA_KEY_IN=/etc/sovra/opensearch-admin/tls.key SOVRA_KEY_OUT="$S/admin.key" python3 - <<'PY'
+import base64, os, sys
 def der(tag, body):
     n = len(body)
     size = bytes([n]) if n < 128 else bytes([0x80 | len(n.to_bytes((n.bit_length() + 7) // 8, "big"))]) + n.to_bytes((n.bit_length() + 7) // 8, "big")
     return bytes([tag]) + size + body
-text = open(sys.argv[1]).read()
+text = open(os.environ["SOVRA_KEY_IN"]).read()
 if "BEGIN RSA PRIVATE KEY" not in text:
     sys.exit("the admin key is not an RSA (PKCS#1) key")
 pkcs1 = base64.b64decode("".join(l for l in text.splitlines() if l and not l.startswith("-----")))
 algorithm = der(0x30, bytes.fromhex("06092a864886f70d0101010500"))
 pkcs8 = der(0x30, bytes.fromhex("020100") + algorithm + der(0x04, pkcs1))
 b64 = base64.b64encode(pkcs8).decode()
-open(sys.argv[2], "w").write("-----BEGIN PRIVATE KEY-----\n" + "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)) + "\n-----END PRIVATE KEY-----\n")
+open(os.environ["SOVRA_KEY_OUT"], "w").write("-----BEGIN PRIVATE KEY-----\n" + "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)) + "\n-----END PRIVATE KEY-----\n")
 PY
 	/usr/share/opensearch/plugins/opensearch-security/tools/securityadmin.sh -cd "$S" -icl \
 		-h opensearch -p 9200 -cacert "$CA" \

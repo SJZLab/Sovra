@@ -13996,6 +13996,10 @@ FTF-1808:
     the exit codes and the GPU-check states; the proof checks every prose flag against its command's
     real parser, the sweeper words and GPU-check states against the real code, forbids unbacked
     real-hardware or cloud claims and "immediately", and shows each certifier fault RED.
+    FTF-1808-F2 (PROVISIONAL, certifier return): the page's "nothing is proven on real hardware"
+    sentence is pinned and a gpu-owed.md citation excuses only a negated or owed claim; the
+    local-cleanup row and sentences say what the CLI really shows (`termination_blocked`, never the
+    provider's reason; driven); every backticked symbol in the prose resolves in the code.
   proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1808.py
@@ -15041,8 +15045,8 @@ FTF-R003:
     slice P2 (supervisor, component lock, run_training_job wiring); P3 is the real CPU training proof;
     QLoRA and GPU clauses are BLOCKED_EXTERNAL. The parent entry stays as it is until P2 wires it.
   proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  proving_symbol: run_compiled_job
+  proving_test: tests/tasks/test_ftf_r003_p4.py
 FTF-R004:
   certification_state: PROVISIONAL
   criticality: MUST

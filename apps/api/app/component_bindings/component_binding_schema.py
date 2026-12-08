@@ -103,9 +103,12 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
+from types import MappingProxyType
 
 from packages.component_contracts.job_identity import ALLOWED_COMPONENT_KEYS
+from packages.security import privacy_boundary as pb
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError, validate_url_shape
 from sqlalchemy import (
     CheckConstraint,
@@ -197,6 +200,47 @@ _HOST_PORT_PATTERN = re.compile(r"^[A-Za-z0-9.-]+:[0-9]{1,5}$")
 
 class ComponentBindingValidationError(ValueError):
     """A field value violates this domain schema's own shape/invariant."""
+
+
+# FTF-H027-P4c-B2: the boundary surface each component kind's health check and endpoint belong to.
+COMPONENT_HEALTH_SURFACES: Mapping[str, str] = MappingProxyType(
+    {"mlflow": "registry", "argilla": "review", "litellm": "gateway", "temporal": "history"}
+)
+
+
+class ComponentEndpointNotDeclaredError(ComponentBindingValidationError):
+    """FTF-H027-P4c-B3: a plain-http `approved_endpoint` that the API process's enforced private
+    boundary does not declare on the component kind's own surface (or a configured boundary that
+    does not load). Content-free: it names no host."""
+
+    code = "approved_endpoint_http_not_declared"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "an http endpoint must be declared on the component's surface of the enforced "
+            "private boundary"
+        )
+
+
+def _declared_http(value: str, component_key: object) -> bool:
+    """Write-time half of the Control-plane ruling (2026-12-03, a'): plain http is admitted only
+    when the API process's loaded, ENFORCED boundary declares this exact scheme, host and port on
+    the component kind's own surface. No boundary configured: returns, and the https-only shape
+    rule refuses it exactly as before (False). A boundary that does not load refuses (fail
+    closed). True only for a declared, well-shaped http endpoint."""
+    try:
+        boundary = pb.runtime_private_boundary()
+    except pb.PrivacyBoundaryError:
+        raise ComponentEndpointNotDeclaredError() from None
+    if boundary is None:
+        return False
+    surface = (
+        COMPONENT_HEALTH_SURFACES.get(component_key) if isinstance(component_key, str) else None
+    )
+    if surface is None or pb.classify_destination(boundary, surface, value).endpoint is None:
+        raise ComponentEndpointNotDeclaredError()
+    # Classification already matched the exact scheme, host and port with no userinfo.
+    return True
 
 
 def component_binding_endpoint_policy() -> ConnectionPolicy:
@@ -299,7 +343,7 @@ def validate_compatibility_lock_reference(value: object) -> str:
     return value
 
 
-def validate_approved_endpoint_or_none(value: object) -> str | None:
+def validate_approved_endpoint_or_none(value: object, component_key: object = None) -> str | None:
     """Shape-only (Section 65.4's storage-time half). Accepts either a
     real `https://` URL (validated via the shared `url_policy` shape
     check -- the same primitive `outbound_guard.py` itself validates
@@ -316,6 +360,10 @@ def validate_approved_endpoint_or_none(value: object) -> str | None:
         raise ComponentBindingValidationError(
             f"approved_endpoint must be at most {APPROVED_ENDPOINT_MAX_LENGTH} characters"
         )
+    if value.startswith("http://") and _declared_http(value, component_key):
+        # FTF-H027-P4c-B3: admitted only when an enforced boundary declares it on the kind's
+        # surface; with no boundary the https-only rule below refuses it, unchanged.
+        return value
     if is_http_endpoint(value):
         try:
             validate_url_shape(value, _ENDPOINT_URL_POLICY)
@@ -446,7 +494,7 @@ class ComponentBinding(Base):
             kwargs["project_scope"] = validate_project_scope_or_none(kwargs["project_scope"])
         if "approved_endpoint" in kwargs:
             kwargs["approved_endpoint"] = validate_approved_endpoint_or_none(
-                kwargs["approved_endpoint"]
+                kwargs["approved_endpoint"], kwargs.get("component_key")
             )
         if "secret_reference" in kwargs:
             kwargs["secret_reference"] = validate_secret_reference_or_none(

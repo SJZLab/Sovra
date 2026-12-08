@@ -205,6 +205,10 @@ Texts = dict[str, str]
 
 def read_sources() -> Texts:
     texts = {k: p.read_text(encoding="utf-8") for k, p in SOURCES.items()}
+    # FTF-R008-P2a2b-F1: every start script of the placement (the chart's own are R13's).
+    for path in sorted(INTERNAL.rglob("*.sh")):
+        if "helm" not in path.relative_to(INTERNAL).parts:
+            texts[f"script:{path.relative_to(INTERNAL)}"] = path.read_text(encoding="utf-8")
     for path in DOCKERFILES:
         texts[f"dockerfile:{path.parent.name}"] = path.read_text(encoding="utf-8")
     return texts
@@ -262,6 +266,17 @@ def check_static(t: Texts) -> list[str]:
     def check(tag: str, ok: object, detail: str) -> None:
         if not ok:
             errors.append(f"{tag}: {detail}")
+
+    # S18 (FTF-R008-P2a2b-F1): no start script passes a secret on a command line
+    # (tests/integration/script_argv.py: a secret is read only as an assignment's whole value, and
+    # no --pw, --password, --api-key, hash.sh -p, -v pw= or sys.argv).
+    from script_argv import argv_secret_findings
+
+    scripts = [k for k in t if k.startswith("script:")]
+    check("S18", len(scripts) >= 10, f"only {len(scripts)} start scripts read")
+    for key in scripts:
+        for finding in argv_secret_findings(key, t[key]):
+            check("S18", False, finding)
 
     try:
         compose = yaml.safe_load(t["compose"])
@@ -974,6 +989,56 @@ def _re(key: str, pattern: str, new: str) -> Callable[[Texts], Texts]:
 EXTRA_SERVICE = "\n  sidecar:\n    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    networks: [data]\n"
 
 FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
+    (
+        "Redis's health check given its password as an argument",
+        _sub(
+            "script:redis/start.sh",
+            "REDISCLI_AUTH=$pw redis-cli",
+            'redis-cli -a "$(cat /run/secrets/sovra_redis_argilla)"',
+        ),
+        "S18",
+    ),
+    (
+        "the Temporal schema tool given its password on its command line",
+        _sub(
+            "script:temporal/schema.sh",
+            "-u temporal --db $db",
+            "-u temporal --pw $SQL_PASSWORD --db $db",
+        ),
+        "S18",
+    ),
+    (
+        "OpenSearch hashing a password given on hash.sh's command line",
+        _sub("script:opensearch/start.sh", "hash.sh -env SOVRA_HASH_INPUT", 'hash.sh -p "$1"'),
+        "S18",
+    ),
+    (
+        "Argilla's owner created with its password and API key as arguments",
+        _sub(
+            "script:argilla/start.sh",
+            "if ! python - > /dev/null 2>&1 <<'PY'",
+            'if ! python -m argilla_server database users create --password "$(secret sovra_argilla_owner_password)" --api-key "$k" > /dev/null; then :; fi\n\tif ! python - > /dev/null 2>&1 <<\'PY\'',
+        ),
+        "S18",
+    ),
+    (
+        "MLflow URL-encoding its database password from a command line",
+        _sub(
+            "script:mlflow/entrypoint.sh",
+            'print(urllib.parse.quote(os.environ["SOVRA_Q_VALUE"], safe=""))\'; }',
+            'print(urllib.parse.quote(sys.argv[1], safe=""))\' "$1"; }',
+        ),
+        "S18",
+    ),
+    (
+        "PostgreSQL's init giving a role's password to psql as an argument",
+        _sub(
+            "script:postgres/init-databases.sh",
+            '-v role="$1" -v limit="$3"',
+            '-v role="$1" -v pw="$SOVRA_ROLE_PASSWORD" -v limit="$3"',
+        ),
+        "S18",
+    ),
     (
         "inventory loses a required field",
         _sub("inventory", "    license: BSD-3-Clause\n", ""),
@@ -3201,6 +3266,91 @@ EOF""",
 
     # PB1-PB5 (FTF-H027-P3b) the placement runs with its private boundary enforced.
     boundary_live_checks(env)
+    # PB6-PB8 (FTF-H027-P4c-B3) component health for stored bindings; it stops MLflow and
+    # Argilla, so it runs last.
+    health_live_checks(env)
+
+    # P13 (FTF-R008-P2a2b-F1) no start step passes a secret on a command line.
+    argv_live_checks(env)
+
+
+# A sampler in the same container as the start step: every process's command line, read over and
+# over until the step ends, is compared with every mounted secret's value (fixed strings, from a
+# file, never from a command line). Prints counts only, never a value.
+ARGV_SAMPLER = r"""
+for f in /run/secrets/*; do cat "$f"; echo; done | grep -v '^$' > /tmp/.sovra-sv
+rm -f /tmp/.sovra-done
+(
+  n=0
+  while [ ! -e /tmp/.sovra-done ]; do
+    for p in /proc/[0-9]*; do { tr '\000' '\n' < "$p/cmdline"; } 2>/dev/null; echo; done
+    n=$((n + 1)); echo "$n" > /tmp/.sovra-n
+  done | grep -cFf /tmp/.sovra-sv > /tmp/.sovra-hits
+) &
+sampler=$!
+sleep 1
+STEP
+touch /tmp/.sovra-done; wait $sampler
+echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
+rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
+"""
+
+# (service, the step it runs, run options): each the shipped service through `docker compose run`
+# with its own image, secrets and mounts; a long-running process is stopped after its secret-using
+# start-up steps.
+ARGV_STEPS = (
+    ("temporal-schema", "sh /etc/sovra/schema.sh > /dev/null 2>&1", ()),
+    ("opensearch", "timeout 40 sh /etc/sovra/start.sh > /dev/null 2>&1", ()),
+    ("argilla-server", "timeout 90 bash /etc/sovra/start.sh server > /dev/null 2>&1", ()),
+    ("mlflow", "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1", ()),
+    (
+        "postgres",
+        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf > /dev/null 2>&1",
+        ("-e", "PGDATA=/tmp/sovra-argv-pgdata"),
+    ),
+)
+
+
+def argv_sample(env: dict[str, str], service: str, step: str, opts: tuple[str, ...]) -> str:
+    script = ARGV_SAMPLER.replace("STEP", step + " || true")
+    out = compose(
+        env,
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        *opts,
+        "--entrypoint",
+        "sh",
+        service,
+        "-c",
+        script,
+        timeout=600,
+    )
+    return (out.stdout + out.stderr).strip()[-400:]
+
+
+def argv_live_checks(env: dict[str, str]) -> None:
+    """P13: during each changed start step (PostgreSQL's role init, the Temporal schema tool,
+    OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding) no process's
+    command line holds a mounted secret's value; a step that does put one there is caught."""
+    control = argv_sample(
+        env, "temporal-schema", 'sh -c "sleep 3; true" "$(cat /run/secrets/sovra_db_temporal)"', ()
+    )
+    live_check(
+        "P13",
+        "the command-line sampler catches a secret placed on a command line (control)",
+        re.search(r"argv_samples=[1-9]\d* argv_hits=[1-9]", control),
+        control,
+    )
+    for service, step, opts in ARGV_STEPS:
+        out = argv_sample(env, service, step, opts)
+        live_check(
+            "P13",
+            f"{service}: no command line during its start holds a mounted secret's value",
+            re.search(r"argv_samples=[1-9]\d* argv_hits=0(?!\d)", out),
+            out,
+        )
 
 
 def bucket_wait_probes(env: dict[str, str], secrets_env: dict[str, str]) -> None:
@@ -3417,6 +3567,81 @@ print(json.dumps(out))
 """
 
 
+# FTF-H027-P4c-B3: the product's own component health, for STORED bindings, in the API container.
+# argv[1]: "seed" creates an organization and an MLflow and an Argilla binding through the product's
+# create path (the write path admits their plain-http endpoints only because the loaded boundary
+# declares them on the kind's surface) and validates both; "removed" first points the process at
+# a copy of the mounted manifest without those two surface entries, then validates the same stored
+# bindings and tries one more create; "stopped" validates them with the components stopped.
+_API_HEALTH_PROBE = r"""
+import json, os, sys, tempfile, uuid
+phase = sys.argv[1]
+if phase == "removed":
+    doc = json.load(open(os.environ["SOVRA_PRIVATE_BOUNDARY"]))
+    doc["surfaces"]["registry"] = []
+    doc["surfaces"]["review"] = []
+    path = os.path.join(tempfile.mkdtemp(), "boundary.json")
+    with open(path, "w") as f:
+        json.dump(doc, f)
+    os.environ["SOVRA_PRIVATE_BOUNDARY"] = path
+import packages.security.privacy_boundary as pb
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from app.auth.organization_workspace_schema import Organization, set_tenant_context
+from app.component_bindings import component_binding_crud as crud
+from app.component_bindings.component_binding_schema import ComponentBindingValidationError
+from app.db.tenant_context import TenantContext
+env = dict(x.split("=", 1) for x in open("/proc/1/environ").read().split("\0") if "=" in x)
+engine = create_engine(env["SOVRA_DATABASE_URL"], connect_args={"password": env["PGPASSWORD"]})
+actor = crud.ActorInfo(actor_type="system", actor_id="placement-b3", request_id="placement-b3")
+ENDPOINTS = {"mlflow": "http://mlflow:5000/health", "argilla": "http://argilla-server:6900/api/v1/version"}
+out = {}
+with Session(engine) as s:
+    if phase == "seed":
+        org = uuid.uuid4()
+        set_tenant_context(s, org)
+        s.add(Organization(id=org, name="Placement B3", slug="placement-b3-" + org.hex[:8]))
+        s.flush()
+        ids = {}
+        for key, url in ENDPOINTS.items():
+            b = crud.create_component_binding(
+                s, TenantContext(organization_id=org), component_key=key,
+                deployment_mode="internal_service", approved_endpoint=url, actor=actor,
+            )
+            ids[key] = str(b.id)
+        s.commit()
+        out["org"], out["ids"] = str(org), ids
+    else:
+        org = uuid.UUID(sys.argv[2])
+        ids = json.loads(sys.argv[3])
+    for key, bid in ids.items():
+        set_tenant_context(s, org)
+        before = len(pb.refusal_events())
+        try:
+            b = crud.validate_component_binding(
+                s, TenantContext(organization_id=org), uuid.UUID(bid), actor=actor
+            )
+            result = [b.health_result, b.health_detail]
+            s.commit()
+        except crud.ComponentBindingNotPermittedError as exc:
+            s.rollback()
+            result = ["refused", type(exc).__name__]
+        out[key] = {"result": result, "events": [list(e) for e in pb.refusal_events()[before:]]}
+    if phase == "removed":
+        set_tenant_context(s, org)
+        try:
+            crud.create_component_binding(
+                s, TenantContext(organization_id=org), component_key="mlflow",
+                deployment_mode="internal_service", approved_endpoint=ENDPOINTS["mlflow"], actor=actor,
+            )
+            out["create"] = "created"
+        except ComponentBindingValidationError as exc:
+            out["create"] = getattr(exc, "code", type(exc).__name__)
+        s.rollback()
+print(json.dumps(out))
+"""
+
+
 def boundary_live_checks(env: dict[str, str]) -> None:
     """FTF-H027-P3b: the placement runs with its private boundary enforced."""
     # PB1 the API process runs with the mounted manifest, and the boundary is loaded.
@@ -3513,6 +3738,67 @@ def boundary_live_checks(env: dict[str, str]) -> None:
                 code not in (None, 0) and reason in text,
                 (code, text[-800:]),
             )
+
+
+def health_live_checks(env: dict[str, str]) -> None:
+    """FTF-H027-P4c-B3: the product's own health function for stored MLflow and Argilla bindings,
+    in the API container with the operator manifest."""
+
+    def run_probe(*args: str) -> dict[str, Any]:
+        res = compose(env, "exec", "-T", "factory-api", "python", "-c", _API_HEALTH_PROBE, *args)
+        try:
+            got: dict[str, Any] = json.loads(res.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            got = {"_raw": (res.returncode, res.stdout[-600:], res.stderr[-1200:])}
+        return got
+
+    seed = run_probe("seed")
+    # PB6 declared: both stored bindings are created over plain http (declared on their own
+    # surfaces) and are healthy through the boundary, with no refusal event.
+    for key in ("mlflow", "argilla"):
+        entry = seed.get(key) or {}
+        live_check(
+            "PB6",
+            f"factory-api: the stored {key} binding (declared http) is healthy, no refusal event",
+            entry.get("result") == ["healthy", "http_200"] and entry.get("events") == [],
+            seed,
+        )
+    org, ids = seed.get("org"), seed.get("ids")
+    if not (isinstance(org, str) and isinstance(ids, dict)):
+        live_check("PB6", "factory-api: the stored bindings were created", False, seed)
+        return
+    # PB7 the committed manifest's surface entry removed: the boundary refusal, one event on the
+    # kind's surface; a new create over plain http is refused at write time.
+    removed = run_probe("removed", org, json.dumps(ids))
+    for key, surface in (("mlflow", "registry"), ("argilla", "review")):
+        entry = removed.get(key) or {}
+        live_check(
+            "PB7",
+            f"factory-api: {key} with its {surface} entry removed is the boundary refusal, one event",
+            entry.get("result") == ["refused", "ComponentBindingNotPermittedError"]
+            and [e[0] for e in entry.get("events") or []] == [surface],
+            removed,
+        )
+    live_check(
+        "PB7",
+        "factory-api: a new plain-http MLflow binding is refused at write time when undeclared",
+        removed.get("create") == "approved_endpoint_http_not_declared",
+        removed,
+    )
+    # PB8 declared but stopped: unhealthy, connection failed, no refusal event (Law 17).
+    stop = compose(env, "stop", "mlflow", "argilla-server", timeout=300)
+    stopped = run_probe("stopped", org, json.dumps(ids))
+    for key in ("mlflow", "argilla"):
+        entry = stopped.get(key) or {}
+        live_check(
+            "PB8",
+            f"factory-api: the stored {key} binding with the component stopped is unhealthy "
+            "(connection failed), no refusal event",
+            stop.returncode == 0
+            and entry.get("result") == ["unhealthy", "connection_failed"]
+            and entry.get("events") == [],
+            (stop.returncode, stopped),
+        )
 
 
 def run_live() -> int:

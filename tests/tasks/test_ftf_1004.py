@@ -152,6 +152,9 @@ class Fixture:
             "port": 8100, "max_model_len": 4096, "max_num_seqs": 16,
             "gpu_memory_utilization": 0.85, "dtype": "bfloat16", "tensor_parallel_size": 1,
             "seed": 7, "adapters": ["tone", "billing"], "max_lora_rank": 16,
+            # FTF-1003-P3's required serving bounds (the engine's waiting queue and the front)
+            "max_num_queued_reqs": 32, "max_request_bytes": 65536, "max_output_tokens": 256,
+            "max_response_s": 120,
         }  # fmt: skip
         doc.update(over)
         return doc
