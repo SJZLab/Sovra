@@ -146,6 +146,9 @@ def test_origin() -> None:
         None,
         7,
         "https://" + "a" * 2050,
+        # one origin only: the allowed-origin setting takes a single origin, so a list is none
+        "https://ui.corp.internal,https://b.corp.internal",
+        "https://ui.corp.internal https://b.corp.internal",
     ):
         check(cid, f"{bad!r} is not a bare origin ({u(bad)!r})", u(bad) is None)
 
@@ -158,6 +161,10 @@ def test_origin() -> None:
         ("another scheme", "http://ui.corp.internal", declared),
         ("another host", "https://other.corp.internal", declared),
         ("a mixed-case spelling", "https://UI.corp.internal", declared),
+        ("a trailing dot", "https://ui.corp.internal.", declared),
+        ("userinfo", "https://user@ui.corp.internal", declared),
+        ("a wildcard origin", "https://*.corp.internal", declared),
+        ("a subdomain of the declared host", "https://a.ui.corp.internal", declared),
         ("a path", "https://ui.corp.internal/app", declared),
         ("none configured", None, declared),
         ("nothing declared", "https://ui.corp.internal", _boundary()),
@@ -166,6 +173,19 @@ def test_origin() -> None:
     for label, origin_or_none, boundary in cases:
         out = _outcome(partial(bo.require_browser_origin_in_boundary, origin_or_none, boundary))
         check(cid, f"{label}: refused, typed and content-free ({out!r})", _refused(out))
+    # no wildcard: a `*` host on the manifest is refused by the loader, or matches nothing
+    wild = _outcome(lambda: _boundary(browser=[_origin("https", "*.corp.internal", 443)]))
+    if isinstance(wild, pb.PrivateBoundary):
+        out = _outcome(
+            partial(bo.require_browser_origin_in_boundary, "https://ui.corp.internal", wild)
+        )
+        check(cid, f"a wildcard entry admits no origin under it ({out!r})", _refused(out))
+    else:
+        check(
+            cid,
+            f"a wildcard entry is refused by the loader ({wild!r})",
+            isinstance(wild, Exception),
+        )
     out = _outcome(lambda: bo.require_browser_origin_in_boundary("ftp://x", None))
     check(cid, f"no boundary checks nothing ({out!r})", out is None)
     check(
@@ -604,6 +624,12 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         "    netloc = parsed.netloc.lower()\n",
     ),
     (
+        MODULE,
+        "a trailing dot dropped from the host",
+        r"    host = netloc\[: netloc\.rindex\(\":\"\)\] if port is not None else netloc\n",
+        '    host = (netloc[: netloc.rindex(":")] if port is not None else netloc).rstrip(".")\n',
+    ),
+    (
         MAIN,
         "the start check removed",
         r"    require_browser_origin_in_boundary\(settings\.allowed_origin, boundary\)\n",
@@ -630,6 +656,18 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         "network: {{ $svcnet }}}\n",
     ),
     (REPORT, "browser dropped from the probe's surfaces", r'            "browser",\n', ""),
+    (
+        COMPOSE,
+        "the compose file's default origin moved off the manifest's",
+        r":3000:3000\"\]",
+        ':3001:3000"]',
+    ),
+    (
+        P4C_B,
+        "browser left in NOT_YET_ROUTED",
+        r"NOT_YET_ROUTED = \{\n",
+        'NOT_YET_ROUTED = {\n    "browser": "browser-surface ingress is not routed",\n',
+    ),
 ]
 _SCAN_FAULTS: list[tuple[str, str, str]] = [
     (
