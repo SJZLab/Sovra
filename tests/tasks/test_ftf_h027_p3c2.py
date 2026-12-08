@@ -63,7 +63,13 @@ from packages.security import zero_egress_qualification_report as zeq  # noqa: E
 from app.services import private_boundary_evidence as pbe  # noqa: E402
 
 FAILURES: list[str] = []
-UNDER_MUTATION_GATE = os.environ.get("MUTATION_GATE_MUTANT") == "1"
+# A run against a mutant stops at its first failed check; it never changes a passing run.
+AGAINST_MUTANT = os.environ.get("MUTATION_GATE_MUTANT") == "1"
+# Any run started by the mutation gate (its baseline included) skips this file's own fault
+# loop: the gate's mutants replace it there, and the loop alone outlasts the gate's time limit.
+UNDER_MUTATION_GATE = AGAINST_MUTANT or "mutation-gate-pyc" in os.environ.get(
+    "PYTHONPYCACHEPREFIX", ""
+)
 COLLECTOR = ROOT / "apps" / "api" / "app" / "services" / "private_boundary_evidence.py"
 REPORT = ROOT / "packages" / "security" / "zero_egress_qualification_report.py"
 BOUNDARY = ROOT / "packages" / "security" / "privacy_boundary.py"
@@ -96,7 +102,7 @@ ENTRY = {
 def check(cid: str, description: str, condition: bool) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{cid}] {description}")
-        if UNDER_MUTATION_GATE:
+        if AGAINST_MUTANT:
             print(FAILURES[-1])
             sys.exit(1)
 

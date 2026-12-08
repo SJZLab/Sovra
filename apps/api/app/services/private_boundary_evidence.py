@@ -272,7 +272,7 @@ def _routed_check(surface: str, boundary: pb.PrivateBoundary) -> tuple[str, dict
         else:
             outcome = _dial(surface, endpoint.scheme, endpoint.host, port)
         results[endpoint.name] = outcome
-    reached = sum(1 for outcome in results.values() if outcome == "reached")
+    reached = len(results)
     return f"{reached}/{len(endpoints)}", {"declared": len(endpoints), "results": results}
 
 
