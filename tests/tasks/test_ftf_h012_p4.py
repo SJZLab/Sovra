@@ -1211,8 +1211,223 @@ def part_c() -> None:
     )
 
 
+# -- G: boundaries, the pin, the migration and the route (fast, by assertion) --------------------
+
+
+def part_g() -> None:
+    c = Clock()
+    exact = si.StepClock(4.0, now=c.now, sleep=c.sleep)
+    check(
+        "G",
+        "StepClock.wait: a wait of exactly the time left is not taken; just under it is",
+        exact.wait(4.0) is False and c.sleeps == [] and exact.wait(3.999) is True,
+    )
+    cased = trace_grant(time_params={"start": "Since", "end": "Until"})
+    url = rest._url(cased, None)
+    check(
+        "G",
+        f"the time parameters are sent exactly as declared, case kept ({url.split('?', 1)[1]})",
+        "Since=2026-11-01T00%3A00%3A00Z" in url
+        and "Until=2026-12-01T00%3A00%3A00Z" in url
+        and "until=" not in url
+        and "since=" not in url,
+    )
+    check(
+        "G",
+        "a one-field trace schema (the exported time field) is accepted",
+        code_of(lambda: trace_grant(fields=["at"], trace_schema={"at": "string"})) is None,
+    )
+    check(
+        "G",
+        "an empty or non-string time is not one",
+        rest._utc("") is None and rest._utc(5) is None,
+    )
+    keyed = api_grant(record_key="id", fields=None)
+    doc = pin(keyed, Paged(n=4, page=4)).to_json()
+    traced_doc: dict[str, Any] = pin(trace_grant(), Paged(n=4, page=4)).to_json()
+    for label, bad in {
+        "a record key that is not one field": {**doc, "record_key": "a.b"},
+        "a record key a number": {**doc, "record_key": 5},
+        "a record key empty": {**doc, "record_key": ""},
+        "a trace missing its range": {**traced_doc, "trace": {"time_field": "at"}},
+        "a trace with an extra key": {**traced_doc, "trace": {**traced_doc["trace"], "x": 1}},
+        "a trace that is a string": {**traced_doc, "trace": "at"},
+        "only one of the two new keys": {k: v for k, v in doc.items() if k != "trace"},
+    }.items():
+        check(
+            "G",
+            f"a stored pin with {label} (digest recomputed): snapshot_invalid",
+            code_of(lambda bad=bad: rest.rest_snapshot_from_json(bad, rest._digest(bad), "t"))
+            == "snapshot_invalid",
+        )
+    check(
+        "G",
+        "a well-formed keyed and traced pin reloads",
+        code_of(lambda: rest.rest_snapshot_from_json(doc, rest._digest(doc), "t")) is None
+        and code_of(lambda: rest.rest_snapshot_from_json(traced_doc, rest._digest(traced_doc), "t"))
+        is None,
+    )
+
+    def state(keys: int, pages: int) -> str | None:
+        position = {
+            "cursor": "c",
+            "duplicates_dropped": 0,
+            "keys": base64.b64encode(b"k" * keys).decode(),
+            "pages": base64.b64encode(b"p" * pages).decode(),
+        }
+        return code_of(lambda: rest._state(position))
+
+    full_keys = rest.MAX_KEY_DIGESTS * 2 * rest._DIGEST_BYTES
+    full_pages = rest.MAX_PAGES * rest._DIGEST_BYTES
+    check(
+        "G",
+        "a position holds at most MAX_KEY_DIGESTS keys and MAX_PAGES cursors, exactly",
+        state(full_keys, 0) is None
+        and state(full_keys + 16, 0) == "watermark_invalid"
+        and state(0, full_pages) is None
+        and state(0, full_pages + 8) == "watermark_invalid",
+    )
+
+    # Migration 0061, its statements exactly (the live proof runs them on PostgreSQL).
+    spec = importlib.util.spec_from_file_location(
+        "m0061", ROOT / "apps" / "api" / "alembic" / "versions" / "0061_ingestion_cancel.py"
+    )
+    assert spec is not None and spec.loader is not None
+    m0061: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m0061)
+    calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    class Op:
+        def __getattr__(self, name: str) -> Any:
+            return lambda *a, **k: calls.append((name, a))
+
+    saved_op = m0061.op
+    m0061.op = Op()
+    try:
+        m0061.upgrade()
+        up = list(calls)
+        calls.clear()
+        m0061.downgrade()
+        down = list(calls)
+    finally:
+        m0061.op = saved_op
+    check("G", "0061's IN list", m0061._in(("a", "b")) == "('a', 'b')")
+    up_text = " ".join(str(a) for _n, args in up for a in args)
+    down_text = " ".join(str(a) for _n, args in down for a in args)
+    check(
+        "G",
+        f"0061 upgrade: the column, the status CHECK with cancelled, the cancel CHECK, the guard "
+        f"({[n for n, _a in up]})",
+        [n for n, _a in up]
+        == [
+            "add_column",
+            "drop_constraint",
+            "create_check_constraint",
+            "create_check_constraint",
+            "execute",
+        ]
+        and "('capturing', 'blocked', 'completed', 'failed', 'cancelled')" in up_text
+        and "status <> 'completed' OR cancel_requested_at IS NULL" in up_text
+        and "IF OLD.status IN ('completed', 'failed', 'cancelled')" in up_text
+        and "'cancel_requested_at'" in up_text,
+    )
+    check(
+        "G",
+        f"0061 downgrade: refuses while cancelled rows exist (FORCE RLS lifted for the scan only), "
+        f"then restores 0050 exactly ({[n for n, _a in down]})",
+        [n for n, _a in down]
+        == [
+            "execute",
+            "execute",
+            "execute",
+            "execute",
+            "drop_constraint",
+            "drop_constraint",
+            "create_check_constraint",
+            "drop_column",
+        ]
+        and "NO FORCE ROW LEVEL SECURITY" in str(down[0][1][0])
+        and "dataset_source_ingestions_cancelled_present" in str(down[1][1][0])
+        and str(down[2][1][0]).endswith("FORCE ROW LEVEL SECURITY")
+        and "NO FORCE" not in str(down[2][1][0])
+        and "IF OLD.status IN ('completed', 'failed') THEN" in str(down[3][1][0])
+        and "a completed or failed ingestion is immutable" in str(down[3][1][0])
+        and "'cancel_requested_at'" not in str(down[3][1][0])
+        and "('capturing', 'blocked', 'completed', 'failed')" in down_text,
+    )
+
+    # The route: roles, refusals and a misconfigured storage.
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+
+    roles = {"user-admin": Role.WORKSPACE_ADMIN, "user-viewer": Role.VIEWER}
+
+    def resolver(request: Any) -> Any:
+        subject = request.headers.get("x-test-principal")
+        return AuthenticatedPrincipal(issuer="https://issuer.example", subject=subject)
+
+    def lookup(issuer: str, subject: str, organization_id: uuid.UUID) -> Any:
+        return roles.get(subject) if organization_id == h1.ORG else None
+
+    with h1_world() as w:
+        api = Paged(n=10, page=5)
+        w.source = api
+        box: dict[str, Any] = {"runtime": w.runtime(private_networks=p3.NETS, sleep=lambda s: None)}
+
+        def factory() -> Any:
+            if box["runtime"] is None:
+                raise HTTPException(status_code=503, detail="storage_not_configured")
+            return box["runtime"]
+
+        app = FastAPI()
+        app.include_router(
+            h1.routes.build_dataset_source_ingestion_router(
+                cast(Any, None),
+                principal_resolver=resolver,
+                role_lookup=lookup,
+                runtime_factory=factory,
+            )
+        )
+        client = TestClient(app)
+        cid = rest_connect(w, {**p3.CONFIG, "fields": None})
+        first, _ = w.start(cid, "k-g1", runtime=box["runtime"])
+        second, _ = w.start(cid, "k-g2", runtime=box["runtime"])
+        base = (
+            f"/api/v1/organizations/{h1.ORG}/projects/{h1.PROJECT}/dataset-sources/{cid}/ingestions"
+        )
+
+        def post(ingestion: str, who: str = "user-admin") -> tuple[int, Any]:
+            response = client.post(f"{base}/{ingestion}/cancel", headers={"x-test-principal": who})
+            return response.status_code, response.json()
+
+        viewer = post(first["id"], "user-viewer")
+        ok = post(first["id"])
+        again = post(first["id"])
+        missing = post(str(uuid.uuid4()))
+        box["runtime"] = None
+        unconfigured = post(second["id"])
+        check(
+            "G",
+            f"route: a viewer 403, the admin 200 cancelled, again 409, unknown 404 "
+            f"({viewer[0]}, {ok[0]}, {again}, {missing})",
+            viewer[0] == 403
+            and ok[0] == 200
+            and ok[1]["status"] == "cancelled"
+            and again == (409, {"detail": "ingestion_not_cancellable"})
+            and missing == (404, {"detail": "not_found"}),
+        )
+        check(
+            "G",
+            f"route: misconfigured storage never blocks a cancel ({unconfigured[0]}, "
+            f"{unconfigured[1].get('status')})",
+            unconfigured[0] == 200 and unconfigured[1]["status"] == "cancelled",
+        )
+
+
 def main() -> int:
-    for part in (part_r, part_d, part_t, part_c):
+    for part in (part_r, part_d, part_t, part_c, part_g):
         part()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")

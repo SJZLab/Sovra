@@ -93,6 +93,7 @@ __all__ = [
     "MAX_PAGE_BYTES",
     "MAX_RETRY_AFTER_S",
     "MAX_TIME_RANGE",
+    "IngestionCancelledAtPage",
     "REST_SOURCE_TYPES",
     "TRACE_SOURCE_TYPES",
     "RestSnapshot",
@@ -371,7 +372,7 @@ def _instant(moment: datetime) -> str:
 
 def _utc(value: object) -> datetime | None:
     """An RFC 3339 instant with an offset, in UTC; None when it is not one."""
-    if not isinstance(value, str) or not 1 <= len(value) <= 64:
+    if not isinstance(value, str):
         return None
     try:
         moment = datetime.fromisoformat(value)
@@ -495,6 +496,13 @@ def _retry_after(value: str | None, now: datetime) -> float:
     if seconds > MAX_RETRY_AFTER_S:
         raise SourceIngestionError("source_retry_after_excessive")
     return seconds
+
+
+class IngestionCancelledAtPage(SourceIngestionError):
+    """A cancel requested while the export ran, seen at a page boundary (FTF-H012-P4)."""
+
+    def __init__(self) -> None:
+        super().__init__("ingestion_cancelled")
 
 
 class _RateLimited(Exception):
@@ -727,20 +735,21 @@ def snapshot_rest_source(
     )
 
 
-def _json_types(value: object) -> str:
+def _conforms(value: object, kinds: frozenset[str]) -> bool:
+    """A JSON value is one of the declared JSON types (an integer is also a number)."""
     if value is None:
-        return "null"
+        return "null" in kinds
     if isinstance(value, bool):
-        return "boolean"
+        return "boolean" in kinds
     if isinstance(value, int):
-        return "integer"
+        return "integer" in kinds or "number" in kinds
     if isinstance(value, float):
-        return "number"
+        return "number" in kinds
     if isinstance(value, str):
-        return "string"
+        return "string" in kinds
     if isinstance(value, list):
-        return "array"
-    return "object"
+        return "array" in kinds
+    return "object" in kinds
 
 
 def _check_trace(grant: RestSourceGrant, record: dict[str, object]) -> None:
@@ -749,11 +758,7 @@ def _check_trace(grant: RestSourceGrant, record: dict[str, object]) -> None:
     if trace is None:
         return
     for name, kinds in trace.schema:
-        if name not in record:
-            raise SourceIngestionError("trace_schema_violation")
-        kind = _json_types(record[name])
-        # A JSON integer is also a JSON number.
-        if kind not in kinds and not (kind == "integer" and "number" in kinds):
+        if name not in record or not _conforms(record[name], kinds):
             raise SourceIngestionError("trace_schema_violation")
     moment = _utc(record[trace.time_field])
     if moment is None:
@@ -851,7 +856,7 @@ def rest_extract_chunks(
     clock_ = step or StepClock(sleep=sleep)
     for _ in range(MAX_PAGES):
         if cancelled():
-            raise SourceIngestionError("ingestion_cancelled")
+            raise IngestionCancelledAtPage()
         at = _RestPosition(cursor, dropped, keys, pages)
         page = _fetch_page(grant, cursor, transport, clock_, clock)
         if not hmac.compare_digest(page.version.encode(), snapshot.version.encode()):

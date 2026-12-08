@@ -505,6 +505,23 @@ def _run(migration_url: str, app_password: str) -> None:
         ) -> tuple[int, Any]:
             return route("POST", f"{item(connection, ingestion, **kw)}/cancel", None, principal)
 
+        def cancel_in_step(connection: str, ingestion: str) -> tuple[int, Any]:
+            """The service the cancel route calls, as sovra_app, from inside a running step (the
+            route itself is proven in L1; the one uvicorn loop is busy running the step)."""
+            view = service.cancel_ingestion(
+                factory,
+                TenantContext(organization_id=org_ids["org1"]),
+                project_id=p1_id,
+                connection_id=uuid.UUID(connection),
+                ingestion_id=uuid.UUID(ingestion),
+                include_held_out=True,
+                runtime=runtime_state["runtime"],
+                actor=UploadActor(
+                    actor_type="user", actor_id="user-org1-admin", request_id="in-step"
+                ),
+            )
+            return 200, view
+
         def run_to_end(connection: str, ingestion: str, limit: int = 30) -> list[Any]:
             views = []
             for _ in range(limit):
@@ -703,7 +720,7 @@ def _run(migration_url: str, app_password: str) -> None:
 
         def cancel_on_second_page(name: str, offset: int) -> None:
             if name == "big" and offset == 500 and not fired:
-                fired.append(cancel(big3, ing3))
+                fired.append(cancel_in_step(big3, ing3))
 
         api.on_page = cancel_on_second_page
         try:
@@ -729,7 +746,7 @@ def _run(migration_url: str, app_password: str) -> None:
 
         def finalize_then_cancel(*a: Any, **k: Any) -> Any:
             result = saved(*a, **k)
-            fired.append(cancel(race, ing4))
+            fired.append(cancel_in_step(race, ing4))
             return result
 
         service._finalize = finalize_then_cancel
@@ -863,7 +880,7 @@ def _run(migration_url: str, app_password: str) -> None:
         )
         done = run_to_end(blocked_one, ing8b)[-1]
         check(
-            f"L8 after not_before the export completes ({done.get('status')})",
+            f"L8 after not_before the export completes ({done.get('status')}, {done.get('last_error')}, {done.get('not_before')}, now {datetime.now(UTC).isoformat()})",
             done.get("status") == "completed",
         )
         hostile = connect(grant("small"))

@@ -101,6 +101,7 @@ from app.datasets.source_postgres import (
 )
 from app.datasets.source_rest import (
     REST_SOURCE_TYPES,
+    IngestionCancelledAtPage,
     RestSourceGrant,
     duplicates_dropped,
     parse_rest_source_grant,
@@ -852,11 +853,9 @@ def run_ingestion_step(
     retry_after: float | None = None
     try:
         return _advance(session_factory, context, plan, runtime, actor)
-    except store.IngestionCancelled:
+    except (store.IngestionCancelled, IngestionCancelledAtPage):
         return _end_cancelled(session_factory, context, plan, runtime, actor)
     except SourceIngestionError as exc:
-        if exc.code == "ingestion_cancelled":
-            return _end_cancelled(session_factory, context, plan, runtime, actor)
         code, transient, retry_after = exc.code, exc.transient, exc.retry_after
     except UploadStorageUnavailableError:
         code, transient = "storage_unavailable", True
