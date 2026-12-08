@@ -3,6 +3,7 @@
  * `lang`/`dir` behave identically (NN/g H4). Each component keeps its own string catalogue in a
  * sibling `strings_*.ts` file; this file owns only the mechanism.
  */
+import { rbacText } from "../ui/rbac";
 import { resolveLocale, type Locale } from "../ui";
 
 export type CatalogueEntry = { readonly en: string; readonly ar: string };
@@ -85,6 +86,11 @@ const failureWord = makeT(FAILURE_WORDS);
 
 /** A sentence that says what happened AND what to do next (NN/g H9); never blank. */
 export function failureMessage(failure: Failure, locale: Locale | string = "en"): string {
+  // FTF-UX07 (N1): an access refusal names its recovery from the shared map, never "retry".
+  if (failure.kind === "http") {
+    const access = rbacText(failure.detail, locale);
+    if (access !== null) return access;
+  }
   switch (failure.kind) {
     case "network":
       return failureWord("network", locale);
@@ -129,6 +135,11 @@ const safeWord = makeT(SAFE_WORDS);
  * the step that can actually succeed; an unknown status gets a generic one with the status number.
  */
 export function safeFailureMessage(failure: Failure, locale: Locale | string = "en"): string {
+  // FTF-UX07 (N1): an access refusal names its recovery from the shared map, never "retry".
+  if (failure.kind === "http") {
+    const access = rbacText(failure.detail, locale);
+    if (access !== null) return access;
+  }
   if (failure.kind !== "http") return failureMessage(failure, locale);
   switch (failure.status) {
     case 401:
@@ -202,6 +213,11 @@ export function selectorFailureMessage(
   locale: Locale | string = "en",
   route: SelectorRoute = "repositories",
 ): string {
+  // FTF-UX07 (N1): an access refusal names its recovery from the shared map, never "retry".
+  if (failure.kind === "http") {
+    const access = rbacText(failure.detail, locale);
+    if (access !== null) return access;
+  }
   if (failure.kind !== "http") return failureMessage(failure, locale);
   switch (failure.status) {
     case 401:

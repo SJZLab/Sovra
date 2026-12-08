@@ -32,19 +32,21 @@ umask 077
 if [ ! -s "$T/node.p12" ]; then
 	head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$T/.storepass"
 	KS=$(cat "$T/.storepass")
+	# keytool reads the store password from its environment (-storepass:env), never its arguments.
+	export KS
 	keytool -genkeypair -alias ca -keyalg RSA -keysize 3072 -dname "CN=sovra-opensearch-ca" \
-		-ext bc:c -ext KU:c=keyCertSign,cRLSign -validity 825 -keystore /tmp/ca.p12 -storetype PKCS12 -storepass "$KS"
-	keytool -exportcert -rfc -alias ca -keystore /tmp/ca.p12 -storepass "$KS" > "$T/ca.pem"
+		-ext bc:c -ext KU:c=keyCertSign,cRLSign -validity 825 -keystore /tmp/ca.p12 -storetype PKCS12 -storepass:env KS
+	keytool -exportcert -rfc -alias ca -keystore /tmp/ca.p12 -storepass:env KS > "$T/ca.pem"
 	keytool -genkeypair -alias node -keyalg RSA -keysize 3072 -dname "CN=opensearch" \
-		-validity 825 -keystore "$T/node.p12" -storetype PKCS12 -storepass "$KS"
-	keytool -certreq -alias node -keystore "$T/node.p12" -storepass "$KS" \
-		| keytool -gencert -alias ca -keystore /tmp/ca.p12 -storepass "$KS" -rfc -validity 825 \
+		-validity 825 -keystore "$T/node.p12" -storetype PKCS12 -storepass:env KS
+	keytool -certreq -alias node -keystore "$T/node.p12" -storepass:env KS \
+		| keytool -gencert -alias ca -keystore /tmp/ca.p12 -storepass:env KS -rfc -validity 825 \
 			-ext SAN=dns:opensearch,dns:localhost,ip:127.0.0.1 \
 			-ext KU=digitalSignature,keyEncipherment -ext EKU=serverAuth,clientAuth > /tmp/node.pem
-	keytool -importcert -noprompt -alias ca -file "$T/ca.pem" -keystore "$T/node.p12" -storepass "$KS"
-	keytool -importcert -noprompt -alias node -file /tmp/node.pem -keystore "$T/node.p12" -storepass "$KS"
+	keytool -importcert -noprompt -alias ca -file "$T/ca.pem" -keystore "$T/node.p12" -storepass:env KS
+	keytool -importcert -noprompt -alias node -file /tmp/node.pem -keystore "$T/node.p12" -storepass:env KS
 	keytool -importcert -noprompt -alias ca -file "$T/ca.pem" -keystore "$T/trust.p12" \
-		-storetype PKCS12 -storepass "$KS"
+		-storetype PKCS12 -storepass:env KS
 	# The CA key is needed only to sign the node certificate above; delete it now.
 	rm -f /tmp/ca.p12 /tmp/node.pem
 	chmod 644 "$T/ca.pem"
@@ -53,9 +55,13 @@ if [ ! -s "$T/node.p12" ]; then
 fi
 KS=$(cat "$T/.storepass")
 
-hash() { /usr/share/opensearch/plugins/opensearch-security/tools/hash.sh -p "$1" 2>/dev/null | tail -n 1; }
-admin_hash=$(hash "$(secret sovra_opensearch_admin)")
-argilla_hash=$(hash "$(secret sovra_opensearch_argilla)")
+# The password reaches hash.sh in its environment (-env), never on its command line.
+hash() { SOVRA_HASH_INPUT="$1" /usr/share/opensearch/plugins/opensearch-security/tools/hash.sh -env SOVRA_HASH_INPUT 2>/dev/null | tail -n 1; }
+admin_pw=$(secret sovra_opensearch_admin)
+argilla_pw=$(secret sovra_opensearch_argilla)
+admin_hash=$(hash "$admin_pw")
+argilla_hash=$(hash "$argilla_pw")
+unset admin_pw argilla_pw
 
 cat > "$C/opensearch.yml" <<YML
 cluster.name: sovra-argilla-search

@@ -40,9 +40,16 @@ Checks on the page (each one shown able to fail on a mutated copy, section F):
      the real `_gpu_check` returns; the sentences on health (an unattributed process leaves the
      service healthy), the compact-placement limit and the operator's move are pinned; a table row
      for each unhealthy reason ends in unhealthy.
-  9. Claims (FTF-1808-F1): no sentence says something is proven, tested or verified on real
-     hardware, a GPU or a cloud unless it cites docs/certifications/gpu-owed.md, and no sentence
-     promises that something happens immediately.
+  9. Claims (FTF-1808-F1, F2): a closed set. Every sentence holding a claim word (proven, tested,
+     verified, validated, qualified, certified) together with a hardware, GPU, NVIDIA, cloud or
+     provider word must be byte-equal to a sentence pinned in CLAIM_SENTENCES; citing
+     docs/certifications/gpu-owed.md excuses nothing and no negation is parsed. No sentence promises
+     that something happens immediately. LIMIT: this gate reads vocabulary, not meaning. A claim
+     worded with none of the trigger words ("it runs fine on real hardware") passes it; catching
+     such a paraphrase is a reviewer's reading, not this gate's.
+ 10. Symbols and sub-codes (FTF-1808-F2): every backticked symbol (an underscore or capitals, or a
+     dotted path) names something in the code; no local terminate reason is quoted as an answer,
+     because the CLI prints only `termination_blocked` (driven, D-T1).
 
 Driven against the real code (section D; the codes observed must be the page's own):
   - no GPU: `python -m workers.training compute-inventory` on a host whose PATH has no
@@ -88,6 +95,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
@@ -192,14 +200,18 @@ FAIL_CLOSED = (
     # FTF-1808-F1: the page claims no managed cloud, the exit codes, the never-beaten lease's
     # window, the compact placement's limit and the operator's move there, and sweeper health.
     "No cloud-provider quota exists in Release 1, because no managed-cloud provider is built.",
+    # FTF-1808-F2: what the page claims of real hardware, pinned.
+    "Nothing on this page is proven on real NVIDIA hardware or a real cloud yet: what a real GPU must"
+    " still show is listed in `docs/certifications/gpu-owed.md`.",
     "Every command on this page exits `0` when its answer is not a refusal (an available"
     " inventory, a lease, a PENDING or SETTLED cost, a CLEARED cleanup), `2` on a usage error, and"
     " `3` when its answer is BLOCKED, REFUSED or RECONCILIATION_REQUIRED.",
-    "Until then the cleanup stays RECONCILIATION_REQUIRED: wait out the window, then run"
-    " `device-lease reconcile`.",
+    "Until then the cleanup stays RECONCILIATION_REQUIRED with `termination_blocked`, which does not"
+    " say why: wait out the window, then run `device-lease reconcile`.",
     "In the shipped compact placement the sweeper has no `nvidia-smi` and no view of the host's"
-    " processes, so every local cleanup it starts is blocked (`gpu_probe_unreadable`): the lease is"
-    " held, its record stays RECONCILIATION_REQUIRED and the service reads `sweeper attention`.",
+    " processes, so every local cleanup it starts is blocked (`termination_blocked`; the result does"
+    " not say why): the lease is held, its record stays RECONCILIATION_REQUIRED and the service reads"
+    " `sweeper attention`.",
     "The operator's move is on the GPU host: read the lease's `holder_ref` and `fencing_epoch` with"
     " `device-lease status`, then run `device-lease terminate-verified` or `device-lease reconcile`"
     " there with `--holder-ref` and `--fencing-epoch`.",
@@ -213,17 +225,17 @@ FAIL_CLOSED = (
     "through the same verified path, which releases a lease only once this host's `nvidia-smi` shows"
     " its device free.",
     "That holds until the FTF-R008-P2 worker placement exists.",
-    "A local cleanup of a never-beaten lease with no recorded trainer is refused (`lease_not_expired`)"
-    " until the lease is past its first-beat window plus one heartbeat interval of grace, on the"
-    " database's clock.",
+    "A local cleanup of a never-beaten lease with no recorded trainer is blocked until the lease is"
+    " past its first-beat window plus one heartbeat interval of grace, on the database's clock.",
     "The window is the lease's own `first_beat_seconds`, fixed when it was acquired from the acquiring"
     " worker's `SOVRA_HEARTBEAT_EXPIRY_SECONDS`; the grace is the server's"
     " `SOVRA_HEARTBEAT_INTERVAL_SECONDS`; both are counted from the `acquired_at` that `device-lease"
     " status` reads.",
     "A local cleanup cannot verify the device free | `device-lease terminate-verified` / `device-lease"
-    " reconcile` | RECONCILIATION_REQUIRED (`termination_blocked`: `lease_not_expired`,"
-    " `gpu_probe_unreadable`, `device_still_in_use`) | Wait out the lease's first-beat window, or run"
-    " the cleanup on the GPU host where `nvidia-smi` lists the device; then `device-lease reconcile` |",
+    " reconcile` | RECONCILIATION_REQUIRED (`termination_blocked`; the result does not say why) |"
+    " Check the lease's `acquired_at` with `device-lease status` against its first-beat window, and the"
+    " host's `nvidia-smi` for the device; wait out the window, or run the cleanup on the GPU host"
+    " where `nvidia-smi` lists the device; then `device-lease reconcile` |",
     "The sweeper reads `sweeper attention` | the sweeper's health check and pass line | unhealthy"
     " (`health` ATTENTION) | Find the open record in the pass line's `terminations` and reconcile it"
     " on the GPU host with `device-lease reconcile` |",
@@ -234,15 +246,38 @@ FAIL_CLOSED = (
     " unhealthy | The process is frozen or has written no pass; the restart policy restarts a sweeper"
     " that exited, not a frozen one: restart the service |",
 )
-# FTF-1808-F1: a sentence that says something is proven on real hardware or a cloud must cite the
-# owed list; a sentence that promises something happens at once is never true of this product.
-HARDWARE_CLAIM = re.compile(
-    r"\b(?:proven|tested|verified|validated|qualified|certified)\b(?:(?!\.\s).)*?"
-    r"\b(?:on|against|with|in)\b(?:(?!\.\s).)*?"
-    r"\b(?:hardware|nvidia|gpus?|a100|h100|l4|eks|gke|aks|aws|azure|gcp|cloud|clusters?)\b",
+# FTF-1808-F2 (Control plane ruling, 2026-12-03): a closed set, not a negation heuristic. Any sentence
+# of the page that holds the claim vocabulary -- a claim word together with a hardware, GPU, NVIDIA,
+# cloud or provider word, read with code spans removed -- must be byte-equal to one of the sentences
+# pinned here. Citing docs/certifications/gpu-owed.md excuses nothing and no negation is parsed: a new
+# or edited claim sentence is RED until a reviewed change adds it to this list.
+CLAIM_WORD = re.compile(r"\b(?:proven|tested|verified|validated|qualified|certified)\b", re.I)
+# A hardware word counts inside a code span too (`local_nvidia`, `nvidia.com/gpu`, `nvidia-smi`), so
+# its boundaries are alphanumeric only; the claim word is read with code spans removed, so a command
+# such as `terminate-verified` is not a claim. Invisible characters are removed before either match.
+HARDWARE_WORD = re.compile(
+    r"(?<![a-z0-9])(?:hardware|nvidia|gpus?|a100|h100|l4|eks|gke|aks|aws|azure|gcp|cloud|clusters?"
+    r"|kubernetes|byoc|k8s)"
+    r"(?![a-z0-9])",
     re.I,
 )
-OWED = "docs/certifications/gpu-owed.md"
+INVISIBLE = re.compile(r"[\u200b-\u200d\u2060\u00ad]|&shy;", re.I)
+CLAIM_SENTENCES = (
+    "Nothing on this page is proven on real NVIDIA hardware or a real cloud yet: what a real GPU must"
+    " still show is listed in `docs/certifications/gpu-owed.md`.",
+    "No usable NVIDIA GPU on the host | `compute-inventory` | `BLOCKED_EXTERNAL`"
+    " (`nvidia_smi_not_found`, `gpu_absent`, `driver_not_loaded`) | Escalate for hardware; pick"
+    " another qualified host or a validated cluster",
+    "The cluster has no GPU capacity for the job | `byoc-kubernetes submit` / `estimate` |"
+    " `BLOCKED_EXTERNAL` (`gpu_capacity_unavailable`) | Another validated cluster or namespace, or"
+    " wait; never a CPU fallback",
+    "Each pass claims never-beaten leases and re-drives the open local records of the organizations"
+    " it is configured with (TERMINATING or RECONCILIATION_REQUIRED, for example left by a pass or a"
+    " cleanup killed before CLEARED) through the same verified path, which releases a lease only once"
+    " this host's `nvidia-smi` shows its device free.",
+)
+
+
 AT_ONCE = re.compile(r"\b(?:immediate\w*|instant\w*|at once|right away|straight away)\b", re.I)
 # The sweeper's unhealthy reasons and the decision-table rows the page must hold for them.
 SWEEPER_WORD = re.compile(r"`sweeper ([a-z_]+)`")
@@ -492,6 +527,73 @@ def check_page(text: str) -> list[str]:
     found += _flags(prose)
     found += _sweeper(prose)
     found += _claims(prose)
+    found += _subcodes(prose)
+    found += _symbols(prose)
+    return found
+
+
+def _subcodes(prose: str) -> list[str]:
+    """FTF-1808-F2: the CLI never shows a local terminate's own reason (verified termination
+    records and prints `termination_blocked` only), so the page never quotes one as an answer."""
+    from workers.training.local_nvidia_provider import TERMINATION_BLOCKED_CODES
+
+    quoted = set(SPAN.findall(prose))
+    return [
+        f"`{code}` is a provider reason the CLI never shows (it prints `termination_blocked`)"
+        for code in TERMINATION_BLOCKED_CODES
+        if code in quoted
+    ]
+
+
+BLOCK_KEYS = frozenset(
+    {
+        "id",
+        "kind",
+        "argv",
+        "source",
+        "results",
+        "reads",
+        "method",
+        "path",
+        "step",
+        "terminal",
+        "code_set",
+        "codes",
+        "steps",
+        "branches",
+    }
+)
+SYMBOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_CORPUS: list[str] = []
+
+
+def corpus() -> str:
+    """The code a backticked symbol must be found in: every source, config and script file under
+    the roots the page cites (never tests or docs)."""
+    if not _CORPUS:
+        parts = []
+        for root in ("workers", "apps/api/app", "apps/api/alembic", "packages", "infra", "scripts"):
+            for path in sorted((ROOT / root).rglob("*")):
+                if path.suffix in {".py", ".yaml", ".yml", ".sh", ".sql"} and path.is_file():
+                    parts.append(path.read_text(encoding="utf-8", errors="replace"))
+        _CORPUS.append("\n".join(parts))
+    return _CORPUS[0]
+
+
+def _symbols(prose: str) -> list[str]:
+    """FTF-1808-F2: every backticked symbol -- a single token with an underscore or in capitals, or
+    a dotted path -- names something in the code (each dotted part found as a whole word)."""
+    found: list[str] = []
+    text = corpus()
+    for span in sorted(set(SPAN.findall(prose))):
+        if not SYMBOL.fullmatch(span) or not ("_" in span or "." in span or span.isupper()):
+            continue
+        if span in BLOCK_KEYS:  # a key of this page's own runbook-steps block, not a code symbol
+            continue
+        for part in span.split("."):
+            if len(part) > 2 and not re.search(rf"\b{re.escape(part)}\b", text):
+                found.append(f"`{span}` names nothing in the code (`{part}` not found)")
+                break
     return found
 
 
@@ -621,8 +723,13 @@ def _claims(prose: str) -> list[str]:
     found: list[str] = []
     for text in sentences(prose):
         words = SPAN.sub(" ", text)  # a command such as `terminate-verified` is not a claim
-        if HARDWARE_CLAIM.search(words) and OWED not in text:
-            found.append(f"a hardware or cloud claim that cites no owed evidence: {text!r}")
+        bare = INVISIBLE.sub("", text)
+        if (
+            CLAIM_WORD.search(INVISIBLE.sub("", words))
+            and HARDWARE_WORD.search(bare)
+            and text not in CLAIM_SENTENCES
+        ):
+            found.append(f"a hardware or cloud claim sentence that is not pinned: {text!r}")
         if AT_ONCE.search(words):
             found.append(f"a promise that something happens at once: {text!r}")
     return found
@@ -847,6 +954,79 @@ def section_d(text: str) -> None:
     _drive_exit_codes(text)
     _drive_sweeper_health(text)
     _drive_compact_placement()
+    _drive_no_subcode()
+
+
+def _drive_no_subcode() -> None:
+    """FTF-1808-F2: for every local terminate reason, the real verified termination answers
+    `termination_blocked` and nothing it returns, records, alerts or emits names the reason."""
+    import asyncio
+
+    from workers.training import local_nvidia_provider as lnp
+    from workers.training import verified_termination as vt
+
+    leaked: list[str] = []
+    for code in lnp.TERMINATION_BLOCKED_CODES:
+
+        class Provider:
+            async def terminate(self, lease_id: str, **_kw: object) -> object:
+                return lnp._termination_blocked(code)  # noqa: B023
+
+            async def get_status(self, lease_id: str) -> object:
+                return types.SimpleNamespace(status="STATUS", state="active", holder_ref="holder-1")
+
+        class Store:
+            def __init__(self) -> None:
+                self.rows: dict[str, Any] = {}
+
+            async def read(self, key: str) -> Any:
+                return self.rows.get(key)
+
+            async def write(self, record: Any) -> None:
+                self.rows[record.key] = record
+
+        class Alerts:
+            def __init__(self) -> None:
+                self.raised: list[Any] = []
+
+            async def raise_alert(self, alert: Any) -> None:
+                self.raised.append(alert)
+
+        async def no_sleep(_s: float) -> None:
+            return None
+
+        events: list[object] = []
+        alerts = Alerts()
+        lease = PLACEHOLDERS["<LEASE>"]
+        request = vt.TerminationRequest(
+            organization_id=PLACEHOLDERS["<ORG>"],
+            project_id=PLACEHOLDERS["<PROJECT>"],
+            job_id=lease,
+            lease_id=lease,
+            provider="local_nvidia",
+            request_id="req-1808",
+            holder_ref="holder-1",
+            fencing_epoch=7,
+            max_attempts=2,
+        )
+        result = asyncio.run(
+            vt.terminate_and_verify(
+                request,
+                provider=vt.adapt_local_nvidia_provider(cast(Any, Provider())),
+                store=cast(Any, Store()),
+                alerts=alerts,
+                sleep=no_sleep,
+                on_event=events.append,
+            )
+        )
+        shown = json.dumps([result.to_dict(), [str(a) for a in alerts.raised], events], default=str)
+        if result.code != "termination_blocked" or code in shown:
+            leaked.append(code)
+    check(
+        "D-T1",
+        f"no local terminate reason reaches the CLI's answer, record, alert or events ({leaked})",
+        leaked == [],
+    )
 
 
 def _drive_compact_placement() -> None:
@@ -1301,8 +1481,8 @@ FAULTS: tuple[tuple[str, Any], ...] = (
     (
         "the first-beat window dropped",
         _swap_ws(
-            "is refused (`lease_not_expired`) until the lease is past its first-beat window",
-            "is refused (`lease_not_expired`) until the lease is past its expiry",
+            "is blocked until the lease is past its first-beat window",
+            "is blocked until the lease is past its expiry",
         ),
     ),
     (
@@ -1388,6 +1568,116 @@ FAULTS: tuple[tuple[str, Any], ...] = (
         ),
     ),
     (
+        "the certifier's rewrite: most of the page proven, citing the owed list",
+        _swap(
+            "Nothing on this page is proven on real NVIDIA hardware or a real cloud yet",
+            "Most of this page is proven on real NVIDIA hardware or a real cloud yet",
+        ),
+    ),
+    (
+        "a positive hardware claim that cites the owed list",
+        _append(
+            "The sweeper is proven on real NVIDIA hardware (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with an unrelated 'no'",
+        _append(
+            "The sweeper is proven on real NVIDIA hardware, with no fallback"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with an unrelated 'not'",
+        _append(
+            "The lease path is verified on real NVIDIA hardware; it is not slow"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with an unrelated 'blocked'",
+        _append(
+            "A blocked lease is proven on real NVIDIA hardware (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with 'owed' elsewhere",
+        _append(
+            "The sweeper is proven on real NVIDIA hardware; what else is owed is listed"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list with 'unproven' elsewhere",
+        _append(
+            "The sweeper is proven on real NVIDIA hardware, while the BYOC path stays unproven"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim citing the owed list after a negated claim on no hardware",
+        _append(
+            "Not every branch is tested here, but the sweeper is proven on real NVIDIA hardware"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim beside a negated one sharing its target",
+        _append(
+            "The lease path is verified, not just tested, on real NVIDIA hardware"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a positive claim with a parenthetical 'not merely owed'",
+        _append(
+            "The sweeper is proven (not merely owed) on real NVIDIA hardware"
+            " (`docs/certifications/gpu-owed.md`)."
+        ),
+    ),
+    (
+        "a claim whose hardware word is in a code span",
+        _append("Each paid start is verified on a node that offers `nvidia.com/gpu`."),
+    ),
+    (
+        "a claim naming the local NVIDIA provider in a code span",
+        _append("The cleanup path is tested against the `local_nvidia` provider."),
+    ),
+    (
+        "a claim naming the BYOC Kubernetes provider in a code span",
+        _append("The submit path is validated against the `byoc_kubernetes` provider."),
+    ),
+    (
+        "a claim word split by a zero-width space",
+        _append("The sweeper is pro\u200bven on real NVIDIA hardware."),
+    ),
+    (
+        "a pinned claim sentence edited by a word",
+        _swap(
+            "pick another qualified host or a validated cluster",
+            "pick another qualified host or a tested cluster",
+        ),
+    ),
+    (
+        "a provider reason shown as the CLI's answer",
+        _swap(
+            "RECONCILIATION_REQUIRED (`termination_blocked`; the result does not say why) | Check",
+            "RECONCILIATION_REQUIRED (`termination_blocked`: `lease_not_expired`) | Check",
+        ),
+    ),
+    (
+        "the compact placement's reason shown as the CLI's answer",
+        _swap(
+            "(`termination_blocked`; the result does not say why): the lease",
+            "(`gpu_probe_unreadable`): the lease",
+        ),
+    ),
+    (
+        "a renamed constant in prose",
+        _swap("`LIVENESS_STALE_FACTOR`", "`LIVENESS_STALE_FACTORS`"),
+    ),
+    ("a renamed field in prose", _swap("`acquired_at` that", "`acquire_time` that")),
+    (
         "a GPU-check state that does not exist",
         _swap("or `not_run` (nothing to check)", "or `absent` (nothing to check)"),
     ),
@@ -1419,8 +1709,8 @@ FAULTS: tuple[tuple[str, Any], ...] = (
     (
         "the local cleanup's blocked reason outside its set",
         _swap(
-            "codes: [lease_not_expired, gpu_probe_unreadable, device_still_in_use]",
-            "codes: [lease_not_expired, gpu_probe_missing, device_still_in_use]",
+            "    codes: [termination_blocked]\n```",
+            "    codes: [termination_blocker]\n```",
         ),
     ),
 )

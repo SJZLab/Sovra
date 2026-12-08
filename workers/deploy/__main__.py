@@ -80,11 +80,24 @@ def _uuid(value: str) -> uuid.UUID:
     return parsed
 
 
+# What an operator must know before serving (Control-plane ruling, FTF-1003-P3), shown by
+# `serving start --help`.
+SERVING_START_HELP = (
+    "Start serving an approved model version behind the bounded serving front. "
+    "Restrict ingress to the serving address to your declared clients with a network policy: "
+    "/health/live and /health/ready answer without a key, and a client that reaches the "
+    "address can hold the front's connection slots with slow requests. "
+    "The front's bounds (request bytes, output tokens, duration, concurrency) hold at the "
+    "serving address only: a local process on the host that holds the key can reach the "
+    "engine directly on loopback."
+)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m workers.deploy")
     groups = parser.add_subparsers(dest="group", required=True)
     serving = groups.add_parser("serving").add_subparsers(dest="command", required=True)
-    start = serving.add_parser("start")
+    start = serving.add_parser("start", description=SERVING_START_HELP)
     start.set_defaults(starting=True, act=None)
     for command, act in (
         ("status", ServingController.status),

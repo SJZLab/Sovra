@@ -25,8 +25,12 @@ secret() {
 }
 
 role() { # role_name secret_name connection_limit
-	psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres \
-		-v role="$1" -v pw="$(secret "$2")" -v limit="$3" <<'SQL'
+	# The password reaches psql in its environment and is read with \getenv, never on its command
+	# line (visible to every process in the container through /proc/<pid>/cmdline).
+	SOVRA_ROLE_PASSWORD=$(secret "$2")
+	SOVRA_ROLE_PASSWORD=$SOVRA_ROLE_PASSWORD psql -v ON_ERROR_STOP=1 --username postgres --dbname postgres \
+		-v role="$1" -v limit="$3" <<'SQL'
+\getenv pw SOVRA_ROLE_PASSWORD
 CREATE ROLE :"role" LOGIN PASSWORD :'pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   NOREPLICATION NOBYPASSRLS CONNECTION LIMIT :limit;
 SQL
