@@ -1,0 +1,72 @@
+{{- /*
+FTF-R008-P2c-QW -- workload classes (Section 71.1: training, evaluation and serving have
+independent quotas; a large training run cannot starve production inference). One PriorityClass
+per class, one ResourceQuota per class scoped by that PriorityClass, and two quotas that admit no
+pod at all: one for a pod with no PriorityClass, one for a pod of any other class. So every pod in
+the release namespace is counted against exactly one class quota, and an unclassed pod is refused
+by the API server (default deny).
+*/ -}}
+{{- $root := . }}
+{{- $classes := list "serving" "control" "evaluation" "training" }}
+{{- range $class := $classes }}
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ include "sovra.priorityClass" (dict "root" $root "class" $class) }}
+  labels:
+    {{- include "sovra.labels" (dict "root" $root "name" "workload-classes") | nindent 4 }}
+value: {{ index $root.Values.classes.priority $class | int }}
+globalDefault: false
+{{- if eq $class "training" }}
+# Training never preempts a running pod to make room for itself.
+preemptionPolicy: Never
+{{- else }}
+preemptionPolicy: PreemptLowerPriority
+{{- end }}
+description: {{ printf "Sovra %s workloads (FTF-R008-P2c-QW)" $class | quote }}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ printf "%s-class-%s" $root.Release.Name $class }}
+  labels:
+    {{- include "sovra.labels" (dict "root" $root "name" "workload-classes") | nindent 4 }}
+spec:
+  hard:
+    {{- range $k, $v := index $root.Values.classes.quotas $class }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+  scopeSelector:
+    matchExpressions:
+      - {scopeName: PriorityClass, operator: In, values: [{{ include "sovra.priorityClass" (dict "root" $root "class" $class) }}]}
+{{- end }}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ printf "%s-class-none" .Release.Name }}
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "workload-classes") | nindent 4 }}
+spec:
+  hard: {pods: "0"}
+  scopeSelector:
+    matchExpressions:
+      - {scopeName: PriorityClass, operator: DoesNotExist}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ printf "%s-class-other" .Release.Name }}
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "workload-classes") | nindent 4 }}
+spec:
+  hard: {pods: "0"}
+  scopeSelector:
+    matchExpressions:
+      - scopeName: PriorityClass
+        operator: NotIn
+        values:
+          {{- range $class := $classes }}
+          - {{ include "sovra.priorityClass" (dict "root" $root "class" $class) }}
+          {{- end }}

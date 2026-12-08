@@ -68,15 +68,44 @@ entries:
     kind: factory_process
     owner: factory
     provision: deferred
-    deferred_to: FTF-R008-P2c
+    deferred_to: FTF-0801
     placement: isolated
     auth: {method: not_a_network_service}
     backup: none (a command-line job; state is in PostgreSQL and the object store)
     license: proprietary
     notes: >-
-      Its GPU reservation, quotas and the serving-protection proof are P2c. The chart's optional
-      training-worker-probe Job runs its CPU environment check under the boundary (BLOCKED
-      without an NVIDIA GPU).
+      FTF-R008-P2c-QW: shipped as the PodTemplate `training-worker` (class training, one GPU, the
+      GPU nodes' selector, the sovra-worker ServiceAccount, its own database role). UNWIRED: no
+      product code instantiates it yet; FTF-0801 (the Temporal worker and its job supervisor) will.
+      The chart's optional training-worker-probe Job runs its CPU environment check under the
+      boundary (BLOCKED without an NVIDIA GPU).
+  - id: evaluation-worker
+    kind: factory_process
+    owner: factory
+    provision: deferred
+    deferred_to: FTF-0801
+    placement: isolated
+    auth: {method: not_a_network_service}
+    backup: none (a command-line job; state is in PostgreSQL and the object store)
+    license: proprietary
+    notes: >-
+      FTF-R008-P2c-QW: shipped as the PodTemplate `evaluation-worker` (class evaluation, its own
+      database role, the Factory object-store identity and its SSE-C key). UNWIRED, as above.
+  - id: orphan-sweeper
+    kind: factory_process
+    owner: factory
+    provision: deployed
+    placement: isolated
+    workloads: [orphan-sweeper]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    ha_owner: placement
+    backup: none (an independent periodic process; its records are in PostgreSQL)
+    license: proprietary
+    notes: >-
+      FTF-0809-P3 in the chart: one replica on the GPU nodes' selector, its own database role only.
+      With no host process view in a pod (no hostPID), its GPU-process check answers
+      host_process_view_unavailable (FTF-0809-F2 adds the Kubernetes form).
 
   # -- Provided by the organisation (D3) ------------------------------------------------------------
   - id: postgres

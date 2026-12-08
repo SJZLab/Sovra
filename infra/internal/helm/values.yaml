@@ -161,6 +161,34 @@ opensearch:
 probes:
   trainingWorker: false
 
+# FTF-R008-P2c-QW: workload classes. Every pod of the release names one PriorityClass; a
+# ResourceQuota per class (scoped by PriorityClass) bounds it, and a pod with no class or another
+# class is refused in the namespace (default deny). Serving outranks the control plane, which
+# outranks evaluation and training; training never preempts anything (preemptionPolicy Never).
+classes:
+  priority: {serving: 1000000, control: 900000, evaluation: 100000, training: 10000}
+  quotas:
+    serving: {pods: "8"}
+    control: {pods: "100"}
+    evaluation: {pods: "4"}
+    training: {pods: "2", requests.nvidia.com/gpu: "2"}
+
+# FTF-R008-P2c-QW: the GPU nodes. The training worker template and the orphan sweeper share this
+# node selector (the sweeper's local sweep runs beside the trainers; FTF-0809).
+gpuNode:
+  nodeSelector: {sovra.dev/gpu-node: "true"}
+
+# FTF-R008-P2c-QW: the worker templates' resources (a training worker holds one GPU).
+workers:
+  training: {cpu: "2", memory: 8Gi, gpu: 1}
+  evaluation: {cpu: "1", memory: 4Gi}
+
+# FTF-0809-P3 in the chart: the orphan sweeper (a Deployment). `organizations`: the canonical
+# organization UUIDs it sweeps (comma-separated); none means every pass is BLOCKED.
+sweeper:
+  organizations: ""
+  everySeconds: 60
+
 # TLS on every link (Control-plane ruling, 2026-12-02). By default the chart issues its own
 # placement CA and one certificate per service at render time (Helm genCA / genSignedCert): the CA
 # key exists only while rendering and is never stored. The set is all-or-nothing: an install that
