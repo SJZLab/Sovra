@@ -23,11 +23,11 @@ into one immutable JSONL extract, through the shared contract in `source_ingesti
   guaranteed, show SNAPSHOT_UNSTABLE and block").
 - Pages are the resume unit: a chunk is one page, its position is the cursor that fetches it (None
   for the first), so a resumed step re-reads exactly one page. A cursor the export already followed
-  in the same step is a loop: `source_cursor_loop`. At most `MAX_PAGES` pages are read per export.
+  -- in this step or an earlier one -- is a loop: `source_cursor_loop`. At most `MAX_PAGES` pages
+  are read per export, across steps: `source_too_many_pages`.
 - Backpressure and bounds: a page body is read through a bounded stream (`MAX_PAGE_BYTES`); a 429
-  is retried after the source's own Retry-After (at most `MAX_RETRY_SECONDS`, `RATE_LIMIT_RETRIES`
-  times), then the step is `blocked` with `source_rate_limited` and resumes later. Cancellation is a
-  step boundary: nothing runs between steps.
+  is waited on the step clock (see below), then the step is `blocked` with `source_rate_limited`
+  and resumes at `not_before`. A cancel is seen at the next page boundary.
 - Every request goes through `source_s3.SourceTransport`: the private boundary's `source` surface
   when one is declared, otherwise FTF-H006 with a policy for exactly the grant's scheme and port, no
   redirects, a private address only inside the deployment's allowlist.
@@ -893,6 +893,10 @@ def rest_extract_chunks(
         if following in followed or page.cursor == cursor:
             raise SourceIngestionError("source_cursor_loop")
         if cursor is not None:
+            if len(followed) >= MAX_PAGES - 2:
+                # At most MAX_PAGES pages per export, across steps (`followed` holds every
+                # cursor before this page but the first page's None): the next would be one more.
+                raise SourceIngestionError("source_too_many_pages")
             here = _short(cursor.encode("utf-8"))
             followed.add(here)
             pages += here

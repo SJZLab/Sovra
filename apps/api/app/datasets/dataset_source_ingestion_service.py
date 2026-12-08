@@ -624,7 +624,11 @@ def _claim(
         view = ingestion_view(row)
         if token is None:
             return None, view
-        grant = _connection(session, context, project_id, connection_id, row.purpose)
+        if row.cancel_requested_at is not None:
+            # Ending a cancel reads no source: no grant check (a revoked grant cannot block it).
+            grant = _Grant(row.source_type, None, None)
+        else:
+            grant = _connection(session, context, project_id, connection_id, row.purpose)
         return (
             _Plan(
                 ids=ids,
@@ -874,20 +878,25 @@ def run_ingestion_step(
             abort_upload(runtime.storage.client(), runtime.storage, _target(plan, 1, "0" * 64))
         except UploadStorageUnavailableError:
             pass  # the 24 h sweeper removes what is left (Section 67.5)
-    with tenant_scoped_session_for(session_factory, context) as session:
-        row = store.record_outcome(
-            session,
-            context,
-            row_ids=plan.ids,
-            token=plan.token,
-            code=code,
-            transient=transient,
-            now=runtime.clock(),
-            actor=actor,
-            stalled_from=plan.watermark,
-            retry_after=retry_after,
-        )
-        return ingestion_view(row)
+    try:
+        with tenant_scoped_session_for(session_factory, context) as session:
+            row = store.record_outcome(
+                session,
+                context,
+                row_ids=plan.ids,
+                token=plan.token,
+                code=code,
+                transient=transient,
+                now=runtime.clock(),
+                actor=actor,
+                stalled_from=plan.watermark,
+                retry_after=retry_after,
+            )
+            return ingestion_view(row)
+    except store.IngestionCancelled:
+        # A cancel requested while this step ran wins over the step's own outcome: the row ends
+        # `cancelled` now, never left leased (FTF-H012-P4 review r1).
+        return _end_cancelled(session_factory, context, plan, runtime, actor)
 
 
 def _remove_extract(runtime: IngestionRuntime, plan_key: _Plan) -> None:

@@ -439,12 +439,17 @@ def claim_step(
         return row, None
     if row.lease_expires_at is not None and _aware(row.lease_expires_at) > now:
         raise IngestionStoreError("ingestion_in_progress")
+    if row.cancel_requested_at is not None:
+        # FTF-H012-P4: a cancel whose step died. The claim takes the lease only so the caller
+        # removes the extract and ends the row `cancelled` -- before any expiry or grant verdict.
+        token = uuid.uuid4()
+        row.lease_token = token
+        row.lease_expires_at = now + LEASE_TTL
+        row.updated_at = now
+        session.flush()
+        return row, token
     not_before = row.watermark_json.get("not_before")
-    if (
-        row.cancel_requested_at is None
-        and isinstance(not_before, str)
-        and now < datetime.fromisoformat(not_before)
-    ):
+    if isinstance(not_before, str) and now < datetime.fromisoformat(not_before):
         # FTF-H012-P4: the source asked to be left alone until then; no step calls it before.
         return row, None
     verdict = None

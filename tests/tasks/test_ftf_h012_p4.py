@@ -562,6 +562,39 @@ def part_d() -> None:
         "the page a resume re-reads (the position's own cursor) is not a loop",
         replay and at(replay[0]).cursor == "4",
     )
+    saved_pages = rest.MAX_PAGES
+    try:
+        rest.MAX_PAGES = 3
+        three = Paged(n=3, page=1)
+        four = Paged(n=4, page=1)
+        bounded = [
+            code_of(lambda: chunks(plain, pin(plain, three), three)),
+            code_of(lambda: chunks(plain, pin(plain, four), four)),
+        ]
+        four_snap = pin(plain, four)
+        two_in: list[tuple[bytes, dict[str, object]]] = []
+        with h1.wire(four):
+            try:
+                for chunk in rest.rest_extract_chunks(plain, four_snap, p3.transport(), None):
+                    two_in.append((chunk.data, at(chunk).to_json()))
+            except si.SourceIngestionError:
+                pass
+        resumed_bound = code_of(
+            lambda: chunks(plain, four_snap, four, json.loads(json.dumps(two_in[2][1])))
+        )
+        four.requests.clear()
+        code_of(lambda: chunks(plain, four_snap, four))
+        read = len(four.requests)
+    finally:
+        rest.MAX_PAGES = saved_pages
+    check(
+        "D",
+        f"at most MAX_PAGES pages per export: 3 of 3 read, a 4th refused without fetching it, also "
+        f"across steps ({bounded}, {read} requests, {resumed_bound})",
+        bounded == [None, "source_too_many_pages"]
+        and read == 3
+        and resumed_bound == "source_too_many_pages",
+    )
     check(
         "D",
         "the cursor digests cover every page an export may read (MAX_PAGES * 8 bytes)",
@@ -1171,21 +1204,111 @@ def part_c() -> None:
             f"or opening an upload ({expired['status']}, {len(api.requests)} requests, {opened})",
             expired["status"] == "cancelled" and api.requests == [] and not opened,
         )
+        # finish_cancelled on a real leased row with no cancel requested: refused, row unchanged.
+        cid = connect()
+        view, _ = w.start(cid, "k-c7b", runtime=runtime)
+        ids = (h1.PROJECT, cid, uuid.UUID(view["id"]))
+        with Session(w.engine) as session:
+            _row, held = store.claim_step(
+                session,
+                w.ctx,
+                project_id=h1.PROJECT,
+                connection_id=cid,
+                ingestion_id=ids[2],
+                include_held_out=True,
+                now=w.clock[0],
+                actor=h1.ACTOR,
+            )
+            session.commit()
+        assert held is not None
+        with Session(w.engine) as session:
+            unrequested = code_of(
+                lambda: store.finish_cancelled(
+                    session, w.ctx, row_ids=ids, token=held, now=w.clock[0], actor=h1.ACTOR
+                )
+            )
+            session.rollback()
         check(
             "C",
-            "finish_cancelled needs a requested cancel",
-            code_of(
-                lambda: store.finish_cancelled(
-                    Session(w.engine),
+            f"finish_cancelled needs a requested cancel ({unrequested}, {w.rows()[-1].status})",
+            unrequested == "lease_lost" and w.rows()[-1].status == "capturing",
+        )
+
+        # Review r1 B1: a cancel that lands while the step fails still ends it `cancelled`, in
+        # that same run, with no lease left -- transient (503, a long 429) or terminal (404).
+        for label, answer in (
+            ("a 503", (503, {})),
+            ("a long 429", (429, {"Retry-After": "60"})),
+            ("a 404 verdict", (404, {})),
+        ):
+            cid = connect()
+            view, _ = w.start(cid, f"k-b1-{label[2:5]}", runtime=runtime)
+            served = api.handle
+            landed: list[Any] = []
+
+            def failing(
+                url: str,
+                headers: dict[str, str],
+                cid: Any = cid,
+                view: Any = view,
+                landed: list[Any] = landed,
+                answer: Any = answer,
+                served: Any = served,
+            ) -> Any:
+                if not landed:
+                    landed.append(cancel(w, cid, view["id"]))
+                    return answer[0], answer[1], b"{}"
+                return served(url, headers)
+
+            api.handle = failing
+            try:
+                ran = w.run(cid, view["id"], runtime=runtime)
+            finally:
+                api.handle = served
+            row = w.rows()[-1]
+            check(
+                "C",
+                f"a cancel landing as the step meets {label} ends it cancelled in that run "
+                f"({ran.get('status') if isinstance(ran, dict) else ran}, lease {row.lease_token})",
+                isinstance(ran, dict)
+                and ran["status"] == "cancelled"
+                and row.lease_token is None
+                and row.failure_code is None
+                and store.extract_object_key(row) not in w.storage.objects,
+            )
+
+        # Review r1 S1: a cancel whose step died ends `cancelled` even past the ingestion's
+        # window or with its grant revoked -- never failed.
+        for label in ("expired", "revoked"):
+            cid = connect()
+            view, _ = w.start(cid, f"k-s1-{label}", runtime=runtime)
+            with Session(w.engine) as session:
+                store.claim_step(
+                    session,
                     w.ctx,
-                    row_ids=(h1.PROJECT, connect(), uuid.uuid4()),
-                    token=uuid.uuid4(),
+                    project_id=h1.PROJECT,
+                    connection_id=cid,
+                    ingestion_id=uuid.UUID(view["id"]),
+                    include_held_out=True,
                     now=w.clock[0],
                     actor=h1.ACTOR,
                 )
+                session.commit()
+            cancel(w, cid, view["id"])
+            saved_clock = w.clock[0]
+            if label == "expired":
+                w.clock[0] += store.INGESTION_TTL + timedelta(minutes=1)
+            else:
+                w.clock[0] += store.LEASE_TTL + timedelta(seconds=1)
+                w.connections[cid].connection_status = "revoked"
+            ended = w.run(cid, view["id"], runtime=runtime)
+            w.clock[0] = saved_clock
+            check(
+                "C",
+                f"a cancel whose step died ends cancelled when {label} "
+                f"({ended['status']}, {ended['failure_code']})",
+                ended["status"] == "cancelled" and ended["failure_code"] is None,
             )
-            == "not_found",
-        )
 
         # Held-out rows stay invisible to a caller without held-out access.
         cid = connect()
