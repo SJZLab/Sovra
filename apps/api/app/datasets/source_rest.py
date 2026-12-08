@@ -819,7 +819,8 @@ def _state(position: object) -> tuple[str | None, int, bytearray, bytearray]:
 
 
 def duplicates_dropped(position: object) -> int:
-    """The records a REST export dropped as exact duplicates up to `position` (0 for none)."""
+    """The records a REST export dropped as exact duplicates before the committed `position`
+    (0 for none). The whole export's count is the watermark's `duplicates_total` once it ends."""
     if isinstance(position, dict) and type(position.get("duplicates_dropped")) is int:
         return int(position["duplicates_dropped"])
     return 0
@@ -835,6 +836,7 @@ def rest_extract_chunks(
     step: StepClock | None = None,
     cancelled: Callable[[], bool] = _never,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    on_end: Callable[[int], None] = lambda _dropped: None,
 ) -> Iterator[ExtractChunk]:
     """The extract from the page `position` fetches (the first page for None), one page per
     chunk; each page must carry the pinned version. Duplicates of a declared record key are
@@ -879,6 +881,8 @@ def rest_extract_chunks(
         if data:
             yield ExtractChunk(data, at)
         if page.cursor is None:
+            # The export ended: its whole dropped count (`on_end`), recorded with `done`.
+            on_end(dropped)
             return
         following = _short(page.cursor.encode("utf-8"))
         if following in followed or page.cursor == cursor:

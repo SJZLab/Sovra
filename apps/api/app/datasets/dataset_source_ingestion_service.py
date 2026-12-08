@@ -228,7 +228,9 @@ def ingestion_view(row: store.DatasetSourceIngestion) -> dict[str, object]:
         # the exact duplicates a REST export dropped on its declared record key.
         "not_before": watermark.get("not_before"),
         "cancel_requested": row.cancel_requested_at is not None,
-        "duplicates_dropped": duplicates_dropped(watermark["position"]),
+        "duplicates_dropped": watermark.get(
+            "duplicates_total", duplicates_dropped(watermark["position"])
+        ),
         "content_sha256": row.content_sha256,
         "dataset_id": str(row.dataset_id) if row.dataset_id else None,
         "dataset_version": row.dataset_version,
@@ -648,7 +650,11 @@ Cancelled = Callable[[], bool]
 
 
 def _rest_reader(
-    plan: _Plan, runtime: IngestionRuntime, step: StepClock, cancelled: Cancelled
+    plan: _Plan,
+    runtime: IngestionRuntime,
+    step: StepClock,
+    cancelled: Cancelled,
+    summary: dict[str, int] | None = None,
 ) -> tuple[Chunks, ExtractVerifier | None]:
     rest = _rest(plan.grant, runtime)
     pin = rest_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
@@ -663,13 +669,18 @@ def _rest_reader(
             step=step,
             cancelled=cancelled,
             clock=runtime.clock,
+            on_end=lambda dropped: None if summary is None else summary.update(dropped=dropped),
         )
 
     return pages, None
 
 
 def _database_reader(
-    plan: _Plan, runtime: IngestionRuntime, step: StepClock, cancelled: Cancelled
+    plan: _Plan,
+    runtime: IngestionRuntime,
+    step: StepClock,
+    cancelled: Cancelled,
+    summary: dict[str, int] | None = None,
 ) -> tuple[Chunks, ExtractVerifier | None]:
     database, address = _database(plan.grant.config_ref, plan.grant.credential_ref, runtime)
     pinned = postgres_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
@@ -683,7 +694,11 @@ def _database_reader(
 
 
 def _s3_reader(
-    plan: _Plan, runtime: IngestionRuntime, step: StepClock, cancelled: Cancelled
+    plan: _Plan,
+    runtime: IngestionRuntime,
+    step: StepClock,
+    cancelled: Cancelled,
+    summary: dict[str, int] | None = None,
 ) -> tuple[Chunks, ExtractVerifier | None]:
     grant = _grant(plan.grant.config_ref, plan.grant.credential_ref, runtime)
     snapshot = snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
@@ -698,7 +713,8 @@ def _s3_reader(
 _READERS: dict[
     str,
     Callable[
-        [_Plan, IngestionRuntime, StepClock, Cancelled], tuple[Chunks, ExtractVerifier | None]
+        [_Plan, IngestionRuntime, StepClock, Cancelled, dict[str, int] | None],
+        tuple[Chunks, ExtractVerifier | None],
     ],
 ] = {
     "s3": _s3_reader,
@@ -708,10 +724,15 @@ _READERS: dict[
 
 
 def _reader(
-    plan: _Plan, runtime: IngestionRuntime, step: StepClock, cancelled: Cancelled
+    plan: _Plan,
+    runtime: IngestionRuntime,
+    step: StepClock,
+    cancelled: Cancelled,
+    summary: dict[str, int] | None = None,
 ) -> tuple[Chunks, ExtractVerifier | None]:
-    """How this step reads the source, and how the stored extract is checked at the end."""
-    return _READERS[_kind(plan.grant.source_type)](plan, runtime, step, cancelled)
+    """How this step reads the source, and how the stored extract is checked at the end;
+    `summary` receives what a connector reports when its export ends."""
+    return _READERS[_kind(plan.grant.source_type)](plan, runtime, step, cancelled, summary)
 
 
 def _cancel_requested(
@@ -746,8 +767,9 @@ def _advance(
         # A cancel asked for while no step held the lease after all (it expired): end it now.
         raise store.IngestionCancelled()
     step = runtime.step_clock()
+    summary: dict[str, int] = {}
     chunks_from, verifier = _reader(
-        plan, runtime, step, _cancel_requested(session_factory, context, plan.ids)
+        plan, runtime, step, _cancel_requested(session_factory, context, plan.ids), summary
     )
     progress = ExtractProgress.from_json(plan.watermark)
     client, bucket = runtime.storage.client(), runtime.storage.bucket
@@ -766,6 +788,8 @@ def _advance(
         )
 
     def commit(current: ExtractProgress) -> None:
+        if current.done and "dropped" in summary:
+            current.duplicates_total = summary["dropped"]
         with tenant_scoped_session_for(session_factory, context) as session:
             store.commit_progress(
                 session,

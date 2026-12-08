@@ -460,23 +460,57 @@ def part_d() -> None:
     # rest of the export, duplicates spanning the resume included.
     api = dup_api(n=12, page=2)
     snap = pin(g, api)
-    whole = chunks(g, snap, api)
-    for k, chunk in enumerate(whole):
-        stored = json.loads(json.dumps(at(chunk).to_json()))
-        resumed = chunks(g, snap, api, stored)
+    whole = committed(g, snap, api)
+    for k, (_data, stored) in enumerate(whole):
+        resumed = committed(g, snap, api, json.loads(json.dumps(stored)))
         check(
             "D",
             f"a resume from page {k}'s committed position yields exactly the rest",
-            [c.data for c in resumed] == [c.data for c in whole[k:]]
-            and [at(c).to_json() for c in resumed] == [at(c).to_json() for c in whole[k:]],
+            resumed == whole[k:],
         )
-    doc = at(whole[-1]).to_json()
+    doc = whole[-1][1]
+    reported: list[int] = []
+    with h1.wire(api):
+        list(rest.rest_extract_chunks(g, snap, p3.transport(), None, on_end=reported.append))
+    with h1.wire(api):
+        partial: Any = rest.rest_extract_chunks(
+            g, snap, p3.transport(), None, on_end=reported.append
+        )
+        next(partial)
+        partial.close()
+    check(
+        "D",
+        f"the export's whole dropped count is reported once, when it ends ({reported})",
+        reported == [3] and rest.duplicates_dropped(doc) == doc["duplicates_dropped"],
+    )
+    base_wm = si.ExtractProgress(position=None, done=True).to_json()
+    for label, wm, ok in (
+        ("a done watermark with a total", {**base_wm, "duplicates_total": 3}, True),
+        ("a total before done", {**base_wm, "done": False, "duplicates_total": 3}, False),
+        ("a negative total", {**base_wm, "duplicates_total": -1}, False),
+        ("a total a bool", {**base_wm, "duplicates_total": True}, False),
+    ):
+        got_wm = code_of(lambda wm=wm: si.ExtractProgress.from_json(wm))
+        check(
+            "D",
+            f"{label}: {'kept' if ok else 'watermark_invalid'} ({got_wm})",
+            (got_wm is None) if ok else got_wm == "watermark_invalid",
+        )
+    kept_total = si.ExtractProgress.from_json({**base_wm, "duplicates_total": 3})
+    check(
+        "D",
+        "the total round-trips, survives a blocked finalize and is shown",
+        kept_total.duplicates_total == 3
+        and kept_total.to_json()["duplicates_total"] == 3
+        and store._stalled({**base_wm, "duplicates_total": 3}, base_wm).get("duplicates_total")
+        == 3,
+    )
     check(
         "D",
         f"the position names its cursor, the dropped count and both digest sets ({sorted(doc)})",
         set(doc) == {"cursor", "duplicates_dropped", "keys", "pages"}
-        and len(base64.b64decode(doc["keys"])) == 16 * 7  # keys 1-3 and 7-10 before page 6
-        and len(base64.b64decode(doc["pages"])) % 8 == 0,
+        and len(base64.b64decode(str(doc["keys"]))) == 16 * 7  # keys 1-3, 7-10 before page 6
+        and len(base64.b64decode(str(doc["pages"]))) % 8 == 0,
     )
     for label, bad in {
         "an extra key": {**doc, "x": 1},
@@ -505,8 +539,7 @@ def part_d() -> None:
     # resume re-reads is the position itself and is not one.
     cyc = Paged(n=12, page=2)
     plain_snap = pin(plain, cyc)
-    first = chunks(plain, plain_snap, cyc)
-    at_four = at(next(c for c in first if at(c).cursor == "4")).to_json()
+    at_four = next(pos for _d, pos in committed(plain, plain_snap, cyc) if pos["cursor"] == "4")
     cyc.cursor_override["6"] = "2"
     cyc.requests.clear()
     looped = code_of(lambda: chunks(plain, plain_snap, cyc, json.loads(json.dumps(at_four))))
@@ -561,6 +594,7 @@ def part_d() -> None:
             "D",
             f"the ingestion completes with the duplicates dropped ({done['duplicates_dropped']})",
             done["status"] == "completed"
+            and done["duplicates_dropped"] == 3
             and w.storage.objects
             and list(w.storage.objects.values())[-1]
             == p3.expected_lines(api.records[:3] + api.records[6:], None),
@@ -853,6 +887,17 @@ def _cancel(
         actor=h1.ACTOR,
         now=w.clock[0],
     )
+
+
+def committed(
+    g: rest.RestSourceGrant, snap: rest.RestSnapshot, api: Any, position: object = None
+) -> list[tuple[bytes, dict[str, object]]]:
+    """Each chunk with its position as a step commits it: serialized when it is yielded."""
+    out = []
+    with h1.wire(api):
+        for chunk in rest.rest_extract_chunks(g, snap, p3.transport(), position):
+            out.append((chunk.data, at(chunk).to_json()))
+    return out
 
 
 def at(chunk: si.ExtractChunk) -> Any:

@@ -165,6 +165,9 @@ class ExtractProgress:
     # FTF-H012-P4: the time (ISO 8601, UTC) before which no step calls the source -- a source's
     # own back-off. Kept only while set; a step that stores something drops it.
     not_before: str | None = None
+    # FTF-H012-P4: records a connector dropped as exact duplicates over the whole export, set
+    # with `done` (a REST export with a declared record key).
+    duplicates_total: int | None = None
 
     def to_json(self) -> dict[str, object]:
         position = self.position
@@ -181,6 +184,8 @@ class ExtractProgress:
             value["stalled_steps"] = self.stalled_steps
         if self.not_before is not None:
             value["not_before"] = self.not_before
+        if self.duplicates_total is not None:
+            value["duplicates_total"] = self.duplicates_total
         return value
 
     @classmethod
@@ -195,6 +200,11 @@ class ExtractProgress:
             raise SourceIngestionError("watermark_invalid")
         not_before = value.get("not_before")
         if "not_before" in value and not _is_utc_instant(not_before):
+            raise SourceIngestionError("watermark_invalid")
+        duplicates = value.get("duplicates_total")
+        if "duplicates_total" in value and (
+            type(duplicates) is not int or duplicates < 0 or value["done"] is not True
+        ):
             raise SourceIngestionError("watermark_invalid")
         skip, written, done, parts = (
             value["skip"],
@@ -234,10 +244,11 @@ class ExtractProgress:
             done=done,
             stalled_steps=stalled,
             not_before=not_before,
+            duplicates_total=duplicates,
         )
 
 
-_OPTIONAL_KEYS = frozenset({"stalled_steps", "not_before"})
+_OPTIONAL_KEYS = frozenset({"stalled_steps", "not_before", "duplicates_total"})
 
 
 def _is_utc_instant(value: object) -> bool:

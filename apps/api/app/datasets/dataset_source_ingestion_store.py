@@ -535,6 +535,8 @@ def _stalled(
         count = 0
     # A source's own back-off is not a stalled step: the count neither grows nor resets.
     watermark = {key: current[key] for key in _PROGRESS_KEYS}
+    if "duplicates_total" in current:  # an ended export's count survives a blocked finalize
+        watermark["duplicates_total"] = current["duplicates_total"]
     if count:
         watermark["stalled_steps"] = count
     if retry_after is not None and now is not None:
