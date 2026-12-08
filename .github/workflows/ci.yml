@@ -2626,6 +2626,8 @@ jobs:
           bao version
       - name: Prove REST / agent-trace source ingestion against a real HTTP API, PostgreSQL 16, SeaweedFS and OpenBao
         run: uv run python3 tests/integration/test_ftf_h012_p3_rest_ingestion.py
+      - name: Prove the REST import controls (FTF-H012-P4) -- cancel as an access-controlled write with nothing published and exactly one of completed or cancelled, record-key de-dup across steps, a cross-step cursor cycle, the trace scope, 429 back-off and not_before -- against a real HTTPS API, PostgreSQL 16 (migration 0061 both ways), SeaweedFS and OpenBao
+        run: uv run python3 tests/integration/test_ftf_h012_p4_rest_controls.py
 
   target-application-connection-integration:
     # FTF-04A01: real Postgres + real OpenBao TargetApplicationConnection
