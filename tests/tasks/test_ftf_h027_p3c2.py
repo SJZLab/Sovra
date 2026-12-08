@@ -1295,7 +1295,7 @@ def test_measurement() -> None:
         raise OSError("not dialled in this test")
 
     with _patched(pbe.socket, "create_connection", record):
-        reached = pbe._control(_Elsewhere())  # type: ignore[arg-type]
+        reached = pbe._control(_Elsewhere())
     check(
         cid,
         f"a listener not bound to loopback is never dialled ({reached}, {dialled})",
