@@ -17,7 +17,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { chromium, type Browser, type Page } from "@playwright/test";
+import { chromium, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
@@ -171,8 +171,10 @@ let browser: Browser;
  * throwaway certificate, which the browser cannot be told to trust, so certificate errors are
  * ignored for the page (the certificate itself is checked by `getText`, which trusts only it).
  */
-async function newContext(options: Parameters<Browser["newContext"]>[0] = {}) {
-  const context = await browser.newContext({ ...options, ignoreHTTPSErrors: HTTPS });
+function newContext(options: Parameters<Browser["newContext"]>[0] = {}) {
+  return browser.newContext({ ...options, ignoreHTTPSErrors: HTTPS }).then(watchPolicy);
+}
+async function watchPolicy(context: BrowserContext): Promise<BrowserContext> {
   // FTF-H027-P3c-1b: every page of every journey reports a Content-Security-Policy violation two
   // ways -- the browser's own `securitypolicyviolation` event and its console message -- and
   // `afterEach` fails the test on any. The policy is never bypassed for the suite.

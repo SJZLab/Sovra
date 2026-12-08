@@ -194,12 +194,13 @@ def test_placement() -> None:
 def test_live() -> None:
     cid = "FTF-H027-P3C1B-LIVE"
     live = LIVE.read_text(encoding="utf-8")
-    helper = live.split("async function newContext(", 1)[1].split("\n}\n", 1)[0]
+    helper = live.split("async function watchPolicy(", 1)[1].split("\n}\n", 1)[0]
     check(
         cid,
         "every browser context reports violations: the securitypolicyviolation event and the "
         "console message",
-        'exposeBinding("__cspViolation"' in helper
+        "{ ...options, ignoreHTTPSErrors: HTTPS }).then(watchPolicy);" in live
+        and 'exposeBinding("__cspViolation"' in helper
         and 'addEventListener("securitypolicyviolation"' in helper
         and "e.violatedDirective," in helper
         and "e.blockedURI," in helper
@@ -368,6 +369,12 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (
         LIVE,
+        "contexts no longer watched",
+        r"\.then\(watchPolicy\);",
+        ";",
+    ),
+    (
+        LIVE,
         "violations collected but never asserted",
         r'  expect\(seen, "Content-Security-Policy violations in this journey"\)'
         r"\.toEqual\(\[\]\);\n",
@@ -388,12 +395,17 @@ FAULTS: list[tuple[Path, str, str, str]] = [
 ]
 
 
+def _substitute(pattern: str, replacement: str, text: str) -> tuple[str, int]:
+    """One literal replacement of the first match (the replacement is not a template)."""
+    return re.subn(pattern, lambda _m: replacement, text, count=1)
+
+
 def run_faults() -> None:
     this = Path(__file__).resolve()
     originals = {p: p.read_text(encoding="utf-8") for p, *_ in FAULTS}
     try:
         for path, description, pattern, replacement in FAULTS:
-            mutated, count = re.subn(pattern, lambda _m, r=replacement: r, originals[path], count=1)
+            mutated, count = _substitute(pattern, replacement, originals[path])
             check("FTF-H027-P3C1B-FAULT", f"fault pattern matches: {description}", count == 1)
             if count != 1:
                 continue
