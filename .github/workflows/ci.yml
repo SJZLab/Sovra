@@ -3667,6 +3667,8 @@ jobs:
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py
       - name: Prove the QLoRA eligibility gate and the in-trainer 4-bit probe (FTF-0709-P1)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0709_p1.py
+      - name: Prove the preflight step's peak memory against the qualified headroom (FTF-0710-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0710_p1.py
       - name: Prove the owed GPU resume command's judge on real CPU runs (FTF-0709-P1-F2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0709_resume_judge.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
