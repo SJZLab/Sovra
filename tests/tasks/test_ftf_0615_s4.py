@@ -530,10 +530,13 @@ def part_runner() -> None:
     inner.runtime = limited
     limited.invoke(p2._req("k1"))
     limited.invoke(p2._req("k2"))
+    # ... and a request made afterwards on a thread that runs no case is charged to neither
+    outside = [limited.charge_model_turn() for _ in range(3)]
     check(
         "RUNNER",
         f"each case has its own budget of turns ({_TwoCases.seen}, {limited.case_termination('k1')}, {limited.case_termination('k2')})",
         _TwoCases.seen == {"k1": [True, True, False], "k2": [True, True, False]}
+        and outside == [True, True, True]
         and limited.case_termination("k1")
         == limited.case_termination("k2")
         == Term("max_steps_exceeded", "calls_unobserved", 2, "model_turn", None)
