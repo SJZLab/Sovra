@@ -1360,6 +1360,27 @@ def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
 
 # R12: values the chart must refuse to render (a substring of the refusal it must give).
 RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
+    # FTF-H027-P3c-2 (E2): the declared browser origin is the public web origin, or no render.
+    (
+        "a browser origin on another port than the public web origin",
+        ["--set", "provided.browserOrigin.port=8443"],
+        "provided.browserOrigin must be settings.publicWebOrigin",
+    ),
+    (
+        "a browser origin on another host than the public web origin",
+        ["--set", "provided.browserOrigin.host=other.sovra.invalid"],
+        "provided.browserOrigin must be settings.publicWebOrigin",
+    ),
+    (
+        "a browser origin on another scheme than the public web origin",
+        ["--set", "provided.browserOrigin.scheme=http"],
+        "provided.browserOrigin must be settings.publicWebOrigin",
+    ),
+    (
+        "a public web origin with its default port written out",
+        ["--set", "settings.publicWebOrigin=https://factory.sovra.invalid:443"],
+        "provided.browserOrigin must be settings.publicWebOrigin",
+    ),
     ("no store network", ["--set", "provided.network="], "provided.network is required"),
     ("the store network 0.0.0.0/0", ["--set", "provided.network=0.0.0.0/0"], "narrower than /0"),
     (

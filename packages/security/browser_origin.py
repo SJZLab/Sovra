@@ -8,9 +8,10 @@ resolves in. It is not an outbound destination: nothing is ever dialled on `brow
 
 Under an enforced boundary the API refuses to start unless its configured allowed origin is a
 declared `browser` endpoint, matched exactly on scheme, host and port (no wildcard). An origin is
-written the way a browser sends it, so a default port may be left out (`https://ui.corp.internal`
-is port 443, `http://...` port 80); a port that is written is used as written. No boundary checks
-nothing (unchanged); a manifest that does not load already stops the API at start.
+written exactly the way a browser sends it (FTF-H027-P3c-2): lower-case scheme, a default port left
+out (`https://ui.corp.internal` is port 443, `http://...` port 80), any other port in decimal. A
+value spelled another way is not an origin a browser would send and is refused at start. No
+boundary checks nothing (unchanged); a manifest that does not load already stops the API at start.
 
 Pure: no DNS lookup, no socket.
 """
@@ -55,11 +56,19 @@ def origin_endpoint_url(origin: object) -> str | None:
     default = _DEFAULT_PORTS.get(parsed.scheme)
     if default is None or parsed.hostname is None:
         return None
-    if parsed.path or parsed.query or parsed.fragment or "@" in parsed.netloc:
+    if "@" in parsed.netloc:
         return None
     # The host exactly as written (a mixed-case spelling is a different, undeclared origin).
     netloc = parsed.netloc
     host = netloc[: netloc.rindex(":")] if port is not None else netloc
+    # Canonical only (FTF-H027-P3c-2, E1): the origin exactly as a browser serialises it --
+    # lower-case scheme, no default port, a decimal port, nothing before or after. The login and CSRF checks
+    # compare the configured value with the browser's `Origin` as strings, so any other spelling
+    # would start the API and then admit no browser. A path, query or fragment is not part of
+    # an origin and fails the same comparison.
+    written = f"{parsed.scheme}://{host}" + ("" if port is None else f":{port}")
+    if origin != written or port == default or netloc.endswith(":"):
+        return None
     return f"{parsed.scheme}://{host}:{default if port is None else port}/"
 
 

@@ -60,7 +60,8 @@ provided:
   # The origin browsers call the API from (FTF-H027-P3c-1a): the boundary's `browser` surface,
   # exactly settings.publicWebOrigin (SOVRA_OIDC_ALLOWED_ORIGIN) as scheme, host and port (a
   # default port left out of the origin is 443 for https, 80 for http), and the private network
-  # its host resolves in. The operator's declaration, no default: left empty, `browser` is empty
+  # its host resolves in. The chart refuses to render when the two differ (FTF-H027-P3c-2); the
+  # origin itself is written as a browser sends it (lower-case scheme, no default port). The operator's declaration, no default: left empty, `browser` is empty
   # and the API refuses to start (browser_origin_not_permitted_by_private_boundary).
   browserOrigin:
     scheme: https
