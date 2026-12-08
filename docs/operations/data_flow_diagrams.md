@@ -511,7 +511,7 @@ entry_points:
   - {module: app.datasets.upload_sweeper, commands: [], flows: [F23, F26]}
   - {module: app.services.environment_preflight, commands: [], flows: [F24, F35, F36]}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
-  - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28, F37]}
+  - {module: workers.deploy.__main__, commands: [pod, serving, start], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}

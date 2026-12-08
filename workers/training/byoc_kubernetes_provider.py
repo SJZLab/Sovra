@@ -107,6 +107,7 @@ from workers.training.provisioning_security_policies import (
     ProvisioningAdmitted,
     ProvisioningBlocked,
     ProvisioningTarget,
+    ServingPodAllowance,
     admit_provisioning,
     build_job_pod_manifest,
     validate_cluster_controls,
@@ -294,6 +295,20 @@ _TEMPLATE_FIELDS = (
 _CONDITION_STATUSES = ("True", "False", "Unknown")
 
 
+def _template_projection(
+    job_spec: Mapping[str, object], pod_spec: Mapping[str, object], tolerations: object
+) -> dict[str, object]:
+    """What a Job's identity can bind: the compared Pod-spec fields (`_TEMPLATE_FIELDS`, of the
+    admitted Pod or the live template), the template's tolerations (as sent) and the Job's own
+    retry and deadline bounds."""
+    return {
+        **{field_: pod_spec.get(field_) for field_ in _TEMPLATE_FIELDS},
+        "tolerations": tolerations,
+        "backoffLimit": job_spec.get("backoffLimit"),
+        "activeDeadlineSeconds": job_spec.get("activeDeadlineSeconds"),
+    }
+
+
 # --------------------------------------------------------------------------------------------
 # Request and admission policy
 # --------------------------------------------------------------------------------------------
@@ -404,8 +419,12 @@ class AdmissionPolicy:
     allowed_egress: Endpoint
     denied_egress: Endpoint
     storage: StorageDeclaration | None = None
+    # FTF-1003-P4: the serving declaration admission may honour, for a serving provider only.
+    serving: ServingPodAllowance | None = None
 
     def __post_init__(self) -> None:
+        if self.serving is not None and not isinstance(self.serving, ServingPodAllowance):
+            raise ValueError("serving must be a ServingPodAllowance")
         if self.storage is not None and not isinstance(self.storage, StorageDeclaration):
             raise ValueError("storage must be a StorageDeclaration")
         # FTF-0805's own target validation, at configuration time: the ServiceAccount, the job
@@ -1296,6 +1315,9 @@ class BYOCKubernetesProvider:
     submission is BLOCKED (`admission_not_configured`): nothing runs on an unproven namespace."""
 
     kind = PROVIDER_KIND
+    # What admission is told this provider's pods are. Only a serving provider says "serving";
+    # a serving declaration in the policy of any other provider is an admission finding.
+    WORKLOAD = "training"
 
     def __init__(
         self,
@@ -1446,7 +1468,13 @@ class BYOCKubernetesProvider:
             return _refused(operation, "job_not_found", "no such job")
         return jobs[0]
 
-    def _sign(self, lease_id: str, held: JobLeaseRow, request: KubernetesJobRequest) -> str:
+    def _sign(
+        self,
+        lease_id: str,
+        held: JobLeaseRow,
+        request: KubernetesJobRequest,
+        projection: Mapping[str, object],
+    ) -> str:
         identity = mint_worker_job_identity(
             organization_id=uuid.UUID(self._org),
             project_id=uuid.UUID(self._project),
@@ -1454,7 +1482,8 @@ class BYOCKubernetesProvider:
             component_key=IDENTITY_COMPONENT,
             policy_version=IDENTITY_POLICY_VERSION,
             # The durable lease record is signed too: its annotation cannot be swapped.
-            allowed_object_refs=frozenset({LEASE_REF_PREFIX + held.lease_record_id}),
+            allowed_object_refs=frozenset({LEASE_REF_PREFIX + held.lease_record_id})
+            | self._template_refs(projection),
             issued_at=self._clock(),
             ttl_seconds=min(MAX_TTL_SECONDS, request.active_deadline_seconds + 3600),
             fencing_epoch=held.fencing_epoch,
@@ -1470,6 +1499,7 @@ class BYOCKubernetesProvider:
         annotations = _dict(metadata.get("annotations"))
         token, epoch = annotations.get(IDENTITY_ANNOTATION), annotations.get(EPOCH_ANNOTATION)
         record = annotations.get(LEASE_RECORD_ANNOTATION)
+        template = _dict(_dict(_dict(job.get("spec")).get("template")).get("spec"))
         try:
             created = datetime.fromisoformat(str(metadata.get("creationTimestamp")))
             # A missing or non-string token, or a naive creation time, is refused by the verifier.
@@ -1494,8 +1524,19 @@ class BYOCKubernetesProvider:
             epoch,
             IDENTITY_COMPONENT,
             IDENTITY_POLICY_VERSION,
-            frozenset({f"{LEASE_REF_PREFIX}{record}"}),
+            frozenset({f"{LEASE_REF_PREFIX}{record}"})
+            | self._template_refs(
+                _template_projection(_dict(job.get("spec")), template, template.get("tolerations"))
+            ),
         )
+
+    def _template_refs(self, projection: Mapping[str, object]) -> frozenset[str]:
+        """Object refs that bind the Job's pod template into its signed identity. None here; a
+        subclass whose template carries state the record depends on (the serving pod's plan,
+        image, probe) binds a digest of it. Signed from the ADMITTED pod and verified against the
+        live template: creation already requires the two to be equal on these fields
+        (`_template_drift`), so any later difference (a recreated Job) never verifies."""
+        return frozenset()
 
     def _job_name(self, holder_ref: str) -> str:
         digest = hashlib.sha256(f"{self._org}\n{self._project}\n{holder_ref}".encode()).hexdigest()
@@ -1780,6 +1821,8 @@ class BYOCKubernetesProvider:
             storage=(
                 None if policy.storage is None else policy.storage.bound(self._org, self._project)
             ),
+            workload=self.WORKLOAD,
+            serving=policy.serving,
         )
         pod = build_job_pod_manifest(target, name)
         metadata = cast(dict, pod["metadata"])
@@ -2099,7 +2142,16 @@ class BYOCKubernetesProvider:
         annotations = cast(dict, cast(dict, job["metadata"])["annotations"])
         annotations[LEASE_RECORD_ANNOTATION] = held.lease_record_id
         annotations[EPOCH_ANNOTATION] = str(held.fencing_epoch)
-        annotations[IDENTITY_ANNOTATION] = self._sign(lease_id, held, request)
+        annotations[IDENTITY_ANNOTATION] = self._sign(
+            lease_id,
+            held,
+            request,
+            _template_projection(
+                _dict(job.get("spec")),
+                _dict(admitted.job_manifest.get("spec")),
+                _dict(pod.get("spec")).get("tolerations"),
+            ),
+        )
         created = self._create_leased(
             job, request, fingerprint, name, lease_id, pod, admitted, held
         )

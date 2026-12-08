@@ -89,7 +89,14 @@ SERVING_START_HELP = (
     "address can hold the front's connection slots with slow requests. "
     "The front's bounds (request bytes, output tokens, duration, concurrency) hold at the "
     "serving address only: a local process on the host that holds the key can reach the "
-    "engine directly on loopback."
+    "engine directly on loopback. "
+    "On Kubernetes (SOVRA_SERVING_PROVIDER=byoc_kubernetes) you pre-provision two objects in the "
+    "namespace, and this command creates neither: the claim that holds the approved weights "
+    "(SOVRA_SERVING_BYOC_WEIGHTS_CLAIM) and the Secret key that holds the endpoint key "
+    "(SOVRA_SERVING_BYOC_KEY_SECRET, SOVRA_SERVING_BYOC_KEY_SECRET_KEY). Job admission "
+    "admits exactly those two on the serving pod, the claim mounted read-only, and refuses any "
+    "other volume or Secret reference; weights on the claim that differ from the approved "
+    "artifact's digest are refused before the engine starts."
 )
 
 
@@ -115,6 +122,9 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--deployment-key", required=True)
     start.add_argument("--config", required=True)
     start.add_argument("--min-free-storage-gb", type=int, default=50)
+    pod = serving.add_parser("pod")  # FTF-1003-P4: inside the BYOC serving Job's container
+    pod.set_defaults(starting=False, act=None)
+    pod.add_argument("--plan-part", action="append", required=True)
     return parser
 
 
@@ -125,6 +135,152 @@ def _print(document: Mapping[str, object]) -> None:
 def _event_to_stderr(event: TelemetryEvent) -> None:
     """FTF-0903 content-free events, one JSON line each on stderr (stdout stays the result)."""
     print(json.dumps({"event": event.kind, **event.fields}, sort_keys=True), file=sys.stderr)
+
+
+def _serving_pod(plan_json: str, environ: Mapping[str, str]) -> int:
+    """`serving pod`: the production pod entry. The pinned engine launcher and the installed
+    engine's identity check are fixed here; nothing selects another engine."""
+    from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
+        validate_with_pinned_vllm,
+    )
+    from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import HttpEngineProbe
+    from workers.deploy.serving_pod import (
+        API_KEY_ENV,
+        launch_pinned_engine,
+        parse_plan,
+        run_pod,
+        write_termination_message,
+    )
+
+    try:
+        plan = parse_plan(plan_json)
+    except ValueError as exc:
+        _print({"status": "USAGE_ERROR", "detail": type(exc).__name__})
+        return EXIT_USAGE
+    stop = threading.Event()
+    # the pod's own process: SIGTERM (a deletion, the Job's deadline) and SIGINT stop it cleanly
+    previous = {
+        sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGTERM, signal.SIGINT)
+    }
+    try:
+        return run_pod(
+            plan,
+            api_key=environ.get(API_KEY_ENV, ""),
+            validate=validate_with_pinned_vllm,
+            launch=launch_pinned_engine,
+            probe=HttpEngineProbe(),
+            stop=stop,
+            run_dir=Path(environ.get("TMPDIR", "/tmp")) / "serving",  # noqa: S108 -- the pod's emptyDir
+            events=_event_to_stderr,
+            emit=_print,
+            final=write_termination_message,
+        )
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+class MissingSetting(ValueError):
+    """A required declaration is not set: the usage answer names it (a name, never a value)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"{name} is not set")
+        self.name = name
+
+
+def _required(environ: Mapping[str, str], name: str) -> str:
+    value = environ.get(name, "")
+    if not value:
+        raise MissingSetting(name)
+    return value
+
+
+def _usage_detail(exc: Exception) -> str:
+    return f"{exc.name.lower()}_not_set" if isinstance(exc, MissingSetting) else type(exc).__name__
+
+
+def _byoc(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    store: Any,
+) -> int:
+    """FTF-1003-P4: `serving start|status|stop` on the operator's Kubernetes namespace
+    (SOVRA_SERVING_PROVIDER=byoc_kubernetes). The cluster access, the job identity key and the
+    durable job lease store are FTF-0804's own (workers.training's swappable factories)."""
+    from workers.deploy.byoc_serving import (
+        POD_ENTRY,
+        ByocServingController,
+        ByocServingSettings,
+        ServingKubernetesProvider,
+    )
+    from workers.training import __main__ as training
+    from workers.training.byoc_kubernetes_provider import AdmissionPolicy
+
+    if frozenset(("start", "status", "stop")).isdisjoint((args.command,)):
+        _print({"status": "USAGE_ERROR", "detail": "command_not_offered_for_provider"})
+        return EXIT_USAGE
+    settings = ByocServingSettings.from_environment(environ)
+    labels = [item for item in environ.get("SOVRA_SERVING_BYOC_JOB_LABELS", "").split(",") if item]
+    policy = AdmissionPolicy(
+        service_account=_required(environ, "SOVRA_SERVING_BYOC_SERVICE_ACCOUNT"),
+        job_labels=training._job_labels(labels),
+        probe_image=_required(environ, "SOVRA_SERVING_BYOC_PROBE_IMAGE"),
+        allowed_egress=training._endpoint(_required(environ, "SOVRA_SERVING_BYOC_ALLOWED_EGRESS")),
+        denied_egress=training._endpoint(_required(environ, "SOVRA_SERVING_BYOC_DENIED_EGRESS")),
+        # the operator's declared claim and Secret key: the only two things admission lets the
+        # serving pod carry beyond a training pod
+        serving=settings.serving.allowance(),
+    )
+    namespace = _required(environ, "SOVRA_SERVING_BYOC_NAMESPACE")
+    if store is None:
+        from workers.deploy.serving_store_binding import SqlServingStore
+
+        store = SqlServingStore.from_environment(
+            environ, organization_id, request_id=f"serving-{uuid.uuid4()}"
+        )
+    tolerations = tuple(
+        key for key in environ.get("SOVRA_SERVING_BYOC_GPU_TOLERATION_KEYS", "").split(",") if key
+    )
+    provider = ServingKubernetesProvider(
+        serving=settings.serving,
+        kubectl=training.KUBECTL_FACTORY(_required(environ, "SOVRA_SERVING_BYOC_CONTEXT")),
+        organization_id=str(organization_id),
+        project_id=str(project_id),
+        namespace=namespace,
+        admission=policy,
+        job_leases=training.BYOC_JOB_LEASES(environ, organization_id),
+        identity_key=training.BYOC_IDENTITY_KEY(environ),
+        events=_event_to_stderr,
+        **({"gpu_toleration_keys": tolerations} if tolerations else {}),
+    )
+    controller = ByocServingController(
+        organization_id=organization_id,
+        settings=settings,
+        store=store,
+        provider=provider,
+        namespace=namespace,
+        pod_entry=POD_ENTRY,
+        emit=_print,
+    )
+    result: ServingOutcome | ServingStatus
+    if args.starting:
+        loaded = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        if type(loaded) is not dict:
+            raise ValueError("the serving configuration file must hold a JSON object")
+        result = controller.start(
+            project_id=project_id,
+            model_version_id=_uuid(args.model_version_id),
+            deployment_key=args.deployment_key,
+            serving=loaded,
+        )
+    else:
+        action = {"status": controller.status, "stop": controller.stop}[args.command]
+        result = action(project_id, _uuid(args.deployment_id))
+    _print(result.to_dict())
+    ok = not isinstance(result, ServingOutcome) or result.ok
+    return EXIT_OK if ok else EXIT_BLOCKED
 
 
 def main(
@@ -177,9 +333,14 @@ def _main(
         args = _parser().parse_args(argv)
     except SystemExit:
         return EXIT_USAGE
+    plan_parts = vars(args).get("plan_part")  # only the `pod` subcommand has it
+    if plan_parts is not None:
+        return _serving_pod("".join(plan_parts), environ)
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
+        if environ.get("SOVRA_SERVING_PROVIDER", "local_nvidia") == "byoc_kubernetes":
+            return _byoc(args, environ, organization_id, project_id, store)
         settings = ServingSettings.from_environment(environ)
         request_id = f"serving-{uuid.uuid4()}"
         if store is None:
@@ -226,7 +387,7 @@ def _main(
         else:
             deployment_id = _uuid(args.deployment_id)
     except (ValueError, OSError) as exc:
-        _print({"status": "USAGE_ERROR", "detail": type(exc).__name__})
+        _print({"status": "USAGE_ERROR", "detail": _usage_detail(exc)})
         return EXIT_USAGE
 
     controller = ServingController(
