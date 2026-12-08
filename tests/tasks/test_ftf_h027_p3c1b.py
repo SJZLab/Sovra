@@ -369,6 +369,18 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (
         LIVE,
+        "a context opened outside the helper",
+        r"async function open\(",
+        "export const stray = () => browser.newContext();\nasync function open(",
+    ),
+    (
+        LIVE,
+        "the hook switched off by a condition",
+        r"\nafterEach\(\(\) => \{\n  const seen",
+        "\nif (process.env.NEVER) afterEach(() => {\n  const seen",
+    ),
+    (
+        LIVE,
         "contexts no longer watched",
         r"\.then\(watchPolicy\);",
         ";",
