@@ -27,10 +27,12 @@ under product_truth_check.SOURCE_ROOTS) plus two test scripts, and shows:
 * order per mutant (the command that last failed on a mutant of the same
   function runs first) changes how many commands a KILLED mutant costs and never
   which mutants survive: the survivors of two partial tests are exactly the
-  mutants each leaves when it judges alone, every mutant ran exactly the
+  mutants both leave green, every mutant ran exactly the
   commands the documented order gives, a timed-out command and another
-  function's killer are never moved to the front, `--fixed-order` never
-  reorders, and seven broken copies of the gate are rejected.
+  function's or another module's killer are never moved to the front,
+  `--fixed-order` never reorders, and eight broken copies of the gate are
+  rejected. The survivors are checked against an oracle built outside the
+  gate's loop: every generated mutant applied here, every command run on it.
 
 Run directly: python3 tests/tasks/test_mutation_gate.py   (exit 0 = all pass)
 """
@@ -748,14 +750,18 @@ def _survivor_keys(data: dict) -> set[tuple]:
     return {_mutant_key(m) for m in data.get("mutants", []) if m["status"] == "SURVIVED"}
 
 
-def replay_ok(mutants: list[dict], selection: list[str], reorder: bool = True) -> bool:
-    """Every mutant ran exactly the commands the documented order gives: the default order, with
-    the command that last FAILED on a mutant of the same function first (never a timeout, never
-    another function's). A survivor ran them all; a killed mutant stopped at its killer."""
+def replay_ok(
+    mutants: list[dict], selection: list[str] | dict[str, list[str]], reorder: bool = True
+) -> bool:
+    """Every mutant ran exactly the commands the documented order gives: its file's default
+    order, with the command that last FAILED on a mutant of the same function of the same file
+    first (never a timeout, never another function's). A survivor ran them all; a killed mutant
+    stopped at its killer."""
     memory: dict[tuple[str, str], str] = {}
     for m in mutants:
         fn = (m["file"], m["function"])
-        order = mg.killer_first(selection, memory.get(fn) if reorder else None)
+        chosen = selection[m["file"]] if isinstance(selection, dict) else selection
+        order = mg.killer_first(chosen, memory.get(fn) if reorder else None)
         if m["status"] == "SURVIVED":
             expected = len(order)
         elif m["killed_by"] in order:
@@ -769,9 +775,35 @@ def replay_ok(mutants: list[dict], selection: list[str], reorder: bool = True) -
     return bool(mutants)
 
 
+def direct_survivors(repo: Path, commands: list[str]) -> dict[str, set[tuple]]:
+    """For each command, the mutants it leaves green, found WITHOUT the gate's loop: every
+    generated mutant is applied here and every command is run on it, one fresh process each,
+    in no remembered order. This is the oracle no fault in the loop can reach."""
+    rel = "apps/api/guard.py"
+    path = repo / rel
+    original = path.read_bytes()
+    generated = mg.generate_mutants(rel, original, None, mg.OPERATORS)
+    check(CID, "oracle: the fixture's mutants fit under the gate's cap", 0 < len(generated) <= 200)
+    green: dict[str, set[tuple]] = {cmd: set() for cmd in commands}
+    with tempfile.TemporaryDirectory(prefix="mutation-gate-oracle-") as pyc:
+        env = dict(os.environ, PYTHONPYCACHEPREFIX=pyc, PYTHONDONTWRITEBYTECODE="1")
+        try:
+            for m in generated:
+                path.write_bytes(m.apply(original))
+                for cmd in commands:
+                    done = subprocess.run(
+                        cmd, shell=True, cwd=repo, env=env, capture_output=True, timeout=120
+                    )
+                    if done.returncode == 0:
+                        green[cmd].add((m.file, m.function, m.operator, m.line, m.summary))
+        finally:
+            path.write_bytes(original)
+    return green
+
+
 def order_scenario_ok(repo: Path, gate: Path, oracle: set[tuple]) -> tuple[bool, str]:
-    """What a correct gate must do with two partial tests: exactly the survivors both leave when
-    each judges alone (`oracle`, which no order can touch), and the documented commands."""
+    """What a correct gate must do with two partial tests: exactly the mutants both leave green
+    when each is run on every mutant outside the gate (`oracle`), and the documented commands."""
     code, _, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", MEDIUM, gate=gate)
     mutants = data.get("mutants", [])
     killers = {m["killed_by"] for m in mutants if m["status"] == "KILLED"}
@@ -847,6 +879,35 @@ def _load_gate(path: Path, name: str) -> object:
     return module
 
 
+TWO = f"{PY} tests/test_two.py"
+STRONG_TWO = f"{PY} tests/test_strong_two.py"
+GUARD2 = """class Bad(Exception):
+    pass
+
+
+def normalize(value):
+    if not isinstance(value, str):
+        raise Bad("text required")
+    return value.strip()
+"""
+TWO_TEST = """import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "apps" / "api"))
+import guard2
+
+def bad(value):
+    try:
+        guard2.normalize(value)
+    except guard2.Bad:
+        return True
+    return False
+
+assert bad(5)
+assert not bad("a")
+assert guard2.normalize(" a ") == "a"
+assert guard2.normalize("a ") == "a"
+assert guard2.normalize(" a") == "a"
+"""
 _KEY = "(m.file, m.function)"
 _MOVE = "    return [killer, *chosen[:at], *chosen[at + 1 :]]\n"
 
@@ -889,17 +950,22 @@ def test_the_last_killer_runs_first_and_no_verdict_changes(repo: Path, base: Pat
     medium = repo / "tests" / "test_medium.py"
     medium.write_text(MEDIUM_TEST, encoding="utf-8")
     try:
-        # The oracle no order can touch: each test judging alone. A mutant survives two
-        # independent tests exactly when it survives each of them.
-        _, _, weak_alone = run_gate(repo, *FILES, "--test", WEAK)
-        _, _, medium_alone = run_gate(repo, *FILES, "--test", MEDIUM)
-        oracle = _survivor_keys(weak_alone) & _survivor_keys(medium_alone)
+        # The oracle: each command run on every mutant outside the gate. A mutant survives two
+        # independent tests exactly when each of them leaves it green.
+        green = direct_survivors(repo, [WEAK, MEDIUM, STRONG])
+        oracle = green[WEAK] & green[MEDIUM]
         check(
             CID,
-            f"order: each test alone leaves survivors the other kills ({len(oracle)} common)",
-            bool(oracle)
-            and oracle < _survivor_keys(weak_alone)
-            and oracle < _survivor_keys(medium_alone)
+            f"oracle: each partial test leaves mutants green that the other kills, and the "
+            f"strong test leaves none ({len(green[WEAK])}, {len(green[MEDIUM])}, "
+            f"{len(oracle)} common, {len(green[STRONG])})",
+            bool(oracle) and oracle < green[WEAK] and oracle < green[MEDIUM] and not green[STRONG],
+        )
+        _, _, weak_alone = run_gate(repo, *FILES, "--test", WEAK)
+        check(
+            CID,
+            "order: one command alone leaves exactly the mutants it leaves green outside the gate",
+            _survivor_keys(weak_alone) == green[WEAK]
             and all(m["commands_run"] == 1 for m in weak_alone.get("mutants", [])),
         )
         ok, detail = order_scenario_ok(repo, GATE, oracle)
@@ -980,6 +1046,68 @@ def test_the_last_killer_runs_first_and_no_verdict_changes(repo: Path, base: Pat
             bool(data6.get("mutants"))
             and not replay_ok(data6.get("mutants", []), [WEAK, STRONG], reorder=False),
         )
+        # Two modules that each have a function of the same name. The unchanged proof kills
+        # guard.py's mutants and names guard2 too (so it is selected there) but kills none of
+        # guard2's: its kill in guard.normalize must not put it first for guard2.normalize.
+        two = repo / "apps" / "api" / "guard2.py"
+        two.write_text(GUARD2, encoding="utf-8")
+        (repo / "tests" / "test_two.py").write_text(TWO_TEST, encoding="utf-8")
+        (repo / "tests" / "test_strong_two.py").write_text(
+            STRONG_TEST + "\n# guard2 is named here: selected for it, kills nothing in it\n",
+            encoding="utf-8",
+        )
+        _git(repo, "add", "apps/api/guard2.py", "tests/test_two.py", "tests/test_strong_two.py")
+        _git(repo, "commit", "-q", "-m", "second module")
+        try:
+            both = ["--files", "apps/api/guard.py", "apps/api/guard2.py"]
+            per_file = {
+                "apps/api/guard.py": [TWO, STRONG_TWO],
+                "apps/api/guard2.py": [TWO, STRONG_TWO],
+            }
+
+            def two_files_ok(gate: Path) -> tuple[bool, str]:
+                code, _, data = run_gate(
+                    repo, *both, "--test", TWO, "--also-test", STRONG_TWO, gate=gate
+                )
+                ms = data.get("mutants", [])
+                first = [
+                    m
+                    for m in ms
+                    if m["file"] == "apps/api/guard.py"
+                    and m["function"] == "normalize"
+                    and m["killed_by"] == STRONG_TWO
+                ]
+                second = [
+                    m
+                    for m in ms
+                    if m["file"] == "apps/api/guard2.py" and m["function"] == "normalize"
+                ]
+                ok = (
+                    code == 0
+                    and bool(first)
+                    and bool(second)
+                    and all(m["killed_by"] == TWO and m["commands_run"] == 1 for m in second)
+                    and replay_ok(ms, per_file)
+                )
+                return ok, f"exit {code}, {len(first)} and {len(second)} mutants of normalize"
+
+            ok, detail = two_files_ok(GATE)
+            check(
+                CID,
+                f"order: a kill in one module's function is not remembered for another module's "
+                f"function of the same name ({detail})",
+                ok,
+            )
+            by_name = _broken_gate(base / "order8", _KEY, "(0, m.function)")
+            ok, detail = two_files_ok(by_name)
+            check(
+                CID,
+                f"fault injection: a gate that remembers a killer by function name alone is "
+                f"rejected ({detail})",
+                not ok,
+            )
+        finally:
+            _git(repo, "reset", "-q", "--hard", "HEAD~1")
         # A killer_first that admits a command that was not selected for the module.
         unselected = _broken_gate(
             base / "order7",

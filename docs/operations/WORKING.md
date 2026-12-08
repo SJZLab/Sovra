@@ -54,8 +54,8 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    **A wiring change updates the page.** When an entry point starts to reach a control, update
    docs/operations/security_architecture.md in the same PR; its test runs on every source change.
    **The mutation gate judges a mutant by the tests that reference its module**
-   (scripts/mutation_gate.py): import the module you prove by name in its task test. CI runs the
-   task tests the PR changes (`--test`), then every unchanged tests/tasks and tests/reference
+   (scripts/mutation_gate.py): import the module you prove by name in its task test. CI passes the
+   task tests the PR changes (`--test`) and every unchanged tests/tasks and tests/reference
    file that references a changed module (`--also-test`). Run it locally with the same two
    lists; a mutant only an integration suite kills needs a task test. An `--also-test` that
    is red before any mutation fails the gate: your change broke a proof you did not edit, so

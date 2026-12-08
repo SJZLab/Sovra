@@ -87,17 +87,20 @@ a new function starts from the default order again. So `killed_by` names the fir
 did not pass in the order used, which can be an unchanged proof even where one of the pull
 request's own tests would also have killed the mutant.
 PRECONDITION: this cannot change which mutants survive only while each command's result does
-not depend on which commands ran before it on the same mutant. A mutant survives only when
-every selected command passes and is killed when any one fails; independent commands give the
-same set of failures in any order. The gate has always relied on this: the default order follows
-measured baseline times, which differ from run to run. CI's commands are separate processes; one
-that needs another's leftovers is a defect in that proof. Commands coupled through a shared file
-(one writes what another checks) can be killed or survive by order: pass `--fixed-order` for
-those, which never moves a killer to the front. `commands_run` in the
+not depend on which commands ran before it, on this mutant or an earlier one. A mutant survives
+only when every selected command passes and is killed when any one fails; independent commands
+give the same set of failures in any order. The gate has always relied on this: the default
+order follows measured baseline times, which differ from run to run. CI's commands are separate
+processes; one that needs another's leftovers is a defect in that proof. Commands coupled
+through a shared file (one writes what another checks) can be killed or survive by order: pass
+`--fixed-order` for those, which never moves a killer to the front. `commands_run` in the
 JSON records how many commands each mutant was run against; a survivor's is always its whole
 selection. Without the reordering, a function only an unchanged proof protects paid for every
 passing proof before it on each of its mutants (2026-12-08: two pull requests' gates were
 measured by their workers at 98 and 145 minutes against the job's 90, every mutant killed).
+The reordering can also cost time: a remembered command that passes on a later mutant of its
+function is one whole passing run before the command that kills it. And the KILLED / TIMEOUT
+split can differ by order (both count as killed).
 
 Exit: 0 = no unallowlisted survivor; 1 = survivor(s), or the tests are
 already red on the unmutated tree; 2 = usage/configuration error (including
@@ -1325,6 +1328,7 @@ def _write_json(
         "head": _git(root, "rev-parse", "HEAD").strip(),
         "targets": {k: (sorted(v) if v is not None else "all") for k, v in targets.items()},
         "tests": args.test,
+        "fixed_order": bool(args.fixed_order),
         "baseline": baseline,
         "generated": len(generated),
         "run": len(mutants),
