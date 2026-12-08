@@ -2211,6 +2211,8 @@ docs/spec-matrix.yaml. It never invents criteria.)
   - FTF-1804-F3, added 2026-12-03: four literal dynamic-import spellings are unseen and unnamed in the page's limits (`import_module(name=...)`, `importlib.__import__`, an aliased `__import__`, a module-level constant as the name); a call site's flow id is not checked against its process and transport class, and an entry point's flows are not checked to be a subset of its reachable call sites' flows (a fault each).
   - FTF-0808-F3, added 2026-12-03: the CLI prints only `termination_blocked` and never the provider's reason (surface the sub-code); a ledger refusal at `compute-cost --record` write time exits 2, not 3, on a race-only path.
   - FTF-0615: the `_asks_for_a_call` survivor and the stale docstring are folded into slice S3; max steps over model turns is slice S4.
+  - FTF-0705-F2 (from the FTF-0708 whole-task review, 2026-12-08): the stored device profile does not record the version of the probe that produced it, so a profile from an older probe reads as current.
+  - FTF-0801-F1, added 2026-12-08: the device lease has no project column, and a training record is not bound to its conversation; with FTF-0803, the trainer child runs in no cgroup of its own (containment of memory and processes rests on the lease alone).
 
 ## Parked (item-level blockers — relay continues other work; Control plane resolves)
 - **FTF-1603 Restore automation: PARKED before any code (unclear DoD; no sliced contract for its inputs), 2026-12-08T1640Z, lane B.**

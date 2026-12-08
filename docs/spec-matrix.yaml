@@ -9946,15 +9946,27 @@ FTF-0707:
   proving_symbol: validate_chat_template
   proving_test: tests/tasks/test_ftf_0707.py
 FTF-0708:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: LoRA integration through Axolotl
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0707, FTF-R003
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 2e910111f8a54de79f3c47290f066ae80d69916e
+  implementation_state: IMPLEMENTED
+  notes: >-
+    CERTIFIED (L2) 2026-12-08, whole task, certifier session_01TEaAUyQHo9Tw6XNHxkAU36 on tree
+    2e910111 (slices FTF-0708-P1 PR #1293, FTF-0708-P2 PR #1305, and FTF-R003-P4 with F1 and F2, PRs
+    #1291, #1316, #1320). A real LoRA run through the pinned Axolotl on CPU updates only adapter
+    tensors, persists its state and exposes the trainer's own per-step series (loss, gradient norm,
+    learning rate, supervised tokens). The base directory's manifest hash is bound at compile and
+    checked by `training-job run` before the first beat, on resume and by the supervisor before the
+    first child and after the run: a changed base is `base_modified`, a non-finite loss or gradient
+    is `non_finite_loss`, a step trained on no supervised token is `no_supervised_tokens`; each gets
+    no receipt, a quarantined output and nothing published. Held on 2026-12-08 for one unexercised
+    supervisor check, closed by FTF-R003-P4-F2. No new real-GPU row: bf16 LoRA on CUDA is owed under
+    FTF-R003 in docs/certifications/gpu-owed.md. Follow-up FTF-0708-F1. kind=retained_feature;
+    requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0707, FTF-R003
+  proof_state: L2-CERTIFIED
+  proving_symbol: training_metrics
+  proving_test: tests/tasks/test_ftf_0708_p1.py
 FTF-0708A:
   certification_state: NONE
   criticality: MUST
