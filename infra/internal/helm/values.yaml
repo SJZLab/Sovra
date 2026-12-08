@@ -169,8 +169,9 @@ classes:
   priority: {serving: 1000000, control: 900000, evaluation: 100000, training: 10000}
   quotas:
     serving: {pods: "8"}
-    control: {pods: "100"}
-    evaluation: {pods: "4"}
+    # No GPU outside training (serving's comes with its workload).
+    control: {pods: "100", requests.nvidia.com/gpu: "0"}
+    evaluation: {pods: "4", requests.nvidia.com/gpu: "0"}
     training: {pods: "2", requests.nvidia.com/gpu: "2"}
 
 # FTF-R008-P2c-QW: the GPU nodes. The training worker template and the orphan sweeper share this

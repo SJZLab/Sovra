@@ -75,7 +75,7 @@ entries:
     license: proprietary
     notes: >-
       FTF-R008-P2c-QW: shipped as the PodTemplate `training-worker` (class training, one GPU, the
-      GPU nodes' selector, the sovra-worker ServiceAccount, its own database role). UNWIRED: no
+      GPU nodes' selector, the sovra-worker ServiceAccount, the sovra_app role shared with the API). UNWIRED: no
       product code instantiates it yet; FTF-0801 (the Temporal worker and its job supervisor) will.
       The chart's optional training-worker-probe Job runs its CPU environment check under the
       boundary (BLOCKED without an NVIDIA GPU).
@@ -103,7 +103,7 @@ entries:
     backup: none (an independent periodic process; its records are in PostgreSQL)
     license: proprietary
     notes: >-
-      FTF-0809-P3 in the chart: one replica on the GPU nodes' selector, its own database role only.
+      FTF-0809-P3 in the chart: one replica on the GPU nodes' selector, the sovra_app role only (shared with the API).
       With no host process view in a pod (no hostPID), its GPU-process check answers
       host_process_view_unavailable (FTF-0809-F2 adds the Kubernetes form).
 

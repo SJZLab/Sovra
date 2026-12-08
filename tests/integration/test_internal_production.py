@@ -1344,6 +1344,36 @@ WORKER_SECRETS = {
 }
 
 
+def secret_refs(spec: dict[str, Any]) -> set[tuple[str, str]]:
+    """Every (Secret, key) a pod spec can read: secret volumes and projected secret sources (their
+    items, or "*" for the whole Secret when they list none), env secretKeyRef and envFrom secretRef
+    ("*") of every container and init container."""
+    refs: set[tuple[str, str]] = set()
+
+    def add(name: object, items: object) -> None:
+        keys = [
+            i.get("key") for i in (items if isinstance(items, list) else []) if isinstance(i, dict)
+        ]
+        for key in keys or ["*"]:
+            refs.add((str(name), str(key)))
+
+    for v in spec.get("volumes") or []:
+        if "secret" in v:
+            add((v["secret"] or {}).get("secretName"), (v["secret"] or {}).get("items"))
+        for src in (v.get("projected") or {}).get("sources") or []:
+            if "secret" in src:
+                add((src["secret"] or {}).get("name"), (src["secret"] or {}).get("items"))
+    for c in [*(spec.get("containers") or []), *(spec.get("initContainers") or [])]:
+        for e in c.get("env") or []:
+            ref = (e.get("valueFrom") or {}).get("secretKeyRef")
+            if ref:
+                refs.add((str(ref.get("name")), str(ref.get("key"))))
+        for e in c.get("envFrom") or []:
+            if "secretRef" in e:
+                refs.add((str((e["secretRef"] or {}).get("name")), "*"))
+    return refs
+
+
 def ftf0805_pod_findings(tmpl: dict[str, Any], gpu: int) -> list[str]:
     """FTF-0805's own pod-security check (`_check_pod_spec`, imported unchanged) on a worker
     template's pod. Its storage-shape part (`_check_storage_pod`, the BYOC job's I/O) is not
@@ -1427,12 +1457,8 @@ def check_classes(docs: Docs) -> list[str]:
         spec = tmpl["spec"]
         if spec.get("serviceAccountName") != "sovra-worker":
             errors.append(f"R14: {wl} does not run as sovra-worker")
-        mounted = set()
-        for v in spec.get("volumes") or []:
-            for src in (v.get("projected") or {}).get("sources") or []:
-                sec = src.get("secret") or {}
-                for item in sec.get("items") or []:
-                    mounted.add((sec.get("name"), item.get("key")))
+        # Every Secret the pod can read, in any form; a CA certificate (ca.crt) is not a credential.
+        mounted = {ref for ref in secret_refs(spec) if ref[1] != "ca.crt"}
         values = {
             **yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))["secrets"],
             **(yaml.safe_load(VALUES.read_text(encoding="utf-8")).get("secrets") or {}),
@@ -2440,6 +2466,37 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         "a worker template mounting the API's Secret",
         lambda d: _template(d, "training-worker")["volumes"][-1]["projected"]["sources"].append(
             {"secret": {"name": "sovra-api", "items": [{"key": "oidc_client_secret", "path": "x"}]}}
+        ),
+    ),
+    (
+        "R14",
+        "a worker template with a plain secret volume of the API's Secret",
+        lambda d: _template(d, "training-worker")["volumes"].append(
+            {"name": "api", "secret": {"secretName": "sovra-api"}}
+        ),
+    ),
+    (
+        "R14",
+        "a worker template reading the API's Secret through secretKeyRef",
+        lambda d: _template(d, "evaluation-worker")["containers"][0]["env"].append(
+            {
+                "name": "X",
+                "valueFrom": {"secretKeyRef": {"name": "sovra-api", "key": "oidc_client_secret"}},
+            }
+        ),
+    ),
+    (
+        "R14",
+        "the sweeper with every database role through envFrom",
+        lambda d: _first(d, "Deployment", "orphan-sweeper")["spec"]["template"]["spec"][
+            "containers"
+        ][0].update(envFrom=[{"secretRef": {"name": "sovra-database"}}]),
+    ),
+    (
+        "R14",
+        "a worker template projecting a whole Secret (no items)",
+        lambda d: _template(d, "training-worker")["volumes"][-1]["projected"]["sources"].append(
+            {"secret": {"name": "sovra-database"}}
         ),
     ),
     (
@@ -4252,7 +4309,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         ),
     ]
     # F1g: the `temporal` key is dedicated to Temporal's roles: its allowed client IDs are exactly
-    # theirs (README step 3), so a role on that key that is not one of them mints nothing.
+    # theirs (README step 2), so a role on that key that is not one of them mints nothing.
     client_ids = []
     for name, _, _ in TEMPORAL_ROLES:
         cid = bao("read", "-field=client_id", f"identity/oidc/role/temporal-{name}", token=root)
@@ -4304,6 +4361,9 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         "read", "-field=token", "identity/oidc/token/temporal-intruder", token=login.stdout.strip()
     )
     failed = [x.stderr[-300:] for x in [*steps, login] if x.returncode != 0]
+    print(
+        f"info L15 OpenBao on a role outside the key's client IDs: {intruder.stderr.strip()[-300:]}"
+    )
     live_check(
         "L15",
         "the `temporal` key is dedicated: a role on it outside its allowed client IDs mints no token",

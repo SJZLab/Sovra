@@ -9,7 +9,7 @@ supervisor) will. The placement proof (L18) instantiates them as Jobs to show th
 admits them in the restricted namespace and counts them against their class quota.
 
 Every worker runs as the `sovra-worker` ServiceAccount (no token, no RBAC) with the Secret mounts
-of its compact-placement service: its own database role (sovra_app), the Factory object-store
+of its compact-placement service: the sovra_app database role (shared with the API, as in the compact placement), the Factory object-store
 identity and, for evaluation, its SSE-C key; no other component's Secret.
 
 The orphan sweeper (FTF-0809-P3) is a Deployment: an independent periodic process. It shares the
