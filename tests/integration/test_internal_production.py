@@ -443,7 +443,17 @@ def check_rendered(docs: Docs) -> list[str]:
                 f"{name}/{c['name']}: does not drop every capability",
             )
             resources = json.dumps(c.get("resources") or {})
-            check("R03", "nvidia.com/gpu" not in resources, f"{name}: a GPU outside P2c")
+            # FTF-R008-P2c-QW: only a training-class `training-worker` pod may hold a GPU, exactly
+            # one, its request equal to its limit (R14 requires it on the training template).
+            gpu = c.get("resources") or {}
+            gpu_ok = "nvidia.com/gpu" not in resources or (
+                name == "training-worker"
+                and tmpl["spec"].get("priorityClassName") == f"{RELEASE}-training"
+                and (gpu.get("requests") or {}).get("nvidia.com/gpu")
+                == (gpu.get("limits") or {}).get("nvidia.com/gpu")
+                == "1"
+            )
+            check("R03", gpu_ok, f"{name}: a GPU outside the training worker's one")
             text = json.dumps(c)
             check("R03", "docker.sock" not in text, f"{name}: names the Docker socket")
 
