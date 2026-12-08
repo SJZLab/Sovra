@@ -43,6 +43,7 @@ import {
   networkError,
   uiError,
   type UiError,
+  accessError,
 } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
 import { journeyHref } from "./journey_href";
@@ -523,6 +524,10 @@ type ReportError = UiError & { reference?: string };
 
 function replyError(lead: string, reply: Reply, locale: Locale): ReportError {
   const code = detailOf(reply.body);
+  // FTF-UX07 (N1): an access refusal is the shared text (reason, then its next step).
+  const access = accessError(code, locale);
+  // The shared text names the refusal; the raw code is not repeated to the user.
+  if (access) return { ...access, message: `${lead} ${access.message}` };
   const reason = code ? errorText(code, locale) : null;
   if (code && !reason) {
     // A code this screen does not know: say so in the user's language, keep the code as a

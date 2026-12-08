@@ -54,6 +54,8 @@ import {
   resolveLocale,
   type ErrorSummaryItem,
   type Locale,
+  useFocusNext,
+  useRequestAnnouncer,
 } from "../ui";
 import { SelectField, StatusLine } from "./form_controls";
 import { isOneOf, isString } from "./guards";
@@ -357,33 +359,61 @@ function RequirementsPanelInner({
 
   // The submit button disables itself while its request is in flight, which drops keyboard focus;
   // hand it back once the request has settled.
+  // FTF-UX07: Save stays focusable while busy (no refocus needed); a Retry keeps its error view
+  // and busy button on screen until it settles, then focus goes to the section or back to the
+  // error, and the result is announced.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusNext = useFocusNext();
+  const announcer = useRequestAnnouncer("requirements-request-status");
+  const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
+  const [requirementsRetrying, setRequirementsRetrying] = useState(false);
+  const [budgetRetrying, setBudgetRetrying] = useState(false);
+  // A Save pressed without focus on it (a pointer that does not focus, or the form's submit from a
+  // script) leaves focus on <body>: give it to the submit when the save settles -- only then, so
+  // focus is never taken from anywhere the user went.
   const refocusSubmit = useRef(false);
   useEffect(() => {
     if (!saving && refocusSubmit.current) {
       refocusSubmit.current = false;
-      document.getElementById("budget-policy-submit")?.focus();
+      if (!document.activeElement || document.activeElement === document.body) {
+        document.getElementById("budget-policy-submit")?.focus();
+      }
     }
   }, [saving]);
 
   const requirementsSeq = useRef(0);
-  async function refreshRequirements(): Promise<void> {
+  async function refreshRequirements(retry = false): Promise<void> {
     const seq = ++requirementsSeq.current;
-    setRequirements({ state: "loading" });
+    if (retry) {
+      setRequirementsRetrying(true);
+      announcer.start(tm("requirementsLoading", locale));
+    } else setRequirements({ state: "loading" });
     const outcome = await requestJson(requirementsUrl(apiBaseUrl, organizationId, projectId), {
       credentials: "include",
     });
     // Only the latest GET reports (same token as the budget load).
     if (seq !== requirementsSeq.current) return;
+    setRequirementsRetrying(false);
+    const settle = (count: number | null) => {
+      if (!retry) return;
+      announcer.finish(count === null ? null : tm("requirementsResult", locale, { count }));
+      focusNext(() =>
+        find(count === null ? '[data-testid="requirements-error"]' : "#req-critical-heading"),
+      );
+    };
     if (!outcome.ok) {
       setRequirements({ state: "failed", failure: outcome.failure });
+      settle(null);
       return;
     }
     const rows = parseRequirements(outcome.body);
     if (rows === null) {
       setRequirements({ state: "failed", failure: { kind: "malformed" } });
+      settle(null);
       return;
     }
     setRequirements({ state: "ready", data: rows });
+    settle(rows.length);
   }
 
   // The first load fills an untouched form; a late or repeated load never overwrites typing.
@@ -400,21 +430,34 @@ function RequirementsPanelInner({
   // version back after a save nor re-show a stale state. The form exists only once the latest GET
   // has answered, so a save always follows the latest load.
   const budgetSeq = useRef(0);
-  async function refreshBudgetPolicy(): Promise<void> {
+  async function refreshBudgetPolicy(retry = false): Promise<void> {
     const seq = ++budgetSeq.current;
-    setBudget({ state: "loading" });
+    if (retry) {
+      setBudgetRetrying(true);
+      announcer.start(tm("budgetLoading", locale));
+    } else setBudget({ state: "loading" });
+    const settle = (ok: boolean) => {
+      if (!retry) return;
+      announcer.finish(ok ? tm("budgetLoadedResult", locale) : null);
+      focusNext(() =>
+        find(ok ? "#req-budget-heading" : '[data-testid="budget-policy-load-error"]'),
+      );
+    };
     const outcome = await requestJson(budgetPolicyUrl(apiBaseUrl, organizationId, projectId), {
       credentials: "include",
     });
     if (seq !== budgetSeq.current) return;
+    setBudgetRetrying(false);
     if (!outcome.ok) {
       // A 404 is "no policy yet" (the route answers `not_found` for a missing policy and for a
       // project it cannot show; creating one then answers 404 for the latter, which is shown).
       if (outcome.failure.kind === "http" && outcome.failure.status === 404) {
         setBudget({ state: "missing" });
+        settle(true);
         return;
       }
       setBudget({ state: "failed", failure: outcome.failure });
+      settle(false);
       return;
     }
     const policy = parseBudgetPolicy(outcome.body);
@@ -424,10 +467,12 @@ function RequirementsPanelInner({
       policy.project_id !== projectId
     ) {
       setBudget({ state: "failed", failure: { kind: "malformed" } });
+      settle(false);
       return;
     }
     setBudget({ state: "ready", policy });
     seedForm(policy);
+    settle(true);
   }
 
   // Runs once per identity (the component is re-keyed on a prop change), not on every render:
@@ -551,6 +596,7 @@ function RequirementsPanelInner({
 
   return (
     <div
+      ref={rootRef}
       data-testid="requirements-panel"
       lang={lang}
       dir={dirFor(locale)}
@@ -561,6 +607,7 @@ function RequirementsPanelInner({
       }}
     >
       <h2 style={{ fontSize: "var(--font-title)" }}>{tm("panelTitle", locale)}</h2>
+      {announcer.region}
 
       <section data-testid="security-profile-summary" aria-labelledby="req-security-heading">
         <h3 id="req-security-heading">{tm("securityHeading", locale)}</h3>
@@ -571,21 +618,24 @@ function RequirementsPanelInner({
       </section>
 
       <section data-testid="critical-behavior-requirements" aria-labelledby="req-critical-heading">
-        <h3 id="req-critical-heading">{tm("criticalHeading", locale)}</h3>
+        <h3 id="req-critical-heading" tabIndex={-1}>
+          {tm("criticalHeading", locale)}
+        </h3>
         {requirements.state === "loading" && (
           <div data-testid="requirements-loading">
             <Pending label={tm("requirementsLoading", locale)} locale={locale} />
           </div>
         )}
         {requirements.state === "failed" && (
-          <div data-testid="requirements-error">
+          <div data-testid="requirements-error" tabIndex={-1}>
             <Banner kind="error" locale={locale}>
               {`${tm("requirementsLoadFailed", locale)} ${mandateFailureMessage(requirements.failure, "project", locale)}`}
             </Banner>
             <Button
               variant="secondary"
               data-testid="requirements-retry-button"
-              onClick={() => void refreshRequirements()}
+              busy={requirementsRetrying}
+              onClick={() => void refreshRequirements(true)}
             >
               {tm("retry", locale)}
             </Button>
@@ -679,21 +729,24 @@ function RequirementsPanelInner({
       </section>
 
       <section data-testid="budget-policy-section" aria-labelledby="req-budget-heading">
-        <h3 id="req-budget-heading">{tm("budgetHeading", locale)}</h3>
+        <h3 id="req-budget-heading" tabIndex={-1}>
+          {tm("budgetHeading", locale)}
+        </h3>
         {budget.state === "loading" && (
           <div data-testid="budget-policy-loading">
             <Pending label={tm("budgetLoading", locale)} locale={locale} />
           </div>
         )}
         {budget.state === "failed" && (
-          <div data-testid="budget-policy-load-error">
+          <div data-testid="budget-policy-load-error" tabIndex={-1}>
             <Banner kind="error" locale={locale}>
               {`${tm("budgetLoadFailed", locale)} ${mandateFailureMessage(budget.failure, "budget", locale)}`}
             </Banner>
             <Button
               variant="secondary"
               data-testid="budget-policy-retry-button"
-              onClick={() => void refreshBudgetPolicy()}
+              busy={budgetRetrying}
+              onClick={() => void refreshBudgetPolicy(true)}
             >
               {tm("retry", locale)}
             </Button>
@@ -824,7 +877,7 @@ function RequirementsPanelInner({
                 type="submit"
                 variant="primary"
                 data-testid="budget-policy-submit-button"
-                disabled={saving}
+                busy={saving}
               >
                 {creating ? tm("budgetCreate", locale) : tm("budgetSave", locale)}
               </Button>

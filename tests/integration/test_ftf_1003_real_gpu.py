@@ -250,6 +250,28 @@ def main() -> None:
             f"controller health live and ready ({out})",
             rc == 0 and out[-1]["live"] and out[-1]["ready"],
         )
+        # FTF-1005's row: one fresh probe round against the real engine (a new probe, so the
+        # native health discrimination runs): ready, nothing unsafe, every step taken
+        from workers.deploy.adapters.vllm_adapter.serving_health_checks import (
+            ServingHealthChecks,
+        )
+
+        report = ServingHealthChecks().check(
+            f"127.0.0.1:{port}",
+            str(p2i.SERVING["served_model_name"]),
+            os.environ.get("SOVRA_FTF1003_API_KEY", ""),
+            engine=f"127.0.0.1:{env['SOVRA_SERVING_ENGINE_PORT']}",
+        )
+        # imported only here, after the GPU and input checks: a host without the task doubles'
+        # dependencies still reports BLOCKED_EXTERNAL rather than crashing on import
+        sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+        import ftf_1003_serving_harness as harness
+
+        problems = harness.ftf_1005_problems(report)
+        p2i.check(
+            f"FTF-1005 on the real engine: one fresh probe round is ready with every step ({problems} {report.to_dict()})",
+            problems == [],
+        )
         rc, out = p2i.run_cli(["serving", "status", *args], env)
         p2i.check(f"status ready ({out})", rc == 0 and out[-1]["observed_state"] == "ready")
         front_under_load(

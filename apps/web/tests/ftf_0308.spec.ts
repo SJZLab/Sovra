@@ -383,7 +383,10 @@ test("a 403 from the route is surfaced as-is: the UI never authorizes the effect
   enqueue("POST", MAP_URL, fail(403, "role_not_authorized"));
   fireEvent.click(screen.getByTestId("map-button"));
   await waitFor(() => expect(screen.getByTestId("write-error")).toBeTruthy());
-  expect(screen.getByTestId("write-error").textContent).toBe("role_not_authorized");
+  // FTF-UX07 (N1): the shared access text (was this screen's own wording or the bare code).
+  expect(screen.getByTestId("write-error").textContent).toBe(
+    "You do not have permission for this action.",
+  );
   expect(screen.getByTestId("mapping-state-label").textContent).toContain("Not mapped");
 });
 
@@ -645,11 +648,12 @@ test("UX05 round 2: an unrecognized backend error code is data (shown verbatim, 
   fireEvent.click(screen.getByTestId("load-artifacts-button"));
   await waitFor(() => expect(screen.getByTestId(`artifact-row-${ART_READY}`)).toBeTruthy());
   fireEvent.click(screen.getByTestId(`artifact-select-button-${ART_READY}`));
-  enqueue("POST", MAP_URL, fail(403, "role_not_authorized"));
+  // FTF-UX07: role_not_authorized is now a known access code; a genuinely unknown one stands in.
+  enqueue("POST", MAP_URL, fail(403, "brand_new_backend_code"));
   fireEvent.click(screen.getByTestId("map-button"));
   await waitFor(() => expect(screen.getByTestId("write-error")).toBeTruthy());
-  // "role_not_authorized" is not in the translated dictionary -- it is backend data, shown verbatim.
-  expect(screen.getByTestId("write-error").textContent).toBe("role_not_authorized");
+  // An unknown code is not in the translated dictionary -- it is backend data, shown verbatim.
+  expect(screen.getByTestId("write-error").textContent).toBe("brand_new_backend_code");
 });
 
 // -- UX05 round 2 (second L2 return, PR #972) -----------------------------------------------

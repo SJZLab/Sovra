@@ -77,6 +77,17 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    an unclassified import is RED; the derived rows of the page are a generated block, rewritten
    only with `--write` and never by hand. On a conflict in that page take main's block, then
    `--write`.
+   **Run what you quote.** A command quoted in a PR description or an owed-evidence row is run
+   as written before the push, and its exit code is pasted (2026-12-03: an owed real-GPU command
+   had lost its entry point and exited 0 on any host). For a web change the gate is vitest, the
+   live suites and every `*-ui-real-api-integration` proof, not the first two alone.
+   **No secret on a command line.** A start script, a test or a hook never passes a secret as a
+   command argument (`--password`, `--pw`, `-p "$(...)"`, `python -c ... "$secret"`): a command
+   line is readable by every process in the container and by users on the node. Use the tool's
+   environment or file form (2026-12-03: six start scripts in both placements did this).
+   **A proof does not change the environment it runs in.** A test that starts `uv run` passes
+   `--no-sync` (2026-12-03: a proof re-synced the shared environment under another proof's extra
+   and failed the mutation gate on unmutated code).
    **Run the fast checks before every push.** `mypy .`, `ruff check`, `ruff format --check`, and
    every task and PostgreSQL integration proof the change can reach, on the tree with main merged
    (2026-12-03: one pull request lost two full CI rounds to a pinned migration head and a type
@@ -118,7 +129,9 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    main covers cross-effects.
    An overlap under (a) is checked, not assumed: when the two changes merge cleanly and the
    merged tree's proofs pass locally, the green head merges as it is. A PR that must land after
-   another open PR merges that PR's branch, pushes once, and is merged in order.
+   another open PR waits for that PR on main, merges main, pushes once, and is merged in order.
+   It never merges an open PR's branch: when that PR lands by a merge commit the histories cross
+   and GitHub refuses the second merge although git merges cleanly (2026-12-03).
    The Control plane makes that check at merge time. A worker does not merge main into a pull
    request that is green and ready: each push costs a full round. Where the overlap reaches a
    live proof the Control plane cannot run, the worker runs it on a local merge without pushing

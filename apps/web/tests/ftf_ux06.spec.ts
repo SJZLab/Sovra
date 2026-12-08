@@ -1347,7 +1347,11 @@ describe("[UX06-R3 WRONG-RECOVERY] recovery steps fit what actually failed", () 
     await openEditorWithSave(fail(403, { detail: "role_not_authorized" }));
     await waitFor(() => expect(screen.getByTestId("edit-error")).toBeTruthy());
     const text = screen.getByTestId("edit-error").textContent ?? "";
-    expect(text).toContain("Ask an administrator to change your role");
+    // FTF-UX07 B1: the shared access text names the access step (was "... change your role"), and
+    // it is said once, not followed by a second recovery line.
+    expect(text).toBe(
+      "You do not have permission for this action. Ask an administrator for access.",
+    );
     expect(text).not.toContain("Fix the field");
   });
 
@@ -1360,7 +1364,11 @@ describe("[UX06-R3 WRONG-RECOVERY] recovery steps fit what actually failed", () 
     fireEvent.click(screen.getByTestId("import-button"));
     await waitFor(() => expect(screen.getByTestId("import-error")).toBeTruthy());
     const text = screen.getByTestId("import-error").textContent ?? "";
-    expect(text).toContain("Ask an administrator to change your role");
+    // FTF-UX07 B1: the shared access text names the access step (was "... change your role"), and
+    // it is said once, not followed by a second recovery line.
+    expect(text).toBe(
+      "You do not have permission for this action. Ask an administrator for access.",
+    );
     expect(text).not.toContain("Fix the file");
   });
 
