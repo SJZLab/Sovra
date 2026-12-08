@@ -6,14 +6,14 @@
 Real service: PostgreSQL 16 (the migration owner and the restricted `sovra_app` role, row-level
 security). Proves:
 
-  - alembic upgrade / downgrade to 0059 by name (the four columns are gone) / upgrade; exactly
+  - alembic upgrade / downgrade to 0059 by name (the five columns are gone) / upgrade; exactly
     one head, with 0060 on its chain (never pinned as the head itself);
-  - the five nullable columns and the eight CHECK constraints exist; row-level security is still
+  - the five nullable columns and the nine CHECK constraints exist; row-level security is still
     ENABLE + FORCE; `sovra_app` still holds SELECT and INSERT only on `evaluation_case_results`;
   - the store, as `sovra_app` under the tenant context, records a run with each case's
     termination; the row holds it, `result_sha256` covers it, the engine-evidence view serves it;
     a run recorded without terminations stores NULLs and keeps a document without them;
-  - the database refuses, as the migration owner (bypassing the store): three of four values,
+  - the database refuses, as the migration owner (bypassing the store): two of the three labels,
     an unknown reason, an unknown detection, retries over steps, a negative count, a loop or a
     step-limit end stored as anything but `model_fail`; `sovra_app` cannot UPDATE a termination;
   - Law 18: organization 2 reads none of organization 1's case rows (row-level security) and

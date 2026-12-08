@@ -702,12 +702,14 @@ def part_store_loop_no_result() -> None:
 
 
 def main() -> None:
+    # cheapest first: the mutation gate stops this proof at its first failed check, and the store
+    # parts take a fraction of a second (the runner and the offline migration render, seconds)
     part_sets()
-    part_migration()
     part_detector_retries()
-    part_runner()
     part_store()
     part_store_loop_no_result()
+    part_runner()
+    part_migration()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
