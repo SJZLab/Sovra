@@ -57,6 +57,16 @@ provided:
     host: ""
     port: 443
     network: ""
+  # The origin browsers call the API from (FTF-H027-P3c-1a): the boundary's `browser` surface,
+  # exactly settings.publicWebOrigin (SOVRA_OIDC_ALLOWED_ORIGIN) as scheme, host and port (a
+  # default port left out of the origin is 443 for https, 80 for http), and the private network
+  # its host resolves in. The operator's declaration, no default: left empty, `browser` is empty
+  # and the API refuses to start (browser_origin_not_permitted_by_private_boundary).
+  browserOrigin:
+    scheme: https
+    host: ""
+    port: 443
+    network: ""
   modelGateway:
     scheme: https
     host: ""
@@ -171,6 +181,10 @@ tls:
     # Temporal's own CA (FTF-R008-P2a2b): `server` (Temporal) and `client` (the Factory API), each a
     # TLS Secret with tls.crt, tls.key and ca.crt, issued by a CA that issues nothing else.
     temporal: {server: "", client: ""}
+    # OpenSearch's own CA (FTF-R008-P2b): `node` (OpenSearch) and `admin` (subject
+    # CN=sovra-opensearch-admin, mounted only in its security-admin container), each a TLS Secret with
+    # tls.crt, tls.key and ca.crt, issued by a CA that issues nothing else.
+    opensearch: {node: "", admin: ""}
   # The services that terminate TLS, each certificate carrying the service's in-cluster DNS names
   # (service name, namespace-qualified and cluster-qualified; no wildcard).
   # With providedStandIn.enabled the stand-ins (postgres, seaweedfs-factory) are added.
@@ -181,7 +195,6 @@ tls:
     - openbao
     - argilla
     - redis
-    - opensearch
 
 # The cluster domain used in certificate names.
 clusterDomain: cluster.local
@@ -190,7 +203,7 @@ clusterDns:
   namespace: kube-system
   podLabels: {k8s-app: kube-dns}
 # The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
-# `preview` and `browser` endpoints (the API itself) are declared on it. Required.
+# `preview` endpoint (the API itself) is declared on it. Required.
 clusterServiceNetwork: ""
 # The cluster's pod network (CIDR). Without the stand-ins, provided.network may overlap neither this
 # nor clusterServiceNetwork. Required.

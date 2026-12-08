@@ -1042,7 +1042,12 @@ describe("[UX04-E] project form: typed errors keep state and never become succes
       "Could not reach the server",
     ],
     ["401", () => refused(401), "session has ended"],
-    ["403", () => refused(403, { detail: "role_not_authorized" }), "do not have access"],
+    // FTF-UX07 (N1): role_not_authorized is the shared access text.
+    [
+      "403",
+      () => refused(403, { detail: "role_not_authorized" }),
+      "You do not have permission for this action. Ask an administrator for access.",
+    ],
     ["404", () => refused(404, { detail: "not_found" }), "no longer exists"],
     [
       "409",
@@ -1150,7 +1155,9 @@ describe("[UX04-E] project form: typed errors keep state and never become succes
     renderForm({ project: p });
     click("project-submit-button");
     await waitFor(() => expect(fetchMock()).toHaveBeenCalledTimes(1));
-    expect((tid("project-submit-button") as HTMLButtonElement).disabled).toBe(true);
+    // FTF-UX07: the pressed submit is busy (focusable, inert); the other action is disabled.
+    expect(tid("project-submit-button").getAttribute("aria-busy")).toBe("true");
+    expect((tid("project-submit-button") as HTMLButtonElement).disabled).toBe(false);
     expect((tid("project-save-draft-button") as HTMLButtonElement).disabled).toBe(true);
     expect(tid("project-setup-form").getAttribute("aria-busy")).toBe("true");
     fireEvent.submit(tid("project-setup-form"));
@@ -2331,7 +2338,9 @@ describe("[UX04-A3] requirements panel: a bound 2xx with ONE broken field is a f
 });
 
 describe("[UX04-S2] requirements panel: waiting is shown, and nothing can change under a request in flight", () => {
-  test("a retry shows the loading state again while it is in flight (budget and requirements)", async () => {
+  // FTF-UX07: a retry keeps its error view and a busy, focusable Retry on screen while it runs (the
+  // loading view used to replace them, dropping keyboard focus to <body>).
+  test("a retry keeps its error view with a busy Retry while it is in flight (budget and requirements)", async () => {
     let calls = 0;
     renderPanel({
       requirements: () => (++calls === 1 ? refused(500) : new Promise(() => undefined)),
@@ -2340,11 +2349,16 @@ describe("[UX04-S2] requirements panel: waiting is shown, and nothing can change
     await waitFor(() => expect(tid("requirements-error")).toBeTruthy());
     await waitFor(() => expect(tid("budget-policy-load-error")).toBeTruthy());
     click("requirements-retry-button");
-    await waitFor(() => expect(tid("requirements-loading")).toBeTruthy());
-    expect(screen.queryByTestId("requirements-error")).toBeNull();
+    await waitFor(() =>
+      expect(tid("requirements-retry-button").getAttribute("aria-busy")).toBe("true"),
+    );
+    expect(tid("requirements-error")).toBeTruthy();
+    expect((tid("requirements-retry-button") as HTMLButtonElement).disabled).toBe(false);
     click("budget-policy-retry-button");
-    await waitFor(() => expect(tid("budget-policy-loading")).toBeTruthy());
-    expect(screen.queryByTestId("budget-policy-load-error")).toBeNull();
+    await waitFor(() =>
+      expect(tid("budget-policy-retry-button").getAttribute("aria-busy")).toBe("true"),
+    );
+    expect(tid("budget-policy-load-error")).toBeTruthy();
   });
 
   test("after one second a busy indicator with the plain label is announced politely (NN/g response times)", () => {
@@ -2541,7 +2555,9 @@ describe("[UX04-E2] requirements panel: typed errors keep state (UI CHECKLIST d,
     click("budget-scope-training");
     click("budget-policy-submit-button");
     await waitFor(() => expect(writes()).toHaveLength(1));
-    expect((tid("budget-policy-submit-button") as HTMLButtonElement).disabled).toBe(true);
+    // FTF-UX07: busy, not natively disabled (focus is kept); a second submit still sends nothing.
+    expect(tid("budget-policy-submit-button").getAttribute("aria-busy")).toBe("true");
+    expect((tid("budget-policy-submit-button") as HTMLButtonElement).disabled).toBe(false);
     expect(tid("budget-policy-form").getAttribute("aria-busy")).toBe("true");
     fireEvent.submit(tid("budget-policy-form"));
     expect(writes()).toHaveLength(1);

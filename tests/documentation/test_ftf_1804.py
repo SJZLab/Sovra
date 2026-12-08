@@ -441,6 +441,10 @@ NON_NETWORK: Mapping[str, str] = {
     "urllib.request.Request": "a request object; opens nothing until a transport sends it",
     "urllib.request.ProxyHandler": "opener configuration; opens nothing",
     "urllib.request.HTTPRedirectHandler": "opener configuration; opens nothing",
+    "urllib.request.HTTPHandler": "opener configuration; the opener (build_opener, a transport) "
+    "sends through it, and the connection class it is given is recorded as its own transport",
+    "urllib.request.HTTPSHandler": "opener configuration; the opener (build_opener, a transport) "
+    "sends through it, and the connection class it is given is recorded as its own transport",
     "urllib.request.OpenerDirector": "the type an opener (build_opener, a transport) returns",
     "psycopg.Error": "an exception type",
     "psycopg.errors": "exception types",
@@ -453,6 +457,9 @@ NON_NETWORK: Mapping[str, str] = {
 # Uses in one module only (module, name) -> why: names that can open a socket in general but
 # provably do not here. A new module using the same name is RED again.
 SCOPED_NON_NETWORK: Mapping[tuple[str, str], str] = {
+    ("app.datasets.source_postgres", "socket.socket"): "wraps a duplicate of libpq's own "
+    "descriptor (socket(fileno=dup)) only to shut it down when the step's time budget is spent "
+    "(FTF-H012-P3-F1); it neither connects nor listens",
     ("workers.evaluation.adapters.inspect_adapter.runtime_bridge", "socket"): "reads the "
     "AF_UNIX constant off the module (getattr); opens nothing",
     ("workers.evaluation.adapters.inspect_adapter.runtime_bridge", "socket.socket"): "wraps an "

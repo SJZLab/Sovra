@@ -391,7 +391,8 @@ test("F3-4 the progress announcement is throttled: the start and each further qu
   }
   await waitFor(() => expect(screen.getByTestId("upload-all-parts-uploaded")).toBeTruthy());
   observer.disconnect();
-  expect(screen.queryByTestId("upload-progress-announce")).toBeNull();
+  // FTF-UX07: the region stays mounted (shared announcer, at body level); it no longer says progress.
+  expect(screen.getByTestId("upload-progress-announce").textContent).toBe("");
   const done = seen.map((t) => Number(/Uploaded (\d+) of 10/.exec(t)?.[1]));
   expect(announcerRole).toBe("status");
   // Not inside the aria-busy section: assistive technology may hold back a busy subtree.
@@ -463,7 +464,10 @@ test("F3-6 an unknown rejection reason names the next step in English too, the c
   });
   await waitFor(() => expect(screen.getByTestId("upload-rejected-text")).toBeTruthy());
   const alert = screen.getByTestId("upload-rejected-text");
-  expect(alert.textContent).toBe(M0501.rejectedUnknown.en.replace("{code}", "brand_new"));
+  // FTF-0501-F4 (F9): the English next-step sentence itself, as a literal.
+  expect(alert.textContent).toBe(
+    "The upload was rejected for a reason this screen does not recognise (brand_new). Start a new upload; if this happens again, give this reference to an administrator.",
+  );
   expect(alert.querySelectorAll("bdi")).toHaveLength(1);
   expect(alert.textContent!.split("brand_new")).toHaveLength(2);
   cleanup();
@@ -476,4 +480,81 @@ test("F3-6 an unknown rejection reason names the next step in English too, the c
   await finalizeWith("my-dataset", ok(datasetBody(), 201));
   await waitFor(() => expect(screen.getByTestId("upload-open-report")).toBeTruthy());
   expect(screen.getByTestId("upload-open-report").getAttribute("href")).toContain("lang=ar");
+});
+
+// FTF-0501-F4 (N1): a refused start for who the user is never reads as retryable; it names the
+// recovery that applies (permission, or signing in again), in English and Arabic.
+import { phrase } from "../components/ui/phrases";
+
+test("F4-1 role_not_authorized, tenant_mismatch and not_authenticated name their recovery, never 'can be retried' (en and ar)", async () => {
+  const cases = [
+    [403, "role_not_authorized", "recoveryPermission"],
+    [403, "tenant_mismatch", "recoveryPermission"],
+    [401, "not_authenticated", "recoverySignIn"],
+  ] as const;
+  for (const locale of ["en", "ar"] as const) {
+    for (const [status, code, key] of cases) {
+      cleanup();
+      replies = {};
+      window.localStorage.clear();
+      render(createElement(ResumableDatasetUploadUI, { ...PROPS, locale }));
+      enqueue("POST", SESSIONS_URL, fail(status, code));
+      await selectFileAndStart(testFile(FILE_BYTES));
+      await waitFor(() => expect(focused()).toBe("upload-error-text"));
+      const text = screen.getByTestId("upload-error-text").textContent ?? "";
+      expect(text, `${locale} ${code}`).toContain(phrase(key, locale));
+      expect(text, `${locale} ${code}`).not.toMatch(/retried|إعادة المحاولة/);
+    }
+  }
+});
+
+test("F4-2 a rejection with no reason names the next step (en and ar)", async () => {
+  for (const [locale, want] of [
+    [
+      "en",
+      "The upload was rejected. Start a new upload; if this happens again, ask an administrator.",
+    ],
+    ["ar", "رُفض الرفع. ابدأ رفعًا جديدًا؛ وإن تكرر ذلك فاطلب المساعدة من مسؤول النظام."],
+  ] as const) {
+    cleanup();
+    replies = {};
+    window.localStorage.clear();
+    seedDraft();
+    render(createElement(ResumableDatasetUploadUI, { ...PROPS, locale }));
+    enqueue("GET", SESSION_URL, ok(session({ status: "rejected", rejection_reason: null })));
+    fireEvent.change(screen.getByTestId("upload-resume-file-input"), {
+      target: { files: [testFile(FILE_BYTES)] },
+    });
+    await waitFor(() => expect(screen.getByTestId("upload-rejected-text").textContent).toBe(want));
+    expect(screen.getByTestId("upload-new-button")).toBeTruthy();
+  }
+});
+
+test("F4-3 the accepted status region holds only the outcome: the report link and New upload sit outside it", async () => {
+  renderUI();
+  seedFreshUpload();
+  await selectFileAndStart(testFile(FILE_BYTES));
+  await waitFor(() => expect(screen.getByTestId("upload-all-parts-uploaded")).toBeTruthy());
+  await finalizeWith("my-dataset", ok(datasetBody(), 201));
+  await waitFor(() => expect(screen.getByTestId("upload-open-report")).toBeTruthy());
+  const statuses = Array.from(
+    screen.getByTestId("upload-accepted").querySelectorAll('[role="status"]'),
+  );
+  expect(statuses.length).toBeGreaterThan(0);
+  for (const region of statuses) {
+    expect(region.querySelector("a, button")).toBeNull();
+  }
+  expect(screen.getByTestId("upload-accepted").closest('[role="status"]')).toBeNull();
+  expect(screen.getByTestId("upload-accepted-text").closest('[role="status"]')).not.toBeNull();
+});
+
+test("F4-4 after a finalize 5xx, 'All parts uploaded' is not said again beside the retry alert", async () => {
+  await uploadToReadyToFinalize();
+  expect(screen.getByTestId("upload-all-parts-uploaded").getAttribute("role")).toBe("status");
+  await finalizeWith("my-dataset", fail(500, null));
+  await waitFor(() => expect(screen.getByTestId("upload-finalize-retry-text")).toBeTruthy());
+  const allParts = screen.queryByTestId("upload-all-parts-uploaded");
+  if (allParts) {
+    expect(allParts.closest('[role="status"],[aria-live]:not([aria-live="off"])')).toBeNull();
+  }
 });

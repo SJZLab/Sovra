@@ -96,3 +96,32 @@ function stillAtTrigger(el: Element | null): boolean {
   // Enter in a field submits its form: that field is where the request started.
   return requestStartedFrom.has(el);
 }
+
+/**
+ * FTF-UX07 PR B: true when focus is in a field the user types or chooses in. An outcome that
+ * mounts later (an error, a notice) must not pull focus out of it; it is announced instead.
+ */
+export function userIsTyping(active: Element | null = document.activeElement): boolean {
+  return (
+    active instanceof HTMLElement &&
+    active.isConnected &&
+    (active.isContentEditable ||
+      active instanceof HTMLTextAreaElement ||
+      active instanceof HTMLSelectElement ||
+      (active instanceof HTMLInputElement &&
+        !["button", "submit", "reset", "checkbox", "radio", "file"].includes(active.type)))
+  );
+}
+
+/**
+ * FTF-UX07 PR B1 (F1, F2): may an outcome that mounts after a request (an error, a notice) take
+ * focus? Only from <body> (or a removed element), or from a control inside the action's own area
+ * (`scope`) that is not a field being typed in. Anywhere else the user has gone, focus stays with
+ * them; the outcome is still announced (role=alert / role=status).
+ */
+export function mayTakeFocus(scope: Element | null | undefined): boolean {
+  const active = document.activeElement;
+  if (!active || active === document.body || !active.isConnected) return true;
+  if (userIsTyping(active)) return false;
+  return !!scope && scope.contains(active);
+}

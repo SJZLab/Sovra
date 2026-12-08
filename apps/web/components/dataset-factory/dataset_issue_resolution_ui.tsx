@@ -40,7 +40,7 @@
 
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { Button, EmptyState, useFocusNext, useRequestAnnouncer } from "../ui";
+import { Button, EmptyState, rbacText, useFocusNext, useRequestAnnouncer } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
 import { error0516, t0516, vocab0516, type M0516Key } from "./strings_0516";
 
@@ -550,6 +550,9 @@ export function DatasetIssueResolutionUI({
     if ("code" in e) {
       const known = error0516(e.code, lang);
       if (known !== null) return known;
+      // FTF-UX07 (N1): an access refusal names its recovery from the shared map, never "retry".
+      const access = rbacText(e.code, lang);
+      if (access !== null) return access;
       // FTF-0516-F2: a code this screen does not know gets a lead sentence, in both languages,
       // with the code once as data (English used to show the bare code).
       return (

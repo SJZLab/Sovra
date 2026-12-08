@@ -120,6 +120,7 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
     compile_resume_config,
     same_digest,
 )
+from workers.training.auto_config_rule_table import RULE_TABLE
 from workers.training.process_identity import identity_of
 from workers.training.worker_heartbeat import RUN_HEARTBEAT, RUN_TRAINER_RECORD
 
@@ -132,10 +133,14 @@ __all__ = [
     "PublishedState",
     "QualifiedGpu",
     "check_checkpoint_facts",
+    "check_preflight_memory",
     "check_preflight_report",
     "check_quantization_facts",
+    "qualified_headroom_bytes",
+    "PreflightMemory",
     "child_environment",
     "published_state",
+    "require_compiled_base",
     "resume_axolotl_run",
     "supervise_axolotl_run",
     "trusted_resume_checkpoint",
@@ -192,6 +197,7 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "output_directory_exists",
     "partial_checkpoint",
     "preflight_failed",
+    "preflight_memory_exceeded",
     "prepared_cache_present",
     "qlora_not_quantized",
     "resume_incompatible",
@@ -251,6 +257,14 @@ class QualifiedGpu:
 
 
 @dataclass(frozen=True)
+class PreflightMemory:
+    """FTF-0710-P1: the preflight step's peak memory as the child measured it."""
+
+    device: Literal["cpu", "cuda"]
+    peak_bytes: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class MetricPoint:
     """One optimizer step as the trainer logged it (`trainer_state.json` `log_history`)."""
 
@@ -291,6 +305,9 @@ class EngineRunReceipt:
     preflight_loss: float
     adapter_gradient_norms: Mapping[str, float]
     resumed_from_step: int | None
+    # FTF-0710-P1: the preflight step's peak memory ("cuda": per qualified GPU, in their order;
+    # "cpu": the child's peak resident set), judged before launch
+    preflight_memory: PreflightMemory
     # FTF-0708-P1: the trainer's own per-step series (every step 1..global_step, as it logged it)
     metrics: tuple[MetricPoint, ...]
     eval_metrics: tuple[EvalPoint, ...]
@@ -664,6 +681,16 @@ def base_manifest_sha256(base_directory: Path) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
+def require_compiled_base(config: Mapping[str, Any], expected: str | None) -> None:
+    """FTF-R003-P4-F1: the base on disk at launch is the base the compile recorded (verified by
+    FTF-0706 at prepare), or `base_modified` before anything starts. `None`: nothing recorded to
+    hold it to (the caller decides whether that is allowed)."""
+    if expected is None:
+        return
+    if not same_digest(expected, base_manifest_sha256(Path(config["base_model"]))):
+        raise _fail("base_modified", "base_differs_from_the_compiled_base")
+
+
 def _remaining(deadline: float, cap: float) -> float:
     """Seconds a bounded phase may take: its own cap, but never past the job's wall-clock deadline
     (a phase started with nothing left times out at once, with its own typed code)."""
@@ -916,6 +943,40 @@ def check_quantization_facts(
             raise _not_quantized("compute_dtype_differs_from_config")
 
 
+def qualified_headroom_bytes(gpu: QualifiedGpu) -> int:
+    """FTF-0710-P1: what a job may use of one qualified GPU -- the AUTO rule table's
+    `memory.usable_percent` of its total memory (FTF-0705's recorded figure), the same share the
+    configuration was planned against."""
+    return gpu.memory_total_bytes * int(RULE_TABLE["memory"]["usable_percent"]) // 100
+
+
+def check_preflight_memory(
+    report: Mapping[str, Any], gpus: Sequence[QualifiedGpu]
+) -> PreflightMemory:
+    """Judges the preflight child's `memory` (FTF-0710-P1). It must name the device the run uses
+    ("cuda" with one positive peak per qualified GPU, in their order; "cpu" with one positive
+    peak resident set) -- anything else, or no figure at all, is `preflight_failed`, never
+    "ready". On a GPU run, a peak above a device's qualified headroom is
+    `preflight_memory_exceeded`: the trainer is never launched. A CPU run is recorded, not
+    judged (there is no qualified GPU memory to judge it against)."""
+    memory = report.get("memory")
+    if type(memory) is not dict or set(memory) != {"device", "peak_bytes"}:
+        raise _preflight_refused("preflight_memory_missing")
+    device, peaks = memory["device"], memory["peak_bytes"]
+    if (device,) != (("cuda" if gpus else "cpu"),):
+        raise _preflight_refused("preflight_memory_device_mismatch")
+    if (
+        type(peaks) is not list
+        or len(peaks) != max(len(gpus), 1)
+        or not all(type(peak) is int and peak > 0 for peak in peaks)
+    ):
+        raise _preflight_refused("preflight_memory_malformed")
+    for index, gpu in enumerate(gpus):
+        if peaks[index] > qualified_headroom_bytes(gpu):
+            raise _fail("preflight_memory_exceeded", "peak_memory_exceeds_qualified_headroom")
+    return PreflightMemory(device=device, peak_bytes=tuple(peaks))
+
+
 def _preflight(
     *,
     interpreter: str,
@@ -924,7 +985,8 @@ def _preflight(
     run_directory: Path,
     job_directory: Path,
     seconds: float,
-) -> tuple[float, dict[str, float]]:
+    gpus: Sequence[QualifiedGpu],
+) -> tuple[float, dict[str, float], PreflightMemory]:
     """Runs `preflight_step.py` (same environment, same process-group supervision) on the
     compiled config, with its output and prepared-dataset cache in a scratch directory removed
     afterwards, and judges its report."""
@@ -957,7 +1019,8 @@ def _preflight(
     loss, gradients = check_preflight_report(report, _rows(compiled.datasets[0].path))
     # `check_preflight_report` refused anything but an object
     check_quantization_facts(cast(dict[str, Any], report), gradients, compiled.config)
-    return loss, gradients
+    memory = check_preflight_memory(cast(dict[str, Any], report), gpus)
+    return loss, gradients, memory
 
 
 # -- checkpoint contents (FTF-R003-P3) -----------------------------------------------------------
@@ -1182,9 +1245,12 @@ def supervise_axolotl_run(
     interpreter: str = sys.executable,
     lock_path: Path | None = None,
     gpus: Sequence[QualifiedGpu] = (),
+    compiled_base_sha256: str | None = None,
 ) -> EngineRunReceipt:
     """Runs the pinned Axolotl release on one compiled job; see the module docstring. `gpus` are
-    the GPUs FTF-0705 qualified, required for `device="cuda"` and refused for `device="cpu"`."""
+    the GPUs FTF-0705 qualified, required for `device="cuda"` and refused for `device="cpu"`.
+    `compiled_base_sha256` (FTF-R003-P4-F1: the base manifest the compile recorded) makes the
+    launch-time base equal to it a precondition, checked before any child starts."""
     if device not in _ON_GPU:
         raise _fail("device_invalid", "device_must_be_cpu_or_cuda")
     gpus = tuple(gpus)
@@ -1217,6 +1283,7 @@ def supervise_axolotl_run(
             "component_lock_mismatch", "installed_axolotl_differs_from_lock", state=STATE_BLOCKED
         ) from None
     _check_inputs(compiled, config, job_directory)
+    require_compiled_base(config, compiled_base_sha256)
 
     output_directory = Path(config["output_dir"])
     if "resume_from_checkpoint" not in config and output_directory.exists():
@@ -1247,7 +1314,7 @@ def supervise_axolotl_run(
             environment=environment,
             interpreter=interpreter,
             device=device,
-            gpu_indices=indices,
+            gpus=gpus,
             wall_clock_seconds=wall_clock_seconds,
             lock_sha256=lock_sha256,
         )
@@ -1269,10 +1336,11 @@ def _launch_and_publish(
     environment: Mapping[str, str],
     interpreter: str,
     device: str,
-    gpu_indices: tuple[int, ...],
+    gpus: tuple[QualifiedGpu, ...],
     wall_clock_seconds: float,
     lock_sha256: str,
 ) -> EngineRunReceipt:
+    gpu_indices = tuple(gpu.index for gpu in gpus)
     deadline = time.monotonic() + wall_clock_seconds
     resumed_from: int | None = None
     generation = 1
@@ -1297,13 +1365,14 @@ def _launch_and_publish(
         generation = int(previous["generation"]) + 1
     # Before the trainer: the trainer's own tensors and gradients (nothing is launched or
     # quarantined when they are refused).
-    preflight_loss, gradients = _preflight(
+    preflight_loss, gradients, memory = _preflight(
         interpreter=interpreter,
         compiled=compiled,
         environment=environment,
         run_directory=run_directory,
         job_directory=job_directory,
         seconds=deadline - time.monotonic(),
+        gpus=gpus,
     )
     try:
         code, seconds = _run_child(
@@ -1407,6 +1476,7 @@ def _launch_and_publish(
         preflight_loss=preflight_loss,
         adapter_gradient_norms=MappingProxyType(gradients),
         resumed_from_step=resumed_from,
+        preflight_memory=memory,
         metrics=metrics,
         eval_metrics=eval_metrics,
         base_manifest_sha256=base_before,
@@ -1424,6 +1494,7 @@ def resume_axolotl_run(
     interpreter: str = sys.executable,
     lock_path: Path | None = None,
     gpus: Sequence[QualifiedGpu] = (),
+    compiled_base_sha256: str | None = None,
 ) -> EngineRunReceipt:
     """Resumes a compiled job from its own published `checkpoint-<step>` (Section 17: exact resume
     under the same locked configuration): the checkpoint is trusted first
@@ -1432,6 +1503,8 @@ def resume_axolotl_run(
     is trusted again immediately before launch). The trainer restores the adapter, optimizer,
     scheduler and RNG state from the checkpoint; the publication's generation advances."""
     checkpoint = job_directory / "output" / f"checkpoint-{step}"
+    # The resumed run's base is the compiled one, checked before the resume config is written.
+    require_compiled_base(compiled.config, compiled_base_sha256)
     trusted_resume_checkpoint(job_directory, checkpoint, compiled.training_config_sha256)
     resumed = compile_resume_config(compiled, job_directory=job_directory, checkpoint=checkpoint)
     return supervise_axolotl_run(
@@ -1442,4 +1515,5 @@ def resume_axolotl_run(
         interpreter=interpreter,
         lock_path=lock_path,
         gpus=gpus,
+        compiled_base_sha256=compiled_base_sha256,
     )

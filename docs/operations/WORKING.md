@@ -54,8 +54,8 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    **A wiring change updates the page.** When an entry point starts to reach a control, update
    docs/operations/security_architecture.md in the same PR; its test runs on every source change.
    **The mutation gate judges a mutant by the tests that reference its module**
-   (scripts/mutation_gate.py): import the module you prove by name in its task test. CI runs the
-   task tests the PR changes (`--test`), then every unchanged tests/tasks and tests/reference
+   (scripts/mutation_gate.py): import the module you prove by name in its task test. CI passes the
+   task tests the PR changes (`--test`) and every unchanged tests/tasks and tests/reference
    file that references a changed module (`--also-test`). Run it locally with the same two
    lists; a mutant only an integration suite kills needs a task test. An `--also-test` that
    is red before any mutation fails the gate: your change broke a proof you did not edit, so
@@ -66,6 +66,24 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    may read it to exit non-zero at its first failed check; it must not change a passing run. Use
    it before asking for a longer job limit: the mutation job stops at 90 minutes (2026-12-02: two
    pull requests lost a full run to that limit with every mutant so far killed).
+   **The gate runs a function's last killer first.** The command that last failed on a mutant
+   of the same function runs before the others for that function's next mutants. Which mutants
+   survive does not change while each test command's result does not depend on the commands run
+   before it (CI's task tests are separate processes that build their own fixtures; for
+   commands coupled through a shared file pass `--fixed-order`). So never edit or reorder a
+   certified proof only to make the gate faster. Under `MUTATION_GATE_MUTANT=1` a task test may
+   also skip its own in-file fault matrix (that matrix proves the proof, not the mutant). Rule 3
+   stands: run the gate locally before a push. Only when a full local run would take over an
+   hour, a sample of about 20 mutants with the extrapolated time is enough, stated in the PR;
+   the job's own run (at most 200 mutants) then judges, and the uncapped run stays with the
+   pre-review (2026-12-08: two gates were measured at 98 and 145 minutes with every mutant
+   killed, and a two-hour local full run only repeated what the job does).
+   **A proof calls the real control.** A proof on the product path never replaces an admission
+   or access control with a double. When the certified control refuses the thing being built,
+   stop and ask: a control is not widened inside a slice that only needs to pass it
+   (2026-12-08: a serving pod and a worker template each met a control written for another
+   kind of workload; one got a strict, separately reviewed allowance, the other was held to
+   the cluster's own admission instead).
    **A relay PR does not edit docs/certifications/gpu-owed.md, QUEUE.md or PROGRESS.md.** The
    owed-evidence row goes in the PR description; the Control plane writes it at certification
    (2026-12-02: two record PRs conflicted with open slices on those files).
@@ -77,6 +95,17 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    an unclassified import is RED; the derived rows of the page are a generated block, rewritten
    only with `--write` and never by hand. On a conflict in that page take main's block, then
    `--write`.
+   **Run what you quote.** A command quoted in a PR description or an owed-evidence row is run
+   as written before the push, and its exit code is pasted (2026-12-03: an owed real-GPU command
+   had lost its entry point and exited 0 on any host). For a web change the gate is vitest, the
+   live suites and every `*-ui-real-api-integration` proof, not the first two alone.
+   **No secret on a command line.** A start script, a test or a hook never passes a secret as a
+   command argument (`--password`, `--pw`, `-p "$(...)"`, `python -c ... "$secret"`): a command
+   line is readable by every process in the container and by users on the node. Use the tool's
+   environment or file form (2026-12-03: six start scripts in both placements did this).
+   **A proof does not change the environment it runs in.** A test that starts `uv run` passes
+   `--no-sync` (2026-12-03: a proof re-synced the shared environment under another proof's extra
+   and failed the mutation gate on unmutated code).
    **Run the fast checks before every push.** `mypy .`, `ruff check`, `ruff format --check`, and
    every task and PostgreSQL integration proof the change can reach, on the tree with main merged
    (2026-12-03: one pull request lost two full CI rounds to a pinned migration head and a type
@@ -118,7 +147,9 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    main covers cross-effects.
    An overlap under (a) is checked, not assumed: when the two changes merge cleanly and the
    merged tree's proofs pass locally, the green head merges as it is. A PR that must land after
-   another open PR merges that PR's branch, pushes once, and is merged in order.
+   another open PR waits for that PR on main, merges main, pushes once, and is merged in order.
+   It never merges an open PR's branch: when that PR lands by a merge commit the histories cross
+   and GitHub refuses the second merge although git merges cleanly (2026-12-03).
    The Control plane makes that check at merge time. A worker does not merge main into a pull
    request that is green and ready: each push costs a full round. Where the overlap reaches a
    live proof the Control plane cannot run, the worker runs it on a local merge without pushing

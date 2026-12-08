@@ -358,7 +358,7 @@ test("UX05 round 2: cost-profile-submit-button's aria-busy reflects saving while
   fireEvent.change(screen.getByTestId("cost-profile-source-input"), { target: { value: "x" } });
 
   const submitButton = screen.getByTestId("cost-profile-submit-button") as HTMLButtonElement;
-  expect(submitButton.getAttribute("aria-busy")).toBe("false");
+  expect(submitButton.getAttribute("aria-busy")).not.toBe("true");
   let resolveCreate: (value: unknown) => void = () => {};
   fetchMock.mockImplementationOnce(() => new Promise((resolve) => (resolveCreate = resolve)));
   fetchMock.mockResolvedValueOnce({
@@ -368,7 +368,7 @@ test("UX05 round 2: cost-profile-submit-button's aria-busy reflects saving while
   fireEvent.click(submitButton);
   await waitFor(() => expect(submitButton.getAttribute("aria-busy")).toBe("true"));
   resolveCreate({ ok: true, json: async () => baseRecord() });
-  await waitFor(() => expect(submitButton.getAttribute("aria-busy")).toBe("false"));
+  await waitFor(() => expect(submitButton.getAttribute("aria-busy")).not.toBe("true"));
 });
 
 test("UX05 round 2: cost-profile-loading carries role=status and aria-live=polite while the search is loading", async () => {

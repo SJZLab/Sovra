@@ -136,6 +136,7 @@ CONFIG_NAME: Final = "config.yml"
 # manifest together.
 INPUTS_MANIFEST: Final = "compiled.json"
 INPUTS_FORMAT: Final = 1
+_SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 _RESUME_CONFIG: Final = re.compile(r"resume-[1-9][0-9]{0,9}\.yml")
 STATE_FAILED: Final = "failed"
 STATE_BLOCKED: Final = "blocked"
@@ -180,6 +181,7 @@ AXOLOTL_CONFIG_ERROR_CODES: Final = (
     "dataset_identity_mismatch",
     "dataset_path_not_bound",
     "dataset_role_invalid",
+    "base_modified",
     "external_callback_refused",
     "final_data_refused",
     "inputs_missing",
@@ -338,6 +340,10 @@ _VALUE_CHECKS: Final[Mapping[str, Any]] = MappingProxyType(
         "val_set_size": lambda v: v == 0.0 and type(v) is float,
         "eval_strategy": _one_of(frozenset({"epoch", "no"})),
         "logging_steps": _int_between(1, 1000000),
+        # FTF-0708-P2: the trainer's default (true) replaces a NaN or infinite step loss with the
+        # running average before logging it, so the per-step series could never show it; every
+        # compiled config logs the real loss, and a config that turns the filter on is refused.
+        "logging_nan_inf_filter": _is_false,
         "dataloader_num_workers": lambda v: v == 0 and type(v) is int,
         "dataset_num_proc": lambda v: v == 1 and type(v) is int,
         "auto_resume_from_checkpoints": _is_false,
@@ -359,7 +365,14 @@ _DATASET_FILES: Final = MappingProxyType(
 )
 _DATASET_LIST_KEYS: Final = tuple(_DATASET_FILES)
 _REQUIRED_KEYS: Final = frozenset(
-    {"base_model", "output_dir", "dataset_prepared_path", "datasets", "test_datasets"}
+    {
+        "base_model",
+        "output_dir",
+        "dataset_prepared_path",
+        "datasets",
+        "test_datasets",
+        "logging_nan_inf_filter",
+    }
 )
 # path key -> the one location under `<job>/` it may name (the supervisor publishes checkpoints
 # only from `<job>/output/` and empties `<job>/prepared/` around every launch)
@@ -690,6 +703,7 @@ def _axolotl_config(
         "val_set_size": 0.0,
         "eval_strategy": "epoch",
         "logging_steps": 1,
+        "logging_nan_inf_filter": False,
         "dataloader_num_workers": 0,
         "dataset_num_proc": 1,
         "auto_resume_from_checkpoints": False,
@@ -886,12 +900,15 @@ def compile_axolotl_inputs(
     resume_from: Path | None = None,
     organization_id: str | None = None,
     project_id: str | None = None,
+    launch_gate: Mapping[str, Any] | None = None,
 ) -> CompiledAxolotlInputs:
     """Compiles one prepared job (FTF-0706 `PreparedTrainingJob`: its `job_directory`,
     `base.directory` and `chat_renderer`) into Axolotl's local config and dataset files under
     `<job>/axolotl/`. Raises `AxolotlConfigError` (the directory removed) on any refusal.
     `organization_id` / `project_id`, when the caller knows them, are recorded in the manifest
-    (`compiled.json`) so that whoever runs the job can refuse a run claimed for another tenant."""
+    (`compiled.json`) so that whoever runs the job can refuse a run claimed for another tenant.
+    `launch_gate` (FTF-R003-P4-F1, `qlora_eligibility.gate_inputs_of` of the prepared base) is
+    recorded there too, under the manifest digest, for the run to re-judge on the leased device."""
     for value in (organization_id, project_id):
         if value is not None and not _canonical_uuid(value):
             raise _fail("config_value_invalid", "owner_id_is_not_a_canonical_uuid")
@@ -948,6 +965,8 @@ def compile_axolotl_inputs(
             max_wall_clock_seconds=float(config.doc["budget"]["max_wall_clock_seconds"]),
             organization_id=organization_id,
             project_id=project_id,
+            launch_gate=launch_gate,
+            base_manifest_sha256=_compiled_base_manifest(base_directory),
         )
     except BaseException:
         for leftover in sorted(directory.glob("*")):
@@ -976,7 +995,12 @@ def _manifest_document(
     max_wall_clock_seconds: float,
     organization_id: str | None,
     project_id: str | None,
+    launch_gate: Mapping[str, Any] | None = None,
+    base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
+    gate: dict[str, Any] = {} if launch_gate is None else {"launch_gate": dict(launch_gate)}
+    if base_manifest_sha256 is not None:
+        gate["base_manifest_sha256"] = base_manifest_sha256
     owner = {
         key: value
         for key, value in (("organization_id", organization_id), ("project_id", project_id))
@@ -984,6 +1008,7 @@ def _manifest_document(
     }
     return {
         **owner,
+        **gate,
         "format": INPUTS_FORMAT,
         "max_wall_clock_seconds": max_wall_clock_seconds,
         "training_config_sha256": training_config_sha256,
@@ -1003,6 +1028,20 @@ def _manifest_document(
         "effective_hyperparameters": dict(effective),
         "dependency_tuple": dict(dependencies),
     }
+
+
+def _compiled_base_manifest(base_directory: Path) -> str:
+    """FTF-R003-P4-F1: the manifest of the base the job is compiled against (FTF-0708-P1's own
+    `base_manifest_sha256`), recorded under the inputs digest for the launch to require."""
+    from workers.training.adapters.axolotl_adapter.supervisor import (
+        AxolotlRunError,
+        base_manifest_sha256,
+    )
+
+    try:
+        return base_manifest_sha256(base_directory)
+    except AxolotlRunError:
+        raise _fail("base_modified", "base_is_not_plain_verified_files") from None
 
 
 def _write_manifest(directory: Path, **values: Any) -> None:
@@ -1028,6 +1067,10 @@ class CompiledJob:
     max_wall_clock_seconds: float
     organization_id: str | None
     project_id: str | None
+    # FTF-R003-P4-F1: the launch gate's recorded inputs (None when the compile recorded none)
+    # and the manifest of the base the job was compiled against (None: an older manifest).
+    launch_gate: Mapping[str, Any] | None = None
+    base_manifest_sha256: str | None = None
 
 
 def inputs_sha256(compiled: CompiledAxolotlInputs) -> str:
@@ -1073,8 +1116,12 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         training_sha = manifest["training_config_sha256"]
         seconds = manifest["max_wall_clock_seconds"]
         owner = {key: manifest.get(key) for key in ("organization_id", "project_id")}
+        gate = manifest.get("launch_gate")
+        base = manifest.get("base_manifest_sha256")
         if (
-            any(v is not None and not _canonical_uuid(v) for v in owner.values())
+            (gate is not None and type(gate) is not dict)
+            or (base is not None and (type(base) is not str or not _SHA256_HEX.fullmatch(base)))
+            or any(v is not None and not _canonical_uuid(v) for v in owner.values())
             or type(seconds) is not float
             or not math.isfinite(seconds)
             or seconds <= 0
@@ -1131,6 +1178,8 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         max_wall_clock_seconds=seconds,
         organization_id=owner["organization_id"],
         project_id=owner["project_id"],
+        launch_gate=gate,
+        base_manifest_sha256=base,
     )
 
 

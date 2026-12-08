@@ -1778,7 +1778,10 @@ paths:
             `source_outside_boundary`, `source_refused_by_policy`, `source_credential_unavailable`
             or `source_unexpected_response`.
         '503':
-          description: '`source_unavailable`, `secret_manager_unavailable` or `storage_not_configured`.'
+          description: >-
+            `source_unavailable`, `source_too_slow` (the source did not answer the pin inside the
+            240 s step budget, or sent its body below 32 KiB/s), `secret_manager_unavailable` or
+            `storage_not_configured`.
     get:
       summary: The connection's ingestions, newest first (held-out ones hidden from `ml_engineer`).
       operationId: listDatasetSourceIngestions
@@ -1880,7 +1883,11 @@ paths:
         `capturing` (more to do), `blocked` (an outage in `last_error`; run again to resume),
         `completed` (`dataset_id`) or `failed` (`failure_code`). A completed or failed ingestion is
         returned unchanged. Every step re-checks the grant (`source_revoked`) and the 24 h window
-        (`ingestion_expired`).
+        (`ingestion_expired`). A step's source reads take at most 240 s; past half of that it
+        ends after the part it stored. `source_too_slow` blocks a step whose source sent a body
+        below 32 KiB/s on average over 20 s, or could not deliver one 8 MiB part inside the 240 s:
+        such a source cannot be ingested, and `stalled_steps` counts the blocked steps that stored
+        nothing (FTF-H012-P3-F1).
       operationId: runDatasetSourceIngestion
       responses:
         '200':
@@ -2282,7 +2289,7 @@ components:
     DatasetSourceIngestion:
       type: object
       additionalProperties: false
-      required: [id, project_id, dataset_source_connection_id, source_type, purpose, dataset_name, status, failure_code, last_error, snapshot_sha256, snapshot_object_count, snapshot_source_bytes, captured_at, extract_content_type, extract_encoding, part_size_bytes, parts_stored, extract_bytes_written, content_sha256, dataset_id, dataset_version, created_at, expires_at, completed_at]
+      required: [id, project_id, dataset_source_connection_id, source_type, purpose, dataset_name, status, failure_code, last_error, snapshot_sha256, snapshot_object_count, snapshot_source_bytes, captured_at, extract_content_type, extract_encoding, part_size_bytes, parts_stored, extract_bytes_written, stalled_steps, content_sha256, dataset_id, dataset_version, created_at, expires_at, completed_at]
       properties:
         id: {type: string, format: uuid}
         project_id: {type: string, format: uuid}
@@ -2304,6 +2311,10 @@ components:
         part_size_bytes: {type: integer, minimum: 5242880}
         parts_stored: {type: integer, minimum: 0}
         extract_bytes_written: {type: integer, minimum: 0}
+        stalled_steps:
+          type: integer
+          minimum: 0
+          description: Steps in a row that ended blocked without storing anything (FTF-H012-P3-F1); 0 once a part is stored. A source below the floor of 32 KiB/s, or one that cannot deliver an 8 MiB part inside the 240 s step budget, blocks as source_too_slow every step and this count grows.
         content_sha256: {type: ['string', 'null'], pattern: '^[0-9a-f]{64}$'}
         dataset_id: {type: ['string', 'null'], format: uuid}
         dataset_version: {type: ['integer', 'null'], minimum: 1}
