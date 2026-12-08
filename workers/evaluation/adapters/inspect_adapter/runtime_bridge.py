@@ -160,6 +160,8 @@ CODE_MODEL_TRANSPORT_FAILED = "model_transport_failed"
 # FTF-0615: the response that repeats an identical assistant answer the loop limit's time; the
 # case ends as a loop (a scored failure), the run is not blocked (it is not a provider failure)
 CODE_LOOP_DETECTED = "loop_detected"
+# FTF-0615 S4: the case's step limit is spent -- a model turn beyond it is never begun
+CODE_MAX_STEPS_EXCEEDED = "max_steps_exceeded"
 # response fields that differ between two otherwise identical answers (never compared)
 _VOLATILE_RESPONSE_KEYS = frozenset(
     {"id", "call_id", "created", "created_at", "system_fingerprint", "usage"}
@@ -293,6 +295,9 @@ class BridgeHook:
     # FTF-0615: told each answered response's identity (content-free) on the thread that made the
     # request; returns True when it is the loop (Section 25: an identical answer the 3rd time)
     on_model_response: Callable[[str], bool] | None = field(default=None, repr=False)
+    # FTF-0615 S4: asked before every model request, on the thread that makes it (a step is one
+    # iteration of the runtime loop: one model turn); False when that case's step limit is spent
+    on_model_turn: Callable[[], bool] | None = field(default=None, repr=False)
     requests_screened: int = 0
     requests_denied: int = 0
     attempts_captured: int = 0
@@ -388,7 +393,13 @@ class BridgeHook:
         admit one DNS lookup of the route's host and one connection to the address resolved
         before the run. The response's attempted calls are captured and filtered (P2).
         P3-F1: a request that fails or is refused, at any step, is counted with its code before
-        the error reaches the adapter -- an adapter that catches it cannot make the run pass."""
+        the error reaches the adapter -- an adapter that catches it cannot make the run pass.
+        FTF-0615 S4: a turn beyond the case's step limit is refused before it is screened or
+        sent. It is the runner's refusal of a turn that never began, not a failed model request
+        (nothing is counted as one): the runner ends the case `max_steps_exceeded`."""
+        charge = self.on_model_turn
+        if charge is not None and not charge():
+            raise BridgeError(CODE_MAX_STEPS_EXCEEDED, "model turn")
         sent: list[bool] = []
         try:
             outcome = self._model_request(body, sent)
