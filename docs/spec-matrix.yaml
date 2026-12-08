@@ -9973,16 +9973,29 @@ FTF-0708A:
   proving_symbol: ''
   proving_test: ''
 FTF-0709:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: QLoRA integration through Axolotl
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705, FTF-0707,
-    FTF-R003
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 407b78c2f498cffca0efbe93aa7c9de6c9eb419b
+  implementation_state: IMPLEMENTED
+  notes: >-
+    CERTIFIED 2026-12-08 as a whole task (L2; certifier session_01TEaAUyQHo9Tw6XNHxkAU36; slice
+    FTF-0709-P1 with fix slices F1 to F3, PRs #1284, #1296, #1301 and #1303, and FTF-R003-P4-F1, PR
+    #1316; evidence 407b78c2): QLoRA through the pinned Axolotl. A compiled QLoRA job is judged for
+    eligibility (compute capability, bf16 proof, single device, memory fit by the FTF-0702 estimate,
+    quantizable target modules) with typed refusals and no full-precision fallback; the trainer
+    itself proves the 4-bit load before training. On the live path `training-job run` judges the
+    gate recorded at compile, under the inputs digest, against the leased GPU's stored profile
+    before the first beat or any child; a 4-bit or bf16 job with no recorded gate is refused. Proven
+    on CPU against the real quantization objects and on a simulated GPU; counted under the owner's
+    instruction of 2026-12-02, with three real-GPU rows owed in docs/certifications/gpu-owed.md (the
+    real run, its memory peak, full-state resume). First reviewed 2026-12-03 and held: the gate was
+    not on the only live path until FTF-R003-P4-F1. Follow-up FTF-0709-F1 (memory fit against total
+    device memory is safe only while the lease is exclusive). kind=retained_feature;
+    requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705, FTF-0707, FTF-R003
+  proof_state: L2-CERTIFIED
+  proving_symbol: judge_qlora_eligibility
+  proving_test: tests/tasks/test_ftf_0709_p1.py
 FTF-0710:
   certification_state: NONE
   criticality: MUST
