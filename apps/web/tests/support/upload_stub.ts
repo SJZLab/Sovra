@@ -2,6 +2,8 @@
 // drive a whole upload (create -> parts listing -> part URLs -> PUT the bytes -> finalize) and the
 // screen's focus and announcements are measured on the real build. Only sessions created for
 // FLOW_CONNECTION take this path; any other connection keeps the stub's own routes.
+// FTF-H027-P3c-1b: part URLs point at the object store's own origin (`storageBase`), as a real
+// deployment's presigned URLs do, never at the API's.
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { ORG, PROJECT } from "./ftf_0520_fixtures";
@@ -33,6 +35,11 @@ interface Session {
 }
 
 let session: Session | null = null;
+/** FTF-H027-P3c-1b: when set, part URLs point at this origin instead of the caller's. */
+let partOrigin: string | null = null;
+export function setPartOrigin(origin: string | null): void {
+  partOrigin = origin;
+}
 const uploaded = new Set<number>();
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -54,7 +61,7 @@ const partSize = (s: Session, n: number) =>
 export async function handleUpload(
   req: IncomingMessage,
   res: ServerResponse,
-  apiBase: string,
+  storageBase: string,
 ): Promise<boolean> {
   const url = req.url ?? "";
   if (req.method === "PUT" && url.startsWith("/storage/")) {
@@ -115,7 +122,7 @@ export async function handleUpload(
       parts: part_numbers.map((n) => ({
         part_number: n,
         method: "PUT",
-        url: `${apiBase}/storage/${n}`,
+        url: `${partOrigin ?? storageBase}/storage/${n}`,
         content_length: partSize(s, n),
         expires_at: "2026-12-31T00:00:00+00:00",
       })),
