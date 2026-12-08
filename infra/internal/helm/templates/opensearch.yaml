@@ -112,6 +112,12 @@ spec:
           image: {{ .Values.images.opensearch }}
           imagePullPolicy: IfNotPresent
           command: [/bin/sh, /etc/sovra/start/start.sh, admin]
+          # The pod (and so the Service Argilla reaches) is Ready only after this start's apply:
+          # a node restarted on an old security index is not served until it is re-applied.
+          readinessProbe:
+            exec:
+              command: [test, -f, /tmp/sovra-applied]
+            periodSeconds: 5
           securityContext:
             {{- include "sovra.containerSecurity" . | nindent 12 }}
           volumeMounts:

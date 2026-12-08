@@ -692,6 +692,35 @@ def check_rendered(docs: Docs) -> list[str]:
         and not node_mounts & {"opensearch-admin", "admin-tmp"},
         "OpenSearch's node can see the admin key (shared process namespace or a shared mount)",
     )
+    # The pod is Ready only after this start's apply (marker cleared first, set after the apply),
+    # and the unencrypted admin key copy is in memory on a read-only root (13:28Z (1), (4)).
+    admin_tmp: dict[str, Any] = next(
+        (v for v in os_set["spec"].get("volumes") or [] if v["name"] == "admin-tmp"), {}
+    )
+    sa = admin_c[0] if admin_c else {}
+    probe = ((sa.get("readinessProbe") or {}).get("exec") or {}).get("command")
+    apply_at = os_start.find("securityadmin.sh -cd")
+    check(
+        "R04",
+        probe == ["test", "-f", "/tmp/sovra-applied"]
+        and -1 < os_start.find("rm -f /tmp/sovra-applied") < apply_at
+        and os_start.find("touch /tmp/sovra-applied") > apply_at > -1
+        and "|| true" not in os_start[apply_at : os_start.find("touch /tmp/sovra-applied")]
+        and """trap 'rm -rf "$S"' EXIT""" in os_start
+        and '[ -n "$admin_hash" ] && [ -n "$argilla_hash" ]' in os_start,
+        "OpenSearch's pod can be Ready before this start's security apply succeeded",
+    )
+    check(
+        "R04",
+        (admin_tmp.get("emptyDir") or {}).get("medium") == "Memory"
+        and (sa.get("securityContext") or {}).get("readOnlyRootFilesystem") is True,
+        "the admin key's rewrap is not on a memory volume under a read-only root",
+    )
+    check(
+        "R04",
+        "export TEMPORAL_JWT_KEY_REFRESH=1m" in t_start,
+        "Temporal's signing-key refresh interval is not the stated 1m",
+    )
     check(
         "R04",
         'plugins.security.nodes_dn: ["CN=opensearch"]' in os_start
@@ -2075,6 +2104,89 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     ("R06", "Temporal's CA being the placement CA", _temporal_ca_is_placement),
     ("R06", "Temporal's client CA being its server CA", _temporal_client_ca_is_server_ca),
     ("R06", "Argilla mounting OpenSearch's admin certificate", _admin_cert_in_argilla),
+    (
+        "R04",
+        "OpenSearch's security-admin without its applied-marker readiness probe",
+        lambda d: next(
+            c
+            for c in _first(d, "StatefulSet", "opensearch")["spec"]["template"]["spec"][
+                "containers"
+            ]
+            if c["name"] == "security-admin"
+        ).pop("readinessProbe"),
+    ),
+    (
+        "R04",
+        "OpenSearch's security apply allowed to fail before the marker",
+        lambda d: _script(
+            d, "-opensearch-start", '-key "$S/admin.key"\n', '-key "$S/admin.key" || true\n'
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch's applied marker kept from an earlier start",
+        lambda d: _script(d, "-opensearch-start", "\trm -f /tmp/sovra-applied\n", ""),
+    ),
+    (
+        "R04",
+        "OpenSearch's admin key rewrap on a disk volume",
+        lambda d: next(
+            v
+            for v in _first(d, "StatefulSet", "opensearch")["spec"]["template"]["spec"]["volumes"]
+            if v["name"] == "admin-tmp"
+        ).update(emptyDir={}),
+    ),
+    (
+        "R04",
+        "OpenSearch's security-admin with a writable root",
+        lambda d: next(
+            c
+            for c in _first(d, "StatefulSet", "opensearch")["spec"]["template"]["spec"][
+                "containers"
+            ]
+            if c["name"] == "security-admin"
+        )["securityContext"].update(readOnlyRootFilesystem=False),
+    ),
+    (
+        "R04",
+        "Temporal's signing-key refresh not set",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "export TEMPORAL_JWT_KEY_REFRESH=1m",
+            "export TEMPORAL_JWT_KEY_X=1m",
+        ),
+    ),
+    (
+        "R13",
+        "a secret read with head inside a command's arguments",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            'argilla_hash=$(hash "$argilla_pw")',
+            'argilla_hash=$(hash "$(head -n 1 /run/secrets/sovra_opensearch_argilla)")',
+        ),
+    ),
+    (
+        "R13",
+        "a secret read with cat -- inside a command's arguments",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            'argilla_hash=$(hash "$argilla_pw")',
+            'argilla_hash=$(hash "$(cat -- /run/secrets/sovra_opensearch_argilla)")',
+        ),
+    ),
+    (
+        "R13",
+        "a secret read by a quoted path inside a command's arguments",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            'argilla_hash=$(hash "$argilla_pw")',
+            'argilla_hash=$(hash "$(cat "/run/secrets/sovra_opensearch_argilla")")',
+        ),
+    ),
     (
         "R04",
         "Temporal's server without its schema-wait init container",
@@ -3706,6 +3818,24 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             )
             for name, perm, ttl in TEMPORAL_ROLES
         ),
+        # A second key and a role on it (README "Temporal": OpenBao's key set covers every key a
+        # role uses, so a role on ANY key whose template emits `permissions` is accepted).
+        bao(
+            "write",
+            "identity/oidc/key/other-app",
+            "allowed_client_ids=*",
+            "rotation_period=24h",
+            "verification_ttl=24h",
+            token=root,
+        ),
+        bao(
+            "write",
+            "identity/oidc/role/temporal-otherkey",
+            "key=other-app",
+            "ttl=10m",
+            "template=" + json.dumps({"permissions": ["sovra:read"]}),
+            token=root,
+        ),
         bao("auth", "enable", "userpass", token=root),
         bao(
             "policy",
@@ -3730,7 +3860,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     )
     login = bao("write", "-field=token", "auth/userpass/login/minter", "password=-", inp=minter_pw)
     tokens = {}
-    for name, _, _ in TEMPORAL_ROLES:
+    for name in [n for n, _, _ in TEMPORAL_ROLES] + ["otherkey"]:
         minted = bao(
             "read",
             "-field=token",
@@ -3772,6 +3902,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         'echo "write_start=$(t sovra-write workflow start --namespace sovra --type proof --task-queue proof --workflow-id proof-write | grep -c "Running execution")"; '
         'echo "forged=$(t forged operator namespace describe sovra | tail -n 1)"; '
         'echo "noperms=$(t no-perms operator namespace describe sovra | tail -n 1)"; '
+        'echo "otherkey=$(t otherkey operator namespace describe sovra | grep -c NamespaceInfo.Name)"; '
         # A valid write token with no client certificate, and with Temporal's own (server-CA)
         # certificate as the client's: both refused at the TLS layer.
         'N="--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.crt"; '
@@ -3816,6 +3947,12 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         "L15",
         "Temporal refuses a token signed by a key OpenBao did not issue, and OpenBao's token with no `permissions` claim",
         all("unauthorized" in lines.get(k, "").lower() for k in ("forged", "noperms")),
+        out,
+    )
+    live_check(
+        "L15",
+        "documented limit: a token from a role on ANOTHER OpenBao key with a `permissions` claim is accepted (OpenBao publishes every role's key), so role and key creation must stay with the operator",
+        lines.get("otherkey") == "1",
         out,
     )
     live_check(
@@ -3914,8 +4051,11 @@ def opensearch_fail_closed() -> None:
     spec = tmpl["spec"]
     node = next(c for c in spec["containers"] if c["name"] == "opensearch")
     node["readinessProbe"] = {"exec": {"command": ["false"]}, "periodSeconds": 60}
-    spec["containers"] = [node]
-    spec["volumes"] = [v for v in spec["volumes"] if v["name"] != "opensearch-admin"]
+    # Its security admin is kept, but given the node's certificate (not an admin DN), so every
+    # apply fails: the node must stay closed and the container never Ready (13:28Z (4)).
+    for v in spec["volumes"]:
+        if v["name"] == "opensearch-admin":
+            v["secret"]["secretName"] = f"{RELEASE}-opensearch-tls-node"
     spec["volumes"].append({"name": "data", "emptyDir": {}})
     node = node_of(tmpl["metadata"]["labels"])
     if node:
@@ -3944,12 +4084,40 @@ def opensearch_fail_closed() -> None:
         if "argilla=503" in out or "argilla=200" in out or "argilla=401" in out:
             break
         time.sleep(5)
+    # The failing apply: wait until the security admin has run and failed at least once.
+    admin_state = ""
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        admin_state = kube(
+            "get",
+            "pod",
+            pod,
+            "-o",
+            'jsonpath={range .status.containerStatuses[?(@.name=="security-admin")]}'
+            "{.ready}:{.restartCount}{end}",
+        ).stdout.strip()
+        if admin_state and admin_state.split(":")[-1] not in ("", "0"):
+            break
+        time.sleep(5)
+    admin_log = kube("logs", pod, "-c", "security-admin", "--previous", "--tail=5").stdout
+    again = kube("exec", pod, "-c", "opensearch", "--", "sh", "-c", probe)
+    after = again.stdout + again.stderr
     kube("delete", "pod", pod, "--ignore-not-found", "--wait=false")
     live_check(
         "L16",
         "before the security-admin container has applied the configuration the node refuses every request (503), the admin's included",
         "argilla=503" in out and "admin=503" in out,
         out[-400:],
+    )
+    live_check(
+        "L16",
+        "a failing apply (a non-admin certificate) is visible: the security admin restarts, is never Ready, and the node still refuses every request (503)",
+        admin_state.startswith("false:")
+        and admin_state.split(":")[-1] not in ("", "0")
+        and "security configuration applied" not in admin_log
+        and "argilla=503" in after
+        and "admin=503" in after,
+        {"security_admin": admin_state, "log": admin_log[-300:], "probe": after[-200:]},
     )
 
 

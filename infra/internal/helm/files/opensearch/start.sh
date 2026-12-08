@@ -19,7 +19,8 @@
 #   health -- the readiness probe, as the argilla user over TLS on the pod's own loopback (the pod
 #             maps `opensearch` to 127.0.0.1), the certificate verified for that name.
 #   admin  -- the security-admin container: wait for the node, apply the configuration with
-#             securityadmin.sh, then stay idle (a failed apply stops the container).
+#             securityadmin.sh, then stay idle; it is Ready (and so the pod, and so its Service)
+#             only after this start's apply succeeded (a failed apply stops the container).
 set -eu
 C=/usr/share/opensearch/config
 CA=$C/sovra-ca/ca.crt
@@ -52,7 +53,12 @@ umask 077
 
 if [ "${1:-}" = admin ]; then
 	S=/tmp/sovra-security
+	# The container is Ready only once this start's apply succeeded (its readiness probe checks
+	# the marker): the node's own probe cannot tell an old security index from a re-applied one.
+	# The marker and the key copy are removed at every start and, the copy, on every exit.
+	rm -f /tmp/sovra-applied
 	rm -rf "$S"
+	trap 'rm -rf "$S"' EXIT
 	mkdir -p "$S"
 	# The image's defaults for the types this chart does not set (action groups, tenants, nodes
 	# DN, allow list, audit); every user, role and mapping below replaces the image's demo ones.
@@ -64,6 +70,7 @@ if [ "${1:-}" = admin ]; then
 	admin_hash=$(hash "$admin_pw")
 	argilla_hash=$(hash "$argilla_pw")
 	unset admin_pw argilla_pw
+	[ -n "$admin_hash" ] && [ -n "$argilla_hash" ] || { echo "hash.sh produced no hash" >&2; exit 1; }
 	cat > "$S/config.yml" <<-'YML'
 	_meta: {type: config, config_version: 2}
 	config:
@@ -135,6 +142,7 @@ PY
 		-h opensearch -p 9200 -cacert "$CA" \
 		-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key"
 	rm -rf "$S"
+	touch /tmp/sovra-applied
 	echo "security configuration applied"
 	exec sleep infinity
 fi

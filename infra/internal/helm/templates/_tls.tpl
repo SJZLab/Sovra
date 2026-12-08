@@ -87,6 +87,11 @@ mounted only in OpenSearch's security-admin container.
 {{- $complete = false -}}
 {{- end -}}
 {{- end -}}
+{{- if and $osKept.node $osKept.admin -}}
+{{- if ne $osKept.node.ca $osKept.admin.ca -}}
+{{- $complete = false -}}
+{{- end -}}
+{{- end -}}
 {{- $existing := dict -}}
 {{- $services := include "sovra.tls.serviceList" . | fromJsonArray -}}
 {{- range $svc := $services -}}

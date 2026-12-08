@@ -205,5 +205,8 @@ not created yet) gives the checksum of nothing; never the data itself.
 */ -}}
 {{- define "sovra.secretChecksum" -}}
 {{- $s := lookup "v1" "Secret" .root.Release.Namespace (index .root.Values.secrets .secret) -}}
-{{- (($s | default dict).data | default dict) | toJson | sha256sum -}}
+{{- /* Identity and version of the Secret, never its data: a hash of a password on the pod
+template would be an offline-guessable verifier for anyone who can read pods. */ -}}
+{{- $m := ($s | default dict).metadata | default dict -}}
+{{- printf "%s/%s" ($m.uid | default "") ($m.resourceVersion | default "") | sha256sum -}}
 {{- end -}}
