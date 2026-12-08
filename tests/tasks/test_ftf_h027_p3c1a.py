@@ -152,6 +152,15 @@ def test_origin() -> None:
     ):
         check(cid, f"{bad!r} is not a bare origin ({u(bad)!r})", u(bad) is None)
 
+    # the length bound is exact: 2048 characters is still an origin, 2049 is not
+    longest = "https://" + "a" * 2040
+    check(
+        cid,
+        "an origin of exactly 2048 characters is read, one more is not",
+        len(longest) == 2048
+        and u(longest) == longest + ":443/"
+        and u("https://" + "a" * 2041) is None,
+    )
     declared = _boundary(browser=[WEB])
     for origin in ("https://ui.corp.internal", "https://ui.corp.internal:443"):
         out = _outcome(partial(bo.require_browser_origin_in_boundary, origin, declared))
