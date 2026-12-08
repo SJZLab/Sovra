@@ -22,6 +22,8 @@ in every other case -- never a mix.
   a request on a thread that runs no case, the step trace.
 * STORE: `record_evaluation_run` accepts what the runner now writes (more retries than turns; a
   turn count where no call is seen) and still refuses a turn row with no count.
+  Each status admits a closed set of reasons (the FTF-0615 S3 certification's advisory A3): a
+  `pass` stored with any reason but `completed` is refused (`invalid_evaluation_run`).
 
 No model, gateway or database is needed: the model answers are the FTF-0615 proof's scripted
 transport behind the real hook; real model turns arrive with FTF-1702..1715.
@@ -547,6 +549,12 @@ def part_runner() -> None:
 # ----------------------------------------------------------------------------------------- STORE
 
 
+def refuses(w: Any, label: str, code: str, fn: Any) -> None:
+    before = w.counts()
+    got = r5.code_of(fn)
+    check("STORE", f"{label} ({got})", got == code and w.counts() == before)
+
+
 def part_store() -> None:
     base = s3._TERMS
     with r5.sqlite_world() as w:
@@ -573,7 +581,7 @@ def part_store() -> None:
         ),
     ):
         with r5.sqlite_world() as w:
-            s3.refuses(
+            refuses(
                 w,
                 f"refused: {label}",
                 "invalid_evaluation_run",
@@ -581,8 +589,91 @@ def part_store() -> None:
             )
 
 
+def part_store_status_reasons() -> None:
+    """Each status admits a closed set of reasons: a `pass` only `completed`."""
+    base = s3._TERMS
+    with r5.sqlite_world() as w:
+        categories = [c.category for c in r5.run_input(w).cases]
+    passed, failed = categories.index("pass"), categories.index("model_fail")
+
+    def swapped(index: int, term: Any) -> tuple[Any, ...]:
+        return (*base[:index], term, *base[index + 1 :])
+
+    check(
+        "STORE",
+        f"the world has a pass and a model_fail case, and the unchanged terminations are accepted ({categories})",
+        base[passed].reason == "completed" and base[failed].reason in ("loop_detected", "error"),
+    )
+    for reason in (
+        "tool_policy_violation",
+        "model_request_failed",
+        "case_deadline_exceeded",
+        "error",
+        "adapter_exception",
+        "cancelled",
+        "preflight_refused",
+    ):
+        with r5.sqlite_world() as w:
+            refuses(
+                w,
+                f"refused: a pass stored with the reason {reason}",
+                "invalid_evaluation_run",
+                lambda w=w, reason=reason: r5.record(
+                    w,
+                    s3._with_terms(
+                        w, swapped(passed, Term(reason, "active", 1, "tool_dispatch", 0))
+                    ),
+                ),
+            )
+    for reason in ("completed", "model_request_failed", "case_deadline_exceeded"):
+        with r5.sqlite_world() as w:
+            refuses(
+                w,
+                f"refused: a model_fail stored with the reason {reason}",
+                "invalid_evaluation_run",
+                lambda w=w, reason=reason: r5.record(
+                    w,
+                    s3._with_terms(
+                        w, swapped(failed, Term(reason, "active", 1, "tool_dispatch", 0))
+                    ),
+                ),
+            )
+    for reason in ("error", "tool_policy_violation", "max_steps_exceeded", "loop_detected"):
+        with r5.sqlite_world() as w:
+            check(
+                "STORE",
+                f"accepted: a model_fail stored with the reason {reason}",
+                r5.code_of(
+                    lambda w=w, reason=reason: r5.record(
+                        w,
+                        s3._with_terms(
+                            w, swapped(failed, Term(reason, "active", 1, "tool_dispatch", 0))
+                        ),
+                    )
+                )
+                is None,
+            )
+    check(
+        "STORE",
+        "the mapping names every status, pass admits only completed, and only model_fail admits a runaway",
+        set(store._REASONS_BY_STATUS) == set(store.CATEGORIES)
+        and store._REASONS_BY_STATUS["pass"] == {"completed"}
+        and [
+            status
+            for status, reasons in store._REASONS_BY_STATUS.items()
+            if reasons & {"loop_detected", "max_steps_exceeded"}
+        ]
+        == ["model_fail"]
+        and all(
+            reasons <= set(store.TERMINATION_REASONS)
+            for reasons in store._REASONS_BY_STATUS.values()
+        ),
+    )
+
+
 def main() -> None:
     part_hook()
+    part_store_status_reasons()
     part_store()
     part_runner()
     if FAILURES or s3.FAILURES:
