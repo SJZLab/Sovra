@@ -3917,6 +3917,9 @@ def opensearch_fail_closed() -> None:
     spec["containers"] = [node]
     spec["volumes"] = [v for v in spec["volumes"] if v["name"] != "opensearch-admin"]
     spec["volumes"].append({"name": "data", "emptyDir": {}})
+    node = node_of(tmpl["metadata"]["labels"])
+    if node:
+        spec["nodeName"] = node
     pod = "opensearch-unapplied"
     labels = {**tmpl["metadata"]["labels"], "sovra.dev/probe": "unapplied"}
     manifest = {
@@ -3934,7 +3937,7 @@ def opensearch_fail_closed() -> None:
         'echo "$u=$c"; done'
     )
     out = ""
-    deadline = time.monotonic() + 300
+    deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         res = kube("exec", pod, "-c", "opensearch", "--", "sh", "-c", probe)
         out = res.stdout + res.stderr
@@ -4081,6 +4084,26 @@ ARGV_STEPS = (
 )
 
 
+def node_of(labels: dict[str, str]) -> str:
+    """The node a running pod with these labels is on ("" if none): a probe copy placed there
+    finds its images already pulled, so it starts within the probe's wait."""
+    selector = ",".join(
+        f"{k}={labels[k]}"
+        for k in ("app.kubernetes.io/instance", "app.kubernetes.io/name")
+        if k in labels
+    )
+    out = kube(
+        "get",
+        "pods",
+        "-l",
+        selector,
+        "--field-selector=status.phase=Running",
+        "-o",
+        "jsonpath={.items[0].spec.nodeName}",
+    )
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
 def argv_copy(kind: str, name: str, container: str, step: str) -> str:
     """Run `step` under the sampler in a copy of the workload's pod template: one container, its
     labels (so the NetworkPolicies treat it as the workload), never Ready (so no Service sends it
@@ -4115,6 +4138,9 @@ def argv_copy(kind: str, name: str, container: str, step: str) -> str:
         **{k: v for k, v in tmpl["metadata"]["labels"].items() if k not in controller},
         "sovra.dev/probe": "argv",
     }
+    node = node_of(tmpl["metadata"]["labels"])
+    if node:
+        spec["nodeName"] = node
     manifest = {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -4124,7 +4150,7 @@ def argv_copy(kind: str, name: str, container: str, step: str) -> str:
     kube("delete", "pod", pod, "--ignore-not-found", "--wait=true", timeout=120)
     kube("apply", "-f", "-", inp=json.dumps(manifest))
     phase = ""
-    deadline = time.monotonic() + 400
+    deadline = time.monotonic() + 900
     while time.monotonic() < deadline:
         phase = kube("get", "pod", pod, "-o", "jsonpath={.status.phase}").stdout.strip()
         if phase in ("Succeeded", "Failed"):
