@@ -130,7 +130,19 @@ def _published_job() -> tuple[Path, str]:
     job = Path(tempfile.mkdtemp(prefix="ftfr003p4-")) / training_sha
     inputs = job / "axolotl"
     inputs.mkdir(parents=True)
-    config = _canonical({"adapter": "lora", "bf16": False, "fp16": False, "load_in_4bit": False})
+    # FTF-R003-P4-F1: the run requires the base the compile recorded, so the job has a real one.
+    base = job.parent / "base"
+    base.mkdir()
+    (base / "weights.bin").write_bytes(b"base weights")
+    config = _canonical(
+        {
+            "adapter": "lora",
+            "base_model": str(base),
+            "bf16": False,
+            "fp16": False,
+            "load_in_4bit": False,
+        }
+    )
     (inputs / "config.yml").write_bytes(config)
     datasets = []
     for role in ("train", "validation"):
@@ -149,6 +161,7 @@ def _published_job() -> tuple[Path, str]:
         )
     manifest = _canonical(
         {
+            "base_manifest_sha256": sv.base_manifest_sha256(base),
             "format": 1,
             "max_wall_clock_seconds": 60.0,
             "training_config_sha256": training_sha,
@@ -273,6 +286,17 @@ def main() -> None:
         rc == cli_module.EXIT_BLOCKED and tampered.get("code") == "inputs_tampered",
     )
     check("...the lease was not beaten (no heartbeat row)", beats_of(held.lease_id) == [])
+
+    # FTF-R003-P4-F1: a base that is not the compiled one is refused before the first beat.
+    weights = job_directory.parent / "base" / "weights.bin"
+    weights.write_bytes(b"other weights")
+    rc, modified = run()
+    check(
+        f"the base changed after the compile: BLOCKED base_modified ({rc} {modified})",
+        rc == cli_module.EXIT_BLOCKED and modified.get("code") == "base_modified",
+    )
+    check("...the lease was not beaten (no heartbeat row)", beats_of(held.lease_id) == [])
+    weights.write_bytes(b"base weights")
 
     rc, result = run()
     check(
