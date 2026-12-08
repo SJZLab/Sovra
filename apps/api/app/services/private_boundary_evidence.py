@@ -255,8 +255,14 @@ def _dial(surface: str, scheme: str, host: str, port: int) -> str:
 def _control(listener: _Listener) -> bool:
     """A dial with no boundary reaches the listener: a zero count means something."""
     before = listener.count
+    # The destination is only ever the collector's own listener: the port comes from the
+    # listener's socket object here, never from a caller, and the host is the loopback literal
+    # it bound.
+    host, port = listener._sock.getsockname()[:2]
+    if host != _LOOPBACK:
+        return False
     try:
-        socket.create_connection((_LOOPBACK, listener.port), timeout=2).close()
+        socket.create_connection((_LOOPBACK, port), timeout=2).close()
     except OSError:
         return False
     return listener.settle(before + 1) > before
