@@ -93,9 +93,15 @@ def check(case: str, description: str, ok: object, detail: object = "") -> None:
 
 
 def sh(
-    *args: str, check_rc: bool = True, timeout: float = 600, stdin: str | None = None
+    *args: str,
+    check_rc: bool = True,
+    timeout: float = 600,
+    stdin: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    done = subprocess.run(list(args), capture_output=True, text=True, timeout=timeout, input=stdin)
+    done = subprocess.run(
+        list(args), capture_output=True, text=True, timeout=timeout, input=stdin, env=env
+    )
     if check_rc and done.returncode != 0:
         raise RuntimeError(f"{' '.join(args)[:200]}: {done.stderr[-1500:]}")
     return done
@@ -181,6 +187,9 @@ def build_image(fx: Any) -> str:
         str(context / "wheels"),
         *SQLALCHEMY,
         timeout=600,
+        # the backends pinned this process to the OpenBao CA (SSL_CERT_FILE); the package index
+        # is verified against the system trust store instead
+        env={k: v for k, v in os.environ.items() if k != "SSL_CERT_FILE"},
     )
     (context / "Dockerfile").write_text(
         f"FROM {BASE_IMAGE}\n"
