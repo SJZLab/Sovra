@@ -261,7 +261,77 @@ def drain(stream: Any) -> bytes:
 # -- G: the guard ------------------------------------------------------------------------------
 
 
+class _SpyMeter:
+    """Stands in for a BodyMeter: counts stop() and records what each read was checked with."""
+
+    expired = False
+
+    def __init__(self) -> None:
+        self.checked: list[int] = []
+        self.stops = 0
+
+    def check(self, n: int) -> None:
+        self.checked.append(n)
+
+    def stop(self) -> None:
+        self.stops += 1
+
+
+class _Chunks:
+    """An in-memory body: each read1 returns the next chunk."""
+
+    def __init__(self, *chunks: bytes) -> None:
+        self._chunks = list(chunks)
+
+    def read1(self, _size: int = -1) -> bytes:
+        return self._chunks.pop(0)
+
+
+def unit_g() -> None:
+    """No network, no timer: the end-of-body bookkeeping of the guard, by assertion."""
+    cid = "FTF-H012-P3-F1 G"
+    aborts: list[str] = []
+    finished = og.BodyMeter(lambda: aborts.append("abort"), og.BodyBudget(total_s=600.0))
+    finished.stop()
+    finished._expire()
+    check(
+        cid,
+        f"a late timer never cuts a finished body (expired={finished.expired}, aborts={aborts})",
+        finished.expired is False and aborts == [],
+    )
+    spy = _SpyMeter()
+    stream = og.GuardedStreamResponse(
+        status=200,
+        headers={},
+        final_url="http://unit.invalid/",
+        _connection=cast(Any, None),
+        _response=cast(Any, _Chunks(b"ab", b"")),
+        _meter=cast(Any, spy),
+    )
+    reads = [(stream.read_chunk(), spy.stops), (stream.read_chunk(), spy.stops)]
+    check(
+        cid,
+        f"read_chunk stops the meter at the end of the body, not after data ({reads}, {spy.checked})",
+        reads == [(b"ab", 0), (b"", 1)] and spy.checked == [2, 0],
+    )
+
+
+def unit_b() -> None:
+    """No network, no timer: BoundaryStream stops its meter at the end of the body only."""
+    cid = "FTF-H012-P3-F1 B"
+    spy = _SpyMeter()
+    stream = object.__new__(pb.BoundaryStream)
+    stream._meter = cast(Any, spy)
+    reads = [(stream._metered(b"x"), spy.stops), (stream._metered(b""), spy.stops)]
+    check(
+        cid,
+        f"_metered stops the meter at the end of the body, not after data ({reads}, {spy.checked})",
+        reads == [(b"x", 0), (b"", 1)] and spy.checked == [1, 0],
+    )
+
+
 def part_g() -> None:
+    unit_g()
     cid = "FTF-H012-P3-F1 G"
     got, took = timed(
         lambda: og.guarded_stream_fetch(f"{BASE}/hdrip", POLICY, method="GET", deadline=0.5)
@@ -742,6 +812,7 @@ PROFILES: dict[str, Any] = {"organization_profile": "zero_egress", "project_prof
 
 
 def part_b() -> None:
+    unit_b()
     cid = "FTF-H012-P3-F1 B"
     declared = _boundary()
     # A budget spent exactly at the connect step (remaining == 0) builds no connection. The
