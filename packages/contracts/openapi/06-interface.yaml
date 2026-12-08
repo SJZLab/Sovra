@@ -988,6 +988,17 @@ components:
         (evaluator, ml_engineer, workspace_admin, organization_admin): the
         s3 reference of the encrypted raw model output / tool trace under the
         organization's prefix and the sha256 of its plaintext, never content.
+        The five termination fields (FTF-0615) say why the case ended and how:
+        termination_reason is the only source of truth for why (a loop, a
+        step-limit end, a policy refusal and the model's own refusal all score
+        model_fail, so no refusal rate may be computed from status alone);
+        tool_loop_detection describes the run's tool backend (active,
+        state_unobservable: calls seen but no state, calls_unobserved: no call
+        seen at all); steps_used counts the steps in step_unit (one iteration
+        of the runtime loop: a model turn, one real tool call the runner saw,
+        or the adapter's own reported tool calls) and retries the real tool
+        calls that repeated a call that had raised (null when no call is
+        seen). All five are null for a run recorded before they were stored.
       properties:
         case_id:
           type: string
@@ -1024,6 +1035,53 @@ components:
         tool_trace_sha256:
           type: [string, 'null']
           pattern: '^[0-9a-f]{64}$'
+        termination_reason:
+          type: [string, 'null']
+          enum:
+            - completed
+            - error
+            - preflight_refused
+            - tool_policy_denied
+            - tool_policy_violation
+            - max_steps_exceeded
+            - unreported_tool_call
+            - reported_call_not_observed
+            - case_deadline_exceeded
+            - run_deadline_exceeded
+            - cancelled
+            - adapter_exception
+            - adapter_contract_violation
+            - halted_after_hung_case
+            - halted_after_policy_violation
+            - model_request_failed
+            - loop_detected
+            - null
+        tool_loop_detection:
+          type: [string, 'null']
+          enum: [active, state_unobservable, calls_unobserved, null]
+          description: >-
+            For the run's tool backend, never for whether this case started:
+            calls_unobserved means the runner saw no tool call at all.
+        steps_used:
+          type: [integer, 'null']
+          minimum: 0
+          description: >-
+            Steps in step_unit. Never aggregated or compared across step_unit
+            values. Null where no count exists (with a termination): a
+            calls_unobserved case that was invoked and returned no result
+            reported nothing; it is excluded from steps per task, with the
+            denominator stated.
+        step_unit:
+          type: [string, 'null']
+          enum: [tool_dispatch, model_turn, reported_tool_call, null]
+          description: >-
+            reported_tool_call is the adapter's own unverified claim (the count
+            its step-limit verdict was judged on), never a dispatched call.
+        retries:
+          type: [integer, 'null']
+          minimum: 0
+          description: >-
+            Null when tool_loop_detection is calls_unobserved: unknown, never 0.
       required:
         - case_id
         - status
@@ -1033,6 +1091,11 @@ components:
         - input_tokens
         - output_tokens
         - inference_cost
+        - termination_reason
+        - tool_loop_detection
+        - steps_used
+        - step_unit
+        - retries
       additionalProperties: false
     EvaluationEngineEvidenceRestricted:
       type: object
