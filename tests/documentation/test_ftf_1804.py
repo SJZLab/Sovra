@@ -441,6 +441,10 @@ NON_NETWORK: Mapping[str, str] = {
     "urllib.request.Request": "a request object; opens nothing until a transport sends it",
     "urllib.request.ProxyHandler": "opener configuration; opens nothing",
     "urllib.request.HTTPRedirectHandler": "opener configuration; opens nothing",
+    "urllib.request.HTTPHandler": "opener configuration; the opener (build_opener, a transport) "
+    "sends through it, and the connection class it is given is recorded as its own transport",
+    "urllib.request.HTTPSHandler": "opener configuration; the opener (build_opener, a transport) "
+    "sends through it, and the connection class it is given is recorded as its own transport",
     "urllib.request.OpenerDirector": "the type an opener (build_opener, a transport) returns",
     "psycopg.Error": "an exception type",
     "psycopg.errors": "exception types",

@@ -16,8 +16,12 @@ RUN --mount=type=secret,id=build_ca,required=false \
     && corepack enable \
     && pnpm install --frozen-lockfile --filter @sovra/web... --prod=false
 ARG NEXT_PUBLIC_API_BASE_URL
+# FTF-H027-P3c-1b: the one origin dataset parts are uploaded to (the object store the API signs
+# part URLs for), for the Content-Security-Policy's connect-src. Empty: not in the policy.
+ARG NEXT_PUBLIC_UPLOAD_ORIGIN=""
 RUN test -n "$NEXT_PUBLIC_API_BASE_URL" \
-    && cd apps/web && NEXT_PUBLIC_API_BASE_URL="$NEXT_PUBLIC_API_BASE_URL" pnpm exec next build
+    && cd apps/web && NEXT_PUBLIC_API_BASE_URL="$NEXT_PUBLIC_API_BASE_URL" \
+       NEXT_PUBLIC_UPLOAD_ORIGIN="$NEXT_PUBLIC_UPLOAD_ORIGIN" pnpm exec next build
 # Unprivileged: the node user, no writable image layer needed (the UI keeps no state).
 USER 1000:1000
 ENV HOME=/tmp NODE_ENV=production

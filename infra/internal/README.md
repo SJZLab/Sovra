@@ -79,6 +79,13 @@ The `browser` surface lists the origins a browser may call the API from: exactly
 "browser": [{"name": "web-ui", "scheme": "https", "host": "factory.corp.internal", "port": 443, "network": "10.20.50.0/24"}]
 ```
 
+### The web UI's Content-Security-Policy (FTF-H027-P3c-1b)
+
+Every response of the web UI carries a `Content-Security-Policy` header, fixed when its image is built. The browser loads scripts, styles, images and fonts only from the web UI's own origin, and connects only to that origin, to the API origin (`SOVRA_PUBLIC_API_URL`) and, when declared, to one upload origin. Scripts get no `'unsafe-inline'` and no `'unsafe-eval'`. Styles keep `'unsafe-inline'` because the pages carry server-rendered `style` attributes and Next.js's built-in 404 and 500 pages carry an inline `<style>`.
+
+**Dataset upload sends each part straight from the browser to the object store**, at the endpoint the API signs part URLs for (`SOVRA_UPLOAD_S3_ENDPOINT`, see `docs/operations/direct-upload-storage.md`). That origin must be in the policy: set `SOVRA_PUBLIC_UPLOAD_ORIGIN` to exactly that endpoint's origin before building the web image (compose passes it as the build argument `NEXT_PUBLIC_UPLOAD_ORIGIN`). It is one bare origin as a browser writes it: scheme, host and port, lower case, a default port left out, no path, no trailing slash, no wildcard, for example `https://store.corp.internal:8333`. Any other value stops the build.
+
+As shipped, this placement sets no upload endpoint on the API and the default upload origin is empty, so no upload origin is in the policy. If you configure the upload endpoint and leave the origin unset, the upload fails at its first part: the browser refuses the request and reports a Content-Security-Policy violation of `connect-src` in its console. Set the origin and rebuild the web image.
 ### Evidence that the boundary holds in this deployment (FTF-H027-P3c-2)
 
 The zero-egress qualification report (FTF-0909) lists the probe `private_boundary_enforced`. It stays `not_run` until this deployment's own evidence is collected. Collect it inside the deployment, with the API image, its manifest and its resolver:

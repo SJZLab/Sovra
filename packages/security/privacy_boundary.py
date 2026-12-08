@@ -75,7 +75,14 @@ from collections import deque
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPException, HTTPMessage, HTTPResponse
+from http.client import (
+    HTTPConnection,
+    HTTPException,
+    HTTPMessage,
+    HTTPResponse,
+    HTTPSConnection,
+    IncompleteRead,
+)
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
@@ -1489,6 +1496,157 @@ class BoundaryURLResponse(AbstractContextManager["BoundaryURLResponse"]):
 _MAX_ERROR_BODY_BYTES = 64 * 1024
 
 
+def _refuse_if_plain_deadline_fired(conn: HTTPConnection) -> None:
+    """A deadline that ran out while there was no socket yet (a slow name lookup) is honoured
+    as soon as the socket exists: the connection is closed and the call fails."""
+    fired = getattr(conn, "_sovra_fired", None)
+    if fired is not None and fired.is_set():
+        # urllib's opener closes the connection on this error.
+        raise OSError("call deadline exceeded before the connection was established")
+
+
+class _KeptHTTPConnection(HTTPConnection):
+    """An HTTP connection that keeps its socket after the response takes it over, so a
+    watchdog can still shut it down (FTF-H012-P3-F2)."""
+
+    def connect(self) -> None:
+        super().connect()
+        _keep_socket(self)
+        _refuse_if_plain_deadline_fired(self)
+
+
+class _KeptHTTPSConnection(HTTPSConnection):
+    """`_KeptHTTPConnection` over TLS: the kept socket is the wrapped one."""
+
+    def connect(self) -> None:
+        super().connect()
+        _keep_socket(self)
+        _refuse_if_plain_deadline_fired(self)
+
+
+def _plain_deadline_error() -> urllib.error.URLError:
+    return urllib.error.URLError(TimeoutError("call exceeded its deadline"))
+
+
+class _PlainURLResponse(AbstractContextManager["_PlainURLResponse"]):
+    """urllib's response on the no-boundary path, its body read under the caller's
+    `BodyBudget` one socket read at a time (FTF-H012-P3-F2). A body past its budget is a
+    `TimeoutError`, as on the boundary path; a sized body cut short is `IncompleteRead`, as
+    urllib's own `read` raises. Everything else is urllib's response unchanged."""
+
+    def __init__(self, response: HTTPResponse, meter: BodyMeter) -> None:
+        self._response = response
+        self._meter = meter
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._response, name)
+
+    def read(self, amt: int | None = None) -> bytes:
+        # As urllib's own `read`: a whole read of a sized body raises IncompleteRead when it is
+        # cut short, a sized `read(n)` returns what arrived (its caller checks the length).
+        whole = amt is None
+        parts: list[bytes] = []
+        got = 0
+        while amt is None or got < amt:
+            want = _READ_STEP if amt is None else min(amt - got, _READ_STEP)
+            try:
+                chunk = self._response.read1(want)
+            except (OSError, HTTPException):
+                if self._meter.expired:
+                    raise TimeoutError("read exceeded its time budget") from None
+                raise
+            try:
+                self._meter.check(len(chunk))
+            except BodyTooSlowError:
+                raise TimeoutError("read exceeded its time budget") from None
+            if not chunk:
+                self._meter.stop()
+                break
+            parts.append(chunk)
+            got += len(chunk)
+        data = b"".join(parts)
+        if whole and (self._response.length or 0) > 0:
+            raise IncompleteRead(data, self._response.length)
+        return data
+
+    def close(self) -> None:
+        self._meter.stop()
+        self._response.close()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def _plain_urlopen(
+    request: urllib.request.Request, *, timeout: float, deadline: float, body_budget: BodyBudget
+) -> _PlainURLResponse:
+    """`urllib.request.urlopen` with the FTF-H012-P3-F2 bounds (see `urlopen_in_boundary`)."""
+    if not _valid_deadline(deadline):
+        raise InvalidBoundaryRequestError("deadline must be a positive finite number")
+    if type(body_budget) is not BodyBudget:
+        raise InvalidBoundaryRequestError("body_budget must be a BodyBudget")
+    opened: list[HTTPConnection] = []
+    fired = threading.Event()
+
+    def kept(cls: type[HTTPConnection]) -> Any:
+        def make(host: str, **kwargs: Any) -> HTTPConnection:
+            conn = cls(host, **kwargs)
+            conn._sovra_fired = fired  # type: ignore[attr-defined]
+            opened.append(conn)
+            return conn
+
+        return make
+
+    class _HTTP(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request) -> HTTPResponse:
+            return self.do_open(kept(_KeptHTTPConnection), req)
+
+    class _HTTPS(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> HTTPResponse:
+            return self.do_open(kept(_KeptHTTPSConnection), req, context=self._context)  # type: ignore[attr-defined]
+
+    def abort_all() -> None:
+        for conn in list(opened):
+            _abort_connection(conn)
+
+    # The watchdog and the caller decide under one lock: either the watchdog fires (and
+    # aborts) before the caller finishes the header phase, or it never fires at all.
+    lock = threading.Lock()
+    finished = [False]
+
+    def expire() -> None:
+        with lock:
+            if finished[0]:
+                return
+            fired.set()
+            abort_all()
+
+    def finish() -> bool:
+        with lock:
+            finished[0] = True
+        watchdog.cancel()
+        return fired.is_set()
+
+    watchdog = threading.Timer(deadline, expire)
+    watchdog.daemon = True
+    watchdog.start()
+    opener = urllib.request.build_opener(_HTTP(), _HTTPS())
+    try:
+        response = opener.open(request, timeout=min(timeout, deadline))
+    except BaseException:
+        if finish():
+            raise _plain_deadline_error() from None
+        raise
+    if finish():
+        response.close()
+        raise _plain_deadline_error()
+    # The body's reads wait up to the caller's own `timeout` again, not the header remainder.
+    kept_sock = getattr(opened[-1], "_sovra_sock", None) if opened else None
+    if kept_sock is not None:
+        kept_sock.settimeout(timeout)
+    return _PlainURLResponse(response, BodyMeter(abort_all, body_budget))
+
+
 def urlopen_in_boundary(
     request: urllib.request.Request,
     *,
@@ -1500,7 +1658,10 @@ def urlopen_in_boundary(
 ) -> Any:
     """`urllib.request.urlopen` for code that has one, through the declared boundary.
 
-    No boundary: plain urllib, exactly as before. With one: `open_boundary_stream` on
+    No boundary: urllib's own opener (proxies, redirects, error answers as before), bounded
+    like every other outbound call (FTF-H012-P3-F2): `deadline` covers connect to headers and
+    a watchdog aborts the socket when it is spent, the body is read under `body_budget`, and
+    an invalid deadline or budget is refused before any socket. With one: `open_boundary_stream` on
     `surface` at the boundary's own profile, and the urllib error shapes kept so every
     caller's handling is unchanged -- a non-2xx answer (redirects included: none is
     followed off the declared endpoint) raises `urllib.error.HTTPError`, a failed
@@ -1508,7 +1669,7 @@ def urlopen_in_boundary(
     raises its own coded error (`PrivacyBoundaryError` or FTF-0901's), so it can never
     be read or retried as an outage."""
     if boundary is None:
-        return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310
+        return _plain_urlopen(request, timeout=timeout, deadline=deadline, body_budget=body_budget)
     headers = {k: v for k, v in request.header_items() if k.lower() != "host"}
     try:
         stream = open_boundary_stream(
