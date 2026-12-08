@@ -79,6 +79,20 @@ The `browser` surface lists the origins a browser may call the API from: exactly
 "browser": [{"name": "web-ui", "scheme": "https", "host": "factory.corp.internal", "port": 443, "network": "10.20.50.0/24"}]
 ```
 
+### Evidence that the boundary holds in this deployment (FTF-H027-P3c-2)
+
+The zero-egress qualification report (FTF-0909) lists the probe `private_boundary_enforced`. It stays `not_run` until this deployment's own evidence is collected. Collect it inside the deployment, with the API image, its manifest and its resolver:
+
+```sh
+docker compose run --rm --no-deps --entrypoint python factory-api -m app.services.private_boundary_evidence --out /path/to/evidence
+```
+
+It writes `private_boundary_enforced.evidence.json` and its raw files into the directory. Exit 0 means the file was written, whatever it shows; 2 means no boundary is enforced (nothing is written); 1 means the manifest did not load. The file records, for each of the 13 surfaces, one dial to an undeclared address through the product's own entry point (passed only when it was refused and reached nothing) and a dial to every declared destination (all must be reached), and whether the deployment's resolver answers for a public name the manifest does not declare. **An answer fails the check**: a resolver that forwards queries outside is a path the boundary does not govern. The collector never closes it for you.
+
+Build the report where `SOVRA_PRIVATE_BOUNDARY` names the same manifest: evidence bound to another boundary (another id or digest) reads `failed`, a missing check `incomplete`, evidence from another commit or image `stale`. None of those is ever `passed`. The report applies no age limit to any probe's evidence.
+
+A manifest that does not load stops every process that reads it, and each refused operation records one content-free event, `boundary_manifest_invalid` (the code only: no path, no manifest text).
+
 ### What the operator adds: the identity provider and the LiteLLM gateway
 
 These are the organization's own services, so the committed file cannot name them. Its `identity` and `gateway` surfaces are empty. **With the committed file unchanged, the API refuses to start** with a typed reason: `identity provider host is not permitted by the private boundary`. If the identity provider is declared but the gateway is not, the reason is `the LiteLLM gateway host is not permitted by the private boundary`. Deny is the default.
