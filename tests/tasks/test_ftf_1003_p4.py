@@ -1054,6 +1054,8 @@ def pod_boundaries(fx: Any) -> None:
     class NotReady:
         def probe(self, endpoint: str, served: str, key: str, engine: str | None = None) -> Any:
             probes.append(endpoint)
+            if len(probes) > 8:
+                raise StopIteration  # a supervisor that never reads the clock: fail, never hang
             return vc.ProbeResult(False, "engine_health_unavailable")
 
     never_stopped = types.SimpleNamespace(is_set=lambda: False, wait=lambda seconds: False)
@@ -1385,6 +1387,10 @@ def pod_fail_closed(fx: Any) -> None:
         started.append(launch(argv, env, cwd))
         return started[-1]
 
+    bounded = threading.Event()
+    limit = threading.Timer(20.0, bounded.set)  # a pod that serves instead: fail, never hang
+    limit.daemon = True
+    limit.start()
     with mock.patch.object(sp, "process_start_time", lambda pid: None):
         rc = sp.run_pod(
             pod.plan(),
@@ -1393,7 +1399,7 @@ def pod_fail_closed(fx: Any) -> None:
             final=lambda document: None,
             launch=recording,
             probe=ScriptedProbe(),
-            stop=threading.Event(),
+            stop=bounded,
             run_dir=Path(pod.fx.base) / f"nostart-{uuid.uuid4().hex[:6]}",
             events=lambda event: None,
             emit=documents.append,
@@ -1406,6 +1412,7 @@ def pod_fail_closed(fx: Any) -> None:
         and len(started) == 1
         and started[0].poll() is not None,
     )
+    limit.cancel()
     for process in started:
         with contextlib.suppress(OSError):
             os.killpg(process.pid, signal.SIGKILL)
