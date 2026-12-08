@@ -12,10 +12,18 @@ images:
   # (MLflow 3.18.0 behind the deployment's default-deny gate) and infra/internal/openbao.
   mlflow: {repository: sovra-internal-mlflow, tag: ""}
   openbao: {repository: sovra-internal-openbao, tag: ""}
+  # For the Factory's own images above only. Third-party images are pinned by digest and always
+  # IfNotPresent (a digest never changes).
   pullPolicy: IfNotPresent
   # Third-party images, by digest only (the static check refuses a tag).
   postgres: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
   seaweedfs: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
+  # FTF-R008-P2a2b: the same pinned images as the compact placement (infra/internal/compose.yaml).
+  argilla: argilla/argilla-server@sha256:f1adc9cad9db5b01aa4e0cf413dca68e8b611565d51aead267fd165b4d01f3d0 # v2.8.0
+  redis: redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38 # 7.2.13-alpine
+  opensearch: opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4 # 2.19.1
+  temporal: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9 # 1.24.2
+  temporalAdminTools: temporalio/admin-tools@sha256:63fdd51071c1ae5abcb96df309607905ad47ab9e656b9e58d22be91b20fd4820 # 1.24.2
 
 # Section 71.1: at least two replicas of the API and the web UI, each with a PodDisruptionBudget,
 # spread over nodes.
@@ -49,6 +57,16 @@ provided:
     host: ""
     port: 443
     network: ""
+  # The origin browsers call the API from (FTF-H027-P3c-1a): the boundary's `browser` surface,
+  # exactly settings.publicWebOrigin (SOVRA_OIDC_ALLOWED_ORIGIN) as scheme, host and port (a
+  # default port left out of the origin is 443 for https, 80 for http), and the private network
+  # its host resolves in. The operator's declaration, no default: left empty, `browser` is empty
+  # and the API refuses to start (browser_origin_not_permitted_by_private_boundary).
+  browserOrigin:
+    scheme: https
+    host: ""
+    port: 443
+    network: ""
   modelGateway:
     scheme: https
     host: ""
@@ -71,7 +89,8 @@ providedStandIn:
 # The operator's Secrets (created from the organisation's secret store before the install). Each
 # key holds one value; nothing here is a credential.
 secrets:
-  # keys: factory_migrate, sovra_app; with the stand-in also superuser, temporal, mlflow, argilla
+  # keys: factory_migrate, sovra_app, temporal, mlflow, argilla (each component's own role);
+  # with the stand-in also superuser
   database: sovra-database
   # keys: access_key, secret_key
   objectStoreFactory: sovra-object-store-factory
@@ -83,6 +102,12 @@ secrets:
   # unsealing OpenBao (README). Optional at install: until it exists, every route that needs a
   # secret answers its typed refusal. Never the root token.
   openbaoApiToken: sovra-openbao-api-token
+  # keys: auth_secret_key, owner_password, owner_api_key (Argilla's session key and its owner user)
+  argilla: sovra-argilla
+  # key: argilla_password (Redis's only user)
+  redis: sovra-redis
+  # keys: admin_password (the operator's), argilla_password (Argilla's own indices only)
+  opensearch: sovra-opensearch
   # keys: oidc_client_secret, session_signing_key
   api: sovra-api
   # key: sse_c_key
@@ -120,6 +145,18 @@ boundary:
   region: ""
   operatorIdentities: []
 
+# Temporal (FTF-R008-P2a2b). The history shard count is fixed when the cluster first starts and can
+# never be changed afterwards (README.md, "Limits"); 512 is the upstream chart's default.
+temporal:
+  numHistoryShards: 512
+
+# OpenSearch, Argilla's search engine only (FTF-R008-P2a2b). Sized for one Argilla server's review
+# datasets (records and their vectors in the rg.* indices), not for general search: raise both for
+# large datasets (README.md, "Argilla").
+opensearch:
+  heap: 512m
+  storage: 5Gi
+
 # Optional probe Jobs used by the placement proof (tests/integration/test_internal_production.py).
 probes:
   trainingWorker: false
@@ -141,6 +178,9 @@ tls:
     enabled: false
     caBundle: ""
     services: {}
+    # Temporal's own CA (FTF-R008-P2a2b): `server` (Temporal) and `client` (the Factory API), each a
+    # TLS Secret with tls.crt, tls.key and ca.crt, issued by a CA that issues nothing else.
+    temporal: {server: "", client: ""}
   # The services that terminate TLS, each certificate carrying the service's in-cluster DNS names
   # (service name, namespace-qualified and cluster-qualified; no wildcard).
   # With providedStandIn.enabled the stand-ins (postgres, seaweedfs-factory) are added.
@@ -149,6 +189,9 @@ tls:
     - factory-web
     - mlflow
     - openbao
+    - argilla
+    - redis
+    - opensearch
 
 # The cluster domain used in certificate names.
 clusterDomain: cluster.local
@@ -157,7 +200,7 @@ clusterDns:
   namespace: kube-system
   podLabels: {k8s-app: kube-dns}
 # The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
-# `preview` and `browser` endpoints (the API itself) are declared on it. Required.
+# `preview` endpoint (the API itself) is declared on it. Required.
 clusterServiceNetwork: ""
 # The cluster's pod network (CIDR). Without the stand-ins, provided.network may overlap neither this
 # nor clusterServiceNetwork. Required.

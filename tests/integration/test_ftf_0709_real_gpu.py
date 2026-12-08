@@ -17,12 +17,16 @@ What it proves, on the tiny real Llama of the FTF-R003 fixture (one layer, hidde
 3. the trainer completes on cuda, every checkpoint is complete and content-checked, the adapter
    loads back and changes the logits, and the run publishes;
 4. the receipt's adapter gradient norms are finite and the gate's facts are the run's;
-5. full-state resume on the GPU: a second QLoRA job (prepared, gated by `qlora_eligibility_of` on
-   its verified base, compiled and supervised on the qualified GPUs) is run uninterrupted to step
-   8, then killed right after its published, content-checked `checkpoint-4` (everything written
-   later removed), and resumed through `resume_axolotl_run` on the GPU. The resumed steps 5-8
-   and the final adapter must match the uninterrupted run within the tolerances declared below,
-   before running.
+5. full-state resume on the GPU, judged by tests/integration/ftf_0709_resume_proof.py (bounds
+   declared there before any run, and proven on the CPU in CI by
+   tests/integration/test_ftf_0709_resume_judge.py): a QLoRA job at the proof's learning rate is
+   run uninterrupted to step 8, killed right after its published, content-checked checkpoint-4
+   and resumed through `resume_axolotl_run` on the GPU; the final adapter must be within a tenth
+   of what the uninterrupted run moved it after step 4, and each resumed step's loss within 1e-2.
+   The bound must be falsifiable on this GPU: a second uninterrupted run of the same job measures
+   the run-to-run noise, and a negative control -- the same resume with checkpoint-4's Adam
+   moments zeroed and re-published content-valid -- must deviate by more than the bound. noise <
+   bound < control, or the command fails (exit 1), never passes and never reports BLOCKED.
 
 Exit 0 = proven, 1 = failed, 2 = BLOCKED_EXTERNAL (no SUPPORTED NVIDIA profile); never skipped.
 """
@@ -30,10 +34,8 @@ Exit 0 = proven, 1 = failed, 2 = BLOCKED_EXTERNAL (no SUPPORTED NVIDIA profile);
 from __future__ import annotations
 
 import importlib.util
-import json
 import logging
 import math
-import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -52,17 +54,6 @@ from workers.training.nvidia_environment_validation import (  # noqa: E402
     validate_nvidia_environment,
 )
 from workers.training.qlora_eligibility import QLORA_MIN_COMPUTE_CAPABILITY  # noqa: E402
-
-# Declared before running (Section 17 / 68.4). On CPU float32 FTF-R003-P3 compares at 1e-6. A
-# 4-bit QLoRA run on CUDA computes in bf16 / fp16 through bitsandbytes' dequantization and cuBLAS
-# kernels whose reduction order is not guaranteed across launches (`full_determinism` is off), so
-# an exactly restored state can still differ in the last bits of a 16-bit accumulation. At the
-# fixture's loss scale (~4.2) one bf16 unit in the last place is 2**-5 = 0.03125; the bound is
-# 5e-2 (under two such units) for each resumed step's loss and for any final adapter weight. A
-# resume that lost the optimizer, scheduler or RNG state, or restarted from zero, lands far
-# outside it (FTF-R003-P3 shows those diverge).
-RESUME_LOSS_TOLERANCE_GPU = 5e-2
-RESUME_WEIGHT_TOLERANCE_GPU = 5e-2
 
 FAILURES: list[str] = []
 CID = "FTF-0709"
@@ -129,78 +120,57 @@ def main() -> int:
     return 0
 
 
-def _losses(checkpoint: Path) -> dict[int, float]:
-    history = json.loads((checkpoint / "trainer_state.json").read_text())["log_history"]
-    return {h["step"]: h["loss"] for h in history if "loss" in h}
-
-
 def resume_on_gpu(probed: SupportedNvidiaProfile, dtype: str) -> None:
     """Item 5 of the module docstring."""
-    from safetensors.torch import load_file
-    from workers.training.adapters.axolotl_adapter import config_compiler as cc
-    from workers.training.adapters.axolotl_adapter import supervisor as sv
+    sys.path.insert(0, str(ROOT / "tests" / "integration"))
+    import ftf_0709_resume_proof as rp
     from workers.training.qlora_eligibility import qlora_eligibility_of
-    from workers.training.training_job_preparation import prepare_training_job
     from workers.training.training_run import _qualified_gpus
 
-    case = t2.fix.build(method="qlora", dtype=dtype)
-    prepared = prepare_training_job(
-        case.config,
-        case.artifact,
-        connection=t2.fix.fx.CONNECTION,
-        workspace_root=case.root,
-        mount_datasets=t2.fix.mount,
-        training_conversations=lambda _m: case.train,
-        fetch=case.store.fetch,
-    )
-    qlora_eligibility_of(case.config.doc, prepared.base, probed)
-    compiled = cc.compile_axolotl_inputs(
-        case.config,
-        job_directory=prepared.job_directory,
-        base_directory=prepared.base.directory,
-        renderer=prepared.chat_renderer,
-        splits=case.splits(),
-    )
     gpus = _qualified_gpus(probed)
-    job = prepared.job_directory
-    out = job / "output"
-    first = sv.supervise_axolotl_run(
-        compiled, job_directory=job, device="cuda", wall_clock_seconds=1800, gpus=gpus
-    )
-    check("uninterrupted GPU run reached step 8", first.global_step == 8)
-    uninterrupted = _losses(out / "checkpoint-8")
-    final = load_file(out / "adapter_model.safetensors")
-    # a kill right after the complete checkpoint 4: everything written later goes
-    shutil.rmtree(out / "checkpoint-8")
-    for path in out.iterdir():
-        if path.is_file():
-            path.unlink()
-    receipt = sv.resume_axolotl_run(
-        compiled, job_directory=job, step=4, device="cuda", wall_clock_seconds=1800, gpus=gpus
-    )
+    jobs = []
+    for _ in range(2):
+        case, prepared, compiled = rp.prepared_job(t2.fix, method="qlora", dtype=dtype)
+        qlora_eligibility_of(case.config.doc, prepared.base, probed)
+        jobs.append((compiled, prepared.job_directory))
+    (compiled1, job1), (compiled2, job2) = jobs
+    finished = []
+    for compiled, job in jobs:
+        receipt = rp.run(compiled, job, device="cuda", gpus=gpus, interpreter=sys.executable)
+        check("uninterrupted GPU run reached step 8", receipt.global_step == rp.FINAL_STEP)
+        finished.append(rp.snapshot(job / "output"))
+        rp.kill_after_checkpoint_4(job / "output")
+        check("after the kill no checkpoint-8 or final adapter is left", rp.killed(job / "output"))
+    reference, second = finished
+    bound = rp.weight_bound(reference)
+    noise = rp.max_abs_difference(second.w8, reference.w8)
+
+    receipt = rp.resume(compiled1, job1, device="cuda", gpus=gpus, interpreter=sys.executable)
     check(
         "the GPU resume completed from step 4 to step 8 on the qualified GPUs",
-        receipt.status == "completed"
-        and receipt.device == "cuda"
-        and receipt.resumed_from_step == 4
-        and receipt.global_step == 8
-        and receipt.publication_generation == 2,
+        receipt.device == "cuda"
+        and receipt.resumed_from_step == rp.RESUME_STEP
+        and receipt.global_step == rp.FINAL_STEP,
     )
-    resumed = _losses(out / "checkpoint-8")
-    for step in (5, 6, 7, 8):
-        check(
-            f"GPU resume: step {step} loss within {RESUME_LOSS_TOLERANCE_GPU} "
-            f"({resumed.get(step)} vs {uninterrupted.get(step)})",
-            step in resumed
-            and step in uninterrupted
-            and abs(resumed[step] - uninterrupted[step]) <= RESUME_LOSS_TOLERANCE_GPU,
-        )
-    after = load_file(out / "adapter_model.safetensors")
-    worst = max(float((after[k].float() - final[k].float()).abs().max()) for k in final)
     check(
-        f"GPU resume: final adapter within {RESUME_WEIGHT_TOLERANCE_GPU} (worst {worst})",
-        set(after) == set(final) and worst <= RESUME_WEIGHT_TOLERANCE_GPU,
+        "the judged files are the ones the GPU resume published",
+        rp.written_by(receipt, job1 / "output"),
     )
+    correct = rp.judge_resume(reference, rp.snapshot(job1 / "output"))
+    check(f"GPU resume within the declared bounds ({correct})", correct.passed)
+
+    rp.zero_adam_moments(job2)
+    control_receipt = rp.resume(
+        compiled2, job2, device="cuda", gpus=gpus, interpreter=sys.executable
+    )
+    check(
+        "the control's judged files are the ones its resume published",
+        rp.written_by(control_receipt, job2 / "output"),
+    )
+    control = rp.judge_resume(reference, rp.snapshot(job2 / "output"))
+    check(f"the zeroed-Adam-moments control fails the judge ({control})", not control.passed)
+    ok, why = rp.falsifiable(noise, bound, control.weight_deviation)
+    check(f"noise {noise} < bound {bound} < control {control.weight_deviation} ({why})", ok)
 
 
 if __name__ == "__main__":

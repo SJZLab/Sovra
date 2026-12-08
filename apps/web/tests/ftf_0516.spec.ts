@@ -658,7 +658,13 @@ test("FTF-0516-D a report for another dataset or an issue of another report is a
 
 for (const [route, status, detail, text] of [
   ["GET quality-report", 404, "quality_report_not_found", /No quality report has been recorded/],
-  ["GET quality-report", 403, "forbidden", /forbidden/],
+  // FTF-UX07 (N1): an access refusal names its recovery (it showed the bare code, the defect).
+  [
+    "GET quality-report",
+    403,
+    "forbidden",
+    /You do not have permission for this action\. Ask an administrator for access\./,
+  ],
   ["GET issues", 404, "not_found", /was not found/],
   ["GET issue-resolutions", 500, "oops", /oops/],
 ] as const) {

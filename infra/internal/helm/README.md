@@ -22,7 +22,8 @@ Each workload's pod template carries a checksum of its service's material, so a 
 
 **Your own PKI.** Set `tls.existingSecrets.enabled: true`, together with:
 - `tls.existingSecrets.caBundle`, a Secret with key `ca.crt`;
-- one `kubernetes.io/tls` Secret name per service in `tls.existingSecrets.services`.
+- one `kubernetes.io/tls` Secret name per service in `tls.existingSecrets.services`;
+- `tls.existingSecrets.temporal.server` and `.client`: Temporal's certificate and the Factory API's client certificate, each with `ca.crt`, both issued by a CA that issues nothing else (see "Temporal").
 
 The chart then generates nothing, and the render fails if any name is missing.
 
@@ -37,7 +38,8 @@ NetworkPolicies allow exactly those links:
 | `provided.postgres`, `provided.objectStore.factory`, `provided.network` | `data`, `training`, `registry` | without the stand-ins, an ipBlock of `provided.network` on each store's port |
 | `provided.identityProvider` (`host`, `port`, `network`) | `identity` | the API only, an ipBlock of its network on its port |
 | `provided.modelGateway` (`host`, `port`, `network`) | `gateway` | the API only, an ipBlock of its network on its port |
-| `clusterServiceNetwork` | `preview`, `browser` (the API itself); `registry` (MLflow, `mlflow:5443`); `secrets` (OpenBao, `openbao:8200`) | the API only, to MLflow and OpenBao by pod label |
+| `provided.browserOrigin` (`scheme`, `host`, `port`, `network`) | `browser`: the origin browsers call the API from, exactly `settings.publicWebOrigin` (FTF-H027-P3c-1a); left empty, the API refuses to start | none: an origin, never dialled |
+| `clusterServiceNetwork` | `preview` (the API itself); `registry` (MLflow, `mlflow:5443`); `secrets` (OpenBao, `openbao:8200`); `review` (Argilla, `argilla:6900`); `history` (Temporal, `temporal:7233`) | the API only, to MLflow, OpenBao, Argilla and Temporal by pod label |
 | `clusterPodNetwork` | none | none; required without the stand-ins, when no provided network (stores, identity provider, gateway) may overlap it or `clusterServiceNetwork` |
 
 `provided.network` must be the network the stores' addresses are actually in: an egress ipBlock
@@ -47,7 +49,8 @@ in-cluster ClusterIP Service needs its endpoints' network, not the Service netwo
 The chart refuses to render when a network is missing or `/0`, when `settings.oidc.tokenEndpoint`,
 `settings.oidc.jwksUri` or `settings.litellm.gatewayUrl` is not exactly `https://<host>:<port>/...`
 of its declared endpoint (port written out, no user info), when the gateway is not https, when
-fewer than two API or web replicas are set, when a third-party image is not pinned by digest, or when
+fewer than two API or web replicas are set, when a third-party image is not pinned by digest, when
+`temporal.numHistoryShards` is not a whole number of at least 1, or when
 `providedStandIn.enabled` is set with `settings.environment: production`.
 
 ## MLflow
@@ -120,6 +123,47 @@ After a certificate rotation (`tls.rotate`, or a deleted TLS Secret), OpenBao ke
 
 **After any other restart** (a node drain, an eviction), OpenBao is sealed again. The raft data survives on the PVC. Unseal it with the threshold number of keys; until then it is NotReady and secret-needing calls are refused.
 
+## Argilla, Redis and OpenSearch
+
+Argilla (FTF-R008-P2a2b) is the compact placement's pinned image (v2.8.0): the server and its background worker. The server answers HTTPS only, at the pod, on `argilla:6900`, and only the Factory API may reach it. Every link it has is TLS:
+- its own PostgreSQL role `argilla` and database `argilla` on the provided PostgreSQL, verify-full;
+- Redis (`redis:6379`), TLS only: the plaintext port is off, the default user is off, and its one user `argilla` has no administrative or dangerous command except the `CLIENT LIST`, `SETNAME`, `GETNAME`, `ID` and `INFO` its job queue needs;
+- OpenSearch (`opensearch:9200`), one node with its security plugin on and no demo configuration: TLS on HTTP and transport, basic authentication only, an `admin` user for the operator and an `argilla` user limited to Argilla's own `rg.*` indices.
+
+Redis and OpenSearch serve Argilla only: nothing else may reach them, the API included.
+
+Its Secrets:
+- `secrets.argilla`, with `auth_secret_key`, `owner_password` and `owner_api_key` (the owner user is created at start; its key is never written to a log);
+- `secrets.redis`, with `argilla_password`;
+- `secrets.opensearch`, with `admin_password` and `argilla_password`;
+- the `argilla` key of `secrets.database`.
+
+The Factory's Argilla binding uses the endpoint `https://argilla:6900` with the owner API key.
+
+**Passwords.** The start scripts pass some credentials to a tool on its command line inside the pod (the Temporal schema tool, Argilla's owner creation, OpenSearch's password hashing), and write the Redis password into its configuration. Use passwords of letters, digits and `-_.~` only: no whitespace, quotes, `/` or other shell or regular-expression characters.
+
+**Rotating the OpenSearch passwords.** OpenSearch seeds its security index from the chart's files once, on its first start, and keeps it on its volume. Changing `secrets.opensearch` later has no effect on the users, so OpenSearch's readiness and Argilla then fail. The security admin tool cannot be used (no admin certificate is ever issued), so to rotate: change the Secret, delete the `opensearch-0` pod's volume (`data-opensearch-0`) and the pod, and let Argilla's indices be rebuilt from PostgreSQL.
+
+**Sizing.** OpenSearch holds the search indices of Argilla's review datasets (records and their vectors) and nothing else. `opensearch.heap` (512m) and `opensearch.storage` (5Gi) are sized for a small deployment: one Argilla server and small review datasets. Raise both for larger datasets; give the pod about twice the heap in memory. The indices can be rebuilt from Argilla's PostgreSQL database, so the volume holds no data that exists nowhere else.
+
+## Temporal
+
+Temporal (FTF-R008-P2a2b) is the compact placement's pinned server image (1.24.2), one server, never the development-only auto-setup image. Before it starts, the `temporal-schema` Job (the pinned admin-tools image) creates or upgrades its two schemas. It uses its own PostgreSQL role `temporal` with the databases `temporal` and `temporal_visibility`, over TLS with the server's certificate and name verified.
+
+Its frontend (`temporal:7233`) requires mutual TLS under **Temporal's own CA**. That CA issued two certificates and nothing else: Temporal's own, and the Factory API's client certificate, mounted only in the API pods (`/etc/sovra/temporal-client`). No other workload's certificate is accepted there, because every other certificate comes from the placement CA. Only the Factory API may reach the frontend.
+
+Its Secret: the `temporal` key of `secrets.database`.
+
+Only the frontend (`7233`) is a Service port. The server's other listeners (its internal gRPC ports, membership ports 6933–6939 and the frontend's HTTP API on 7243) are on the pod's address too; the default-deny NetworkPolicy admits only the API to 7233, so nothing reaches them from outside the pod.
+
+With `tls.existingSecrets.temporal`, the chart cannot check your certificates: make sure the CA that issued them is not the one that issued the other services' certificates, and that the server and client Secrets name the same CA.
+
+`temporal-schema` is a Job: its pod template cannot change in place, so to upgrade the Temporal image, delete the completed Job before `helm upgrade` (it then runs again and upgrades the schema).
+
+**History shards.** `temporal.numHistoryShards` (512 by default) is fixed when the cluster first starts. It cannot be changed afterwards (see "Limits").
+
+Temporal is deployed and reachable only with the API's client certificate, but no Factory workflow runs on it yet: the Factory has no Temporal client in this release. The in-cluster workflow check is owed by FTF-0801, which adds the Temporal SDK and the first workflow.
+
 ## Limits
 
 - **Generated private keys are stored by Helm.** With the chart's own CA, every certificate's private key is part of the rendered manifests (the `kubernetes.io/tls` Secrets), so it is also in Helm's release record (a Secret in the release namespace) and in the output of `helm template` or `helm get manifest`. Anyone who can read those can read the keys. To keep private keys out of Helm entirely, issue them with your own PKI and set `tls.existingSecrets`.
@@ -127,4 +171,13 @@ After a certificate rotation (`tls.rotate`, or a deleted TLS Secret), OpenBao ke
 - **`lookup` is empty when rendering without a cluster.** `helm template`, `helm install --dry-run` and render-only GitOps tools see no existing Secrets, so they regenerate the whole TLS set on every render. Only a real `helm install` or `helm upgrade` against the cluster keeps an existing set. Use `tls.existingSecrets` with a render-only tool.
 - **Kept versus regenerated can only be proven on a real install.** The static proof (`helm template`) covers the regenerate branch. On kind, live check L10 runs `helm upgrade` with every Secret present (every certificate and checksum kept), then deletes one Secret and upgrades again (every Secret regenerated under a new CA, every TLS pod rolled).
 - **This chart was not rendered on the producer's machine.** That session's permission guard refused downloading a Helm binary, so `helm template` and the kind install run in the CI job `internal-production-integration`, with Helm pinned by version and checksum. The Control plane has recorded adding a pinned Helm to the environment as an owner action.
+- **Upgrading a release from before FTF-R008-P2a2b regenerates the TLS set.** Temporal's certificates do not exist yet, so the set is incomplete: the upgrade issues every certificate under new CAs, every TLS workload rolls, and OpenBao's change waits for the operator (see "OpenBao", "Upgrade").
+- **Temporal's history shard count is fixed at first install.** `temporal.numHistoryShards` decides how Temporal partitions its history in PostgreSQL. Temporal cannot change it after the cluster's first start, and the chart does not guard an upgrade that changes it. Choose it before the first install (512 by default); changing it later means a new Temporal cluster with new databases.
+- **Single replicas, no availability claim, for the in-cluster components.** MLflow, OpenBao, Argilla (server and worker), Redis, OpenSearch and Temporal each run one replica. What their loss stops:
+  - MLflow: model registration and tracking.
+  - OpenBao: every route that needs a secret (it answers its typed refusal), and again after any restart until the operator unseals it.
+  - Argilla, Redis or OpenSearch: the review queue (reviews, annotation, the review export). Redis holds only Argilla's background job queue, with no persistence: a restart loses queued jobs, never review data.
+  - Temporal: workflows. No Factory workflow runs on it in this release.
+- **L12 exercises the product's secret resolution in the API pod, not its HTTP route.** The live check imports the function the LiteLLM connection routes call (`_resolve_inference_key` with `_default_secret_manager_config`) inside an API pod, with that pod's environment, network and boundary. The HTTP route is not called in the cluster because the CI identity provider is a TCP stand-in that cannot issue a login; the route itself is proven by the connection-validation proofs.
+- **The API's trust bundle includes the placement CA for every HTTPS call.** The API's single trust bundle is the image's system CAs, the provided stores' CA and the chart's placement CA. So the placement CA is also trusted for the organisation's own endpoints (identity provider, gateway); a certificate it issued for any name would be accepted there. Its key exists only while Helm renders and is never stored (or use `tls.existingSecrets`).
 - **No replication claim for the stores.** The replicated PostgreSQL and object store are the organisation's: they are provided dependencies (HA owner: organisation). This chart deploys no database or object-store cluster. On kind, single instances labelled `provided-stand-in` prove the per-component role, limit, RLS and bucket-identity contract. Replication and failover evidence is owed on real organisation infrastructure.

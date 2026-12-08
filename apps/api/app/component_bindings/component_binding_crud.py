@@ -61,12 +61,11 @@ before FTF-0203 existed.
 
 from __future__ import annotations
 
-import os
 import socket
 import ssl
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any
@@ -75,7 +74,7 @@ from packages.component_contracts.job_identity import ALLOWED_COMPONENT_KEYS
 from packages.security import privacy_boundary as pb
 from packages.security.boundary_refusal import unless_boundary_enforced
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
-from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
+from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError, validate_url_shape
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -83,6 +82,7 @@ from app.auth.audit_event_writer import write_audit_event
 from app.auth.resource_authorization import ResourceAuthorizationError, authorize_resource_ownership
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
 from app.component_bindings.component_binding_schema import (
+    COMPONENT_HEALTH_SURFACES,
     DEFAULT_SECURITY_ZONE_SCOPE,
     ComponentBinding,
     ComponentBindingValidationError,
@@ -126,9 +126,6 @@ _HEALTH_CHECK_TIMEOUT_SECONDS = 10.0
 # FTF-H027-P4c-B2 (Control-plane ruling): a binding's health probe goes through the declared
 # private boundary on the surface its component kind uses. Any other kind with an endpoint
 # (vLLM today) is refused while the boundary is enforced.
-COMPONENT_HEALTH_SURFACES: Mapping[str, str] = MappingProxyType(
-    {"mlflow": "registry", "argilla": "review", "litellm": "gateway", "temporal": "history"}
-)
 
 HealthFetch = Callable[..., GuardedResponse]
 
@@ -381,7 +378,9 @@ def update_component_binding(
 
     changed = False
     if approved_endpoint is not None:
-        approved_endpoint = validate_approved_endpoint_or_none(approved_endpoint)
+        approved_endpoint = validate_approved_endpoint_or_none(
+            approved_endpoint, binding.component_key
+        )
         if binding.deployment_mode == "worker_package":
             raise ComponentBindingValidationError(
                 "deployment_mode='worker_package' must not carry an approved_endpoint"
@@ -428,6 +427,27 @@ def _classify_health_detail(exc: OutboundGuardError) -> str:
     return "connection_failed"
 
 
+def health_policy_for(
+    policy: ConnectionPolicy,
+    component_key: object,
+    boundary: pb.PrivateBoundary | None,
+) -> ConnectionPolicy:
+    """The policy a component health probe runs under (FTF-H027-P4c-B3, Control-plane ruling
+    2026-12-03 08:36Z). Under an ENFORCED boundary, for a kind mapped to a surface, plain http is
+    left to the boundary: its probe goes only through that surface, which dials a destination
+    only when the exact scheme, host and port are declared there (the operator's declaration of
+    a private endpoint is the trust decision) and pins the address into the declared network; an
+    undeclared http endpoint, or one declared only on another surface, is the boundary's typed
+    refusal with its event. Otherwise the caller's policy is returned unchanged (https only by
+    default), so with no boundary, or for an unmapped kind, nothing changes."""
+    surface = (
+        COMPONENT_HEALTH_SURFACES.get(component_key) if isinstance(component_key, str) else None
+    )
+    if boundary is None or surface is None:
+        return policy
+    return replace(policy, allowed_schemes=policy.allowed_schemes | {"http"})
+
+
 def compute_health(
     *,
     deployment_mode: str,
@@ -472,16 +492,34 @@ def compute_health(
         # see `component_binding_schema.py`'s own docstring.
         return "unknown", "non_http_endpoint_not_probed"
 
+    # FTF-H027-P4c-B3: whether a boundary is enforced is decided once, here, from the loaded
+    # boundary (the same `runtime_private_boundary()` every routed transport consults).
+    try:
+        boundary = pb.runtime_private_boundary()
+    except pb.PrivacyBoundaryError:
+        # A configured boundary that does not load: enforcement that refuses (fail closed),
+        # recorded on the kind's surface (`unknown` for an unmapped kind), before any transport.
+        surface = (
+            COMPONENT_HEALTH_SURFACES.get(component_key) if isinstance(component_key, str) else None
+        )
+        refusal = ComponentBindingNotPermittedError()
+        pb._record_refusal(surface or "unknown", refusal)
+        raise refusal from None
+    policy = health_policy_for(policy, component_key, boundary)
+    try:
+        # The caller's own policy (scheme, port, shape) first: a denial there is the binding's
+        # configuration, reported as such -- never as a boundary refusal, and no boundary event.
+        validate_url_shape(approved_endpoint, policy)
+    except OutboundPolicyError:
+        return "unhealthy", "destination_denied"
     try:
         response: GuardedResponse = probe(
             approved_endpoint, policy, method="GET", timeout=_HEALTH_CHECK_TIMEOUT_SECONDS
         )
-    except pb.PrivacyBoundaryError:
-        # A configured boundary that does not load: enforcement that refuses (fail closed).
-        raise ComponentBindingNotPermittedError() from None
     except OutboundPolicyError:
-        # The variable is set exactly when a boundary is enforced (or configured and broken).
-        if pb.BOUNDARY_ENV_VAR in os.environ:
+        if boundary is not None:
+            # Past the caller's own shape check, a denial under an enforced boundary is the
+            # boundary's (it recorded its refusal event).
             raise ComponentBindingNotPermittedError() from None
         return "unhealthy", "destination_denied"
     except OutboundGuardError as exc:

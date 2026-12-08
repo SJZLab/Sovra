@@ -73,11 +73,15 @@ A call site's `route` is computed from the transports it uses:
 
 The map is written for the committed manifest: boundary `sovra-local-stack`, profile `zero_egress`.
 
-- **Declared endpoints.** The API is declared on the `preview` and `browser` surfaces. Object
+- **Declared endpoints.** The API is declared on the `preview` surface. Object
   storage is declared on `data`, `training` and `registry`, Postgres on `data`, and Temporal on
   `history`.
 - **Empty surfaces.** `source`, `embedding`, `judge`, `telemetry`, `identity` and `gateway` declare
   nothing. Under this profile every call on those surfaces is refused before a socket opens.
+- **Browser origins (FTF-H027-P3c-1a).** `browser` lists the origins a browser may call the API from
+  (exactly `SOVRA_OIDC_ALLOWED_ORIGIN`); it is ingress, never dialled. This manifest declares none,
+  so an API started with it refuses to start until the operator declares its origin
+  (`browser_origin_not_permitted_by_private_boundary`). F01 is the browser's request to the API.
 - **Scope.** The development Docker stack's `api` service (`infra/docker`) runs the readiness
   bootstrap (`app.config.docker_local_stack`), not the product API. CI runs the routed transports
   with `SOVRA_PRIVATE_BOUNDARY` set to this manifest.
@@ -112,7 +116,9 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   - the API and the training worker run with `SOVRA_PRIVATE_BOUNDARY` naming the chart's rendered
     manifest, which declares those stores, the identity provider (`identity`), the gateway
     (`gateway`), the in-cluster MLflow (`registry`, behind its default-deny gate) and OpenBao
-    (`secrets`, FTF-R008-P2a2a) and the API itself on their surfaces;
+    (`secrets`, FTF-R008-P2a2a), Argilla (`review`) and Temporal (`history`, mutual TLS under its
+    own CA; FTF-R008-P2a2b) and the API itself on their surfaces; Argilla's Redis and OpenSearch
+    serve Argilla only and no Factory process reaches them;
   - `tests/integration/test_internal_production.py` computes this map's strict-privacy verdict
     for that manifest with the same function as this page (`strict_privacy_blockers`). It is
     blocked at least by `map_not_for_this_manifest`, because this map is bound to the committed
@@ -175,6 +181,7 @@ flowchart LR
   trainw -->|F16| objstore
   trainw -->|F18| cluster[GPU node or Kubernetes namespace]
   deployw[Serving controller] -->|F27| vllm[Private vLLM engine]
+  deployw -->|F37| vllm
 ```
 
 ### 3.4 History and telemetry
@@ -309,9 +316,21 @@ These are the limits of this map. They are not claims about the product.
   Axolotl, vLLM, Inspect and uvicorn, each with the control that governs its own calls). A module
   with no class is RED, so a new dependency is a reviewed decision.
 
-  An unknown name, an unclassified module, or an exclusion no use still needs, is RED. The scan
-  reads import statements, so a dynamic import (`importlib.import_module` with a computed name,
-  `__import__`) is not seen. The REST JSON and agent-trace source
+  An unknown name, an unclassified module, or an exclusion no use still needs, is RED. So is a
+  scanned file that does not parse: the test names its path instead of skipping it. A module
+  imported by a literal name (`importlib.import_module("m")` by any import spelling, or
+  `__import__("m")`) counts as an import of `m`, and, since its uses cannot be followed, as a use
+  of `m` itself. `ctypes` is allowed only in the two importers its scoped entries name, the
+  trainer guard (libc `prctl`) and the Inspect runtime bridge (libc `environ`).
+
+  What the scan still cannot see:
+  - an import whose module name is computed at run time;
+  - code run by `exec` or `eval`, and a module fetched from `sys.modules`;
+  - a foreign function call through `ctypes` into libc's socket API (hence its scoping);
+  - the sockets of child processes, whether started by `subprocess` or by `os.system`,
+    `os.popen`, `os.exec*` or `os.spawn*`.
+
+  The REST JSON and agent-trace source
   (`app.datasets.source_rest`, FTF-H012-P3) adds no call site: every request goes through
   `SourceTransport` (F05).
   Route groups mounted other than by `include_router(build_*_router(...))` in
@@ -327,7 +346,9 @@ These are the limits of this map. They are not claims about the product.
   - **Child processes.** Axolotl, the vLLM engine probe and Inspect run locally. The Axolotl
     supervisor's children (device probe, in-trainer preflight, checkpoint content check, trainer,
     load-back) run in an offline environment built from nothing; FTF-R003-P3 also proves the
-    whole run inside a network namespace with only loopback. The `kubectl` binary is covered
+    whole run inside a network namespace with only loopback. Since FTF-R003-P4 the worker's
+    `training-job run` starts that supervisor on a compiled job, after the lease and heartbeat
+    checks over F17; it opens no other connection. The `kubectl` binary is covered
     separately, as a cluster client.
   - **Code that is not Python.** `apps/web` reaches the API only through the browser (F01).
   - **Subprocesses that open their own sockets.**
@@ -388,7 +409,7 @@ profile:
   manifest: infra/policies/private_data_plane.yaml
   boundary_id: sovra-local-stack
   profile: zero_egress
-  digest: e6b617b2730f477055087a5ddf4995703af504a82ce3e115027fd9e384ac4392
+  digest: b79611fb603826458d27ed42bd92b4d8be5e5e3933ff59840254ea13b8e52c39
 surfaces:
   source: {category: source, effect_surface: source, crosses: content, trust_boundary: TB3, endpoints: []}
   preview: {category: data, effect_surface: data, crosses: content, trust_boundary: TB1, endpoints: [api]}
@@ -398,7 +419,7 @@ surfaces:
   judge: {category: model, effect_surface: judge, crosses: content, trust_boundary: TB4, endpoints: []}
   registry: {category: model, effect_surface: storage, crosses: content, trust_boundary: TB3, endpoints: [object-store]}
   history: {category: history, effect_surface: history, crosses: content, trust_boundary: TB7, endpoints: [temporal]}
-  browser: {category: browser, effect_surface: browser, crosses: content, trust_boundary: TB1, endpoints: [api]}
+  browser: {category: browser, effect_surface: browser, crosses: content, trust_boundary: TB1, endpoints: []}
   telemetry: {category: telemetry, effect_surface: history, crosses: telemetry_only, trust_boundary: TB7, endpoints: []}
   identity: {category: control, effect_surface: source, crosses: identity_only, trust_boundary: TB5, endpoints: []}
   gateway: {category: model, effect_surface: model, crosses: content, trust_boundary: TB4, endpoints: []}
@@ -439,6 +460,7 @@ flows:
   F32: {category: control, from: api, to: argilla, surface: review, trust_boundary: TB8, crosses: content, summary: "Health check of an Argilla component binding, through the boundary on review"}
   F33: {category: control, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Health check of a LiteLLM component binding, through the boundary on gateway"}
   F34: {category: control, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Health check of a Temporal component binding over HTTP, through the boundary on history"}
+  F37: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: content, summary: "Client inference requests the serving controller's bounded front relays to the engine on loopback (FTF-1003-P3)"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
 # BEGIN GENERATED ftf-1804 -- rows are written by `python3 tests/documentation/test_ftf_1804.py --write` (re-run it to resolve a merge conflict here); edit only the hand fields: category, flows, local, flow, surface, follow_up, note
 route_groups:
@@ -487,10 +509,10 @@ entry_points:
   - {module: app.datasets.upload_sweeper, commands: [], flows: [F23, F26]}
   - {module: app.services.environment_preflight, commands: [], flows: [F24, F35, F36]}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
-  - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28]}
+  - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
-  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, submit, sweep, terminate-verified, validate, validate-environment], flows: [F15, F16, F17, F18]}
+  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
@@ -567,6 +589,7 @@ call_sites:
   - {module: packages.security.privacy_boundary, symbol: guarded_fetch_in_boundary, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_stream_fetch_in_boundary, transports: [guarded_stream_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream, urlopen], route: transport, surface: null, flow: null, wiring: live}
+  - {module: workers.deploy.adapters.vllm_adapter.serving_front, symbol: ServingFront, transports: [create_connection], route: raw, surface: null, flow: F37, wiring: live, loopback_proof: proven}
   - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_platform_engine], route: database, surface: null, flow: F19, wiring: live}

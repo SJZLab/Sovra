@@ -80,6 +80,7 @@ import math
 import os
 import re
 import sys
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -112,12 +113,15 @@ __all__ = [
     "AxolotlConfigError",
     "AxolotlDatasetFile",
     "CompiledAxolotlInputs",
+    "CompiledJob",
     "DatasetSplit",
     "check_axolotl_config",
     "check_installed_plugins",
     "compile_axolotl_inputs",
     "compile_resume_config",
+    "inputs_sha256",
     "installed_dependency_tuple",
+    "load_compiled_inputs",
     "same_digest",
     "validate_with_installed_axolotl",
 ]
@@ -126,6 +130,14 @@ AXOLOTL_DISTRIBUTION: Final = "axolotl"
 AXOLOTL_PINNED_VERSION: Final = "0.21.1"
 COMPILE_DIRECTORY: Final = "axolotl"
 CONFIG_NAME: Final = "config.yml"
+# The compile's own record of what it wrote (FTF-R003-P4): every file's sha256 and the job's
+# identities. Its digest (`inputs_sha256`) is what a caller records and `load_compiled_inputs`
+# requires: a manifest in the directory alone proves nothing against a rewrite of files and
+# manifest together.
+INPUTS_MANIFEST: Final = "compiled.json"
+INPUTS_FORMAT: Final = 1
+_SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
+_RESUME_CONFIG: Final = re.compile(r"resume-[1-9][0-9]{0,9}\.yml")
 STATE_FAILED: Final = "failed"
 STATE_BLOCKED: Final = "blocked"
 
@@ -169,8 +181,11 @@ AXOLOTL_CONFIG_ERROR_CODES: Final = (
     "dataset_identity_mismatch",
     "dataset_path_not_bound",
     "dataset_role_invalid",
+    "base_modified",
     "external_callback_refused",
     "final_data_refused",
+    "inputs_missing",
+    "inputs_tampered",
     "hub_push_refused",
     "job_config_mismatch",
     "job_path_not_bound",
@@ -199,6 +214,10 @@ class AxolotlConfigError(Exception):
 
 def _fail(code: str, reason: str) -> AxolotlConfigError:
     return AxolotlConfigError(code, reason)
+
+
+def _blocked(code: str, reason: str) -> AxolotlConfigError:
+    return AxolotlConfigError(code, reason, state=STATE_BLOCKED)
 
 
 # -- the allow-list ------------------------------------------------------------------------------
@@ -321,6 +340,10 @@ _VALUE_CHECKS: Final[Mapping[str, Any]] = MappingProxyType(
         "val_set_size": lambda v: v == 0.0 and type(v) is float,
         "eval_strategy": _one_of(frozenset({"epoch", "no"})),
         "logging_steps": _int_between(1, 1000000),
+        # FTF-0708-P2: the trainer's default (true) replaces a NaN or infinite step loss with the
+        # running average before logging it, so the per-step series could never show it; every
+        # compiled config logs the real loss, and a config that turns the filter on is refused.
+        "logging_nan_inf_filter": _is_false,
         "dataloader_num_workers": lambda v: v == 0 and type(v) is int,
         "dataset_num_proc": lambda v: v == 1 and type(v) is int,
         "auto_resume_from_checkpoints": _is_false,
@@ -342,7 +365,14 @@ _DATASET_FILES: Final = MappingProxyType(
 )
 _DATASET_LIST_KEYS: Final = tuple(_DATASET_FILES)
 _REQUIRED_KEYS: Final = frozenset(
-    {"base_model", "output_dir", "dataset_prepared_path", "datasets", "test_datasets"}
+    {
+        "base_model",
+        "output_dir",
+        "dataset_prepared_path",
+        "datasets",
+        "test_datasets",
+        "logging_nan_inf_filter",
+    }
 )
 # path key -> the one location under `<job>/` it may name (the supervisor publishes checkpoints
 # only from `<job>/output/` and empties `<job>/prepared/` around every launch)
@@ -673,6 +703,7 @@ def _axolotl_config(
         "val_set_size": 0.0,
         "eval_strategy": "epoch",
         "logging_steps": 1,
+        "logging_nan_inf_filter": False,
         "dataloader_num_workers": 0,
         "dataset_num_proc": 1,
         "auto_resume_from_checkpoints": False,
@@ -867,10 +898,20 @@ def compile_axolotl_inputs(
     renderer: ChatRenderer,
     splits: Sequence[DatasetSplit],
     resume_from: Path | None = None,
+    organization_id: str | None = None,
+    project_id: str | None = None,
+    launch_gate: Mapping[str, Any] | None = None,
 ) -> CompiledAxolotlInputs:
     """Compiles one prepared job (FTF-0706 `PreparedTrainingJob`: its `job_directory`,
     `base.directory` and `chat_renderer`) into Axolotl's local config and dataset files under
-    `<job>/axolotl/`. Raises `AxolotlConfigError` (the directory removed) on any refusal."""
+    `<job>/axolotl/`. Raises `AxolotlConfigError` (the directory removed) on any refusal.
+    `organization_id` / `project_id`, when the caller knows them, are recorded in the manifest
+    (`compiled.json`) so that whoever runs the job can refuse a run claimed for another tenant.
+    `launch_gate` (FTF-R003-P4-F1, `qlora_eligibility.gate_inputs_of` of the prepared base) is
+    recorded there too, under the manifest digest, for the run to re-judge on the leased device."""
+    for value in (organization_id, project_id):
+        if value is not None and not _canonical_uuid(value):
+            raise _fail("config_value_invalid", "owner_id_is_not_a_canonical_uuid")
     if not verify_config_sha256(config):
         raise _fail("training_config_integrity_failed", "config_hash_does_not_match_document")
     if job_directory.name not in {config.config_sha256} or not job_directory.is_dir():
@@ -913,6 +954,20 @@ def compile_axolotl_inputs(
         config_sha256 = hashlib.sha256(raw).hexdigest()
         validate_with_installed_axolotl(config_path, config_sha256)
         dependencies = installed_dependency_tuple()
+        effective = {k: document[k] for k in _EFFECTIVE_KEYS}
+        _write_manifest(
+            directory,
+            training_config_sha256=config.config_sha256,
+            config_sha256=config_sha256,
+            datasets=files,
+            effective=effective,
+            dependencies=dependencies,
+            max_wall_clock_seconds=float(config.doc["budget"]["max_wall_clock_seconds"]),
+            organization_id=organization_id,
+            project_id=project_id,
+            launch_gate=launch_gate,
+            base_manifest_sha256=_compiled_base_manifest(base_directory),
+        )
     except BaseException:
         for leftover in sorted(directory.glob("*")):
             leftover.unlink(missing_ok=True)
@@ -925,8 +980,206 @@ def compile_axolotl_inputs(
         config_sha256=config_sha256,
         training_config_sha256=config.config_sha256,
         datasets=files,
-        effective_hyperparameters=MappingProxyType({k: document[k] for k in _EFFECTIVE_KEYS}),
+        effective_hyperparameters=MappingProxyType(effective),
         dependency_tuple=MappingProxyType(dependencies),
+    )
+
+
+def _manifest_document(
+    *,
+    training_config_sha256: str,
+    config_sha256: str,
+    datasets: Sequence[AxolotlDatasetFile],
+    effective: Mapping[str, Any],
+    dependencies: Mapping[str, str],
+    max_wall_clock_seconds: float,
+    organization_id: str | None,
+    project_id: str | None,
+    launch_gate: Mapping[str, Any] | None = None,
+    base_manifest_sha256: str | None = None,
+) -> dict[str, Any]:
+    gate: dict[str, Any] = {} if launch_gate is None else {"launch_gate": dict(launch_gate)}
+    if base_manifest_sha256 is not None:
+        gate["base_manifest_sha256"] = base_manifest_sha256
+    owner = {
+        key: value
+        for key, value in (("organization_id", organization_id), ("project_id", project_id))
+        if value is not None
+    }
+    return {
+        **owner,
+        **gate,
+        "format": INPUTS_FORMAT,
+        "max_wall_clock_seconds": max_wall_clock_seconds,
+        "training_config_sha256": training_config_sha256,
+        "config": {"file": CONFIG_NAME, "sha256": config_sha256},
+        "datasets": [
+            {
+                "role": f.role,
+                "role_sha256": f.role_sha256,
+                "file": f.path.name,
+                "sha256": f.sha256,
+                "rows": f.rows,
+                "tokens": f.tokens,
+                "supervised_tokens": f.supervised_tokens,
+            }
+            for f in datasets
+        ],
+        "effective_hyperparameters": dict(effective),
+        "dependency_tuple": dict(dependencies),
+    }
+
+
+def _compiled_base_manifest(base_directory: Path) -> str:
+    """FTF-R003-P4-F1: the manifest of the base the job is compiled against (FTF-0708-P1's own
+    `base_manifest_sha256`), recorded under the inputs digest for the launch to require."""
+    from workers.training.adapters.axolotl_adapter.supervisor import (
+        AxolotlRunError,
+        base_manifest_sha256,
+    )
+
+    try:
+        return base_manifest_sha256(base_directory)
+    except AxolotlRunError:
+        raise _fail("base_modified", "base_is_not_plain_verified_files") from None
+
+
+def _write_manifest(directory: Path, **values: Any) -> None:
+    raw = (_canonical(_manifest_document(**values)) + "\n").encode("ascii")
+    fd = os.open(directory / INPUTS_MANIFEST, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(raw)
+
+
+def _canonical_uuid(value: object) -> bool:
+    try:
+        return type(value) is str and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True)
+class CompiledJob:
+    """A compiled job read back by `load_compiled_inputs`: its inputs, its wall-clock budget and,
+    when the compile recorded them, the organization and project it was compiled for."""
+
+    inputs: CompiledAxolotlInputs
+    max_wall_clock_seconds: float
+    organization_id: str | None
+    project_id: str | None
+    # FTF-R003-P4-F1: the launch gate's recorded inputs (None when the compile recorded none)
+    # and the manifest of the base the job was compiled against (None: an older manifest).
+    launch_gate: Mapping[str, Any] | None = None
+    base_manifest_sha256: str | None = None
+
+
+def inputs_sha256(compiled: CompiledAxolotlInputs) -> str:
+    """The digest of the compile's manifest (`<job>/axolotl/compiled.json`): what the compile's
+    caller records and hands to whoever runs the job (`load_compiled_inputs`)."""
+    return hashlib.sha256((compiled.directory / INPUTS_MANIFEST).read_bytes()).hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJob:
+    """The compiled job in `<job>/axolotl/`, its wall-clock budget (the resolved config's
+    `budget.max_wall_clock_seconds`, recorded at compile time) and the owner ids the compile
+    recorded, rebuilt only when its manifest's
+    digest is `expected_sha256` (the digest the caller recorded when it was compiled) and every
+    file the manifest names still has its sha256. A missing directory, manifest or file is
+    `inputs_missing`; a digest that differs, a file changed, or any file the compile never wrote
+    (only its own config, datasets, manifest and the supervisor's `resume-<step>.yml` belong
+    there) is `inputs_tampered`. Nothing in the manifest is read before its digest matches."""
+    directory = job_directory / COMPILE_DIRECTORY
+    manifest_path = directory / INPUTS_MANIFEST
+    if (
+        not job_directory.is_absolute()
+        or directory.is_symlink()
+        or not directory.is_dir()
+        or manifest_path.is_symlink()
+        or not manifest_path.is_file()
+    ):
+        raise _blocked("inputs_missing", "compiled_inputs_not_found")
+    raw = manifest_path.read_bytes()
+    if not same_digest(expected_sha256, hashlib.sha256(raw).hexdigest()):
+        raise _blocked("inputs_tampered", "manifest_differs_from_recorded_digest")
+    try:
+        manifest = json.loads(raw)
+        config_entry = manifest["config"]
+        entries = manifest["datasets"]
+        training_sha = manifest["training_config_sha256"]
+        seconds = manifest["max_wall_clock_seconds"]
+        owner = {key: manifest.get(key) for key in ("organization_id", "project_id")}
+        gate = manifest.get("launch_gate")
+        base = manifest.get("base_manifest_sha256")
+        if (
+            (gate is not None and type(gate) is not dict)
+            or (base is not None and (type(base) is not str or not _SHA256_HEX.fullmatch(base)))
+            or any(v is not None and not _canonical_uuid(v) for v in owner.values())
+            or type(seconds) is not float
+            or not math.isfinite(seconds)
+            or seconds <= 0
+            or type(manifest["format"]) is not int
+            or manifest["format"] != INPUTS_FORMAT
+            or config_entry["file"] != CONFIG_NAME
+            or [e["file"] for e in entries] != ["train.jsonl", "validation.jsonl"]
+        ):
+            raise ValueError("manifest_shape")
+    except (ValueError, KeyError, TypeError):
+        raise _blocked("inputs_tampered", "manifest_unreadable") from None
+    if job_directory.name != training_sha:
+        raise _blocked("inputs_tampered", "job_directory_is_not_this_config")
+    named = {INPUTS_MANIFEST, CONFIG_NAME, *(e["file"] for e in entries)}
+    for child in directory.iterdir():
+        if child.name not in named and not (
+            _RESUME_CONFIG.fullmatch(child.name) and child.is_file() and not child.is_symlink()
+        ):
+            raise _blocked("inputs_tampered", "file_the_compile_never_wrote")
+    for name, digest in [
+        (CONFIG_NAME, config_entry["sha256"]),
+        *((e["file"], e["sha256"]) for e in entries),
+    ]:
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise _blocked("inputs_missing", "compiled_file_missing")
+        if not same_digest(digest, _file_sha256(path)):
+            raise _blocked("inputs_tampered", "compiled_file_changed")
+    config_path = directory / CONFIG_NAME
+    document = json.loads(config_path.read_bytes())
+    compiled = CompiledAxolotlInputs(
+        directory=directory,
+        config_path=config_path,
+        config=MappingProxyType(document),
+        config_sha256=config_entry["sha256"],
+        training_config_sha256=training_sha,
+        datasets=tuple(
+            AxolotlDatasetFile(
+                role=e["role"],
+                role_sha256=e["role_sha256"],
+                path=directory / e["file"],
+                sha256=e["sha256"],
+                rows=e["rows"],
+                tokens=e["tokens"],
+                supervised_tokens=e["supervised_tokens"],
+            )
+            for e in entries
+        ),
+        effective_hyperparameters=MappingProxyType(manifest["effective_hyperparameters"]),
+        dependency_tuple=MappingProxyType(manifest["dependency_tuple"]),
+    )
+    return CompiledJob(
+        inputs=compiled,
+        max_wall_clock_seconds=seconds,
+        organization_id=owner["organization_id"],
+        project_id=owner["project_id"],
+        launch_gate=gate,
+        base_manifest_sha256=base,
     )
 
 

@@ -1276,6 +1276,12 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
             self._meter.stop()
         return data
 
+    def _read_one(self, want: int) -> bytes:
+        """One socket read (`read1`); a response object without one (a stand-in that holds its
+        body in memory) is read with `read`."""
+        read1 = getattr(self._response, "read1", None)
+        return bytes(read1(want) if read1 is not None else self._response.read(want))
+
     def _read_metered(self, amt: int | None) -> bytes:
         """Reads `amt` bytes (all, for None) one socket read at a time, metering each, so a
         rate floor binds inside one large read and not only between reads."""
@@ -1284,7 +1290,7 @@ class BoundaryStream(AbstractContextManager["BoundaryStream"]):
         while amt is None or got < amt:
             want = _READ_STEP if amt is None else min(amt - got, _READ_STEP)
             try:
-                chunk = self._response.read1(want)
+                chunk = self._read_one(want)
             except (OSError, HTTPException, ValueError):
                 if self._meter.expired:
                     raise BoundaryDeadlineError(

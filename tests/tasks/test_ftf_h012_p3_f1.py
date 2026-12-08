@@ -183,6 +183,8 @@ class _Drip(socketserver.BaseRequestHandler):
             elif mode == "stall":
                 self.request.sendall(head + body[:1])
                 time.sleep(30.0)
+            elif mode == "nolen":
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + body)
             elif mode == "pause":
                 self.request.sendall(head)
                 time.sleep(1.0)
@@ -259,7 +261,77 @@ def drain(stream: Any) -> bytes:
 # -- G: the guard ------------------------------------------------------------------------------
 
 
+class _SpyMeter:
+    """Stands in for a BodyMeter: counts stop() and records what each read was checked with."""
+
+    expired = False
+
+    def __init__(self) -> None:
+        self.checked: list[int] = []
+        self.stops = 0
+
+    def check(self, n: int) -> None:
+        self.checked.append(n)
+
+    def stop(self) -> None:
+        self.stops += 1
+
+
+class _Chunks:
+    """An in-memory body: each read1 returns the next chunk."""
+
+    def __init__(self, *chunks: bytes) -> None:
+        self._chunks = list(chunks)
+
+    def read1(self, _size: int = -1) -> bytes:
+        return self._chunks.pop(0)
+
+
+def unit_g() -> None:
+    """No network, no timer: the end-of-body bookkeeping of the guard, by assertion."""
+    cid = "FTF-H012-P3-F1 G"
+    aborts: list[str] = []
+    finished = og.BodyMeter(lambda: aborts.append("abort"), og.BodyBudget(total_s=600.0))
+    finished.stop()
+    finished._expire()
+    check(
+        cid,
+        f"a late timer never cuts a finished body (expired={finished.expired}, aborts={aborts})",
+        finished.expired is False and aborts == [],
+    )
+    spy = _SpyMeter()
+    stream = og.GuardedStreamResponse(
+        status=200,
+        headers={},
+        final_url="http://unit.invalid/",
+        _connection=cast(Any, None),
+        _response=cast(Any, _Chunks(b"ab", b"")),
+        _meter=cast(Any, spy),
+    )
+    reads = [(stream.read_chunk(), spy.stops), (stream.read_chunk(), spy.stops)]
+    check(
+        cid,
+        f"read_chunk stops the meter at the end of the body, not after data ({reads}, {spy.checked})",
+        reads == [(b"ab", 0), (b"", 1)] and spy.checked == [2, 0],
+    )
+
+
+def unit_b() -> None:
+    """No network, no timer: BoundaryStream stops its meter at the end of the body only."""
+    cid = "FTF-H012-P3-F1 B"
+    spy = _SpyMeter()
+    stream = object.__new__(pb.BoundaryStream)
+    stream._meter = cast(Any, spy)
+    reads = [(stream._metered(b"x"), spy.stops), (stream._metered(b""), spy.stops)]
+    check(
+        cid,
+        f"_metered stops the meter at the end of the body, not after data ({reads}, {spy.checked})",
+        reads == [(b"x", 0), (b"", 1)] and spy.checked == [1, 0],
+    )
+
+
 def part_g() -> None:
+    unit_g()
     cid = "FTF-H012-P3-F1 G"
     got, took = timed(
         lambda: og.guarded_stream_fetch(f"{BASE}/hdrip", POLICY, method="GET", deadline=0.5)
@@ -571,6 +643,27 @@ def part_g() -> None:
         f"({type(got).__name__})",
         isinstance(got, og.HTTPException) and not isinstance(got, og.OutboundGuardError),
     )
+    # A read the meter cut that still returns quietly (as some Python versions do after the
+    # socket is shut down) is a deadline, never a complete body.
+    real_capped = og.read_capped
+
+    def quiet_after_budget(*_a: Any, **_k: Any) -> bytes:
+        time.sleep(0.5)
+        return b"partial"
+
+    og.read_capped = quiet_after_budget
+    try:
+        quiet = outcome(
+            lambda: og.guarded_fetch(f"{BASE}/fast", POLICY, body_budget=og.BodyBudget(total_s=0.2))
+        )
+    finally:
+        og.read_capped = real_capped
+    check(
+        cid,
+        f"a buffered read that returns quietly after the budget is spent is BodyTooSlowError "
+        f"({type(quiet).__name__})",
+        isinstance(quiet, og.BodyTooSlowError),
+    )
     # The read-side total: a read after the total is refused even when the watchdog has not
     # run yet (a 60 s timer cannot be what fires here; the clock is moved past it).
     aborted: list[bool] = []
@@ -719,6 +812,7 @@ PROFILES: dict[str, Any] = {"organization_profile": "zero_egress", "project_prof
 
 
 def part_b() -> None:
+    unit_b()
     cid = "FTF-H012-P3-F1 B"
     declared = _boundary()
     # A budget spent exactly at the connect step (remaining == 0) builds no connection. The
@@ -891,6 +985,18 @@ def part_b() -> None:
     with pb.open_boundary_stream(declared, "source", f"{BASE}/fast", **PROFILES) as sized:
         first = sized.read(10)
     check(cid, f"a sized read returns exactly its size ({len(first)})", first == BODY[:10])
+
+    def whole_read() -> bytes:
+        with pb.open_boundary_stream(declared, "source", f"{BASE}/nolen", **PROFILES) as nolen:
+            return bytes(nolen.read())
+
+    unsized = outcome(whole_read)
+    check(
+        cid,
+        f"a whole read of a body with no Content-Length is read to its end "
+        f"({len(unsized) if isinstance(unsized, bytes) else unsized!r})",
+        unsized == BODY,
+    )
     # The header deadline does not shorten the body's reads in the boundary either.
     paused_stream = outcome(
         lambda: drain(
@@ -928,6 +1034,29 @@ def part_b() -> None:
             f"({type(got).__name__}, {took:.2f} s)",
             type(got) is pb.BoundaryDeadlineError and took < 2.0,
         )
+
+    # A stand-in response with no read1 (its body in memory) is read with read.
+    class _NoRead1:
+        length = 5
+
+        def __init__(self) -> None:
+            self._left = b"hello"
+
+        def read(self, amt: int | None = None) -> bytes:
+            out, self._left = self._left[: amt or None], self._left[amt or len(self._left) :]
+            self.length -= len(out)
+            return out
+
+    plain_stream = object.__new__(pb.BoundaryStream)
+    plain_stream._response = _NoRead1()  # type: ignore[assignment]
+    plain_stream._meter = og.BodyMeter(lambda: None, og.BodyBudget(total_s=60.0))
+    no_read1 = outcome(plain_stream.read)
+    plain_stream._meter.stop()
+    check(
+        cid,
+        f"a stand-in response without read1 is read with read ({no_read1!r})",
+        no_read1 == b"hello",
+    )
     # A boundary stream read broken after the watchdog fired is a deadline; before, a failure.
     stream_kinds = []
     for expire in (True, False):
@@ -992,6 +1121,36 @@ def part_b() -> None:
         ]
     finally:
         pb._open = real_open_fn
+
+    class _QuietRead(_BrokenRead):
+        def read(self, _n: int) -> bytes:
+            time.sleep(0.4)
+            return b"partial"
+
+    pb._open = lambda *_a, **_k: (_NoSock(), _QuietRead())  # type: ignore[assignment]
+    try:
+        quiet_kind = type(
+            outcome(
+                partial(
+                    pb._perform,
+                    f"{BASE}/x",
+                    cast(Any, None),
+                    "GET",
+                    {},
+                    None,
+                    5.0,
+                    body_budget=og.BodyBudget(total_s=0.2),
+                )
+            )
+        ).__name__
+    finally:
+        pb._open = real_open_fn
+    check(
+        cid,
+        f"a buffered boundary read that returns quietly after the budget is spent is "
+        f"BoundaryDeadlineError ({quiet_kind})",
+        quiet_kind == "BoundaryDeadlineError",
+    )
     check(
         cid,
         f"a buffered read broken after the watchdog is BoundaryDeadlineError, inside the budget "

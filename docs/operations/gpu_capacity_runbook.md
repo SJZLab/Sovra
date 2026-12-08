@@ -14,8 +14,13 @@ into a ticket or a chat is already stale: read it again.
 - every route is mounted on the real API;
 - every field you are told to read exists on the real result;
 - every code each branch ends in is in the real closed code set;
+- every flag quoted next to a command is a flag of that command on the real parser;
+- the sweeper's health words and GPU-check states are the ones the sweeper really produces;
 - the branches for "no GPU", "a BYOC cluster without GPU capacity", "over budget" and "stop-lag
-  headroom unknown" are driven against the real code.
+  headroom unknown", the exit codes and the sweeper's health are driven against the real code.
+
+Nothing on this page is proven on real NVIDIA hardware or a real cloud yet: what a real GPU must
+still show is listed in `docs/certifications/gpu-owed.md`.
 
 ## What this runbook never does
 
@@ -92,6 +97,9 @@ FTF-H018 lands.
 
 ## 3. Run, settle and clean up
 
+- **Exit codes.** Every command on this page exits `0` when its answer is not a refusal (an
+  available inventory, a lease, a PENDING or SETTLED cost, a CLEARED cleanup), `2` on a usage
+  error, and `3` when its answer is BLOCKED, REFUSED or RECONCILIATION_REQUIRED.
 - **Run.** Submit locally with `device-lease provision` (an exclusive device lease for one holder),
   or on a cluster with `byoc-kubernetes submit`. A submit is admitted only after the namespace
   passes its live security controls.
@@ -115,7 +123,7 @@ FTF-H018 lands.
 - **Clean up.** `device-lease terminate-verified` or `byoc-kubernetes terminate-verified` stops the
   compute, verifies nothing remains, and keeps a durable record (FTF-0808). A cleanup that cannot be
   verified stays RECONCILIATION_REQUIRED with its pending charge open. Re-drive it with
-  `reconcile`; never close it by hand. Every cleanup names the lease's fencing epoch
+  `device-lease reconcile` or `byoc-kubernetes reconcile`; never close it by hand. Every cleanup names the lease's fencing epoch
   (`--fencing-epoch`, FTF-0802-F1): a local lease's is the `fencing_epoch` that `device-lease
   status` reads (or that `provision` reported); a BYOC Job's is the `fencing_epoch` its `submit`
   reported. A cleanup at any other epoch, or by another holder, is refused (`stale_epoch`,
@@ -123,18 +131,37 @@ FTF-H018 lands.
   touched. A local cleanup also kills and verifies the lease's trainer and needs this host's
   `nvidia-smi` to list the device with no compute process on it; anything it cannot verify stays
   RECONCILIATION_REQUIRED.
+- **A lease that never beat.** A local cleanup of a never-beaten lease with no recorded trainer is
+  blocked until the lease is past its first-beat window plus one heartbeat interval of grace, on the
+  database's clock. The window is the lease's own `first_beat_seconds`,
+  fixed when it was acquired from the acquiring worker's `SOVRA_HEARTBEAT_EXPIRY_SECONDS`; the grace
+  is the server's `SOVRA_HEARTBEAT_INTERVAL_SECONDS`; both are counted from the `acquired_at` that
+  `device-lease status` reads. Until then the cleanup stays RECONCILIATION_REQUIRED with
+  `termination_blocked`, which does not say why: wait out the window, then run `device-lease
+  reconcile`.
 - **Orphan sweeper.** The `orphan-sweeper` service sweeps local leases on a fixed interval. Each
-  pass releases never-beaten leases and re-drives the open local records of the organizations it is
+  pass claims never-beaten leases and re-drives the open local records of the organizations it is
   configured with (TERMINATING or RECONCILIATION_REQUIRED, for example left by a pass or a cleanup
-  killed before CLEARED) through the same verified path. A record it cannot clear raises a
-  `sweeper_alert`, the pass needs attention and the service turns unhealthy: its health check
-  prints `sweeper attention` for unresolved work and `sweeper blocked` for a sweeper that cannot
-  work. A compute process on a device no swept lease holds is alerted but leaves the service
-  healthy. A pass that overruns its deadline writes one
-  `pass_overrun` alert to stderr and exits, and the restart policy applies. Coverage limits: a host
-  sweeps only the organizations listed in its SOVRA_SWEEP_ORGANIZATIONS, so an organization not
-  listed for any host is not swept. The deployment must set that list; an empty list is unhealthy
-  by design.
+  killed before CLEARED) through the same verified path, which releases a lease only once this
+  host's `nvidia-smi` shows its device free. In the shipped compact placement the sweeper has no
+  `nvidia-smi` and no view of the host's processes, so every local cleanup it starts is blocked
+  (`termination_blocked`; the result does not say why): the lease is held, its record stays
+  RECONCILIATION_REQUIRED and the service reads `sweeper attention`. That holds until the FTF-R008-P2 worker placement exists.
+  The operator's move is on the GPU host: read the lease's `holder_ref` and `fencing_epoch` with
+  `device-lease status`, then run `device-lease terminate-verified` or `device-lease reconcile`
+  there with `--holder-ref` and `--fencing-epoch`.
+- **Sweeper health.** A record the sweeper cannot clear raises a `sweeper_alert`, the pass needs
+  attention and the service turns unhealthy: its health check prints `sweeper attention` for
+  unresolved work and `sweeper blocked` for a sweeper that cannot work. A compute process on a
+  device no swept lease holds is alerted but leaves the service healthy. A last pass older than
+  `LIVENESS_STALE_FACTOR` intervals prints `sweeper stale`, and a missing or garbled liveness file
+  prints `sweeper unreadable`. Each pass line reports `gpu_processes.check`: `checked`, `BLOCKED_EXTERNAL` (this
+  host has no NVIDIA tool, as in the compact placement), `inventory_unreadable` or
+  `lease_store_unavailable` (either makes the pass BLOCKED), or `not_run` (nothing to check). A
+  pass that runs longer than `PASS_DEADLINE_FACTOR` intervals writes one `pass_overrun` alert to
+  stderr and exits, and the restart policy applies. Coverage limits: a host sweeps only the organizations listed in its
+  SOVRA_SWEEP_ORGANIZATIONS, so an organization not listed for any host is not swept. The
+  deployment must set that list; an empty list is unhealthy by design.
 
 ## 4. Decision branches
 
@@ -155,6 +182,10 @@ column; none of the moves substitutes fake capacity or lowers the declared scale
 | The cost inputs are not usable | `compute-cost` | BLOCKED (`rate_profile_unavailable`, `rate_profile_expired`, `rate_profile_not_yet_effective`, `currency_mismatch`, `invoice_invalid`) | Fix the cost profile or the invoice record; no amount is reported meanwhile |
 | Cost not settled | `compute-cost` | PENDING (`pending_reasons`: `invoice_missing`, `invoice_not_final`, `invoice_below_accrual`, `termination_unverified`, `lifetime_open`, `pending_charges_open`) | Wait for the invoice and the verified termination; the amount stays outstanding |
 | Cleanup not verified | `terminate-verified` / `reconcile` | RECONCILIATION_REQUIRED (`attempts_exhausted`, `deadline_exceeded`, `termination_refused`, `termination_blocked`, `reconciliation_record_unwritten`) | `reconcile` until CLEARED; the pending charge stays open meanwhile |
+| A local cleanup cannot verify the device free | `device-lease terminate-verified` / `device-lease reconcile` | RECONCILIATION_REQUIRED (`termination_blocked`; the result does not say why) | Check the lease's `acquired_at` with `device-lease status` against its first-beat window, and the host's `nvidia-smi` for the device; wait out the window, or run the cleanup on the GPU host where `nvidia-smi` lists the device; then `device-lease reconcile` |
+| The sweeper reads `sweeper attention` | the sweeper's health check and pass line | unhealthy (`health` ATTENTION) | Find the open record in the pass line's `terminations` and reconcile it on the GPU host with `device-lease reconcile` |
+| The sweeper reads `sweeper blocked` | the sweeper's health check and its `sweeper_alert` events | unhealthy (`health` BLOCKED) | Fix the configuration, the store or the probe the alert names; the pass stays BLOCKED until then |
+| The sweeper reads `sweeper stale` or `sweeper unreadable` | the sweeper's health check | unhealthy | The process is frozen or has written no pass; the restart policy restarts a sweeper that exited, not a frozen one: restart the service |
 
 ## 5. Measured alternatives
 
@@ -212,7 +243,7 @@ steps:
     results:
       - workers/training/local_nvidia_provider.py::ComputeStatus
       - workers/training/local_nvidia_provider.py::LeaseRefused
-    reads: [state, device_uuid, fencing_epoch, code]
+    reads: [state, holder_ref, device_uuid, fencing_epoch, code]
   - id: lease_provision
     kind: cli
     argv: [device-lease, provision, --organization-id, "<ORG>", --holder-ref, "<HOLDER>", --min-vram-gb, "<GIB>", --min-free-storage-gb, "<GIB>"]
@@ -259,6 +290,14 @@ steps:
       - workers/training/actual_compute_cost.py::ActualCost
       - workers/training/actual_compute_cost.py::BlockedCost
     reads: [status, pending_reasons, settled_cost, outstanding, variance_to_estimate, code]
+  - id: actual_cost_record
+    kind: cli
+    argv: [compute-cost, --provider, "<PROVIDER>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --cost-profile-id, "<COST_PROFILE>", --gpu-count, "<GPUS>", --facts, "<FACTS_JSON>", --record]
+    source: workers/training/actual_compute_cost.py::ActualCost
+    results:
+      - workers/training/actual_compute_cost.py::ActualCost
+      - workers/training/actual_compute_cost.py::BlockedCost
+    reads: [status, pending_reasons, settled_cost, outstanding, code]
   - id: local_cleanup
     kind: cli
     argv: [device-lease, terminate-verified, --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --holder-ref, "<HOLDER>", --fencing-epoch, "<EPOCH>"]
@@ -266,6 +305,13 @@ steps:
     results:
       - workers/training/verified_termination.py::TerminationResult
     reads: [status, code, pending_charges_open, record]
+  - id: local_reconcile
+    kind: cli
+    argv: [device-lease, reconcile, --organization-id, "<ORG>", --key, "<RECORD_KEY>", --holder-ref, "<HOLDER>", --fencing-epoch, "<EPOCH>"]
+    source: workers/training/verified_termination.py::terminate_and_verify
+    results:
+      - workers/training/verified_termination.py::TerminationResult
+    reads: [status, code, pending_charges_open]
   - id: byoc_cleanup
     kind: cli
     argv: [byoc-kubernetes, terminate-verified, --context, "<CONTEXT>", --namespace, "<NAMESPACE>", --organization-id, "<ORG>", --project-id, "<PROJECT>", --job-id, "<JOB>", --lease-id, "<LEASE>", --fencing-epoch, "<EPOCH>"]
@@ -341,4 +387,9 @@ branches:
     terminal: RECONCILIATION_REQUIRED
     code_set: workers/training/verified_termination.py::RECONCILIATION_CODES
     codes: [attempts_exhausted, deadline_exceeded, termination_refused, termination_blocked, reconciliation_record_unwritten]
+  - id: local_cleanup_blocked
+    step: local_cleanup
+    terminal: RECONCILIATION_REQUIRED
+    code_set: workers/training/verified_termination.py::RECONCILIATION_CODES
+    codes: [termination_blocked]
 ```

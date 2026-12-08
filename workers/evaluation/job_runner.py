@@ -118,7 +118,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from packages.security.url_policy import ConnectionPolicy
 
@@ -178,6 +178,12 @@ from workers.evaluation.gateway_route import (
     resolve_gateway_route,
     target_model_route,
 )
+from workers.evaluation.loop_detector import (
+    REPEAT_LIMIT,
+    TOOL_DETECTION_STATE_UNOBSERVABLE,
+    ToolLoopDetector,
+    call_key,
+)
 
 __all__ = [
     "ADAPTERS",
@@ -217,6 +223,7 @@ OUTCOMES: Final[Mapping[str, bool]] = {
     "halted_after_hung_case": False,
     "halted_after_policy_violation": False,
     "model_request_failed": False,
+    "loop_detected": False,
 }
 _MAX_STEPS_CEILING: Final = 1000
 # a route refusal caused by something outside the factory (the gateway's key, its DNS)
@@ -321,6 +328,25 @@ class JobResult:
             "case_outcomes": dict(self.case_outcomes),
             "model_request_failures": list(self.model_request_failures),
         }
+
+
+# FTF-0615: the call the loop detector refused (and the outcome of its case)
+CODE_LOOP_DETECTED: Final = "loop_detected"
+# FTF-0615 / Section 69.2 (Control-plane ruling): a runaway (loop or step limit) is the agent's own
+# failure the runner refused to continue -- REFUSAL, as P2 does for a call outside the policy. The
+# classification is never the "why": a loop, a step-limit end, a policy refusal and the model's
+# own refusal all classify REFUSAL; the case's termination reason (its outcome) tells them apart
+_RUNAWAY_CLASSIFICATION: Final = ErrorClassification.REFUSAL
+
+
+def _backend_state(backend: object) -> str | None:
+    """The tool backend's content-free state fingerprint, or None when it cannot report one
+    (`state_unobservable`: never taken to mean that nothing changed)."""
+    try:
+        state = backend.state_fingerprint()  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 -- none, or unreadable: unobservable, never "unchanged"
+        return None
+    return state if type(state) is str and state else None
 
 
 # P3-F1: the request's route is not the one its target records
@@ -430,6 +456,10 @@ class _CaseTrace:
     checked: bool = False  # its calls were compared and judged; nothing may join them afterwards
     dispatched: int = 0  # real calls let through to the backend (the max_steps budget)
     model_failures: list[str] = field(default_factory=list)  # P3-F1: its failed model requests
+    loops: ToolLoopDetector = field(default_factory=ToolLoopDetector)  # FTF-0615
+    # FTF-0615: how often each assistant answer (its identity) came back, and the loops it made
+    responses: Counter[str] = field(default_factory=Counter)
+    assistant_loops: int = 0
 
 
 @dataclass
@@ -477,8 +507,13 @@ class _Verdict:
 _POLICY_VERDICT: Final = _Verdict(
     "tool_policy_violation", "error", ("tool_policy", ErrorClassification.REFUSAL)
 )
+# FTF-0615 (Section 69.2: a runaway is a failed outcome, never cancelled): a loop and the step
+# limit end the case as the agent's own failure -- the runner refused its next call
+_LOOP_VERDICT: Final = _Verdict(
+    CODE_LOOP_DETECTED, "error", (CODE_LOOP_DETECTED, _RUNAWAY_CLASSIFICATION)
+)
 _STEPS_VERDICT: Final = _Verdict(
-    "max_steps_exceeded", "cancelled", ("max_steps", ErrorClassification.NONE)
+    "max_steps_exceeded", "error", ("max_steps", _RUNAWAY_CLASSIFICATION)
 )
 
 
@@ -559,6 +594,9 @@ class LimitedRuntimeAdapter:
                 "tool": tool_name,
                 "arguments": _jsonable(kwargs.get("arguments")),
             }
+            # FTF-0615: the call's identity and the backend's state before it (loop detection)
+            key = call_key(tool_name, _jsonable(kwargs))
+            state_before = _backend_state(backend)
             # every limit is decided here, BEFORE the real backend runs: a refused call never
             # reaches it, so its effect never happens (it is recorded and judged afterwards)
             refused: str | None = None
@@ -577,6 +615,8 @@ class LimitedRuntimeAdapter:
                         refused = "tool_policy"
                     elif trace.dispatched >= limits.max_steps:
                         refused = "max_steps"
+                    elif trace.loops.is_loop(key, state_before):
+                        refused = CODE_LOOP_DETECTED
                     else:
                         trace.dispatched += 1
                     if refused is not None:
@@ -585,13 +625,19 @@ class LimitedRuntimeAdapter:
             if refused is not None:
                 entry["elapsed_ms"] = 0
                 raise ToolCallRefused(refused)
+            raised = True
             try:
                 result = original(tool_name, **kwargs)
+                raised = False
             except Exception as exc:
                 entry["error"] = type(exc).__name__
                 raise
             finally:
                 entry["elapsed_ms"] = int((clock() - started) * 1000)
+                state_after = _backend_state(backend)
+                with observer.lock:
+                    # attributed: an unattributed call was refused above
+                    cast(_CaseTrace, trace).loops.ran(key, state_after, raised=raised)
             entry["result"] = _jsonable(result)
             return result
 
@@ -624,6 +670,20 @@ class LimitedRuntimeAdapter:
                 self.model_failures_outside_cases.append(code)
             else:
                 trace.model_failures.append(code)
+
+    def record_model_response(self, identity: str) -> bool:
+        """FTF-0615: the hook's report of an answered model request, on the thread that made it.
+        True when this case has now had the identical answer `REPEAT_LIMIT` times (the loop);
+        an answer on a thread that runs no case is never a case's loop."""
+        with self._case_lock:
+            trace = self._case_by_thread.get(threading.get_ident())
+            if trace is None:
+                return False
+            trace.responses[identity] += 1
+            loop = trace.responses[identity] >= REPEAT_LIMIT
+            if loop:
+                trace.assistant_loops += 1
+            return loop
 
     # -- the protocol, limited ------------------------------------------------------------------
 
@@ -734,6 +794,10 @@ class LimitedRuntimeAdapter:
             return result
         verdict = self._observed_verdict(trace)
         if "error" in box:
+            if verdict is None and trace.assistant_loops:
+                # FTF-0615: the adapter let the assistant-loop refusal propagate -- still the
+                # agent's own loop (a scored failure), never an infrastructure error (Section 69.2)
+                verdict = _LOOP_VERDICT
             if verdict is not None:
                 # the refused call is what ended the case: its limit wins over the exception
                 trace.outcome = verdict.outcome
@@ -758,6 +822,10 @@ class LimitedRuntimeAdapter:
             # a real call refused for the policy or the step limit (it never ran)
             trace.outcome = verdict.outcome
             result = self._synthesized(request, verdict.status, result.side_effects, *verdict.why)
+        elif trace.assistant_loops:
+            # FTF-0615: the agent gave the identical answer REPEAT_LIMIT times (Section 25)
+            trace.outcome = CODE_LOOP_DETECTED
+            result = self._synthesized(request, "error", result.side_effects, *_LOOP_VERDICT.why)
         elif trace.model_failures:
             # P3-F1: a model request of this case failed or was refused; whatever the adapter
             # made of it, the case cannot pass (Law 17)
@@ -771,7 +839,7 @@ class LimitedRuntimeAdapter:
             )
         elif len(trace.reported_tools) > self._limits.max_steps:
             trace.outcome = "max_steps_exceeded"
-            result = self._synthesized(request, "cancelled", result.side_effects, "max_steps")
+            result = self._synthesized(request, "error", result.side_effects, *_STEPS_VERDICT.why)
         elif any(tool not in self._limits.allowed_tools for tool in trace.reported_tools):
             if trace.observed is None:
                 self._unobserved_violation = True  # its effect is unknown: no later case runs
@@ -800,6 +868,8 @@ class LimitedRuntimeAdapter:
             return None
         if any(call["tool"] not in self._limits.allowed_tools for call in trace.observed):
             return _POLICY_VERDICT
+        if any(call.get("refused") == CODE_LOOP_DETECTED for call in trace.observed):
+            return _LOOP_VERDICT
         if any(call.get("refused") == "max_steps" for call in trace.observed):
             return _STEPS_VERDICT
         return None
@@ -895,6 +965,15 @@ class LimitedRuntimeAdapter:
                 else refused_outside_cases
             ),
             "elapsed_ms": trace.elapsed_ms,
+            # FTF-0615: whether tool loop detection was active for this case, and its loops
+            "loop_detection": {
+                "tool_repetition": trace.loops.detection
+                if trace.observed is not None
+                else TOOL_DETECTION_STATE_UNOBSERVABLE,
+                "repeat_limit": REPEAT_LIMIT,
+                "tool_loops": trace.loops.loops,
+                "assistant_loops": trace.assistant_loops,
+            },
             "model_turns": dict(_MODEL_TURNS_BLOCKED),
             "token_usage": None,
         }
@@ -1025,6 +1104,7 @@ def run_development_suite(
         route=None if route is None else route.admitted(),
         transport=None if route is None else chat_transport(route),
         on_model_failure=limited.record_model_failure,
+        on_model_response=limited.record_model_response,
     )
     # a run with a route names its model; the bridge refuses one an adapter cannot receive
     # (`bridge_hook_unbindable`: the registered reference backend runs no model)
