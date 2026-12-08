@@ -1355,6 +1355,12 @@ _QUALIFIED_ONLY = {"create_connection": "socket", "connect": "psycopg"}
 
 # (path, function name) -> why it is allowed to call a raw transport.
 SWEEP_ALLOWED: dict[tuple[str, str], str] = {
+    # FTF-H027-P3c-2: the evidence collector's control dial -- a plain connection to its own
+    # loopback listener, made WITHOUT the boundary on purpose, to show the listener is
+    # reachable when a refused dial reached nothing. Loopback literal, no content sent.
+    ("apps/api/app/services/private_boundary_evidence.py", "_control"): (
+        "excluded: the collector's control dial to its own loopback listener"
+    ),
     ("packages/litellm_client/gateway_transport.py", "gateway_fetch"): "routed: gateway",
     ("packages/litellm_client/gateway_transport.py", "gateway_stream_fetch"): "routed: gateway",
     ("packages/litellm_client/secret_manager_integration.py", "_open"): "routed: secrets",

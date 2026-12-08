@@ -1446,19 +1446,16 @@ def runtime_private_boundary() -> PrivateBoundary | None:
     `InvalidBoundaryManifestError` (fail closed at start), never None."""
     if "boundary" not in _RUNTIME:
         path = os.environ.get(BOUNDARY_ENV_VAR)
-        if path is None:
-            _RUNTIME["boundary"] = None
-        else:
+        try:
             # Set but empty is a misconfiguration, not "unset": fail closed on it too.
-            try:
-                _RUNTIME["boundary"] = load_private_boundary(path)
-            except InvalidBoundaryManifestError as exc:
-                # FTF-H027-P3c-2: this is the one place the manifest is loaded, so a manifest
-                # that does not load is recorded here, once for each operation it refuses
-                # (nothing is cached, so the next operation loads, fails and records again).
-                # Content-free: the code only, never the path or the manifest's text.
-                _record_manifest_invalid(exc)
-                raise
+            _RUNTIME["boundary"] = None if path is None else load_private_boundary(path)
+        except InvalidBoundaryManifestError as exc:
+            # FTF-H027-P3c-2: this is the one place the manifest is loaded, so a manifest
+            # that does not load is recorded here, once for each operation it refuses
+            # (nothing is cached, so the next operation loads, fails and records again).
+            # Content-free: the code only, never the path or the manifest's text.
+            _record_manifest_invalid(exc)
+            raise
     return _RUNTIME["boundary"]
 
 

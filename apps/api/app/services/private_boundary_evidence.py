@@ -145,17 +145,17 @@ def _entry(surface: str) -> Callable[[str, float], Any]:
         from app.datasets import s3_minio_source_validation_metadata_preview as preview
 
         return lambda url, t: preview.preview_fetch(url, policy, timeout=t)
-    if surface == "data":
+    if surface in ("data", "training"):
+        # The boundary's own urllib entry point, which the platform storage client (`data`)
+        # and the training worker's object-store check (`training`) both call. The API package
+        # never imports the worker's GPU-side modules (FTF-0803), so the worker's wrapper is
+        # not called from here; the placement's own live run proves it.
         return lambda url, t: pb.urlopen_in_boundary(
             urllib.request.Request(url),  # noqa: S310 -- http(s) only, see `_dial`
             boundary=pb.runtime_private_boundary(),
-            surface="data",
+            surface=surface,
             timeout=t,
         )
-    if surface == "training":
-        from workers.training import object_store_probe
-
-        return lambda url, t: object_store_probe._open(urllib.request.Request(url), t)  # noqa: S310
     if surface == "judge":
         from workers.evaluation import llm_judge_grader
 
@@ -205,10 +205,6 @@ def _refusal_types(surface: str) -> tuple[type[BaseException], ...]:
     """The typed refusal the surface's entry point raises for an undeclared destination."""
     if surface in ("source", "preview", "judge", "registry", "gateway", "review"):
         return (OutboundPolicyError,)
-    if surface == "training":
-        from workers.training.object_store_probe import S3ProbeRefused
-
-        return (S3ProbeRefused,)
     if surface == "secrets":
         from packages.litellm_client.secret_manager_integration import SecretBackendRefusedError
 

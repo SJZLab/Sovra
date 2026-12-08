@@ -683,8 +683,7 @@ def _probes_for_this_build() -> dict[str, ProbeSpec]:
             PROBES["private_boundary_enforced"],
             not_run_reason=(
                 "private boundary configured (SOVRA_PRIVATE_BOUNDARY set); per-deployment "
-                "routed-against-refused evidence is FTF-H027-P3 work and is not collected here "
-                "(collect it in the deployment: python -m app.services.private_boundary_evidence)"
+                "routed-against-refused evidence is FTF-H027-P3 work and is not collected here"
             ),
         )
     return probes

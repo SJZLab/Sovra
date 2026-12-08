@@ -718,8 +718,11 @@ def test_bound(tmp: Path) -> None:
         unset["status"] == "not_run"
         and unset["reasons"] == ["private boundary not enforced: SOVRA_PRIVATE_BOUNDARY is unset"]
         and configured["status"] == "not_run"
-        and "configured" in configured["reasons"][0]
-        and "python -m app.services.private_boundary_evidence" in configured["reasons"][0],
+        and configured["reasons"]
+        == [
+            "private boundary configured (SOVRA_PRIVATE_BOUNDARY set); per-deployment "
+            "routed-against-refused evidence is FTF-H027-P3 work and is not collected here"
+        ],
     )
     with _enforced(doc, tmp):
         checks = [
@@ -1108,15 +1111,14 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         BOUNDARY,
         "no event for a manifest that does not load",
-        r"                _record_manifest_invalid\(exc\)\n",
+        r"            _record_manifest_invalid\(exc\)\n",
         "",
     ),
     (
         BOUNDARY,
         "a manifest that does not load cached as no boundary (fail open)",
-        r"                _record_manifest_invalid\(exc\)\n                raise\n",
-        "                _record_manifest_invalid(exc)\n"
-        '                _RUNTIME["boundary"] = None\n',
+        r"            _record_manifest_invalid\(exc\)\n            raise\n",
+        "            _record_manifest_invalid(exc)\n" '            _RUNTIME["boundary"] = None\n',
     ),
     (
         BOUNDARY,
