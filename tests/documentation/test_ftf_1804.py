@@ -3056,7 +3056,12 @@ def strict_rule_shown_both_ways(doc: Mapping[str, Any], manifest: str, d: Derive
             "the measured resolver query in another function of the collector",
             doc,
             manifest,
-            Inventory({**d.call_sites, (MEASUREMENT_MODULE, "_other"): CallSite({"getaddrinfo"})}),
+            Inventory(
+                {
+                    **d.call_sites,
+                    (MEASUREMENT_MODULE, "_other"): CallSite({"getaddrinfo"}, set(), [GAP_HOST]),
+                }
+            ),
             {},
             f"outside_boundary:{MEASUREMENT_MODULE}::_other",
         ),
@@ -3065,7 +3070,12 @@ def strict_rule_shown_both_ways(doc: Mapping[str, Any], manifest: str, d: Derive
             doc,
             manifest,
             Inventory(
-                {**d.call_sites, ("workers.data.resolve", "_lookup"): CallSite({"getaddrinfo"})}
+                {
+                    **d.call_sites,
+                    ("workers.data.resolve", "_lookup"): CallSite(
+                        {"getaddrinfo"}, set(), [GAP_HOST]
+                    ),
+                }
             ),
             {},
             "outside_boundary:workers.data.resolve::_lookup",
