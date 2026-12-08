@@ -14,12 +14,19 @@ S runs the supervisor on a real compiled FTF-R003 fixture job with a stand-in tr
   config whose data order is not reproducible is not eligible; the final artifact is adapter-only
   and never eligible.
 - R (`resume_eligibility` on a publication document): no manifest -> `manifest_absent` (never an
-  error, never eligible); a manifest edited after hashing -> `manifest_tampered`; a manifest whose
-  files differ from the publication's -> `manifest_differs_from_publication`; an unknown step ->
-  `checkpoint_not_in_manifest`.
+  error, never eligible); a manifest edited after hashing -> `manifest_tampered`; a manifest with a
+  section missing or extra, or an unreadable shape -> `manifest_partial`; a manifest whose
+  identities or files differ from the publication's -> `manifest_differs_from_publication`; an
+  unknown or twice-listed step -> `checkpoint_not_in_manifest`; a re-hashed entry that claims more
+  than its own files give -> `manifest_inconsistent`.
 - S (wired, Law 7): a supervised run's `publication.json` carries the manifest built from what it
   published, the receipt carries its sha256, every key FTF-R003-P4's `published_state` reads is
-  unchanged, and its checkpoints are eligible.
+  unchanged, and its checkpoints are eligible; an output with a symbolic link is never published.
+- X (the live resume, `supervisor.resume_axolotl_run`): a resume runs only from a checkpoint the
+  manifest judges eligible. Refused as `resume_incompatible`, with nothing compiled or launched: a
+  file changed, missing or added after publication; a symbolic link; the manifest removed, edited,
+  partial, or no longer the publication's; an adapter-only checkpoint, also when its publication
+  and manifest were rewritten to match or to claim eligibility.
 """
 
 from __future__ import annotations
@@ -30,6 +37,7 @@ import functools
 import importlib.util
 import json
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
@@ -261,11 +269,23 @@ def publication(
 ) -> dict[str, Any]:
     document: dict[str, Any] = {
         "generation": 1,
+        "training_config_sha256": "1" * 64,
+        "config_sha256": "2" * 64,
+        "component_lock_sha256": "3" * 64,
+        "base_manifest_sha256": "4" * 64,
         "checkpoints": [{"step": 4, "files": [list(f) for f in files]}],
     }
     if manifest is not None:
         document["manifest"] = json.loads(json.dumps(dict(manifest.document)))
     return document
+
+
+def rehashed(document: dict[str, Any], edit: Callable[[dict[str, Any]], object]) -> dict[str, Any]:
+    """`document` with its manifest edited and the manifest's own hash recomputed to match."""
+    changed = copy.deepcopy(document)
+    edit(changed["manifest"])
+    changed["manifest"]["manifest_sha256"] = cm.manifest_sha256(changed["manifest"])
+    return changed
 
 
 def reader_suite() -> None:
@@ -305,6 +325,108 @@ def reader_suite() -> None:
     check(
         "R6 a step the manifest does not list",
         cm.resume_eligibility(good, 8) == (False, ("checkpoint_not_in_manifest",)),
+    )
+    twice = rehashed(good, lambda m: m["checkpoints"].append(copy.deepcopy(m["checkpoints"][0])))
+    check(
+        "R6b a step the manifest lists twice",
+        cm.resume_eligibility(twice, 4) == (False, ("checkpoint_not_in_manifest",)),
+    )
+    for section in sorted(cm._SECTIONS - {"schema", "manifest_sha256"}):
+        partial = rehashed(good, lambda m, section=section: m.pop(section))
+        check(
+            f"R7 a re-hashed manifest without its {section} section is partial",
+            cm.resume_eligibility(partial, 4) == (False, ("manifest_partial",)),
+        )
+    check(
+        "R7b a re-hashed manifest with a section it should not have is partial",
+        cm.resume_eligibility(rehashed(good, lambda m: m.update(extra=1)), 4)
+        == (False, ("manifest_partial",)),
+    )
+    check(
+        "R7c a manifest without its own hash is tampered",
+        cm.resume_eligibility(
+            {
+                **good,
+                "manifest": {k: v for k, v in good["manifest"].items() if k != "manifest_sha256"},
+            },
+            4,
+        )
+        == (False, ("manifest_tampered",)),
+    )
+    for label, edit in (
+        ("checkpoints is not a list", lambda m: m.update(checkpoints=7)),
+        ("a checkpoint entry is not an object", lambda m: m.update(checkpoints=["x"])),
+        ("an entry has no files", lambda m: m["checkpoints"][0].pop("files")),
+        ("an entry's files are not triples", lambda m: m["checkpoints"][0].update(files=[["a"]])),
+        (
+            "an entry has no dataloader position",
+            lambda m: m["checkpoints"][0].pop("dataloader_position"),
+        ),
+        (
+            "its position is not an object",
+            lambda m: m["checkpoints"][0].update(dataloader_position=3),
+        ),
+        ("its model section is not an object", lambda m: m.update(model=[])),
+        ("its config section lacks an identity", lambda m: m["config"].pop("config_sha256")),
+    ):
+        got = cm.resume_eligibility(rehashed(good, edit), 4)
+        check(f"R8 a re-hashed manifest where {label} is not eligible (got {got})", got[0] is False)
+    for label, document in (
+        ("no checkpoints", {k: v for k, v in good.items() if k != "checkpoints"}),
+        ("checkpoints that are not objects", {**good, "checkpoints": [4]}),
+        ("the step twice", {**good, "checkpoints": good["checkpoints"] * 2}),
+        ("no entry for the step", {**good, "checkpoints": []}),
+    ):
+        got = cm.resume_eligibility(document, 4)
+        check(f"R8b a publication with {label} is not eligible (got {got})", got[0] is False)
+    for name in cm._PUBLICATION_IDENTITIES:
+        for label, other in (("another", {**good, name: "9" * 64}), ("no", dict(good))):
+            if label == "no":
+                del other[name]
+            check(
+                f"R9 a publication with {label} {name} than the manifest's",
+                cm.resume_eligibility(other, 4) == (False, ("manifest_differs_from_publication",)),
+            )
+    for label, edit in (
+        (
+            "claims eligibility its files do not give",
+            lambda m: m["checkpoints"][0].update(
+                full_resume_eligible=True, not_eligible_reasons=[]
+            ),
+        ),
+        ("drops one of its reasons", lambda m: m["checkpoints"][0]["not_eligible_reasons"].pop()),
+        ("has no eligibility flag", lambda m: m["checkpoints"][0].pop("full_resume_eligible")),
+    ):
+        check(
+            f"R10 a re-hashed adapter-only entry that {label} is inconsistent",
+            cm.resume_eligibility(rehashed(lacking, edit), 4)
+            == (False, ("manifest_inconsistent",)),
+        )
+    for label, edit in (
+        ("says not eligible with no reason", lambda e: e.update(full_resume_eligible=False)),
+        ("records another global step", lambda e: e["dataloader_position"].update(global_step=5)),
+        ("records a position field of its own", lambda e: e["dataloader_position"].update(x=1)),
+        (
+            "records sample packing but claims eligibility",
+            lambda e: e["dataloader_position"].update(sample_packing=True),
+        ),
+        ("carries a field of its own", lambda e: e.update(note="trusted")),
+    ):
+        check(
+            f"R10b a re-hashed full entry that {label} is inconsistent",
+            cm.resume_eligibility(rehashed(good, lambda m, edit=edit: edit(m["checkpoints"][0])), 4)
+            == (False, ("manifest_inconsistent",)),
+        )
+    unordered = publication(
+        build(checkpoints=[(4, FULL)], config={**CONFIG, "sample_packing": True})
+    )
+    check(
+        "R11 a checkpoint whose data order is not reproducible reads as not eligible",
+        cm.resume_eligibility(unordered, 4) == (False, ("dataloader_order_not_reproducible",)),
+    )
+    check(
+        "R12 the files a full resume restores are the ones the supervisor requires of a checkpoint",
+        set(cm._RESUME_FILES) == set(sv.REQUIRED_CHECKPOINT_FILES),
     )
 
 
@@ -385,12 +507,201 @@ def held_out_supervisor_suite() -> None:
     )
 
 
+def symbolic_link_publication_suite() -> None:
+    for label, relative in (
+        ("a checkpoint file", "checkpoint-4/optimizer.pt"),
+        ("an output file", "README.md"),
+        ("a checkpoint directory", "checkpoint-4"),
+    ):
+        _case, compiled, job = t2.compiled_job()
+        source = t2.synthetic_output(Path(tempfile.mkdtemp(prefix="ftf0713-ln-syn-")) / "output")
+        aside = Path(tempfile.mkdtemp(prefix="ftf0713-ln-aside-")) / "target"
+        shutil.move(source / relative, aside)
+        (source / relative).symlink_to(aside)  # same content, reached through a link
+        record = Path(tempfile.mkdtemp(prefix="ftf0713-ln-rec-"))
+        expect(
+            f"S8 a run whose output has {label} that is a symbolic link is never published",
+            functools.partial(
+                t2.supervise, compiled, job, t3.trainer(source, job / "output", record)
+            ),
+            "partial_checkpoint",
+            "output_contains_a_symbolic_link",
+        )
+        check(
+            f"S8b {label}: no publication, the output quarantined",
+            not (job / "publication.json").exists()
+            and not (job / "output").exists()
+            and (job / "quarantine").is_dir(),
+        )
+
+
+def resume_suite() -> None:
+    _case, compiled, job = t2.compiled_job()
+    out = job / "output"
+    record = Path(tempfile.mkdtemp(prefix="ftf0713-res-rec-"))
+    first = t2.synthetic_output(Path(tempfile.mkdtemp(prefix="ftf0713-res-a-")) / "output", (4,))
+    t2.supervise(compiled, job, t3.trainer(first, out, record))
+    full = t2.synthetic_output(Path(tempfile.mkdtemp(prefix="ftf0713-res-b-")) / "output")
+    shutil.rmtree(full / "checkpoint-4")
+    shutil.copytree(out / "checkpoint-4", full / "checkpoint-4")
+    resumer = t3.trainer(full, out, record)
+    publication_path = job / "publication.json"
+    checkpoint = out / "checkpoint-4"
+    original = publication_path.read_text()
+    document = json.loads(original)
+    launched = (record / "launches").read_text()
+    configs = sorted(p.name for p in (job / "axolotl").iterdir())
+    resume = functools.partial(
+        sv.resume_axolotl_run,
+        compiled,
+        job_directory=job,
+        step=4,
+        device="cpu",
+        wall_clock_seconds=120,
+        interpreter=resumer,
+    )
+
+    def refused(label: str, reason: str) -> None:
+        expect(f"X {label}", resume, "resume_incompatible", reason)
+        check(
+            f"X {label}: nothing compiled, nothing launched",
+            (record / "launches").read_text() == launched
+            and sorted(p.name for p in (job / "axolotl").iterdir()) == configs,
+        )
+
+    def with_publication(label: str, changed: dict[str, Any], reason: str) -> None:
+        publication_path.write_text(json.dumps(changed))
+        refused(label, reason)
+        publication_path.write_text(original)
+
+    # The checkpoint's files, against what was published (FTF-R003-P3's check, kept as the one
+    # implementation; pinned here because the manifest's files are those same published files).
+    optimizer = checkpoint / "optimizer.pt"
+    content = optimizer.read_bytes()
+    optimizer.write_bytes(content[:-1] + b"?")  # same size, other content
+    refused(
+        "X1 a checkpoint file changed after publication", "checkpoint_changed_since_publication"
+    )
+    optimizer.unlink()
+    refused("X2 a file missing from the checkpoint", "checkpoint_changed_since_publication")
+    optimizer.write_bytes(content)
+    (checkpoint / "extra.bin").write_bytes(b"x")
+    refused("X3 an extra file in the checkpoint", "checkpoint_changed_since_publication")
+    (checkpoint / "extra.bin").unlink()
+    aside = Path(tempfile.mkdtemp(prefix="ftf0713-res-aside-")) / "optimizer.pt"
+    shutil.move(optimizer, aside)
+    optimizer.symlink_to(aside)  # the same bytes, through a link: every hash still matches
+    refused("X4 a symbolic link in the checkpoint", "checkpoint_contains_a_symbolic_link")
+    optimizer.unlink()
+    shutil.move(aside, optimizer)
+    elsewhere = Path(tempfile.mkdtemp(prefix="ftf0713-res-moved-")) / "checkpoint-4"
+    shutil.move(checkpoint, elsewhere)
+    checkpoint.symlink_to(elsewhere, target_is_directory=True)
+    refused(
+        "X4b a checkpoint directory that is a symbolic link", "checkpoint_contains_a_symbolic_link"
+    )
+    checkpoint.unlink()
+    shutil.move(elsewhere, checkpoint)
+
+    # The manifest itself.
+    without = {k: v for k, v in document.items() if k != "manifest"}
+    with_publication(
+        "X5 a resume that skips the manifest (an older publication without one)",
+        without,
+        "not_full_resume_eligible_manifest_absent",
+    )
+    edited = copy.deepcopy(document)
+    edited["manifest"]["data"][0]["rows"] += 1
+    with_publication(
+        "X6 the manifest edited after it was hashed",
+        edited,
+        "not_full_resume_eligible_manifest_tampered",
+    )
+    with_publication(
+        "X7 a partial manifest (re-hashed, its data section gone)",
+        rehashed(document, lambda m: m.pop("data")),
+        "not_full_resume_eligible_manifest_partial",
+    )
+    # A file and the publication's list changed together: the manifest still has the real hashes.
+    optimizer.write_bytes(content[:-1] + b"?")
+    relisted = copy.deepcopy(document)
+    relisted["checkpoints"][0]["files"] = [list(f) for f in sv._publish(checkpoint, 4).files]
+    with_publication(
+        "X8 a file and the publication's file list changed together",
+        relisted,
+        "not_full_resume_eligible_manifest_differs_from_publication",
+    )
+    optimizer.write_bytes(content)
+
+    # An adapter-only checkpoint offered as a full-resume checkpoint.
+    kept = Path(tempfile.mkdtemp(prefix="ftf0713-res-kept-"))
+    for name in sv.REQUIRED_CHECKPOINT_FILES:
+        if name not in sv.REQUIRED_ARTIFACT_FILES:
+            shutil.move(checkpoint / name, kept / name)
+    adapter_only = [list(f) for f in sv._publish(checkpoint, 4).files]
+    honest = copy.deepcopy(document)
+    honest["checkpoints"][0]["files"] = adapter_only
+    honest["manifest"] = dict(
+        cm.build_manifest(
+            training_config_sha256=document["training_config_sha256"],
+            config_sha256=document["config_sha256"],
+            component_lock_sha256=document["component_lock_sha256"],
+            dependency_tuple=document["manifest"]["model"]["dependency_tuple"],
+            base_manifest_sha256=document["base_manifest_sha256"],
+            datasets=compiled.datasets,
+            config=compiled.config,
+            checkpoints=[(4, [tuple(f) for f in adapter_only])],
+            artifact=[tuple(f) for f in document["artifact"]["files"]],
+        ).document
+    )
+    with_publication(
+        "X9 an adapter-only checkpoint whose publication and manifest say so",
+        honest,
+        "not_full_resume_eligible_optimizer_state_missing",
+    )
+    with_publication(
+        "X10 an adapter-only checkpoint whose re-hashed manifest claims full-resume eligibility",
+        rehashed(
+            honest,
+            lambda m: m["checkpoints"][0].update(
+                full_resume_eligible=True, not_eligible_reasons=[]
+            ),
+        ),
+        "not_full_resume_eligible_manifest_inconsistent",
+    )
+    for name in sorted(p.name for p in kept.iterdir()):
+        shutil.move(kept / name, checkpoint / name)
+
+    # Restored byte for byte, the same resume runs, and publishes a manifest of its own.
+    check(
+        "X11 the publication is as the first run left it", publication_path.read_text() == original
+    )
+    receipt = resume()
+    after = json.loads(publication_path.read_text())
+    check(
+        "X12 the resume from the eligible checkpoint completes as generation 2",
+        receipt.status == "completed"
+        and receipt.resumed_from_step == 4
+        and receipt.publication_generation == 2
+        and [c.step for c in receipt.checkpoints] == [4, 8],
+    )
+    check(
+        "X13 its publication carries a new manifest, both checkpoints eligible",
+        receipt.manifest_sha256 == after["manifest"]["manifest_sha256"]
+        and receipt.manifest_sha256 != document["manifest"]["manifest_sha256"]
+        and after["manifest"]["config"]["config_sha256"] == receipt.config_sha256
+        and all(cm.resume_eligibility(after, step) == (True, ()) for step in (4, 8)),
+    )
+
+
 def main() -> None:
     manifest_suite()
     eligibility_suite()
     reader_suite()
     supervisor_suite()
     held_out_supervisor_suite()
+    symbolic_link_publication_suite()
+    resume_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)

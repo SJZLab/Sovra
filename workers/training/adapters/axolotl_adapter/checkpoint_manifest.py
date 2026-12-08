@@ -28,10 +28,25 @@ one typed reason per missing piece (`adapter_missing`, `optimizer_state_missing`
 `training_arguments_missing`, `dataloader_order_not_reproducible`). The final artifact is an
 adapter-only publication: valid, and never eligible (`adapter_only`).
 
-`resume_eligibility` reads a publication document (the supervisor's `publication.json`): an older
-publication without a manifest is not eligible (`manifest_absent`), never an error and never
-eligible; a manifest whose recorded sha256 does not match its own content is not eligible
-(`manifest_tampered`).
+`resume_eligibility` reads a publication document (the supervisor's `publication.json`) and never
+raises: a checkpoint is eligible only when the manifest is present, whole, unedited, the
+publication's own, and its entry for that step is what `build_manifest` would judge from the files
+it lists. Otherwise it is not eligible, with one reason:
+
+- `manifest_absent`: no manifest of this schema (an older publication);
+- `manifest_tampered`: its recorded sha256 is not the sha256 of its content;
+- `manifest_partial`: a section is missing or extra, or its shape cannot be read;
+- `manifest_differs_from_publication`: its identities or the checkpoint's files are not the ones
+  the publication records;
+- `checkpoint_not_in_manifest`: it does not list the step exactly once;
+- `manifest_inconsistent`: the entry's eligibility is not the one its own files and dataloader
+  position give (a hand-made entry claiming more than it lists);
+- else the entry's own reasons (`optimizer_state_missing`, ...).
+
+The supervisor's `trusted_resume_checkpoint` calls it before any resume (`resume_incompatible`).
+The manifest is not signed (the signed manifest and its database pointer are FTF-0712): it detects
+an edit that does not also rewrite the manifest and its hash; the receipt's `manifest_sha256` is
+what a caller keeps to detect one that does.
 """
 
 from __future__ import annotations
@@ -66,6 +81,17 @@ _RESUME_FILES: Final = MappingProxyType(
         "trainer_state.json": "trainer_state_missing",
         "training_args.bin": "training_arguments_missing",
     }
+)
+# every section of a whole manifest
+_SECTIONS: Final = frozenset(
+    {"schema", "model", "data", "config", "checkpoints", "artifact", "manifest_sha256"}
+)
+# identities the publication records beside the manifest; the manifest's must be the same
+_PUBLICATION_IDENTITIES: Final = (
+    "training_config_sha256",
+    "config_sha256",
+    "component_lock_sha256",
+    "base_manifest_sha256",
 )
 
 
@@ -103,7 +129,7 @@ def _order_reproducible(config: Mapping[str, Any]) -> bool:
 
 
 def _checkpoint_entry(
-    step: int, files: Iterable[tuple[str, int, str]], config: Mapping[str, Any]
+    step: int, files: Iterable[Sequence[Any]], config: Mapping[str, Any]
 ) -> dict[str, Any]:
     listed = sorted([name, size, sha] for name, size, sha in files)
     names = {name for name, _size, _sha in listed}
@@ -180,23 +206,36 @@ def build_manifest(
     return PublishedManifest(document=MappingProxyType(document), sha256=digest)
 
 
+def _judge(
+    publication: Mapping[str, Any], manifest: Mapping[str, Any], step: int
+) -> tuple[str, ...]:
+    if manifest.get("manifest_sha256") != manifest_sha256(manifest):
+        return ("manifest_tampered",)
+    if set(manifest) != _SECTIONS:
+        return ("manifest_partial",)
+    identities = {**manifest["model"], **manifest["config"]}
+    if any(publication.get(name) != identities[name] for name in _PUBLICATION_IDENTITIES):
+        return ("manifest_differs_from_publication",)
+    entries = [entry for entry in manifest["checkpoints"] if entry["step"] == step]
+    if len(entries) != 1:
+        return ("checkpoint_not_in_manifest",)
+    entry = entries[0]
+    published = [c["files"] for c in publication["checkpoints"] if c["step"] == step]
+    if len(published) != 1 or sorted(list(f) for f in published[0]) != entry["files"]:
+        return ("manifest_differs_from_publication",)
+    if entry != _checkpoint_entry(step, entry["files"], entry["dataloader_position"]):
+        return ("manifest_inconsistent",)
+    return tuple(entry["not_eligible_reasons"])
+
+
 def resume_eligibility(publication: Mapping[str, Any], step: int) -> tuple[bool, tuple[str, ...]]:
-    """Whether the published `checkpoint-<step>` may claim an exact resume, and why not."""
+    """Whether the published `checkpoint-<step>` may claim an exact resume, and why not (see the
+    module docstring). Never raises: a manifest it cannot read is `manifest_partial`."""
     manifest = publication.get("manifest")
     if not isinstance(manifest, Mapping) or manifest.get("schema") != MANIFEST_SCHEMA:
         return False, ("manifest_absent",)
-    if manifest.get("manifest_sha256") != manifest_sha256(manifest):
-        return False, ("manifest_tampered",)
-    published = {
-        c.get("step"): [list(f) for f in c.get("files", [])]
-        for c in publication.get("checkpoints", [])
-        if isinstance(c, Mapping)
-    }
-    for entry in manifest.get("checkpoints", []):
-        if not isinstance(entry, Mapping) or entry.get("step") != step:
-            continue
-        if sorted(published.get(step, [])) != entry.get("files"):
-            return False, ("manifest_differs_from_publication",)
-        reasons = tuple(entry.get("not_eligible_reasons", ()))
-        return entry.get("full_resume_eligible") is True and not reasons, reasons
-    return False, ("checkpoint_not_in_manifest",)
+    try:
+        reasons = _judge(publication, manifest, step)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        reasons = ("manifest_partial",)
+    return not reasons, reasons

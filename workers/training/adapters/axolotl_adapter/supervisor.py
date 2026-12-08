@@ -63,7 +63,11 @@ complete, loadable artifact. In order:
      FTF-0713-P1: the publication also carries the checkpoint hash manifest (`manifest`, built
      by `checkpoint_manifest.build_manifest` from the files as published; its sha256 is the
      receipt's `manifest_sha256`), which judges each checkpoint's full-resume eligibility; a
-     held-out input role is refused (`held_out_data_refused`) and nothing is published.
+     held-out input role is refused (`held_out_data_refused`) and nothing is published. A
+     symbolic link in the output or a checkpoint is never published (`partial_checkpoint`): the
+     manifest lists regular files only. Before a resume, `trusted_resume_checkpoint` also
+     requires that manifest to judge the checkpoint full-resume eligible
+     (`checkpoint_manifest.resume_eligibility`, else `resume_incompatible`).
      A failed run publishes nothing; its output directory is moved to `<job>/quarantine/`.
 
 Leases, heartbeats and spend (Section 70) -- disclosed remainder: the device lease (FTF-0803-P2),
@@ -104,6 +108,7 @@ from typing import Any, Final, Literal, cast
 from workers.training.adapters.axolotl_adapter.checkpoint_manifest import (
     ManifestError,
     build_manifest,
+    resume_eligibility,
 )
 from workers.training.adapters.axolotl_adapter.component_lock import (
     ComponentLockError,
@@ -531,6 +536,10 @@ def _publish(directory: Path, step: int | None) -> PublishedFiles:
         manifest_sha256=hashlib.sha256(manifest).hexdigest(),
         step=step,
     )
+
+
+def _has_symbolic_link(directory: Path) -> bool:
+    return directory.is_symlink() or any(path.is_symlink() for path in directory.iterdir())
 
 
 def _trainer_state(checkpoint: Path) -> dict[str, Any]:
@@ -1118,8 +1127,9 @@ def trusted_resume_checkpoint(
     """`checkpoint` -- the exact path the resume config names -- is a checkpoint this supervisor
     published for this job (`<job>/output/checkpoint-N`, the only place it publishes), unchanged
     since: its files re-hash to the published manifest, and it was trained under the same
-    resolved config. Anything else is `resume_incompatible` (Section 17: never a silent
-    restart)."""
+    resolved config. FTF-0713-P1: none of it is a symbolic link, and the publication's checkpoint
+    hash manifest judges it full-resume eligible (`resume_eligibility`). Anything else is
+    `resume_incompatible` (Section 17: never a silent restart)."""
     match = _CHECKPOINT.fullmatch(checkpoint.name)
     if match is None or checkpoint.parent != job_directory / "output":
         raise _fail("resume_incompatible", "checkpoint_is_not_a_published_location")
@@ -1139,10 +1149,15 @@ def trusted_resume_checkpoint(
         raise _fail("resume_incompatible", "checkpoint_not_published")
     if not checkpoint.is_dir():
         raise _fail("resume_incompatible", "published_checkpoint_missing")
+    if _has_symbolic_link(checkpoint):
+        raise _fail("resume_incompatible", "checkpoint_contains_a_symbolic_link")
     current = _publish(checkpoint, step)
     # Every file's name, size and sha256 as published (the manifest hash is a function of these).
     if [list(f) for f in current.files] != entries[0].get("files"):
         raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
+    eligible, reasons = resume_eligibility(document, step)
+    if not eligible:
+        raise _fail("resume_incompatible", f"not_full_resume_eligible_{reasons[0]}")
     return checkpoint
 
 
@@ -1389,6 +1404,8 @@ def _launch_and_publish(
         if not output_directory.is_dir():
             raise _fail("artifact_missing", "trainer_wrote_no_output")
         checkpoints, step, loss = verify_run_outputs(output_directory)
+        if any(_has_symbolic_link(d) for d in (output_directory, *(p for _n, p in checkpoints))):
+            raise _fail("partial_checkpoint", "output_contains_a_symbolic_link")
         metrics, eval_metrics = training_metrics(checkpoints[-1][1], step)
         _check_checkpoints(
             deadline=deadline,
