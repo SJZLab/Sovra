@@ -117,7 +117,9 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
     manifest, which declares those stores, the identity provider (`identity`), the gateway
     (`gateway`), the in-cluster MLflow (`registry`, behind its default-deny gate) and OpenBao
     (`secrets`, FTF-R008-P2a2a), Argilla (`review`) and Temporal (`history`, mutual TLS under its
-    own CA; FTF-R008-P2a2b) and the API itself on their surfaces; Argilla's Redis and OpenSearch
+    own CA; FTF-R008-P2a2b) and the API itself on their surfaces; Temporal authorizes every call
+    with a token signed by OpenBao's identity issuer, and reaches OpenBao (8200) only for that
+    issuer's public keys (FTF-R008-P2b); Argilla's Redis and OpenSearch
     serve Argilla only and no Factory process reaches them;
   - `tests/integration/test_internal_production.py` computes this map's strict-privacy verdict
     for that manifest with the same function as this page (`strict_privacy_blockers`). It is
