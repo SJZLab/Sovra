@@ -56,9 +56,10 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 import packages.security.privacy_boundary as pb  # noqa: E402
-from app.services import private_boundary_evidence as pbe  # noqa: E402
 from packages.security import browser_origin as bo  # noqa: E402
 from packages.security import zero_egress_qualification_report as zeq  # noqa: E402
+
+from app.services import private_boundary_evidence as pbe  # noqa: E402
 
 FAILURES: list[str] = []
 UNDER_MUTATION_GATE = os.environ.get("MUTATION_GATE_MUTANT") == "1"
@@ -638,7 +639,8 @@ def test_bound(tmp: Path) -> None:
             probe = _probe(ev)
         check(
             cid,
-            f"evidence from {label} is failed, never passed ({probe['status']}, {probe['reasons']})",
+            f"evidence from {label} is failed, never passed ({probe['status']}, "
+            f"{probe['reasons']})",
             probe["status"] == "failed"
             and probe["reasons"] == [reason]
             and probe["verdict"] == "not_qualified",
@@ -925,13 +927,90 @@ def test_cli(tmp: Path) -> None:
         f"enforced: exit 0 and the evidence path on stdout ({code}, {out!r})",
         code == 0 and json.loads(out) == {"evidence": str(written)} and written.is_file(),
     )
+    shared = (ROOT / "tests" / "integration" / "boundary_evidence_probe.py").read_text(
+        encoding="utf-8"
+    )
+    check(
+        cid,
+        "the live probe runs the collector's own main and reads the evidence it wrote",
+        'pbe.main(["--out", str(out)])' in shared
+        and '"private_boundary_enforced.evidence.json"' in shared,
+    )
     for path, what in ((PLACEMENT, "compact placement"), (PRODUCTION, "chart")):
         text = path.read_text(encoding="utf-8")
         check(
             cid,
-            f"the {what}'s live run collects with the same command and pins its result",
-            "app.services.private_boundary_evidence" in text and "dns_forwarding_closed" in text,
+            f"the {what}'s live run collects with the shared probe and pins its DNS result",
+            "boundary_evidence_probe.EVIDENCE_SCRIPT" in text
+            and "boundary_evidence_probe.problems(" in text
+            and re.search(r'^EVIDENCE_DNS_FORWARDING = "(no_answer|answered)"$', text, re.M)
+            is not None,
         )
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "boundary_evidence_probe", ROOT / "tests" / "integration" / "boundary_evidence_probe.py"
+    )
+    assert spec is not None and spec.loader is not None
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    good: dict[str, Any] = {
+        "exit": 0,
+        "subject": {"boundary_id": "b", "boundary_digest": "d"},
+        "boundary": {"boundary_id": "b", "boundary_digest": "d"},
+        "declared": {s: (2 if s == "data" else 0) for s in SURFACES},
+        "observed": {"manifest_bound": "bound", "dns_forwarding_closed": "answered"},
+    }
+    for s in SURFACES:
+        good["observed"][f"{s}_refused"] = "refused_no_connection"
+        good["observed"][f"{s}_routed"] = "2/2" if s == "data" else "none_declared"
+    line = "noise\nEVIDENCE=" + json.dumps(good) + "\n"
+    check(
+        cid,
+        "the live judge accepts exactly the pinned result",
+        probe.parse(line) == good
+        and probe.problems(good, "answered") == []
+        and tuple(probe.SURFACES) == tuple(SURFACES),
+    )
+    for label, edit, dns in (
+        ("another DNS result than pinned", lambda g: None, "no_answer"),
+        (
+            "a surface not refused",
+            lambda g: g["observed"].__setitem__("judge_refused", "not_refused"),
+            "answered",
+        ),
+        (
+            "a declared destination not reached",
+            lambda g: g["observed"].__setitem__("data_routed", "1/2"),
+            "answered",
+        ),
+        (
+            "none_declared where something is declared",
+            lambda g: g["observed"].__setitem__("data_routed", "none_declared"),
+            "answered",
+        ),
+        ("a missing check", lambda g: g["observed"].pop("review_routed"), "answered"),
+        (
+            "an unbound subject",
+            lambda g: g.__setitem__("subject", {"boundary_id": "b", "boundary_digest": "x"}),
+            "answered",
+        ),
+        ("no subject", lambda g: g.__setitem__("subject", {}), "answered"),
+        ("a collector that failed", lambda g: g.__setitem__("exit", 1), "answered"),
+        (
+            "a manifest that changed",
+            lambda g: g["observed"].__setitem__("manifest_bound", "manifest_changed_since_start"),
+            "answered",
+        ),
+    ):
+        bad = copy.deepcopy(good)
+        edit(bad)
+        check(cid, f"the live judge reports {label}", probe.problems(bad, dns) != [])
+    check(
+        cid,
+        "no evidence line is a failure",
+        probe.problems(probe.parse("nothing"), "answered") != [],
+    )
 
 
 FAULTS: list[tuple[Path, str, str, str]] = [
@@ -968,7 +1047,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         COLLECTOR,
         "the listener on a declared port",
-        r"            if \(_LOOPBACK, sock\.getsockname\(\)\[1\]\) not in declared:\n                break\n",
+        r"            if \(_LOOPBACK, sock\.getsockname\(\)\[1\]\) not in declared:\n"
+        r"                break\n",
         "            break\n",
     ),
     (
@@ -1035,7 +1115,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         BOUNDARY,
         "a manifest that does not load cached as no boundary (fail open)",
         r"                _record_manifest_invalid\(exc\)\n                raise\n",
-        '                _record_manifest_invalid(exc)\n                _RUNTIME["boundary"] = None\n',
+        "                _record_manifest_invalid(exc)\n"
+        '                _RUNTIME["boundary"] = None\n',
     ),
     (
         BOUNDARY,
@@ -1046,7 +1127,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         ORIGIN,
         "a non-canonical origin admitted",
-        r'    if origin != written or port == default or netloc\.endswith\(":"\):\n        return None\n',
+        r'    if origin != written or port == default or netloc\.endswith\(":"\):\n'
+        r"        return None\n",
         "",
     ),
     (

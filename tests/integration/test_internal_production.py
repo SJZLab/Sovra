@@ -227,6 +227,10 @@ REQUIRED_KINDS = {
     "mirror",
 }
 FRONT_DOORS = {"factory-api": 8443, "factory-web": 3443}
+# FTF-H027-P3c-2: what the cluster's own resolver gives the API pod for an undeclared public name,
+# as the collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open,
+# the check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
+EVIDENCE_DNS_FORWARDING = "answered"
 BOUNDARY_PROCESSES = {"factory-api", "training-worker"}
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")
 
@@ -3328,6 +3332,24 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
         and lines.get("undeclared") == "external"
         and lines.get("fetch", "").startswith("refused:"),
         out,
+    )
+
+    # L05b (FTF-H027-P3c-2) per-deployment evidence: the collector inside the API pod, with the
+    # chart's rendered manifest and the cluster's own resolver. Every surface refuses an
+    # undeclared destination with no connection, every declared destination is reached, and
+    # the resolver's answer for an undeclared public name is pinned as observed.
+    import boundary_evidence_probe
+
+    out = exec_py("factory-api", boundary_evidence_probe.EVIDENCE_SCRIPT, timeout=600)
+    found = boundary_evidence_probe.problems(
+        boundary_evidence_probe.parse(out), EVIDENCE_DNS_FORWARDING
+    )
+    live_check(
+        "L05",
+        "inside the API pod the collected private-boundary evidence is as pinned "
+        f"(dns_forwarding_closed observed {EVIDENCE_DNS_FORWARDING!r})",
+        not found,
+        (found, out[-1500:]),
     )
 
     # L06 NetworkPolicy enforced: an outside pod cannot reach a store; the API can (L02)

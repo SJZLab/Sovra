@@ -200,6 +200,10 @@ OPERATOR_SERVICES_ADDRESS = "10.231.1.250"
 IDP_REFUSAL_TEXT = "identity provider host is not permitted by the private boundary"
 GATEWAY_REFUSAL_TEXT = "the LiteLLM gateway host is not permitted by the private boundary"
 BROWSER_REFUSAL_TEXT = "the browser origin is not permitted by the private boundary"
+# FTF-H027-P3c-2: what this placement's own resolver gives for an undeclared public name, as the
+# collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open, the
+# check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
+EVIDENCE_DNS_FORWARDING = "no_answer"
 
 Texts = dict[str, str]
 
@@ -3770,6 +3774,33 @@ def boundary_live_checks(env: dict[str, str]) -> None:
                 code not in (None, 0) and reason in text,
                 (code, text[-800:]),
             )
+    # PB9 (FTF-H027-P3c-2) per-deployment evidence: the collector, in a one-off container of the
+    # API image with the committed manifest, on the placement's own networks and resolver. Every
+    # surface refuses an undeclared destination with no connection, every declared destination
+    # is reached, and the resolver's answer for an undeclared public name is pinned as observed.
+    import boundary_evidence_probe
+
+    run = compose(
+        {**env, "SOVRA_BOUNDARY_MANIFEST": str(BOUNDARY_MANIFEST)},
+        "run",
+        "--rm",
+        "--no-deps",
+        "--entrypoint",
+        "python",
+        "factory-api",
+        "-c",
+        boundary_evidence_probe.EVIDENCE_SCRIPT,
+        timeout=600,
+    )
+    evidence = boundary_evidence_probe.parse(run.stdout)
+    found = boundary_evidence_probe.problems(evidence, EVIDENCE_DNS_FORWARDING)
+    live_check(
+        "PB9",
+        "factory-api image, committed manifest: the collected private-boundary evidence is as "
+        f"pinned (dns_forwarding_closed observed {EVIDENCE_DNS_FORWARDING!r})",
+        not found,
+        (found, run.returncode, run.stdout[-1500:], run.stderr[-800:]),
+    )
 
 
 def health_live_checks(env: dict[str, str]) -> None:
