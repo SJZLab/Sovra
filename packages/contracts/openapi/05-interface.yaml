@@ -1906,6 +1906,55 @@ paths:
           description: '`ingestion_in_progress` or `lease_lost`.'
         '503':
           description: '`storage_not_configured`.'
+  /api/v1/organizations/{organization_id}/projects/{project_id}/dataset-sources/{connection_id}/ingestions/{ingestion_id}/cancel:
+    parameters:
+      - name: organization_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: ingestion_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      summary: >-
+        Cancel an ingestion (FTF-H012-P4, Section 67.1 "cancellation"), with the same roles as
+        starting one. One that no step holds ends `cancelled` now and its partial extract is
+        removed; a running step ends it `cancelled` at its next page boundary
+        (`cancel_requested: true` until then). A cancelled ingestion publishes nothing: it has no
+        dataset version, and a completing step and a cancel never both win.
+      operationId: cancelDatasetSourceIngestion
+      responses:
+        '200':
+          description: The ingestion after the cancel request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatasetSourceIngestion'
+        '401':
+          $ref: '#/components/responses/NotAuthenticated'
+        '403':
+          $ref: '#/components/responses/RoleNotAuthorized'
+        '404':
+          description: "`not_found` (also another project's or organization's ingestion, and a held-out one the caller may not see)."
+        '409':
+          description: '`ingestion_not_cancellable` (completed, failed, cancelled, or a cancel already requested).'
 components:
   responses:
     NotAuthenticated:
@@ -2285,11 +2334,11 @@ components:
           default: utf-8
     DatasetSourceIngestionStatus:
       type: string
-      enum: [capturing, blocked, completed, failed]
+      enum: [capturing, blocked, completed, failed, cancelled]
     DatasetSourceIngestion:
       type: object
       additionalProperties: false
-      required: [id, project_id, dataset_source_connection_id, source_type, purpose, dataset_name, status, failure_code, last_error, snapshot_sha256, snapshot_object_count, snapshot_source_bytes, captured_at, extract_content_type, extract_encoding, part_size_bytes, parts_stored, extract_bytes_written, stalled_steps, content_sha256, dataset_id, dataset_version, created_at, expires_at, completed_at]
+      required: [id, project_id, dataset_source_connection_id, source_type, purpose, dataset_name, status, failure_code, last_error, snapshot_sha256, snapshot_object_count, snapshot_source_bytes, captured_at, extract_content_type, extract_encoding, part_size_bytes, parts_stored, extract_bytes_written, stalled_steps, not_before, cancel_requested, duplicates_dropped, content_sha256, dataset_id, dataset_version, created_at, expires_at, completed_at]
       properties:
         id: {type: string, format: uuid}
         project_id: {type: string, format: uuid}
@@ -2315,6 +2364,17 @@ components:
           type: integer
           minimum: 0
           description: Steps in a row that ended blocked without storing anything (FTF-H012-P3-F1); 0 once a part is stored. A source below the floor of 32 KiB/s, or one that cannot deliver an 8 MiB part inside the 240 s step budget, blocks as source_too_slow every step and this count grows.
+        not_before:
+          type: ['string', 'null']
+          format: date-time
+          description: FTF-H012-P4 -- the source asked to be left alone until then (a 429's Retry-After beyond a step's own 5 s wait, at most 15 minutes); no step calls the source before it. A source's back-off is not a stalled step.
+        cancel_requested:
+          type: boolean
+          description: FTF-H012-P4 -- a cancel was requested; the running step ends the ingestion `cancelled` at its next page boundary.
+        duplicates_dropped:
+          type: integer
+          minimum: 0
+          description: FTF-H012-P4 -- records a REST export dropped because its declared record key and its exported content were exactly those of an earlier record (0 without a declared record key; the same key with other content fails the export as `source_changed`).
         content_sha256: {type: ['string', 'null'], pattern: '^[0-9a-f]{64}$'}
         dataset_id: {type: ['string', 'null'], format: uuid}
         dataset_version: {type: ['integer', 'null'], minimum: 1}

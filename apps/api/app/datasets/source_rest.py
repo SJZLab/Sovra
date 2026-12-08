@@ -32,12 +32,39 @@ into one immutable JSONL extract, through the shared contract in `source_ingesti
   when one is declared, otherwise FTF-H006 with a policy for exactly the grant's scheme and port, no
   redirects, a private address only inside the deployment's allowlist.
 
+FTF-H012-P4 (Section 67.1 "cancellation", "explicit export of approved fields/time range"):
+- Back-off waits on the step clock (`StepClock.wait`), after the 429's stream is closed, never
+  inside a request: at most `MAX_STEP_WAIT_S` per wait and `RATE_LIMIT_RETRIES` waits. A longer
+  Retry-After ends the step `blocked` with `source_rate_limited` and its seconds
+  (`SourceIngestionError.retry_after`), which the step records as `not_before`. A Retry-After
+  over `MAX_RETRY_AFTER_S` is `source_retry_after_excessive`, one that is neither delay-seconds
+  nor an HTTP-date is `source_retry_after_invalid`: both terminal, never a long block.
+- De-duplication on a declared `record_key` (one top-level field, a string or an integer): per
+  key, an 8-byte key digest and an 8-byte digest of the exported line. The same key with the same
+  content is dropped and counted (`duplicates_dropped`); the same key with other content is
+  `source_changed` (the source drifted under the export; neither version is dropped silently).
+  At most `MAX_KEY_DIGESTS` keys per export (`dedup_capacity_exceeded`). Without a `record_key`
+  nothing is de-duplicated (the pin says `record_key: null`).
+- Page cycles: the 8-byte digest of every cursor the export followed, across steps; a cursor
+  already followed is `source_cursor_loop`. The one page a resumed step re-reads is the position
+  itself, not in the set.
+- Both digest sets live in the position (`_RestPosition`) at the start of each page, so a resumed
+  step rebuilds exactly the state of the committed watermark.
+- Traces (`agent_traces`, `production_conversations`) declare `time_field`, `time_range`
+  (`start` < `end`, at most `MAX_TIME_RANGE`; else `trace_time_range_invalid`), the two query
+  parameters that send it (`time_params`) and a `trace_schema` (field -> JSON types) covering
+  every exported field. Each record must match the schema (`trace_schema_violation`) and fall
+  inside the range (`trace_record_outside_range`: the source ignored the filter).
+- Cancellation: `cancelled()` is asked before every page; a requested cancel is
+  `ingestion_cancelled` at that page boundary.
+
 Errors are content-free `SourceIngestionError` codes; an outage or 5xx is transient (`blocked`,
 resumable), anything else is a terminal verdict.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -47,7 +74,8 @@ import ssl
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from urllib.parse import quote, urlsplit
 
@@ -56,12 +84,15 @@ from packages.security.privacy_boundary import BoundaryTransportError, PrivacyBo
 from packages.security.security_profile_enforcement import SecurityProfileEnforcementError
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 
-from app.datasets.source_ingestion import ExtractChunk, SourceIngestionError
+from app.datasets.source_ingestion import ExtractChunk, SourceIngestionError, StepClock
 from app.datasets.source_s3 import SourceTransport, _refusal
 
 __all__ = [
+    "MAX_KEY_DIGESTS",
     "MAX_PAGES",
     "MAX_PAGE_BYTES",
+    "MAX_RETRY_AFTER_S",
+    "MAX_TIME_RANGE",
     "REST_SOURCE_TYPES",
     "TRACE_SOURCE_TYPES",
     "RestSnapshot",
@@ -86,7 +117,14 @@ MAX_PAGE_SIZE = 1000
 MAX_PARAMS = 16
 MAX_FIELDS = 256
 RATE_LIMIT_RETRIES = 2
-MAX_RETRY_SECONDS = 5.0
+# FTF-H012-P4: the longest back-off a source may ask for; beyond it the export fails typed.
+MAX_RETRY_AFTER_S = 900.0
+# FTF-H012-P4: record keys one export de-duplicates (8 + 8 bytes each in the watermark: at most
+# 800,000 bytes, 1,066,668 in base64), and the widest trace time range.
+MAX_KEY_DIGESTS = 50_000
+MAX_TIME_RANGE = timedelta(days=366)
+_DIGEST_BYTES = 8
+TRACE_TYPES = frozenset({"string", "integer", "number", "boolean", "object", "array", "null"})
 _TIMEOUT_SECONDS = 30.0
 _READ_BYTES = 1024**2
 
@@ -104,6 +142,10 @@ _CONFIG_KEYS = frozenset(
         "fields",
     }
 )
+# FTF-H012-P4: optional for an `api` grant (`record_key` only); a trace grant must carry all four
+# trace keys, an `api` grant none of them.
+_TRACE_KEYS = frozenset({"time_field", "time_range", "time_params", "trace_schema"})
+_OPTIONAL_KEYS = frozenset({"record_key"}) | _TRACE_KEYS
 _CREDENTIAL_KEYS = frozenset({"value"})
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{0,63}")
 # A record, records or cursor field is one top-level JSON key: no dots, so it never reads as a path.
@@ -135,6 +177,27 @@ Sleep = Callable[[float], None]
 
 
 @dataclass(frozen=True)
+class TraceSpec:
+    """A trace grant's declared export scope (FTF-H012-P4): the record time field, the half-open
+    time range [start, end) in UTC, the query parameters that send it, and the trace schema."""
+
+    time_field: str
+    start: datetime
+    end: datetime
+    start_param: str
+    end_param: str
+    schema: tuple[tuple[str, frozenset[str]], ...]
+
+    def pin(self) -> dict[str, object]:
+        """What the ingestion pins: the scope, never the schema's wording."""
+        return {
+            "time_field": self.time_field,
+            "start": _instant(self.start),
+            "end": _instant(self.end),
+        }
+
+
+@dataclass(frozen=True)
 class RestSourceGrant:
     """One approved REST/trace grant, exactly as the secret manager holds it."""
 
@@ -152,6 +215,8 @@ class RestSourceGrant:
     auth_header: str
     fields: tuple[str, ...] | None
     credential: str
+    record_key: str | None = None
+    trace: TraceSpec | None = None
 
     def __repr__(self) -> str:  # never print the credential
         return f"RestSourceGrant({self.scheme}://{self.host}:{self.port})"
@@ -197,7 +262,9 @@ def parse_rest_source_grant(
     `page_size_param` (or null), `page_size`, `version_header`, `auth_header` and `fields` (a list,
     or null for an `api` grant); `credential` is a JSON object with exactly `value` (the auth
     header's value). Anything else is `source_config_invalid`; nothing in either is evaluated."""
-    if not isinstance(config, Mapping) or set(config) != _CONFIG_KEYS:
+    if not isinstance(config, Mapping) or not _CONFIG_KEYS <= set(config) <= (
+        _CONFIG_KEYS | _OPTIONAL_KEYS
+    ):
         raise SourceIngestionError("source_config_invalid")
     try:
         secret = json.loads(credential) if isinstance(credential, str) else None
@@ -268,6 +335,16 @@ def parse_rest_source_grant(
     auth_header = _header(config["auth_header"])
     if len({version_header, auth_header}) != 2:
         raise SourceIngestionError("source_config_invalid")
+    record_key = config.get("record_key")
+    if record_key is not None:
+        record_key = _field(record_key)
+    trace = None
+    if fields_required:
+        if not _TRACE_KEYS <= set(config):
+            raise SourceIngestionError("source_config_invalid")
+        trace = _trace_spec(config, chosen or (), names | {cursor_param, page_size_param})
+    elif _TRACE_KEYS & set(config):
+        raise SourceIngestionError("source_config_invalid")
     return RestSourceGrant(
         scheme=parts.scheme,
         host=parts.hostname,
@@ -283,6 +360,66 @@ def parse_rest_source_grant(
         auth_header=auth_header,
         fields=chosen,
         credential=value,
+        record_key=record_key,
+        trace=trace,
+    )
+
+
+def _instant(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _utc(value: object) -> datetime | None:
+    """An RFC 3339 instant with an offset, in UTC; None when it is not one."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 64:
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if moment.utcoffset() is None:
+        return None
+    return moment.astimezone(UTC)
+
+
+def _trace_spec(config: Mapping, exported: tuple[str, ...], taken: set) -> TraceSpec:
+    time_field = _field(config["time_field"])
+    window = config["time_range"]
+    if not isinstance(window, Mapping) or set(window) != {"start", "end"}:
+        raise SourceIngestionError("trace_time_range_invalid")
+    start, end = _utc(window["start"]), _utc(window["end"])
+    if start is None or end is None or not start < end or end - start > MAX_TIME_RANGE:
+        raise SourceIngestionError("trace_time_range_invalid")
+    sent = config["time_params"]
+    if not isinstance(sent, Mapping) or set(sent) != {"start", "end"}:
+        raise SourceIngestionError("source_config_invalid")
+    start_param, end_param = _name(sent["start"]), _name(sent["end"])
+    if start_param == end_param or {start_param, end_param} & taken:
+        raise SourceIngestionError("source_config_invalid")
+    declared = config["trace_schema"]
+    # Every exported field (at most MAX_FIELDS) and the time field.
+    if not isinstance(declared, Mapping) or not 1 <= len(declared) <= MAX_FIELDS + 1:
+        raise SourceIngestionError("source_config_invalid")
+    schema: dict[str, frozenset[str]] = {}
+    for name, kinds in declared.items():
+        listed = [kinds] if isinstance(kinds, str) else kinds
+        if (
+            not isinstance(listed, list)
+            or not 1 <= len(listed) <= len(TRACE_TYPES)
+            or not all(isinstance(k, str) and k in TRACE_TYPES for k in listed)
+        ):
+            raise SourceIngestionError("source_config_invalid")
+        schema[_field(name)] = frozenset(listed)
+    # The schema declares everything that leaves the source, and the time field as a string.
+    if not set(exported) <= set(schema) or schema.get(time_field) != frozenset({"string"}):
+        raise SourceIngestionError("source_config_invalid")
+    return TraceSpec(
+        time_field=time_field,
+        start=start,
+        end=end,
+        start_param=start_param,
+        end_param=end_param,
+        schema=tuple(sorted(schema.items())),
     )
 
 
@@ -301,6 +438,9 @@ def _url(grant: RestSourceGrant, cursor: str | None) -> str:
     query = list(grant.params)
     if grant.page_size_param is not None:
         query.append((grant.page_size_param, str(grant.page_size)))
+    if grant.trace is not None:
+        query.append((grant.trace.start_param, _instant(grant.trace.start)))
+        query.append((grant.trace.end_param, _instant(grant.trace.end)))
     if cursor is not None:
         query.append((grant.cursor_param, cursor))
     if not query:
@@ -332,71 +472,111 @@ def _status_verdict(status: int) -> SourceIngestionError:
     return SourceIngestionError("source_unexpected_response")
 
 
-def _retry_after(value: str | None) -> float:
-    try:
-        seconds = float(value) if value is not None else 1.0
-    except ValueError:
-        seconds = 1.0
-    if seconds != seconds:  # NaN
-        seconds = 1.0
-    return max(0.0, min(seconds, MAX_RETRY_SECONDS))
+_DELAY = re.compile(r"[0-9]{1,10}")
+
+
+def _retry_after(value: str | None, now: datetime) -> float:
+    """The seconds a 429 asks for (RFC 9110: delay-seconds or an HTTP-date; 1 s when absent).
+    Anything else is `source_retry_after_invalid`; more than `MAX_RETRY_AFTER_S` is
+    `source_retry_after_excessive` -- both terminal, so a hostile value never parks the export."""
+    if value is None:
+        return 1.0
+    text = value.strip()
+    if _DELAY.fullmatch(text):
+        seconds = float(int(text))
+    else:
+        try:
+            moment = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            raise SourceIngestionError("source_retry_after_invalid") from None
+        if moment.tzinfo is None:
+            raise SourceIngestionError("source_retry_after_invalid")
+        seconds = max(0.0, (moment - now).total_seconds())
+    if seconds > MAX_RETRY_AFTER_S:
+        raise SourceIngestionError("source_retry_after_excessive")
+    return seconds
+
+
+class _RateLimited(Exception):
+    def __init__(self, seconds: float) -> None:
+        super().__init__(seconds)
+        self.seconds = seconds
 
 
 def _fetch_page(
-    grant: RestSourceGrant, cursor: str | None, transport: SourceTransport, sleep: Sleep
+    grant: RestSourceGrant,
+    cursor: str | None,
+    transport: SourceTransport,
+    step: StepClock,
+    now: Callable[[], datetime],
 ) -> _Page:
     url = _url(grant, cursor)
     headers = {grant.auth_header: grant.credential, "accept": "application/json"}
     retries = 0
     while True:
         try:
-            stream = transport.open(url, headers)
-        except OutboundGuardError as exc:
-            if isinstance(exc.__cause__, ssl.SSLCertVerificationError):
-                # A certificate the trust store does not verify: a verdict, never retried.
-                raise SourceIngestionError("source_tls_unverified") from None
-            raise _refusal(exc) from None
-        except (
-            OutboundPolicyError,
-            PrivacyBoundaryError,
-            SecurityProfileEnforcementError,
-            OSError,
-            # A malformed answer (status line, header line, header count) is the source's
-            # outage, never an unhandled error that would leave the step leased.
-            HTTPException,
-        ) as exc:
-            raise _refusal(exc) from None
-        try:
-            if stream.status == 429 and retries < RATE_LIMIT_RETRIES:
+            return _request_page(grant, url, headers, transport, now)
+        except _RateLimited as limited:
+            # The 429's stream is closed: the wait is on the step's clock, between requests.
+            if retries < RATE_LIMIT_RETRIES and step.wait(limited.seconds):
                 retries += 1
-                wait = _retry_after(stream.header("retry-after"))
-                stream.close()
-                sleep(wait)
                 continue
-            if stream.status != 200:
-                raise _status_verdict(stream.status)
-            version = stream.header(grant.version_header)
-            body = bytearray()
-            while True:
-                try:
-                    data = stream.read(_READ_BYTES)
-                except (OSError, HTTPException, BoundaryTransportError):
-                    raise SourceIngestionError("source_truncated", transient=True) from None
-                if not data:
-                    break
-                body += data
-                if len(body) > MAX_PAGE_BYTES:
-                    raise SourceIngestionError("source_page_too_large")
-            # A connection dropped mid-body can end the stream quietly: the declared length is the
-            # check that the page arrived whole (a cut body is an outage, not a contract change).
-            declared = stream.header("content-length")
-            if declared is not None and (
-                _LENGTH.fullmatch(declared) is None or int(declared) != len(body)
-            ):
-                raise SourceIngestionError("source_truncated", transient=True)
-        finally:
-            stream.close()
-        return _page(grant, version, bytes(body))
+            raise SourceIngestionError(
+                "source_rate_limited", transient=True, retry_after=limited.seconds
+            ) from None
+
+
+def _request_page(
+    grant: RestSourceGrant,
+    url: str,
+    headers: dict[str, str],
+    transport: SourceTransport,
+    now: Callable[[], datetime],
+) -> _Page:
+    try:
+        stream = transport.open(url, headers)
+    except OutboundGuardError as exc:
+        if isinstance(exc.__cause__, ssl.SSLCertVerificationError):
+            # A certificate the trust store does not verify: a verdict, never retried.
+            raise SourceIngestionError("source_tls_unverified") from None
+        raise _refusal(exc) from None
+    except (
+        OutboundPolicyError,
+        PrivacyBoundaryError,
+        SecurityProfileEnforcementError,
+        OSError,
+        # A malformed answer (status line, header line, header count) is the source's
+        # outage, never an unhandled error that would leave the step leased.
+        HTTPException,
+    ) as exc:
+        raise _refusal(exc) from None
+    try:
+        if stream.status == 429:
+            raise _RateLimited(_retry_after(stream.header("retry-after"), now()))
+        if stream.status != 200:
+            raise _status_verdict(stream.status)
+        version = stream.header(grant.version_header)
+        body = bytearray()
+        while True:
+            try:
+                data = stream.read(_READ_BYTES)
+            except (OSError, HTTPException, BoundaryTransportError):
+                raise SourceIngestionError("source_truncated", transient=True) from None
+            if not data:
+                break
+            body += data
+            if len(body) > MAX_PAGE_BYTES:
+                raise SourceIngestionError("source_page_too_large")
+        # A connection dropped mid-body can end the stream quietly: the declared length is the
+        # check that the page arrived whole (a cut body is an outage, not a contract change).
+        declared = stream.header("content-length")
+        if declared is not None and (
+            _LENGTH.fullmatch(declared) is None or int(declared) != len(body)
+        ):
+            raise SourceIngestionError("source_truncated", transient=True)
+    finally:
+        stream.close()
+    return _page(grant, version, bytes(body))
 
 
 def _page(grant: RestSourceGrant, version: str | None, body: bytes) -> _Page:
@@ -438,22 +618,39 @@ def _line(grant: RestSourceGrant, record: dict[str, object]) -> bytes:
 class RestSnapshot:
     """The pinned version of the collection. `document` is stored; its SHA-256 is the manifest
     digest the ingestion records. `first_page_records` is what the source served on page one (the
-    full count is known only when the export completes, Section 67.1)."""
+    full count is known only when the export completes, Section 67.1).
+
+    FTF-H012-P4: the pin also states the export's de-duplication (`record_key`, null for none)
+    and, for a trace, its time scope; every step's grant must still say the same
+    (`source_config_changed`). A pin stored before FTF-H012-P4 has neither and means neither."""
 
     version: str
     first_page_records: int
     captured_at: str
+    record_key: str | None = None
+    trace: dict[str, object] | None = None
+    legacy: bool = False
 
     def to_json(self) -> dict[str, object]:
-        return {
+        document: dict[str, object] = {
             "version": self.version,
             "first_page_records": self.first_page_records,
             "content_type": CONTENT_TYPE,
         }
+        if not self.legacy:
+            document["record_key"] = self.record_key
+            document["trace"] = self.trace
+        return document
 
     @property
     def manifest_sha256(self) -> str:
         return _digest(self.to_json())
+
+    def check(self, grant: RestSourceGrant) -> None:
+        """The grant a step reads must still declare what the export pinned."""
+        trace = None if grant.trace is None else grant.trace.pin()
+        if grant.record_key != self.record_key or trace != self.trace:
+            raise SourceIngestionError("source_config_changed")
 
 
 def _digest(document: object) -> str:
@@ -462,11 +659,14 @@ def _digest(document: object) -> str:
     ).hexdigest()
 
 
+_PIN_KEYS = frozenset({"version", "first_page_records", "content_type"})
+
+
 def rest_snapshot_from_json(document: object, sha256: str, captured_at: str) -> RestSnapshot:
     """Reloads a stored pin; anything but exactly what was stored is `snapshot_invalid`."""
     if (
         not isinstance(document, dict)
-        or set(document) != {"version", "first_page_records", "content_type"}
+        or set(document) not in (_PIN_KEYS, _PIN_KEYS | {"record_key", "trace"})
         or not isinstance(document["version"], str)
         or not document["version"]
         or type(document["first_page_records"]) is not int
@@ -476,14 +676,31 @@ def rest_snapshot_from_json(document: object, sha256: str, captured_at: str) -> 
         or not hmac.compare_digest(_digest(document), sha256)
     ):
         raise SourceIngestionError("snapshot_invalid")
+    legacy = "record_key" not in document
+    record_key, trace = document.get("record_key"), document.get("trace")
+    if record_key is not None and (
+        not isinstance(record_key, str) or _FIELD.fullmatch(record_key) is None
+    ):
+        raise SourceIngestionError("snapshot_invalid")
+    if trace is not None and (
+        not isinstance(trace, dict) or set(trace) != {"time_field", "start", "end"}
+    ):
+        raise SourceIngestionError("snapshot_invalid")
     snapshot = RestSnapshot(
         version=document["version"],
         first_page_records=document["first_page_records"],
         captured_at=captured_at,
+        record_key=record_key,
+        trace=trace,
+        legacy=legacy,
     )
     if snapshot.to_json() != document:  # e.g. another content type
         raise SourceIngestionError("snapshot_invalid")
     return snapshot
+
+
+def _never() -> bool:
+    return False
 
 
 def snapshot_rest_source(
@@ -492,14 +709,120 @@ def snapshot_rest_source(
     *,
     sleep: Sleep = time.sleep,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    step: StepClock | None = None,
 ) -> RestSnapshot:
-    """Pins the collection's declared version from its first page."""
-    page = _fetch_page(grant, None, transport, sleep)
+    """Pins the collection's declared version from its first page, with the export's declared
+    de-duplication and trace scope. A first page that breaks the trace scope is refused here."""
+    page = _fetch_page(grant, None, transport, step or StepClock(sleep=sleep), clock)
     if not page.records:
         raise SourceIngestionError("source_empty")
+    for record in page.records:
+        _check_trace(grant, record)
     return RestSnapshot(
-        version=page.version, first_page_records=len(page.records), captured_at=clock().isoformat()
+        version=page.version,
+        first_page_records=len(page.records),
+        captured_at=clock().isoformat(),
+        record_key=grant.record_key,
+        trace=None if grant.trace is None else grant.trace.pin(),
     )
+
+
+def _json_types(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    return "object"
+
+
+def _check_trace(grant: RestSourceGrant, record: dict[str, object]) -> None:
+    """A trace record matches the declared schema and lies in the declared range."""
+    trace = grant.trace
+    if trace is None:
+        return
+    for name, kinds in trace.schema:
+        if name not in record:
+            raise SourceIngestionError("trace_schema_violation")
+        kind = _json_types(record[name])
+        # A JSON integer is also a JSON number.
+        if kind not in kinds and not (kind == "integer" and "number" in kinds):
+            raise SourceIngestionError("trace_schema_violation")
+    moment = _utc(record[trace.time_field])
+    if moment is None:
+        raise SourceIngestionError("trace_schema_violation")
+    if not trace.start <= moment < trace.end:
+        raise SourceIngestionError("trace_record_outside_range")
+
+
+def _short(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()[:_DIGEST_BYTES]
+
+
+class _RestPosition:
+    """Where a page starts: its cursor and the export's de-duplication state before it. The digest
+    buffers are shared and append-only, so a position keeps only its lengths and is serialized
+    when a watermark is committed (`to_json`)."""
+
+    __slots__ = ("cursor", "dropped", "_keys", "_keys_n", "_pages", "_pages_n")
+
+    def __init__(self, cursor: str | None, dropped: int, keys: bytearray, pages: bytearray) -> None:
+        self.cursor, self.dropped = cursor, dropped
+        self._keys, self._keys_n = keys, len(keys)
+        self._pages, self._pages_n = pages, len(pages)
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "cursor": self.cursor,
+            "duplicates_dropped": self.dropped,
+            "keys": base64.b64encode(bytes(self._keys[: self._keys_n])).decode("ascii"),
+            "pages": base64.b64encode(bytes(self._pages[: self._pages_n])).decode("ascii"),
+        }
+
+
+_POSITION_KEYS = frozenset({"cursor", "duplicates_dropped", "keys", "pages"})
+
+
+def _state(position: object) -> tuple[str | None, int, bytearray, bytearray]:
+    """A committed position: None (the first page), a pre-FTF-H012-P4 cursor string, or the
+    `_RestPosition` document. Anything else is `watermark_invalid`."""
+    if position is None or isinstance(position, str):
+        return position, 0, bytearray(), bytearray()
+    if isinstance(position, _RestPosition):
+        position = position.to_json()
+    if not isinstance(position, dict) or set(position) != _POSITION_KEYS:
+        raise SourceIngestionError("watermark_invalid")
+    cursor, dropped = position["cursor"], position["duplicates_dropped"]
+    try:
+        keys = bytearray(base64.b64decode(position["keys"], validate=True))
+        pages = bytearray(base64.b64decode(position["pages"], validate=True))
+    except (TypeError, ValueError):
+        raise SourceIngestionError("watermark_invalid") from None
+    if (
+        (cursor is not None and not isinstance(cursor, str))
+        or type(dropped) is not int
+        or dropped < 0
+        or len(keys) % (2 * _DIGEST_BYTES)
+        or len(keys) > MAX_KEY_DIGESTS * 2 * _DIGEST_BYTES
+        or len(pages) % _DIGEST_BYTES
+        or len(pages) > MAX_PAGES * _DIGEST_BYTES
+    ):
+        raise SourceIngestionError("watermark_invalid")
+    return cursor, dropped, keys, pages
+
+
+def duplicates_dropped(position: object) -> int:
+    """The records a REST export dropped as exact duplicates up to `position` (0 for none)."""
+    if isinstance(position, dict) and type(position.get("duplicates_dropped")) is int:
+        return int(position["duplicates_dropped"])
+    return 0
 
 
 def rest_extract_chunks(
@@ -509,25 +832,60 @@ def rest_extract_chunks(
     position: object,
     *,
     sleep: Sleep = time.sleep,
+    step: StepClock | None = None,
+    cancelled: Callable[[], bool] = _never,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> Iterator[ExtractChunk]:
-    """The extract from the page `position` fetches (None: the first page), one page per chunk;
-    each page must carry the pinned version."""
-    if position is not None and not isinstance(position, str):
-        raise SourceIngestionError("watermark_invalid")
-    cursor = position
-    seen: set[str] = set()
+    """The extract from the page `position` fetches (the first page for None), one page per
+    chunk; each page must carry the pinned version. Duplicates of a declared record key are
+    dropped (same content) or refused (other content); a cursor already followed is a loop."""
+    snapshot.check(grant)
+    cursor, dropped, keys, pages = _state(position)
+    seen = {
+        bytes(keys[i : i + _DIGEST_BYTES]): bytes(keys[i + _DIGEST_BYTES : i + 2 * _DIGEST_BYTES])
+        for i in range(0, len(keys), 2 * _DIGEST_BYTES)
+    }
+    followed = {bytes(pages[i : i + _DIGEST_BYTES]) for i in range(0, len(pages), _DIGEST_BYTES)}
+    clock_ = step or StepClock(sleep=sleep)
     for _ in range(MAX_PAGES):
-        page = _fetch_page(grant, cursor, transport, sleep)
+        if cancelled():
+            raise SourceIngestionError("ingestion_cancelled")
+        at = _RestPosition(cursor, dropped, keys, pages)
+        page = _fetch_page(grant, cursor, transport, clock_, clock)
         if not hmac.compare_digest(page.version.encode(), snapshot.version.encode()):
             raise SourceIngestionError("source_changed")
-        data = b"".join(_line(grant, record) for record in page.records)
+        lines = []
+        for record in page.records:
+            _check_trace(grant, record)
+            line = _line(grant, record)
+            if grant.record_key is not None:
+                key = record.get(grant.record_key)
+                if isinstance(key, bool) or not isinstance(key, str | int):
+                    raise SourceIngestionError("source_contract_unknown")
+                key_digest = _short(json.dumps(key).encode("utf-8"))
+                content = _short(line)
+                earlier = seen.get(key_digest)
+                if earlier is not None:
+                    if not hmac.compare_digest(earlier, content):
+                        raise SourceIngestionError("source_changed")
+                    dropped += 1
+                    continue
+                if len(seen) >= MAX_KEY_DIGESTS:
+                    raise SourceIngestionError("dedup_capacity_exceeded")
+                seen[key_digest] = content
+                keys += key_digest + content
+            lines.append(line)
+        data = b"".join(lines)
         if data:
-            yield ExtractChunk(data, cursor)
+            yield ExtractChunk(data, at)
         if page.cursor is None:
             return
-        if page.cursor in seen or page.cursor == cursor:
+        following = _short(page.cursor.encode("utf-8"))
+        if following in followed or page.cursor == cursor:
             raise SourceIngestionError("source_cursor_loop")
         if cursor is not None:
-            seen.add(cursor)
+            here = _short(cursor.encode("utf-8"))
+            followed.add(here)
+            pages += here
         cursor = page.cursor
     raise SourceIngestionError("source_too_many_pages")
