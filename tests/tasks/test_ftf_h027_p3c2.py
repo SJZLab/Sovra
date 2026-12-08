@@ -784,6 +784,25 @@ def test_bound(tmp: Path) -> None:
             f"{label}: the probe reads unreadable, not not_run ({probe['status']})",
             probe["status"] == "unreadable",
         )
+    # A file that names no known probe is nobody's evidence: listed as unexpected, and the
+    # boundary probe keeps its not_run reason (it is not attributed to it).
+    stray = tmp / "stray"
+    stray.mkdir()
+    stray_body = json.loads(path.read_bytes())
+    stray_body["body_sha256"] = "0" * 64
+    stray_body.pop("probe_id")
+    (stray / "some_other_thing.evidence.json").write_text(json.dumps(stray_body), encoding="utf-8")
+    with _enforced(doc, tmp):
+        stray_report = zeq.build_qualification_report(stray, zeq.current_target(ROOT), root=ROOT)
+    stray_row = next(p for p in stray_report["probes"] if p["probe_id"] == PROBE)
+    check(
+        cid,
+        "an unreadable file named for no known probe is only unexpected evidence "
+        f"({stray_row['status']}, {stray_report['unexpected_evidence']})",
+        stray_row["status"] == "not_run"
+        and [e["probe_id"] for e in stray_report["unexpected_evidence"]] == [None]
+        and stray_report["verdict"] == "not_qualified",
+    )
     (tmp / "garbage").mkdir()
     (tmp / "garbage" / path.name).write_text("{not json", encoding="utf-8")
     with _enforced(doc, tmp):
@@ -1178,6 +1197,25 @@ def test_commit_record(tmp: Path) -> None:
                 and out.code == "zero_egress_build_commit_invalid"
                 and good[:8] not in str(out),
             )
+        # Git metadata that cannot name a commit (a corrupt or unborn repository, a refused
+        # directory): a refusal, the record is never used unchecked.
+        record.write_bytes(good.encode())
+        for marker, make in (
+            ("a .git directory", lambda p: p.mkdir()),
+            ("a .git file (a worktree)", lambda p: p.write_text("gitdir: elsewhere")),
+        ):
+            make(root / ".git")
+            out = _outcome(lambda: zeq._git_head(root))
+            check(
+                cid,
+                f"{marker} whose git fails, with a well-formed record: a refusal ({out!r})",
+                type(out) is zeq.ZeroEgressReportError,
+            )
+            if (root / ".git").is_dir():
+                (root / ".git").rmdir()
+            else:
+                (root / ".git").unlink()
+        check(cid, "with the marker gone the record is read again", zeq._git_head(root) == good)
         record.unlink()
         record.mkdir()
         out = _outcome(lambda: zeq._git_head(root))
@@ -1579,6 +1617,18 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         "the all-zero placeholder accepted as a commit",
         r' or text == "0" \* 40:',
         ":",
+    ),
+    (
+        REPORT,
+        "git metadata that cannot name a commit: the record used unchecked",
+        r"        if recorded is not None and not \(root / \"\.git\"\)\.exists\(\):",
+        "        if recorded is not None:",
+    ),
+    (
+        REPORT,
+        "unreadable evidence attributed to the boundary probe whatever its file name",
+        r"                claimed_id = named if named in PROBES else None\n",
+        "                claimed_id = BOUNDARY_PROBE\n",
     ),
     (
         REPORT,

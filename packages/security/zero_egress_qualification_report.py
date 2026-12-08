@@ -448,14 +448,18 @@ def _recorded_commit(root: Path) -> str | None:
 def _git_head(root: Path) -> str:
     """The checked-out commit: the tree the probes actually imported. With git metadata, git
     decides and a build record that disagrees with it is a refusal (a stale record never
-    overrides a checkout); with none, the image's own build record."""
+    overrides a checkout), and git metadata that cannot name a commit is a refusal too; with
+    none at all, the image's own build record."""
     recorded = _recorded_commit(root)
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
         ).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
-        if recorded is not None:
+        # The record stands in for git only where there is no git metadata at all (an image).
+        # A checkout whose git cannot name its commit (a corrupt or unborn repository, a
+        # refused directory) is a refusal: its record is never used unchecked.
+        if recorded is not None and not (root / ".git").exists():
             return recorded
         raise ZeroEgressReportError("cannot read the git commit being qualified") from exc
     if recorded is not None and recorded != out[:40]:
