@@ -468,6 +468,61 @@ def part_n() -> None:
         quick_body == BODY and stopped == [] and not quick._meter.expired,
     )
 
+    # Unit spies (fast, by assertion): a sized read stops at its size without another read and
+    # leaves the meter running; close() and the context exit stop the meter and close urllib's
+    # response.
+    class _SpyMeter:
+        expired = False
+
+        def __init__(self) -> None:
+            self.stops = 0
+
+        def check(self, n: int) -> None:
+            return None
+
+        def stop(self) -> None:
+            self.stops += 1
+
+    class _SpyResponse:
+        length = None
+
+        def __init__(self) -> None:
+            self.reads: list[int] = []
+            self.closed = 0
+
+        def read1(self, size: int) -> bytes:
+            self.reads.append(size)
+            return b"x" * size
+
+        def close(self) -> None:
+            self.closed += 1
+
+    spy_meter, spy_response = _SpyMeter(), _SpyResponse()
+    sized = pb._PlainURLResponse(spy_response, spy_meter)  # type: ignore[arg-type]
+    sized_body = sized.read(4)
+    check(
+        cid,
+        f"a sized read stops at its size: one read, the meter still running "
+        f"({sized_body!r}, {spy_response.reads}, {spy_meter.stops})",
+        sized_body == b"xxxx" and spy_response.reads == [4] and spy_meter.stops == 0,
+    )
+    sized.close()
+    check(
+        cid,
+        f"close() stops the meter and closes urllib's response "
+        f"({spy_meter.stops}, {spy_response.closed})",
+        spy_meter.stops == 1 and spy_response.closed == 1,
+    )
+    spy_meter, spy_response = _SpyMeter(), _SpyResponse()
+    with pb._PlainURLResponse(spy_response, spy_meter):  # type: ignore[arg-type]
+        pass
+    check(
+        cid,
+        f"leaving the context stops the meter and closes urllib's response "
+        f"({spy_meter.stops}, {spy_response.closed})",
+        spy_meter.stops == 1 and spy_response.closed == 1,
+    )
+
 
 # -- H: HTTPS ------------------------------------------------------------------------------------
 
