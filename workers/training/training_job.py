@@ -48,6 +48,7 @@ The BYOC Job that would invoke this command is FTF-0804 / FTF-0801.
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
@@ -66,10 +67,12 @@ from workers.training.adapters.axolotl_adapter.supervisor import (
     EngineRunReceipt,
     QualifiedGpu,
     published_state,
+    require_compiled_base,
     resume_axolotl_run,
     supervise_axolotl_run,
 )
 from workers.training.nvidia_environment_validation import SupportedNvidiaProfile
+from workers.training.qlora_eligibility import QloraIneligible, judge_launch_gate
 
 __all__ = [
     "DEVICES",
@@ -139,7 +142,7 @@ class LeaseFactsPort(Protocol):
 
 
 class HardwareProfiles(Protocol):
-    def leased_gpu(self, worker_id: str, device_uuid: str) -> QualifiedGpu | None: ...
+    def leased_profile(self, worker_id: str, device_uuid: str) -> SupportedNvidiaProfile | None: ...
 
 
 def _blocked(code: str, reason: str | None = None) -> JobOutcome:
@@ -271,6 +274,14 @@ def run_compiled_job(
     if not on_gpu and not _cpu_eligible(compiled.config):
         # `cpu` is a real CPU run of a job compiled for one (fp32 LoRA), never a GPU job's stand-in.
         return _blocked("cpu_proof_not_eligible", "cpu_runs_fp32_lora_only")
+    # FTF-R003-P4-F1: the base on disk is the base the job was compiled against (FTF-0706 verified
+    # it at prepare); a compile that recorded none is never run on trust.
+    if job.base_manifest_sha256 is None:
+        return _blocked("base_manifest_missing", "job_compiled_without_its_base_manifest")
+    try:
+        require_compiled_base(compiled.config, job.base_manifest_sha256)
+    except AxolotlRunError as refused:
+        return _blocked(refused.code, refused.reason)
     if server_key is None:
         return _blocked("key_not_configured")
     if store is None:
@@ -282,14 +293,25 @@ def run_compiled_job(
     if on_gpu:
         device_uuid = leased_device_uuid()
         reader = profiles()
-        gpu = (
+        profile = (
             None
             if device_uuid is None or reader is None
-            else reader.leased_gpu(request.worker_id, device_uuid)
+            else reader.leased_profile(request.worker_id, device_uuid)
         )
-        if gpu is None:
+        if profile is None:
             return _blocked("profile_missing")
-        gpus = (gpu,)
+        leased = profile.gpus[0]
+        gpus = (
+            QualifiedGpu(
+                index=leased.index, name=leased.name, memory_total_bytes=leased.memory_total_bytes
+            ),
+        )
+        # FTF-R003-P4-F1: the job is judged on THIS device (FTF-0709's gate on the inputs the
+        # compile recorded), before anything is beaten or started.
+        try:
+            judge_launch_gate(job.launch_gate, compiled.config, profile)
+        except QloraIneligible as refused:
+            return _blocked(refused.code, refused.reason)
     try:
         state = published_state(request.job_directory, compiled.training_config_sha256)
     except AxolotlRunError as refused:
@@ -320,6 +342,7 @@ def run_compiled_job(
                     gpus=gpus,
                     wall_clock_seconds=job.max_wall_clock_seconds,
                     interpreter=interpreter,
+                    compiled_base_sha256=job.base_manifest_sha256,
                 )
             else:
                 assert state.resume_step is not None
@@ -331,6 +354,7 @@ def run_compiled_job(
                     gpus=gpus,
                     wall_clock_seconds=job.max_wall_clock_seconds,
                     interpreter=interpreter,
+                    compiled_base_sha256=job.base_manifest_sha256,
                 )
     except (AxolotlRunError, AxolotlConfigError) as failed:
         status = "BLOCKED" if failed.state == "blocked" else "FAILED"
@@ -343,7 +367,8 @@ def run_compiled_job(
 
 class SqlHardwareProfiles:
     """The latest unexpired `worker_hardware_profiles` row this worker recorded for the
-    organization, read in its tenant-scoped session; the leased device must be one it qualified."""
+    organization, read in its tenant-scoped session; the leased device must be one it qualified,
+    and the profile is returned narrowed to that device (FTF-R003-P4-F1)."""
 
     def __init__(
         self,
@@ -356,7 +381,7 @@ class SqlHardwareProfiles:
         self._org = organization_id
         self._now = now
 
-    def leased_gpu(self, worker_id: str, device_uuid: str) -> QualifiedGpu | None:
+    def leased_profile(self, worker_id: str, device_uuid: str) -> SupportedNvidiaProfile | None:
         from sqlalchemy import select
 
         from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
@@ -394,7 +419,8 @@ class SqlHardwareProfiles:
             return None
         for gpu in profile.gpus:
             if gpu.uuid == device_uuid and gpu.index in profile.qualified_device_indices:
-                return QualifiedGpu(
-                    index=gpu.index, name=gpu.name, memory_total_bytes=gpu.memory_total_bytes
+                # The profile narrowed to the leased GPU: what the launch gate judges.
+                return dataclasses.replace(
+                    profile, gpus=(gpu,), qualified_device_indices=(gpu.index,)
                 )
         return None

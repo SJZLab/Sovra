@@ -249,6 +249,8 @@ PROBES: dict[str, ProbeSpec] = {
             "judge",
             "registry",
             "history",
+            # FTF-H027-P3c-1a: the browser origins the API admits (ingress, checked at start).
+            "browser",
             "telemetry",
             "identity",
             "gateway",

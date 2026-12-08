@@ -34,7 +34,9 @@
     "history": [
       {"name": "temporal", "scheme": "tcp", "host": "temporal", "port": 7233, "network": "10.231.0.0/23"}
     ],
-    "browser": [],
+    "browser": [
+      {"name": "web-ui", "scheme": "http", "host": "127.0.0.1", "port": 3000, "network": "127.0.0.1/32"}
+    ],
     "telemetry": [],
     "identity": [],
     "gateway": [],

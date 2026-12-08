@@ -1025,6 +1025,17 @@ def test_create_app_states_the_private_boundary_at_start() -> None:
             "network": "10.0.0.0/8",
         }
     ]
+    # FTF-H027-P3c-1a: and the browser origin the app admits (SOVRA_OIDC_ALLOWED_ORIGIN) on
+    # its browser surface (start check).
+    document["surfaces"]["browser"] = [
+        {
+            "name": "web-ui",
+            "scheme": "https",
+            "host": "factory.internal.example",
+            "port": 443,
+            "network": "10.0.0.0/8",
+        }
+    ]
     with_idp = Path(tempfile.mkdtemp(prefix="ftf0103a-")) / "boundary.yaml"
     with_idp.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     refused: BaseException | None = None

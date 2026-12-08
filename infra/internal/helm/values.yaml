@@ -57,6 +57,16 @@ provided:
     host: ""
     port: 443
     network: ""
+  # The origin browsers call the API from (FTF-H027-P3c-1a): the boundary's `browser` surface,
+  # exactly settings.publicWebOrigin (SOVRA_OIDC_ALLOWED_ORIGIN) as scheme, host and port (a
+  # default port left out of the origin is 443 for https, 80 for http), and the private network
+  # its host resolves in. The operator's declaration, no default: left empty, `browser` is empty
+  # and the API refuses to start (browser_origin_not_permitted_by_private_boundary).
+  browserOrigin:
+    scheme: https
+    host: ""
+    port: 443
+    network: ""
   modelGateway:
     scheme: https
     host: ""
@@ -193,7 +203,7 @@ clusterDns:
   namespace: kube-system
   podLabels: {k8s-app: kube-dns}
 # The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
-# `preview` and `browser` endpoints (the API itself) are declared on it. Required.
+# `preview` endpoint (the API itself) is declared on it. Required.
 clusterServiceNetwork: ""
 # The cluster's pod network (CIDR). Without the stand-ins, provided.network may overlap neither this
 # nor clusterServiceNetwork. Required.
