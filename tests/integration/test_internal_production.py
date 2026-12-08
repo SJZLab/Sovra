@@ -4046,6 +4046,17 @@ echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
 rm -f /tmp/.sovra-step /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
 """
 
+
+def _still_running(cmd: str, seconds: int) -> str:
+    """A long-running start step: `cmd` runs in the background for `seconds`; it passes
+    (step_ok=1) only if it is still running then (its start-up steps done, not failed), and is
+    then stopped. Its exit status is not used: images differ in what `timeout` returns."""
+    return (
+        f"{cmd} > /tmp/.sovra-step 2>&1 & p=$!; sleep {seconds}; "
+        "if kill -0 $p 2>/dev/null; then echo step_ok=1; kill $p; fi; wait $p; echo step_rc=$?"
+    )
+
+
 # (kind, workload, container, start step): each workload's own pod template, image, Secrets and
 # mounts, the step run under the sampler; a long-running process stops after its start-up steps.
 ARGV_STEPS = (
@@ -4061,27 +4072,24 @@ ARGV_STEPS = (
         # FTF-R008-P2b: the passwords are hashed by the security-admin container, which then waits
         # for a node that the copy does not run (so it is still waiting when stopped).
         "security-admin",
-        "timeout 60 sh /etc/sovra/start/start.sh admin > /tmp/.sovra-step 2>&1; rc=$?; echo step_rc=$rc; [ $rc -eq 124 ] && echo step_ok=1",
+        _still_running("sh /etc/sovra/start/start.sh admin", 60),
     ),
     (
         "deployment",
         "argilla",
         "server",
-        "timeout 90 bash /etc/sovra/start/start.sh server > /tmp/.sovra-step 2>&1; rc=$?; echo step_rc=$rc; [ $rc -eq 124 ] && echo step_ok=1",
+        _still_running("bash /etc/sovra/start/start.sh server", 90),
     ),
-    (
-        "deployment",
-        "mlflow",
-        "mlflow",
-        "timeout 60 sh /opt/mlflow/entrypoint.sh > /tmp/.sovra-step 2>&1; rc=$?; echo step_rc=$rc; [ $rc -eq 124 ] && echo step_ok=1",
-    ),
+    ("deployment", "mlflow", "mlflow", _still_running("sh /opt/mlflow/entrypoint.sh", 60)),
     (
         "statefulset",
         "postgres",
         "postgres",
-        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/postgres/pg_hba.conf"
-        " -c ssl=on -c ssl_cert_file=/etc/sovra/tls/tls.crt -c ssl_key_file=/etc/sovra/tls/tls.key"
-        " > /tmp/.sovra-step 2>&1; rc=$?; echo step_rc=$rc; [ $rc -eq 124 ] && echo step_ok=1",
+        _still_running(
+            "docker-entrypoint.sh postgres -c hba_file=/etc/sovra/postgres/pg_hba.conf"
+            " -c ssl=on -c ssl_cert_file=/etc/sovra/tls/tls.crt -c ssl_key_file=/etc/sovra/tls/tls.key",
+            60,
+        ),
     ),
 )
 

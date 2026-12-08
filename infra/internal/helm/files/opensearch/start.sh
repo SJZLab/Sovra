@@ -26,6 +26,9 @@ CA=$C/sovra-ca/ca.crt
 case "${1:-}" in
 config)
 	cp -R "$C/." /sovra-config/
+	# The mountpoints of the certificate volumes: the security-admin container mounts this volume
+	# read-only, so they must exist before any container starts, whichever starts first.
+	mkdir -p /sovra-config/sovra-tls /sovra-config/sovra-ca
 	exit 0
 	;;
 health)
