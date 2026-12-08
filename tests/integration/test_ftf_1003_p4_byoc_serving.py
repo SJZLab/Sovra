@@ -279,7 +279,20 @@ def prepare(image: str) -> tuple[str, str]:
         f"sovra.io/project-id={PROJECT}",
         "--overwrite",
     )
-    k("-n", NS, "create", "secret", "generic", "serving-key", f"--from-literal=api-key={KEY}")
+    # the key goes in on stdin (a manifest), never on a command line
+    k(
+        "apply",
+        "-f",
+        "-",
+        stdin=json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "serving-key", "namespace": NS},
+                "stringData": {"api-key": KEY},
+            }
+        ),
+    )
     manifests = [
         *(
             manifest
@@ -346,7 +359,20 @@ def call_from(pod: str, url: str, key: str | None = None) -> tuple[int, str]:
         "except urllib.error.HTTPError as e:\n  print(e.code)\n"
         "except Exception as e:\n  print(0)\n"
     )
-    done = k("-n", CLIENT_NS, "exec", pod, "--", "python", "-c", code, check_rc=False, timeout=60)
+    # the script (it may carry the key) goes in on stdin, never on a command line
+    done = k(
+        "-n",
+        CLIENT_NS,
+        "exec",
+        "-i",
+        pod,
+        "--",
+        "python",
+        "-",
+        check_rc=False,
+        timeout=60,
+        stdin=code,
+    )
     try:
         return int(done.stdout.strip().splitlines()[-1]), done.stderr
     except (ValueError, IndexError):
@@ -579,6 +605,20 @@ def pod_ready(lease: str) -> str:
     ).stdout.strip()
 
 
+def pod_ip(lease: str) -> str:
+    return k(
+        "-n",
+        NS,
+        "get",
+        "pods",
+        "-l",
+        f"sovra.io/lease-id={lease}",
+        "-o",
+        "jsonpath={.items[0].status.podIP}",
+        check_rc=False,
+    ).stdout.strip()
+
+
 def in_pod(lease: str, script: str) -> None:
     """Run python inside the serving pod (the stand-in's run directory is where its record is)."""
     k("-n", NS, "exec", pod_of(lease), "--", "python", "-c", script, check_rc=False)
@@ -623,15 +663,24 @@ def flap(owner: Any, env: dict[str, str], image: str, allowed: str, denied: str)
             f"round {round_}: engine /health down -> pod Ready False in {took:.0f}s, record not ready ({observed.observed_state})",
             down and observed.observed_state != "ready",
         )
-        status, _ = call_from("client", f"http://{row.endpoint}/health/ready")
-        check("flap", f"round {round_}: the front's /health/ready -> 503 ({status})", status == 503)
-        in_pod(lease, FIND_RUN_DIR + "; (d / 'engine-down').unlink()")
-        up, took = wait_for(lambda: pod_ready(lease) == "True", 60)
-        observed = c.status(*ids)
+        # A pod that is not Ready is taken out of the Service's endpoints, so the Service
+        # address answers nothing; the pod's own front (its IP) says 503.
+        routed, _ = call_from("client", f"http://{row.endpoint}/health/ready")
+        status, _ = call_from("client", f"http://{pod_ip(lease)}:8100/health/ready")
         check(
             "flap",
-            f"round {round_}: engine back -> pod Ready True in {took:.0f}s, record ready ({observed.observed_state})",
-            up and observed.observed_state == "ready",
+            f"round {round_}: the Service routes nothing to the unready pod ({routed}) and the pod's own /health/ready -> 503 ({status})",
+            routed != 200 and status == 503,
+        )
+        in_pod(lease, FIND_RUN_DIR + "; (d / 'engine-down').unlink()")
+        up, took = wait_for(lambda: pod_ready(lease) == "True", 60)
+        # the Job's own ready count follows the pod's condition a moment later; until it does
+        # the controller reports unknown (never ready early), so the record is waited for
+        again, lag = wait_for(lambda: c.status(*ids).observed_state == "ready", 30)
+        check(
+            "flap",
+            f"round {round_}: engine back -> pod Ready True in {took:.0f}s, record ready {lag:.0f}s later",
+            up and again,
         )
     check("flap", "the same pod throughout (no restart)", pod_of(lease) == pod)
     stopped = c.stop(*ids)
