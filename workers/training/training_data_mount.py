@@ -25,7 +25,8 @@ every row's record is picked by its batch position: a position the version does 
 source that cannot be read is `source_unreadable`.
 
 All-or-none: the split files are written to a scratch directory beside `data/` and renamed into
-place only when every record was found and bound; on any refusal nothing is left behind. The files
+place only when every record was found and bound; on any refusal nothing is left behind, and a
+write that fails part-way (a split file, or the rename) is `mount_write_failed`. The files
 hold each role's conversations in the manifest's row order, as canonical JSON lines, and
 `splits_of` reads them back (it may be called more than once, as FTF-0706 does).
 """
@@ -60,6 +61,7 @@ MOUNT_ERROR_CODES: Final = (
     "heldout_split_refused",
     "mapping_purpose_refused",
     "mount_directory_exists",
+    "mount_write_failed",
     "record_content_changed",
     "record_missing",
     "source_unreadable",
@@ -136,6 +138,10 @@ class TrainingDataMount:
                 ]
                 (scratch / f"{role}.jsonl").write_text("".join(lines), "ascii")
             scratch.rename(data_dir)
+        except OSError:
+            # A partial mount (a split file or the final rename failed) is a typed refusal too.
+            shutil.rmtree(scratch, ignore_errors=True)
+            raise TrainingDataMountError("mount_write_failed") from None
         except BaseException:
             shutil.rmtree(scratch, ignore_errors=True)
             raise

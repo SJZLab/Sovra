@@ -26,6 +26,12 @@ restricted `sovra_app` role, over real rows written by the real stores:
     for a changed record, `source_unreadable` for a whitespace-only change caught by the sha256
     check and for an appended line caught by the size check) and a row whose batch position the
     version does not hold (`record_missing`);
+  - M4 the shared reader itself, live as `sovra_app`: it reads the dataset in its own
+    organization and project, and nothing for another project, in another organization's session,
+    when the caller claims this organization inside another organization's session (the tenant
+    guard) and on a session with no tenant context; raw SQL as `sovra_app` in another
+    organization's session sees neither the dataset nor its upload session (row-level security
+    alone);
   - every refusal is all-or-none (no `data/`, no `data.mounting`) and writes nothing to the
     database (this test's organizations' row counts unchanged).
 
@@ -52,7 +58,7 @@ sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 sys.path.insert(0, str(ROOT / "tests" / "integration"))
 
 import test_ftf_0519_p1_split_manifests as split_proof  # noqa: E402 -- the real-store seeding chain
-from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.exc import DBAPIError  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from test_argilla_review_queue import MemoryStorage, jsonl  # noqa: E402 -- the storage stand-in
@@ -64,11 +70,15 @@ from workers.training.training_data_mount import (  # noqa: E402
     TrainingDataMountError,
 )
 
+from app.auth.tenant_isolation_query_guards import TenantContextError  # noqa: E402
 from app.datasets import dataset_mapping_store as mstore  # noqa: E402
 from app.datasets import dataset_split_manifest_store as sstore  # noqa: E402
 from app.datasets import dataset_upload_store as ustore  # noqa: E402
 from app.datasets.dataset_object_source import DatasetObjectStorage  # noqa: E402
-from app.datasets.dataset_record_reader import read_dataset_records  # noqa: E402
+from app.datasets.dataset_record_reader import (  # noqa: E402
+    DatasetRecordReadError,
+    read_dataset_records,
+)
 
 CID = "FTF-R003-P5a"
 FAILURES: list[str] = []
@@ -728,6 +738,103 @@ def section_content(p: Proof) -> None:
     check("with the original bytes restored the same mount succeeds again", ok)
 
 
+# ----------------------------------------------------------------------------------------
+# M4 the shared reader's own scope (the mount's dataset check is not in the way here)
+# ----------------------------------------------------------------------------------------
+
+
+def _reader_outcome(
+    p: Proof, session: Session, ctx: Any, project_id: uuid.UUID
+) -> tuple[int, str | None]:
+    """(records read, refusal) of `read_dataset_records` on the training dataset."""
+    try:
+        opened = read_dataset_records(
+            session,
+            ctx,
+            project_id=project_id,
+            dataset_id=p.train.id,
+            mapping=MAPPING,
+            storage=p.store,
+        )
+        return len(list(opened.records)), None
+    except DatasetRecordReadError as refused:
+        return 0, refused.code
+    except (DBAPIError, TenantContextError) as refused:
+        return 0, type(refused).__name__
+
+
+def section_reader_scope(p: Proof) -> None:
+    env, w = p.env, p.w
+    expected = len(p.rows[p.train.id])
+    own, error = env.run(w.ctx, lambda s: _reader_outcome(p, s, w.ctx, w.project_id))
+    check(
+        f"control: sovra_app reads the training dataset's {expected} records in its own "
+        f"organization and project: {own!r} {error!r}",
+        own == (expected, None),
+    )
+    other = env.world(f"p5a-reader-{p.tag}")
+    got, error = env.run(w.ctx, lambda s: _reader_outcome(p, s, w.ctx, other.project_id))
+    check(
+        f"the reader given another project of the same organization reads nothing: {got!r} "
+        f"{error!r}",
+        got == (0, "source_unreadable"),
+    )
+    got, error = env.run(env.ctx2, lambda s: _reader_outcome(p, s, env.ctx2, w.project_id))
+    check(
+        f"the reader in another organization's session reads nothing: {got!r} {error!r}",
+        got == (0, "source_unreadable"),
+    )
+    # A caller that claims organization 1's context inside a session bound to organization 2 is
+    # refused by the query guard before any row is asked for.
+    got, error = env.run(env.ctx2, lambda s: _reader_outcome(p, s, w.ctx, w.project_id))
+    check(
+        f"the reader claiming this organization inside another organization's session is "
+        f"refused by the tenant guard: {got!r} {error!r}",
+        got == (0, "TenantContextError"),
+    )
+    # Row-level security itself, with no application filter in the way: raw SQL as sovra_app.
+    upload_session_id = env.scalar(
+        "SELECT upload_session_id FROM datasets WHERE id=:d", d=p.train.id
+    )
+
+    def visible(session: Session) -> tuple[int, int]:
+        return (
+            int(
+                session.execute(
+                    text("SELECT count(*) FROM datasets WHERE id=:d"), {"d": p.train.id}
+                ).scalar()
+                or 0
+            ),
+            int(
+                session.execute(
+                    text("SELECT count(*) FROM dataset_upload_sessions WHERE id=:u"),
+                    {"u": upload_session_id},
+                ).scalar()
+                or 0
+            ),
+        )
+
+    mine, error = env.run(w.ctx, visible)
+    theirs, error2 = env.run(env.ctx2, visible)
+    check(
+        f"the database's policy: sovra_app sees the dataset and its upload session in its own "
+        f"organization's session ({mine!r} {error!r}) and neither row in another "
+        f"organization's ({theirs!r} {error2!r})",
+        mine == (1, 1) and theirs == (0, 0),
+    )
+    # No tenant context at all: a bare sovra_app session (the setting was never made). The
+    # query guard refuses before any row is asked for.
+    with env.factory() as bare:
+        try:
+            got = _reader_outcome(p, bare, w.ctx, w.project_id)
+        finally:
+            bare.rollback()
+    check(
+        f"the reader on a sovra_app session with no tenant context reads nothing: {got!r}",
+        got == (0, "TenantContextError"),
+    )
+
+
 def main() -> None:
     migration_url = split_proof._required_env("SOVRA_DATABASE_URL")
     app_password = split_proof._required_env("SOVRA_APP_DB_PASSWORD")
@@ -751,6 +858,7 @@ def main() -> None:
         section_happy(proof)
         section_law12_scope(proof)
         section_content(proof)
+        section_reader_scope(proof)
     finally:
         shutil.rmtree(proof.tmp, ignore_errors=True)
     if split_proof.FAILURES:

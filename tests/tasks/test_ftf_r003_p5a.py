@@ -67,6 +67,7 @@ GROUPED = ic.mapping_from_object(
         "group_key": {"key": "g"},
     }
 )
+FACTORY: Any = "FACTORY"  # the mount only hands it to the (recorded) tenant-scoped session
 # Typed loosely on purpose: the suites swap module functions for recorders.
 reader: Any = reader_module
 mapping_store: Any = mapping_store_module
@@ -290,10 +291,11 @@ def reader_suite() -> None:
         ("an inconsistent source", DatasetSourceInconsistentError("x")),
         ("an upload session not found", upload_store.UploadSessionNotFoundError()),
     ):
-        check(
-            f"{label}: source_unreadable",
-            code_of(lambda e=error: read(Source(data, error=e))) == "source_unreadable",
-        )
+
+        def unopened(e: BaseException = error) -> object:
+            return read(Source(data, error=e))
+
+        check(f"{label}: source_unreadable", code_of(unopened) == "source_unreadable")
     check(
         "a content type with no importer: source_unreadable",
         code_of(lambda: read(Source(data, content_type="application/x-parquet")))
@@ -451,7 +453,7 @@ def good_rows() -> list[AssignmentRow]:
 
 def mount_of(rows: list[AssignmentRow], project: uuid.UUID = PROJECT) -> Any:
     return tdm.TrainingDataMount(
-        "FACTORY",
+        FACTORY,
         organization_id=ORG,
         project_id=project,
         rows=rows,
@@ -547,7 +549,7 @@ def mount_suite() -> None:
         )  # fmt: skip
         check(
             "every read is in this organization's tenant-scoped session",
-            store.sessions and all(s == ("FACTORY", ORG) for s in store.sessions),
+            bool(store.sessions) and all(s == ("FACTORY", ORG) for s in store.sessions),
         )
 
     def refused(label: str, code: str, edit: Callable[[Store], object], rows: Any = None) -> Store:
@@ -570,11 +572,11 @@ def mount_suite() -> None:
         )
         check(f"a {role} row: refused before any store call", store.calls == [])
     for purpose in ("held_out_evaluation", "candidate_development", "baseline_only", "Training"):
-        store = refused(
-            f"a {purpose} source dataset",
-            "dataset_purpose_refused",
-            lambda s, p=purpose: s.purpose.__setitem__(DS_B, p),
-        )
+
+        def with_purpose(s: Store, p: str = purpose) -> None:
+            s.purpose[DS_B] = p
+
+        store = refused(f"a {purpose} source dataset", "dataset_purpose_refused", with_purpose)
         check(
             f"a {purpose} source: nothing read, its mapping never resolved",
             [c[0] for c in store.calls] == ["get_dataset", "resolve", "get_dataset"],
@@ -640,13 +642,57 @@ def mount_suite() -> None:
             "a symlink at data/: mount_directory_exists",
             code_of(lambda: mount_of(good_rows()).mount(link)) == "mount_directory_exists",
         )
+    # A partial mount: the write fails part-way (the second split file, or the final rename).
+    # It is a typed refusal and nothing is left behind; an interrupt is not swallowed.
+    real_write, real_rename = Path.write_text, Path.rename
+
+    def failing_write(error: BaseException) -> Callable[..., Any]:
+        def write(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if self.name == "validation.jsonl":
+                real_write(self, "partial", "ascii")
+                raise error
+            return real_write(self, *args, **kwargs)
+
+        return write
+
+    def failing_rename(self: Path, target: Any) -> Any:
+        if self.name == "data.mounting":
+            raise OSError(18, "cross-device")
+        return real_rename(self, target)
+
+    for label, attribute, fault, expected in (
+        ("the second split file cannot be written", "write_text",
+         failing_write(OSError(28, "no space")), "mount_write_failed"),
+        ("the rename into place fails", "rename", failing_rename, "mount_write_failed"),
+        ("an interrupt during the write", "write_text",
+         failing_write(KeyboardInterrupt()), "KeyboardInterrupt"),
+    ):  # fmt: skip
+        with patched(Store()):
+            target = data_dir()
+            target.parent.mkdir(parents=True)
+            setattr(Path, attribute, fault)
+
+            def attempt(t: Path = target) -> object:
+                return mount_of(good_rows()).mount(t)
+
+            try:
+                raised = _raised(attempt)
+            finally:
+                Path.write_text, Path.rename = real_write, real_rename  # type: ignore[method-assign]
+            got = getattr(raised, "code", type(raised).__name__)
+            check(f"{label}: {expected} (got {got})", got == expected)
+            check(
+                f"{label}: BLOCKED",
+                expected != "mount_write_failed" or getattr(raised, "state", None) == "blocked",
+            )
+            check(f"{label}: no data/ and no scratch left behind", left_behind(target) == [])
     check(
         "the codes are BLOCKED and declared",
         tdm.TrainingDataMountError("record_missing").state == "blocked"
         and set(tdm.MOUNT_ERROR_CODES)
         >= {"heldout_split_refused", "dataset_purpose_refused", "mapping_purpose_refused",
             "record_missing", "record_content_changed", "source_unreadable",
-            "dataset_not_found", "mount_directory_exists"}
+            "dataset_not_found", "mount_directory_exists", "mount_write_failed"}
         and tdm.TRAINABLE_PURPOSES == frozenset({"training", "validation"}),
     )  # fmt: skip
 
