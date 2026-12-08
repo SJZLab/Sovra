@@ -6,16 +6,20 @@
 A step is one iteration of the runtime loop (Section 25). A case that makes a model request is
 charged one step per model turn: the bridge hook asks the runner before every model request, on
 the thread that makes it, and turn `max_steps + 1` is refused before it is screened or sent. The
-case ends `max_steps_exceeded` (error / refusal -> `model_fail`, Section 69.2), the refused turn
-is not a failed model request (the run is still recorded), and the stored termination counts
-`model_turn` steps -- never mixed with `tool_dispatch` or `reported_tool_call` counts.
+case ends `max_steps_exceeded` (error / refusal -> `model_fail`, Section 69.2) and the refused turn
+is not a failed model request (the run is still recorded). The bound on real tool calls stays for
+a model-driven case (one turn may ask for any number of calls): it has two bounds, both at
+`max_steps`, and whichever it hits first ends it. Its stored termination reports the counter that
+ended it -- `tool_dispatch` and its real calls when the call bound did, `model_turn` and its turns
+in every other case -- never a mix.
 
 * HOOK: `BridgeHook.model_request` asks `on_model_turn` first; a refusal reaches no screen, no
   transport and no failure count.
 * RUNNER: real `run_development_suite` runs (the FTF-0614-P2 harness, the FTF-0615 model answers):
   the limit and its boundary, a refusal the adapter swallows and one it lets out, each case's
-  own budget, tool calls of a model-driven case not charged as steps, a backend whose calls the
-  runner cannot see, a request on a thread that runs no case, the step trace.
+  own budget, the call bound on a model-driven case (failing retries bounded by max steps), the
+  unit stored for each ending, a backend whose calls the runner cannot see (the turn bound only),
+  a request on a thread that runs no case, the step trace.
 * STORE: `record_evaluation_run` accepts what the runner now writes (more retries than turns; a
   turn count where no call is seen) and still refuses a turn row with no count.
 
@@ -182,21 +186,51 @@ def _variant(**attrs: Any) -> type:
 
 class TurnThenRetries(support.ModelTurnAdapter):
     """One model turn and the reference call per case; c-01 then makes the same failing read
-    four times (a tool retried within one turn)."""
+    `reads` times (a tool retried within one turn), as FTF-0615's RetriesFailingTool does."""
+
+    reads = 10
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.refusals: list[str | None] = []
 
     def invoke(self, request: Any) -> Any:
         r = super().invoke(request)
         if request.case_id == "c-01":
-            for _ in range(4):
-                p2.refusal(
-                    lambda: self.tool_environment.dispatch(
-                        "get_record",
-                        tenant_id="tenant-a",
-                        subject_id="subject-a1",
-                        arguments={"record_id": "missing-record"},
+            for _ in range(self.reads):
+                self.refusals.append(
+                    p2.refusal(
+                        lambda: self.tool_environment.dispatch(
+                            "get_record",
+                            tenant_id="tenant-a",
+                            subject_id="subject-a1",
+                            arguments={"record_id": "missing-record"},
+                        )
                     )
                 )
         return r
+
+
+class TurnsThenCalls(support.ModelTurnAdapter):
+    """c-01 asks for three model turns, then makes three different reads: with max_steps 2 it
+    hits the turn bound first and the call bound afterwards."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.seen: list[str | None] = []
+
+    def invoke(self, request: Any) -> Any:
+        if request.case_id != "c-01":
+            return super().invoke(request)
+        for _ in range(3):
+            try:
+                self.hook.model_request({"messages": [{"role": "user", "content": "turn"}]})
+                self.seen.append(None)
+            except Exception as exc:  # noqa: BLE001 -- the code is the evidence
+                self.seen.append(getattr(exc, "code", type(exc).__name__))
+        for n in range(3):
+            self.seen.append(p2.refusal(lambda n=n: t15._search(self.tool_environment, f"q{n}")))
+        return support.IsolatedToolBackendAdapter.invoke(self, request)
 
 
 class UnseenAsks(t15.Unobserved):
@@ -316,43 +350,124 @@ def part_runner() -> None:
         and len(sent) == 6,
     )
 
-    # a model-driven case's tool calls are not steps: three turns, seven real calls, max_steps 3
+    # the bound on real calls stays for a model-driven case: three turns, seven calls asked for
+    polls = {
+        "fixed": t15._CALL_ANSWER,
+        "allowed_tools": frozenset({"search_records", "create_note"}),
+    }
     result, h, adapter, sent = t15._assistant_run(
-        False,
-        t15.PollsAroundWrites,
-        fixed=t15._CALL_ANSWER,
-        max_steps=3,
-        allowed_tools=frozenset({"search_records", "create_note"}),
+        False, t15.PollsAroundWrites, max_steps=7, **polls
     )
     got = _terms(h)
-    calls = (
-        [c for c in (h.trace("c-01").get("observed_tool_calls") or []) if "refused" not in c]
-        if h.sink
-        else []
-    )
     check(
         "RUNNER",
-        f"a model-driven case is charged per turn, not per tool call: 3 turns, {len(calls)} real calls, none refused ({adapter.refusals}, {got.get('c-01')})",
+        f"a model-driven case inside both bounds (3 turns, 7 real calls, max_steps 7) completes and stores its turns ({adapter.refusals}, {got.get('c-01')})",
         adapter.refusals == [None] * 9
-        and len(calls) == 7
         and h.categories().get("c-01") == "pass"
         and got.get("c-01") == Term("completed", "active", 3, "model_turn", 0),
     )
-    # retries are real tool calls: within one turn they may outnumber the turns
     result, h, adapter, sent = t15._assistant_run(
-        True,
-        TurnThenRetries,
-        max_steps=2,
-        allowed_tools=frozenset({"search_records", "get_record"}),
+        False, t15.PollsAroundWrites, max_steps=3, **polls
+    )
+    got = _terms(h)
+    calls = (h.trace("c-01").get("observed_tool_calls") or []) if h.sink else []
+    check(
+        "RUNNER",
+        f"real call max_steps + 1 of a model-driven case is refused though its turns are within the limit ({adapter.refusals}, {h.categories().get('c-01')}, {dict(result.case_outcomes).get('c-01')})",
+        adapter.refusals
+        == [None, None, None, None, None, "max_steps", None, "max_steps", "max_steps"]
+        and len([c for c in calls if "refused" not in c]) == 3
+        and h.categories().get("c-01") == "model_fail"
+        and dict(result.case_outcomes).get("c-01") == "max_steps_exceeded"
+        and result.status == "recorded",
+    )
+    check(
+        "RUNNER",
+        f"... and the row reports the counter that ended it: 3 real calls, in tool_dispatch ({got.get('c-01')})",
+        got.get("c-01") == Term("max_steps_exceeded", "active", 3, "tool_dispatch", 0),
+    )
+    turns = h.trace("c-01").get("model_turns") if h.sink else None
+    check(
+        "RUNNER",
+        f"... while its trace still counts its three turns, none refused ({turns})",
+        turns == {"status": "counted", "charged": 3, "refused_at_step_limit": 0},
+    )
+
+    # FTF-0615's "failing retries bounded by max steps", on a model-driven case: same numbers
+    retrying = {"allowed_tools": frozenset({"search_records", "get_record"})}
+    result, h, adapter, sent = t15._assistant_run(True, TurnThenRetries, max_steps=5, **retrying)
+    got = _terms(h)
+    check(
+        "RUNNER",
+        f"a model-driven case's failing tool retried until the step limit: 5 real calls, 3 of them retries, then refused ({adapter.refusals}, {got.get('c-01')})",
+        adapter.refusals == ["ReferenceAgentSpecificationError"] * 4 + ["max_steps"] * 6
+        and h.categories().get("c-01") == "model_fail"
+        and got.get("c-01") == Term("max_steps_exceeded", "active", 5, "tool_dispatch", 3)
+        and got.get("c-02") == Term("completed", "active", 1, "model_turn", 0),
+    )
+    # ... and inside the bound, retries are real calls: they may outnumber the turns
+    result, h, adapter, sent = t15._assistant_run(
+        True, type("FewRetries", (TurnThenRetries,), {"reads": 4}), max_steps=5, **retrying
     )
     got = _terms(h)
     check(
         "RUNNER",
-        f"one turn, a failing read made four times: 1 model_turn step, 3 retries ({h.categories()}, {got.get('c-01')})",
+        f"one turn, a failing read made four times inside the bound: 1 model_turn step, 3 retries ({h.categories()}, {got.get('c-01')})",
         got.get("c-01") == Term("completed", "active", 1, "model_turn", 3)
-        and got.get("c-02") == Term("completed", "active", 1, "model_turn", 0)
         and h.categories().get("c-01") == "pass"
         and result.status == "recorded",
+    )
+
+    # both bounds hit in one case: the row reports the one hit first
+    result, h, adapter, sent = t15._assistant_run(True, TurnsThenCalls, max_steps=2)
+    got = _terms(h)
+    check(
+        "RUNNER",
+        f"the turn bound hit first, the call bound afterwards: the row reports its turns ({adapter.seen}, {got.get('c-01')})",
+        adapter.seen == [None, None, LIMIT, None, None, "max_steps"]
+        and got.get("c-01") == Term("max_steps_exceeded", "active", 2, "model_turn", 0),
+    )
+    result, h, adapter, sent = t15._assistant_run(
+        False, t15.PollsAroundWrites, max_steps=2, **polls
+    )
+    got = _terms(h)
+    turns = h.trace("c-01").get("model_turns") if h.sink else None
+    check(
+        "RUNNER",
+        f"the call bound hit first, the turn bound afterwards: the row reports its real calls ({adapter.refusals}, {turns}, {got.get('c-01')})",
+        adapter.refusals
+        == [None, None, None, None, "max_steps", "max_steps", LIMIT, "max_steps", "max_steps"]
+        and turns == {"status": "counted", "charged": 2, "refused_at_step_limit": 1}
+        and got.get("c-01") == Term("max_steps_exceeded", "active", 2, "tool_dispatch", 0),
+    )
+
+    # the call bound hit, but the case ended for another reason (a call outside the policy wins):
+    # the row reports its turns -- only a case the call bound ENDED reports its real calls
+    class _BoundThenPolicy(support.IsolatedToolBackendAdapter):
+        runtime: Any = None
+        seen: list[Any] = []
+
+        def invoke(self, request: Any) -> Any:
+            env = self.tool_environment
+            type(self).seen = [self.runtime.charge_model_turn()]
+            for n in range(3):
+                type(self).seen.append(p2.refusal(lambda n=n: t15._search(env, f"q{n}")))
+            type(self).seen.append(p2.refusal(p2._note(env, "outside-the-policy")))
+            raise RuntimeError("the adapter gives up")
+
+    inner = _BoundThenPolicy(
+        tool_environment=jr.build_isolated_tool_backend_adapter().tool_environment
+    )
+    limited = jr.LimitedRuntimeAdapter(inner, p2.limits(max_steps=2))
+    inner.runtime = limited
+    with limited.observing():
+        limited.invoke(p2._req("c-01"))
+    check(
+        "RUNNER",
+        f"the call bound hit, the case ended by the tool policy: the row reports its one turn ({_BoundThenPolicy.seen}, {limited.case_termination('c-01')})",
+        _BoundThenPolicy.seen == [True, None, None, "max_steps", "tool_policy"]
+        and limited.case_termination("c-01")
+        == Term("tool_policy_violation", "active", 1, "model_turn", 0),
     )
 
     # a case that makes no model request is still charged per call, and no turn is invented
@@ -373,7 +488,7 @@ def part_runner() -> None:
     got = _terms(h)
     check(
         "RUNNER",
-        f"calls unobserved, two turns, three reported tool calls: charged per turn, retries unknown ({h.categories()}, {got})",
+        f"calls unobserved, two turns, three reported tool calls: only the turn bound exists there, retries unknown ({h.categories()}, {got})",
         got.get("c-01") == Term("completed", "calls_unobserved", 2, "model_turn", None)
         and got.get("c-02") == Term("completed", "calls_unobserved", 2, "model_turn", None)
         and h.categories().get("c-01") == "pass",
