@@ -1234,6 +1234,18 @@ def test_commit_record(tmp: Path) -> None:
         and zeq.BUILD_COMMIT_FILE == "BUILD_COMMIT"
         and not (ROOT / "BUILD_COMMIT").exists(),
     )
+    # The argument is passed on the build command only. The compose file declares none, so no
+    # silent default can appear there: an image built without it holds the refused placeholder.
+    compose_text = (ROOT / "infra" / "internal" / "compose.yaml").read_text(encoding="utf-8")
+    runbook = (ROOT / "infra" / "internal" / "README.md").read_text(encoding="utf-8")
+    check(
+        cid,
+        "the compose file declares no build-commit argument; the runbook gives the build command",
+        "SOVRA_BUILD_COMMIT" not in compose_text
+        and "BUILD_COMMIT" not in compose_text
+        and 'docker compose build --build-arg SOVRA_BUILD_COMMIT="$(git rev-parse HEAD)"' in runbook
+        and "it is not a signature" in runbook,
+    )
     for path in (PLACEMENT, PRODUCTION):
         text = path.read_text(encoding="utf-8")
         check(
@@ -1573,6 +1585,14 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         r"        raise ZeroEgressReportError\(\"cannot read the git commit being qualified\"\)"
         r" from exc\n",
         '        return "0" * 40\n',
+    ),
+    (
+        ROOT / "infra" / "internal" / "compose.yaml",
+        "a default build commit declared in the compose file",
+        r"build: &factory-build \{context: \.\./\.\., "
+        r"dockerfile: infra/internal/factory/Dockerfile\}",
+        "build: &factory-build {context: ../.., dockerfile: infra/internal/factory/Dockerfile, "
+        "args: {SOVRA_BUILD_COMMIT: unrecorded}}",
     ),
     (
         ROOT / "infra" / "internal" / "factory" / "Dockerfile",
