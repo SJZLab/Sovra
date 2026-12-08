@@ -10009,16 +10009,28 @@ FTF-0709:
   proving_symbol: judge_qlora_eligibility
   proving_test: tests/tasks/test_ftf_0709_p1.py
 FTF-0710:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Preflight train step
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705, FTF-0708,
-    FTF-0709
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 20144a0459e249bb180fb7c44b75b0ce2e733f55
+  implementation_state: IMPLEMENTED
+  notes: >-
+    CERTIFIED (L2) 2026-12-08, whole task, certifier session_01TEaAUyQHo9Tw6XNHxkAU36 on tree
+    20144a04 (slice FTF-0710-P1, PR #1327, on top of the FTF-R003-P3 preflight). Before any training
+    child, the real pinned Axolotl child runs one forward and backward pass on the job's own batch;
+    the gradient of the adapter must be finite and non-zero with the base frozen, and the peak
+    memory it measured after the backward pass (CUDA peak per device, resident set on CPU) is judged
+    against the leased device's qualified headroom from its stored profile. A job that does not fit
+    is refused `preflight_memory_exceeded`, a missing or malformed figure is `preflight_failed`;
+    either way no trainer starts, there is no receipt and nothing is published. Proven on a real CPU
+    run through `training-job run` and on a simulated GPU count; counted under the owner's
+    instruction of 2026-12-02, with two real-GPU rows owed in docs/certifications/gpu-owed.md (the
+    measured CUDA peak within headroom; an oversized job refused). Follow-ups FTF-0710-F1 to F4.
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705,
+    FTF-0708, FTF-0709
+  proof_state: L2-CERTIFIED
+  proving_symbol: check_preflight_memory
+  proving_test: tests/tasks/test_ftf_0710_p1.py
 FTF-0711:
   certification_state: NONE
   criticality: MUST
