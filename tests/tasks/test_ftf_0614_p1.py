@@ -254,6 +254,7 @@ def part_m_sql() -> None:
         [
             "uv",
             "run",
+            "--no-sync",
             "alembic",
             "upgrade",
             "--sql",
@@ -297,7 +298,7 @@ def part_m_sql() -> None:
         f"version_num='{REVISION}'" in sql,
     )
     heads = subprocess.run(
-        ["uv", "run", "alembic", "heads"],
+        ["uv", "run", "--no-sync", "alembic", "heads"],
         cwd=ROOT / "apps" / "api",
         capture_output=True,
         text=True,
@@ -309,7 +310,7 @@ def part_m_sql() -> None:
     # head, and this revision on the way to it (2026-12-02: a literal head pin turned main red
     # when 0050 landed).
     history = subprocess.run(
-        ["uv", "run", "alembic", "history", "-r", f"{DOWN_REVISION}:heads"],
+        ["uv", "run", "--no-sync", "alembic", "history", "-r", f"{DOWN_REVISION}:heads"],
         cwd=ROOT / "apps" / "api",
         capture_output=True,
         text=True,
