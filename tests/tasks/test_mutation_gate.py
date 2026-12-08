@@ -30,7 +30,7 @@ under product_truth_check.SOURCE_ROOTS) plus two test scripts, and shows:
   mutants both leave green, every mutant ran exactly the
   commands the documented order gives, a timed-out command and another
   function's or another module's killer are never moved to the front,
-  `--fixed-order` never reorders, and eight broken copies of the gate are
+  `--fixed-order` never reorders, and ten broken copies of the gate are
   rejected. The survivors are checked against an oracle built outside the
   gate's loop: every generated mutant applied here, every command run on it.
 
@@ -786,7 +786,16 @@ def direct_survivors(repo: Path, commands: list[str]) -> dict[str, set[tuple]]:
     check(CID, "oracle: the fixture's mutants fit under the gate's cap", 0 < len(generated) <= 200)
     green: dict[str, set[tuple]] = {cmd: set() for cmd in commands}
     with tempfile.TemporaryDirectory(prefix="mutation-gate-oracle-") as pyc:
-        env = dict(os.environ, PYTHONPYCACHEPREFIX=pyc, PYTHONDONTWRITEBYTECODE="1")
+        # The gate's own marker for a run against a mutant, so a proof that stops early under it
+        # is judged here as it is there.
+        env = dict(
+            os.environ,
+            PYTHONPYCACHEPREFIX=pyc,
+            PYTHONDONTWRITEBYTECODE="1",
+            **{mg.MUTANT_ENV: "1"},
+        )
+        keys = [(m.file, m.function, m.operator, m.line, m.summary) for m in generated]
+        check(CID, "oracle: every mutant has its own key", len(set(keys)) == len(keys))
         try:
             for m in generated:
                 path.write_bytes(m.apply(original))
@@ -801,23 +810,50 @@ def direct_survivors(repo: Path, commands: list[str]) -> dict[str, set[tuple]]:
     return green
 
 
-def order_scenario_ok(repo: Path, gate: Path, oracle: set[tuple]) -> tuple[bool, str]:
-    """What a correct gate must do with two partial tests: exactly the mutants both leave green
-    when each is run on every mutant outside the gate (`oracle`), and the documented commands."""
-    code, _, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", MEDIUM, gate=gate)
+def moved_killer_left_green(mutants: list[dict], selection: list[str]) -> tuple[int, int]:
+    """How many mutants met a remembered killer that was really moved to the front and passed:
+    (those another command then killed, those that survived). Both must happen for the path
+    'the moved killer passes, the other commands still judge' to have been run at all."""
+    memory: dict[tuple[str, str], str] = {}
+    killed_by_other = survived = 0
+    for m in mutants:
+        fn = (m["file"], m["function"])
+        killer = memory.get(fn)
+        if killer is not None and killer != selection[0] and m["killed_by"] != killer:
+            if m["status"] == "SURVIVED":
+                survived += 1
+            elif m["status"] == "KILLED":
+                killed_by_other += 1
+        if m["status"] == "KILLED":
+            memory[fn] = m["killed_by"]
+    return killed_by_other, survived
+
+
+def order_scenario_ok(
+    repo: Path, gate: Path, oracle: set[tuple], also: str = "", moved: bool = False
+) -> tuple[bool, str]:
+    """What a correct gate must do with the weak test and one unchanged partial proof: exactly
+    the mutants both leave green when each is run on every mutant outside the gate (`oracle`),
+    and the documented commands. With `moved`, the run must also contain mutants on which a
+    killer that was moved to the front passed, some killed afterwards and some surviving."""
+    also = also or MEDIUM
+    code, _, data = run_gate(repo, *FILES, "--test", WEAK, "--also-test", also, gate=gate)
     mutants = data.get("mutants", [])
     killers = {m["killed_by"] for m in mutants if m["status"] == "KILLED"}
+    after, survived = moved_killer_left_green(mutants, [WEAK, also])
     ok = (
         code == 1
         and bool(oracle)
         and _survivor_keys(data) == oracle
-        and killers == {WEAK, MEDIUM}
-        and replay_ok(mutants, [WEAK, MEDIUM])
+        and killers == {WEAK, also}
+        and replay_ok(mutants, [WEAK, also])
+        and (not moved or (after > 0 and survived > 0))
         and guard_bytes(repo) == GUARD.encode()
     )
     return ok, (
         f"exit {code}, {len(_survivor_keys(data))} survivor(s) against {len(oracle)}, "
-        f"commands {sum(m.get('commands_run', 0) for m in mutants)}"
+        f"commands {sum(m.get('commands_run', 0) for m in mutants)}, a moved killer passed on "
+        f"{after} killed and {survived} surviving"
     )
 
 
@@ -879,6 +915,14 @@ def _load_gate(path: Path, name: str) -> object:
     return module
 
 
+PARTIAL = f"{PY} tests/test_partial.py"
+# Pins one guard of check_access and nothing else.
+PARTIAL_TEST = (
+    TEST_PRELUDE
+    + """
+assert raises(check_access, "", "r", {"r"}, True)
+"""
+)
 TWO = f"{PY} tests/test_two.py"
 STRONG_TWO = f"{PY} tests/test_strong_two.py"
 GUARD2 = """class Bad(Exception):
@@ -952,8 +996,11 @@ def test_the_last_killer_runs_first_and_no_verdict_changes(repo: Path, base: Pat
     try:
         # The oracle: each command run on every mutant outside the gate. A mutant survives two
         # independent tests exactly when each of them leaves it green.
-        green = direct_survivors(repo, [WEAK, MEDIUM, STRONG])
+        partial = repo / "tests" / "test_partial.py"
+        partial.write_text(PARTIAL_TEST, encoding="utf-8")
+        green = direct_survivors(repo, [WEAK, MEDIUM, STRONG, PARTIAL])
         oracle = green[WEAK] & green[MEDIUM]
+        partial_oracle = green[WEAK] & green[PARTIAL]
         check(
             CID,
             f"oracle: each partial test leaves mutants green that the other kills, and the "
@@ -974,6 +1021,48 @@ def test_the_last_killer_runs_first_and_no_verdict_changes(repo: Path, base: Pat
             f"order: the survivors are exactly those of each test alone, and each mutant ran "
             f"the documented commands ({detail})",
             ok,
+        )
+        # The partial proof kills only what the empty-name guard protects. After its first kill
+        # in check_access it runs first there and PASSES on most later mutants: the weak test
+        # must still judge each of them, killing some and leaving the others as survivors.
+        ok, detail = order_scenario_ok(repo, GATE, partial_oracle, also=PARTIAL, moved=True)
+        check(
+            CID,
+            f"order: where a moved killer passes, the other command still judges the mutant and "
+            f"the survivors are those found outside the gate ({detail})",
+            ok,
+        )
+        # A gate that reports a survivor as KILLED by its function's moved killer.
+        moved_kill = _broken_gate(
+            base / "order9",
+            "            finally:\n                restore(path, original)\n",
+            '                if m.status == "SURVIVED" and killer not in '
+            "(None, per_file[m.file][0]):\n"
+            '                    m.status, m.killed_by, m.commands_run = "KILLED", killer, 1\n'
+            "            finally:\n                restore(path, original)\n",
+        )
+        ok, detail = order_scenario_ok(repo, moved_kill, partial_oracle, also=PARTIAL, moved=True)
+        check(
+            CID,
+            f"fault injection: a gate that credits a surviving mutant to the moved killer is "
+            f"rejected ({detail})",
+            not ok,
+        )
+        # A gate that stops judging a mutant once its moved killer has passed.
+        moved_stop = _broken_gate(
+            base / "order10",
+            '                    if verdict != "PASS":\n',
+            '                    if verdict == "PASS" and cmd == killer != per_file[m.file][0]:\n'
+            "                        m.commands_run = len(per_file[m.file])\n"
+            "                        break\n"
+            '                    if verdict != "PASS":\n',
+        )
+        ok, detail = order_scenario_ok(repo, moved_stop, partial_oracle, also=PARTIAL, moved=True)
+        check(
+            CID,
+            f"fault injection: a gate that lets a passing moved killer end the mutant's run is "
+            f"rejected ({detail})",
+            not ok,
         )
         ok, detail = timeout_scenario_ok(repo, GATE)
         check(CID, f"order: a command that timed out is not moved to the front ({detail})", ok)
@@ -1121,6 +1210,7 @@ def test_the_last_killer_runs_first_and_no_verdict_changes(repo: Path, base: Pat
         )
     finally:
         medium.unlink()
+        (repo / "tests" / "test_partial.py").unlink(missing_ok=True)
         _git(repo, "checkout", "--", "apps/api/guard.py")
     check(CID, "order: the fixture is as it was", guard_bytes(repo) == GUARD.encode())
 
