@@ -49,6 +49,8 @@ export TEMPORAL_TLS_CLIENT1_CA_CERT=$T/client-ca.crt TEMPORAL_TLS_CLIENT2_CA_CER
 export USE_INTERNAL_FRONTEND=true SERVICES=frontend:internal-frontend:history:matching:worker
 export TEMPORAL_AUTH_AUTHORIZER=default TEMPORAL_AUTH_CLAIM_MAPPER=default
 export TEMPORAL_JWT_KEY_SOURCE1="$SOVRA_TEMPORAL_JWKS_URL" TEMPORAL_JWT_PERMISSIONS_CLAIM=permissions
+# The issuer's keys are refetched every minute; the keys already fetched stay in use meanwhile.
+export TEMPORAL_JWT_KEY_REFRESH=1m
 export TEMPORAL_TLS_INTERNODE_SERVER_NAME=temporal TEMPORAL_TLS_FRONTEND_SERVER_NAME=temporal
 export TEMPORAL_CLI_TLS_CA=$T/ca.crt TEMPORAL_CLI_TLS_CERT=$T/tls.crt TEMPORAL_CLI_TLS_KEY=$T/tls.key
 export TEMPORAL_CLI_TLS_SERVER_NAME=temporal

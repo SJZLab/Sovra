@@ -3197,7 +3197,7 @@ def resolve_in_api(ref: str, expect: str = "", token: str = "") -> str:
     )
 
 
-def openbao_live() -> str | None:
+def openbao_live() -> tuple[str | None, str | None]:
     """L12: OpenBao starts uninitialised and stays NotReady; secret-needing calls are refused with
     their typed state; the operator's init and unseal (inside the pod) and a scoped policy token
     make them work; a restart reseals it and they are refused again until it is unsealed. The
@@ -3228,7 +3228,7 @@ def openbao_live() -> str | None:
         live_check(
             "L12", "the operator initialises OpenBao from inside its pod", False, init.stderr[-500:]
         )
-        return None
+        return None, None
     unseal(unseal_key)
     kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
     secret_value = secrets.token_hex(16)
@@ -3319,7 +3319,7 @@ except urllib.error.HTTPError as e:
         "openbao=blocked:TimeoutError" in outside,
         outside,
     )
-    return root
+    return root, unseal_key
 
 
 # Temporal roles for L15: (role, permissions claim, token ttl).
@@ -3329,10 +3329,39 @@ TEMPORAL_ROLES = (
     ("other-write", "other:write", "10m"),
     ("system-admin", "temporal-system:admin", "10m"),
     ("expired", "sovra:write", "5s"),
+    ("no-perms", "", "10m"),
 )
 
 
-def temporal_auth_live(root: str | None) -> None:
+def forged_token() -> str:
+    """A JWT in OpenBao's shape (RS256, a `permissions` claim for sovra:write, unexpired) signed by
+    a key OpenBao never issued: Temporal must refuse it."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    def b64(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = int(time.time())
+    head = b64(json.dumps({"alg": "RS256", "kid": secrets.token_hex(8)}).encode())
+    body = b64(
+        json.dumps(
+            {
+                "iss": "https://openbao:8200/v1/identity/oidc",
+                "sub": "forged",
+                "aud": "forged",
+                "iat": now,
+                "exp": now + 600,
+                "permissions": ["sovra:write"],
+            }
+        ).encode()
+    )
+    sig = key.sign(f"{head}.{body}".encode(), padding.PKCS1v15(), hashes.SHA256())
+    return f"{head}.{body}.{b64(sig)}"
+
+
+def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     """L15 (FTF-R008-P2b, Control-plane ruling D2(a)): the operator's README steps in OpenBao (an
     OIDC key, one role per caller and role, an entity that reads tokens), then Temporal's frontend,
     reached with the API's client certificate, refuses a call with no token, an expired token, a
@@ -3355,7 +3384,8 @@ def temporal_auth_live(root: str | None) -> None:
                 f"identity/oidc/role/temporal-{name}",
                 "key=temporal",
                 f"ttl={ttl}",
-                "template=" + json.dumps({"permissions": [perm]}),
+                "template="
+                + json.dumps({"permissions": [perm]} if perm else {"group": "no-permissions"}),
                 token=root,
             )
             for name, perm, ttl in TEMPORAL_ROLES
@@ -3399,6 +3429,7 @@ def temporal_auth_live(root: str | None) -> None:
         not failed and all(t.count(".") == 2 for t in tokens.values()),
         failed,
     )
+    tokens["forged"] = forged_token()
     manifest = {
         "apiVersion": "v1",
         "kind": "Secret",
@@ -3422,16 +3453,28 @@ def temporal_auth_live(root: str | None) -> None:
         'echo "other=$(t other-write operator namespace describe sovra | tail -n 1)"; '
         'echo "read_describe=$(t sovra-read operator namespace describe sovra | grep -c NamespaceInfo.Name)"; '
         'echo "read_start=$(t sovra-read workflow start --namespace sovra --type proof --task-queue proof --workflow-id proof-read | tail -n 1)"; '
-        'echo "write_start=$(t sovra-write workflow start --namespace sovra --type proof --task-queue proof --workflow-id proof-write | grep -c "Running execution")"'
+        'echo "write_start=$(t sovra-write workflow start --namespace sovra --type proof --task-queue proof --workflow-id proof-write | grep -c "Running execution")"; '
+        'echo "forged=$(t forged operator namespace describe sovra | tail -n 1)"; '
+        'echo "noperms=$(t no-perms operator namespace describe sovra | tail -n 1)"; '
+        # A valid write token with no client certificate, and with Temporal's own (server-CA)
+        # certificate as the client's: both refused at the TLS layer.
+        'N="--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.crt"; '
+        'u() { printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/sovra-write)" > /tmp/e;'
+        ' temporal operator namespace describe sovra $N "$@" --env-file /tmp/e 2>&1 | tail -n 1; rm -f /tmp/e; }; '
+        'echo "nocert=$(u)"; '
+        'echo "servercert=$(u --tls-cert-path /s/tls.crt --tls-key-path /s/tls.key)"'
     )
     values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
     out = secret_probe_as_api(
         "temporal-auth-probe",
         values["images"]["temporalAdminTools"],
         ["sh", "-c", script],
-        {f"{RELEASE}-temporal-tls-factory-api": "/f", "temporal-proof-tokens": "/t"},
+        {
+            f"{RELEASE}-temporal-tls-factory-api": "/f",
+            f"{RELEASE}-temporal-tls-server": "/s",
+            "temporal-proof-tokens": "/t",
+        },
     )
-    kube("delete", "secret", "temporal-proof-tokens", "--ignore-not-found")
     lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
     live_check(
         "L15",
@@ -3453,6 +3496,118 @@ def temporal_auth_live(root: str | None) -> None:
         and lines.get("write_start") == "1",
         out,
     )
+    live_check(
+        "L15",
+        "Temporal refuses a token signed by a key OpenBao did not issue, and OpenBao's token with no `permissions` claim",
+        all("unauthorized" in lines.get(k, "").lower() for k in ("forged", "noperms")),
+        out,
+    )
+    live_check(
+        "L15",
+        "mutual TLS stays required: a valid write token without the API's client certificate, or with Temporal's own server-CA certificate, is refused",
+        all("failed reaching server" in lines.get(k, "") for k in ("nocert", "servercert")),
+        out,
+    )
+    # The internal frontend (7236) is for Temporal's own services: no other pod reaches it.
+    inner = exec_py(
+        "factory-api",
+        "import socket\ntry:\n    socket.create_connection(('temporal', 7236), timeout=5).close()\n    print('internal=reached')\nexcept OSError as e:\n    print('internal=blocked:' + type(e).__name__)",
+    )
+    live_check(
+        "L15",
+        "Temporal's internal frontend is not reachable from another pod (policy timeout from the API)",
+        "internal=blocked:TimeoutError" in inner,
+        inner,
+    )
+    restarts = kube(
+        "get",
+        "pods",
+        "-l",
+        f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=temporal",
+        "-o",
+        "jsonpath={.items[0].status.containerStatuses[0].restartCount}",
+    ).stdout.strip()
+    log = kube("logs", "deploy/temporal", "--tail=-1", timeout=120).stdout
+    worker_errors = [
+        ln for ln in log.splitlines() if '"service":"worker"' in ln and '"level":"error"' in ln
+    ]
+    live_check(
+        "L15",
+        "with the authorizer on, Temporal's system worker runs with no restart and no error in its log",
+        restarts == "0" and not worker_errors,
+        {"restarts": restarts, "worker_errors": worker_errors[:3]},
+    )
+    # Sealing OpenBao does not revoke keys Temporal has already fetched (README, "Limits"):
+    # sealed, a write token issued before is still accepted; then the operator unseals again.
+    bao("operator", "seal", token=root)
+    sealed = secret_probe_as_api(
+        "temporal-sealed-probe",
+        values["images"]["temporalAdminTools"],
+        [
+            "sh",
+            "-c",
+            'printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/sovra-write)" > /tmp/e; '
+            'echo "sealed_describe=$(temporal operator namespace describe sovra --address temporal:7233'
+            " --tls-server-name temporal --tls-ca-path /f/ca.crt --tls-cert-path /f/tls.crt"
+            ' --tls-key-path /f/tls.key --env-file /tmp/e 2>&1 | grep -c NamespaceInfo.Name)"',
+        ],
+        {f"{RELEASE}-temporal-tls-factory-api": "/f", "temporal-proof-tokens": "/t"},
+    )
+    health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
+    if unseal_key:
+        unseal(unseal_key)
+    kube("delete", "secret", "temporal-proof-tokens", "--ignore-not-found")
+    live_check(
+        "L15",
+        "with OpenBao sealed (sys/health 503), a token issued before is still accepted: Temporal keeps the keys it fetched",
+        "health=503" in health and "sealed_describe=1" in sealed,
+        health + sealed,
+    )
+
+
+def opensearch_fail_closed() -> None:
+    """L16 (FTF-R008-P2b): until the security-admin container has applied the configuration, the
+    node refuses every request, the admin's included. A copy of the OpenSearch pod without that
+    container (never Ready, its volume an empty directory) answers 503 to both users."""
+    obj = json.loads(kube("get", "statefulset", "opensearch", "-o", "json").stdout or "{}")
+    tmpl = obj["spec"]["template"]
+    spec = tmpl["spec"]
+    node = next(c for c in spec["containers"] if c["name"] == "opensearch")
+    node["readinessProbe"] = {"exec": {"command": ["false"]}, "periodSeconds": 60}
+    spec["containers"] = [node]
+    spec["volumes"] = [v for v in spec["volumes"] if v["name"] != "opensearch-admin"]
+    spec["volumes"].append({"name": "data", "emptyDir": {}})
+    pod = "opensearch-unapplied"
+    labels = {**tmpl["metadata"]["labels"], "sovra.dev/probe": "unapplied"}
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod, "labels": labels},
+        "spec": spec,
+    }
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=true", timeout=120)
+    kube("apply", "-f", "-", inp=json.dumps(manifest))
+    probe = (
+        "for u in argilla admin; do f=/run/secrets/sovra_opensearch_$u; "
+        'c=$(printf \'user = "%s:%s"\\n\' "$u" "$(cat $f)" | curl -s -o /dev/null -w "%{http_code}" -K - '
+        "--cacert /usr/share/opensearch/config/sovra-ca/ca.crt https://opensearch:9200/_cluster/health); "
+        'echo "$u=$c"; done'
+    )
+    out = ""
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        res = kube("exec", pod, "-c", "opensearch", "--", "sh", "-c", probe)
+        out = res.stdout + res.stderr
+        if "argilla=503" in out or "argilla=200" in out or "argilla=401" in out:
+            break
+        time.sleep(5)
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=false")
+    live_check(
+        "L16",
+        "before the security-admin container has applied the configuration the node refuses every request (503), the admin's included",
+        "argilla=503" in out and "admin=503" in out,
+        out[-400:],
+    )
 
 
 def opensearch_rotation(tag: str, extra: list[str], creds: dict[str, dict[str, str]]) -> None:
@@ -3463,6 +3618,9 @@ def opensearch_rotation(tag: str, extra: list[str], creds: dict[str, dict[str, s
     old = creds["sovra-opensearch"]["argilla_password"]
     new = "Aa1-" + secrets.token_hex(16)
     creds["sovra-opensearch"]["argilla_password"] = new
+    old_admin = creds["sovra-opensearch"]["admin_password"]
+    new_admin = "Aa1-" + secrets.token_hex(16)
+    creds["sovra-opensearch"]["admin_password"] = new_admin
     manifest = {
         "apiVersion": "v1",
         "kind": "Secret",
@@ -3479,8 +3637,8 @@ def opensearch_rotation(tag: str, extra: list[str], creds: dict[str, dict[str, s
         f"""
 import base64, ssl, urllib.error, urllib.request
 ca = ssl.create_default_context(cafile="/etc/sovra/placement-ca/ca.crt")
-for label, pw in (("old", {old!r}), ("new", {new!r})):
-    req = urllib.request.Request("https://opensearch:9200/_cluster/health", headers={{"Authorization": "Basic " + base64.b64encode(("argilla:" + pw).encode()).decode()}})
+for label, user, pw in (("old", "argilla", {old!r}), ("new", "argilla", {new!r}), ("old_admin", "admin", {old_admin!r}), ("new_admin", "admin", {new_admin!r})):
+    req = urllib.request.Request("https://opensearch:9200/_cluster/health", headers={{"Authorization": "Basic " + base64.b64encode((user + ":" + pw).encode()).decode()}})
     try:
         urllib.request.urlopen(req, timeout=10, context=ca); print(label + "=200")
     except urllib.error.HTTPError as e:
@@ -3505,8 +3663,11 @@ except Exception as e:
     lines = dict(ln.split("=", 1) for ln in (out + "\n" + status).splitlines() if "=" in ln)
     live_check(
         "L16",
-        "after rotating the argilla OpenSearch password: the old one is refused (401), the new one answered",
-        lines.get("old") == "401" and lines.get("new") == "200",
+        "after rotating the argilla and admin OpenSearch passwords: each old one is refused (401), each new one answered",
+        lines.get("old") == "401"
+        and lines.get("new") == "200"
+        and lines.get("old_admin") == "401"
+        and lines.get("new_admin") == "200",
         out,
     )
     live_check(
@@ -3940,8 +4101,9 @@ def run_live() -> int:
         argilla_live(creds)
         temporal_live()
         argv_live()
-        root = openbao_live()
-        temporal_auth_live(root)
+        root, unseal_key = openbao_live()
+        temporal_auth_live(root, unseal_key)
+        opensearch_fail_closed()
         opensearch_rotation(tag, extra, creds)
         tls_upgrade(tag, extra)
     finally:
