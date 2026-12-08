@@ -29,6 +29,7 @@ from packages.security.network_policy_templates import (
 )
 
 from workers.deploy.serving_pod import API_KEY_ENV, TERMINATION_MESSAGE_PATH
+from workers.training.provisioning_security_policies import ServingPodAllowance
 
 READINESS_PATH: Final = "/health/ready"
 READINESS_PERIOD_S: Final = 5
@@ -77,6 +78,16 @@ class ServingPodDeclaration:
             _check_labels(labels)
         if not self.client.pod_labels and not self.client.namespace_labels:
             raise ValueError("the client selector must name at least one label")
+
+    def allowance(self) -> ServingPodAllowance:
+        """This declaration as FTF-0805's admission reads it: the one claim and the one Secret
+        key a serving pod may carry (the admission policy of a serving provider names it)."""
+        return ServingPodAllowance(
+            weights_claim=self.weights_claim,
+            weights_mount=self.weights_mount,
+            api_key_secret=self.api_key_secret,
+            api_key_secret_key=self.api_key_secret_key,
+        )
 
 
 def _check_labels(labels: Mapping[str, str]) -> None:

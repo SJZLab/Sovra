@@ -45,6 +45,7 @@ from workers.deploy import byoc_serving as bs  # noqa: E402
 from workers.deploy import byoc_serving_manifests as bm  # noqa: E402
 from workers.deploy import serving_pod as sp  # noqa: E402
 from workers.training import byoc_kubernetes_provider as bk  # noqa: E402
+from workers.training import provisioning_security_policies as psp  # noqa: E402
 
 CID = "FTF-1003-P4-BYOC"
 FAILURES: list[str] = []
@@ -215,18 +216,23 @@ SLEEP_BOUND = 500  # far above any wait here (startup_timeout_s 30 at poll_inter
 
 class World:
     def __init__(
-        self, factory: Any, k: ServingK8s | None = None, settings: bs.ByocServingSettings = SETTINGS
+        self,
+        factory: Any,
+        k: ServingK8s | None = None,
+        settings: bs.ByocServingSettings = SETTINGS,
+        admit: Any = None,
+        admission: Any = None,
     ) -> None:
         self.k = k or ServingK8s()
         self.leases = t804.leases_of(self.k)
-        self.admit = t804.Admit()
+        self.admit = admit or t804.Admit()
         self.provider = bs.ServingKubernetesProvider(
             serving=settings.serving,
             kubectl=self.k,
             organization_id=ORG,
             project_id=PROJECT,
             namespace=NS,
-            admission=t804.policy(),
+            admission=admission or t804.policy(),
             clock=t804.Clock(),
             admit=self.admit,
             controls=t804.Controls(),
@@ -2025,6 +2031,449 @@ def start_edges(factory: Any) -> None:
         )
 
 
+ALLOWANCE = SETTINGS.serving.allowance()
+INJECTED = "storage_injection_unexpected"
+WEIGHTS_REFUSED = (INJECTED, f"volume:{psp.SERVING_WEIGHTS_VOLUME}")
+KEY_REFUSED = (INJECTED, f"env:{psp.SERVING_KEY_ENV}")
+
+
+def admission_suite(factory: Any) -> None:
+    """FTF-0805's REAL admission (`admit_provisioning`, no double) on the real serving pod: the
+    declared claim and Secret key are admitted for a serving target, by exact equality, and
+    nothing else is -- every other volume, mount, env source or container stays refused, and
+    the declaration on any other target is itself a finding."""
+    t0805 = t804._load_0805()
+    seen: list[tuple[Any, dict]] = []
+
+    def real(cluster: Any) -> Any:
+        def admit(target: Any, _kubectl: Any, **kw: Any) -> Any:
+            seen.append((target, copy.deepcopy(kw["job_manifest"])))
+            return psp.admit_provisioning(target, cluster, **kw)
+
+        return admit
+
+    # end to end: the controller's own start, through the real admission, to STARTED
+    w = World(factory, admit=real(t0805.FakeCluster()), admission=t804.policy(serving=ALLOWANCE))
+    w.ready_on_first_poll()
+    result = w.start(key="real-admission")
+    check(
+        f"the REAL admit_provisioning admits the controller's serving pod and the start is STARTED ({result})",
+        result.status == "STARTED" and len(seen) == 1,
+    )
+    target, pod = seen[0]
+    spec = pod["spec"]
+    check(
+        f"the admitted target is a serving target carrying the declaration; the pod carries exactly the declared parts ({target.workload})",
+        (target.workload, target.serving) == ("serving", ALLOWANCE)
+        and ALLOWANCE.volume() in spec["volumes"]
+        and ALLOWANCE.mount() in spec["containers"][0]["volumeMounts"]
+        and ALLOWANCE.env() in spec["containers"][0]["env"]
+        and (psp.SERVING_WEIGHTS_VOLUME, psp.SERVING_KEY_ENV)
+        == (bm.WEIGHTS_VOLUME, bm.API_KEY_ENV),
+    )
+
+    # default deny: no declaration -> the serving pod is refused, as before this allowance
+    seen.clear()
+    w = World(factory, admit=real(t0805.FakeCluster()), admission=t804.policy())
+    w.ready_on_first_poll()
+    result = w.start(key="no-declaration")
+    check(
+        f"no serving declaration: the start is BLOCKED admission_blocked, no Job, no lease ({result})",
+        (result.status, result.code) == ("BLOCKED", "admission_blocked")
+        and not w.k.jobs
+        and not w.active_leases(),
+    )
+
+    def judged(
+        mutate: Any = None, target: Any = target, pod: dict = pod
+    ) -> tuple[str, list[tuple[str, str]]]:
+        cluster = t0805.FakeCluster()
+        cluster.mutate = mutate
+        answer = psp.admit_provisioning(target, cluster, job_manifest=pod, clock=t804.Clock())
+        return answer.status, sorted({(f.code, f.detail) for f in getattr(answer, "findings", ())})
+
+    import dataclasses
+
+    check(
+        f"the same pod with no declaration: exactly the two findings of the claim and the key ({judged(target=dataclasses.replace(target, serving=None))})",
+        judged(target=dataclasses.replace(target, serving=None))
+        == ("BLOCKED", sorted([WEIGHTS_REFUSED, KEY_REFUSED])),
+    )
+    as_training = dataclasses.replace(target, workload="training")
+    check(
+        f"the declaration on a training target: its own finding, and no allowance ({judged(target=as_training)})",
+        judged(target=as_training)
+        == (
+            "BLOCKED",
+            sorted(
+                [
+                    ("serving_declaration_on_training_target", "training"),
+                    WEIGHTS_REFUSED,
+                    KEY_REFUSED,
+                ]
+            ),
+        ),
+    )
+    training = bk.BYOCKubernetesProvider(
+        job_leases=t804.JobLeases(),
+        identity_key=t804.IDENTITY_KEY,
+        kubectl=t804.FakeK8s(),
+        organization_id=t804.ORG,
+        project_id=t804.PROJ,
+        namespace=NS,
+        admission=t804.policy(serving=ALLOWANCE),
+        clock=t804.Clock(),
+        admit=real(t0805.FakeCluster()),
+    )
+    refused = training.provision_now(t804.request(gpu_count=0))
+    check(
+        f"a TRAINING provider whose policy carries the declaration: BLOCKED with that finding ({getattr(refused, 'code', refused)})",
+        getattr(refused, "code", None) == "admission_blocked"
+        and "serving_declaration_on_training_target"
+        in {f["code"] for f in getattr(refused, "findings", ())},
+    )
+    for label, over in (
+        ("another claim", {"weights_claim": "other-claim"}),
+        ("a claim the declared name is a prefix of", {"weights_claim": "sovra-weights-2"}),
+        ("another mount path", {"weights_mount": "/elsewhere"}),
+        ("another Secret", {"api_key_secret": "other-secret"}),
+        ("another Secret key", {"api_key_secret_key": "other-key"}),
+    ):
+        other = dataclasses.replace(target, serving=dataclasses.replace(ALLOWANCE, **over))
+        status, found = judged(target=other)
+        expected = KEY_REFUSED if "Secret" in label else WEIGHTS_REFUSED
+        check(
+            f"a declaration naming {label} than the pod carries: refused ({found})",
+            status == "BLOCKED" and expected in found,
+        )
+    for label, bad in (
+        ("workload", lambda: dataclasses.replace(target, workload="Serving")),
+        ("serving", lambda: dataclasses.replace(target, serving=SETTINGS.serving)),
+        ("claim", lambda: dataclasses.replace(ALLOWANCE, weights_claim="Not_A_Name")),
+        ("mount", lambda: dataclasses.replace(ALLOWANCE, weights_mount="/weights/../etc")),
+        ("mount", lambda: dataclasses.replace(ALLOWANCE, weights_mount="weights")),
+        ("secret", lambda: dataclasses.replace(ALLOWANCE, api_key_secret="")),
+        ("key", lambda: dataclasses.replace(ALLOWANCE, api_key_secret_key="a/b")),
+        ("policy", lambda: t804.policy(serving=SETTINGS.serving)),
+    ):
+        try:
+            bad()
+            raised = False
+        except ValueError:
+            raised = True
+        check(f"an invalid {label} in the declaration is refused at construction", raised)
+
+    def main_of(admitted: dict) -> dict:
+        return admitted["spec"]["containers"][0]
+
+    def volume(admitted: dict) -> dict:
+        return next(
+            v for v in admitted["spec"]["volumes"] if v["name"] == psp.SERVING_WEIGHTS_VOLUME
+        )
+
+    def mount(admitted: dict) -> dict:
+        return next(
+            m for m in main_of(admitted)["volumeMounts"] if m["name"] == psp.SERVING_WEIGHTS_VOLUME
+        )
+
+    def key(admitted: dict) -> dict:
+        return next(e for e in main_of(admitted)["env"] if e["name"] == psp.SERVING_KEY_ENV)
+
+    def add_volume(source: dict, name: str = "extra") -> Any:
+        return lambda a: a["spec"]["volumes"].append({"name": name, **source})
+
+    def second_container(a: dict, where: str = "containers", **parts: Any) -> None:
+        sidecar = {**copy.deepcopy(main_of(a)), "name": "sidecar", "env": [], "volumeMounts": []}
+        sidecar.pop("ports", None)
+        sidecar.pop("readinessProbe", None)
+        sidecar.update(parts)
+        a["spec"].setdefault(where, []).append(sidecar)
+
+    claim = {"claimName": ALLOWANCE.weights_claim, "readOnly": True}
+    weights_cases: list[tuple[str, Any, tuple[str, str]]] = [
+        (
+            "a second claim",
+            add_volume({"persistentVolumeClaim": {"claimName": "other", "readOnly": True}}),
+            (INJECTED, "volume:extra"),
+        ),
+        (
+            "the declared claim a second time under another volume name",
+            add_volume({"persistentVolumeClaim": dict(claim)}),
+            (INJECTED, "volume:extra"),
+        ),
+        (
+            "the declared claim read-write (readOnly false on the source)",
+            lambda a: volume(a)["persistentVolumeClaim"].update(readOnly=False),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "the declared claim read-write (readOnly absent on the source)",
+            lambda a: volume(a)["persistentVolumeClaim"].pop("readOnly"),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "another claim under the weights volume",
+            lambda a: volume(a)["persistentVolumeClaim"].update(claimName="other"),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "a claim whose name the declared one is a prefix of",
+            lambda a: volume(a)["persistentVolumeClaim"].update(
+                claimName=ALLOWANCE.weights_claim + "-2"
+            ),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "an extra field on the claim source",
+            lambda a: volume(a).update(emptyDir={}),
+            WEIGHTS_REFUSED,
+        ),
+        ("the mount read-write", lambda a: mount(a).update(readOnly=False), WEIGHTS_REFUSED),
+        ("the mount without readOnly", lambda a: mount(a).pop("readOnly"), WEIGHTS_REFUSED),
+        ("the mount with a subPath", lambda a: mount(a).update(subPath="models"), WEIGHTS_REFUSED),
+        (
+            "the mount with a subPathExpr",
+            lambda a: mount(a).update(subPathExpr="$(POD_NAME)"),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "the mount at another path",
+            lambda a: mount(a).update(mountPath="/elsewhere"),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "the mount below the declared path",
+            lambda a: mount(a).update(mountPath=ALLOWANCE.weights_mount + "/sub"),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "a second mount of the claim in the container",
+            lambda a: main_of(a)["volumeMounts"].append(
+                {"name": psp.SERVING_WEIGHTS_VOLUME, "mountPath": "/again", "readOnly": True}
+            ),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "the same mount twice",
+            lambda a: main_of(a)["volumeMounts"].append(ALLOWANCE.mount()),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "no mount of the claim",
+            lambda a: main_of(a)["volumeMounts"].remove(ALLOWANCE.mount()),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "no claim volume",
+            lambda a: a["spec"]["volumes"].remove(ALLOWANCE.volume()),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "the claim as a raw block device",
+            lambda a: main_of(a).update(
+                volumeDevices=[{"name": psp.SERVING_WEIGHTS_VOLUME, "devicePath": "/dev/xvda"}]
+            ),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "a second container (nothing mounted)",
+            lambda a: second_container(a),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "a second container that mounts the claim",
+            lambda a: second_container(a, volumeMounts=[ALLOWANCE.mount()]),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "an init container that mounts the claim",
+            lambda a: second_container(a, "initContainers", volumeMounts=[ALLOWANCE.mount()]),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "an ephemeral container that mounts the claim",
+            lambda a: second_container(a, "ephemeralContainers", volumeMounts=[ALLOWANCE.mount()]),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "an ephemeral container (nothing mounted)",
+            lambda a: second_container(a, "ephemeralContainers"),
+            WEIGHTS_REFUSED,
+        ),
+        (
+            "a configMap volume",
+            add_volume({"configMap": {"name": "c"}}),
+            (INJECTED, "volume:extra"),
+        ),
+        (
+            "the declared Secret as a volume",
+            add_volume({"secret": {"secretName": ALLOWANCE.api_key_secret}}),
+            (INJECTED, "volume:extra"),
+        ),
+        (
+            "a CSI volume",
+            add_volume({"csi": {"driver": "secrets-store.csi.k8s.io"}}),
+            (INJECTED, "volume:extra"),
+        ),
+        (
+            "an undeclared projected volume",
+            add_volume({"projected": {"sources": [{"secret": {"name": "s"}}]}}),
+            (INJECTED, "volume:extra"),
+        ),
+        (
+            "a hostPath volume",
+            add_volume({"hostPath": {"path": "/"}}),
+            ("host_path_volume", "extra"),
+        ),
+    ]
+    ref = {"name": ALLOWANCE.api_key_secret, "key": ALLOWANCE.api_key_secret_key}
+
+    def add_env(entry: dict) -> Any:
+        return lambda a: main_of(a)["env"].append(entry)
+
+    def set_key(source: dict) -> Any:
+        return lambda a: key(a).update(valueFrom=source)
+
+    def rename(a: dict) -> None:
+        key(a)["name"] = "OTHER_NAME"
+
+    key_cases: list[tuple[str, Any, tuple[str, str]]] = [
+        (
+            "the key optional",
+            set_key({"secretKeyRef": {**ref, "optional": True}}),
+            KEY_REFUSED,
+        ),
+        (
+            "the key from another Secret",
+            set_key({"secretKeyRef": {**ref, "name": "other-secret"}}),
+            KEY_REFUSED,
+        ),
+        (
+            "the key from a Secret whose name the declared one is a prefix of",
+            set_key({"secretKeyRef": {**ref, "name": ALLOWANCE.api_key_secret + "-2"}}),
+            KEY_REFUSED,
+        ),
+        (
+            "another key of the declared Secret",
+            set_key({"secretKeyRef": {**ref, "key": "other"}}),
+            KEY_REFUSED,
+        ),
+        (
+            "the key from a configMapKeyRef",
+            set_key({"configMapKeyRef": {"name": "c", "key": "k"}}),
+            KEY_REFUSED,
+        ),
+        (
+            "the key from a fieldRef",
+            set_key({"fieldRef": {"fieldPath": "metadata.name"}}),
+            KEY_REFUSED,
+        ),
+        (
+            "the key from a resourceFieldRef",
+            set_key({"resourceFieldRef": {"resource": "limits.cpu"}}),
+            KEY_REFUSED,
+        ),
+        (
+            "the key as a literal",
+            lambda a: (key(a).pop("valueFrom"), key(a).update(value="sk-literal")),
+            KEY_REFUSED,
+        ),
+        (
+            "the key with a literal beside its source",
+            lambda a: key(a).update(value="sk-literal"),
+            KEY_REFUSED,
+        ),
+        ("the key under another env name", rename, (INJECTED, "env:OTHER_NAME")),
+        ("the key under another env name (so: no key)", rename, KEY_REFUSED),
+        (
+            "the declared Secret key under a second env name",
+            add_env({"name": "SECOND", "valueFrom": {"secretKeyRef": dict(ref)}}),
+            (INJECTED, "env:SECOND"),
+        ),
+        (
+            "another secretKeyRef",
+            add_env({"name": "SECOND", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}}),
+            (INJECTED, "env:SECOND"),
+        ),
+        ("the key twice", add_env(ALLOWANCE.env()), KEY_REFUSED),
+        (
+            "no key",
+            lambda a: main_of(a)["env"].remove(ALLOWANCE.env()),
+            KEY_REFUSED,
+        ),
+        (
+            "the key in a second container too",
+            lambda a: second_container(a, env=[ALLOWANCE.env()]),
+            KEY_REFUSED,
+        ),
+        (
+            "the key only in a second container",
+            lambda a: (
+                main_of(a)["env"].remove(ALLOWANCE.env()),
+                second_container(a, env=[ALLOWANCE.env()]),
+            ),
+            KEY_REFUSED,
+        ),
+        (
+            "the key in an init container",
+            lambda a: second_container(a, "initContainers", env=[ALLOWANCE.env()]),
+            KEY_REFUSED,
+        ),
+        (
+            "an envFrom",
+            lambda a: main_of(a).update(
+                envFrom=[{"secretRef": {"name": ALLOWANCE.api_key_secret}}]
+            ),
+            ("storage_secret_literal", "envFrom"),
+        ),
+    ]
+    for label, mutate, expected in (*weights_cases, *key_cases):
+        status, found = judged(mutate)
+        check(
+            f"admission refuses a serving pod with {label}: {expected} ({found})",
+            status == "BLOCKED" and expected in found,
+        )
+    status, found = judged(set_key({"secretKeyRef": {**ref, "optional": False}}))
+    check(
+        f"`optional: false` spelled out on the key is the same entry: admitted ({found})",
+        (status, found) == ("ADMITTED", []),
+    )
+    found_controls, _evidence = psp.validate_cluster_controls(
+        target, t0805.FakeCluster(), job_manifest=pod, clock=t804.Clock()
+    )
+    refused_controls, _evidence = psp.validate_cluster_controls(
+        dataclasses.replace(target, serving=None),
+        t0805.FakeCluster(),
+        job_manifest=pod,
+        clock=t804.Clock(),
+    )
+    check(
+        f"the read-only control check (validate) judges the serving pod the same way ({found_controls})",
+        found_controls == ()
+        and sorted((f.code, f.detail) for f in refused_controls)
+        == sorted([WEIGHTS_REFUSED, KEY_REFUSED]),
+    )
+    from workers.deploy import __main__ as deploy_cli
+
+    check(
+        "serving start --help names what the operator pre-provisions and that admission admits exactly those",
+        all(
+            part in deploy_cli.SERVING_START_HELP
+            for part in (
+                "SOVRA_SERVING_BYOC_WEIGHTS_CLAIM",
+                "SOVRA_SERVING_BYOC_KEY_SECRET_KEY",
+                "admits exactly those two",
+                "creates neither",
+                "read-only",
+            )
+        ),
+    )
+    check(
+        f"the unchanged serving pod is admitted with no finding ({judged()})",
+        judged() == ("ADMITTED", []),
+    )
+
+
 def main() -> None:
     with p2.sqlite_world() as (factory, _audit, gate):
         gate.artifact.source_uri = "models/support-agent-v7"
@@ -2038,6 +2487,7 @@ def main() -> None:
         boundaries(factory)
         cli_suite(factory)
         start_edges(factory)
+        admission_suite(factory)
     failures = FAILURES + p2.FAILURES
     if failures:
         print("\n".join(failures))

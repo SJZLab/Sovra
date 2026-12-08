@@ -89,7 +89,14 @@ SERVING_START_HELP = (
     "address can hold the front's connection slots with slow requests. "
     "The front's bounds (request bytes, output tokens, duration, concurrency) hold at the "
     "serving address only: a local process on the host that holds the key can reach the "
-    "engine directly on loopback."
+    "engine directly on loopback. "
+    "On Kubernetes (SOVRA_SERVING_PROVIDER=byoc_kubernetes) you pre-provision two objects in the "
+    "namespace, and this command creates neither: the claim that holds the approved weights "
+    "(SOVRA_SERVING_BYOC_WEIGHTS_CLAIM) and the Secret key that holds the endpoint key "
+    "(SOVRA_SERVING_BYOC_KEY_SECRET, SOVRA_SERVING_BYOC_KEY_SECRET_KEY). Job admission "
+    "admits exactly those two on the serving pod, the claim mounted read-only, and refuses any "
+    "other volume or Secret reference; weights on the claim that differ from the approved "
+    "artifact's digest are refused before the engine starts."
 )
 
 
@@ -222,6 +229,9 @@ def _byoc(
         probe_image=_required(environ, "SOVRA_SERVING_BYOC_PROBE_IMAGE"),
         allowed_egress=training._endpoint(_required(environ, "SOVRA_SERVING_BYOC_ALLOWED_EGRESS")),
         denied_egress=training._endpoint(_required(environ, "SOVRA_SERVING_BYOC_DENIED_EGRESS")),
+        # the operator's declared claim and Secret key: the only two things admission lets the
+        # serving pod carry beyond a training pod
+        serving=settings.serving.allowance(),
     )
     namespace = _required(environ, "SOVRA_SERVING_BYOC_NAMESPACE")
     if store is None:

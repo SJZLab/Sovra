@@ -107,6 +107,7 @@ from workers.training.provisioning_security_policies import (
     ProvisioningAdmitted,
     ProvisioningBlocked,
     ProvisioningTarget,
+    ServingPodAllowance,
     admit_provisioning,
     build_job_pod_manifest,
     validate_cluster_controls,
@@ -418,8 +419,12 @@ class AdmissionPolicy:
     allowed_egress: Endpoint
     denied_egress: Endpoint
     storage: StorageDeclaration | None = None
+    # FTF-1003-P4: the serving declaration admission may honour, for a serving provider only.
+    serving: ServingPodAllowance | None = None
 
     def __post_init__(self) -> None:
+        if self.serving is not None and not isinstance(self.serving, ServingPodAllowance):
+            raise ValueError("serving must be a ServingPodAllowance")
         if self.storage is not None and not isinstance(self.storage, StorageDeclaration):
             raise ValueError("storage must be a StorageDeclaration")
         # FTF-0805's own target validation, at configuration time: the ServiceAccount, the job
@@ -1310,6 +1315,9 @@ class BYOCKubernetesProvider:
     submission is BLOCKED (`admission_not_configured`): nothing runs on an unproven namespace."""
 
     kind = PROVIDER_KIND
+    # What admission is told this provider's pods are. Only a serving provider says "serving";
+    # a serving declaration in the policy of any other provider is an admission finding.
+    WORKLOAD = "training"
 
     def __init__(
         self,
@@ -1813,6 +1821,8 @@ class BYOCKubernetesProvider:
             storage=(
                 None if policy.storage is None else policy.storage.bound(self._org, self._project)
             ),
+            workload=self.WORKLOAD,
+            serving=policy.serving,
         )
         pod = build_job_pod_manifest(target, name)
         metadata = cast(dict, pod["metadata"])

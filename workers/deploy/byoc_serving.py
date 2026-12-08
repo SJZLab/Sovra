@@ -115,6 +115,8 @@ class ServingPodRefused(ValueError):
 class ServingKubernetesProvider(BYOCKubernetesProvider):
     """FTF-0804's provider with the serving container's additions (see the module docstring)."""
 
+    WORKLOAD = "serving"
+
     def __init__(self, *, serving: ServingPodDeclaration, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._serving = serving

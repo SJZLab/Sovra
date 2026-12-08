@@ -418,6 +418,7 @@ def controller(
             probe_image=psi.IMAGE,
             allowed_egress=training._endpoint(allowed),
             denied_egress=training._endpoint(denied),
+            serving=cfg.serving.allowance(),
         ),
         job_leases=SqlJobLeaseStore.from_environment(env, org, request_id="ftf1003p4"),
         identity_key=training._resolve_identity_key(env),
@@ -520,6 +521,22 @@ def serve_and_stop(owner: Any, env: dict[str, str], image: str, allowed: str, de
         "network",
         f"declared client: /v1/models with the Secret's key -> 200 ({status})",
         status == 200,
+    )
+    wrote = k(
+        "-n",
+        NS,
+        "exec",
+        pod_of(lease),
+        "--",
+        "python",
+        "-c",
+        "import pathlib; pathlib.Path('/weights/sovra-write-probe').write_text('x')",
+        check_rc=False,
+    )
+    check(
+        "weights",
+        f"the serving pod cannot write to the claim ({wrote.returncode} {wrote.stderr[-160:]})",
+        wrote.returncode != 0 and "Read-only file system" in wrote.stderr,
     )
     status, _ = call_from("client", f"{url}/v1/load_lora_adapter", KEY)
     check(
