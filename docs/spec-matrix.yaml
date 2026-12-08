@@ -13971,12 +13971,25 @@ FTF-1807:
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1807.py
 FTF-1808:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: GPU capacity runbook
-  evidence_hash: ''
+  evidence_hash: 6ab1ee0c29fd0909df432ece3a4979aaafab4c6c
   implementation_state: IMPLEMENTED
   notes: >-
+    CERTIFIED 2026-12-08 as a whole task, documentation (L2; certifier
+    session_01TEaAUz1AXRwL9zxD2VBEb7, a fresh session, judged at main 491ed7a6; PRs #1208, #1302 and
+    #1308; evidence 6ab1ee0c), after two returns. The page's steps, routes, fields and branch codes
+    are read from the real code; every prose flag is checked against its command's real parser; the
+    sweeper's limit in the compact placement, the first-beat window and grace, the operator's move
+    per sweeper health state and the exit codes are stated and pinned. Any sentence that joins a
+    claim word with a hardware, GPU, cloud or provider word must be byte-equal to one of four pinned
+    sentences (closed set; no citation exemption, no negation parsing); the earlier wording in this
+    note about a gpu-owed.md citation excusing a claim is superseded by that rule. Stated limit: a
+    claim split over two sentences, a claim word inside a code span, or a paraphrase that avoids the
+    vocabulary is a reviewer's reading (follow-up FTF-1808-F3). Nothing on the page is proven on
+    real hardware: the real-GPU rows in docs/certifications/gpu-owed.md, the FTF-R008-P2 worker
+    placement and FTF-0804's real-cloud runs stay owed. History:
     kind=retained_feature; requirements=CAP-15; scenarios=Q30, Q34; deps=FTF-0803, FTF-0804, FTF-0807,
     FTF-H001. PROVISIONAL: docs/operations/gpu_capacity_runbook.md, with no production code (its
     `files` name only the page and its proof). The page's machine-readable steps hold every command
@@ -14000,7 +14013,7 @@ FTF-1808:
     sentence is pinned and a gpu-owed.md citation excuses only a negated or owed claim; the
     local-cleanup row and sentences say what the CLI really shows (`termination_blocked`, never the
     provider's reason; driven); every backticked symbol in the prose resolves in the code.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: ''
   proving_test: tests/documentation/test_ftf_1808.py
 FTF-1809:

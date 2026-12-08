@@ -692,6 +692,16 @@ def check_rendered(docs: Docs) -> list[str]:
                 f"{d.get('kind')} {d.get('metadata', {}).get('name')}: mentions {word} (the chart never initialises or unseals OpenBao)",
             )
 
+    # R13 (FTF-R008-P2a2b-F1): no script the chart renders passes a secret on a command line
+    # (tests/integration/script_argv.py); the chart's files are checked directly too (check_files).
+    from script_argv import argv_secret_findings
+
+    for d in by_kind(docs, "ConfigMap"):
+        for key, text in (d.get("data") or {}).items():
+            if key.endswith(".sh"):
+                for finding in argv_secret_findings(f"{d['metadata']['name']}/{key}", text):
+                    check("R13", False, finding)
+
     # R06 certificates: own in-cluster names only, one CA
     errors.extend(check_certificates(docs))
 
@@ -1212,7 +1222,12 @@ def check_files() -> list[str]:
     orig = ROOT / "infra/internal/postgres/init-databases.sh"
     if copy_.read_bytes() != orig.read_bytes():
         return ["R10: the stand-in init script differs from the compact placement's"]
-    return []
+    from script_argv import argv_secret_findings
+
+    found = []
+    for path in sorted((CHART / "files").rglob("*.sh")):
+        found += argv_secret_findings(str(path.relative_to(ROOT)), path.read_text(encoding="utf-8"))
+    return ["R13: " + f for f in found]
 
 
 def strict_privacy(docs: Docs) -> list[str]:
@@ -1791,6 +1806,42 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     ),
     ("R05", "a private key in a ConfigMap", _cm_key),
     (
+        "R13",
+        "the Temporal schema Job's password on its command line",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "-u temporal --db $db",
+            "-u temporal --pw $SQL_PASSWORD --db $db",
+            key="schema.sh",
+        ),
+    ),
+    (
+        "R13",
+        "OpenSearch hashing a password given on hash.sh's command line",
+        lambda d: _script(
+            d, "-opensearch-start", "hash.sh -env SOVRA_HASH_INPUT", 'hash.sh -p "$1"'
+        ),
+    ),
+    (
+        "R13",
+        "Argilla URL-encoding a secret read inside a command's arguments",
+        lambda d: _script(
+            d, "-argilla-start", '$(q "$db_pw")', '$(q "$(secret sovra_db_argilla)")'
+        ),
+    ),
+    (
+        "R13",
+        "the stand-in PostgreSQL giving a role's password to psql as an argument",
+        lambda d: _script(
+            d,
+            "-postgres-config",
+            '-v role="$1" -v limit="$3"',
+            '-v role="$1" -v pw="$SOVRA_ROLE_PASSWORD" -v limit="$3"',
+            key="init-databases.sh",
+        ),
+    ),
+    (
         "R05",
         "a Job that initialises OpenBao",
         lambda d: _container(d, "Job", "mlflow-bucket").update(
@@ -1943,9 +1994,10 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
 
 
 def run_static() -> int:
+    selftest_missed = sampler_wait_selftest()
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
-        return 0 if "--allow-missing-helm" in sys.argv else 1
+        return 0 if "--allow-missing-helm" in sys.argv and not selftest_missed else 1
     print("+ helm version:", run(["helm", "version", "--short"]).stdout.strip())
     docs = render()
     inventory = yaml.safe_load(INVENTORY.read_text(encoding="utf-8"))
@@ -2047,6 +2099,7 @@ def run_static() -> int:
         f"info FTF-1804 strict-privacy verdict for the rendered boundary (no claim made): "
         f"{'holds' if not blockers else 'blocked'} {blockers}"
     )
+    missed += selftest_missed
     if missed:
         print(f"FTF-R008-P2a static: {missed} fault(s) not detected")
         return 1
@@ -3003,6 +3056,275 @@ except urllib.error.HTTPError as e:
     )
 
 
+# A sampler in the same container as a start step (FTF-R008-P2a2b-F1): every process's command line,
+# read over and over until the step ends, is compared with every mounted secret's value (fixed
+# strings from a file, never from a command line). It prints counts only, never a value.
+ARGV_SAMPLER = r"""
+for f in /run/secrets/*; do cat "$f"; echo; done | grep -v '^$' > /tmp/.sovra-sv
+rm -f /tmp/.sovra-done
+(
+  n=0
+  while [ ! -e /tmp/.sovra-done ]; do
+    for p in /proc/[0-9]*; do { tr '\000' '\n' < "$p/cmdline"; } 2>/dev/null; echo; done
+    n=$((n + 1)); echo "$n" > /tmp/.sovra-n
+  done | grep -cFf /tmp/.sovra-sv > /tmp/.sovra-hits
+) &
+sampler=$!
+sleep 1
+STEP || true
+touch /tmp/.sovra-done; wait $sampler
+# The step's last log lines, every mounted secret's value removed, for a failing run.
+tail -n 6 /tmp/.sovra-step 2>/dev/null | grep -vFf /tmp/.sovra-sv | cut -c1-160 | sed 's/^/step_log: /'
+echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
+rm -f /tmp/.sovra-step /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
+"""
+
+
+# (kind, workload, container, start step): each workload's own pod template, image, Secrets and
+# mounts, the step run under the sampler; a long-running process stops after its start-up steps.
+def _still_running(cmd: str, seconds: int) -> str:
+    """A long-running start step (A3): `cmd` runs in the background for `seconds` and passes
+    (step_ok=1) only if it is still running then, its secret-using start-up done and not failed;
+    it is then stopped. Its exit status is not used: images differ in what `timeout` returns."""
+    return (
+        f"{cmd} > /tmp/.sovra-step 2>&1 & p=$!; sleep {seconds}; "
+        "if kill -0 $p 2>/dev/null; then echo step_ok=1; kill $p; fi; wait $p; echo step_rc=$?"
+    )
+
+
+ARGV_STEPS = (
+    (
+        "job",
+        "temporal-schema",
+        "schema",
+        "sh /etc/sovra/start/schema.sh > /tmp/.sovra-step 2>&1 && echo step_ok=1",
+    ),
+    ("statefulset", "opensearch", "opensearch", _still_running("sh /etc/sovra/start/start.sh", 40)),
+    (
+        "deployment",
+        "argilla",
+        "server",
+        _still_running("bash /etc/sovra/start/start.sh server", 90),
+    ),
+    ("deployment", "mlflow", "mlflow", _still_running("sh /opt/mlflow/entrypoint.sh", 60)),
+    (
+        "statefulset",
+        "postgres",
+        "postgres",
+        _still_running(
+            "docker-entrypoint.sh postgres -c hba_file=/etc/sovra/postgres/pg_hba.conf"
+            " -c ssl=on -c ssl_cert_file=/etc/sovra/tls/tls.crt -c ssl_key_file=/etc/sovra/tls/tls.key",
+            60,
+        ),
+    ),
+)
+# A sampler pod's whole budget: image start on its node, the slowest start step (Argilla's 90s,
+# MLflow's database migration inside its 60s) and the sampler's own teardown, with margin.
+SAMPLER_BUDGET = 900
+
+
+def wait_for_end(
+    read_phase: Callable[[], str],
+    budget: float,
+    clock: Callable[[], float] = time.monotonic,
+    pause: Callable[[float], None] = time.sleep,
+) -> tuple[str, float, bool]:
+    """Poll a pod's phase until it is Succeeded or Failed, for at most `budget` seconds:
+    (last phase, seconds waited, whether the budget ran out). A pod still running at the end is
+    reported as such (timed out), never read as a finished step."""
+    start = clock()
+    phase = ""
+    while True:
+        phase = read_phase()
+        if phase in ("Succeeded", "Failed"):
+            return phase, clock() - start, False
+        if clock() - start >= budget:
+            return phase, clock() - start, True
+        pause(3)
+
+
+def sampler_verdict(name: str, out: str) -> tuple[bool, str]:
+    """L17's verdict on one sampler copy: (passed, detail). A copy that did not finish within its
+    budget is its own failure, naming the step and the time waited, never "a leak"."""
+    timed_out = re.search(r"sampler_timeout elapsed=(\d+)s phase=(\w*)", out)
+    if timed_out:
+        return False, (
+            f"{name}: the sampler pod did not finish within {SAMPLER_BUDGET}s"
+            f" (waited {timed_out.group(1)}s, phase {timed_out.group(2) or 'unknown'}): not judged"
+        )
+    if re.search(r"argv_hits=[1-9]", out):
+        return False, f"{name}: a mounted secret's value was on a command line -- {out}"
+    ok = "step_ok=1" in out and re.search(r"argv_samples=[1-9]\d* argv_hits=0 phase=Succeeded", out)
+    return bool(ok), out
+
+
+def sampler_wait_selftest() -> int:
+    """Static: the wait over a deliberately slow step (Running for 600s, then Succeeded) ends
+    Succeeded under the L17 budget, where the earlier fixed 400s read reported it still Running
+    (the #1306 flake); a step that never ends is a typed timeout naming the step, not a leak."""
+    missed = 0
+
+    def fake(
+        seq_seconds: float, end: str
+    ) -> tuple[Callable[[], str], Callable[[], float], Callable[[float], None]]:
+        now = [0.0]
+        return (
+            lambda: end if now[0] >= seq_seconds else "Running",
+            lambda: now[0],
+            lambda d: now.__setitem__(0, now[0] + d),
+        )
+
+    read, clock, pause = fake(600, "Succeeded")
+    phase, _, out_of_time = wait_for_end(read, SAMPLER_BUDGET, clock, pause)
+    ok = phase == "Succeeded" and not out_of_time
+    print(f"{'ok  ' if ok else 'FAIL'} L17 wait: a 600s step is waited for to its end")
+    missed += 0 if ok else 1
+    read, clock, pause = fake(600, "Succeeded")
+    old_phase, _, _ = wait_for_end(read, 400, clock, pause)  # the earlier fixed budget
+    old_red = old_phase == "Running"
+    print(
+        f"{'ok  ' if old_red else 'FAIL'} fault 'the earlier 400s wait' -> RED"
+        " (it read the slow step as still Running)"
+    )
+    missed += 0 if old_red else 1
+    read, clock, pause = fake(10**9, "Succeeded")
+    phase, waited, out_of_time = wait_for_end(read, SAMPLER_BUDGET, clock, pause)
+    passed, detail = sampler_verdict(
+        "mlflow", f"argv_samples=5 argv_hits=0 sampler_timeout elapsed={int(waited)}s phase={phase}"
+    )
+    typed = out_of_time and not passed and "did not finish" in detail and "mlflow" in detail
+    print(f"{'ok  ' if typed else 'FAIL'} L17 wait: a step that never ends is a typed timeout")
+    missed += 0 if typed else 1
+    passed, _ = sampler_verdict("mlflow", "argv_samples=9 argv_hits=0 phase=Succeeded")
+    no_marker = not passed
+    print(f"{'ok  ' if no_marker else 'FAIL'} fault 'a step without its marker' -> RED (A3)")
+    missed += 0 if no_marker else 1
+    return missed
+
+
+def node_of(labels: dict[str, str]) -> str:
+    """The node a running pod with these labels is on ("" if none)."""
+    selector = ",".join(
+        f"{k}={labels[k]}"
+        for k in ("app.kubernetes.io/instance", "app.kubernetes.io/name")
+        if k in labels
+    )
+    out = kube(
+        "get",
+        "pods",
+        "-l",
+        selector,
+        "--field-selector=status.phase=Running",
+        "-o",
+        "jsonpath={.items[0].spec.nodeName}",
+    )
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def argv_copy(kind: str, name: str, container: str, step: str) -> str:
+    """Run `step` under the sampler in a copy of the workload's pod template: one container, its
+    labels (so the NetworkPolicies treat it as the workload), never Ready (so no Service sends it
+    traffic), its claim volumes as empty directories; returns the sampler's counts."""
+    obj = json.loads(kube("get", kind, name, "-o", "json").stdout or "{}")
+    tmpl = obj["spec"]["template"]
+    spec = tmpl["spec"]
+    c = next(x for x in spec["containers"] if x["name"] == container)
+    c["command"] = ["sh", "-c", ARGV_SAMPLER.replace("STEP", step)]
+    c.pop("args", None)
+    c.pop("livenessProbe", None)
+    c["readinessProbe"] = {"exec": {"command": ["false"]}, "periodSeconds": 60}
+    c.pop("ports", None)
+    spec["containers"] = [c]
+    spec["restartPolicy"] = "Never"
+    names = {v["name"] for v in spec.get("volumes") or []}
+    for claim in obj["spec"].get("volumeClaimTemplates") or []:
+        if claim["metadata"]["name"] not in names:
+            spec.setdefault("volumes", []).append(
+                {"name": claim["metadata"]["name"], "emptyDir": {}}
+            )
+    pod = f"argv-{name}"
+    # The workload's own labels (the NetworkPolicies select on them), never a controller's: a Job's
+    # controller-uid and job-name labels are dropped so no controller adopts the copy.
+    controller = {
+        "controller-uid",
+        "batch.kubernetes.io/controller-uid",
+        "job-name",
+        "batch.kubernetes.io/job-name",
+    }
+    labels = {
+        **{k: v for k, v in tmpl["metadata"]["labels"].items() if k not in controller},
+        "sovra.dev/probe": "argv",
+    }
+    # On the node of a running pod of the workload: its images are already there.
+    node = node_of(tmpl["metadata"]["labels"])
+    if node:
+        spec["nodeName"] = node
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod, "labels": labels},
+        "spec": spec,
+    }
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=true", timeout=120)
+    kube("apply", "-f", "-", inp=json.dumps(manifest))
+    phase, waited, out_of_time = wait_for_end(
+        lambda: kube("get", "pod", pod, "-o", "jsonpath={.status.phase}").stdout.strip(),
+        SAMPLER_BUDGET,
+    )
+    logs = kube("logs", pod, "-c", container)
+    detail = ""
+    if out_of_time:
+        detail = f" sampler_timeout elapsed={int(waited)}s phase={phase}"
+    if out_of_time or phase != "Succeeded" or "step_ok=1" not in logs.stdout:
+        # Why: every container's state (reason, exit code), its node and the pod's last events.
+        st = kube(
+            "get",
+            "pod",
+            pod,
+            "-o",
+            "jsonpath={range .status.initContainerStatuses[*]}init {.name}: {.state}; {end}"
+            "{range .status.containerStatuses[*]}{.name}: {.state}; {end}node={.spec.nodeName}",
+        )
+        ev = kube(
+            "get",
+            "events",
+            "--field-selector",
+            f"involvedObject.name={pod}",
+            "-o",
+            "jsonpath={range .items[*]}{.reason}: {.message} | {end}",
+        )
+        detail += f" state=[{st.stdout.strip()[-500:]}] events=[{ev.stdout.strip()[-500:]}]"
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=false")
+    return (logs.stdout + logs.stderr).strip()[-800:] + f" phase={phase}" + detail
+
+
+def argv_live() -> None:
+    """L17 (FTF-R008-P2a2b-F1): during each changed start step (the stand-in PostgreSQL's role init,
+    the Temporal schema tool, OpenSearch's password hashing, Argilla's owner creation, MLflow's
+    URL encoding) no process's command line holds a mounted secret's value; a step that does put
+    one there is caught."""
+    control = argv_copy(
+        "job",
+        "temporal-schema",
+        "schema",
+        'sh -c "sleep 3; true" "$(cat /run/secrets/sovra_db_temporal)"',
+    )
+    live_check(
+        "L17",
+        "the command-line sampler catches a secret placed on a command line (control)",
+        re.search(r"argv_samples=[1-9]\d* argv_hits=[1-9]", control),
+        control,
+    )
+    for kind, name, container, step in ARGV_STEPS:
+        passed, detail = sampler_verdict(name, argv_copy(kind, name, container, step))
+        live_check(
+            "L17",
+            f"{name}: no command line during its start holds a mounted secret's value",
+            passed,
+            detail,
+        )
+
+
 def secret_probe_as_api(name: str, image: str, command: list[str], mounts: dict[str, str]) -> str:
     """Run `command` in a fresh pod carrying the Factory API's pod labels (so the release's
     NetworkPolicies treat it as the API: default deny, DNS, and the API's links only) with each
@@ -3295,6 +3617,7 @@ def run_live() -> int:
         mlflow_live(creds)
         argilla_live(creds)
         temporal_live()
+        argv_live()
         openbao_live()
         tls_upgrade(tag, extra)
     finally:

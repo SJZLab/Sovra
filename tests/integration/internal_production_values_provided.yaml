@@ -27,6 +27,11 @@ provided:
     host: litellm.sovra.invalid
     port: 4000
     network: 10.30.2.0/24
+  # FTF-H027-P3c-1a: settings.publicWebOrigin (no port written: 443), on `browser`.
+  browserOrigin:
+    host: factory.sovra.invalid
+    port: 443
+    network: 10.30.3.0/24
 settings:
   publicApiUrl: https://api.sovra.invalid:8443
   publicWebOrigin: https://factory.sovra.invalid
