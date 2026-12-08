@@ -206,6 +206,10 @@ Texts = dict[str, str]
 
 def read_sources() -> Texts:
     texts = {k: p.read_text(encoding="utf-8") for k, p in SOURCES.items()}
+    # FTF-R008-P2a2b-F1: every start script of the placement (the chart's own are R13's).
+    for path in sorted(INTERNAL.rglob("*.sh")):
+        if "helm" not in path.relative_to(INTERNAL).parts:
+            texts[f"script:{path.relative_to(INTERNAL)}"] = path.read_text(encoding="utf-8")
     for path in DOCKERFILES:
         texts[f"dockerfile:{path.parent.name}"] = path.read_text(encoding="utf-8")
     return texts
@@ -263,6 +267,17 @@ def check_static(t: Texts) -> list[str]:
     def check(tag: str, ok: object, detail: str) -> None:
         if not ok:
             errors.append(f"{tag}: {detail}")
+
+    # S18 (FTF-R008-P2a2b-F1): no start script passes a secret on a command line
+    # (tests/integration/script_argv.py: a secret is read only as an assignment's whole value, and
+    # no --pw, --password, --api-key, hash.sh -p, -v pw= or sys.argv).
+    from script_argv import argv_secret_findings
+
+    scripts = [k for k in t if k.startswith("script:")]
+    check("S18", len(scripts) >= 10, f"only {len(scripts)} start scripts read")
+    for key in scripts:
+        for finding in argv_secret_findings(key, t[key]):
+            check("S18", False, finding)
 
     try:
         compose = yaml.safe_load(t["compose"])
@@ -975,6 +990,56 @@ def _re(key: str, pattern: str, new: str) -> Callable[[Texts], Texts]:
 EXTRA_SERVICE = "\n  sidecar:\n    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    networks: [data]\n"
 
 FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
+    (
+        "Redis's health check given its password as an argument",
+        _sub(
+            "script:redis/start.sh",
+            "REDISCLI_AUTH=$pw redis-cli",
+            'redis-cli -a "$(cat /run/secrets/sovra_redis_argilla)"',
+        ),
+        "S18",
+    ),
+    (
+        "the Temporal schema tool given its password on its command line",
+        _sub(
+            "script:temporal/schema.sh",
+            "-u temporal --db $db",
+            "-u temporal --pw $SQL_PASSWORD --db $db",
+        ),
+        "S18",
+    ),
+    (
+        "OpenSearch hashing a password given on hash.sh's command line",
+        _sub("script:opensearch/start.sh", "hash.sh -env SOVRA_HASH_INPUT", 'hash.sh -p "$1"'),
+        "S18",
+    ),
+    (
+        "Argilla's owner created with its password and API key as arguments",
+        _sub(
+            "script:argilla/start.sh",
+            "if ! python - > /dev/null 2>&1 <<'PY'",
+            'if ! python -m argilla_server database users create --password "$(secret sovra_argilla_owner_password)" --api-key "$k" > /dev/null; then :; fi\n\tif ! python - > /dev/null 2>&1 <<\'PY\'',
+        ),
+        "S18",
+    ),
+    (
+        "MLflow URL-encoding its database password from a command line",
+        _sub(
+            "script:mlflow/entrypoint.sh",
+            'print(urllib.parse.quote(os.environ["SOVRA_Q_VALUE"], safe=""))\'; }',
+            'print(urllib.parse.quote(sys.argv[1], safe=""))\' "$1"; }',
+        ),
+        "S18",
+    ),
+    (
+        "PostgreSQL's init giving a role's password to psql as an argument",
+        _sub(
+            "script:postgres/init-databases.sh",
+            '-v role="$1" -v limit="$3"',
+            '-v role="$1" -v pw="$SOVRA_ROLE_PASSWORD" -v limit="$3"',
+        ),
+        "S18",
+    ),
     (
         "inventory loses a required field",
         _sub("inventory", "    license: BSD-3-Clause\n", ""),
@@ -3205,6 +3270,88 @@ EOF""",
     # PB6-PB8 (FTF-H027-P4c-B3) component health for stored bindings; it stops MLflow and
     # Argilla, so it runs last.
     health_live_checks(env)
+
+    # P13 (FTF-R008-P2a2b-F1) no start step passes a secret on a command line.
+    argv_live_checks(env)
+
+
+# A sampler in the same container as the start step: every process's command line, read over and
+# over until the step ends, is compared with every mounted secret's value (fixed strings, from a
+# file, never from a command line). Prints counts only, never a value.
+ARGV_SAMPLER = r"""
+for f in /run/secrets/*; do cat "$f"; echo; done | grep -v '^$' > /tmp/.sovra-sv
+rm -f /tmp/.sovra-done
+(
+  n=0
+  while [ ! -e /tmp/.sovra-done ]; do
+    for p in /proc/[0-9]*; do { tr '\000' '\n' < "$p/cmdline"; } 2>/dev/null; echo; done
+    n=$((n + 1)); echo "$n" > /tmp/.sovra-n
+  done | grep -cFf /tmp/.sovra-sv > /tmp/.sovra-hits
+) &
+sampler=$!
+sleep 1
+STEP
+touch /tmp/.sovra-done; wait $sampler
+echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
+rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
+"""
+
+# (service, the step it runs, run options): each the shipped service through `docker compose run`
+# with its own image, secrets and mounts; a long-running process is stopped after its secret-using
+# start-up steps.
+ARGV_STEPS = (
+    ("temporal-schema", "sh /etc/sovra/schema.sh > /dev/null 2>&1", ()),
+    ("opensearch", "timeout 40 sh /etc/sovra/start.sh > /dev/null 2>&1", ()),
+    ("argilla-server", "timeout 90 bash /etc/sovra/start.sh server > /dev/null 2>&1", ()),
+    ("mlflow", "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1", ()),
+    (
+        "postgres",
+        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf > /dev/null 2>&1",
+        ("-e", "PGDATA=/tmp/sovra-argv-pgdata"),
+    ),
+)
+
+
+def argv_sample(env: dict[str, str], service: str, step: str, opts: tuple[str, ...]) -> str:
+    script = ARGV_SAMPLER.replace("STEP", step + " || true")
+    out = compose(
+        env,
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        *opts,
+        "--entrypoint",
+        "sh",
+        service,
+        "-c",
+        script,
+        timeout=600,
+    )
+    return (out.stdout + out.stderr).strip()[-400:]
+
+
+def argv_live_checks(env: dict[str, str]) -> None:
+    """P13: during each changed start step (PostgreSQL's role init, the Temporal schema tool,
+    OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding) no process's
+    command line holds a mounted secret's value; a step that does put one there is caught."""
+    control = argv_sample(
+        env, "temporal-schema", 'sh -c "sleep 3; true" "$(cat /run/secrets/sovra_db_temporal)"', ()
+    )
+    live_check(
+        "P13",
+        "the command-line sampler catches a secret placed on a command line (control)",
+        re.search(r"argv_samples=[1-9]\d* argv_hits=[1-9]", control),
+        control,
+    )
+    for service, step, opts in ARGV_STEPS:
+        out = argv_sample(env, service, step, opts)
+        live_check(
+            "P13",
+            f"{service}: no command line during its start holds a mounted secret's value",
+            re.search(r"argv_samples=[1-9]\d* argv_hits=0(?!\d)", out),
+            out,
+        )
 
 
 def bucket_wait_probes(env: dict[str, str], secrets_env: dict[str, str]) -> None:

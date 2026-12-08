@@ -1,4 +1,5 @@
 import { phrase, type Locale } from "./phrases";
+import { rbacParts } from "./rbac";
 
 /**
  * What the user should do next. Each kind has its own recovery sentence (`AlertMessage`): a retry
@@ -18,6 +19,8 @@ export type RecoveryKind =
 export interface UiError {
   message: string;
   kind: RecoveryKind;
+  /** FTF-UX07: an exact recovery line (the shared access map's next step) instead of the kind's. */
+  recoveryText?: string;
 }
 
 export function uiError(message: string, kind: RecoveryKind = "retry"): UiError {
@@ -25,6 +28,20 @@ export function uiError(message: string, kind: RecoveryKind = "retry"): UiError 
 }
 
 /** The recovery kind a failed HTTP status implies. */
+/**
+ * FTF-UX07 (certifier N1): an access refusal as a request-level error, from the shared map: the
+ * reason is the alert, the next step its recovery line. Null for any other code.
+ */
+export function accessError(code: string | null | undefined, locale: Locale): UiError | null {
+  const parts = rbacParts(code, locale);
+  if (parts === null) return null;
+  return {
+    message: parts.reason,
+    kind: code === "not_authenticated" ? "signin" : "permission",
+    recoveryText: parts.next,
+  };
+}
+
 export function kindForStatus(status: number): RecoveryKind {
   if (status === 401) return "signin";
   if (status === 403) return "permission";

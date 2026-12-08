@@ -57,7 +57,7 @@ export function AlertMessage({
         dir={dirFor(locale)}
         style={{ overflowWrap: "anywhere" }}
       >
-        {phrase(recovery, locale)}
+        {error.recoveryText ?? phrase(recovery, locale)}
       </p>
     </>
   );

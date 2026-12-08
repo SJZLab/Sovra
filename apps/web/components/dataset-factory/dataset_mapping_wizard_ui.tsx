@@ -43,9 +43,11 @@ import {
   useFocusNext,
   useRequestAnnouncer,
   useSingleFlight,
+  mayTakeFocus,
   type ErrorSummaryItem,
   type StatusState,
   type UiError,
+  accessError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -1486,6 +1488,9 @@ export function replyError(
       code: null,
     };
   }
+  // FTF-UX07 (N1): an access refusal is the shared text (reason, then its next step).
+  const access = accessError(code, locale);
+  if (access) return { error: access, code };
   const known = code !== null ? errorText(code, locale) : null;
   // 5xx (and anything unexpected) is retryable and keeps every field (Law 17): never terminal.
   let kind = reply.status >= 500 ? "retry" : kindForStatus(reply.status);
@@ -1664,6 +1669,13 @@ function Inner({
   const noticeRef = useRef<HTMLParagraphElement | null>(null);
   const errorRef = useRef<HTMLDivElement | null>(null);
   const rejectOpener = useRef<HTMLElement | null>(null);
+  // FTF-UX07 PR B1: where the reject dialog hands focus on close. A cancel returns to Reject; a
+  // refused Confirm reject lands on the decision alert; a recorded rejection (Reject is gone) on
+  // the notice.
+  const rejectDialogCloseTarget = () =>
+    rejectOpener.current?.isConnected
+      ? rejectOpener.current
+      : (errorRef.current?.querySelector<HTMLElement>("[role=alert]") ?? noticeRef.current);
   const flight = useSingleFlight();
   // One Idempotency-Key per distinct write: a retry of the same write reuses it (the server then
   // replays the stored outcome); a different write gets a new one.
@@ -1684,10 +1696,13 @@ function Inner({
   const focusNext = useFocusNext();
   const announcer = useRequestAnnouncer("mapping-request-status");
   const find = (selector: string) => rootRef.current?.querySelector<HTMLElement>(selector) ?? null;
+  // The step the user is acting in: an outcome may take focus from a control inside it only.
+  const currentStep = () => rootRef.current?.querySelector('section[data-testid^="mapping-step-"]');
 
   // FTF-UX07: a retry keeps the error and its Reload button on screen (busy) until it settles,
   // then focus goes to the versions heading or back to the error, and the result is announced.
   const [versionsRetrying, setVersionsRetrying] = useState(false);
+  const [sheetsRetrying, setSheetsRetrying] = useState(false);
   const retryPending = useRef(false);
   const loadVersions = useCallback(
     async (retry = false) => {
@@ -1757,7 +1772,8 @@ function Inner({
 
   // Focus the notice after a successful step so a keyboard / screen-reader user hears it.
   useEffect(() => {
-    if (notice) noticeRef.current?.focus();
+    // FTF-UX07 PR B (F2): never out of a field the user moved into (the notice is a status region).
+    if (notice && mayTakeFocus(currentStep())) noticeRef.current?.focus();
   }, [notice]);
 
   const tabular = isTabular(draft.format);
@@ -1841,9 +1857,11 @@ function Inner({
   }
 
   // FTF-H011-P7: the XLSX worksheet picker reads the server's listing of importable sheets.
-  async function loadSheets() {
+  // FTF-UX07: a sheets retry keeps the error and a busy Try again on screen until it settles.
+  async function loadSheets(inPlace = false) {
     const mine = ++sheetSeq.current;
-    setSheets({ state: "loading" });
+    if (inPlace) setSheetsRetrying(true);
+    else setSheets({ state: "loading" });
     try {
       const r = await call(`${base}/mapping-worksheets`, {
         method: "POST",
@@ -2051,11 +2069,13 @@ function Inner({
       }
       const { error, code } = replyError(r, locale, r.ok);
       setDecisionError(error);
+      rejectOpener.current = null;
       setRejectOpen(false);
       blockFrom(code, error);
     } catch (caught) {
       if (alive.current) {
         setDecisionError(networkError(caught, locale, { write: true }));
+        rejectOpener.current = null;
         setRejectOpen(false);
       }
     } finally {
@@ -2066,7 +2086,9 @@ function Inner({
 
   useEffect(() => {
     if (decisionError || saveError)
-      errorRef.current?.querySelector<HTMLElement>("[role=alert]")?.focus();
+      // FTF-UX07 PR B (F2): never out of a field the user moved into (the error is still announced).
+      if (mayTakeFocus(currentStep()))
+        errorRef.current?.querySelector<HTMLElement>("[role=alert]")?.focus();
   }, [decisionError, saveError]);
 
   /** Resume a saved version from the server (Section 72.2: the server holds the draft). */
@@ -2561,7 +2583,11 @@ function Inner({
         {sheets.state === "error" ? (
           <div data-testid="sheets-error">
             <AlertMessage error={sheets.error} locale={locale} testId="sheets-alert" />
-            <Button onClick={() => void loadSheets()} data-testid="sheets-retry">
+            <Button
+              onClick={() => void loadSheets(true).finally(() => setSheetsRetrying(false))}
+              busy={sheetsRetrying}
+              data-testid="sheets-retry"
+            >
               {tr("tryAgain", locale)}
             </Button>
           </div>
@@ -3563,7 +3589,7 @@ function Inner({
           <Button
             variant="primary"
             data-testid="save-mapping"
-            disabled={saving}
+            busy={saving}
             disabledReason={previewCurrent ? undefined : tr("needPreviewFirst", locale)}
             onClick={() => void save()}
           >
@@ -3639,7 +3665,8 @@ function Inner({
                 {preview.state === "ok" ? <p>{tr("previewMismatch", locale)}</p> : null}
                 <Button
                   onClick={() => void runPreview(m.mappingDocument)}
-                  disabled={preview.state === "loading" || m.mappingDocument === null}
+                  busy={preview.state === "loading"}
+                  disabled={m.mappingDocument === null}
                   data-testid="preview-version"
                 >
                   {tr("previewAgain", locale)}
@@ -3743,7 +3770,8 @@ function Inner({
               <Button
                 variant="primary"
                 data-testid="approve-button"
-                disabled={deciding !== ""}
+                busy={deciding === "approve"}
+                disabled={deciding === "reject"}
                 disabledReason={decisionPreviewMatches ? undefined : tr("needPreviewFirst", locale)}
                 onClick={() => void decide("approve")}
               >
@@ -3752,7 +3780,8 @@ function Inner({
               <Button
                 variant="danger"
                 data-testid="reject-button"
-                disabled={deciding !== ""}
+                busy={deciding === "reject"}
+                disabled={deciding === "approve"}
                 onClick={(e) => {
                   const found = decisionProblems("reject");
                   setProblems(found);
@@ -3774,14 +3803,14 @@ function Inner({
               description={tr("rejectBody", locale)}
               locale={locale}
               data-testid="reject-dialog"
-              restoreFocusTo={rejectOpener.current}
+              restoreFocusTo={rejectDialogCloseTarget}
             >
               <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
                 <Button onClick={() => setRejectOpen(false)}>{tr("cancel", locale)}</Button>
                 <Button
                   variant="danger"
                   data-testid="confirm-reject"
-                  disabled={deciding !== ""}
+                  busy={deciding === "reject"}
                   onClick={() => void decide("reject")}
                 >
                   {tr("confirmReject", locale)}
