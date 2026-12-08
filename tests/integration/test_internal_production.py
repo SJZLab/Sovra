@@ -356,7 +356,8 @@ def check_rendered(docs: Docs) -> list[str]:
     for name, tmpl in pods:
         for c in tmpl["spec"]["containers"] + tmpl["spec"].get("initContainers", []):
             image = c["image"]
-            built = any(image.startswith(repo + ":") for repo in BUILT.values())
+            # The Factory's own images, by tag or (FTF-R008-P2c-QW) by the digest they were built as.
+            built = any(image.startswith((repo + ":", repo + "@")) for repo in BUILT.values())
             check(
                 "R01",
                 built or DIGEST.match(image),
@@ -1422,7 +1423,10 @@ def check_classes(docs: Docs) -> list[str]:
                 sec = src.get("secret") or {}
                 for item in sec.get("items") or []:
                     mounted.add((sec.get("name"), item.get("key")))
-        values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))["secrets"]
+        values = {
+            **yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))["secrets"],
+            **(yaml.safe_load(VALUES.read_text(encoding="utf-8")).get("secrets") or {}),
+        }
         want_mounts = {(values[s], k) for s, k in WORKER_SECRETS[wl]}
         if mounted != want_mounts:
             errors.append(f"R14: {wl} mounts Secrets {sorted(mounted)}, not {sorted(want_mounts)}")
