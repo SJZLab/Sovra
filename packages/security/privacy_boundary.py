@@ -361,6 +361,15 @@ def _record_refusal(surface: object, exc: BaseException) -> None:
     _REFUSAL_LOGGER.warning("%s: %s", event.fields["message_code"], code)
 
 
+def _record_manifest_invalid(exc: InvalidBoundaryManifestError) -> None:
+    """The boundary's own event for a manifest that does not load: an FTF-0903 `log` event
+    `boundary_manifest_invalid` in the same bounded process log as the refusals. No surface is
+    known where the manifest is loaded, so it is recorded as `unknown`."""
+    event = emit_event("log", {"level": "error", "message_code": exc.code})
+    _REFUSALS.append(("unknown", exc.code))
+    _REFUSAL_LOGGER.error("%s", event.fields["message_code"])
+
+
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -1437,8 +1446,19 @@ def runtime_private_boundary() -> PrivateBoundary | None:
     `InvalidBoundaryManifestError` (fail closed at start), never None."""
     if "boundary" not in _RUNTIME:
         path = os.environ.get(BOUNDARY_ENV_VAR)
-        # Set but empty is a misconfiguration, not "unset": fail closed on it too.
-        _RUNTIME["boundary"] = None if path is None else load_private_boundary(path)
+        if path is None:
+            _RUNTIME["boundary"] = None
+        else:
+            # Set but empty is a misconfiguration, not "unset": fail closed on it too.
+            try:
+                _RUNTIME["boundary"] = load_private_boundary(path)
+            except InvalidBoundaryManifestError as exc:
+                # FTF-H027-P3c-2: this is the one place the manifest is loaded, so a manifest
+                # that does not load is recorded here, once for each operation it refuses
+                # (nothing is cached, so the next operation loads, fails and records again).
+                # Content-free: the code only, never the path or the manifest's text.
+                _record_manifest_invalid(exc)
+                raise
     return _RUNTIME["boundary"]
 
 

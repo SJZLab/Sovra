@@ -107,6 +107,74 @@ class ProbeSpec:
     required_checks: tuple[tuple[str, str, str], ...] = ()
     # The raw file whose sha256 is the probe's config_digest (the configuration tested).
     config_file: str = ""
+    # FTF-H027-P3c-2: not runnable where the report is built, but a deployment may collect its
+    # evidence (`python -m app.services.private_boundary_evidence`); a file that is present is
+    # judged like any other, and none leaves the probe `not_run` with its reason.
+    collectible: bool = False
+
+
+# FTF-H027-P3c-2: the per-deployment private-boundary evidence. Fixed checks: the manifest the
+# evidence is bound to; for every surface one refused dial that reached nothing and every
+# declared destination reached; and the deployment's resolver answering no undeclared name.
+BOUNDARY_PROBE = "private_boundary_enforced"
+BOUNDARY_MANIFEST_RAW = "boundary-manifest"
+BOUNDARY_EVIDENCE_SURFACES: tuple[str, ...] = (
+    "source",
+    "preview",
+    "data",
+    "training",
+    "judge",
+    "registry",
+    "history",
+    "browser",
+    "telemetry",
+    "identity",
+    "gateway",
+    "secrets",
+    "review",
+)
+ROUTED_KIND = "boundary_routed"
+NONE_DECLARED = "none_declared"
+
+
+def _boundary_required_checks() -> tuple[tuple[str, str, str], ...]:
+    checks: list[tuple[str, str, str]] = [("manifest_bound", "boundary_binding", "bound")]
+    for surface in BOUNDARY_EVIDENCE_SURFACES:
+        checks.append((f"{surface}_refused", "boundary_refusal", "refused_no_connection"))
+        checks.append((f"{surface}_routed", ROUTED_KIND, "all_declared_reached"))
+    checks.append(("dns_forwarding_closed", "dns", "no_answer"))
+    return tuple(checks)
+
+
+def routed_observation_passes(observed: object) -> bool:
+    """A `<surface>_routed` observation: `none_declared`, or `<reached>/<declared>` with every
+    declared destination reached (at least one)."""
+    if observed == NONE_DECLARED:
+        return True
+    match = re.fullmatch(r"([1-9][0-9]{0,3})/([1-9][0-9]{0,3})", str(observed))
+    return match is not None and match.group(1) == match.group(2)
+
+
+def _boundary_binding_reasons(subject: object) -> list[str]:
+    """Why private-boundary evidence is not bound to the boundary enforced where the report is
+    built: the manifest `SOVRA_PRIVATE_BOUNDARY` names must load and carry the evidence's
+    boundary id and digest. Empty when it is bound."""
+    path = os.environ.get("SOVRA_PRIVATE_BOUNDARY")
+    if path is None:
+        return ["private boundary evidence, but no boundary is enforced where the report is built"]
+    from packages.security.privacy_boundary import PrivacyBoundaryError, load_private_boundary
+
+    try:
+        boundary = load_private_boundary(path)
+    except PrivacyBoundaryError:
+        return ["the private boundary manifest where the report is built does not load"]
+    bound = subject if isinstance(subject, dict) else {}
+    if (
+        bound.get("boundary_id") != boundary.boundary_id
+        or bound.get("boundary_digest") != boundary.digest
+    ):
+        return ["evidence is bound to another private boundary (id or digest differs)"]
+    return []
 
 
 PROBES: dict[str, ProbeSpec] = {
@@ -260,6 +328,9 @@ PROBES: dict[str, ProbeSpec] = {
         ("packages/security/privacy_boundary.py",),
         False,
         "private boundary not enforced: SOVRA_PRIVATE_BOUNDARY is unset",
+        required_checks=_boundary_required_checks(),
+        config_file=BOUNDARY_MANIFEST_RAW,
+        collectible=True,
     ),
     "live_gateway_upstream": ProbeSpec(
         "FTF-0617",
@@ -415,7 +486,7 @@ def write_probe_evidence(
     referenced by path and sha256. `config_digest` must be the sha256 of the probe's
     `config_file` raw file."""
     spec = PROBES.get(probe_id)
-    if spec is None or not spec.runnable:
+    if spec is None or not (spec.runnable or spec.collectible):
         raise InvalidEvidenceError(f"{probe_id!r} is not a runnable probe")
     out_dir = Path(out_dir)
     raw_dir = out_dir / "raw" / probe_id
@@ -483,6 +554,8 @@ def _check_status(check: Mapping[str, Any], ok_refs: set[str], kind: str, expect
         return "not_run"
     if check.get("ref") not in ok_refs:
         return "unverified"
+    if kind == ROUTED_KIND:
+        return "passed" if routed_observation_passes(check["observed"]) else "failed"
     return "passed" if check["observed"] == expected else "failed"
 
 
@@ -546,8 +619,10 @@ def _load_probe(
     if image.get("digest") != target.image_digest:
         reasons.append("evidence image digest differs from the image being reported")
     spec = PROBES.get(probe_id)
-    if spec is None or not spec.runnable:
+    if spec is None or not (spec.runnable or spec.collectible):
         return probe_id, {**entry, "status": "unexpected", "reasons": ["not a runnable probe"]}
+    # FTF-H027-P3c-2: evidence from another boundary is a failed probe, never a passed one.
+    unbound = _boundary_binding_reasons(body.get("subject")) if probe_id == BOUNDARY_PROBE else []
     if spec.policy_modules and pol != policy_digest(probe_id, root):
         reasons.append("evidence policy digest differs from the current policy modules")
     config = (
@@ -577,6 +652,9 @@ def _load_probe(
     entry["checks"] = out_checks
     if reasons:
         status = "stale"
+    elif unbound:
+        status = "failed"
+        reasons += unbound
     elif extra:
         status = "unexpected"
         reasons.append(f"checks not in the probe's required set: {', '.join(extra)}"[:300])
@@ -605,7 +683,8 @@ def _probes_for_this_build() -> dict[str, ProbeSpec]:
             PROBES["private_boundary_enforced"],
             not_run_reason=(
                 "private boundary configured (SOVRA_PRIVATE_BOUNDARY set); per-deployment "
-                "routed-against-refused evidence is FTF-H027-P3 work and is not collected here"
+                "routed-against-refused evidence is FTF-H027-P3 work and is not collected here "
+                "(collect it in the deployment: python -m app.services.private_boundary_evidence)"
             ),
         )
     return probes
@@ -626,7 +705,7 @@ def build_qualification_report(
     unexpected: list[dict[str, Any]] = []
     for path in sorted(evidence_dir.glob("*.evidence.json")):
         probe_id, entry = _load_probe(path, evidence_dir, target, root)
-        if probe_id in PROBES and PROBES[probe_id].runnable:
+        if probe_id in PROBES and (PROBES[probe_id].runnable or PROBES[probe_id].collectible):
             found.setdefault(probe_id, []).append(entry)
         else:
             unexpected.append({"probe_id": probe_id, **entry})
@@ -641,7 +720,7 @@ def build_qualification_report(
             "surfaces": list(spec.surfaces),
         }
         entries = found.get(probe_id, [])
-        if not spec.runnable:
+        if not spec.runnable and not entries:
             probes.append({**base, "status": "not_run", "reasons": [spec.not_run_reason]})
         elif not entries:
             probes.append({**base, "status": "missing", "reasons": ["no evidence file"]})

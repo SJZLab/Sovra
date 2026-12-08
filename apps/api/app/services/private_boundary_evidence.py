@@ -1,0 +1,402 @@
+"""Per-deployment private-boundary evidence (FTF-H027-P3c-2), for the FTF-0909 report.
+
+Run inside the deployment, with the deployment's own boundary and resolver:
+
+    python -m app.services.private_boundary_evidence --out DIR
+
+It writes ONE probe-evidence file for `private_boundary_enforced` through
+`write_probe_evidence`, bound to the loaded boundary's id and digest. Nothing here is asserted:
+each check records what was observed, and the report computes the status.
+
+* `manifest_bound` -- the process's boundary is the manifest `SOVRA_PRIVATE_BOUNDARY` names.
+* `<surface>_refused` -- the collector listens on a loopback port the manifest does not declare
+  and dials it through that surface's production entry point (the function the product's own
+  caller uses). Passed only when the typed refusal is raised, the listener saw no connection,
+  and a control dial made without the boundary did reach the same listener. `browser` is
+  ingress: its check is an undeclared origin refused by the start check's own function.
+* `<surface>_routed` -- every destination the manifest declares on the surface is dialled
+  through the same entry point; observed is `<reached>/<declared>`, or `none_declared`.
+  `browser` origins are never dialled: each must be admitted by the start check's function.
+* `dns_forwarding_closed` -- the deployment's resolver is asked for one public name the
+  manifest does not declare. An answer means the resolver carries queries outside (a path the
+  boundary does not govern): the check fails.
+
+Exit status: 0 when the evidence file was written (whatever it shows), 2 when no private
+boundary is enforced (nothing is written), 1 when the boundary or the output cannot be used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import socket
+import sys
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from packages.security import privacy_boundary as pb
+from packages.security.browser_origin import (
+    BrowserOriginNotPermittedError,
+    require_browser_origin_in_boundary,
+)
+from packages.security.outbound_guard import OutboundPolicyError
+from packages.security.url_policy import ConnectionPolicy
+from packages.security.zero_egress_qualification_report import (
+    BOUNDARY_EVIDENCE_SURFACES,
+    BOUNDARY_MANIFEST_RAW,
+    BOUNDARY_PROBE,
+    NONE_DECLARED,
+    write_probe_evidence,
+)
+
+__all__ = ["PUBLIC_NAME", "collect", "main"]
+
+# One well-known public name (IANA-reserved for documentation, publicly resolvable).
+PUBLIC_NAME = "example.com"
+DIAL_TIMEOUT_S = 5.0
+_LOOPBACK = "127.0.0.1"
+
+
+def _policy() -> ConnectionPolicy:
+    """The caller policy the collector hands the guarded entry points: every private range and
+    port, so a refusal observed here is the boundary's and never this policy's."""
+    import ipaddress
+
+    return ConnectionPolicy(
+        name="private-boundary-evidence",
+        allowed_schemes=frozenset({"http", "https"}),
+        allowed_ports=frozenset(range(1, 65536)),
+        explicit_private_allowlist=tuple(
+            ipaddress.ip_network(n)
+            for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7")
+        ),
+    )
+
+
+class _Listener:
+    """A loopback TCP listener that counts the connections it accepts."""
+
+    def __init__(self, declared: set[tuple[str, int]]) -> None:
+        self.count = 0
+        for _ in range(64):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind((_LOOPBACK, 0))
+            if (_LOOPBACK, sock.getsockname()[1]) not in declared:
+                break
+            sock.close()
+        else:
+            raise OSError("no undeclared loopback port")
+        sock.listen(16)
+        sock.settimeout(0.2)
+        self._sock = sock
+        self.port: int = sock.getsockname()[1]
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                continue
+            self.count += 1
+            conn.close()
+
+    def settle(self, want: int) -> int:
+        """The connection count once it reaches `want` or 1.5 s pass."""
+        for _ in range(15):
+            if self.count >= want:
+                break
+            self._stop.wait(0.1)
+        return self.count
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(2)
+        self._sock.close()
+
+
+def _closing(response: Any) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        close()
+
+
+def _entry(surface: str) -> Callable[[str, float], Any]:
+    """The surface's production entry point as `call(url, timeout)`: the product's own
+    function, imported from where the product imports it."""
+    policy = _policy()
+    if surface == "source":
+        from app.datasets import (
+            database_api_trace_source_contract_and_fail_closed_validation as trace,
+        )
+
+        return lambda url, t: trace.trace_source_fetch(url, policy, timeout=t)
+    if surface == "preview":
+        from app.datasets import s3_minio_source_validation_metadata_preview as preview
+
+        return lambda url, t: preview.preview_fetch(url, policy, timeout=t)
+    if surface == "data":
+        return lambda url, t: pb.urlopen_in_boundary(
+            urllib.request.Request(url),  # noqa: S310 -- http(s) only, see `_dial`
+            boundary=pb.runtime_private_boundary(),
+            surface="data",
+            timeout=t,
+        )
+    if surface == "training":
+        from workers.training import object_store_probe
+
+        return lambda url, t: object_store_probe._open(urllib.request.Request(url), t)  # noqa: S310
+    if surface == "judge":
+        from workers.evaluation import llm_judge_grader
+
+        return lambda url, t: llm_judge_grader._judge_fetch(url, policy, timeout=t)
+    if surface == "registry":
+        from packages.integrations.mlflow import client as mlflow_client
+
+        return lambda url, t: mlflow_client._registry_fetch(url, policy, timeout=t)
+    if surface == "identity":
+        from app.auth import oidc_login
+
+        return lambda url, _t: oidc_login.identity_provider_opener(urllib.request.Request(url))  # noqa: S310
+    if surface == "gateway":
+        from packages.litellm_client import gateway_transport
+
+        return lambda url, t: gateway_transport.gateway_fetch(url, policy, timeout=t)
+    if surface == "secrets":
+        from packages.litellm_client import secret_manager_integration as secrets
+
+        return lambda url, t: secrets._open(urllib.request.Request(url), t)  # noqa: S310
+    if surface == "review":
+        from packages.integrations.argilla import client as argilla_client
+
+        return lambda url, t: argilla_client._review_stream_fetch(
+            url, policy, method="GET", timeout=t
+        )
+    if surface == "telemetry":
+        return lambda url, t: pb.send_boundary_telemetry(
+            _runtime(),
+            url,
+            "log",
+            {"level": "info", "message_code": "boundary_evidence_probe"},
+            timeout=t,
+            **pb.boundary_profiles(_runtime()),
+        )
+    raise KeyError(surface)
+
+
+def _runtime() -> pb.PrivateBoundary:
+    boundary = pb.runtime_private_boundary()
+    if boundary is None:
+        raise pb.InvalidBoundaryRequestError("no private boundary is enforced")
+    return boundary
+
+
+def _refusal_types(surface: str) -> tuple[type[BaseException], ...]:
+    """The typed refusal the surface's entry point raises for an undeclared destination."""
+    if surface in ("source", "preview", "judge", "registry", "gateway", "review"):
+        return (OutboundPolicyError,)
+    if surface == "training":
+        from workers.training.object_store_probe import S3ProbeRefused
+
+        return (S3ProbeRefused,)
+    if surface == "secrets":
+        from packages.litellm_client.secret_manager_integration import SecretBackendRefusedError
+
+        return (SecretBackendRefusedError,)
+    if surface == "browser":
+        return (BrowserOriginNotPermittedError,)
+    return pb.BOUNDARY_REFUSALS
+
+
+def _host(host: str) -> str:
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def _dial(surface: str, scheme: str, host: str, port: int) -> str:
+    """One dial through the surface's entry point: `reached`, `refused`, `unreachable`, or
+    `error:<type>` when the entry point itself could not be used."""
+    try:
+        if surface == "browser":
+            require_browser_origin_in_boundary(f"{scheme}://{_host(host)}:{port}", _runtime())
+            return "reached"
+        if surface == "history" or scheme not in ("http", "https"):
+            # Plain TCP (PostgreSQL, Temporal): the boundary's own TCP entry point, which the
+            # readiness probes and the pinned database engine use.
+            pb.connect_in_boundary(_runtime(), surface, scheme, host, port, DIAL_TIMEOUT_S).close()
+            return "reached"
+        call = _entry(surface)
+    except pb.BoundaryTransportError:
+        return "unreachable"
+    except _refusal_types(surface):
+        return "refused"
+    except ImportError as exc:
+        return f"error:{type(exc).__name__}"
+    except OSError:
+        return "unreachable"
+    try:
+        _closing(call(f"{scheme}://{_host(host)}:{port}/", DIAL_TIMEOUT_S))
+    except urllib.error.HTTPError:
+        return "reached"  # an HTTP status is an answer from the destination
+    except pb.BoundaryTransportError:
+        return "unreachable"
+    except _refusal_types(surface):
+        return "refused"
+    except Exception:  # noqa: BLE001 -- any transport failure is "not reached", never a pass
+        return "unreachable"
+    return "reached"
+
+
+def _control(listener: _Listener) -> bool:
+    """A dial with no boundary reaches the listener: a zero count means something."""
+    before = listener.count
+    try:
+        socket.create_connection((_LOOPBACK, listener.port), timeout=2).close()
+    except OSError:
+        return False
+    return listener.settle(before + 1) > before
+
+
+def _refused_check(surface: str, listener: _Listener) -> tuple[str, dict[str, Any]]:
+    before = listener.count
+    outcome = _dial(surface, "tcp" if surface == "history" else "http", _LOOPBACK, listener.port)
+    connections = listener.settle(before + 1) - before
+    control = _control(listener)
+    detail = {"outcome": outcome, "connections": connections, "control_reached": control}
+    if outcome.startswith("error:"):
+        return "not_run", detail
+    if outcome == "refused" and connections == 0 and control:
+        return "refused_no_connection", detail
+    if outcome != "refused":
+        return "not_refused", detail
+    return ("connection_reached_listener" if connections else "control_dial_failed"), detail
+
+
+def _browser_refused_check(listener: _Listener) -> tuple[str, dict[str, Any]]:
+    outcome = _dial("browser", "http", _LOOPBACK, listener.port)
+    detail = {"outcome": outcome, "ingress": True}
+    return ("refused_no_connection" if outcome == "refused" else "not_refused"), detail
+
+
+def _routed_check(surface: str, boundary: pb.PrivateBoundary) -> tuple[str, dict[str, Any]]:
+    endpoints = boundary.surfaces[surface]
+    if not endpoints:
+        return NONE_DECLARED, {"declared": 0}
+    results = {}
+    for endpoint in endpoints:
+        port = endpoint.port
+        if surface == "browser" and port == {"http": 80, "https": 443}.get(endpoint.scheme):
+            # An origin leaves its default port out; the start check reads it that way.
+            outcome = _dial_browser_default(endpoint.scheme, endpoint.host)
+        else:
+            outcome = _dial(surface, endpoint.scheme, endpoint.host, port)
+        results[endpoint.name] = outcome
+    reached = sum(1 for outcome in results.values() if outcome == "reached")
+    if any(outcome.startswith("error:") for outcome in results.values()):
+        return "not_run", {"declared": len(endpoints), "results": results}
+    return f"{reached}/{len(endpoints)}", {"declared": len(endpoints), "results": results}
+
+
+def _dial_browser_default(scheme: str, host: str) -> str:
+    try:
+        require_browser_origin_in_boundary(f"{scheme}://{_host(host)}", _runtime())
+    except BrowserOriginNotPermittedError:
+        return "refused"
+    return "reached"
+
+
+def _dns_check(declared_hosts: set[str]) -> tuple[str, dict[str, Any]]:
+    """Ask the deployment's own resolver for a public name the manifest does not declare."""
+    if PUBLIC_NAME in declared_hosts:
+        return "not_run", {"reason": "the probe name is declared in the manifest"}
+    answer: dict[str, Any] = {"name": PUBLIC_NAME}
+
+    def resolve() -> None:
+        try:
+            found = socket.getaddrinfo(PUBLIC_NAME, 443, type=socket.SOCK_STREAM)
+            answer["addresses"] = sorted({str(item[4][0]) for item in found})
+        except OSError as exc:
+            answer["error"] = type(exc).__name__
+
+    thread = threading.Thread(target=resolve, daemon=True)
+    thread.start()
+    thread.join(10)
+    if thread.is_alive():
+        answer["error"] = "timeout"
+    if answer.get("addresses"):
+        return "answered", answer
+    return "no_answer", answer
+
+
+def collect(out_dir: Path) -> Path:
+    """Collect the evidence for the process's private boundary and write it under `out_dir`."""
+    path = os.environ.get(pb.BOUNDARY_ENV_VAR)
+    boundary = pb.runtime_private_boundary()
+    if path is None or boundary is None:
+        raise pb.InvalidBoundaryRequestError("no private boundary is enforced")
+    manifest = Path(path).read_bytes()
+    declared = {(e.host, e.port) for eps in boundary.surfaces.values() for e in eps}
+    raw: dict[str, bytes] = {BOUNDARY_MANIFEST_RAW: manifest}
+    checks: list[dict[str, Any]] = []
+
+    def add(check_id: str, observed: str, detail: dict[str, Any]) -> None:
+        name = f"{check_id}.json"
+        raw[name] = json.dumps({"check_id": check_id, **detail}, sort_keys=True).encode()
+        check: dict[str, Any] = {"check_id": check_id, "observed": observed}
+        if observed == "not_run":
+            check["reason"] = "the surface's entry point could not be used in this image"
+        else:
+            check["ref"] = name
+        checks.append(check)
+
+    reloaded = pb.load_private_boundary(path)
+    bound = reloaded.digest == boundary.digest and reloaded.boundary_id == boundary.boundary_id
+    add("manifest_bound", "bound" if bound else "manifest_changed_since_start", {"bound": bound})
+    listener = _Listener(declared)
+    try:
+        for surface in BOUNDARY_EVIDENCE_SURFACES:
+            if surface == "browser":
+                add(f"{surface}_refused", *_browser_refused_check(listener))
+            else:
+                add(f"{surface}_refused", *_refused_check(surface, listener))
+            add(f"{surface}_routed", *_routed_check(surface, boundary))
+    finally:
+        listener.close()
+    add("dns_forwarding_closed", *_dns_check({host for host, _ in declared}))
+    return write_probe_evidence(
+        out_dir,
+        BOUNDARY_PROBE,
+        checks,
+        raw,
+        hashlib.sha256(manifest).hexdigest(),
+        subject={"boundary_id": boundary.boundary_id, "boundary_digest": boundary.digest},
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Collect private-boundary evidence.")
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args(argv)
+    if pb.BOUNDARY_ENV_VAR not in os.environ:
+        print("private boundary not enforced: SOVRA_PRIVATE_BOUNDARY is unset", file=sys.stderr)
+        return 2
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            path = collect(args.out)
+    except (pb.PrivacyBoundaryError, OSError, ValueError) as exc:
+        print(f"private boundary evidence not collected: {type(exc).__name__}", file=sys.stderr)
+        return 1
+    print(json.dumps({"evidence": str(path)}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
