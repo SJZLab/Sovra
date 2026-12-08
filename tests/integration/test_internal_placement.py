@@ -3305,29 +3305,29 @@ echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
 rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
 """
 
+
+def _still_running(cmd: str, seconds: int) -> str:
+    """A long-running start step (A3): `cmd` runs in the background for `seconds` and passes
+    (step_ok=1) only if it is still running then, its secret-using start-up done and not failed;
+    it is then stopped. Its exit status is not used: images differ in what `timeout` returns (the
+    Postgres image's exits 0 after a smart shutdown)."""
+    return (
+        f"{cmd} > /dev/null 2>&1 & p=$!; sleep {seconds}; "
+        "if kill -0 $p 2>/dev/null; then echo step_ok=1; kill $p; fi; wait $p; echo step_rc=$?"
+    )
+
+
 # (service, the step it runs, run options): each the shipped service through `docker compose run`
 # with its own image, secrets and mounts; a long-running process is stopped after its secret-using
 # start-up steps.
 ARGV_STEPS = (
     ("temporal-schema", "sh /etc/sovra/schema.sh > /dev/null 2>&1 && echo step_ok=1", ()),
-    (
-        "opensearch",
-        "timeout 40 sh /etc/sovra/start.sh > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
-        (),
-    ),
-    (
-        "argilla-server",
-        "timeout 90 bash /etc/sovra/start.sh server > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
-        (),
-    ),
-    (
-        "mlflow",
-        "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
-        (),
-    ),
+    ("opensearch", _still_running("sh /etc/sovra/start.sh", 40), ()),
+    ("argilla-server", _still_running("bash /etc/sovra/start.sh server", 90), ()),
+    ("mlflow", _still_running("sh /opt/mlflow/entrypoint.sh", 60), ()),
     (
         "postgres",
-        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
+        _still_running("docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf", 60),
         ("-e", "PGDATA=/tmp/sovra-argv-pgdata"),
     ),
 )
