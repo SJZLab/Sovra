@@ -94,7 +94,7 @@ class _Listener:
         else:
             raise OSError("no undeclared loopback port")
         sock.listen(16)
-        sock.settimeout(0.2)
+        sock.settimeout(0.05)
         self._sock = sock
         self.port: int = sock.getsockname()[1]
         self._stop = threading.Event()
@@ -110,12 +110,13 @@ class _Listener:
             self.count += 1
             conn.close()
 
-    def settle(self, want: int) -> int:
-        """The connection count once it reaches `want` or 1.5 s pass."""
-        for _ in range(15):
+    def settle(self, want: int, hundredths: int = 150) -> int:
+        """The connection count once it reaches `want` or the time passes. A connection made
+        before a dial returned is already queued, so it is counted within milliseconds."""
+        for _ in range(hundredths):
             if self.count >= want:
                 break
-            self._stop.wait(0.1)
+            self._stop.wait(0.01)
         return self.count
 
     def close(self) -> None:
@@ -268,7 +269,7 @@ def _control(listener: _Listener) -> bool:
 def _refused_check(surface: str, listener: _Listener) -> tuple[str, dict[str, Any]]:
     before = listener.count
     outcome = _dial(surface, "tcp" if surface == "history" else "http", _LOOPBACK, listener.port)
-    connections = listener.settle(before + 1) - before
+    connections = listener.settle(before + 1, 15) - before
     control = _control(listener)
     detail = {"outcome": outcome, "connections": connections, "control_reached": control}
     if outcome.startswith("error:"):
