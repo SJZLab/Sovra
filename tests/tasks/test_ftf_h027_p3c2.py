@@ -73,6 +73,23 @@ PRODUCTION = ROOT / "tests" / "integration" / "test_internal_production.py"
 PLACEMENT = ROOT / "tests" / "integration" / "test_internal_placement.py"
 SURFACES = zeq.BOUNDARY_EVIDENCE_SURFACES
 PROBE = "private_boundary_enforced"
+# The boundary function every caller of a surface goes through (Control-plane ruling): the
+# collector dials through these and each check's kind names its function.
+ENTRY = {
+    "source": "guarded_fetch_in_boundary",
+    "preview": "guarded_fetch_in_boundary",
+    "data": "urlopen_in_boundary",
+    "training": "urlopen_in_boundary",
+    "judge": "guarded_fetch_in_boundary",
+    "registry": "guarded_fetch_in_boundary",
+    "history": "connect_in_boundary",
+    "browser": "require_browser_origin_in_boundary",
+    "telemetry": "send_boundary_telemetry",
+    "identity": "urlopen_in_boundary",
+    "gateway": "guarded_fetch_in_boundary",
+    "secrets": "urlopen_in_boundary",
+    "review": "guarded_stream_fetch_in_boundary",
+}
 
 
 def check(cid: str, description: str, condition: bool) -> None:
@@ -220,12 +237,14 @@ def test_collect(tmp: Path) -> None:
         dict((c[0], (c[1], c[2])) for c in required)["manifest_bound"]
         == ("boundary_binding", "bound")
         and all(
-            (f"{s}_refused", "boundary_refusal", "refused_no_connection") in required
+            (f"{s}_refused", f"boundary_refusal:{ENTRY[s]}", "refused_no_connection") in required
             for s in SURFACES
         )
         and all(
-            (f"{s}_routed", "boundary_routed", "all_declared_reached") in required for s in SURFACES
+            (f"{s}_routed", f"boundary_routed:{ENTRY[s]}", "all_declared_reached") in required
+            for s in SURFACES
         )
+        and dict(zeq.BOUNDARY_ENTRY_FUNCTIONS) == ENTRY
         and ("dns_forwarding_closed", "dns", "no_answer") in required,
     )
     ev = tmp / "full"
@@ -323,12 +342,6 @@ def test_refused(tmp: Path) -> None:
                 ),
                 ("a dial that was not refused", lambda *_a: "reached", None, "not_refused"),
                 ("a dial that only failed", lambda *_a: "unreachable", None, "not_refused"),
-                (
-                    "an entry point that could not be used",
-                    lambda *_a: "error:ImportError",
-                    None,
-                    "not_run",
-                ),
             ):
                 with contextlib.ExitStack() as stack:
                     if dial is not None:
@@ -458,9 +471,6 @@ def test_routed(tmp: Path) -> None:
     with _enforced(_document(gateway=[_ep("gw", SERVICE)]), tmp):
         boundary = pb.runtime_private_boundary()
         assert boundary is not None
-        with _patched(pbe, "_dial", lambda *_a: "error:ImportError"):
-            got, detail = pbe._routed_check("gateway", boundary)
-        check(cid, f"an unusable entry point is not_run, never a count ({got})", got == "not_run")
         with _patched(pbe, "_dial", lambda *_a: "refused"):
             got, detail = pbe._routed_check("gateway", boundary)
         check(
@@ -504,16 +514,16 @@ def test_routed(tmp: Path) -> None:
         cid,
         "the report applies that rule to routed checks only",
         zeq._check_status(
-            {"kind": "boundary_routed", "observed": "0/1", "ref": "r"},
+            {"kind": "boundary_routed:connect_in_boundary", "observed": "0/1", "ref": "r"},
             {"r"},
-            "boundary_routed",
+            "boundary_routed:connect_in_boundary",
             "all_declared_reached",
         )
         == "failed"
         and zeq._check_status(
-            {"kind": "boundary_routed", "observed": "3/3", "ref": "r"},
+            {"kind": "boundary_routed:connect_in_boundary", "observed": "3/3", "ref": "r"},
             {"r"},
-            "boundary_routed",
+            "boundary_routed:connect_in_boundary",
             "all_declared_reached",
         )
         == "passed"
@@ -1016,6 +1026,10 @@ def test_cli(tmp: Path) -> None:
     )
 
 
+def _sample() -> pb.PrivateBoundary:
+    return pb.parse_private_boundary(_document())
+
+
 def test_measurement() -> None:
     """The collector's own raw calls are a measurement of the boundary, held to three rules:
     the control dial reaches only the collector's listener, the resolver is asked for one
@@ -1093,6 +1107,73 @@ def test_measurement() -> None:
             for t in [n.target]
         },
     )
+    # The collector dials through the boundary's own functions only: it imports no product
+    # wrapper (several are not wired into the product, and importing them would overstate
+    # wiring in the data-flow map).
+    imported = sorted(
+        {
+            node.module if isinstance(node, ast.ImportFrom) else alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import | ast.ImportFrom)
+            for alias in node.names
+            if not (isinstance(node, ast.ImportFrom) and node.module is None)
+        }
+    )
+    product = [
+        m for m in imported if m and m.split(".")[0] in ("app", "apps", "workers", "packages")
+    ]
+    check(
+        cid,
+        f"the collector imports only the boundary's own modules ({product})",
+        product
+        == [
+            "packages.security",
+            "packages.security.browser_origin",
+            "packages.security.outbound_guard",
+            "packages.security.url_policy",
+            "packages.security.zero_egress_qualification_report",
+        ]
+        and "import_module" not in COLLECTOR.read_text(encoding="utf-8")
+        and "__import__" not in COLLECTOR.read_text(encoding="utf-8"),
+    )
+    # Each surface is dialled through the function its checks' kind names, on that surface.
+    calls: list[tuple[str, str]] = []
+
+    def spy(name: str) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            calls.append((name, str(kwargs.get("surface", "telemetry"))))
+            raise pb.DestinationOutsideBoundaryError("spy")
+
+        return call
+
+    with contextlib.ExitStack() as stack:
+        for name in (
+            "guarded_fetch_in_boundary",
+            "guarded_stream_fetch_in_boundary",
+            "urlopen_in_boundary",
+            "send_boundary_telemetry",
+        ):
+            stack.enter_context(_patched(pb, name, spy(name)))
+        stack.enter_context(_patched(pb, "runtime_private_boundary", lambda: _sample()))
+        for surface in SURFACES:
+            if ENTRY[surface] in ("connect_in_boundary", "require_browser_origin_in_boundary"):
+                continue
+            _outcome(lambda surface=surface: pbe._entry(surface)("http://127.0.0.1:9/", 1.0))
+    want_calls = [
+        (ENTRY[s], s)
+        for s in SURFACES
+        if ENTRY[s] not in ("connect_in_boundary", "require_browser_origin_in_boundary")
+    ]
+    check(
+        cid,
+        f"each surface is dialled through its own boundary function ({calls})",
+        calls == want_calls,
+    )
+    check(
+        cid,
+        "an unknown surface has no entry",
+        type(_outcome(lambda: pbe._entry("embedding"))) is KeyError,
+    )
     importers = [
         p.relative_to(ROOT).as_posix()
         for p in sorted((ROOT / "apps" / "api" / "app").rglob("*.py"))
@@ -1135,6 +1216,19 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         "the resolver asked for a name built from its input",
         r"            answer\[\"addresses\"\] = _lookup\(PUBLIC_NAME\)",
         '            answer["addresses"] = _lookup(sorted(declared_hosts or {PUBLIC_NAME})[0])',
+    ),
+    (
+        COLLECTOR,
+        "the collector imports a product wrapper again",
+        r"from packages\.security\.url_policy import ConnectionPolicy\n",
+        "from packages.security.url_policy import ConnectionPolicy\n"
+        "from packages.litellm_client import gateway_transport  # noqa: F401\n",
+    ),
+    (
+        COLLECTOR,
+        "a surface dialled on another surface's name",
+        r"            url, policy, surface=surface, timeout=t\n",
+        '            url, policy, surface="gateway", timeout=t\n',
     ),
     (
         ROOT / "apps" / "api" / "app" / "main.py",

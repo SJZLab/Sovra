@@ -134,14 +134,36 @@ BOUNDARY_EVIDENCE_SURFACES: tuple[str, ...] = (
     "review",
 )
 ROUTED_KIND = "boundary_routed"
+REFUSAL_KIND = "boundary_refusal"
 NONE_DECLARED = "none_declared"
+# The boundary function every caller of a surface goes through, which the collector dials: a
+# check's kind names it, so the evidence says what was exercised. (`browser` is ingress: the
+# API's start check.) That product code reaches its destinations only through these functions
+# is a separate proof (the FTF-H027-P4c-B sweep); the evidence shows that these functions
+# enforce this deployment's manifest. Neither alone is the claim.
+BOUNDARY_ENTRY_FUNCTIONS: Mapping[str, str] = {
+    "source": "guarded_fetch_in_boundary",
+    "preview": "guarded_fetch_in_boundary",
+    "data": "urlopen_in_boundary",
+    "training": "urlopen_in_boundary",
+    "judge": "guarded_fetch_in_boundary",
+    "registry": "guarded_fetch_in_boundary",
+    "history": "connect_in_boundary",
+    "browser": "require_browser_origin_in_boundary",
+    "telemetry": "send_boundary_telemetry",
+    "identity": "urlopen_in_boundary",
+    "gateway": "guarded_fetch_in_boundary",
+    "secrets": "urlopen_in_boundary",
+    "review": "guarded_stream_fetch_in_boundary",
+}
 
 
 def _boundary_required_checks() -> tuple[tuple[str, str, str], ...]:
     checks: list[tuple[str, str, str]] = [("manifest_bound", "boundary_binding", "bound")]
     for surface in BOUNDARY_EVIDENCE_SURFACES:
-        checks.append((f"{surface}_refused", "boundary_refusal", "refused_no_connection"))
-        checks.append((f"{surface}_routed", ROUTED_KIND, "all_declared_reached"))
+        function = BOUNDARY_ENTRY_FUNCTIONS[surface]
+        checks.append((f"{surface}_refused", f"{REFUSAL_KIND}:{function}", "refused_no_connection"))
+        checks.append((f"{surface}_routed", f"{ROUTED_KIND}:{function}", "all_declared_reached"))
     checks.append(("dns_forwarding_closed", "dns", "no_answer"))
     return tuple(checks)
 
@@ -554,7 +576,7 @@ def _check_status(check: Mapping[str, Any], ok_refs: set[str], kind: str, expect
         return "not_run"
     if check.get("ref") not in ok_refs:
         return "unverified"
-    if kind == ROUTED_KIND:
+    if kind.startswith(ROUTED_KIND + ":"):
         return "passed" if routed_observation_passes(check["observed"]) else "failed"
     return "passed" if check["observed"] == expected else "failed"
 

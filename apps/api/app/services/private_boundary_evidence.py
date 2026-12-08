@@ -10,12 +10,13 @@ each check records what was observed, and the report computes the status.
 
 * `manifest_bound` -- the process's boundary is the manifest `SOVRA_PRIVATE_BOUNDARY` names.
 * `<surface>_refused` -- the collector listens on a loopback port the manifest does not declare
-  and dials it through that surface's production entry point (the function the product's own
-  caller uses). Passed only when the typed refusal is raised, the listener saw no connection,
-  and a control dial made without the boundary did reach the same listener. `browser` is
-  ingress: its check is an undeclared origin refused by the start check's own function.
+  and dials it through the boundary function every caller of that surface goes through (named
+  in the check's kind). Passed only when the typed refusal is raised, the listener saw no
+  connection, and a control dial made without the boundary did reach the same listener.
+  `browser` is ingress: its check is an undeclared origin refused by the start check's own
+  function.
 * `<surface>_routed` -- every destination the manifest declares on the surface is dialled
-  through the same entry point; observed is `<reached>/<declared>`, or `none_declared`.
+  through the same function; observed is `<reached>/<declared>`, or `none_declared`.
   `browser` origins are never dialled: each must be admitted by the start check's function.
 * `dns_forwarding_closed` -- the deployment's resolver is asked for one public name the
   manifest does not declare. An answer means the resolver carries queries outside (a path the
@@ -49,6 +50,7 @@ from packages.security.browser_origin import (
 from packages.security.outbound_guard import OutboundPolicyError
 from packages.security.url_policy import ConnectionPolicy
 from packages.security.zero_egress_qualification_report import (
+    BOUNDARY_ENTRY_FUNCTIONS,
     BOUNDARY_EVIDENCE_SURFACES,
     BOUNDARY_MANIFEST_RAW,
     BOUNDARY_PROBE,
@@ -132,57 +134,26 @@ def _closing(response: Any) -> None:
 
 
 def _entry(surface: str) -> Callable[[str, float], Any]:
-    """The surface's production entry point as `call(url, timeout)`: the product's own
-    function, imported from where the product imports it."""
+    """The boundary function every caller of `surface` goes through, as `call(url, timeout)`.
+    No product wrapper is imported here: several are not wired into the product, and the
+    proof that product code reaches its destinations only through these functions is the
+    FTF-H027-P4c-B sweep, not this collector."""
+    function = BOUNDARY_ENTRY_FUNCTIONS[surface]
     policy = _policy()
-    if surface == "source":
-        from app.datasets import (
-            database_api_trace_source_contract_and_fail_closed_validation as trace,
+    if function == "guarded_fetch_in_boundary":
+        return lambda url, t: pb.guarded_fetch_in_boundary(url, policy, surface=surface, timeout=t)
+    if function == "guarded_stream_fetch_in_boundary":
+        return lambda url, t: pb.guarded_stream_fetch_in_boundary(
+            url, policy, surface=surface, method="GET", timeout=t
         )
-
-        return lambda url, t: trace.trace_source_fetch(url, policy, timeout=t)
-    if surface == "preview":
-        from app.datasets import s3_minio_source_validation_metadata_preview as preview
-
-        return lambda url, t: preview.preview_fetch(url, policy, timeout=t)
-    if surface in ("data", "training"):
-        # The boundary's own urllib entry point, which the platform storage client (`data`)
-        # and the training worker's object-store check (`training`) both call. The API package
-        # never imports the worker's GPU-side modules (FTF-0803), so the worker's wrapper is
-        # not called from here; the placement's own live run proves it.
+    if function == "urlopen_in_boundary":
         return lambda url, t: pb.urlopen_in_boundary(
             urllib.request.Request(url),  # noqa: S310 -- http(s) only, see `_dial`
-            boundary=pb.runtime_private_boundary(),
+            boundary=_runtime(),
             surface=surface,
             timeout=t,
         )
-    if surface == "judge":
-        from workers.evaluation import llm_judge_grader
-
-        return lambda url, t: llm_judge_grader._judge_fetch(url, policy, timeout=t)
-    if surface == "registry":
-        from packages.integrations.mlflow import client as mlflow_client
-
-        return lambda url, t: mlflow_client._registry_fetch(url, policy, timeout=t)
-    if surface == "identity":
-        from app.auth import oidc_login
-
-        return lambda url, _t: oidc_login.identity_provider_opener(urllib.request.Request(url))  # noqa: S310
-    if surface == "gateway":
-        from packages.litellm_client import gateway_transport
-
-        return lambda url, t: gateway_transport.gateway_fetch(url, policy, timeout=t)
-    if surface == "secrets":
-        from packages.litellm_client import secret_manager_integration as secrets
-
-        return lambda url, t: secrets._open(urllib.request.Request(url), t)  # noqa: S310
-    if surface == "review":
-        from packages.integrations.argilla import client as argilla_client
-
-        return lambda url, t: argilla_client._review_stream_fetch(
-            url, policy, method="GET", timeout=t
-        )
-    if surface == "telemetry":
+    if function == "send_boundary_telemetry":
         return lambda url, t: pb.send_boundary_telemetry(
             _runtime(),
             url,
@@ -202,14 +173,11 @@ def _runtime() -> pb.PrivateBoundary:
 
 
 def _refusal_types(surface: str) -> tuple[type[BaseException], ...]:
-    """The typed refusal the surface's entry point raises for an undeclared destination."""
-    if surface in ("source", "preview", "judge", "registry", "gateway", "review"):
+    """The typed refusal the surface's boundary function raises for an undeclared destination."""
+    function = BOUNDARY_ENTRY_FUNCTIONS[surface]
+    if function in ("guarded_fetch_in_boundary", "guarded_stream_fetch_in_boundary"):
         return (OutboundPolicyError,)
-    if surface == "secrets":
-        from packages.litellm_client.secret_manager_integration import SecretBackendRefusedError
-
-        return (SecretBackendRefusedError,)
-    if surface == "browser":
+    if function == "require_browser_origin_in_boundary":
         return (BrowserOriginNotPermittedError,)
     return pb.BOUNDARY_REFUSALS
 
@@ -219,8 +187,8 @@ def _host(host: str) -> str:
 
 
 def _dial(surface: str, scheme: str, host: str, port: int) -> str:
-    """One dial through the surface's entry point: `reached`, `refused`, `unreachable`, or
-    `error:<type>` when the entry point itself could not be used."""
+    """One dial through the surface's boundary function: `reached`, `refused` or
+    `unreachable`."""
     try:
         if surface == "browser":
             require_browser_origin_in_boundary(f"{scheme}://{_host(host)}:{port}", _runtime())
@@ -235,8 +203,6 @@ def _dial(surface: str, scheme: str, host: str, port: int) -> str:
         return "unreachable"
     except _refusal_types(surface):
         return "refused"
-    except ImportError as exc:
-        return f"error:{type(exc).__name__}"
     except OSError:
         return "unreachable"
     try:
@@ -274,8 +240,6 @@ def _refused_check(surface: str, listener: _Listener) -> tuple[str, dict[str, An
     connections = listener.settle(before + 1, 15) - before
     control = _control(listener)
     detail = {"outcome": outcome, "connections": connections, "control_reached": control}
-    if outcome.startswith("error:"):
-        return "not_run", detail
     if outcome == "refused" and connections == 0 and control:
         return "refused_no_connection", detail
     if outcome != "refused":
@@ -303,8 +267,6 @@ def _routed_check(surface: str, boundary: pb.PrivateBoundary) -> tuple[str, dict
             outcome = _dial(surface, endpoint.scheme, endpoint.host, port)
         results[endpoint.name] = outcome
     reached = sum(1 for outcome in results.values() if outcome == "reached")
-    if any(outcome.startswith("error:") for outcome in results.values()):
-        return "not_run", {"declared": len(endpoints), "results": results}
     return f"{reached}/{len(endpoints)}", {"declared": len(endpoints), "results": results}
 
 
@@ -360,7 +322,7 @@ def collect(out_dir: Path) -> Path:
         raw[name] = json.dumps({"check_id": check_id, **detail}, sort_keys=True).encode()
         check: dict[str, Any] = {"check_id": check_id, "observed": observed}
         if observed == "not_run":
-            check["reason"] = "the surface's entry point could not be used in this image"
+            check["reason"] = str(detail.get("reason", "not run"))
         else:
             check["ref"] = name
         checks.append(check)
