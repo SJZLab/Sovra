@@ -70,8 +70,8 @@ minutes). `--all-tests-per-mutant` restores the old behaviour.
 
 `--also-test` names an unchanged proof (CI passes every tests/tasks and tests/reference file the
 pull request did not change but which references a changed module). It judges only the mutants
-of the modules its file references, with no fallback and only after the --test commands left
-the mutant green. One that references no mutated module is dropped. One that references a mutated
+of the modules its file references, with no fallback; in the default order it runs after the
+--test commands. One that references no mutated module is dropped. One that references a mutated
 module and is not green on the unmutated tree FAILS the gate (exit 1): the change broke an
 existing proof. With `--drop-red-also-tests` (only for a machine that cannot run that proof; CI
 never passes it) such a proof is dropped and listed instead, because a red test would "kill"
@@ -80,14 +80,24 @@ proven by a merged task test had to be proven a second time (2026-12-02: four pu
 lost a CI round to that).
 
 Order per mutant: the selection above fixes WHICH commands judge a mutant; the order they run in
-is only a matter of time. The command that last killed a mutant of the same function runs first,
-then the one that last killed a mutant of the same file, then the rest in the order above
-(`killer_first`). A mutant survives only when every selected command passes and is killed when
-any one fails, so the order cannot change which mutants survive; `commands_run` in the JSON
-records how many commands each mutant was run against, and a survivor's count is always the full
-selection. Without this, a function only an unchanged proof protects paid for every passing
-proof before it on every one of its mutants (2026-12-08: two pull requests measured 98 and 145
-minutes against the job's 90, all mutants killed).
+is a matter of time. The default order is the --test commands, fastest baseline first, then the
+--also-test commands the same way. The command that last FAILED on a mutant of the same function
+runs first for that function's next mutants (`killer_first`); a timeout is never remembered, and
+a new function starts from the default order again. So `killed_by` names the first command that
+did not pass in the order used, which can be an unchanged proof even where one of the pull
+request's own tests would also have killed the mutant.
+PRECONDITION: this cannot change which mutants survive only while each command's result does
+not depend on which commands ran before it on the same mutant. A mutant survives only when
+every selected command passes and is killed when any one fails; independent commands give the
+same set of failures in any order. The gate has always relied on this: the default order follows
+measured baseline times, which differ from run to run. CI's commands are separate processes; one
+that needs another's leftovers is a defect in that proof. Commands coupled through a shared file
+(one writes what another checks) can be killed or survive by order: pass `--fixed-order` for
+those, which never moves a killer to the front. `commands_run` in the
+JSON records how many commands each mutant was run against; a survivor's is always its whole
+selection. Without the reordering, a function only an unchanged proof protects paid for every
+passing proof before it on each of its mutants (2026-12-08: two pull requests' gates were
+measured by their workers at 98 and 145 minutes against the job's 90, every mutant killed).
 
 Exit: 0 = no unallowlisted survivor; 1 = survivor(s), or the tests are
 already red on the unmutated tree; 2 = usage/configuration error (including
@@ -993,14 +1003,17 @@ def also_tests_for(rel: str, also: list[str], texts: dict[str, str | None]) -> l
     return [cmd for cmd in also if references_module(texts.get(cmd) or "", rel)]
 
 
-def killer_first(chosen: list[str], *recent: str | None) -> list[str]:
-    """`chosen` with the commands in `recent` moved to the front, in that order.
+def killer_first(chosen: list[str], killer: str | None) -> list[str]:
+    """`chosen` with `killer` moved to the front; unchanged when it is None or not selected.
 
-    It only reorders: every command of `chosen` is returned exactly once and nothing is added,
-    so a command that was not selected for the mutant's module never judges it.
+    It only reorders: every entry of `chosen` is returned exactly once (a repeated command keeps
+    its repeats) and nothing is added, so a command that was not selected for the mutant's
+    module never judges it.
     """
-    front = [cmd for cmd in dict.fromkeys(r for r in recent if r is not None) if cmd in chosen]
-    return front + [cmd for cmd in chosen if cmd not in front]
+    if killer is None or killer not in chosen:
+        return list(chosen)
+    at = chosen.index(killer)
+    return [killer, *chosen[:at], *chosen[at + 1 :]]
 
 
 def _sample(mutants: list[Mutant], cap: int) -> list[Mutant]:
@@ -1064,6 +1077,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allowlist", default=None, help=f"default {DEFAULT_ALLOWLIST}")
     ap.add_argument(
         "--operators", default=",".join(OPERATORS), help="comma-separated subset of M1..M10"
+    )
+    ap.add_argument(
+        "--fixed-order",
+        action="store_true",
+        help="never run the last killer of a function first; for test commands whose result "
+        "depends on which commands ran before them (see 'Order per mutant' above)",
     )
     ap.add_argument("--json", dest="json_out", default=None, help="write full results here")
     ap.add_argument("--dry-run", action="store_true", help="list mutants, run nothing")
@@ -1213,8 +1232,8 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
         seconds = {str(b["test"]): float(str(b["duration_s"])) for b in baseline}
         seconds.update(seconds_also)
         per_file = {
-            # The change's own tests first: an also-test only runs for a mutant they leave green,
-            # so a module many old proofs reference costs no more than before when it is killed.
+            # The default order: the change's own tests first, then the unchanged proofs, each
+            # fastest first. The loop below may move one remembered command to the front.
             rel: tests_for(rel, list(args.test), texts, seconds)
             + sorted(
                 also_tests_for(rel, list(also_texts), also_texts),
@@ -1224,10 +1243,9 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
         }
         for rel, chosen in per_file.items():
             print(f"tests      {len(chosen)}/{len(args.test) + len(also_texts)} for {rel}")
-        # The last command that FAILED on a mutant of the same function, and of the same file.
-        # A timeout is never remembered: trying a slow command first would cost, not save.
+        # The last command that FAILED on a mutant of the same function. A timeout is never
+        # remembered: trying a command that hangs first would cost, not save.
         function_killer: dict[tuple[str, str], str] = {}
-        file_killer: dict[str, str] = {}
         for i, m in enumerate(mutants, 1):
             path = root / m.file
             original = originals[m.file]
@@ -1235,12 +1253,8 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
             try:
                 _write_masked(path, m.apply(original))
                 m.status = "SURVIVED"
-                order = killer_first(
-                    per_file[m.file],
-                    function_killer.get((m.file, m.function)),
-                    file_killer.get(m.file),
-                )
-                for cmd in order:
+                killer = None if args.fixed_order else function_killer.get((m.file, m.function))
+                for cmd in killer_first(per_file[m.file], killer):
                     _clear_pyc(Path(pyc_dir), stems)
                     verdict, _, tail = run_command(cmd, root, mutant_env, args.timeout)
                     m.commands_run += 1
@@ -1249,7 +1263,6 @@ def _run(args: argparse.Namespace, t_start: float) -> int:
                         m.killed_by, m.output_tail = cmd, tail
                         if verdict == "FAIL":
                             function_killer[(m.file, m.function)] = cmd
-                            file_killer[m.file] = cmd
                         break
             finally:
                 restore(path, original)

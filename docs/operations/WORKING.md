@@ -66,13 +66,18 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    may read it to exit non-zero at its first failed check; it must not change a passing run. Use
    it before asking for a longer job limit: the mutation job stops at 90 minutes (2026-12-02: two
    pull requests lost a full run to that limit with every mutant so far killed).
-   **The gate runs the last killer first.** The command that last killed a mutant of the same
-   function, then of the same file, runs before the others; which mutants survive does not
-   change. So never edit or reorder a certified proof only to make the gate faster. Under
-   `MUTATION_GATE_MUTANT=1` a task test may also skip its own in-file fault matrix (that matrix
-   proves the proof, not the mutant). Estimate the time from a sample of about 20 mutants; the
-   full run is CI's (2026-12-08: two pull requests measured 98 and 145 minutes with every mutant
-   killed, and a two-hour local full run duplicated CI).
+   **The gate runs a function's last killer first.** The command that last failed on a mutant
+   of the same function runs before the others for that function's next mutants. Which mutants
+   survive does not change while each test command's result does not depend on the commands run
+   before it (CI's task tests are separate processes that build their own fixtures; for
+   commands coupled through a shared file pass `--fixed-order`). So never edit or reorder a
+   certified proof only to make the gate faster. Under `MUTATION_GATE_MUTANT=1` a task test may
+   also skip its own in-file fault matrix (that matrix proves the proof, not the mutant). Rule 3
+   stands: run the gate locally before a push. Only when a full local run would take over an
+   hour, a sample of about 20 mutants with the extrapolated time is enough, stated in the PR;
+   the job's own run (at most 200 mutants) then judges, and the uncapped run stays with the
+   pre-review (2026-12-08: two gates were measured at 98 and 145 minutes with every mutant
+   killed, and a two-hour local full run only repeated what the job does).
    **A proof calls the real control.** A proof on the product path never replaces an admission
    or access control with a double. When the certified control refuses the thing being built,
    stop and ask: a control is not widened inside a slice that only needs to pass it
