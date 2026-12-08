@@ -390,6 +390,8 @@ SECRET_ENV: Mapping[str, str] = {
 # FTF-1003-P4: what a SERVING target's pod may carry beyond a training pod, and nothing else: the
 # one declared claim (read-only) and the endpoint key from the one declared Secret key.
 WORKLOADS = ("training", "serving")
+# The one workload whose target's serving declaration is honoured (a lookup, never a pattern).
+_HONOURS_SERVING: Mapping[str, bool] = {"serving": True}
 SERVING_WEIGHTS_VOLUME = "weights"
 SERVING_KEY_ENV = "SOVRA_SERVING_API_KEY"
 _SECRET_KEY = re.compile(r"[-._a-zA-Z0-9]{1,253}")
@@ -1359,19 +1361,17 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
             expiry = token.get("expirationSeconds", TOKEN_MAX_SECONDS)
             if type(expiry) is not int or expiry > TOKEN_MAX_SECONDS:
                 run.find("object_storage", "storage_token_expiry_too_long", "violated", name)
-    serving = run.target.serving if run.target.workload == "serving" else None
+    serving = run.target.serving if _HONOURS_SERVING.get(run.target.workload) else None
     if run.target.serving is not None and serving is None:
         run.find(
             "job_pod", "serving_declaration_on_training_target", "violated", run.target.workload
         )
-    weights = 0
     allowed_volume = identity.token_volume if identity is not None else None
     for volume in spec.get("volumes") or []:
         kinds = set(volume) - {"name"}
         if kinds == {"emptyDir"} or "hostPath" in kinds:
             continue
         if serving is not None and _identical(volume, serving.volume()):
-            weights += 1
             continue
         if kinds == {"projected"} and (volume.get("name"),) == (allowed_volume,):
             sources = (volume.get("projected") or {}).get("sources") or []
@@ -1425,13 +1425,7 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
     ]
     devices = [d for container in every for d in container.get("volumeDevices") or []]
     named = [v for v in spec.get("volumes") or [] if v.get("name") == SERVING_WEIGHTS_VOLUME]
-    if (
-        weights != 1
-        or len(named) != 1
-        or main is None
-        or not _identical(mounts, [serving.mount()])
-        or devices
-    ):
+    if len(named) != 1 or main is None or not _identical(mounts, [serving.mount()]) or devices:
         run.find(
             "object_storage",
             "storage_injection_unexpected",
@@ -1470,7 +1464,7 @@ def _without_optional_false(entry: object) -> object:
     if not isinstance(source, dict):
         return entry
     ref = source.get("secretKeyRef")
-    if not isinstance(ref, dict) or ref.get("optional", True) is not False:
+    if not isinstance(ref, dict) or ref.get("optional") is not False:
         return entry
     kept = {k: v for k, v in ref.items() if k != "optional"}
     return {**entry, "valueFrom": {**source, "secretKeyRef": kept}}

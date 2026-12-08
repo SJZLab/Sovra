@@ -214,8 +214,8 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
                 **labels,
             }
         for manifest in (*policies, service):
-            for stage in ("dry_run", "created"):
-                live = self._dry_run(manifest) if stage == "dry_run" else self._create(manifest)
+            for stage, submit in (("dry_run", self._dry_run), ("created", self._create)):
+                live = submit(manifest)
                 if not isinstance(live, dict):
                     return live
                 findings = self._exposure(manifest, live)

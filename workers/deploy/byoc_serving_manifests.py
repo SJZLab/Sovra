@@ -178,7 +178,7 @@ def pod_exposure(pod: Mapping[str, object], declaration: ServingPodDeclaration) 
         if e.get("name") == API_KEY_ENV
     ]
     expected = {"name": declaration.api_key_secret, "key": declaration.api_key_secret_key}
-    if [{k: v for k, v in (key or {}).items() if k in expected} for key in keys] != [expected]:
+    if [{field: (key or {}).get(field) for field in expected} for key in keys] != [expected]:
         findings.append("api_key_source")
     if any(
         "value" in e for c in containers for e in c.get("env") or [] if e.get("name") == API_KEY_ENV

@@ -2150,6 +2150,10 @@ def admission_suite(factory: Any) -> None:
         ("workload", lambda: dataclasses.replace(target, workload="Serving")),
         ("serving", lambda: dataclasses.replace(target, serving=SETTINGS.serving)),
         ("claim", lambda: dataclasses.replace(ALLOWANCE, weights_claim="Not_A_Name")),
+        ("claim (not a string)", lambda: dataclasses.replace(ALLOWANCE, weights_claim=5)),
+        ("mount (not a string)", lambda: dataclasses.replace(ALLOWANCE, weights_mount=5)),
+        ("secret (not a string)", lambda: dataclasses.replace(ALLOWANCE, api_key_secret=5)),
+        ("key (not a string)", lambda: dataclasses.replace(ALLOWANCE, api_key_secret_key=5)),
         ("mount", lambda: dataclasses.replace(ALLOWANCE, weights_mount="/weights/../etc")),
         ("mount", lambda: dataclasses.replace(ALLOWANCE, weights_mount="weights")),
         ("secret", lambda: dataclasses.replace(ALLOWANCE, api_key_secret="")),
@@ -2369,6 +2373,11 @@ def admission_suite(factory: Any) -> None:
             KEY_REFUSED,
         ),
         (
+            "an unknown field beside `optional: false` on the key",
+            set_key({"secretKeyRef": {**ref, "optional": False, "Optional ": True}}),
+            KEY_REFUSED,
+        ),
+        (
             "the key from another Secret",
             set_key({"secretKeyRef": {**ref, "name": "other-secret"}}),
             KEY_REFUSED,
@@ -2492,6 +2501,15 @@ def admission_suite(factory: Any) -> None:
                 "read-only",
             )
         ),
+    )
+
+    def scratch(a: dict) -> None:
+        a["spec"]["volumes"].append({"name": "WEIGHTS", "emptyDir": {}})
+        main_of(a)["volumeMounts"].append({"name": "WEIGHTS", "mountPath": "/scratch2"})
+
+    check(
+        f"an emptyDir scratch volume is still only scratch, whatever its name: admitted ({judged(scratch)})",
+        judged(scratch) == ("ADMITTED", []),
     )
     check(
         f"the unchanged serving pod is admitted with no finding ({judged()})",
