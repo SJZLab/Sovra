@@ -20,6 +20,7 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "training") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
