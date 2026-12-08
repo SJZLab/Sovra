@@ -2132,6 +2132,24 @@ def admission_suite(factory: Any) -> None:
         and "serving_declaration_on_training_target"
         in {f["code"] for f in getattr(refused, "findings", ())},
     )
+    built = bk.build_job_pod_manifest
+
+    def labelled(target: Any, name: str) -> dict:
+        made = built(target, name)
+        made["metadata"]["labels"] = {**made["metadata"]["labels"], "set-by-the-builder": "kept"}
+        return made
+
+    from unittest import mock
+
+    with mock.patch.object(bk, "build_job_pod_manifest", labelled):
+        _target, training_pod = training._pod_manifest(
+            t804.policy(), t804.request(gpu_count=0), "sovra-job-x", str(uuid.uuid4()), None
+        )
+    check(
+        f"the provider keeps the labels the pod builder set beside its own ({training_pod['metadata']['labels']})",
+        training_pod["metadata"]["labels"].get("set-by-the-builder") == "kept"
+        and bk.LEASE_LABEL in training_pod["metadata"]["labels"],
+    )
     for label, over in (
         ("another claim", {"weights_claim": "other-claim"}),
         ("a claim the declared name is a prefix of", {"weights_claim": "sovra-weights-2"}),

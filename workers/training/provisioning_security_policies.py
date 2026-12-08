@@ -1455,11 +1455,9 @@ def _serving_container(spec: dict) -> dict | None:
     return only if isinstance(only, dict) else None
 
 
-def _without_optional_false(entry: object) -> object:
+def _without_optional_false(entry: dict) -> dict:
     """An env entry with `secretKeyRef.optional: false` (the API's own default, spelled out)
     read as the entry without it; `optional: true` and every other shape are left as they are."""
-    if not isinstance(entry, dict):
-        return entry
     source = entry.get("valueFrom")
     if not isinstance(source, dict):
         return entry
