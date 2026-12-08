@@ -146,10 +146,12 @@ def child_suite(module: Any = preflight_step) -> None:
             # module over a base layer with a CPU weight and a compute dtype, one over a base
             # layer with neither.
             layer = types.SimpleNamespace(weight=self.base, compute_dtype=torch.bfloat16)
-            self.q.get_base_layer = lambda: layer
-            self.bare = torch.nn.Module()
-            self.bare.lora_A = None
-            self.bare.get_base_layer = object
+            bare: Any = torch.nn.Module()
+            bare.lora_A = None
+            bare.get_base_layer = object
+            self.bare = bare
+            adapted: Any = self.q
+            adapted.get_base_layer = lambda: layer
 
         def forward(self, **inputs: Any) -> Any:
             a, b = (p for n, p in self.named_parameters() if ".lora_" in n)
