@@ -3098,7 +3098,14 @@ def probe_overrides(name: str, run_args: list[str]) -> list[str]:
     for c in containers:
         c["securityContext"] = {**PROBE_CONTAINER_SECURITY, **(c.get("securityContext") or {})}
     spec["containers"] = containers
-    return [*rest, f"--overrides={json.dumps(given)}", "--override-type=strategic"]
+    # The flags go before `--`: what follows it is the container's command.
+    cut = rest.index("--") if "--" in rest else len(rest)
+    return [
+        *rest[:cut],
+        f"--overrides={json.dumps(given)}",
+        "--override-type=strategic",
+        *rest[cut:],
+    ]
 
 
 def run_to_end(name: str, run_args: list[str]) -> tuple[str, str]:
