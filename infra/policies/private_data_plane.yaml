@@ -48,8 +48,9 @@ surfaces:
     - {name: object-store, scheme: http, host: 127.0.0.1, port: 8333, network: 127.0.0.1/32}
   history:
     - {name: temporal, scheme: tcp, host: 127.0.0.1, port: 7233, network: 127.0.0.1/32}
-  browser:
-    - {name: api, scheme: http, host: 127.0.0.1, port: 8080, network: 127.0.0.1/32}
+  # The origins a browser may call the API from (exactly what SOVRA_OIDC_ALLOWED_ORIGIN admits):
+  # the operator's declaration, no default. Undeclared, an enforced API refuses to start.
+  browser: []
   telemetry: []
   identity: []
   gateway: []

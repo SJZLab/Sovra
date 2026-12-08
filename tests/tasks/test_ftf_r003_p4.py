@@ -27,6 +27,7 @@ tests/integration/test_ftf_r003_p4_lease.py):
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
@@ -35,6 +36,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import time
 import unittest.mock
 import uuid
@@ -169,7 +171,7 @@ class Profiles:
         self.gpu = gpu
         self.asked: list[tuple[str, str]] = []
 
-    def leased_gpu(self, worker_id: str, device_uuid: str) -> Any:
+    def leased_profile(self, worker_id: str, device_uuid: str) -> Any:
         self.asked.append((worker_id, device_uuid))
         return self.gpu
 
@@ -872,6 +874,7 @@ def edges_suite() -> None:
     upper = cc.CompiledJob(
         inputs=comp, max_wall_clock_seconds=60.0, organization_id=None,
         project_id=PROJECT.upper(),
+        base_manifest_sha256=cc.load_compiled_inputs(job, digest).base_manifest_sha256,
     )  # fmt: skip
     with unittest.mock.patch.object(tj, "load_compiled_inputs", return_value=upper):
         check(
@@ -1222,10 +1225,15 @@ def profiles_suite() -> None:
     try:
         reader = tj.SqlHardwareProfiles(FACTORY, org, now=lambda: NOW)
         answer[0] = _profile_row()
-        gpu = reader.leased_gpu("Worker-1 ", "GPU-1")
+        gpu = reader.leased_profile("Worker-1 ", "GPU-1")
         check(
-            "the latest unexpired SUPPORTED profile qualifies the leased device: its GPU",
-            gpu == sv.QualifiedGpu(index=1, name="GPU 1", memory_total_bytes=81 << 30),
+            "the latest unexpired SUPPORTED profile, narrowed to the leased device it qualifies",
+            gpu is not None
+            and [(g.index, g.uuid, g.memory_total_bytes) for g in gpu.gpus]
+            == [(1, "GPU-1", 81 << 30)]
+            and gpu.qualified_device_indices == (1,)
+            and gpu.bf16_supported is True
+            and gpu.driver_version == "550.54.15",
         )
         organization, sql, params = calls[-1]
         check(
@@ -1258,26 +1266,27 @@ def profiles_suite() -> None:
         ):
             answer[0] = row
             check(
-                f"profile reader: {label} gives nothing", reader.leased_gpu(WORKER, device) is None
+                f"profile reader: {label} gives nothing",
+                reader.leased_profile(WORKER, device) is None,
             )
         answer[0] = _profile_row(expires_at=(NOW + timedelta(seconds=1)).replace(tzinfo=None))
         check(
             "profile reader: a naive expiry is read as UTC",
-            reader.leased_gpu(WORKER, "GPU-1") is not None,
+            reader.leased_profile(WORKER, "GPU-1") is not None,
         )
         answer[0] = _profile_row(expires_at=NOW.replace(tzinfo=None))
         check("profile reader: a naive expiry at this instant is expired",
-              reader.leased_gpu(WORKER, "GPU-1") is None)  # fmt: skip
+              reader.leased_profile(WORKER, "GPU-1") is None)  # fmt: skip
         default = tj.SqlHardwareProfiles(FACTORY, org)
         answer[0] = _profile_row(expires_at=datetime.now(UTC) + timedelta(hours=1))
         check(
             "profile reader: the default clock is now",
-            default.leased_gpu(WORKER, "GPU-1") is not None,
+            default.leased_profile(WORKER, "GPU-1") is not None,
         )
         answer[0] = _profile_row(expires_at=datetime.now(UTC) - timedelta(seconds=1))
         check(
             "profile reader: the default clock sees an expired row",
-            default.leased_gpu(WORKER, "GPU-1") is None,
+            default.leased_profile(WORKER, "GPU-1") is None,
         )
     finally:
         guards.execute_tenant_scoped, tenant_context.tenant_scoped_session_for = saved
@@ -1306,6 +1315,429 @@ def owned_job(organization_id: str | None, project_id: str | None) -> tuple[Path
         project_id=project_id,
     )
     return prepared.job_directory, cc.inputs_sha256(comp)
+
+
+def gated_job(
+    method: str, dtype: str, *, gate: bool = True, edit: Any = None
+) -> tuple[Path, str, Any]:
+    """A job compiled from a prepared base, its launch gate recorded (FTF-R003-P4-F1) or not."""
+    from workers.training.qlora_eligibility import gate_inputs_of
+    from workers.training.training_job_preparation import prepare_training_job
+
+    case = t2.fix.build(method=method, dtype=dtype, edit=edit)
+    prepared = prepare_training_job(
+        case.config,
+        case.artifact,
+        connection=t2.fix.fx.CONNECTION,
+        workspace_root=case.root,
+        mount_datasets=t2.fix.mount,
+        training_conversations=lambda _m: case.train,
+        fetch=case.store.fetch,
+    )
+    comp = cc.compile_axolotl_inputs(
+        case.config,
+        job_directory=prepared.job_directory,
+        base_directory=prepared.base.directory,
+        renderer=prepared.chat_renderer,
+        splits=case.splits(),
+        launch_gate=gate_inputs_of(case.config.doc, prepared.base) if gate else None,
+    )
+    return prepared.job_directory, cc.inputs_sha256(comp), comp
+
+
+def gpu_profile(*devices: tuple[int, int, int], bf16: bool = True, leased: int = 0) -> Any:
+    """A stored SUPPORTED profile narrowed to the leased device, as `SqlHardwareProfiles`
+    returns it: (index, compute capability major*10+minor, total GiB) per qualified GPU."""
+    from workers.training.nvidia_environment_validation import GpuDevice, SupportedNvidiaProfile
+
+    gpus = tuple(
+        GpuDevice(
+            index=index, name=f"SIMULATED GPU {index}", uuid=f"GPU-{index}",
+            driver_version="550.54.15", memory_total_bytes=gib << 30,
+            memory_free_bytes=gib << 30, compute_capability=(cc_ // 10, cc_ % 10),
+        )
+        for index, cc_, gib in devices
+    )  # fmt: skip
+    full = SupportedNvidiaProfile(
+        status="SUPPORTED", host_profile="linux", in_container=True, driver_version="550.54.15",
+        cuda_version="12.4", torch_version="2.4.0", gpus=gpus,
+        qualified_device_indices=tuple(g.index for g in gpus), bf16_supported=bf16,
+        storage_path="/srv", storage_free_bytes=1 << 40, object_store_bucket="b", probes=(),
+    )  # fmt: skip
+    import dataclasses as dc
+
+    chosen = next(g for g in gpus if g.index == leased)
+    return dc.replace(full, gpus=(chosen,), qualified_device_indices=(chosen.index,))
+
+
+def base_suite() -> None:
+    """FTF-R003-P4-F1 (Law 15): the base the job was compiled against is bound under the inputs
+    digest; a base changed after the compile is never trained on or published."""
+
+    def base_of(job: Path) -> Path:
+        return Path(json.loads((job / "axolotl" / "config.yml").read_text())["base_model"])
+
+    comp, job, digest = compiled()
+    recorded = cc.load_compiled_inputs(job, digest).base_manifest_sha256
+    check(
+        "the compile records the base manifest (FTF-0708-P1's own) under the inputs digest",
+        recorded == sv.base_manifest_sha256(base_of(job))
+        and json.loads((job / "axolotl" / "compiled.json").read_text())["base_manifest_sha256"]
+        == recorded,
+    )
+
+    def changed(label: str, edit: Callable[[Path], object]) -> None:
+        _c, j, d = compiled()
+        record = t3.scratch("rec")
+        source = t2.synthetic_output(t3.scratch("syn") / "output")
+        interp = t3.trainer(source, j / "output", record)
+        edit(base_of(j))
+        store = Store()
+        exit_code, result = run_command(j, d, store=store, interpreter=interp)
+        check(
+            f"a base {label} after the compile: BLOCKED base_modified (got {result})",
+            exit_code == cli.EXIT_BLOCKED
+            and result.get("status") == "BLOCKED"
+            and result.get("code") == "base_modified",
+        )
+        check(
+            f"a base {label}: no child, no beat, nothing published",
+            launches(record) == []
+            and store.beats == []
+            and store.asked == []
+            and not (j / "publication.json").exists(),
+        )
+
+    def first_file(base: Path) -> Path:
+        return sorted(p for p in base.rglob("*") if p.is_file())[0]
+
+    changed("file changed", lambda b: first_file(b).write_bytes(first_file(b).read_bytes() + b" "))
+    changed("file added", lambda b: (b / "extra.bin").write_bytes(b"x"))
+    changed("file removed", lambda b: first_file(b).unlink())
+
+    def symlinked(base: Path) -> None:
+        target = first_file(base)
+        kept = Path(tempfile.mkdtemp()) / "kept"
+        kept.write_bytes(target.read_bytes())
+        target.unlink()
+        target.symlink_to(kept)
+
+    changed("file replaced by a symlink to the same bytes", symlinked)
+
+    # FTF-R003-P4-F2: the window after the run's own check. The base changes during the first
+    # beat (after the lease reads); the supervisor, handed the compiled manifest by the live
+    # path, refuses before any child, on the fresh run and on the resume.
+    class BaseChangedAtFirstBeat(Store):
+        def __init__(self, base: Path) -> None:
+            super().__init__()
+            self.base = base
+
+        def beat(self, token: str) -> Any:
+            if not self.beats:
+                first_file(self.base).write_bytes(b"changed during the first beat")
+            return super().beat(token)
+
+    for path in ("fresh run", "resume"):
+        c, j, d = compiled()
+        record = t3.scratch("rec")
+        out = j / "output"
+        source = t2.synthetic_output(t3.scratch("syn") / "output", steps=(4, 8))
+        if path == "resume":
+            t2.supervise(c, j, t3.trainer(source, out, t3.scratch("r")))
+            shutil.rmtree(out / "checkpoint-8")
+            for leftover in out.iterdir():
+                if leftover.is_file():
+                    leftover.unlink()
+        publication = j / "publication.json"
+        before = t2.sha(publication) if publication.exists() else None
+        configs = sorted(x.name for x in (j / "axolotl").iterdir())
+        late = BaseChangedAtFirstBeat(base_of(j))
+        exit_code, result = run_command(
+            j, d, store=late, interpreter=t3.trainer(source, out, record)
+        )
+        check(
+            f"{path}: the base changed during the first beat: base_modified (got {result})",
+            exit_code != cli.EXIT_SUPPORTED
+            and result.get("status") in ("BLOCKED", "FAILED")
+            and result.get("code") == "base_modified",
+        )
+        check(
+            f"{path}: ...after the first beat, no child, nothing published or written",
+            len(late.beats) >= 1
+            and launches(record) == []
+            and (t2.sha(publication) if publication.exists() else None) == before
+            and sorted(x.name for x in (j / "axolotl").iterdir()) == configs,
+        )
+
+    # The recorded value edited: the manifest digest refuses it.
+    _c, j, d = compiled()
+    manifest = j / "axolotl" / "compiled.json"
+    document = json.loads(manifest.read_text())
+    document["base_manifest_sha256"] = "0" * 64
+    manifest.write_text(json.dumps(document))
+    code_, result = run_command(j, d, store=Store(), interpreter="/nonexistent")
+    check(
+        f"the recorded base manifest edited: inputs_tampered (got {result})",
+        result.get("code") == "inputs_tampered",
+    )
+    # Without the recorded value (an older manifest): never run on trust.
+    _c, j, _d = compiled()
+    manifest = j / "axolotl" / "compiled.json"
+    document = json.loads(manifest.read_text())
+    del document["base_manifest_sha256"]
+    manifest.write_text(json.dumps(document))
+    store = Store()
+    code_, result = run_command(j, t2.sha(manifest), store=store, interpreter="/nonexistent")
+    check(
+        f"a compiled job without its base manifest: base_manifest_missing (got {result})",
+        result.get("code") == "base_manifest_missing" and store.asked == [],
+    )
+    check(
+        "...the loader reads it as absent, never as something else",
+        cc.load_compiled_inputs(j, t2.sha(manifest)).base_manifest_sha256 is None,
+    )
+    for label, value in (("not hex", "z" * 64), ("short", "0" * 63), ("upper case", "A" * 64),
+                         ("not a string", 7)):  # fmt: skip
+        _c, j, _d = compiled()
+        manifest = j / "axolotl" / "compiled.json"
+        document = json.loads(manifest.read_text())
+        document["base_manifest_sha256"] = value
+        manifest.write_text(json.dumps(document))
+        expect(
+            f"a recorded base manifest that is {label}",
+            functools.partial(cc.load_compiled_inputs, j, t2.sha(manifest)),
+            "inputs_tampered",
+            "manifest_unreadable",
+        )
+
+    # The supervisor holds the launch to it too (the window between the run's check and launch),
+    # on the fresh and the resume path, before any child and before a resume config is written.
+    comp, job, digest = compiled()
+    record = t3.scratch("rec")
+    spy = t3.script(f'echo "$@" >> {record}/launches\nexit 1\n')
+    expect(
+        "the supervisor, handed another base manifest",
+        lambda: sv.supervise_axolotl_run(
+            comp, job_directory=job, device="cpu", wall_clock_seconds=60, interpreter=spy,
+            compiled_base_sha256="0" * 64,
+        ),
+        "base_modified",
+        "base_differs_from_the_compiled_base",
+    )  # fmt: skip
+    check("...before any child", launches(record) == [])
+    out = job / "output"
+    first = t2.synthetic_output(t3.scratch("syn") / "output", steps=(4, 8))
+    t2.supervise(comp, job, t3.trainer(first, out, t3.scratch("r")))
+    configs = sorted(p.name for p in (job / "axolotl").iterdir())
+    expect(
+        "a resume onto another base",
+        lambda: sv.resume_axolotl_run(
+            comp, job_directory=job, step=4, device="cpu", wall_clock_seconds=60,
+            interpreter=spy, compiled_base_sha256="0" * 64,
+        ),
+        "base_modified",
+    )  # fmt: skip
+    check(
+        "...no resume config written, no child",
+        sorted(p.name for p in (job / "axolotl").iterdir()) == configs and launches(record) == [],
+    )
+    check(
+        "the compile refuses a base that is not plain files",
+        _compile_refusal_on_symlinked_base() == "base_modified",
+    )
+
+
+def _compile_refusal_on_symlinked_base() -> str | None:
+    from workers.training.training_job_preparation import prepare_training_job
+
+    case = t2.fix.build()
+    prepared = prepare_training_job(
+        case.config,
+        case.artifact,
+        connection=t2.fix.fx.CONNECTION,
+        workspace_root=case.root,
+        mount_datasets=t2.fix.mount,
+        training_conversations=lambda _m: case.train,
+        fetch=case.store.fetch,
+    )
+    target = sorted(p for p in prepared.base.directory.rglob("*") if p.is_file())[0]
+    kept = Path(tempfile.mkdtemp()) / "kept"
+    kept.write_bytes(target.read_bytes())
+    target.unlink()
+    target.symlink_to(kept)
+    try:
+        cc.compile_axolotl_inputs(
+            case.config,
+            job_directory=prepared.job_directory,
+            base_directory=prepared.base.directory,
+            renderer=prepared.chat_renderer,
+            splits=case.splits(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return str(getattr(exc, "code", type(exc).__name__))
+    return None
+
+
+def gate_suite() -> None:
+    """FTF-R003-P4-F1: on `--device cuda` the job is judged on the leased GPU by FTF-0709's gate,
+    on the inputs the compile recorded, before any beat or child; nothing runs on trust."""
+    from workers.training import qlora_eligibility as qe
+
+    def refused_on(label: str, code: str, job: Path, digest: str, profile: Any) -> None:
+        record = t3.scratch("rec")
+        spy = t3.script(f'echo "$@" >> {record}/launches\nexit 1\n')
+        store = Store()
+        exit_code, result = run_command(
+            job, digest, store=store, interpreter=spy, device="cuda", profiles=Profiles(profile)
+        )
+        check(
+            f"{label}: BLOCKED {code} (got {result})",
+            exit_code == cli.EXIT_BLOCKED
+            and result.get("status") == "BLOCKED"
+            and result.get("code") == code,
+        )
+        check(
+            f"{label}: no child started, no beat sent",
+            launches(record) == [] and store.beats == [] and store.bound is None,
+        )
+
+    # The certifier's probe: a real QLoRA fp16 compile on an 8 GiB SM 6.1 card.
+    qlora16, qlora16_digest, _c = gated_job("qlora", "fp16")
+    refused_on(
+        "the certifier's probe: QLoRA fp16 on an 8 GiB SM 6.1 GPU",
+        "qlora_device_unsupported",
+        qlora16,
+        qlora16_digest,
+        gpu_profile((0, 61, 8)),
+    )
+    refused_on(
+        "QLoRA on SM 7.0", "qlora_device_unsupported", qlora16, qlora16_digest,
+        gpu_profile((0, 70, 80)),
+    )  # fmt: skip
+    refused_on(
+        "QLoRA whose peak bytes exceed the leased GPU",
+        "qlora_memory_overrun",
+        qlora16,
+        qlora16_digest,
+        gpu_profile((0, 80, 0)),
+    )
+    qlora_bf16, qlora_bf16_digest, _c = gated_job("qlora", "bf16")
+    refused_on(
+        "QLoRA bf16 where bf16 is not proven on the leased GPU",
+        "bf16_not_proven",
+        qlora_bf16,
+        qlora_bf16_digest,
+        gpu_profile((0, 80, 80), bf16=False),
+    )
+    lora_bf16, lora_bf16_digest, _c = gated_job("lora", "bf16")
+    refused_on(
+        "LoRA bf16 where bf16 is not proven on the leased GPU",
+        "bf16_not_proven",
+        lora_bf16,
+        lora_bf16_digest,
+        gpu_profile((0, 80, 80), bf16=False),
+    )
+    # Missing gate inputs: never run on trust.
+    for method, dtype in (("qlora", "fp16"), ("qlora", "bf16"), ("lora", "bf16")):
+        job, digest, _c = gated_job(method, dtype, gate=False)
+        refused_on(
+            f"a {method}/{dtype} job compiled without its launch gate",
+            "launch_gate_missing",
+            job,
+            digest,
+            gpu_profile((0, 80, 80)),
+        )
+    # Recorded gate inputs edited after the compile: the manifest digest refuses them.
+    tampered, _d, _c = gated_job("qlora", "fp16")
+    manifest = tampered / "axolotl" / "compiled.json"
+    document = json.loads(manifest.read_text())
+    document["launch_gate"]["model_facts"]["parameter_count"] = 1
+    manifest.write_text(json.dumps(document))
+    refused_on(
+        "launch gate inputs edited after the compile",
+        "inputs_tampered",
+        tampered,
+        _d,
+        gpu_profile((0, 80, 80)),
+    )
+    # Eligible on the leased GPU: the supervisor is reached (its first child, the device probe,
+    # is launched; the real GPU run is the owed row).
+    for label, job, digest, profile in (
+        ("QLoRA fp16 on a qualifying leased GPU", qlora16, qlora16_digest,
+         gpu_profile((0, 61, 8), (1, 80, 80), leased=1)),
+        ("LoRA bf16 with bf16 proven", lora_bf16, lora_bf16_digest, gpu_profile((0, 80, 80))),
+    ):  # fmt: skip
+        record = t3.scratch("rec")
+        spy = t3.script(f'echo "$@" >> {record}/launches\nexit 1\n')
+        store = Store()
+        run_command(job, digest, store=store, interpreter=spy, device="cuda",
+                    profiles=Profiles(profile))  # fmt: skip
+        check(
+            f"{label}: the supervisor starts its first child on the leased GPU",
+            any("device_probe.py" in line for line in launches(record))
+            and [b.last_state for b in store.beats][:1] == ["starting"],
+        )
+    # The gate itself, on recorded inputs.
+    gate = json.loads((qlora16 / "axolotl" / "compiled.json").read_text())["launch_gate"]
+    config = json.loads((qlora16 / "axolotl" / "config.yml").read_text())
+    check(
+        "the compile records the gate's inputs for a 4-bit job, none for an fp32 LoRA job",
+        gate["format"] == qe.LAUNCH_GATE_FORMAT
+        and gate["doc"]["method"] == "qlora"
+        and gate["model_facts"]["parameter_count"] > 0
+        and gate["target_tensors"]
+        and cc.load_compiled_inputs(qlora16, qlora16_digest).launch_gate == gate
+        and cc.load_compiled_inputs(*compiled()[1:]).launch_gate is None,
+    )
+    eligible = qe.judge_launch_gate(gate, config, gpu_profile((0, 80, 80)))
+    check(
+        "an eligible 4-bit job: judged on the leased device",
+        eligible is not None and eligible.device_index == 0 and eligible.required_bytes > 0,
+    )
+    two = gpu_profile((0, 80, 80), (1, 80, 80))
+    import dataclasses as dc
+
+    both = dc.replace(two, gpus=(*two.gpus, *gpu_profile((1, 80, 80), leased=1).gpus),
+                      qualified_device_indices=(0, 1))  # fmt: skip
+    for label, args, code in (
+        ("more than one device", (gate, config, both), "qlora_memory_unverified"),
+        ("no profile", (gate, config, None), "qlora_device_unsupported"),
+        ("no recorded facts", ({**gate, "model_facts": None, "model_facts_error": "x"}, config,
+                               gpu_profile((0, 80, 80))), "qlora_model_unsupported"),
+        ("a quantized target weight", ({**gate, "target_tensors": [[n, "I8", s]
+                                        for n, _d, s in gate["target_tensors"]]}, config,
+                                       gpu_profile((0, 80, 80))), "qlora_model_unsupported"),
+        ("an unreadable gate", ({**gate, "target_tensors": "x"}, config,
+                                gpu_profile((0, 80, 80))), "launch_gate_missing"),
+        ("another gate format", ({**gate, "format": 2}, config, gpu_profile((0, 80, 80))),
+         "launch_gate_missing"),
+        ("4-bit asked by load_in_4bit alone", (None, {"load_in_4bit": True},
+                                               gpu_profile((0, 80, 80))), "launch_gate_missing"),
+    ):  # fmt: skip
+        check(
+            f"the gate refuses {label}: {code}",
+            code_of_gate(functools.partial(qe.judge_launch_gate, *args)) == code,
+        )
+    check(
+        "an fp32 / fp16 LoRA job needs no gate",
+        qe.judge_launch_gate(None, {"adapter": "lora", "bf16": False, "fp16": True}, None) is None,
+    )
+    check(
+        "...and the compile records none for it (fp32 and fp16 LoRA)",
+        all(
+            qe.gate_inputs_of({"method": "lora", "precision": {"compute_dtype": dtype}}, None)  # type: ignore[arg-type]
+            is None
+            for dtype in ("fp32", "fp16")
+        ),
+    )
+
+
+def code_of_gate(action: Callable[[], object]) -> str | None:
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001
+        return str(getattr(exc, "code", type(exc).__name__))
+    return None
 
 
 def owner_suite() -> None:
@@ -1418,11 +1850,13 @@ def main() -> None:
     # Cheapest first: under the mutation gate the first failed check ends the run.
     store_suite()
     wiring_suite()
-    inputs_suite()
     edges_suite()
     lease_suite()
     published_suite()
     owner_suite()
+    gate_suite()
+    base_suite()
+    inputs_suite()  # ten seconds of real compiles: after every suite that needs none
     budget_suite()
     run_suite()
     if FAILURES:

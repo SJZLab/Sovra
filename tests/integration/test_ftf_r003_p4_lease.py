@@ -14,9 +14,10 @@ hardware profiles.
   - the same lease asked for another project or job (the heartbeat row's binding), by another
     holder, from another organization (row-level security), and an unknown lease all answer the
     identical `lease_not_found`; a released lease is `lease_not_active`;
-  - `SqlHardwareProfiles.leased_gpu`: the latest unexpired SUPPORTED profile this worker recorded
-    qualifies the leased device; another worker's, another organization's, an expired one, a device
-    a later profile no longer qualifies and a device it does not list give nothing.
+  - `SqlHardwareProfiles.leased_profile`: the latest unexpired SUPPORTED profile this worker
+    recorded qualifies the leased device (and is returned narrowed to it); another worker's,
+    another organization's, an expired one, a device a later profile no longer qualifies and a
+    device it does not list give nothing.
 
 Needs SOVRA_DATABASE_URL (the migration role) and SOVRA_APP_DB_PASSWORD. Run as CI does:
 `uv run python3 tests/integration/test_ftf_r003_p4_lease.py`.
@@ -129,7 +130,19 @@ def _published_job() -> tuple[Path, str]:
     job = Path(tempfile.mkdtemp(prefix="ftfr003p4-")) / training_sha
     inputs = job / "axolotl"
     inputs.mkdir(parents=True)
-    config = _canonical({"adapter": "lora", "bf16": False, "fp16": False, "load_in_4bit": False})
+    # FTF-R003-P4-F1: the run requires the base the compile recorded, so the job has a real one.
+    base = job.parent / "base"
+    base.mkdir()
+    (base / "weights.bin").write_bytes(b"base weights")
+    config = _canonical(
+        {
+            "adapter": "lora",
+            "base_model": str(base),
+            "bf16": False,
+            "fp16": False,
+            "load_in_4bit": False,
+        }
+    )
     (inputs / "config.yml").write_bytes(config)
     datasets = []
     for role in ("train", "validation"):
@@ -148,6 +161,7 @@ def _published_job() -> tuple[Path, str]:
         )
     manifest = _canonical(
         {
+            "base_manifest_sha256": sv.base_manifest_sha256(base),
             "format": 1,
             "max_wall_clock_seconds": 60.0,
             "training_config_sha256": training_sha,
@@ -273,6 +287,17 @@ def main() -> None:
     )
     check("...the lease was not beaten (no heartbeat row)", beats_of(held.lease_id) == [])
 
+    # FTF-R003-P4-F1: a base that is not the compiled one is refused before the first beat.
+    weights = job_directory.parent / "base" / "weights.bin"
+    weights.write_bytes(b"other weights")
+    rc, modified = run()
+    check(
+        f"the base changed after the compile: BLOCKED base_modified ({rc} {modified})",
+        rc == cli_module.EXIT_BLOCKED and modified.get("code") == "base_modified",
+    )
+    check("...the lease was not beaten (no heartbeat row)", beats_of(held.lease_id) == [])
+    weights.write_bytes(b"base weights")
+
     rc, result = run()
     check(
         f"a real ACTIVE lease of the holder, a complete publication: ALREADY_PUBLISHED ({result})",
@@ -396,23 +421,25 @@ def main() -> None:
             factory, org, _profile(suffix), worker_id="worker-r003p4", request_id="req-r003p4"
         )
     reader = SqlHardwareProfiles(factory, org_a)
-    gpu = reader.leased_gpu("worker-r003p4", f"GPU-sim-r003p4-{suffix}-0")
+    gpu = reader.leased_profile("worker-r003p4", f"GPU-sim-r003p4-{suffix}-0")
     check(
         f"the recorded SUPPORTED profile qualifies the leased device ({gpu})",
-        gpu is not None and (gpu.index, gpu.memory_total_bytes) == (0, 80 * GIB),
+        gpu is not None
+        and (gpu.gpus[0].index, gpu.gpus[0].memory_total_bytes, gpu.qualified_device_indices)
+        == (0, 80 * GIB, (0,)),
     )
     check(
         "another worker's profile gives nothing",
-        reader.leased_gpu("worker-other", f"GPU-sim-r003p4-{suffix}-0") is None,
+        reader.leased_profile("worker-other", f"GPU-sim-r003p4-{suffix}-0") is None,
     )
     check(
         "a device the profile does not list gives nothing",
-        reader.leased_gpu("worker-r003p4", "GPU-other") is None,
+        reader.leased_profile("worker-r003p4", "GPU-other") is None,
     )
     other_org = SqlHardwareProfiles(factory, uuid.uuid4())
     check(
         "an organization with no profile of its own sees none (row-level security)",
-        other_org.leased_gpu("worker-r003p4", f"GPU-sim-r003p4-{suffix}-0") is None,
+        other_org.leased_profile("worker-r003p4", f"GPU-sim-r003p4-{suffix}-0") is None,
     )
     recording.record_hardware_profile_result(
         factory, org_a, _profile(suffix, qualified=(1,)), worker_id="worker-r003p4",
@@ -420,19 +447,19 @@ def main() -> None:
     )  # fmt: skip
     check(
         "the latest profile decides: a device it no longer qualifies gives nothing",
-        reader.leased_gpu("worker-r003p4", f"GPU-sim-r003p4-{suffix}-0") is None
-        and reader.leased_gpu("worker-r003p4", f"GPU-sim-r003p4-{suffix}-1") is not None,
+        reader.leased_profile("worker-r003p4", f"GPU-sim-r003p4-{suffix}-0") is None
+        and reader.leased_profile("worker-r003p4", f"GPU-sim-r003p4-{suffix}-1") is not None,
     )
     later = SqlHardwareProfiles(
         factory, org_a, now=lambda: datetime.now(UTC) + timedelta(days=3650)
     )
     check(
         "an expired profile gives nothing",
-        later.leased_gpu("worker-r003p4", f"GPU-sim-r003p4-{suffix}-1") is None,
+        later.leased_profile("worker-r003p4", f"GPU-sim-r003p4-{suffix}-1") is None,
     )
     check(
         "...while organization B's own profile is still read for B",
-        SqlHardwareProfiles(factory, org_b).leased_gpu(
+        SqlHardwareProfiles(factory, org_b).leased_profile(
             "worker-r003p4", f"GPU-sim-r003p4-{suffix}-0"
         )
         is not None,
@@ -443,7 +470,7 @@ def main() -> None:
     )
     check(
         "a newer BLOCKED profile after a SUPPORTED one gives nothing",
-        SqlHardwareProfiles(factory, org_b).leased_gpu(
+        SqlHardwareProfiles(factory, org_b).leased_profile(
             "worker-r003p4", f"GPU-sim-r003p4-{suffix}-0"
         )
         is None,
@@ -459,8 +486,8 @@ def main() -> None:
     device1 = f"GPU-sim-r003p4-{suffix}-1"
     check(
         "a profile is read until its expiry instant and not at it",
-        before.leased_gpu("worker-r003p4", device1) is not None
-        and at.leased_gpu("worker-r003p4", device1) is None,
+        before.leased_profile("worker-r003p4", device1) is not None
+        and at.leased_profile("worker-r003p4", device1) is None,
     )
     finish()
 

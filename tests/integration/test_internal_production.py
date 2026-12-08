@@ -160,6 +160,7 @@ LINKS = {
     ("argilla-worker", "opensearch", 9200),
     ("temporal", "postgres", 5432),
     ("temporal-schema", "postgres", 5432),
+    ("temporal", "openbao", 8200),
 }
 # The API's links to the organisation's identity provider and LiteLLM gateway: an ipBlock of each
 # one's declared network, its port only. In CI both are one stub outside the release.
@@ -192,6 +193,7 @@ PROVIDED_LINKS = {
     ("factory-api", "openbao", 8200),
     ("factory-api", "argilla", 6900),
     ("factory-api", "temporal", 7233),
+    ("temporal", "openbao", 8200),
     *(
         (src, "redis" if port == 6379 else "opensearch", port)
         for src in ("argilla", "argilla-worker")
@@ -615,11 +617,132 @@ def check_rendered(docs: Docs) -> list[str]:
         == ["/bin/sh", "/etc/sovra/start/schema.sh"],
         "Temporal's schema is not the explicit Job's (or an auto-setup image is deployed)",
     )
+    # FTF-R008-P2b: the server starts only after its schema-wait init container has seen both
+    # schemas at the newest version the admin-tools image ships, over verified TLS, the password in
+    # psql's environment; a bounded wait fails it visibly.
+    t_tmpl: dict[str, Any] = next((t for n, t in pods if n == "temporal"), {"spec": {}})
+    t_init = t_tmpl["spec"].get("initContainers") or []
+    waiter = [c for c in t_init if c["name"] == "schema-wait"]
+    check(
+        "R04",
+        bool(t_init)
+        and t_init[0]["name"] == "schema-wait"
+        and len(waiter) == 1
+        and waiter[0].get("command") == ["/bin/sh", "/etc/sovra/start/schema.sh", "wait"]
+        and waiter[0].get("image") == (containers.get("temporal-schema") or {}).get("image")
+        and 'if [ "${1:-}" = wait ]; then' in t_schema
+        and "SELECT curr_version FROM schema_version WHERE version_partition = 0" in t_schema
+        and '[ "$have" = "$want" ]' in t_schema
+        and "sslmode=verify-full sslrootcert=/etc/sovra/provided-ca/ca.crt" in t_schema
+        and "limit=${SOVRA_SCHEMA_WAIT_SECONDS:-600}" in t_schema
+        and "PGPASSWORD=$SQL_PASSWORD" in t_schema,
+        "Temporal's server can start before its schema is at the version it needs",
+    )
     check(
         "R04",
         t_env.get("NUM_HISTORY_SHARDS") == "512",
         "Temporal's history shard count is not the chart value (512)",
     )
+    # FTF-R008-P2b (Control-plane ruling D2(a)): the frontend authorizes every call (built-in
+    # authorizer and JWT claim mapper, keys from OpenBao's identity issuer over verified HTTPS); it
+    # accepts only the client CA; Temporal's own services use the internal frontend.
+    check(
+        "R04",
+        "export TEMPORAL_AUTH_AUTHORIZER=default TEMPORAL_AUTH_CLAIM_MAPPER=default" in t_start
+        and 'export TEMPORAL_JWT_KEY_SOURCE1="$SOVRA_TEMPORAL_JWKS_URL" TEMPORAL_JWT_PERMISSIONS_CLAIM=permissions'
+        in t_start
+        and t_env.get("SOVRA_TEMPORAL_JWKS_URL")
+        == "https://openbao:8200/v1/identity/oidc/.well-known/keys"
+        and t_env.get("SSL_CERT_FILE") == "/etc/sovra/placement-ca/ca.crt",
+        "Temporal's frontend does not authorize with tokens from OpenBao's issuer over verified HTTPS",
+    )
+    check(
+        "R04",
+        "export TEMPORAL_TLS_CLIENT1_CA_CERT=$T/client-ca.crt TEMPORAL_TLS_CLIENT2_CA_CERT=$T/client-ca.crt"
+        in t_start
+        and "export USE_INTERNAL_FRONTEND=true SERVICES=frontend:internal-frontend:history:matching:worker"
+        in t_start,
+        "Temporal's frontend accepts another CA than its client CA, or its own services use the frontend",
+    )
+    # FTF-R008-P2b: OpenSearch's users and roles come only from its security-admin container (the
+    # admin certificate's DN is the only admin DN; the node never seeds them from files), and a
+    # changed Secret rolls the OpenSearch and Argilla pods.
+    os_set: dict[str, Any] = next(
+        (t for n, t in pods if n == "opensearch"), {"spec": {"containers": []}}
+    )
+    admin_c = [c for c in os_set["spec"]["containers"] if c["name"] == "security-admin"]
+    check(
+        "R04",
+        "allow_default_init_securityindex" not in os_start
+        and 'plugins.security.authcz.admin_dn: ["CN=sovra-opensearch-admin"]' in os_start
+        and len(admin_c) == 1
+        and admin_c[0].get("command") == ["/bin/sh", "/etc/sovra/start/start.sh", "admin"]
+        and {"ip": "127.0.0.1", "hostnames": ["opensearch"]}
+        in (os_set["spec"].get("hostAliases") or []),
+        "OpenSearch's users are not applied by its security-admin container alone (or another admin DN)",
+    )
+    # H2: the admin key and the security-admin container's memory volume are invisible to the
+    # node: no shared process namespace, and neither volume among the node container's mounts.
+    os_node = [c for c in os_set["spec"]["containers"] if c["name"] == "opensearch"]
+    node_mounts = {m["name"] for c in os_node for m in c.get("volumeMounts") or []}
+    check(
+        "R04",
+        os_set["spec"].get("shareProcessNamespace") is False
+        and len(os_node) == 1
+        and not node_mounts & {"opensearch-admin", "admin-tmp"},
+        "OpenSearch's node can see the admin key (shared process namespace or a shared mount)",
+    )
+    # The pod is Ready only after this start's apply (marker cleared first, set after the apply),
+    # and the unencrypted admin key copy is in memory on a read-only root (13:28Z (1), (4)).
+    admin_tmp: dict[str, Any] = next(
+        (v for v in os_set["spec"].get("volumes") or [] if v["name"] == "admin-tmp"), {}
+    )
+    sa = admin_c[0] if admin_c else {}
+    probe = ((sa.get("readinessProbe") or {}).get("exec") or {}).get("command")
+    apply_at = os_start.find("securityadmin.sh -cd")
+    check(
+        "R04",
+        probe == ["test", "-f", "/tmp/sovra-applied"]
+        and -1 < os_start.find("rm -f /tmp/sovra-applied") < apply_at
+        and os_start.find("touch /tmp/sovra-applied") > apply_at > -1
+        and "|| true" not in os_start[apply_at : os_start.find("touch /tmp/sovra-applied")]
+        and """trap 'rm -rf "$S"' EXIT""" in os_start
+        and '[ -n "$admin_hash" ] && [ -n "$argilla_hash" ]' in os_start,
+        "OpenSearch's pod can be Ready before this start's security apply succeeded",
+    )
+    check(
+        "R04",
+        (admin_tmp.get("emptyDir") or {}).get("medium") == "Memory"
+        and (sa.get("securityContext") or {}).get("readOnlyRootFilesystem") is True,
+        "the admin key's rewrap is not on a memory volume under a read-only root",
+    )
+    check(
+        "R04",
+        "export TEMPORAL_JWT_KEY_REFRESH=1m" in t_start,
+        "Temporal's signing-key refresh interval is not the stated 1m",
+    )
+    check(
+        "R04",
+        'plugins.security.nodes_dn: ["CN=opensearch"]' in os_start
+        and "plugins.security.ssl.http.clientauth_mode: OPTIONAL" in os_start
+        and "plugins.security.ssl.http.pemtrustedcas_filepath: sovra-ca/ca.crt" in os_start
+        and "plugins.security.ssl.transport.pemtrustedcas_filepath: sovra-ca/ca.crt" in os_start,
+        "OpenSearch's node DN, HTTP client-certificate mode or trusted CA is not pinned",
+    )
+    for name in ("opensearch", "argilla", "argilla-worker"):
+        pod_tmpl: dict[str, Any] = next((t for n, t in pods if n == name), {"metadata": {}})
+        check(
+            "R04",
+            re.fullmatch(
+                r"[0-9a-f]{64}",
+                str(
+                    (pod_tmpl["metadata"].get("annotations") or {}).get(
+                        "sovra.dev/opensearch-users-checksum"
+                    )
+                ),
+            ),
+            f"{name}: a rotated OpenSearch password would not roll it",
+        )
 
     # Control-plane condition (2026-12-03): every PostgreSQL client is verify-full with a root
     # certificate, wherever an sslmode could be set (PGSSLMODE, or a URL / argument naming one),
@@ -650,6 +773,16 @@ def check_rendered(docs: Docs) -> list[str]:
                 f"service {svc['metadata']['name']}: port {port.get('name')} is not a TLS port",
             )
 
+    # Temporal (FTF-R008-P2b): the chart creates no OpenBao OIDC key or role. Every role on the
+    # signing key whose template emits `permissions` can mint a token Temporal accepts, so creating
+    # them stays with the operator's OpenBao policy (README "Temporal").
+    rendered = json.dumps(docs)
+    check(
+        "R04",
+        "identity/oidc/role" not in rendered and "identity/oidc/key" not in rendered,
+        "the chart creates an OpenBao OIDC key or role (a new way to mint Temporal tokens)",
+    )
+
     # R05 no key material outside a TLS Secret
     for d in docs:
         if d.get("kind") == "Secret" and d.get("type") == "kubernetes.io/tls":
@@ -661,9 +794,13 @@ def check_rendered(docs: Docs) -> list[str]:
                 base64.b64decode(v).decode("utf-8", "replace")
                 for v in (d.get("data") or {}).values()
             )
+        # Key material is a PEM private-key block: its header followed by base64 (in the JSON
+        # text a line break is the two characters \n). A script that only names the labels (the
+        # OpenSearch admin key's PKCS#8 rewrap, FTF-R008-P2b) holds no key.
+        pem = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s|\\n)*[A-Za-z0-9+/=]{20,}")
         check(
             "R05",
-            "PRIVATE KEY" not in text and "PRIVATE KEY" not in decoded,
+            not pem.search(text) and not pem.search(decoded),
             f"{d.get('kind')} {d.get('metadata', {}).get('name')}: holds a private key",
         )
 
@@ -732,8 +869,9 @@ def certificates(docs: Docs) -> tuple[Any, dict[str, Any]]:
     certs = {}
     for d in by_kind(docs, "Secret"):
         data = d.get("data") or {}
-        if "sovra.dev/temporal-tls" in d["metadata"].get("labels", {}):
-            continue  # Temporal's own CA set (check_temporal_certificates)
+        labels = d["metadata"].get("labels", {})
+        if "sovra.dev/temporal-tls" in labels or "sovra.dev/opensearch-tls" in labels:
+            continue  # Temporal's and OpenSearch's own CAs (their own checks)
         if d.get("type") == "kubernetes.io/tls":
             certs[d["metadata"]["labels"]["app.kubernetes.io/name"]] = (
                 x509.load_pem_x509_certificate(base64.b64decode(data["tls.crt"]))
@@ -758,10 +896,9 @@ def check_certificates(docs: Docs) -> list[str]:
         return ["R06: not exactly one CA Secret"]
     if set(ca_secrets[0]["data"]) != {"ca.crt"}:
         errors.append("R06: the CA Secret holds more than its certificate")
-    if set(certs) != TLS_PODS - {"temporal"}:
-        errors.append(
-            f"R06: certificates for {sorted(certs)}, not {sorted(TLS_PODS - {'temporal'})}"
-        )
+    placement_pods = TLS_PODS - {"temporal", "opensearch"}
+    if set(certs) != placement_pods:
+        errors.append(f"R06: certificates for {sorted(certs)}, not {sorted(placement_pods)}")
     for svc, cert in certs.items():
         try:
             ca.public_key().verify(
@@ -806,9 +943,10 @@ def _issued_by(cert: Any, ca: Any) -> bool:
 
 
 def check_temporal_certificates(docs: Docs, placement_ca: Any) -> list[str]:
-    """R06 (FTF-R008-P2a2b): Temporal's own CA issued exactly Temporal's server certificate (its own
-    in-cluster names) and the Factory API's client certificate, and is not the placement CA; each
-    Secret is mounted by its one workload only, so no other certificate reaches the frontend."""
+    """R06 (FTF-R008-P2a2b, P2b): Temporal's CA issued exactly Temporal's server certificate (its own
+    in-cluster names); Temporal's client CA issued exactly the Factory API's client certificate,
+    and is the only CA the frontend accepts (the server Secret's client-ca.crt); neither is the
+    placement CA nor the other; each Secret is mounted by its one workload only."""
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
 
@@ -821,23 +959,38 @@ def check_temporal_certificates(docs: Docs, placement_ca: Any) -> list[str]:
     if set(parts) != {"server", "client"}:
         return [f"R06: Temporal's TLS Secrets are {sorted(parts)}, not server and client"]
     load = x509.load_pem_x509_certificate
+
+    def der(cert: Any) -> bytes:
+        return bytes(cert.public_bytes(serialization.Encoding.DER))
+
     cas = {base64.b64decode(d["data"]["ca.crt"]) for d in parts.values()}
     if len(cas) != 1:
-        return ["R06: Temporal's server and client certificates name different CAs"]
+        return ["R06: Temporal's server and client Secrets name different server CAs"]
+    if "client-ca.crt" not in parts["server"]["data"]:
+        return ["R06: Temporal's server Secret has no client CA (client-ca.crt)"]
     tca = load(next(iter(cas)))
-    if tca.public_bytes(serialization.Encoding.DER) == placement_ca.public_bytes(
-        serialization.Encoding.DER
-    ):
+    cca = load(base64.b64decode(parts["server"]["data"]["client-ca.crt"]))
+    if der(tca) == der(placement_ca) or der(cca) == der(placement_ca):
         errors.append(
-            "R06: Temporal's CA is the placement CA (any workload's certificate would be accepted)"
+            "R06: a Temporal CA is the placement CA (any workload's certificate would be accepted)"
+        )
+    if der(tca) == der(cca):
+        errors.append(
+            "R06: Temporal's client CA is its server CA (its own certificate would pass the frontend's authorizer)"
         )
     server = load(base64.b64decode(parts["server"]["data"]["tls.crt"]))
     client = load(base64.b64decode(parts["client"]["data"]["tls.crt"]))
+    if not _issued_by(server, tca):
+        errors.append("R06: Temporal's server certificate is not issued by Temporal's CA")
+    if not _issued_by(client, cca):
+        errors.append(
+            "R06: the API's Temporal client certificate is not issued by Temporal's client CA"
+        )
     for what, cert in (("server", server), ("client", client)):
-        if not _issued_by(cert, tca):
-            errors.append(f"R06: Temporal's {what} certificate is not issued by Temporal's CA")
         if _issued_by(cert, placement_ca):
             errors.append(f"R06: Temporal's {what} certificate is issued by the placement CA")
+    if _issued_by(server, cca):
+        errors.append("R06: Temporal's server certificate is issued by the client CA")
     names = set(
         server.extensions.get_extension_for_class(
             x509.SubjectAlternativeName
@@ -868,6 +1021,106 @@ def check_temporal_certificates(docs: Docs, placement_ca: Any) -> list[str]:
         errors.append(
             f"R06: Temporal's TLS Secrets are mounted by {mounted}, not temporal and factory-api only"
         )
+    errors.extend(check_opensearch_certificates(docs, placement_ca, {der(tca), der(cca)}))
+    return errors
+
+
+def check_opensearch_certificates(
+    docs: Docs, placement_ca: Any, other_cas: set[bytes]
+) -> list[str]:
+    """R06 (FTF-R008-P2b): OpenSearch's own CA issued exactly its node certificate (subject
+    CN=opensearch, its own in-cluster names) and its admin certificate (subject
+    CN=sovra-opensearch-admin, no name); that CA is neither the placement CA nor a Temporal CA, and
+    neither certificate is issued by the placement CA. The node trusts that CA alone (its sovra-ca
+    mount is the node Secret's ca.crt, as is Argilla's OpenSearch CA). The admin Secret is mounted
+    only in the OpenSearch pod's security-admin container, the node Secret only in the OpenSearch
+    pod and (its ca.crt alone) in Argilla."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    errors = []
+    parts = {
+        d["metadata"]["labels"]["sovra.dev/opensearch-tls"]: d
+        for d in by_kind(docs, "Secret")
+        if "sovra.dev/opensearch-tls" in d["metadata"].get("labels", {})
+    }
+    if set(parts) != {"node", "admin"}:
+        return [f"R06: OpenSearch's TLS Secrets are {sorted(parts)}, not node and admin"]
+    load = x509.load_pem_x509_certificate
+
+    def der(cert: Any) -> bytes:
+        return bytes(cert.public_bytes(serialization.Encoding.DER))
+
+    cas = {base64.b64decode(d["data"]["ca.crt"]) for d in parts.values()}
+    if len(cas) != 1:
+        return ["R06: OpenSearch's node and admin Secrets name different CAs"]
+    osca = load(next(iter(cas)))
+    if der(osca) == der(placement_ca) or der(osca) in other_cas:
+        errors.append("R06: OpenSearch's CA is the placement CA or a Temporal CA")
+    node = load(base64.b64decode(parts["node"]["data"]["tls.crt"]))
+    admin = load(base64.b64decode(parts["admin"]["data"]["tls.crt"]))
+    for what, cert in (("node", node), ("admin", admin)):
+        if not _issued_by(cert, osca):
+            errors.append(f"R06: OpenSearch's {what} certificate is not issued by OpenSearch's CA")
+        if _issued_by(cert, placement_ca):
+            errors.append(f"R06: OpenSearch's {what} certificate is issued by the placement CA")
+    if node.subject.rfc4514_string() != "CN=opensearch":
+        errors.append(
+            f"R06: OpenSearch's node certificate subject is {node.subject.rfc4514_string()}"
+        )
+    names = set(
+        node.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value.get_values_for_type(x509.DNSName)
+    )
+    own = {
+        "opensearch",
+        f"opensearch.{NAMESPACE}",
+        f"opensearch.{NAMESPACE}.svc",
+        f"opensearch.{NAMESPACE}.svc.cluster.local",
+    }
+    if names != own:
+        errors.append(
+            f"R06: OpenSearch's certificate names {sorted(names)}, not its own in-cluster names"
+        )
+    if admin.subject.rfc4514_string() != "CN=sovra-opensearch-admin":
+        errors.append(
+            f"R06: the OpenSearch admin certificate's subject is {admin.subject.rfc4514_string()}"
+        )
+    try:
+        san = admin.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        if list(san):
+            errors.append("R06: the OpenSearch admin certificate names a host")
+    except x509.ExtensionNotFound:
+        pass
+    # Who mounts what: container -> (volume, mountPath, items) for each OpenSearch Secret.
+    names_of = {d["metadata"]["name"]: part for part, d in parts.items()}
+    users: dict[str, set[str]] = {"node": set(), "admin": set()}
+    for name, tmpl in workloads(docs):
+        vols = {}
+        for v in tmpl["spec"].get("volumes") or []:
+            sec = v.get("secret") or {}
+            part = names_of.get(sec.get("secretName", ""))
+            if part:
+                keys = tuple(sorted(i["key"] for i in sec.get("items") or []))
+                vols[v["name"]] = (part, keys)
+        for c in tmpl["spec"]["containers"] + tmpl["spec"].get("initContainers", []):
+            for m in c.get("volumeMounts") or []:
+                if m["name"] in vols:
+                    part, keys = vols[m["name"]]
+                    users[part].add(f"{name}/{c['name']}:{m['mountPath']}:{','.join(keys)}")
+    want = {
+        "admin": {"opensearch/security-admin:/etc/sovra/opensearch-admin:tls.crt,tls.key"},
+        "node": {
+            "opensearch/opensearch:/usr/share/opensearch/config/sovra-tls:tls.crt,tls.key",
+            "opensearch/opensearch:/usr/share/opensearch/config/sovra-ca:ca.crt",
+            "opensearch/security-admin:/usr/share/opensearch/config/sovra-ca:ca.crt",
+            "argilla/server:/etc/sovra/opensearch-ca:ca.crt",
+            "argilla-worker/worker:/etc/sovra/opensearch-ca:ca.crt",
+        },
+    }
+    if users != want:
+        errors.append(f"R06: OpenSearch's TLS Secrets are mounted as {users}, not {want}")
     return errors
 
 
@@ -1411,6 +1664,80 @@ def _temporal_client_from_placement(docs: Docs) -> None:
     client["data"]["tls.crt"] = placement["data"]["tls.crt"]
 
 
+def _temporal_client_ca_is_server_ca(docs: Docs) -> None:
+    server = next(
+        d
+        for d in by_kind(docs, "Secret")
+        if d["metadata"].get("labels", {}).get("sovra.dev/temporal-tls") == "server"
+    )
+    server["data"]["client-ca.crt"] = server["data"]["ca.crt"]
+
+
+def _os_secret(docs: Docs, part: str) -> dict[str, Any]:
+    return next(
+        d
+        for d in by_kind(docs, "Secret")
+        if d["metadata"].get("labels", {}).get("sovra.dev/opensearch-tls") == part
+    )
+
+
+def _placement_tls(docs: Docs, name: str) -> dict[str, Any]:
+    return next(
+        d
+        for d in by_kind(docs, "Secret")
+        if d.get("type") == "kubernetes.io/tls"
+        and d["metadata"]["labels"].get("app.kubernetes.io/name") == name
+        and "sovra.dev/temporal-tls" not in d["metadata"]["labels"]
+        and "sovra.dev/opensearch-tls" not in d["metadata"]["labels"]
+    )
+
+
+def _os_ca_is_placement(docs: Docs) -> None:
+    """OpenSearch's Secrets name the placement CA (the node would trust every workload)."""
+    ca = _placement_tls(docs, "mlflow")["data"]["ca.crt"]
+    for part in ("node", "admin"):
+        _os_secret(docs, part)["data"]["ca.crt"] = ca
+
+
+def _os_node_from_placement(docs: Docs) -> None:
+    """OpenSearch's node certificate swapped for one the placement CA issued."""
+    _os_secret(docs, "node")["data"]["tls.crt"] = _placement_tls(docs, "argilla")["data"]["tls.crt"]
+
+
+def _os_admin_from_placement(docs: Docs) -> None:
+    """OpenSearch's admin certificate swapped for one the placement CA issued."""
+    _os_secret(docs, "admin")["data"]["tls.crt"] = _placement_tls(docs, "mlflow")["data"]["tls.crt"]
+
+
+def _os_node_trusts_placement(docs: Docs) -> None:
+    """The node's sovra-ca mount is the placement CA volume again."""
+    spec = _first(docs, "StatefulSet", "opensearch")["spec"]["template"]["spec"]
+    spec["volumes"].append(
+        {"name": "placement-ca", "secret": {"secretName": "sovra-internal-tls-ca"}}
+    )
+    for m in spec["containers"][0]["volumeMounts"]:
+        if m["name"] == "opensearch-ca":
+            m["name"] = "placement-ca"
+
+
+def _os_mount(docs: Docs, volume: str) -> None:
+    """The OpenSearch node container mounts `volume` (the admin key or the admin's memory)."""
+    spec = _first(docs, "StatefulSet", "opensearch")["spec"]["template"]["spec"]
+    node = next(c for c in spec["containers"] if c["name"] == "opensearch")
+    node["volumeMounts"].append({"name": volume, "mountPath": "/x", "readOnly": True})
+
+
+def _admin_cert_in_argilla(docs: Docs) -> None:
+    admin = _os_secret(docs, "admin")
+    spec = _first(docs, "Deployment", "argilla")["spec"]["template"]["spec"]
+    spec["volumes"].append(
+        {"name": "opensearch-admin", "secret": {"secretName": admin["metadata"]["name"]}}
+    )
+    spec["containers"][0]["volumeMounts"].append(
+        {"name": "opensearch-admin", "mountPath": "/x", "readOnly": True}
+    )
+
+
 def _temporal_ca_is_placement(docs: Docs) -> None:
     """Temporal's server and client Secrets name the placement CA."""
     placement_ca = next(
@@ -1775,6 +2102,238 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         _temporal_client_from_placement,
     ),
     ("R06", "Temporal's CA being the placement CA", _temporal_ca_is_placement),
+    ("R06", "Temporal's client CA being its server CA", _temporal_client_ca_is_server_ca),
+    ("R06", "Argilla mounting OpenSearch's admin certificate", _admin_cert_in_argilla),
+    (
+        "R04",
+        "OpenSearch's security-admin without its applied-marker readiness probe",
+        lambda d: next(
+            c
+            for c in _first(d, "StatefulSet", "opensearch")["spec"]["template"]["spec"][
+                "containers"
+            ]
+            if c["name"] == "security-admin"
+        ).pop("readinessProbe"),
+    ),
+    (
+        "R04",
+        "OpenSearch's security apply allowed to fail before the marker",
+        lambda d: _script(
+            d, "-opensearch-start", '-key "$S/admin.key"\n', '-key "$S/admin.key" || true\n'
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch's applied marker kept from an earlier start",
+        lambda d: _script(d, "-opensearch-start", "\trm -f /tmp/sovra-applied\n", ""),
+    ),
+    (
+        "R04",
+        "OpenSearch's admin key rewrap on a disk volume",
+        lambda d: next(
+            v
+            for v in _first(d, "StatefulSet", "opensearch")["spec"]["template"]["spec"]["volumes"]
+            if v["name"] == "admin-tmp"
+        ).update(emptyDir={}),
+    ),
+    (
+        "R04",
+        "OpenSearch's security-admin with a writable root",
+        lambda d: next(
+            c
+            for c in _first(d, "StatefulSet", "opensearch")["spec"]["template"]["spec"][
+                "containers"
+            ]
+            if c["name"] == "security-admin"
+        )["securityContext"].update(readOnlyRootFilesystem=False),
+    ),
+    (
+        "R04",
+        "Temporal's signing-key refresh not set",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "export TEMPORAL_JWT_KEY_REFRESH=1m",
+            "export TEMPORAL_JWT_KEY_X=1m",
+        ),
+    ),
+    (
+        "R13",
+        "a secret read with head inside a command's arguments",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            'argilla_hash=$(hash "$argilla_pw")',
+            'argilla_hash=$(hash "$(head -n 1 /run/secrets/sovra_opensearch_argilla)")',
+        ),
+    ),
+    (
+        "R13",
+        "a secret read with cat -- inside a command's arguments",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            'argilla_hash=$(hash "$argilla_pw")',
+            'argilla_hash=$(hash "$(cat -- /run/secrets/sovra_opensearch_argilla)")',
+        ),
+    ),
+    (
+        "R13",
+        "a secret read by a quoted path inside a command's arguments",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            'argilla_hash=$(hash "$argilla_pw")',
+            'argilla_hash=$(hash "$(cat "/run/secrets/sovra_opensearch_argilla")")',
+        ),
+    ),
+    (
+        "R04",
+        "Temporal's server without its schema-wait init container",
+        lambda d: _first(d, "Deployment", "temporal")["spec"]["template"]["spec"].update(
+            initContainers=[
+                c
+                for c in _first(d, "Deployment", "temporal")["spec"]["template"]["spec"][
+                    "initContainers"
+                ]
+                if c["name"] != "schema-wait"
+            ]
+        ),
+    ),
+    (
+        "R04",
+        "Temporal's schema wait accepting any recorded version",
+        lambda d: _script(
+            d, "-temporal-start", '[ "$have" = "$want" ]', '[ -n "$have" ]', key="schema.sh"
+        ),
+    ),
+    (
+        "R04",
+        "Temporal's schema wait without a bound",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "limit=${SOVRA_SCHEMA_WAIT_SECONDS:-600}",
+            "limit=999999999",
+            key="schema.sh",
+        ),
+    ),
+    (
+        "R04",
+        "the chart creating an OpenBao OIDC role",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "set -eu",
+            "set -eu\n# bao write identity/oidc/role/extra key=temporal",
+        ),
+    ),
+    ("R06", "OpenSearch's CA being the placement CA", _os_ca_is_placement),
+    ("R06", "OpenSearch's node certificate issued by the placement CA", _os_node_from_placement),
+    ("R06", "OpenSearch's admin certificate issued by the placement CA", _os_admin_from_placement),
+    ("R06", "OpenSearch's node trusting the placement CA", _os_node_trusts_placement),
+    (
+        "R04",
+        "OpenSearch's node mounting the admin certificate",
+        lambda d: _os_mount(d, "opensearch-admin"),
+    ),
+    (
+        "R04",
+        "OpenSearch's node mounting the admin's memory volume",
+        lambda d: _os_mount(d, "admin-tmp"),
+    ),
+    (
+        "R04",
+        "OpenSearch's pod sharing its process namespace",
+        lambda d: _first(d, "StatefulSet", "opensearch")["spec"]["template"]["spec"].update(
+            shareProcessNamespace=True
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch requiring no HTTP client-certificate mode pin",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            "plugins.security.ssl.http.clientauth_mode: OPTIONAL\n",
+            "",
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch accepting another node DN",
+        lambda d: _script(
+            d, "-opensearch-start", '["CN=opensearch"]', '["CN=opensearch", "CN=argilla"]'
+        ),
+    ),
+    (
+        "R04",
+        "Temporal without its authorizer",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "export TEMPORAL_AUTH_AUTHORIZER=default TEMPORAL_AUTH_CLAIM_MAPPER=default",
+            "export TEMPORAL_AUTH_AUTHORIZER= TEMPORAL_AUTH_CLAIM_MAPPER=",
+        ),
+    ),
+    (
+        "R04",
+        "Temporal fetching its signing keys over HTTP",
+        lambda d: _set_env(
+            d,
+            "Deployment",
+            "temporal",
+            "SOVRA_TEMPORAL_JWKS_URL",
+            "http://openbao:8200/v1/identity/oidc/.well-known/keys",
+        ),
+    ),
+    (
+        "R04",
+        "Temporal's frontend accepting its server CA",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "TEMPORAL_TLS_CLIENT2_CA_CERT=$T/client-ca.crt",
+            "TEMPORAL_TLS_CLIENT2_CA_CERT=$T/ca.crt",
+        ),
+    ),
+    (
+        "R04",
+        "Temporal's system worker through the authorized frontend",
+        lambda d: _script(
+            d,
+            "-temporal-start",
+            "export USE_INTERNAL_FRONTEND=true SERVICES=frontend:internal-frontend:history:matching:worker",
+            "export SERVICES=frontend:history:matching:worker",
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch seeding its users from files",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            "discovery.type: single-node",
+            "discovery.type: single-node\nplugins.security.allow_default_init_securityindex: true",
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch accepting a second admin DN",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            '["CN=sovra-opensearch-admin"]',
+            '["CN=sovra-opensearch-admin", "CN=factory-api"]',
+        ),
+    ),
+    (
+        "R04",
+        "Argilla not rolled by a rotated OpenSearch password",
+        lambda d: _first(d, "Deployment", "argilla")["spec"]["template"]["metadata"][
+            "annotations"
+        ].pop("sovra.dev/opensearch-users-checksum"),
+    ),
     (
         "R06",
         "another workload mounting the API's Temporal client certificate",
@@ -1805,6 +2364,86 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         lambda d: _container(d, "Deployment", "redis").update(imagePullPolicy="Never"),
     ),
     ("R05", "a private key in a ConfigMap", _cm_key),
+    (
+        "R13",
+        "securityadmin given a key password (-keypass)",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key"',
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key" -keypass x',
+        ),
+    ),
+    (
+        "R13",
+        "securityadmin given a keystore password (-kspass)",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key"',
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key" -kspass x',
+        ),
+    ),
+    (
+        "R13",
+        "securityadmin given a truststore password (-tspass)",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key"',
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key" -tspass x',
+        ),
+    ),
+    (
+        "R13",
+        "a key rewrap given its password as pass:",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key"',
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key" -passin pass:x',
+        ),
+    ),
+    (
+        "R13",
+        "a keystore password as a bare -storepass",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key"',
+            '-cert /etc/sovra/opensearch-admin/tls.crt -key "$S/admin.key" -storepass x',
+        ),
+    ),
+    (
+        "R13",
+        "an inline program reading argv",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            "import base64, os, sys",
+            "import base64, os, sys\nfrom sys import argv",
+        ),
+    ),
+    (
+        "R13",
+        "a secret read with a redirect inside a command's arguments",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            'admin_hash=$(hash "$admin_pw")',
+            'admin_hash=$(hash "$(< /run/secrets/sovra_opensearch_admin)")',
+        ),
+    ),
+    (
+        "R13",
+        "a secret read in backticks inside a command's arguments",
+        lambda d: _script(
+            d,
+            "-opensearch-start",
+            'argilla_hash=$(hash "$argilla_pw")',
+            "argilla_hash=$(hash `cat /run/secrets/sovra_opensearch_argilla`)",
+        ),
+    ),
     (
         "R13",
         "the Temporal schema Job's password on its command line",
@@ -1994,9 +2633,10 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
 
 
 def run_static() -> int:
+    selftest_missed = sampler_wait_selftest()
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
-        return 0 if "--allow-missing-helm" in sys.argv else 1
+        return 0 if "--allow-missing-helm" in sys.argv and not selftest_missed else 1
     print("+ helm version:", run(["helm", "version", "--short"]).stdout.strip())
     docs = render()
     inventory = yaml.safe_load(INVENTORY.read_text(encoding="utf-8"))
@@ -2098,6 +2738,7 @@ def run_static() -> int:
         f"info FTF-1804 strict-privacy verdict for the rendered boundary (no claim made): "
         f"{'holds' if not blockers else 'blocked'} {blockers}"
     )
+    missed += selftest_missed
     if missed:
         print(f"FTF-R008-P2a static: {missed} fault(s) not detected")
         return 1
@@ -2130,7 +2771,9 @@ def kube(
 
 
 def exec_py(target: str, code: str, timeout: float = 120) -> str:
-    out = kube("exec", f"deploy/{target}", "--", "python", "-c", code, timeout=timeout)
+    """Run `code` in the workload's container. The program reaches Python on stdin (`python -`),
+    never on a command line: several carry a credential (FTF-R008-P2b)."""
+    out = kube("exec", "-i", f"deploy/{target}", "--", "python", "-", inp=code, timeout=timeout)
     return (out.stdout + out.stderr).strip()
 
 
@@ -2416,7 +3059,9 @@ def tls_state() -> tuple[dict[str, str], dict[str, str]]:
             json.dumps(x.get("data") or {}, sort_keys=True).encode()
         ).hexdigest()
         for x in secrets
-        if x["metadata"]["name"].startswith((f"{RELEASE}-tls-", f"{RELEASE}-temporal-tls-"))
+        if x["metadata"]["name"].startswith(
+            (f"{RELEASE}-tls-", f"{RELEASE}-temporal-tls-", f"{RELEASE}-opensearch-tls-")
+        )
     }
     kinds = json.loads(kube("get", "deployments,statefulsets", "-o", "json").stdout or "{}")
     sums = {}
@@ -2903,9 +3548,61 @@ except urllib.error.HTTPError as e:
 def bao(
     *args: str, token: str | None = None, inp: str | None = None
 ) -> subprocess.CompletedProcess[str]:
-    """The operator's path: the bao CLI inside the OpenBao pod, against its own loopback."""
-    env = [*BAO_ENV, *([f"BAO_TOKEN={token}"] if token else [])]
-    return kube("exec", "-i", "openbao-0", "--", *env, "bao", *args, inp=inp, timeout=180)
+    """The operator's path: the bao CLI inside the OpenBao pod, against its own loopback. A token
+    reaches it on stdin (its first line, read by the shell into BAO_TOKEN), never on a command
+    line; the rest of stdin is bao's own (for a `key=-` value)."""
+    script = (
+        'if [ "$1" = token ]; then IFS= read -r BAO_TOKEN; export BAO_TOKEN; fi; shift; exec "$@"'
+    )
+    stdin = (token + "\n" if token else "") + (inp or "")
+    return kube(
+        "exec",
+        "-i",
+        "openbao-0",
+        "--",
+        "sh",
+        "-c",
+        script,
+        "sh",
+        "token" if token else "none",
+        *BAO_ENV,
+        "bao",
+        *args,
+        inp=stdin,
+        timeout=180,
+    )
+
+
+UNSEAL = """
+import json, os, ssl, urllib.request
+ctx = ssl.create_default_context(cafile=os.environ["BAO_CACERT"])
+ctx.check_hostname = False
+req = urllib.request.Request("https://127.0.0.1:8200/v1/sys/unseal", data=json.dumps({"key": os.environ["SOVRA_UNSEAL_KEY"]}).encode(), method="PUT")
+print("sealed=" + str(json.load(urllib.request.urlopen(req, context=ctx, timeout=10))["sealed"]).lower())
+"""
+
+
+def unseal(key: str) -> str:
+    """The operator's unseal, inside the OpenBao pod through its HTTP API: the key reaches it on
+    stdin (read by the shell into the environment), never on a command line (`bao operator
+    unseal` takes it only as an argument or from a terminal)."""
+    out = kube(
+        "exec",
+        "-i",
+        "openbao-0",
+        "--",
+        "sh",
+        "-c",
+        'IFS= read -r SOVRA_UNSEAL_KEY; export SOVRA_UNSEAL_KEY; exec "$@"',
+        "sh",
+        "env",
+        "BAO_CACERT=/etc/sovra/placement-ca/ca.crt",
+        "python3",
+        "-c",
+        UNSEAL,
+        inp=key + "\n",
+    )
+    return out.stdout + out.stderr
 
 
 def openbao_ready() -> str:
@@ -2930,7 +3627,7 @@ def resolve_in_api(ref: str, expect: str = "", token: str = "") -> str:
     )
 
 
-def openbao_live() -> None:
+def openbao_live() -> tuple[str | None, str | None]:
     """L12: OpenBao starts uninitialised and stays NotReady; secret-needing calls are refused with
     their typed state; the operator's init and unseal (inside the pod) and a scoped policy token
     make them work; a restart reseals it and they are refused again until it is unsealed. The
@@ -2961,12 +3658,12 @@ def openbao_live() -> None:
         live_check(
             "L12", "the operator initialises OpenBao from inside its pod", False, init.stderr[-500:]
         )
-        return
-    bao("operator", "unseal", unseal_key)
+        return None, None
+    unseal(unseal_key)
     kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
     secret_value = secrets.token_hex(16)
     bao("secrets", "enable", "-path=secret", "kv-v2", token=root)
-    bao("kv", "put", "secret/sovra/chart-proof", f"value={secret_value}", token=root)
+    bao("kv", "put", "secret/sovra/chart-proof", "value=-", token=root, inp=secret_value)
     bao("kv", "put", "secret/other/chart-proof", "value=not-for-the-api", token=root)
     policy = (
         'path "secret/data/sovra/*" { capabilities = ["read"] }\n'
@@ -3033,7 +3730,7 @@ except urllib.error.HTTPError as e:
         and "detail=secret backend request failed" in sealed,
         health + sealed,
     )
-    bao("operator", "unseal", unseal_key)
+    unseal(unseal_key)
     kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
     again = resolve_in_api(ref, secret_value)
     live_check(
@@ -3051,6 +3748,448 @@ except urllib.error.HTTPError as e:
         "a pod outside the release cannot reach OpenBao's port (policy timeout)",
         "openbao=blocked:TimeoutError" in outside,
         outside,
+    )
+    return root, unseal_key
+
+
+# Temporal roles for L15: (role, permissions claim, token ttl).
+TEMPORAL_ROLES = (
+    ("sovra-write", "sovra:write", "10m"),
+    ("sovra-read", "sovra:read", "10m"),
+    ("other-write", "other:write", "10m"),
+    ("system-admin", "temporal-system:admin", "10m"),
+    ("expired", "sovra:write", "5s"),
+    ("no-perms", "", "10m"),
+)
+
+
+def forged_token() -> str:
+    """A JWT in OpenBao's shape (RS256, a `permissions` claim for sovra:write, unexpired) signed by
+    a key OpenBao never issued: Temporal must refuse it."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    def b64(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = int(time.time())
+    head = b64(json.dumps({"alg": "RS256", "kid": secrets.token_hex(8)}).encode())
+    body = b64(
+        json.dumps(
+            {
+                "iss": "https://openbao:8200/v1/identity/oidc",
+                "sub": "forged",
+                "aud": "forged",
+                "iat": now,
+                "exp": now + 600,
+                "permissions": ["sovra:write"],
+            }
+        ).encode()
+    )
+    sig = key.sign(f"{head}.{body}".encode(), padding.PKCS1v15(), hashes.SHA256())
+    return f"{head}.{body}.{b64(sig)}"
+
+
+def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
+    """L15 (FTF-R008-P2b, Control-plane ruling D2(a)): the operator's README steps in OpenBao (an
+    OIDC key, one role per caller and role, an entity that reads tokens), then Temporal's frontend,
+    reached with the API's client certificate, refuses a call with no token, an expired token, a
+    token for another namespace and a read token starting a workflow, and accepts a write token."""
+    if not root:
+        live_check("L15", "OpenBao was initialised (L12) to issue Temporal tokens", False)
+        return
+    steps = [
+        bao(
+            "write",
+            "identity/oidc/key/temporal",
+            "allowed_client_ids=*",
+            "rotation_period=24h",
+            "verification_ttl=24h",
+            token=root,
+        ),
+        *(
+            bao(
+                "write",
+                f"identity/oidc/role/temporal-{name}",
+                "key=temporal",
+                f"ttl={ttl}",
+                "template="
+                + json.dumps({"permissions": [perm]} if perm else {"group": "no-permissions"}),
+                token=root,
+            )
+            for name, perm, ttl in TEMPORAL_ROLES
+        ),
+        # A second key and a role on it (README "Temporal": OpenBao's key set covers every key a
+        # role uses, so a role on ANY key whose template emits `permissions` is accepted).
+        bao(
+            "write",
+            "identity/oidc/key/other-app",
+            "allowed_client_ids=*",
+            "rotation_period=24h",
+            "verification_ttl=24h",
+            token=root,
+        ),
+        bao(
+            "write",
+            "identity/oidc/role/temporal-otherkey",
+            "key=other-app",
+            "ttl=10m",
+            "template=" + json.dumps({"permissions": ["sovra:read"]}),
+            token=root,
+        ),
+        bao("auth", "enable", "userpass", token=root),
+        bao(
+            "policy",
+            "write",
+            "temporal-mint",
+            "-",
+            token=root,
+            inp='path "identity/oidc/token/temporal-*" { capabilities = ["read"] }',
+        ),
+    ]
+    minter_pw = "Aa1-" + secrets.token_hex(12)
+    steps.append(
+        # Every password reaches bao on stdin (`password=-`), never on its command line.
+        bao(
+            "write",
+            "auth/userpass/users/minter",
+            "password=-",
+            "policies=temporal-mint",
+            token=root,
+            inp=minter_pw,
+        )
+    )
+    login = bao("write", "-field=token", "auth/userpass/login/minter", "password=-", inp=minter_pw)
+    tokens = {}
+    for name in [n for n, _, _ in TEMPORAL_ROLES] + ["otherkey"]:
+        minted = bao(
+            "read",
+            "-field=token",
+            f"identity/oidc/token/temporal-{name}",
+            token=login.stdout.strip(),
+        )
+        tokens[name] = minted.stdout.strip()
+    failed = [x.stderr[-300:] for x in [*steps, login] if x.returncode != 0]
+    live_check(
+        "L15",
+        "the operator's steps in OpenBao: an OIDC key, a role per caller and role, an entity that reads Temporal tokens",
+        not failed and all(t.count(".") == 2 for t in tokens.values()),
+        failed,
+    )
+    tokens["forged"] = forged_token()
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "temporal-proof-tokens"},
+        "type": "Opaque",
+        "stringData": tokens,
+    }
+    kube("apply", "-f", "-", inp=json.dumps(manifest))
+    # Temporal refreshes the issuer's keys every minute: wait past one refresh (and the 5s token).
+    time.sleep(75)
+    script = (
+        'C="--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.crt'
+        ' --tls-cert-path /f/tls.crt --tls-key-path /f/tls.key"; '
+        # Each token reaches the CLI in an environment file (written by the shell builtin printf,
+        # read with --env-file), never on its command line.
+        't() { tok=$1; shift; printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/$tok)" > /tmp/e;'
+        ' temporal "$@" $C --env-file /tmp/e 2>&1; rm -f /tmp/e; }; '
+        'echo "create=$(t system-admin operator namespace create sovra | tail -n 1)"; sleep 15; '
+        'echo "notoken=$(temporal operator namespace describe sovra $C 2>&1 | tail -n 1)"; '
+        'echo "expired=$(t expired operator namespace describe sovra | tail -n 1)"; '
+        'echo "other=$(t other-write operator namespace describe sovra | tail -n 1)"; '
+        'echo "read_describe=$(t sovra-read operator namespace describe sovra | grep -c NamespaceInfo.Name)"; '
+        'echo "read_start=$(t sovra-read workflow start --namespace sovra --type proof --task-queue proof --workflow-id proof-read | tail -n 1)"; '
+        'echo "write_start=$(t sovra-write workflow start --namespace sovra --type proof --task-queue proof --workflow-id proof-write | grep -c "Running execution")"; '
+        'echo "forged=$(t forged operator namespace describe sovra | tail -n 1)"; '
+        'echo "noperms=$(t no-perms operator namespace describe sovra | tail -n 1)"; '
+        'echo "otherkey=$(t otherkey operator namespace describe sovra | grep -c NamespaceInfo.Name)"; '
+        # A valid write token with no client certificate, and with Temporal's own (server-CA)
+        # certificate as the client's: both refused at the TLS layer.
+        'N="--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.crt"; '
+        'u() { printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/sovra-write)" > /tmp/e;'
+        ' temporal operator namespace describe sovra $N "$@" --env-file /tmp/e 2>&1 | tail -n 1; rm -f /tmp/e; }; '
+        'echo "nocert=$(u)"; '
+        'echo "servercert=$(u --tls-cert-path /s/tls.crt --tls-key-path /s/tls.key)"'
+    )
+    values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    out = secret_probe_as_api(
+        "temporal-auth-probe",
+        values["images"]["temporalAdminTools"],
+        ["sh", "-c", script],
+        {
+            f"{RELEASE}-temporal-tls-factory-api": "/f",
+            f"{RELEASE}-temporal-tls-server": "/s",
+            "temporal-proof-tokens": "/t",
+        },
+    )
+    lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    live_check(
+        "L15",
+        "an admin token registers the namespace `sovra`",
+        "successfully registered" in lines.get("create", ""),
+        out,
+    )
+    live_check(
+        "L15",
+        "Temporal refuses a call with no token, an expired token and a token for another namespace",
+        all("unauthorized" in lines.get(k, "").lower() for k in ("notoken", "expired", "other")),
+        out,
+    )
+    live_check(
+        "L15",
+        "a read token describes the namespace but cannot start a workflow; a write token starts one",
+        lines.get("read_describe") == "1"
+        and "unauthorized" in lines.get("read_start", "").lower()
+        and lines.get("write_start") == "1",
+        out,
+    )
+    live_check(
+        "L15",
+        "Temporal refuses a token signed by a key OpenBao did not issue, and OpenBao's token with no `permissions` claim",
+        all("unauthorized" in lines.get(k, "").lower() for k in ("forged", "noperms")),
+        out,
+    )
+    live_check(
+        "L15",
+        "documented limit: a token from a role on ANOTHER OpenBao key with a `permissions` claim is accepted (OpenBao publishes every role's key), so role and key creation must stay with the operator",
+        lines.get("otherkey") == "1",
+        out,
+    )
+    live_check(
+        "L15",
+        "mutual TLS stays required: a valid write token without the API's client certificate, or with Temporal's own server-CA certificate, is refused",
+        all("failed reaching server" in lines.get(k, "") for k in ("nocert", "servercert")),
+        out,
+    )
+    # The internal frontend (7236) is for Temporal's own services: no other pod reaches it.
+    inner = exec_py(
+        "factory-api",
+        "import socket\ntry:\n    socket.create_connection(('temporal', 7236), timeout=5).close()\n    print('internal=reached')\nexcept OSError as e:\n    print('internal=blocked:' + type(e).__name__)",
+    )
+    live_check(
+        "L15",
+        "Temporal's internal frontend is not reachable from another pod (policy timeout from the API)",
+        "internal=blocked:TimeoutError" in inner,
+        inner,
+    )
+    pods = json.loads(
+        kube(
+            "get",
+            "pods",
+            "-l",
+            f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=temporal",
+            "-o",
+            "json",
+        ).stdout
+        or "{}"
+    ).get("items", [])
+    status = (pods[0]["status"].get("containerStatuses") or [{}])[0] if pods else {}
+    restarts = int(status.get("restartCount", -1))
+    ended = (status.get("lastState") or {}).get("terminated") or {}
+    schema = json.loads(kube("get", "job", "temporal-schema", "-o", "json").stdout or "{}")
+    schema_done = (schema.get("status") or {}).get("completionTime", "")
+    previous = ""
+    if restarts > 0:
+        name = pods[0]["metadata"]["name"]
+        previous = kube("logs", name, "--previous", "--tail=15", timeout=120).stdout
+    log = kube("logs", "deploy/temporal", "--tail=-1", timeout=120).stdout
+    worker_errors = [
+        ln for ln in log.splitlines() if '"service":"worker"' in ln and '"level":"error"' in ln
+    ]
+    # The server waits for its schema (its schema-wait init container), so it never restarts;
+    # a restart's reason, the earlier container's last log lines and the schema Job's completion
+    # are shown for a failing run.
+    if restarts:
+        print(f"info L15 Temporal restarted {restarts}x: {ended} schema done {schema_done}")
+        print("info L15 earlier container's last log lines:", previous.splitlines()[-5:])
+    live_check(
+        "L15",
+        "with the authorizer on, Temporal's system worker runs with no restart and no error in its log",
+        restarts == 0 and not worker_errors,
+        {
+            "restarts": restarts,
+            "last_exit": {k: ended.get(k) for k in ("exitCode", "reason", "finishedAt")},
+            "schema_completed": schema_done,
+            "previous_log": previous.splitlines()[-5:],
+            "worker_errors": worker_errors[:3],
+        },
+    )
+    # Sealing OpenBao does not revoke keys Temporal has already fetched (README, "Limits"):
+    # sealed, a write token issued before is still accepted; then the operator unseals again.
+    bao("operator", "seal", token=root)
+    sealed = secret_probe_as_api(
+        "temporal-sealed-probe",
+        values["images"]["temporalAdminTools"],
+        [
+            "sh",
+            "-c",
+            'printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/sovra-write)" > /tmp/e; '
+            'echo "sealed_describe=$(temporal operator namespace describe sovra --address temporal:7233'
+            " --tls-server-name temporal --tls-ca-path /f/ca.crt --tls-cert-path /f/tls.crt"
+            ' --tls-key-path /f/tls.key --env-file /tmp/e 2>&1 | grep -c NamespaceInfo.Name)"',
+        ],
+        {f"{RELEASE}-temporal-tls-factory-api": "/f", "temporal-proof-tokens": "/t"},
+    )
+    health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
+    if unseal_key:
+        unseal(unseal_key)
+    kube("delete", "secret", "temporal-proof-tokens", "--ignore-not-found")
+    live_check(
+        "L15",
+        "with OpenBao sealed (sys/health 503), a token issued before is still accepted: Temporal keeps the keys it fetched",
+        "health=503" in health and "sealed_describe=1" in sealed,
+        health + sealed,
+    )
+
+
+def opensearch_fail_closed() -> None:
+    """L16 (FTF-R008-P2b): until the security-admin container has applied the configuration, the
+    node refuses every request, the admin's included. A copy of the OpenSearch pod without that
+    container (never Ready, its volume an empty directory) answers 503 to both users."""
+    obj = json.loads(kube("get", "statefulset", "opensearch", "-o", "json").stdout or "{}")
+    tmpl = obj["spec"]["template"]
+    spec = tmpl["spec"]
+    node = next(c for c in spec["containers"] if c["name"] == "opensearch")
+    node["readinessProbe"] = {"exec": {"command": ["false"]}, "periodSeconds": 60}
+    # Its security admin is kept, but given the node's certificate (not an admin DN), so every
+    # apply fails: the node must stay closed and the container never Ready (13:28Z (4)).
+    for v in spec["volumes"]:
+        if v["name"] == "opensearch-admin":
+            v["secret"]["secretName"] = f"{RELEASE}-opensearch-tls-node"
+    spec["volumes"].append({"name": "data", "emptyDir": {}})
+    node = node_of(tmpl["metadata"]["labels"])
+    if node:
+        spec["nodeName"] = node
+    pod = "opensearch-unapplied"
+    labels = {**tmpl["metadata"]["labels"], "sovra.dev/probe": "unapplied"}
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod, "labels": labels},
+        "spec": spec,
+    }
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=true", timeout=120)
+    kube("apply", "-f", "-", inp=json.dumps(manifest))
+    probe = (
+        "for u in argilla admin; do f=/run/secrets/sovra_opensearch_$u; "
+        'c=$(printf \'user = "%s:%s"\\n\' "$u" "$(cat $f)" | curl -s -o /dev/null -w "%{http_code}" -K - '
+        "--cacert /usr/share/opensearch/config/sovra-ca/ca.crt https://opensearch:9200/_cluster/health); "
+        'echo "$u=$c"; done'
+    )
+    out = ""
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        res = kube("exec", pod, "-c", "opensearch", "--", "sh", "-c", probe)
+        out = res.stdout + res.stderr
+        if "argilla=503" in out or "argilla=200" in out or "argilla=401" in out:
+            break
+        time.sleep(5)
+    # The failing apply: wait until the security admin has run and failed at least once.
+    admin_state = ""
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        admin_state = kube(
+            "get",
+            "pod",
+            pod,
+            "-o",
+            'jsonpath={range .status.containerStatuses[?(@.name=="security-admin")]}'
+            "{.ready}:{.restartCount}{end}",
+        ).stdout.strip()
+        if admin_state and admin_state.split(":")[-1] not in ("", "0"):
+            break
+        time.sleep(5)
+    admin_log = kube("logs", pod, "-c", "security-admin", "--previous", "--tail=5").stdout
+    again = kube("exec", pod, "-c", "opensearch", "--", "sh", "-c", probe)
+    after = again.stdout + again.stderr
+    kube("delete", "pod", pod, "--ignore-not-found", "--wait=false")
+    live_check(
+        "L16",
+        "before the security-admin container has applied the configuration the node refuses every request (503), the admin's included",
+        "argilla=503" in out and "admin=503" in out,
+        out[-400:],
+    )
+    live_check(
+        "L16",
+        "a failing apply (a non-admin certificate) is visible: the security admin restarts, is never Ready, and the node still refuses every request (503)",
+        admin_state.startswith("false:")
+        and admin_state.split(":")[-1] not in ("", "0")
+        and "security configuration applied" not in admin_log
+        and "argilla=503" in after
+        and "admin=503" in after,
+        {"security_admin": admin_state, "log": admin_log[-300:], "probe": after[-200:]},
+    )
+
+
+def _argilla_status_code(key: str) -> str:
+    """Python for the API pod: the Factory's Argilla client's status call, printing
+    `search=<the search engine's distribution>` (or `search=error:<type>`)."""
+    return f"""
+import ipaddress
+from packages.integrations.argilla.client import ArgillaClient
+from packages.security.url_policy import ConnectionPolicy
+policy = ConnectionPolicy(name="argilla-binding", allowed_schemes=frozenset({{"https"}}), allowed_ports=frozenset({{6900}}), explicit_private_allowlist=(ipaddress.ip_network("10.96.0.0/12"),))
+try:
+    s = ArgillaClient("https://argilla:6900", policy, api_key={key!r}).get_status()
+    print("search=" + str((s.get("search_engine") or {{}}).get("version", {{}}).get("distribution", "")))
+except Exception as e:
+    print("search=error:" + type(e).__name__)
+"""
+
+
+def opensearch_rotation(tag: str, extra: list[str], creds: dict[str, dict[str, str]]) -> None:
+    """L16 (FTF-R008-P2b): rotating the argilla OpenSearch password (the Secret, then `helm
+    upgrade`) rolls OpenSearch and Argilla; the security admin applies the new password, so the old
+    one is refused and the new one answered, and the Factory's Argilla client still reaches an
+    Argilla that reaches its search engine."""
+    old = creds["sovra-opensearch"]["argilla_password"]
+    new = "Aa1-" + secrets.token_hex(16)
+    creds["sovra-opensearch"]["argilla_password"] = new
+    old_admin = creds["sovra-opensearch"]["admin_password"]
+    new_admin = "Aa1-" + secrets.token_hex(16)
+    creds["sovra-opensearch"]["admin_password"] = new_admin
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "sovra-opensearch"},
+        "type": "Opaque",
+        "stringData": creds["sovra-opensearch"],
+    }
+    kube("apply", "-f", "-", inp=json.dumps(manifest))
+    helm("upgrade", tag, extra)
+    kube("rollout", "status", "statefulset/opensearch", "--timeout=600s", timeout=660)
+    kube("rollout", "status", "deployment/argilla", "--timeout=600s", timeout=660)
+    out = exec_py(
+        "argilla",
+        f"""
+import base64, ssl, urllib.error, urllib.request
+ca = ssl.create_default_context(cafile="/etc/sovra/opensearch-ca/ca.crt")
+for label, user, pw in (("old", "argilla", {old!r}), ("new", "argilla", {new!r}), ("old_admin", "admin", {old_admin!r}), ("new_admin", "admin", {new_admin!r})):
+    req = urllib.request.Request("https://opensearch:9200/_cluster/health", headers={{"Authorization": "Basic " + base64.b64encode((user + ":" + pw).encode()).decode()}})
+    try:
+        urllib.request.urlopen(req, timeout=10, context=ca); print(label + "=200")
+    except urllib.error.HTTPError as e:
+        print(label + "=" + str(e.code))
+""",
+    )
+    status = exec_py("factory-api", _argilla_status_code(creds["sovra-argilla"]["owner_api_key"]))
+    lines = dict(ln.split("=", 1) for ln in (out + "\n" + status).splitlines() if "=" in ln)
+    live_check(
+        "L16",
+        "after rotating the argilla and admin OpenSearch passwords: each old one is refused (401), each new one answered",
+        lines.get("old") == "401"
+        and lines.get("new") == "200"
+        and lines.get("old_admin") == "401"
+        and lines.get("new_admin") == "200",
+        out,
+    )
+    live_check(
+        "L16",
+        "the Factory's Argilla client reaches Argilla, which reaches OpenSearch with the new password",
+        lines.get("search") == "opensearch",
+        status,
     )
 
 
@@ -3071,36 +4210,159 @@ sampler=$!
 sleep 1
 STEP || true
 touch /tmp/.sovra-done; wait $sampler
+# The step's last log lines, every mounted secret's value removed, for a failing run.
+tail -n 6 /tmp/.sovra-step 2>/dev/null | grep -vFf /tmp/.sovra-sv | cut -c1-160 | sed 's/^/step_log: /'
 echo "argv_samples=$(cat /tmp/.sovra-n) argv_hits=$(cat /tmp/.sovra-hits)"
-rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
+rm -f /tmp/.sovra-step /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
 """
+
 
 # (kind, workload, container, start step): each workload's own pod template, image, Secrets and
 # mounts, the step run under the sampler; a long-running process stops after its start-up steps.
+def _still_running(cmd: str, seconds: int) -> str:
+    """A long-running start step (A3): `cmd` runs in the background for `seconds` and passes
+    (step_ok=1) only if it is still running then, its secret-using start-up done and not failed;
+    it is then stopped. Its exit status is not used: images differ in what `timeout` returns."""
+    return (
+        f"{cmd} > /tmp/.sovra-step 2>&1 & p=$!; sleep {seconds}; "
+        "if kill -0 $p 2>/dev/null; then echo step_ok=1; kill $p; fi; wait $p; echo step_rc=$?"
+    )
+
+
 ARGV_STEPS = (
-    ("job", "temporal-schema", "schema", "sh /etc/sovra/start/schema.sh > /dev/null 2>&1"),
+    (
+        "job",
+        "temporal-schema",
+        "schema",
+        "sh /etc/sovra/start/schema.sh > /tmp/.sovra-step 2>&1 && echo step_ok=1",
+    ),
     (
         "statefulset",
         "opensearch",
-        "opensearch",
-        "timeout 40 sh /etc/sovra/start/start.sh > /dev/null 2>&1",
+        # FTF-R008-P2b: the passwords are hashed by the security-admin container, which then waits
+        # for a node that the copy does not run (so it is still waiting when stopped).
+        "security-admin",
+        _still_running("sh /etc/sovra/start/start.sh admin", 60),
     ),
     (
         "deployment",
         "argilla",
         "server",
-        "timeout 90 bash /etc/sovra/start/start.sh server > /dev/null 2>&1",
+        _still_running("bash /etc/sovra/start/start.sh server", 90),
     ),
-    ("deployment", "mlflow", "mlflow", "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1"),
+    ("deployment", "mlflow", "mlflow", _still_running("sh /opt/mlflow/entrypoint.sh", 60)),
     (
         "statefulset",
         "postgres",
         "postgres",
-        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/postgres/pg_hba.conf"
-        " -c ssl=on -c ssl_cert_file=/etc/sovra/tls/tls.crt -c ssl_key_file=/etc/sovra/tls/tls.key"
-        " > /dev/null 2>&1",
+        _still_running(
+            "docker-entrypoint.sh postgres -c hba_file=/etc/sovra/postgres/pg_hba.conf"
+            " -c ssl=on -c ssl_cert_file=/etc/sovra/tls/tls.crt -c ssl_key_file=/etc/sovra/tls/tls.key",
+            60,
+        ),
     ),
 )
+# A sampler pod's whole budget: image start on its node, the slowest start step (Argilla's 90s,
+# MLflow's database migration inside its 60s) and the sampler's own teardown, with margin.
+SAMPLER_BUDGET = 900
+
+
+def wait_for_end(
+    read_phase: Callable[[], str],
+    budget: float,
+    clock: Callable[[], float] = time.monotonic,
+    pause: Callable[[float], None] = time.sleep,
+) -> tuple[str, float, bool]:
+    """Poll a pod's phase until it is Succeeded or Failed, for at most `budget` seconds:
+    (last phase, seconds waited, whether the budget ran out). A pod still running at the end is
+    reported as such (timed out), never read as a finished step."""
+    start = clock()
+    phase = ""
+    while True:
+        phase = read_phase()
+        if phase in ("Succeeded", "Failed"):
+            return phase, clock() - start, False
+        if clock() - start >= budget:
+            return phase, clock() - start, True
+        pause(3)
+
+
+def sampler_verdict(name: str, out: str) -> tuple[bool, str]:
+    """L17's verdict on one sampler copy: (passed, detail). A copy that did not finish within its
+    budget is its own failure, naming the step and the time waited, never "a leak"."""
+    timed_out = re.search(r"sampler_timeout elapsed=(\d+)s phase=(\w*)", out)
+    if timed_out:
+        return False, (
+            f"{name}: the sampler pod did not finish within {SAMPLER_BUDGET}s"
+            f" (waited {timed_out.group(1)}s, phase {timed_out.group(2) or 'unknown'}): not judged"
+        )
+    if re.search(r"argv_hits=[1-9]", out):
+        return False, f"{name}: a mounted secret's value was on a command line -- {out}"
+    ok = "step_ok=1" in out and re.search(r"argv_samples=[1-9]\d* argv_hits=0 phase=Succeeded", out)
+    return bool(ok), out
+
+
+def sampler_wait_selftest() -> int:
+    """Static: the wait over a deliberately slow step (Running for 600s, then Succeeded) ends
+    Succeeded under the L17 budget, where the earlier fixed 400s read reported it still Running
+    (the #1306 flake); a step that never ends is a typed timeout naming the step, not a leak."""
+    missed = 0
+
+    def fake(
+        seq_seconds: float, end: str
+    ) -> tuple[Callable[[], str], Callable[[], float], Callable[[float], None]]:
+        now = [0.0]
+        return (
+            lambda: end if now[0] >= seq_seconds else "Running",
+            lambda: now[0],
+            lambda d: now.__setitem__(0, now[0] + d),
+        )
+
+    read, clock, pause = fake(600, "Succeeded")
+    phase, _, out_of_time = wait_for_end(read, SAMPLER_BUDGET, clock, pause)
+    ok = phase == "Succeeded" and not out_of_time
+    print(f"{'ok  ' if ok else 'FAIL'} L17 wait: a 600s step is waited for to its end")
+    missed += 0 if ok else 1
+    read, clock, pause = fake(600, "Succeeded")
+    old_phase, _, _ = wait_for_end(read, 400, clock, pause)  # the earlier fixed budget
+    old_red = old_phase == "Running"
+    print(
+        f"{'ok  ' if old_red else 'FAIL'} fault 'the earlier 400s wait' -> RED"
+        " (it read the slow step as still Running)"
+    )
+    missed += 0 if old_red else 1
+    read, clock, pause = fake(10**9, "Succeeded")
+    phase, waited, out_of_time = wait_for_end(read, SAMPLER_BUDGET, clock, pause)
+    passed, detail = sampler_verdict(
+        "mlflow", f"argv_samples=5 argv_hits=0 sampler_timeout elapsed={int(waited)}s phase={phase}"
+    )
+    typed = out_of_time and not passed and "did not finish" in detail and "mlflow" in detail
+    print(f"{'ok  ' if typed else 'FAIL'} L17 wait: a step that never ends is a typed timeout")
+    missed += 0 if typed else 1
+    passed, _ = sampler_verdict("mlflow", "argv_samples=9 argv_hits=0 phase=Succeeded")
+    no_marker = not passed
+    print(f"{'ok  ' if no_marker else 'FAIL'} fault 'a step without its marker' -> RED (A3)")
+    missed += 0 if no_marker else 1
+    return missed
+
+
+def node_of(labels: dict[str, str]) -> str:
+    """The node a running pod with these labels is on ("" if none)."""
+    selector = ",".join(
+        f"{k}={labels[k]}"
+        for k in ("app.kubernetes.io/instance", "app.kubernetes.io/name")
+        if k in labels
+    )
+    out = kube(
+        "get",
+        "pods",
+        "-l",
+        selector,
+        "--field-selector=status.phase=Running",
+        "-o",
+        "jsonpath={.items[0].spec.nodeName}",
+    )
+    return out.stdout.strip() if out.returncode == 0 else ""
 
 
 def argv_copy(kind: str, name: str, container: str, step: str) -> str:
@@ -3137,6 +4399,10 @@ def argv_copy(kind: str, name: str, container: str, step: str) -> str:
         **{k: v for k, v in tmpl["metadata"]["labels"].items() if k not in controller},
         "sovra.dev/probe": "argv",
     }
+    # On the node of a running pod of the workload: its images are already there.
+    node = node_of(tmpl["metadata"]["labels"])
+    if node:
+        spec["nodeName"] = node
     manifest = {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -3145,16 +4411,35 @@ def argv_copy(kind: str, name: str, container: str, step: str) -> str:
     }
     kube("delete", "pod", pod, "--ignore-not-found", "--wait=true", timeout=120)
     kube("apply", "-f", "-", inp=json.dumps(manifest))
-    phase = ""
-    deadline = time.monotonic() + 400
-    while time.monotonic() < deadline:
-        phase = kube("get", "pod", pod, "-o", "jsonpath={.status.phase}").stdout.strip()
-        if phase in ("Succeeded", "Failed"):
-            break
-        time.sleep(3)
+    phase, waited, out_of_time = wait_for_end(
+        lambda: kube("get", "pod", pod, "-o", "jsonpath={.status.phase}").stdout.strip(),
+        SAMPLER_BUDGET,
+    )
     logs = kube("logs", pod, "-c", container)
+    detail = ""
+    if out_of_time:
+        detail = f" sampler_timeout elapsed={int(waited)}s phase={phase}"
+    if out_of_time or phase != "Succeeded" or "step_ok=1" not in logs.stdout:
+        # Why: every container's state (reason, exit code), its node and the pod's last events.
+        st = kube(
+            "get",
+            "pod",
+            pod,
+            "-o",
+            "jsonpath={range .status.initContainerStatuses[*]}init {.name}: {.state}; {end}"
+            "{range .status.containerStatuses[*]}{.name}: {.state}; {end}node={.spec.nodeName}",
+        )
+        ev = kube(
+            "get",
+            "events",
+            "--field-selector",
+            f"involvedObject.name={pod}",
+            "-o",
+            "jsonpath={range .items[*]}{.reason}: {.message} | {end}",
+        )
+        detail += f" state=[{st.stdout.strip()[-500:]}] events=[{ev.stdout.strip()[-500:]}]"
     kube("delete", "pod", pod, "--ignore-not-found", "--wait=false")
-    return (logs.stdout + logs.stderr).strip()[-400:] + f" phase={phase}"
+    return (logs.stdout + logs.stderr).strip()[-800:] + f" phase={phase}" + detail
 
 
 def argv_live() -> None:
@@ -3166,7 +4451,7 @@ def argv_live() -> None:
         "job",
         "temporal-schema",
         "schema",
-        'sh -c "sleep 3; true" "$(cat /run/secrets/sovra_db_temporal)"',
+        'python3 -c "import time; time.sleep(0.03)" "$(cat /run/secrets/sovra_db_temporal)"',
     )
     live_check(
         "L17",
@@ -3175,12 +4460,12 @@ def argv_live() -> None:
         control,
     )
     for kind, name, container, step in ARGV_STEPS:
-        out = argv_copy(kind, name, container, step)
+        passed, detail = sampler_verdict(name, argv_copy(kind, name, container, step))
         live_check(
             "L17",
             f"{name}: no command line during its start holds a mounted secret's value",
-            re.search(r"argv_samples=[1-9]\d* argv_hits=0 phase=Succeeded", out),
-            out,
+            passed,
+            detail,
         )
 
 
@@ -3289,10 +4574,18 @@ print("redis_plain=" + plain("redis", 6379, b"PING\\r\\n"))
 print("redis_noauth=" + tls_redis(b"PING\\r\\n"))
 print("redis_auth=" + tls_redis(("AUTH argilla " + {rp!r} + "\\r\\nPING\\r\\n").encode()).replace({rp!r}, "x"))
 print("os_plain=" + plain("opensearch", 9200, b"GET / HTTP/1.0\\r\\n\\r\\n"))
+osca = ssl.create_default_context(cafile="/etc/sovra/opensearch-ca/ca.crt")
 try:
-    urllib.request.urlopen("https://opensearch:9200/", timeout=10, context=ca); print("os_anonymous=200")
+    urllib.request.urlopen("https://opensearch:9200/", timeout=10, context=osca); print("os_anonymous=200")
 except urllib.error.HTTPError as e:
     print("os_anonymous=" + str(e.code))
+# The node's certificate is OpenSearch's own CA's: the placement CA does not verify it.
+try:
+    urllib.request.urlopen("https://opensearch:9200/", timeout=10, context=ca); print("os_placement_ca=accepted")
+except urllib.error.HTTPError:
+    print("os_placement_ca=accepted")
+except Exception as e:
+    print("os_placement_ca=refused:" + type(e).__name__)
 """,
     )
     sl = dict(ln.split("=", 1) for ln in stores.splitlines() if "=" in ln)
@@ -3308,6 +4601,12 @@ except urllib.error.HTTPError as e:
         "L13",
         "OpenSearch: plaintext is not answered as HTTP, anonymous HTTPS is refused (401)",
         not sl.get("os_plain", "").startswith("read:HTTP/1.") and sl.get("os_anonymous") == "401",
+        stores,
+    )
+    live_check(
+        "L13",
+        "OpenSearch's certificate verifies only with OpenSearch's own CA, not the placement CA",
+        sl.get("os_placement_ca", "").startswith("refused:"),
         stores,
     )
     # The worker has no listener to probe: it is up when it has run a while without a restart
@@ -3435,7 +4734,7 @@ print("detail=" + detail)
 """
 
 
-def tls_upgrade(tag: str, extra: list[str]) -> None:
+def tls_upgrade(tag: str, extra: list[str], creds: dict[str, dict[str, str]]) -> None:
     """L10: an upgrade with every TLS Secret present keeps the set; with one deleted, the whole
     set is regenerated under a new CA and every TLS template's checksum changes: each Deployment rolls, and OpenBao (OnDelete) waits for the operator (templates/_tls.tpl)."""
     before = tls_state()
@@ -3459,6 +4758,23 @@ def tls_upgrade(tag: str, extra: list[str]) -> None:
         and all(after[1][n] != kept[1][n] for n in kept[1]),
         {"kept": kept, "after": after},
     )
+    # OpenSearch's set (its CA, node and admin certificates) is regenerated with the rest: the
+    # node rolls onto the new CA and its security-admin container applies the configuration
+    # again with the new admin certificate, so no node trusts a CA its configuration was not
+    # applied under; Argilla rolls onto the new CA and reaches it again, with no operator step.
+    kube("rollout", "status", "statefulset/opensearch", "--timeout=600s", timeout=660)
+    kube("rollout", "status", "deployment/argilla", "--timeout=600s", timeout=660)
+    kube("rollout", "status", "deployment/factory-api", "--timeout=600s", timeout=660)
+    applied = kube(
+        "logs", "statefulset/opensearch", "-c", "security-admin", "--tail=20", timeout=120
+    ).stdout
+    status = exec_py("factory-api", _argilla_status_code(creds["sovra-argilla"]["owner_api_key"]))
+    live_check(
+        "L10",
+        "after the regenerate, the OpenSearch node runs on the new CA with its configuration applied again, and Argilla reaches it",
+        "security configuration applied" in applied and "search=opensearch" in status,
+        {"security_admin": applied.splitlines()[-3:], "status": status},
+    )
 
 
 def run_live() -> int:
@@ -3477,8 +4793,11 @@ def run_live() -> int:
         argilla_live(creds)
         temporal_live()
         argv_live()
-        openbao_live()
-        tls_upgrade(tag, extra)
+        root, unseal_key = openbao_live()
+        temporal_auth_live(root, unseal_key)
+        opensearch_fail_closed()
+        opensearch_rotation(tag, extra, creds)
+        tls_upgrade(tag, extra, creds)
     finally:
         if "--keep" not in sys.argv:
             run(["kind", "delete", "cluster", "--name", CLUSTER], timeout=300)

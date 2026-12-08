@@ -95,6 +95,9 @@ EXPECTED: dict[str, set[tuple[str, str, str, int, str]]] = {
     "history": {("temporal", "tcp", "temporal", 7233, "10.231.0.0/23")},
     "secrets": {("openbao", "http", "openbao", 8200, "10.231.4.0/24")},
     "review": {("argilla", "http", "argilla-server", 6900, "10.231.0.0/22")},
+    # FTF-H027-P3c-1a: `browser` is the origin browsers call the API from (the compose file's
+    # default front door), not a placement service; tests/tasks/test_ftf_h027_p3c1a.py pins it.
+    "browser": {("web-ui", "http", "127.0.0.1", 3000, "127.0.0.1/32")},
 }
 
 
@@ -179,6 +182,8 @@ def test_manifest() -> None:
     )
     listens = _listens()
     for surface, eps in doc["surfaces"].items():
+        if surface == "browser":
+            continue  # an origin, not a destination (FTF-H027-P3c-1a pins it)
         for e in eps:
             svc = services.get(e["host"]) or {}
             on = [subnets[n] for n in svc.get("networks") or [] if n in subnets]
@@ -743,6 +748,7 @@ def test_preflight_and_start() -> None:
         pf.check_tcp_reachable = original
 
     from packages.security.boundary_database import PlatformDatabaseNotPermittedError
+    from packages.security.browser_origin import BrowserOriginNotPermittedError
 
     idp = {
         "name": "idp",
@@ -755,6 +761,13 @@ def test_preflight_and_start() -> None:
         "name": "litellm",
         "scheme": "https",
         "host": "litellm.internal.example",
+        "port": 443,
+        "network": "10.0.0.0/8",
+    }
+    web = {
+        "name": "web-ui",
+        "scheme": "https",
+        "host": "factory.internal.example",
         "port": 443,
         "network": "10.0.0.0/8",
     }
@@ -790,10 +803,16 @@ def test_preflight_and_start() -> None:
                 _boundary(identity=[idp]),
                 gateway_transport.GatewayNotPermittedError,
             ),
-            # past the gateway check, the next refusal is the undeclared platform database
+            # past the gateway check: since FTF-H027-P3c-1a the browser origin's start check,
+            # then the undeclared platform database
             (
                 "identity and gateway declared",
                 _boundary(identity=[idp], gateway=[gw]),
+                BrowserOriginNotPermittedError,
+            ),
+            (
+                "identity, gateway and browser origin declared",
+                _boundary(identity=[idp], gateway=[gw], browser=[web]),
                 PlatformDatabaseNotPermittedError,
             ),
         )
