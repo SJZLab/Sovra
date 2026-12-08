@@ -231,6 +231,12 @@ def manifest_suite() -> None:
     )
     broken["spec"]["ingress"] = []
     check("policy: no rule", "ingress_rules" in bm.ingress_exposure(broken, DECLARATION))
+    broken = json.loads(json.dumps(ingress))
+    broken["spec"]["ingress"].append({})  # a second rule: every peer, every port
+    check(
+        "policy: a second rule beside the declared one -> ingress_rules",
+        "ingress_rules" in bm.ingress_exposure(broken, DECLARATION),
+    )
     peer_ns = bm.ServingPodDeclaration(
         "w", "/w", "k", "k", 8100, bm.ClientSelector({"team": "a"}, {})
     )

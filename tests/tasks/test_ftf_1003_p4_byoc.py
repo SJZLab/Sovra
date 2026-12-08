@@ -128,6 +128,8 @@ class ServingK8s(t804.FakeK8s):
                 return R(0, json.dumps(obj), "")
             if what in ("services", "networkpolicies"):
                 self.calls.append((tuple(args), stdin, timeout))
+                if what in self.fail:
+                    return self.fail[what]
                 kind = {"services": "service", "networkpolicies": "networkpolicy"}[what]
                 selector = args[args.index("-l") + 1]
                 items = [o for (k, _n), o in self.objects.items() if k == kind]
@@ -444,6 +446,14 @@ def happy(factory: Any) -> None:
         f"status: an unknown Job condition is unknown, never ready ({status})",
         status.observed_state == "unknown" and status.deployment.state == "ready",
     )
+    w.k.set_job(active=1, ready=1)
+    w.k.fail["pods"] = t804.R(1, "", "Error from server (Forbidden): pods is forbidden")
+    status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    check(
+        f"status: a pod list the cluster refuses is unknown, never ready ({status.observed_state})",
+        status.observed_state == "unknown",
+    )
+    del w.k.fail["pods"]
 
     # scoping
     other = w.controller.status(uuid.uuid4(), uuid.UUID(row.id))
@@ -1068,6 +1078,11 @@ def refusals(factory: Any) -> None:
         ),
         (
             "NetworkPolicy",
+            lambda p: p["spec"].get("ingress") and p["spec"]["ingress"].append({}),
+            "a second ingress rule admitting every peer",
+        ),
+        (
+            "NetworkPolicy",
             lambda p: p["spec"].get("ingress")
             and p["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"].__setitem__(
                 "app", "other"
@@ -1405,6 +1420,35 @@ def withdrawal(factory: Any) -> None:
             f"an unverified Job whose {kind} survives the withdrawal: the event says so",
             any(e.get("event") == "exposure_withdrawal_unverified" for e in w.events),
         )
+    for what in ("services", "networkpolicies"):
+        w = World(factory)
+        w.ready_on_first_poll()
+        row = w.start(key=f"withdraw-unreadable-{what}").deployment
+        w.k.survive_delete = {"service", "networkpolicy"}
+        w.k.fail[what] = t804.R(1, "", f"Error from server (Forbidden): {what} is forbidden")
+        stopped = w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
+        final = w.store.get(p2.PROJECT, uuid.UUID(row.id))
+        check(
+            f"stop with the {what} list unreadable after the delete: BLOCKED termination_unverified, record failed, lease kept, objects still there ({stopped})",
+            stopped.status == "BLOCKED"
+            and stopped.code == "termination_unverified"
+            and final.state == "failed"
+            and len(w.active_leases()) == 1
+            and len(w.k.objects) == 3,
+        )
+    w = World(factory)
+    w.on_sleep.append(
+        lambda: w.k.fail.__setitem__(
+            "jobs", t804.R(1, "", "Unable to connect to the server: dial tcp: i/o timeout")
+        )
+    )
+    started = w.start(key="start-unreadable")
+    check(
+        f"start while the cluster cannot be read: never STARTED -- BLOCKED termination_unverified, record failed ({started})",
+        started.status == "BLOCKED"
+        and started.code == "termination_unverified"
+        and started.deployment.state == "failed",
+    )
     w = World(factory)
     w.ready_on_first_poll()
     row = w.start(key="withdraw-clean").deployment
