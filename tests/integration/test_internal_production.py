@@ -715,9 +715,13 @@ def check_rendered(docs: Docs) -> list[str]:
                 base64.b64decode(v).decode("utf-8", "replace")
                 for v in (d.get("data") or {}).values()
             )
+        # Key material is a PEM private-key block: its header followed by base64 (in the JSON
+        # text a line break is the two characters \n). A script that only names the labels (the
+        # OpenSearch admin key's PKCS#8 rewrap, FTF-R008-P2b) holds no key.
+        pem = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s|\\n)*[A-Za-z0-9+/=]{20,}")
         check(
             "R05",
-            "PRIVATE KEY" not in text and "PRIVATE KEY" not in decoded,
+            not pem.search(text) and not pem.search(decoded),
             f"{d.get('kind')} {d.get('metadata', {}).get('name')}: holds a private key",
         )
 
