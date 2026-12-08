@@ -30,7 +30,11 @@ function originOf(name, value) {
   if (url.username || url.password || value.includes("@")) {
     throw new Error(`${name} must not carry credentials`);
   }
-  if (value.includes("*")) throw new Error(`${name} must not contain a wildcard`);
+  // The parsed origin is what is written into the header, so it is the parsed origin that must be
+  // a plain host: a percent-encoded `*`, `;` or `,` in the value decodes into the host.
+  if (!/^https?:\/\/[a-z0-9.:[\]-]+$/.test(url.origin)) {
+    throw new Error(`${name} must name one plain host (no wildcard, no encoded character)`);
+  }
   return url.origin;
 }
 

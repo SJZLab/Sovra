@@ -112,7 +112,14 @@ def test_policy() -> None:
     ):
         code, out = policy(API, upload)
         check(cid, f"an upload origin with {label} stops the build ({code}, {out!r})", code != 0)
-    for label, api in (("a wildcard", "https://*.corp.internal"), ("no scheme", "api.corp")):
+    for label, api in (
+        ("a wildcard", "https://*.corp.internal"),
+        ("an encoded wildcard", "https://%2A"),
+        ("an encoded wildcard label", "https://%2a.corp.internal"),
+        ("an encoded semicolon", "https://api.corp.internal%3Bsandbox"),
+        ("an encoded comma", "https://api.corp.internal%2Cb.corp.internal"),
+        ("no scheme", "api.corp"),
+    ):
         code, out = policy(api, "")
         check(cid, f"an API base with {label} stops the build ({code}, {out!r})", code != 0)
 
@@ -208,6 +215,16 @@ def test_live() -> None:
         and hook[0].rstrip().endswith("afterEach(() => {")
         and 'expect(seen, "Content-Security-Policy violations in this journey").toEqual([]);'
         in hook[1].split("});", 1)[0],
+    )
+    check(
+        cid,
+        "no context is opened outside the helper, the hook is unconditional, and the collected "
+        "violations are cleared only by the hook and by the three cases that assert them first",
+        live.count("browser.newContext(") == 1
+        and "browser.newPage(" not in live
+        and "\nafterEach(() => {\n  const seen = [...cspViolations, ...cspConsole];" in live
+        and live.count("cspViolations.length = 0;") == 4
+        and "beforeEach(" not in live,
     )
     tests = "".join(
         p.read_text(encoding="utf-8")
@@ -305,7 +322,12 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         r"  if \(origin !== value\) \{",
         "  if (false) {",
     ),
-    (CSP, "a wildcard accepted", r"  if \(value\.includes\(\"\*\"\)\) throw[^\n]*\n", ""),
+    (
+        CSP,
+        "a wildcard or an encoded character accepted in an origin",
+        r"  if \(!/\^https\?:[^\n]*\.test\(url\.origin\)\) \{",
+        "  if (false) {",
+    ),
     (
         CSP,
         "the API origin left out",

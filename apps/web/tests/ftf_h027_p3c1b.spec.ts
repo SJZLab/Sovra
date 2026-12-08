@@ -90,6 +90,7 @@ describe("[FTF-H027-P3C1B-REFUSE] a value that is not usable stops the build", (
     ["a query", `${STORE}?x=1`],
     ["a fragment", `${STORE}#x`],
     ["a wildcard host", "https://*.corp.internal"],
+    ["an encoded wildcard host", "https://%2A"],
     ["a bare wildcard", "*"],
     ["credentials", "https://user:pw@store.corp.internal"],
     ["a user name", "https://user@store.corp.internal"],
@@ -115,6 +116,10 @@ describe("[FTF-H027-P3C1B-REFUSE] a value that is not usable stops the build", (
     ["another scheme", "ftp://api.corp.internal"],
     ["a wildcard host", "https://*.corp.internal"],
     ["credentials", "https://user:pw@api.corp.internal"],
+    ["an encoded wildcard host", "https://%2A"],
+    ["an encoded wildcard label", "https://%2a.corp.internal"],
+    ["an encoded semicolon", "https://api.corp.internal%3Bsandbox"],
+    ["an encoded comma", "https://api.corp.internal%2Chttps://b.corp.internal"],
   ])("NEXT_PUBLIC_API_BASE_URL with %s is refused", (_label, value) => {
     expect(() => contentSecurityPolicy({ NEXT_PUBLIC_API_BASE_URL: value })).toThrow(
       /NEXT_PUBLIC_API_BASE_URL/,
