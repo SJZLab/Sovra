@@ -125,6 +125,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from packages.security.outbound_guard import (
+    FETCH_BODY_S,
+    BodyBudget,
     GuardedResponse,
     OutboundGuardError,
     ResponseTooLargeError,
@@ -150,6 +152,9 @@ __all__ = [
 ]
 
 _DEFAULT_TIMEOUT_SECONDS = 30.0
+# FTF-H012-P3-F1: the slowest average rate an artifact download may have (1 MiB/s); a large
+# artifact's body total is its expected size at this rate.
+ARTIFACT_MIN_RATE_BPS = 1024 * 1024
 
 GuardedFetchFn = Callable[..., GuardedResponse]
 
@@ -317,6 +322,14 @@ def resolve_private_s3_object(
     # FTF-H027-P4c: a known size bounds the read, so an oversized or endless body is
     # refused after expected+1 bytes instead of filling memory.
     size_limit = {} if expected_size_bytes is None else {"max_bytes": expected_size_bytes}
+    # FTF-H012-P3-F1: an artifact is read whole, so a large one gets a body total sized from
+    # its expected size at ARTIFACT_MIN_RATE_BPS; below that the guard's default holds.
+    large: dict[str, BodyBudget] = {}
+    if (
+        expected_size_bytes is not None
+        and expected_size_bytes / ARTIFACT_MIN_RATE_BPS > FETCH_BODY_S
+    ):
+        large["body_budget"] = BodyBudget(total_s=expected_size_bytes / ARTIFACT_MIN_RATE_BPS)
     try:
         response: GuardedResponse = fetch(
             signed.url,
@@ -325,6 +338,7 @@ def resolve_private_s3_object(
             headers=signed.headers,
             timeout=timeout,
             **size_limit,
+            **large,
         )
     except OutboundPolicyError:
         raise DestinationRefusedError(

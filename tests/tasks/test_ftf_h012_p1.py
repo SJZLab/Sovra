@@ -722,16 +722,34 @@ def wire(
     streams: list[FakeStream] = []
 
     def fetch(
-        url: str, policy: Any, *, method: str, headers: dict[str, str] | None, timeout: float
+        url: str,
+        policy: Any,
+        *,
+        method: str,
+        headers: dict[str, str] | None,
+        timeout: float,
+        deadline: float,
+        body_budget: Any,
     ) -> GuardedResponse:
+        # FTF-H012-P3-F1: every source request carries a finite deadline and body budget.
+        assert 0 < deadline <= 60 and 0 < body_budget.total_s <= 60
         if fetch_error is not None:
             raise fetch_error
         status, h, body = fake.handle(url, headers or {})
         return GuardedResponse(status=status, headers=h, body=body, final_url=url)
 
     def stream(
-        url: str, policy: Any, *, method: str, headers: dict[str, str], timeout: float
+        url: str,
+        policy: Any,
+        *,
+        method: str,
+        headers: dict[str, str],
+        timeout: float,
+        deadline: float,
+        body_budget: Any,
     ) -> FakeStream:
+        # FTF-H012-P3-F1: a streamed source body has the step's time and the rate floor.
+        assert 0 < deadline <= 60 and body_budget.min_rate_bps == si.SOURCE_MIN_RATE_BPS
         if stream_error is not None:
             raise stream_error
         assert method == "GET" and policy.name == "dataset_source_ingestion"
@@ -1376,6 +1394,8 @@ def part_w() -> None:
                 method: str,
                 headers: dict[str, str],
                 timeout: float,
+                deadline: float,
+                body_budget: Any,
                 exc: BaseException = exc,
                 reader: FakeS3 = reader,
                 made: list[FakeStream] = made,
@@ -1546,7 +1566,13 @@ def part_t() -> None:
             "without a boundary the listing goes through guarded_fetch with the given policy",
             name == "guarded_fetch"
             and args == ("http://h/x", policy)
-            and kwargs == {"method": "GET", "headers": {"Host": "h"}, "timeout": 7.0}
+            and {k: v for k, v in kwargs.items() if k not in ("deadline", "body_budget")}
+            == {"method": "GET", "headers": {"Host": "h"}, "timeout": 7.0}
+            # FTF-H012-P3-F1: a listing page has the guard's header deadline and a body total
+            # no longer than the guard's non-stream one, both inside the step.
+            and kwargs["deadline"] == 60.0
+            and kwargs["body_budget"].total_s == 60.0
+            and kwargs["body_budget"].min_rate_bps is None
             and answer.body == b"g",
         )
         stream = direct.open("http://h/o", {"range": "r"})
@@ -1556,7 +1582,13 @@ def part_t() -> None:
             "a window goes through guarded_stream_fetch with the grant policy",
             name == "guarded_stream_fetch"
             and args == ("http://h/o", policy)
-            and kwargs == {"method": "GET", "headers": {"range": "r"}, "timeout": 30.0},
+            and {k: v for k, v in kwargs.items() if k not in ("deadline", "body_budget")}
+            == {"method": "GET", "headers": {"range": "r"}, "timeout": 30.0}
+            # FTF-H012-P3-F1: a window's body has the step's time left and the rate floor.
+            and kwargs["deadline"] == 60.0
+            and 200 < kwargs["body_budget"].total_s <= si.STEP_BUDGET_S
+            and kwargs["body_budget"].min_rate_bps == si.SOURCE_MIN_RATE_BPS
+            and kwargs["body_budget"].window_s == si.SOURCE_RATE_WINDOW_S,
         )
         check(
             "T-GUARD",
@@ -2709,6 +2741,7 @@ def part_v() -> None:
                 "part_size_bytes",
                 "parts_stored",
                 "extract_bytes_written",
+                "stalled_steps",
                 "content_sha256",
                 "dataset_id",
                 "dataset_version",

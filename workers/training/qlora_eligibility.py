@@ -49,11 +49,11 @@ Pure and standard-library only (plus the Factory's own types): no GPU, file or n
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from types import MappingProxyType
 from typing import Any, Final
 
-from app.model_versions.import_artifact_validators import SafetensorsHeader
+from app.model_versions.import_artifact_validators import SafetensorsHeader, TensorInfo
 from workers.training.auto_config_rule_engine import _peak_bytes
 from workers.training.auto_config_rule_table import RULE_SET_VERSION, RULE_TABLE
 from workers.training.auto_input_derivation import (
@@ -69,6 +69,8 @@ __all__ = [
     "QLORA_MIN_COMPUTE_CAPABILITY",
     "QloraEligibility",
     "QloraIneligible",
+    "gate_inputs_of",
+    "judge_launch_gate",
     "judge_qlora_eligibility",
     "qlora_eligibility_of",
 ]
@@ -90,6 +92,9 @@ _STATE: Final = {
     "qlora_model_unsupported": "failed",
     "qlora_memory_unverified": "blocked",
     "qlora_memory_overrun": "blocked",
+    # FTF-R003-P4-F1, the launch gate re-judged by `training-job run`:
+    "bf16_not_proven": "blocked",
+    "launch_gate_missing": "blocked",
 }
 
 
@@ -203,3 +208,98 @@ def qlora_eligibility_of(
     except AutoInputDerivationError as error:
         raise _refuse("qlora_model_unsupported", f"model_facts_{error.code}") from None
     return judge_qlora_eligibility(doc, facts, base.weights, profile)
+
+
+# -- the launch gate, recorded at compile and re-judged on the leased device (FTF-R003-P4-F1) ----
+
+LAUNCH_GATE_FORMAT: Final = 1
+_DOC_HYPER: Final = ("micro_batch_size", "max_seq_length", "gradient_checkpointing")
+
+
+def gate_inputs_of(doc: Mapping[str, Any], base: LoadedBaseArtifact) -> dict[str, Any] | None:
+    """The launch gate's device-independent inputs, recorded by the compile in the job's manifest
+    (so the manifest digest covers them) for a job that needs one: 4-bit (`qlora`) or a bf16
+    compute dtype. None for any other job. Holds the configuration the gate reads, the base
+    artifact's `model_facts.v1` facts derived from its verified bytes (or the derivation's refusal
+    code) and the target modules' tensor dtypes and shapes from its verified headers."""
+    precision = doc["precision"]
+    if doc["method"] != "qlora" and precision["compute_dtype"] != "bf16":
+        return None
+    try:
+        facts: dict[str, Any] | None = asdict(derive_model_facts(base))
+        facts_error = None
+    except AutoInputDerivationError as error:
+        facts, facts_error = None, error.code
+    modules = tuple(doc["adapter"]["target_modules"])
+    tensors = sorted(
+        [name, info.dtype, list(info.shape)]
+        for _file, header in base.weights
+        for name, info in header.tensors
+        if any(name.endswith(f".{module}.weight") for module in modules)
+    )
+    return {
+        "format": LAUNCH_GATE_FORMAT,
+        "doc": {
+            "method": doc["method"],
+            "precision": dict(precision),
+            "adapter": {"target_modules": list(modules)},
+            "hyperparameters": {k: doc["hyperparameters"][k] for k in _DOC_HYPER},
+        },
+        "model_facts": facts,
+        "model_facts_error": facts_error,
+        "target_tensors": tensors,
+    }
+
+
+def _facts_from(recorded: Mapping[str, Any]) -> DerivedModelFacts:
+    values = dict(recorded)
+    for key in ("method_support", "quantization_support"):
+        values[key] = tuple(values[key])
+    values["source_files"] = tuple(tuple(pair) for pair in values["source_files"])
+    return DerivedModelFacts(**values)
+
+
+def judge_launch_gate(
+    gate: Mapping[str, Any] | None,
+    compiled_config: Mapping[str, Any],
+    profile: SupportedNvidiaProfile | None,
+) -> QloraEligibility | None:
+    """Re-judges a compiled job on the device actually leased (`profile`: the worker's stored
+    SUPPORTED profile, narrowed to the leased GPU) before anything starts. What the job asks for
+    is read from the compiled Axolotl config itself (hash-bound): a 4-bit job is judged by
+    `judge_qlora_eligibility` on the recorded inputs, a bf16 job needs bf16 proven on the device
+    (`bf16_not_proven`), and either without recorded inputs is `launch_gate_missing` (never run on
+    trust). Any other job needs no gate (None). Raises `QloraIneligible`."""
+    quantized = compiled_config.get("adapter") == "qlora" or (
+        compiled_config.get("load_in_4bit") is True
+    )
+    bf16 = compiled_config.get("bf16") is True
+    if not quantized and not bf16:
+        return None
+    if type(gate) is not dict or gate.get("format") != LAUNCH_GATE_FORMAT:
+        raise _refuse("launch_gate_missing", "job_compiled_without_its_launch_gate")
+    if profile is None:
+        raise _refuse("qlora_device_unsupported", "no_qualified_gpu")
+    if bf16 and profile.bf16_supported is not True:
+        raise _refuse("bf16_not_proven", "bf16_not_proven_on_the_leased_device")
+    if not quantized:
+        return None
+    try:
+        if gate["model_facts"] is None:
+            raise _refuse("qlora_model_unsupported", f"model_facts_{gate['model_facts_error']}")
+        header = SafetensorsHeader(
+            tensors=tuple(
+                (name, TensorInfo(dtype=dtype, shape=tuple(shape), begin=0, end=0))
+                for name, dtype, shape in gate["target_tensors"]
+            ),
+            metadata=(),
+            header_size=0,
+            data_size=0,
+        )
+        return judge_qlora_eligibility(
+            gate["doc"], _facts_from(gate["model_facts"]), (("compiled.json", header),), profile
+        )
+    except (KeyError, TypeError, ValueError):
+        # Recorded by the compile and covered by the manifest digest: unreadable here means it
+        # was never a launch gate this worker can judge, and an unjudged job never runs.
+        raise _refuse("launch_gate_missing", "launch_gate_unreadable") from None

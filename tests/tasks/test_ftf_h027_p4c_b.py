@@ -1060,7 +1060,6 @@ def test_env_gate() -> None:
 # so a surface added to BOUNDARY_SURFACES cannot go unclassified (the 0909 evidence lines).
 NOT_YET_ROUTED = {
     "embedding": "no product embedding transport exists yet",
-    "browser": "browser-surface ingress is FTF-H027-P3b",
 }
 
 

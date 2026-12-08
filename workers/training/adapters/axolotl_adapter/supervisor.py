@@ -128,6 +128,7 @@ __all__ = [
     "check_quantization_facts",
     "child_environment",
     "published_state",
+    "require_compiled_base",
     "resume_axolotl_run",
     "supervise_axolotl_run",
     "trusted_resume_checkpoint",
@@ -653,6 +654,16 @@ def base_manifest_sha256(base_directory: Path) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
+def require_compiled_base(config: Mapping[str, Any], expected: str | None) -> None:
+    """FTF-R003-P4-F1: the base on disk at launch is the base the compile recorded (verified by
+    FTF-0706 at prepare), or `base_modified` before anything starts. `None`: nothing recorded to
+    hold it to (the caller decides whether that is allowed)."""
+    if expected is None:
+        return
+    if not same_digest(expected, base_manifest_sha256(Path(config["base_model"]))):
+        raise _fail("base_modified", "base_differs_from_the_compiled_base")
+
+
 def _remaining(deadline: float, cap: float) -> float:
     """Seconds a bounded phase may take: its own cap, but never past the job's wall-clock deadline
     (a phase started with nothing left times out at once, with its own typed code)."""
@@ -1171,9 +1182,12 @@ def supervise_axolotl_run(
     interpreter: str = sys.executable,
     lock_path: Path | None = None,
     gpus: Sequence[QualifiedGpu] = (),
+    compiled_base_sha256: str | None = None,
 ) -> EngineRunReceipt:
     """Runs the pinned Axolotl release on one compiled job; see the module docstring. `gpus` are
-    the GPUs FTF-0705 qualified, required for `device="cuda"` and refused for `device="cpu"`."""
+    the GPUs FTF-0705 qualified, required for `device="cuda"` and refused for `device="cpu"`.
+    `compiled_base_sha256` (FTF-R003-P4-F1: the base manifest the compile recorded) makes the
+    launch-time base equal to it a precondition, checked before any child starts."""
     if device not in _ON_GPU:
         raise _fail("device_invalid", "device_must_be_cpu_or_cuda")
     gpus = tuple(gpus)
@@ -1206,6 +1220,7 @@ def supervise_axolotl_run(
             "component_lock_mismatch", "installed_axolotl_differs_from_lock", state=STATE_BLOCKED
         ) from None
     _check_inputs(compiled, config, job_directory)
+    require_compiled_base(config, compiled_base_sha256)
 
     output_directory = Path(config["output_dir"])
     if "resume_from_checkpoint" not in config and output_directory.exists():
@@ -1396,6 +1411,7 @@ def resume_axolotl_run(
     interpreter: str = sys.executable,
     lock_path: Path | None = None,
     gpus: Sequence[QualifiedGpu] = (),
+    compiled_base_sha256: str | None = None,
 ) -> EngineRunReceipt:
     """Resumes a compiled job from its own published `checkpoint-<step>` (Section 17: exact resume
     under the same locked configuration): the checkpoint is trusted first
@@ -1404,6 +1420,8 @@ def resume_axolotl_run(
     is trusted again immediately before launch). The trainer restores the adapter, optimizer,
     scheduler and RNG state from the checkpoint; the publication's generation advances."""
     checkpoint = job_directory / "output" / f"checkpoint-{step}"
+    # The resumed run's base is the compiled one, checked before the resume config is written.
+    require_compiled_base(compiled.config, compiled_base_sha256)
     trusted_resume_checkpoint(job_directory, checkpoint, compiled.training_config_sha256)
     resumed = compile_resume_config(compiled, job_directory=job_directory, checkpoint=checkpoint)
     return supervise_axolotl_run(
@@ -1414,4 +1432,5 @@ def resume_axolotl_run(
         interpreter=interpreter,
         lock_path=lock_path,
         gpus=gpus,
+        compiled_base_sha256=compiled_base_sha256,
     )

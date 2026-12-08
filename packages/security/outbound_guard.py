@@ -27,9 +27,11 @@ import socket
 import ssl
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPResponse, HTTPSConnection, IncompleteRead
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
+from typing import Final
 from urllib.parse import urljoin
 
 from packages.security.url_policy import (
@@ -42,6 +44,14 @@ from packages.security.url_policy import (
 )
 
 __all__ = [
+    "BodyBudget",
+    "BodyMeter",
+    "BodyTooSlowError",
+    "FETCH_BODY",
+    "GuardDeadlineError",
+    "header_deadline_error",
+    "HEADER_DEADLINE_S",
+    "STREAM_BODY",
     "OutboundGuardError",
     "ResponseTooLargeError",
     "StreamCutError",
@@ -59,7 +69,15 @@ class OutboundGuardError(Exception):
     """A connection-level failure (DNS/socket/TLS), distinct from a policy
     denial. `OutboundPolicyError` (from `url_policy`) is let propagate
     unwrapped for policy denials, so callers can tell "not authorized"
-    apart from "authorized but unreachable" without string matching."""
+    apart from "authorized but unreachable" without string matching.
+
+    `deadline_expired` is True when the call ran past its time budget (FTF-H012-P3-F1). The
+    connect / TLS / status-line / headers phase past its `deadline` raises this exact type
+    with the mark set, so callers pinned to the exact type keep their behaviour; a body past
+    its `BodyBudget` raises the `BodyTooSlowError` subclass. A caller that owes its own user a
+    "too slow" outcome tests the mark."""
+
+    deadline_expired: bool = False
 
 
 class StreamCutError(OutboundGuardError, ConnectionError):
@@ -67,6 +85,27 @@ class StreamCutError(OutboundGuardError, ConnectionError):
     still owed (FTF-H027-P4c): a failed fetch, never a complete stream. Also a
     `ConnectionError`, so a caller that classifies a mid-stream socket failure (an `OSError`)
     still classifies it instead of letting it escape."""
+
+
+class GuardDeadlineError(OutboundGuardError):
+    """A body that ran past its time budget (FTF-H012-P3-F1); the base of
+    `BodyTooSlowError`. A subclass of `OutboundGuardError`, so existing handlers still see a
+    failed fetch. The header phase's expiry is a plain `OutboundGuardError` with
+    `deadline_expired` set (see there): test `deadline_expired`, not this type."""
+
+    deadline_expired = True
+
+
+def header_deadline_error(hostname: str) -> OutboundGuardError:
+    """The header phase past its `deadline`: the exact `OutboundGuardError` type, marked."""
+    exc = OutboundGuardError(f"connection to {hostname!r} exceeded the call deadline")
+    exc.deadline_expired = True
+    return exc
+
+
+class BodyTooSlowError(GuardDeadlineError):
+    """A response body that ran past its `BodyBudget`: its total time, or its minimum
+    average rate over a window. The connection is already shut down."""
 
 
 class ResponseTooLargeError(OutboundGuardError):
@@ -195,11 +234,168 @@ def _refuse_if_deadline_expired(conn: HTTPConnection) -> None:
         raise OSError("call deadline exceeded before the connection was established")
 
 
+# FTF-H012-P3-F1 -- no exchange is unbounded in time. Every per-operation `timeout` bounds
+# only one socket read or write, so a server that sends one byte per interval could hold a
+# call open forever. Every entry point therefore also has:
+#   * `deadline` -- one total for connect + TLS + status line + headers. 60 s: six times the
+#     default per-operation timeout (10 s) and twice the largest one any caller passes (30 s),
+#     so an honest slow server is not cut. `None` is refused: there is no unbounded option.
+#   * a `BodyBudget` for the body -- a total, and optionally a minimum average rate over a
+#     window. A non-stream fetch reads small, capped bodies (FETCH_BODY: 60 s, so one fetch
+#     is at most 120 s); a stream defaults to STREAM_BODY (300 s, under the 5-minute leases
+#     that call it). A caller that streams a large body passes its own budget with a rate
+#     floor (`min_rate_bps`), so a drip is cut while a big honest download is not.
+HEADER_DEADLINE_S: Final = 60.0
+FETCH_BODY_S: Final = 60.0
+STREAM_BODY_S: Final = 300.0
+RATE_WINDOW_S: Final = 20.0
+
+
+def _check_seconds(value: object, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise OutboundGuardError(f"{name} must be a positive finite number of seconds")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class BodyBudget:
+    """How long a response body may take. `total_s` bounds the whole body (a watchdog shuts
+    the connection down when it is spent, so a blocked read returns). `min_rate_bps`, when
+    set, is a floor on the average rate over any `window_s` span once the first window has
+    passed: a drip is cut there, while an honest large download at or above the floor is not.
+    Both are checked on every streamed read; an expired budget raises `BodyTooSlowError`.
+    A non-stream fetch reads its capped body in one read, so only `total_s` applies there
+    and a `min_rate_bps` is refused: size its total from the body's size instead."""
+
+    total_s: float = STREAM_BODY_S
+    min_rate_bps: int | None = None
+    window_s: float = RATE_WINDOW_S
+
+    def __post_init__(self) -> None:
+        _check_seconds(self.total_s, "total_s")
+        _check_seconds(self.window_s, "window_s")
+        rate = self.min_rate_bps
+        if rate is not None and (isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0):
+            raise OutboundGuardError("min_rate_bps must be a positive whole number of bytes")
+
+
+FETCH_BODY: Final = BodyBudget(total_s=FETCH_BODY_S)
+STREAM_BODY: Final = BodyBudget()
+
+
+class BodyMeter:
+    """Enforces one `BodyBudget` on one response body. `abort` shuts the connection down (it
+    must wake a blocked read); it is called from the watchdog when the total is spent. Call
+    `check(n)` after every read of `n` bytes, `stop()` at the end or on close."""
+
+    def __init__(self, abort: Callable[[], None], budget: BodyBudget) -> None:
+        if type(budget) is not BodyBudget:
+            raise OutboundGuardError("body must be a BodyBudget")
+        self._budget = budget
+        self._abort = abort
+        self._started = time.monotonic()
+        self._read = 0
+        self._samples: deque[tuple[float, int]] = deque([(self._started, 0)])
+        self._lock = threading.Lock()
+        self._done = False
+        self.expired = False
+        self._timer = threading.Timer(budget.total_s, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self.expired = True
+        self._abort()
+
+    def check(self, n: int) -> None:
+        """After a read of `n` bytes (0 at the end of the body): raises `BodyTooSlowError`
+        when the budget is spent or the rate is under the floor."""
+        if self.expired:
+            raise BodyTooSlowError("the response body exceeded its time budget")
+        now = time.monotonic()
+        if now - self._started >= self._budget.total_s:
+            self.stop()
+            self._abort()
+            raise BodyTooSlowError("the response body exceeded its time budget")
+        if n <= 0:
+            return
+        self._read += n
+        rate = self._budget.min_rate_bps
+        if rate is None:
+            return
+        window = self._budget.window_s
+        self._samples.append((now, self._read))
+        cutoff = now - window
+        # The newest sample is `now`, never at or before the cutoff, so two always remain.
+        while self._samples[1][0] <= cutoff:
+            self._samples.popleft()
+        if now - self._started >= window and self._read - self._samples[0][1] < rate * window:
+            self.stop()
+            self._abort()
+            raise BodyTooSlowError(
+                f"the response body arrived below the floor of {rate} bytes/s over {window:g} s"
+            )
+
+    def stop(self) -> None:
+        with self._lock:
+            self._done = True
+        self._timer.cancel()
+
+
+class _DeadlineWatchdog:
+    """The header-phase `deadline` timer for one connection: on expiry it marks the
+    connection expired before aborting it, so either the abort sees the socket or the
+    connection's own post-connect check sees the mark."""
+
+    def __init__(self, conn: HTTPConnection, seconds: float) -> None:
+        self._conn = conn
+        self._lock = threading.Lock()
+        self._done = False
+        self._expired = False
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self._expired = True
+        event = getattr(self._conn, "_deadline_expired", None)
+        if event is not None:
+            event.set()
+        _abort_connection(self._conn)
+
+    def finish(self) -> bool:
+        """Stops the timer; True when it had already fired."""
+        with self._lock:
+            self._done = True
+            expired = self._expired
+        self._timer.cancel()
+        return expired
+
+
+def _keep_socket(conn: HTTPConnection) -> None:
+    """Keeps a reference to the connection's socket once the request is sent, so a body
+    watchdog can still shut it down after http.client hands the socket to the response."""
+    conn._sovra_sock = conn.sock  # type: ignore[attr-defined]
+
+
 def _abort_connection(conn: HTTPConnection) -> None:
     """Unblocks a thread that is reading from `conn` right now: `shutdown`
     wakes a blocked `recv` (a bare `close` from another thread does not),
-    then the descriptors are released. Never raises."""
-    sock = getattr(conn, "sock", None)
+    then the descriptors are released. Never raises. After the response arrives
+    http.client drops `conn.sock` (the response owns the socket from then on), so the
+    socket kept at request time (`_keep_socket`) is used then (FTF-H012-P3-F1)."""
+    sock = getattr(conn, "sock", None) or getattr(conn, "_sovra_sock", None)
     if sock is None:
         return
     try:
@@ -279,6 +475,8 @@ class GuardedStreamResponse:
     _connection: HTTPConnection
     _response: HTTPResponse
     _closed: bool = False
+    # FTF-H012-P3-F1: the body's time budget (and rate floor), checked on every read.
+    _meter: BodyMeter | None = None
 
     def read_chunk(self, size: int = 4096) -> bytes:
         """Reads up to `size` bytes of the real response body, returning
@@ -295,7 +493,20 @@ class GuardedStreamResponse:
         timeout."""
         if self._closed:
             return b""
-        return self._response.read1(size)
+        meter = self._meter
+        try:
+            data = self._response.read1(size)
+        except OSError:
+            if meter is not None and meter.expired:
+                raise BodyTooSlowError("the response body exceeded its time budget") from None
+            raise
+        if meter is not None:
+            # A read the watchdog cut short is never a quiet end of the body: check() refuses
+            # every read once the watchdog has fired.
+            meter.check(len(data))
+            if not data:
+                meter.stop()
+        return data
 
     def close(self) -> None:
         """Closes the real underlying connection now, regardless of
@@ -305,6 +516,8 @@ class GuardedStreamResponse:
         if self._closed:
             return
         self._closed = True
+        if self._meter is not None:
+            self._meter.stop()
         self._connection.close()
 
     def __enter__(self) -> GuardedStreamResponse:
@@ -322,7 +535,8 @@ def guarded_stream_fetch(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 10.0,
-    deadline: float | None = None,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = STREAM_BODY,
 ) -> GuardedStreamResponse:
     """As `guarded_fetch`, but returns the response open for incremental
     reads instead of buffering the whole body -- for a real chunked
@@ -337,76 +551,49 @@ def guarded_stream_fetch(
     function targets a redirectable endpoint.
 
     `timeout` bounds each individual socket operation, so a server that
-    drips one byte per interval can hold the connect / status-line /
-    header phase open indefinitely. `deadline` (seconds, measured on the
-    monotonic clock from entry; default `None` = no total bound, the
-    behaviour every existing caller gets unchanged) is one TOTAL budget for
-    connect + TLS + status line + headers: when it expires the connection
-    is shut down and `OutboundGuardError` is raised. It does not bound the
-    body, which the caller reads (and bounds) itself via `read_chunk`.
+    drips one byte per interval could hold the call open indefinitely.
+    `deadline` (seconds on the monotonic clock from entry, default
+    HEADER_DEADLINE_S; `None` is refused) is one total budget for connect + TLS +
+    status line + headers: when it expires the connection is shut down and
+    `GuardDeadlineError` is raised. `body_budget` bounds the body the caller then
+    reads via `read_chunk` (FTF-H012-P3-F1): STREAM_BODY by default; a caller
+    streaming a large body passes its own, with a rate floor.
     """
-    if deadline is not None and (
-        isinstance(deadline, bool)
-        or not isinstance(deadline, int | float)
-        or not math.isfinite(deadline)
-        or deadline <= 0
-    ):
-        raise OutboundGuardError("deadline must be a positive finite number of seconds")
+    deadline = _check_seconds(deadline, "deadline")
+    if type(body_budget) is not BodyBudget:
+        raise OutboundGuardError("body_budget must be a BodyBudget")
     started = time.monotonic()
     conn, path, hostname = _prepare_pinned_connection(url, policy, timeout)
     request_headers = dict(headers or {})
     request_headers.setdefault("Connection", "close")
 
-    watchdog: threading.Timer | None = None
-    lock = threading.Lock()
-    state = {"done": False, "expired": False}
-    if deadline is not None:
-        remaining = deadline - (time.monotonic() - started)
-        if remaining <= 0:
-            conn.close()
-            raise OutboundGuardError(f"connection to {hostname!r} exceeded the call deadline")
-        conn.timeout = min(timeout, remaining)
-
-        def _expire() -> None:
-            with lock:
-                if state["done"]:
-                    return
-                state["expired"] = True
-            event = getattr(conn, "_deadline_expired", None)
-            if event is not None:
-                event.set()
-            _abort_connection(conn)
-
-        watchdog = threading.Timer(remaining, _expire)
-        watchdog.daemon = True
-        watchdog.start()
-
-    def _finish() -> bool:
-        """Stops the watchdog; True when it had already fired."""
-        with lock:
-            state["done"] = True
-            fired = state["expired"]
-        if watchdog is not None:
-            watchdog.cancel()
-        return fired
-
+    remaining = deadline - (time.monotonic() - started)
+    if remaining <= 0:
+        # Spent before any socket: a failed call, with no request sent.
+        conn.close()
+        raise OutboundGuardError(f"connection to {hostname!r} exceeded the call deadline")
+    conn.timeout = min(timeout, remaining)
+    watchdog = _DeadlineWatchdog(conn, remaining)
     try:
         conn.request(method, path, body=body, headers=request_headers)
+        _keep_socket(conn)
         response: HTTPResponse = conn.getresponse()
     except BaseException as exc:
-        fired = _finish()
+        fired = watchdog.finish()
         if fired:
             conn.close()
-            raise OutboundGuardError(
-                f"connection to {hostname!r} exceeded the call deadline"
-            ) from None
+            raise header_deadline_error(hostname) from None
         if isinstance(exc, OSError):
             conn.close()
             raise OutboundGuardError(f"connection to {hostname!r} failed: {exc}") from exc
         raise
-    if _finish():
+    if watchdog.finish():
         conn.close()
-        raise OutboundGuardError(f"connection to {hostname!r} exceeded the call deadline")
+        raise header_deadline_error(hostname)
+    # The body's per-read timeout is the caller's own `timeout` again, not the remainder.
+    kept = getattr(conn, "_sovra_sock", None)
+    if kept is not None:
+        kept.settimeout(timeout)
 
     return GuardedStreamResponse(
         status=response.status,
@@ -414,6 +601,7 @@ def guarded_stream_fetch(
         final_url=url,
         _connection=conn,
         _response=response,
+        _meter=BodyMeter(lambda: _abort_connection(conn), body_budget),
     )
 
 
@@ -426,6 +614,8 @@ def guarded_fetch(
     body: bytes | None = None,
     timeout: float = 10.0,
     max_bytes: int | None = None,
+    deadline: float = HEADER_DEADLINE_S,
+    body_budget: BodyBudget = FETCH_BODY,
     _redirect_count: int = 0,
 ) -> GuardedResponse:
     """Validates `url` against `policy`, resolves and validates its real
@@ -435,22 +625,65 @@ def guarded_fetch(
     revalidated and redialed from scratch (never trusted from the
     original connection), bounded by `policy.max_redirects`. With `max_bytes`, at most
     that many body bytes are accepted (`ResponseTooLargeError` otherwise).
+
+    Time (FTF-H012-P3-F1): `deadline` bounds connect + TLS + status line + headers and
+    `body_budget` the body (FETCH_BODY by default, so one exchange takes at most
+    HEADER_DEADLINE_S + FETCH_BODY_S); either one spent is `GuardDeadlineError`. A caller
+    that fetches a large body whole passes its own budget, with a rate floor.
     """
+    deadline = _check_seconds(deadline, "deadline")
+    if type(body_budget) is not BodyBudget:
+        raise OutboundGuardError("body_budget must be a BodyBudget")
+    if body_budget.min_rate_bps is not None:
+        raise OutboundGuardError("a non-stream fetch takes a total only (size it from the body)")
+    started = time.monotonic()
     check_max_bytes(max_bytes)
     conn, path, hostname = _prepare_pinned_connection(url, policy, timeout)
     request_headers = dict(headers or {})
     request_headers.setdefault("Connection", "close")
 
+    meter: BodyMeter | None = None
     try:
-        conn.request(method, path, body=body, headers=request_headers)
-        response: HTTPResponse = conn.getresponse()
+        remaining = deadline - (time.monotonic() - started)
+        if remaining <= 0:
+            # Spent before any socket: a failed call, with no request sent.
+            raise OutboundGuardError(f"connection to {hostname!r} exceeded the call deadline")
+        conn.timeout = min(timeout, remaining)
+        watchdog = _DeadlineWatchdog(conn, remaining)
+        try:
+            conn.request(method, path, body=body, headers=request_headers)
+            _keep_socket(conn)
+            response: HTTPResponse = conn.getresponse()
+        except (OSError, HTTPException) as exc:
+            if watchdog.finish():
+                raise header_deadline_error(hostname) from None
+            if isinstance(exc, HTTPException):
+                raise
+            raise OutboundGuardError(f"connection to {hostname!r} failed: {exc}") from exc
+        if watchdog.finish():
+            raise header_deadline_error(hostname)
+        kept = getattr(conn, "_sovra_sock", None)
+        if kept is not None:
+            kept.settimeout(timeout)
         status = response.status
         response_headers = dict(response.getheaders())
         location = response.getheader("Location")
-        raw_body = read_capped(response.read, max_bytes, lambda: response.length)
-    except OSError as exc:
-        raise OutboundGuardError(f"connection to {hostname!r} failed: {exc}") from exc
+        # The body's total: the meter's watchdog shuts the socket down when it is spent, so
+        # the read below returns; a body it cut is never a complete one.
+        meter = BodyMeter(lambda: _abort_connection(conn), body_budget)
+        try:
+            raw_body = read_capped(response.read, max_bytes, lambda: response.length)
+        except (OSError, HTTPException) as exc:
+            if meter.expired:
+                raise BodyTooSlowError("the response body exceeded its time budget") from None
+            if isinstance(exc, OSError):
+                raise OutboundGuardError(f"connection to {hostname!r} failed: {exc}") from exc
+            raise
+        if meter.expired:
+            raise BodyTooSlowError("the response body exceeded its time budget")
     finally:
+        if meter is not None:
+            meter.stop()
         conn.close()
 
     if status in _REDIRECT_STATUSES and location:
@@ -472,6 +705,8 @@ def guarded_fetch(
             body=body,
             timeout=timeout,
             max_bytes=max_bytes,
+            deadline=deadline,
+            body_budget=body_budget,
             _redirect_count=_redirect_count + 1,
         )
 
