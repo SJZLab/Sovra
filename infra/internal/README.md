@@ -69,6 +69,16 @@ The placement runs with the private boundary enforced. `boundary.json` is the co
 - The two one-shot setup jobs: `factory-migrate` (psycopg) and `factory-buckets` (boto3). Their clients are not routed.
 - The reused engines: MLflow, Argilla, Temporal, OpenBao and the stores. The application boundary does not apply inside them.
 
+### The browser origin (`browser`)
+
+The `browser` surface lists the origins a browser may call the API from: exactly what `SOVRA_PUBLIC_WEB_ORIGIN` sets (the API reads it as `SOVRA_OIDC_ALLOWED_ORIGIN`, the one origin it grants CORS to and accepts at login). It is ingress, not a destination: nothing is ever dialled on it. The committed file declares the compose file's own default front door, `http://127.0.0.1:3000` (the web UI's published port on the default `SOVRA_FRONT_DOOR_ADDRESS`), so set `SOVRA_PUBLIC_WEB_ORIGIN=http://127.0.0.1:3000` for the stack as shipped.
+
+**If you change the origin, change `browser` too.** It matches exactly on scheme, host and port, with no wildcard. An origin is written the way a browser sends it, so a default port may be left out (`https://factory.corp.internal` is port 443). An origin that is not declared stops the API at start with `the browser origin is not permitted by the private boundary`. Each entry also names the private network its host resolves in, for example:
+
+```json
+"browser": [{"name": "web-ui", "scheme": "https", "host": "factory.corp.internal", "port": 443, "network": "10.20.50.0/24"}]
+```
+
 ### What the operator adds: the identity provider and the LiteLLM gateway
 
 These are the organization's own services, so the committed file cannot name them. Its `identity` and `gateway` surfaces are empty. **With the committed file unchanged, the API refuses to start** with a typed reason: `identity provider host is not permitted by the private boundary`. If the identity provider is declared but the gateway is not, the reason is `the LiteLLM gateway host is not permitted by the private boundary`. Deny is the default.

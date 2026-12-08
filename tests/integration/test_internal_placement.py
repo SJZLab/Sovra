@@ -199,6 +199,7 @@ OPERATOR_SERVICES_ADDRESS = "10.231.1.250"
 # The typed start-up refusals' own messages (uvicorn logs the message of a failed app factory).
 IDP_REFUSAL_TEXT = "identity provider host is not permitted by the private boundary"
 GATEWAY_REFUSAL_TEXT = "the LiteLLM gateway host is not permitted by the private boundary"
+BROWSER_REFUSAL_TEXT = "the browser origin is not permitted by the private boundary"
 
 Texts = dict[str, str]
 
@@ -3723,6 +3724,12 @@ def boundary_live_checks(env: dict[str, str]) -> None:
         no_gateway_path = Path(tmp) / "no-gateway.json"
         no_gateway_path.write_text(json.dumps(no_gateway), encoding="utf-8")
         no_gateway_path.chmod(0o644)
+        # FTF-H027-P3c-1a: the operator's manifest without the browser origin the API admits.
+        no_browser = json.loads(write_operator_manifest(Path(tmp)).read_text(encoding="utf-8"))
+        no_browser["surfaces"]["browser"] = []
+        no_browser_path = Path(tmp) / "no-browser.json"
+        no_browser_path.write_text(json.dumps(no_browser), encoding="utf-8")
+        no_browser_path.chmod(0o644)
         for label, manifest, reason in (
             (
                 "the committed manifest alone",
@@ -3730,6 +3737,7 @@ def boundary_live_checks(env: dict[str, str]) -> None:
                 IDP_REFUSAL_TEXT,
             ),
             ("no gateway declared", no_gateway_path, GATEWAY_REFUSAL_TEXT),
+            ("no browser origin declared", no_browser_path, BROWSER_REFUSAL_TEXT),
         ):
             code, text = run_api_start(env, manifest)
             live_check(

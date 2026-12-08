@@ -59,8 +59,13 @@ data:
         - {name: mlflow, scheme: https, host: mlflow, port: 5443, network: {{ $svcnet }}}
       history:
         - {name: temporal, scheme: tcp, host: temporal, port: 7233, network: {{ $svcnet }}}
+      {{- $origin := .Values.provided.browserOrigin }}
+      {{- if $origin.host }}
       browser:
-        - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $svcnet }}}
+        - {name: web-ui, scheme: {{ $origin.scheme }}, host: {{ $origin.host }}, port: {{ $origin.port }}, network: {{ include "sovra.network" (dict "cidr" $origin.network "what" "provided.browserOrigin.network") }}}
+      {{- else }}
+      browser: []
+      {{- end }}
       telemetry: []
       identity:
         - {name: identity-provider, scheme: {{ $idp.scheme }}, host: {{ $idp.host }}, port: {{ $idp.port }}, network: {{ include "sovra.network" (dict "cidr" $idp.network "what" "provided.identityProvider.network") }}}
