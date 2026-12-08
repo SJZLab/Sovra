@@ -858,9 +858,13 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         BOUNDARY_MODULE,
         "urllib path taken even with a boundary",
+        # FTF-H012-P3-F2 (Control-plane ruling): the no-boundary branch is now the bounded plain
+        # path; the fault is the same -- the plain path taken even with a boundary.
         r"    if boundary is None:\n"
-        r"        return urllib\.request\.urlopen\(request, timeout=timeout\)",
-        "    if True:\n        return urllib.request.urlopen(request, timeout=timeout)",
+        r"        return _plain_urlopen\(request, timeout=timeout, deadline=deadline, "
+        r"body_budget=body_budget\)",
+        "    if True:\n        return _plain_urlopen(request, timeout=timeout, deadline=deadline, "
+        "body_budget=body_budget)",
     ),
     (
         CLIENT_MODULE,

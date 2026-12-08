@@ -10,14 +10,14 @@
 // `var(--color-…)` and resolve to nothing). It also checks the pre-rendered `<html lang>` and walks
 // "/" -> report (ar) -> review -> back to the report, staying Arabic.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, get as httpsGet } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { chromium, type Browser, type Page } from "@playwright/test";
+import { chromium, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 
 import { JOURNEYS, LANG_PARAM, journeyLocales } from "../../lib/journeys";
@@ -57,7 +57,12 @@ import {
   handleIssuesFlow,
   issuesRoutes,
 } from "../support/ftf_0516_fixtures";
-import { CREATED_DATASET, FLOW_CONNECTION, handleUpload } from "../support/upload_stub";
+import {
+  CREATED_DATASET,
+  FLOW_CONNECTION,
+  handleUpload,
+  setPartOrigin,
+} from "../support/upload_stub";
 import {
   DATASET,
   ITEM_A,
@@ -167,8 +172,40 @@ let browser: Browser;
  * ignored for the page (the certificate itself is checked by `getText`, which trusts only it).
  */
 function newContext(options: Parameters<Browser["newContext"]>[0] = {}) {
-  return browser.newContext({ ...options, ignoreHTTPSErrors: HTTPS });
+  return browser.newContext({ ...options, ignoreHTTPSErrors: HTTPS }).then(watchPolicy);
 }
+async function watchPolicy(context: BrowserContext): Promise<BrowserContext> {
+  // FTF-H027-P3c-1b: every page of every journey reports a Content-Security-Policy violation two
+  // ways -- the browser's own `securitypolicyviolation` event and its console message -- and
+  // `afterEach` fails the test on any. The policy is never bypassed for the suite.
+  await context.exposeBinding("__cspViolation", (_source, directive: string, blocked: string) => {
+    cspViolations.push(`${directive} ${blocked}`);
+  });
+  await context.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (e) => {
+      (window as unknown as { __cspViolation: (d: string, b: string) => void }).__cspViolation(
+        e.violatedDirective,
+        e.blockedURI,
+      );
+    });
+  });
+  context.on("console", (message) => {
+    if (/Content Security Policy/i.test(message.text())) cspConsole.push(message.text());
+  });
+  return context;
+}
+/** Violations seen since the last `afterEach`, as "<violated directive> <blocked URI>". */
+const cspViolations: string[] = [];
+const cspConsole: string[] = [];
+/** The storage origins of this run: parts are served from `declared`, never from the API's. */
+let storage: { declared: string; undeclared: string } = { declared: "", undeclared: "" };
+const extraServers: Server[] = [];
+/** The exact policy this run's build must serve (csp.mjs), written out in full. */
+const expectedPolicy = (apiOrigin: string, uploadOrigin: string) =>
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; " +
+  `font-src 'self'; connect-src 'self' ${apiOrigin} ${uploadOrigin}; frame-ancestors 'none'; ` +
+  "base-uri 'self'; object-src 'none'; form-action 'self'";
+let apiOriginOfRun = "";
 let base = "";
 export let buildSeconds = 0;
 
@@ -217,7 +254,7 @@ beforeAll(async () => {
     // FTF-UX07: the severity-3 screens' actions, fast / slow / refused.
     if (await handleUx07(req, res)) return;
     // FTF-0501-F3: a whole upload, for sessions created on the flow's own connection.
-    if (await handleUpload(req, res, apiBase)) return;
+    if (await handleUpload(req, res, storage.declared)) return;
     const hit = (req.method === "GET" ? routes : postRoutes)[req.url ?? ""];
     const [status, body] = hit ?? [404, { detail: "not_found" }];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -225,9 +262,22 @@ beforeAll(async () => {
   api = tls ? createHttpsServer({ cert: tls.cert, key: tls.key }, handler) : createServer(handler);
   const apiPort = await listen(api);
   apiBase = `${tls ? "https" : "http"}://127.0.0.1:${apiPort}`;
+  apiOriginOfRun = apiBase;
+  // FTF-H027-P3c-1b: two object-store stand-ins on their own origins. The build declares the
+  // first as NEXT_PUBLIC_UPLOAD_ORIGIN; the second is in no policy.
+  const origins: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const s = tls
+      ? createHttpsServer({ cert: tls.cert, key: tls.key }, handler)
+      : createServer(handler);
+    extraServers.push(s);
+    origins.push(`${tls ? "https" : "http"}://127.0.0.1:${await listen(s)}`);
+  }
+  storage = { declared: origins[0]!, undeclared: origins[1]! };
   const env = {
     ...process.env,
     NEXT_PUBLIC_API_BASE_URL: `${tls ? "https" : "http"}://127.0.0.1:${apiPort}`,
+    NEXT_PUBLIC_UPLOAD_ORIGIN: storage.declared,
     NEXT_TELEMETRY_DISABLED: "1",
   };
   const started = Date.now();
@@ -277,6 +327,10 @@ afterAll(async () => {
   await browser?.close();
   web?.kill("SIGTERM");
   api?.closeAllConnections();
+  for (const s of extraServers) {
+    s.closeAllConnections();
+    s.close();
+  }
   await new Promise((ok) => (api ? api.close(ok) : ok(undefined)));
 });
 
@@ -444,7 +498,8 @@ const sample = (name: string, i: number): string =>
             : `0000000${i}-0000-4000-8000-00000000000${i}`.slice(-36);
 
 async function axeOn(page: Page): Promise<string[]> {
-  await page.addScriptTag({ content: AXE_SOURCE });
+  // Evaluated through the debugger, not as an inline <script>: the page's policy allows none.
+  await page.evaluate(AXE_SOURCE);
   return page.evaluate(async (tags) => {
     const axe = (
       window as unknown as {
@@ -1995,3 +2050,131 @@ test("FTF-UX07 PR B F1/F2/A5 real build: a refusal that lands after the user mov
     await context.close();
   }
 }, 240_000);
+
+// -- FTF-H027-P3c-1b: the Content-Security-Policy on the real build ---------------------------
+
+afterEach(() => {
+  const seen = [...cspViolations, ...cspConsole];
+  cspViolations.length = 0;
+  cspConsole.length = 0;
+  setPartOrigin(null);
+  expect(seen, "Content-Security-Policy violations in this journey").toEqual([]);
+});
+
+/** Status and CSP header of a GET; over HTTPS it trusts only this run's certificate. */
+function getHeader(url: string): Promise<{ status: number; csp: string | undefined }> {
+  return new Promise((ok, fail) => {
+    const done = (r: IncomingMessage) => {
+      r.resume();
+      ok({ status: r.statusCode ?? 0, csp: r.headers["content-security-policy"] as string });
+    };
+    if (url.startsWith("https:")) httpsGet(url, { ca: tls!.cert }, done).on("error", fail);
+    else void import("node:http").then((h) => h.get(url, done).on("error", fail));
+  });
+}
+
+test("FTF-H027-P3c-1b the served policy is exactly the ruled one on every kind of response", async () => {
+  const want = expectedPolicy(apiOriginOfRun, storage.declared);
+  const chunk = readdirSync(resolve(WEB, ".next/static/chunks")).find((f) => f.endsWith(".js"))!;
+  for (const [path, status] of [
+    ["/", 200],
+    ["/dataset-upload", 200],
+    ["/no-such-page", 404],
+    [`/_next/static/chunks/${chunk}`, 200],
+  ] as const) {
+    const got = await getHeader(`${base}${path}`);
+    expect(got.status, path).toBe(status);
+    expect(got.csp, path).toBe(want);
+  }
+  expect(want).not.toMatch(/script-src[^;]*unsafe/);
+  expect(want).not.toContain("*");
+});
+
+test("FTF-H027-P3c-1b the built pages carry no inline executable script and no inline handler", () => {
+  const dir = resolve(WEB, ".next/server/pages");
+  const pages = readdirSync(dir).filter((f) => f.endsWith(".html"));
+  expect(pages.length).toBeGreaterThan(10);
+  const inline = (html: string) =>
+    [...html.matchAll(/<script\b([^>]*)>/gi)]
+      .map((m) => m[1]!)
+      .filter((attrs) => !/\ssrc=/i.test(attrs) && !/\stype="application\/json"/i.test(attrs))
+      .concat(html.match(/\son[a-z]+="/gi) ?? [], html.match(/(?:href|src)="javascript:/gi) ?? []);
+  for (const f of pages) expect(inline(readFileSync(join(dir, f), "utf8")), f).toEqual([]);
+  // The check itself can fail: each of these is a finding.
+  for (const bad of [
+    "<script>alert(1)</script>",
+    '<script type="module">x()</script>',
+    '<button onclick="x()">',
+    '<a href="javascript:x()">',
+  ]) {
+    expect(inline(`<html>${bad}</html>`), bad).not.toEqual([]);
+  }
+  expect(inline('<script id="__NEXT_DATA__" type="application/json">{}</script>')).toEqual([]);
+});
+
+test("FTF-H027-P3c-1b a blocked request is seen by the run's listener (the listener can fail a journey)", async () => {
+  const context = await newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  await page.goto(`${base}/`, { waitUntil: "networkidle" });
+  const refused = await page.evaluate(async (url) => {
+    try {
+      await fetch(url);
+      return false;
+    } catch {
+      return true;
+    }
+  }, `${storage.undeclared}/storage/1`);
+  expect(refused).toBe(true);
+  await expect.poll(() => cspViolations.length).toBeGreaterThan(0);
+  expect(cspViolations).toEqual([`connect-src ${storage.undeclared}/storage/1`]);
+  expect(cspConsole.join("\n")).toContain("connect-src");
+  cspViolations.length = 0;
+  cspConsole.length = 0;
+  // The same for an inline script: refused, and reported as script-src.
+  await page.evaluate(() => {
+    const s = document.createElement("script");
+    s.textContent = "window.__inlineRan = true";
+    document.head.appendChild(s);
+  });
+  await expect.poll(() => cspViolations.length).toBeGreaterThan(0);
+  expect(cspViolations[0]).toMatch(/^script-src(-elem)? inline$/);
+  expect(await page.evaluate(() => "__inlineRan" in window)).toBe(false);
+  cspViolations.length = 0;
+  cspConsole.length = 0;
+  await context.close();
+});
+
+test("FTF-H027-P3c-1b an upload whose parts are on an undeclared origin is refused by the browser as connect-src; on the declared origin it passes", async () => {
+  const start = async (page: Page) => {
+    await page.goto(
+      `${base}/dataset-upload?organizationId=${ORG}&projectId=${PROJECT}&datasetSourceConnectionId=${FLOW_CONNECTION}`,
+      { waitUntil: "networkidle" },
+    );
+    await page.getByTestId("upload-file-input").setInputFiles({
+      name: "data.jsonl",
+      mimeType: "application/jsonl",
+      buffer: Buffer.from("0123456789abcdef"),
+    });
+    await page.getByTestId("upload-start-button").click();
+  };
+  // Declared (the build's NEXT_PUBLIC_UPLOAD_ORIGIN, not the API's origin): every part arrives.
+  expect(storage.declared).not.toBe(apiOriginOfRun);
+  let context = await newContext({ viewport: { width: 1280, height: 900 } });
+  let page = await context.newPage();
+  await start(page);
+  await page.getByTestId("upload-all-parts-uploaded").waitFor({ timeout: 15_000 });
+  expect(cspViolations).toEqual([]);
+  await context.close();
+  // Undeclared: the browser refuses the first part before any byte leaves.
+  setPartOrigin(storage.undeclared);
+  context = await newContext({ viewport: { width: 1280, height: 900 } });
+  page = await context.newPage();
+  await start(page);
+  await expect.poll(() => cspViolations.length, { timeout: 15_000 }).toBeGreaterThan(0);
+  for (const v of cspViolations)
+    expect(v).toMatch(new RegExp(`^connect-src ${storage.undeclared}/storage/\\d+$`));
+  expect(await page.getByTestId("upload-all-parts-uploaded").count()).toBe(0);
+  cspViolations.length = 0;
+  cspConsole.length = 0;
+  await context.close();
+}, 120_000);
