@@ -79,6 +79,9 @@ class ServingK8s(t804.FakeK8s):
         self.dry_mutate: dict[str, Any] = {}
         self.create_mutate_kind: dict[str, Any] = {}
         self.dry_runs: list[str] = []
+        # kinds whose server dry run answers non-zero: "refused" with nothing on stdout, or
+        # "json" with the object printed all the same (the exit status alone must refuse it)
+        self.dry_fail_kind: dict[str, str] = {}
         # kinds whose (non-dry-run) create the API server refuses
         self.create_fail_kind: set[str] = set()
         # kinds whose objects a (finalizer-held) delete leaves in place while answering success
@@ -107,6 +110,9 @@ class ServingK8s(t804.FakeK8s):
                     )
                 if kind in self.dry_mutate:
                     self.dry_mutate[kind](admitted)
+                if kind in self.dry_fail_kind:
+                    printed = json.dumps(admitted) if self.dry_fail_kind[kind] == "json" else ""
+                    return R(1, printed, "Error from server (Forbidden): dry run refused")
                 return R(0, json.dumps(admitted), "")
             if kind in ("Service", "NetworkPolicy"):
                 self.calls.append((tuple(args), stdin, timeout))
@@ -199,6 +205,7 @@ SETTINGS = bs.ByocServingSettings(
 )
 
 
+SLEEPS_TO_TIMEOUT = 31  # polls at 0..30 s wait on; the poll at 31 s ends the start
 SLEEP_BOUND = 500  # far above any wait here (startup_timeout_s 30 at poll_interval_s 1)
 
 
@@ -692,6 +699,14 @@ def lifetimes(factory: Any) -> None:
             "serving_config_mismatch",
         ),
         (
+            "a known code padded and in another case is not that code: the log's code",
+            '{"outcome": "serving_config_mismatch"}',
+            '{"outcome": " Authentication_Not_Enforced "}',
+            "state",
+            True,
+            "serving_config_mismatch",
+        ),
+        (
             "a message that is JSON but not an object falls back to the log",
             '{"outcome": "serving_config_mismatch"}',
             "[1]",
@@ -884,7 +899,9 @@ def lifetimes(factory: Any) -> None:
         f"a Job deleted outside the controller: failed serving_job_missing, NOT terminated (the lease waits for reconciliation) ({observed})",
         final.state == "failed"
         and final.failure_code == "serving_job_missing"
-        and len(w.active_leases()) == 1,
+        and len(w.active_leases()) == 1
+        # the answer carries the record as it now is, not the row read before the Job was missed
+        and (observed.observed_state, observed.deployment.state) == ("failed", "failed"),
     )
 
     # stop on a Job that vanished: BLOCKED serving_job_missing, never TERMINATED (Law 17)
@@ -922,6 +939,8 @@ def lifetimes(factory: Any) -> None:
         result.status == "TERMINATED"
         and result.code == "startup_timeout"
         and result.deployment.state == "terminated"
+        # startup_timeout_s 30 at poll_interval_s 1: the poll AT 30 s is not yet a timeout
+        and w.sleeps == SLEEPS_TO_TIMEOUT
         and not w.k.jobs
         and not w.k.objects
         and not w.active_leases(),
@@ -1178,6 +1197,10 @@ def refusals(factory: Any) -> None:
         "SOVRA_SERVING_BYOC_CLIENT_POD_LABELS": "app=support-agent",
         "SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS": "3600",
     }
+    check(
+        "settings: an explicit mapping is read, not the process environment",
+        bs.settings_from_environment(env) == bs.ByocServingSettings.from_environment(env),
+    )
     parsed = bs.ByocServingSettings.from_environment(env)
     check(
         "settings from the environment",
@@ -1201,8 +1224,11 @@ def refusals(factory: Any) -> None:
             {**env, "SOVRA_SERVING_BYOC_CLIENT_POD_LABELS": "nolabel"}
         )
         check("settings: a label without = refused", False)
-    except ValueError:
-        pass
+    except ValueError as exc:
+        check(
+            f"settings: a label without = is refused by name ({exc})",
+            str(exc) == "SOVRA_SERVING_BYOC_CLIENT_POD_LABELS must be key=value pairs",
+        )
 
 
 def cli_suite(factory: Any) -> None:
@@ -1718,6 +1744,19 @@ def boundaries(factory: Any) -> None:
         status.observed_state == "unknown" and status.deployment.state == "unknown",
     )
 
+    w.provider.get_status_now = lambda lease: dataclasses.replace(
+        real_status(lease), state="Failed "
+    )
+    status = w.controller.status(p2.PROJECT, uuid.UUID(row.id))
+    w.provider.get_status_now = real_status
+    check(
+        f"status: a Job state 'Failed ' is not failed -> unknown, nothing ended ({status})",
+        status.observed_state == "unknown"
+        and status.deployment.state == "unknown"
+        and len(w.k.jobs) == 1
+        and len(w.k.objects) == 3,
+    )
+
     # a closed record is answered from the record: no cluster read
     w.controller.stop(p2.PROJECT, uuid.UUID(row.id))
     calls = len(w.k.calls)
@@ -1883,6 +1922,67 @@ def boundaries(factory: Any) -> None:
     )
 
 
+class GoneStore:
+    """The real store, except the record cannot be read back (deleted under the controller)."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def get(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> Any:
+        raise p2.store.ServingDeploymentError("deployment_not_found")
+
+
+def start_edges(factory: Any) -> None:
+    """Start's fail-closed edges: a refused server dry run, a lease refusal read exactly, a
+    record that cannot be read back while the start waits."""
+    import types
+
+    for how in ("refused", "json"):
+        w = World(factory)
+        w.ready_on_first_poll()
+        w.k.dry_fail_kind["Pod"] = how
+        result = w.start(key=f"dry-{how}")
+        check(
+            f"the pod's server dry run exits non-zero ({how}): BLOCKED serving_preflight_failed, nothing created ({result})",
+            (result.status, result.code) == ("BLOCKED", "serving_preflight_failed")
+            and result.to_dict().get("blocked_external") is True
+            and not w.k.jobs
+            and not w.k.objects
+            and not w.active_leases(),
+        )
+
+    w = World(factory)
+    w.provider.provision_now = lambda job: types.SimpleNamespace(
+        status="BLOCKED", code="Holder_Conflict ", blocked_external=False
+    )
+    result = w.start(key="odd-refusal")
+    check(
+        f"a lease refusal is read exactly: 'Holder_Conflict ' is not holder_conflict ({result})",
+        (result.status, result.code) == ("BLOCKED", "Holder_Conflict "),
+    )
+
+    w = World(factory)
+    w.ready_on_first_poll()
+    w.controller._store = GoneStore(w.controller._store)
+    result = w.start(key="record-gone")
+    check(
+        f"the record cannot be read back while the start waits: REFUSED deployment_not_found, never STARTED ({result})",
+        (result.status, result.code) == ("REFUSED", "deployment_not_found"),
+    )
+
+    w = World(factory)
+    w.ready_on_first_poll()
+    w.controller._store = OddStore(w.controller._store, state="Ready ")
+    result = w.start(key="odd-state")
+    check(
+        f"a recorded state 'Ready ' is not ready: never STARTED, the start times out and removes everything ({result})",
+        result.status == "TERMINATED" and not w.k.jobs and not w.k.objects,
+    )
+
+
 def main() -> None:
     with p2.sqlite_world() as (factory, _audit, gate):
         gate.artifact.source_uri = "models/support-agent-v7"
@@ -1895,6 +1995,7 @@ def main() -> None:
         refusals(factory)
         boundaries(factory)
         cli_suite(factory)
+        start_edges(factory)
     failures = FAILURES + p2.FAILURES
     if failures:
         print("\n".join(failures))
