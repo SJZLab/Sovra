@@ -42,9 +42,11 @@ export SOVRA_MLFLOW_S3_ENDPOINT="$s3_endpoint"
 if [ "${1:-}" = bucket ]; then
 	exec python3 /opt/mlflow/bucket.py
 fi
-urlpart() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+# The value reaches Python in its environment, never on its command line.
+urlpart() { SOVRA_Q_VALUE="$1" python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["SOVRA_Q_VALUE"], safe=""))'; }
 
-db_password=$(urlpart "$(secret sovra_db_mlflow)")
+db_password=$(secret sovra_db_mlflow)
+db_password=$(urlpart "$db_password")
 # Passed in the environment, never on the command line (a command line is visible to `ps`).
 MLFLOW_BACKEND_STORE_URI="postgresql://mlflow:${db_password}@${db_host}:${db_port}/mlflow"
 export MLFLOW_BACKEND_STORE_URI

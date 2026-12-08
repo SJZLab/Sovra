@@ -30,6 +30,16 @@ closed. Threads are therefore bounded by concurrency + queue + a small constant.
 
 Fail closed: the listener lives in the controller process; when that process ends the kernel
 closes the port and the serving address refuses connections.
+
+Limits (Control-plane ruling, FTF-1003-P3 certification):
+  * /health/live and /health/ready are unauthenticated by design: an orchestrator's probe carries
+    no key, and the answer is a status and the deployment id only.
+  * An unauthenticated client that reaches the private serving address can hold all
+    `max_in_flight` + `HEALTH_SLOTS` slots with slow connections for up to the read budget. Ingress
+    to the serving address must therefore be restricted by network policy to the declared clients
+    (BYOC serving does this with its ingress policy, FTF-1003-P4).
+  * The bounds hold at this front only: a local process on the host that holds the key can reach
+    the engine directly on loopback.
 """
 
 from __future__ import annotations

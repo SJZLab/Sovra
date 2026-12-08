@@ -231,7 +231,13 @@ describe("FTF-0401 project form against the real router", () => {
     type("project-name-input", "ux04-r6-should-not-land");
     click("project-submit-button");
     await waitFor(() => expect(screen.getByTestId("project-form-error")).toBeTruthy());
-    expect(text("project-form-error")).toContain("do not have access");
+    // FTF-UX07 B1: the shared access text for the server's 403 (was "do not have access"), no raw
+    // code, no retry wording. "Your entries are kept." is state, not a second recovery step.
+    expect(text("project-form-error")).toContain(
+      "You do not have permission for this action. Ask an administrator for access.",
+    );
+    expect(text("project-form-error")).not.toContain("role_not_authorized");
+    expect(text("project-form-error")).not.toMatch(/retry|retried|try again/i);
     expect(calls).toEqual([
       { method: "PATCH", path: itemPath(SEEDS.org1, SEEDS.role), status: 403 },
     ]);
@@ -364,7 +370,13 @@ describe("FTF-0408 requirements panel against the real routers", () => {
     click("budget-scope-training");
     click("budget-policy-submit-button");
     await waitFor(() => expect(screen.getByTestId("budget-policy-error")).toBeTruthy());
-    expect(text("budget-policy-error")).toContain("do not have access");
+    // FTF-UX07 B1: the shared access text for the server's 403 (was "do not have access"), no raw
+    // code, no retry wording. "Your entries are kept." is state, not a second recovery step.
+    expect(text("budget-policy-error")).toContain(
+      "You do not have permission for this action. Ask an administrator for access.",
+    );
+    expect(text("budget-policy-error")).not.toContain("role_not_authorized");
+    expect(text("budget-policy-error")).not.toMatch(/retry|retried|try again/i);
     expect(writes().map((c) => c.status)).toEqual([403]);
   });
 

@@ -38,9 +38,13 @@ secret() {
 	printf '%s' "$value"
 }
 umask 077
-hash() { /usr/share/opensearch/plugins/opensearch-security/tools/hash.sh -p "$1" 2>/dev/null | tail -n 1; }
-admin_hash=$(hash "$(secret sovra_opensearch_admin)")
-argilla_hash=$(hash "$(secret sovra_opensearch_argilla)")
+# The password reaches hash.sh in its environment (-env), never on its command line.
+hash() { SOVRA_HASH_INPUT="$1" /usr/share/opensearch/plugins/opensearch-security/tools/hash.sh -env SOVRA_HASH_INPUT 2>/dev/null | tail -n 1; }
+admin_pw=$(secret sovra_opensearch_admin)
+argilla_pw=$(secret sovra_opensearch_argilla)
+admin_hash=$(hash "$admin_pw")
+argilla_hash=$(hash "$argilla_pw")
+unset admin_pw argilla_pw
 
 cat > "$C/opensearch.yml" <<YML
 cluster.name: sovra-argilla-search

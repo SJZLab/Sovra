@@ -704,7 +704,7 @@ const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const ROOT_SELECTOR: Record<Kind, string> = {
   catalog: '[data-testid="model-catalog-ui"]',
   mapping: '[data-testid="model-to-artifact-mapping-ui"]',
-  compat: 'section[aria-label="Capability compatibility"]',
+  compat: '[data-testid="capability-compatibility-ui"]',
   cost: '[data-testid="cost-profile-panel"]',
 };
 
@@ -1224,9 +1224,17 @@ describe("[UX05-BROWSER] round 3, point 3: MISSING-STATES", () => {
   ])("%s: a visible busy indicator after 1 s and an aria-busy trigger", async (id, trigger) => {
     const { page } = await openState(byId(id), "en", "light");
     try {
-      await page.locator('[role="status"]').waitFor({ state: "visible", timeout: 5000 });
+      // The visible busy indicator (Pending); the screen's announcer region is a second status.
+      await page
+        .locator('[role="status"][aria-busy="true"]')
+        .waitFor({ state: "visible", timeout: 5000 });
       expect(await page.getByTestId(trigger).getAttribute("aria-busy")).toBe("true");
-      expect(await page.getByTestId(trigger).isDisabled()).toBe(true);
+      // FTF-UX07: busy, not natively disabled, so keyboard focus is kept.
+      // (Playwright's isDisabled() also counts aria-disabled, so read the DOM property.)
+      expect(
+        await page.getByTestId(trigger).evaluate((el) => (el as HTMLButtonElement).disabled),
+      ).toBe(false);
+      expect(await page.getByTestId(trigger).getAttribute("aria-disabled")).toBe("true");
     } finally {
       await page.close();
     }
@@ -1664,8 +1672,9 @@ describe("[UX05-BROWSER] pre-review round 1: fetch failure under ar, unreadable 
   test("a 403 probe and a 409 mapping conflict get their own recovery sentences", async () => {
     const probe = await openState(byId("0214 probe 403"), "en", "light");
     try {
+      // FTF-UX07 (N1): the shared access text, reason in the alert and its next step here.
       expect(await probe.page.getByTestId("probe-error-recovery").innerText()).toBe(
-        "You do not have permission for this action. Ask an administrator for access.",
+        "Ask an administrator for access.",
       );
     } finally {
       await probe.page.close();
