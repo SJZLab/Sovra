@@ -1,14 +1,17 @@
 #!/bin/sh
 # FTF-R008-P2a2b -- OpenSearch for Argilla's search only (Section 79.1), the chart form of
 # infra/internal/opensearch/start.sh, with its security plugin ON and no demo configuration:
-#   * TLS on the HTTP and transport layers from the chart's certificate for `opensearch`
-#     (mounted at config/sovra-tls, its CA at config/sovra-ca); the CA key is never here;
+#   * TLS on the HTTP and transport layers from OpenSearch's own CA (FTF-R008-P2b), which issued
+#     only its node certificate (`opensearch`, mounted at config/sovra-tls) and the admin
+#     certificate; the node trusts that CA alone (config/sovra-ca), and the CA key is never here;
+#     client certificates are optional on HTTP (clientauth_mode OPTIONAL): only the admin DN
+#     below gets anything from one, everyone else authenticates with a password;
 #   * HTTP basic authentication only, no anonymous access;
 #   * two internal users from Secret files: `admin` (all_access, for the operator) and `argilla`
 #     (only its own `rg.*` indices and the cluster calls Argilla makes).
 #   * the security configuration (users, roles, mappings) is applied by the `security-admin`
 #     container of the same pod, with the chart's admin certificate (CN sovra-opensearch-admin,
-#     the only admin DN), every time the pod starts: a changed Secret rolls the pod, so a rotated
+#     issued by OpenSearch's own CA, the only admin DN), every time the pod starts: a changed Secret rolls the pod, so a rotated
 #     password replaces the old one (FTF-R008-P2b). The node never seeds it from files.
 # Usage: start.sh config | health | admin | (no argument: start the node).
 #   config -- the init container: copy the image's own config directory into the writable volume
@@ -145,6 +148,7 @@ plugins.security.ssl.http.enabled: true
 plugins.security.ssl.http.pemcert_filepath: sovra-tls/tls.crt
 plugins.security.ssl.http.pemkey_filepath: sovra-tls/tls.key
 plugins.security.ssl.http.pemtrustedcas_filepath: sovra-ca/ca.crt
+plugins.security.ssl.http.clientauth_mode: OPTIONAL
 plugins.security.authcz.admin_dn: ["CN=sovra-opensearch-admin"]
 plugins.security.nodes_dn: ["CN=opensearch"]
 plugins.security.restapi.roles_enabled: ["all_access"]

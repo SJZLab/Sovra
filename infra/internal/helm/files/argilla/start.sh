@@ -4,7 +4,7 @@
 #   * its own PostgreSQL role and database on the provided store (SOVRA_DB_HOST / SOVRA_DB_PORT),
 #     verify-full against the provided CA (PGSSLMODE / PGSSLROOTCERT, read by asyncpg);
 #   * its own Redis user over TLS (rediss://, the certificate and the name `redis` verified);
-#   * its own OpenSearch user over TLS verified against the placement CA;
+#   * its own OpenSearch user over TLS verified against OpenSearch's own CA only (FTF-R008-P2b);
 #   * the server answers HTTPS only, at the pod (uvicorn with the chart's certificate for `argilla`).
 # Nothing comes from the chart's values or this repository. Usage: start.sh server | worker
 set -euo pipefail
@@ -23,6 +23,7 @@ setting() {
 	printf '%s' "$value"
 }
 CA=/etc/sovra/placement-ca/ca.crt
+OS_CA=/etc/sovra/opensearch-ca/ca.crt
 [ "$(setting PGSSLMODE)" = verify-full ] || { echo "PGSSLMODE must be verify-full" >&2; exit 1; }
 setting PGSSLROOTCERT > /dev/null
 db="$(setting SOVRA_DB_HOST):$(setting SOVRA_DB_PORT)"
@@ -36,7 +37,7 @@ ARGILLA_ELASTICSEARCH="https://argilla:$(q "$search_pw")@opensearch:9200"
 unset db_pw redis_pw search_pw
 ARGILLA_AUTH_SECRET_KEY="$(secret sovra_argilla_auth_secret_key)"
 export ARGILLA_DATABASE_URL ARGILLA_REDIS_URL ARGILLA_ELASTICSEARCH ARGILLA_AUTH_SECRET_KEY
-export ARGILLA_ELASTICSEARCH_SSL_VERIFY=true ARGILLA_ELASTICSEARCH_CA_PATH="$CA"
+export ARGILLA_ELASTICSEARCH_SSL_VERIFY=true ARGILLA_ELASTICSEARCH_CA_PATH="$OS_CA"
 export ARGILLA_SEARCH_ENGINE=opensearch ARGILLA_ENABLE_TELEMETRY=0 HF_HUB_DISABLE_TELEMETRY=1
 
 case "${1:-}" in

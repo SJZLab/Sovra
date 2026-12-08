@@ -101,6 +101,7 @@ spec:
             - {name: tls, mountPath: /etc/sovra/tls, readOnly: true}
             {{- end }}
             - {name: placement-ca, mountPath: /etc/sovra/placement-ca, readOnly: true}
+            - {name: opensearch-ca, mountPath: /etc/sovra/opensearch-ca, readOnly: true}
             - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
             - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
       volumes:
@@ -112,6 +113,7 @@ spec:
         {{- include "sovra.tlsVolume" (dict "root" $ "service" "argilla") | nindent 8 }}
         {{- end }}
         {{- include "sovra.caVolume" $ | nindent 8 }}
+        {{- include "sovra.opensearchTls.caVolume" (dict "root" $) | nindent 8 }}
         {{- include "sovra.providedCaVolume" $ | nindent 8 }}
         {{- include "sovra.secretFiles" (dict "root" $ "items" (eq $role "server" | ternary $serverSecrets $workerSecrets)) | nindent 8 }}
 {{- end }}

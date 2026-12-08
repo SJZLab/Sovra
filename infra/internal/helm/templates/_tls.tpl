@@ -64,7 +64,8 @@ mounted only in OpenSearch's security-admin container.
 {{- end -}}
 {{- $_ := required "tls.existingSecrets.temporal.server must name Temporal's TLS Secret (keys tls.crt, tls.key, ca.crt: Temporal's CA, client-ca.crt: the CA of the API's client certificate)" .Values.tls.existingSecrets.temporal.server -}}
 {{- $_ := required "tls.existingSecrets.temporal.client must name the API's Temporal client TLS Secret (keys tls.crt, tls.key, ca.crt: Temporal's CA)" .Values.tls.existingSecrets.temporal.client -}}
-{{- $_ := required "tls.existingSecrets.opensearchAdmin must name the OpenSearch admin TLS Secret (subject CN=sovra-opensearch-admin, issued by the CA in caBundle)" .Values.tls.existingSecrets.opensearchAdmin -}}
+{{- $_ := required "tls.existingSecrets.opensearch.node must name OpenSearch's node TLS Secret (keys tls.crt, tls.key, ca.crt: OpenSearch's own CA)" .Values.tls.existingSecrets.opensearch.node -}}
+{{- $_ := required "tls.existingSecrets.opensearch.admin must name OpenSearch's admin TLS Secret (subject CN=sovra-opensearch-admin, issued by OpenSearch's own CA)" .Values.tls.existingSecrets.opensearch.admin -}}
 {{- else -}}
 {{- $caSecret := lookup "v1" "Secret" $ns (include "sovra.tls.caSecretName" .) -}}
 {{- $complete := and $caSecret (not .Values.tls.rotate) -}}
@@ -77,9 +78,14 @@ mounted only in OpenSearch's security-admin container.
 {{- $complete = false -}}
 {{- end -}}
 {{- end -}}
-{{- $adminSecret := lookup "v1" "Secret" $ns (include "sovra.opensearchAdmin.secretName" .) -}}
-{{- if not (and $adminSecret $adminSecret.data (index $adminSecret.data "tls.crt") (index $adminSecret.data "tls.key")) -}}
+{{- $osKept := dict -}}
+{{- range $part := list "node" "admin" -}}
+{{- $s := lookup "v1" "Secret" $ns (include "sovra.opensearchTls.secretName" (dict "root" $root "part" $part)) -}}
+{{- if and $s $s.data (index $s.data "tls.crt") (index $s.data "tls.key") (index $s.data "ca.crt") -}}
+{{- $_ := set $osKept $part (dict "crt" (index $s.data "tls.crt" | b64dec) "key" (index $s.data "tls.key" | b64dec) "ca" (index $s.data "ca.crt" | b64dec)) -}}
+{{- else -}}
 {{- $complete = false -}}
+{{- end -}}
 {{- end -}}
 {{- $existing := dict -}}
 {{- $services := include "sovra.tls.serviceList" . | fromJsonArray -}}
@@ -96,7 +102,7 @@ mounted only in OpenSearch's security-admin container.
 {{- $_ := set $material "ca" (index $caSecret.data "ca.crt" | b64dec) -}}
 {{- $_ := set $material "services" $existing -}}
 {{- $_ := set $material "temporal" (dict "ca" $temporalKept.server.ca "clientCa" $temporalKept.server.clientCa "server" (dict "crt" $temporalKept.server.crt "key" $temporalKept.server.key) "client" (dict "crt" $temporalKept.client.crt "key" $temporalKept.client.key)) -}}
-{{- $_ := set $material "opensearchAdmin" (dict "crt" (index $adminSecret.data "tls.crt" | b64dec) "key" (index $adminSecret.data "tls.key" | b64dec)) -}}
+{{- $_ := set $material "opensearch" (dict "ca" $osKept.node.ca "node" (dict "crt" $osKept.node.crt "key" $osKept.node.key) "admin" (dict "crt" $osKept.admin.crt "key" $osKept.admin.key)) -}}
 {{- else -}}
 {{- $ca := genCA (printf "%s-placement-ca" .Release.Name) (int .Values.tls.days) -}}
 {{- $_ := set $material "ca" $ca.Cert -}}
@@ -120,8 +126,11 @@ mounted only in OpenSearch's security-admin container.
 {{- $tclientCa := genCA (printf "%s-temporal-client-ca" .Release.Name) (int .Values.tls.days) -}}
 {{- $tclient := genSignedCert "factory-api" nil nil (int .Values.tls.days) $tclientCa -}}
 {{- $_ := set $material "temporal" (dict "ca" $tca.Cert "clientCa" $tclientCa.Cert "server" (dict "crt" $tserver.Cert "key" $tserver.Key) "client" (dict "crt" $tclient.Cert "key" $tclient.Key)) -}}
-{{- $admin := genSignedCert "sovra-opensearch-admin" nil nil (int .Values.tls.days) $ca -}}
-{{- $_ := set $material "opensearchAdmin" (dict "crt" $admin.Cert "key" $admin.Key) -}}
+{{- $osca := genCA (printf "%s-opensearch-ca" .Release.Name) (int .Values.tls.days) -}}
+{{- $osnames := include "sovra.tls.dnsNames" (dict "root" $root "service" "opensearch") | fromJsonArray -}}
+{{- $osnode := genSignedCert "opensearch" nil $osnames (int .Values.tls.days) $osca -}}
+{{- $osadmin := genSignedCert "sovra-opensearch-admin" nil nil (int .Values.tls.days) $osca -}}
+{{- $_ := set $material "opensearch" (dict "ca" $osca.Cert "node" (dict "crt" $osnode.Cert "key" $osnode.Key) "admin" (dict "crt" $osadmin.Cert "key" $osadmin.Key)) -}}
 {{- end -}}
 {{- end -}}
 {{- $_ := set .Values "_sovraTlsMaterial" $material -}}
@@ -203,24 +212,47 @@ tls.key and ca.crt (Temporal's CA), and is mounted only by its one workload.
       {{- end }}
 {{- end -}}
 
-{{/* OpenSearch's admin certificate (CN=sovra-opensearch-admin): its security-admin container only. */}}
-{{- define "sovra.opensearchAdmin.secretName" -}}
-{{- printf "%s-tls-opensearch-admin" .Release.Name -}}
+{{/*
+OpenSearch's own TLS set (FTF-R008-P2b): its own CA issued exactly the node certificate (`opensearch`,
+its own names) and the admin certificate (subject CN=sovra-opensearch-admin, no name), and nothing
+else, so no placement certificate is trusted on OpenSearch's ports. `part` is "node" or "admin";
+each Secret holds tls.crt, tls.key and ca.crt (OpenSearch's CA). The admin Secret is mounted only in
+the security-admin container.
+*/}}
+{{- define "sovra.opensearchTls.secretName" -}}
+{{- printf "%s-opensearch-tls-%s" .root.Release.Name .part -}}
 {{- end -}}
 
-{{- define "sovra.opensearchAdmin.volume" -}}
-- name: opensearch-admin
+{{- define "sovra.opensearchTls.mountSecret" -}}
+{{- if .root.Values.tls.existingSecrets.enabled -}}
+{{- index .root.Values.tls.existingSecrets.opensearch .part -}}
+{{- else -}}
+{{- include "sovra.opensearchTls.secretName" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "sovra.opensearchTls.checksum" -}}
+{{- $m := include "sovra.tls.material" .root | fromYaml -}}
+{{- if eq $m.mode "existing" -}}
+{{- printf "existing:%s" (index .root.Values.tls.existingSecrets.opensearch .part) | sha256sum -}}
+{{- else -}}
+{{- $s := index $m.opensearch .part -}}
+{{- printf "%s%s%s" $m.opensearch.ca $s.crt $s.key | sha256sum -}}
+{{- end -}}
+{{- end -}}
+
+{{/* A part's certificate and key (volume `name`), and OpenSearch's CA alone (volume opensearch-ca). */}}
+{{- define "sovra.opensearchTls.volume" -}}
+- name: {{ .name }}
   secret:
-    secretName: {{ .Values.tls.existingSecrets.enabled | ternary .Values.tls.existingSecrets.opensearchAdmin (include "sovra.opensearchAdmin.secretName" .) }}
+    secretName: {{ include "sovra.opensearchTls.mountSecret" . }}
     defaultMode: 0440
     items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
 {{- end -}}
 
-{{- define "sovra.opensearchAdmin.checksum" -}}
-{{- $m := include "sovra.tls.material" . | fromYaml -}}
-{{- if eq $m.mode "existing" -}}
-{{- printf "existing:%s" .Values.tls.existingSecrets.opensearchAdmin | sha256sum -}}
-{{- else -}}
-{{- printf "%s%s" $m.opensearchAdmin.crt $m.opensearchAdmin.key | sha256sum -}}
-{{- end -}}
+{{- define "sovra.opensearchTls.caVolume" -}}
+- name: opensearch-ca
+  secret:
+    secretName: {{ include "sovra.opensearchTls.mountSecret" (dict "root" .root "part" "node") }}
+    items: [{key: ca.crt, path: ca.crt}]
 {{- end -}}

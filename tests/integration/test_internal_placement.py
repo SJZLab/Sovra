@@ -999,6 +999,15 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "S18",
     ),
     (
+        "keytool given the keystore password as a bare -storepass",
+        _sub(
+            "script:opensearch/start.sh",
+            "keytool -exportcert -rfc -alias ca -keystore /tmp/ca.p12 -storepass:env KS",
+            'keytool -exportcert -rfc -alias ca -keystore /tmp/ca.p12 -storepass "$KS"',
+        ),
+        "S18",
+    ),
+    (
         "the Temporal schema tool given its password on its command line",
         _sub(
             "script:temporal/schema.sh",
@@ -3299,13 +3308,25 @@ rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
 # with its own image, secrets and mounts; a long-running process is stopped after its secret-using
 # start-up steps.
 ARGV_STEPS = (
-    ("temporal-schema", "sh /etc/sovra/schema.sh > /dev/null 2>&1", ()),
-    ("opensearch", "timeout 40 sh /etc/sovra/start.sh > /dev/null 2>&1", ()),
-    ("argilla-server", "timeout 90 bash /etc/sovra/start.sh server > /dev/null 2>&1", ()),
-    ("mlflow", "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1", ()),
+    ("temporal-schema", "sh /etc/sovra/schema.sh > /dev/null 2>&1 && echo step_ok=1", ()),
+    (
+        "opensearch",
+        "timeout 40 sh /etc/sovra/start.sh > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
+        (),
+    ),
+    (
+        "argilla-server",
+        "timeout 90 bash /etc/sovra/start.sh server > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
+        (),
+    ),
+    (
+        "mlflow",
+        "timeout 60 sh /opt/mlflow/entrypoint.sh > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
+        (),
+    ),
     (
         "postgres",
-        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf > /dev/null 2>&1",
+        "timeout 60 docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf > /dev/null 2>&1; [ $? -eq 124 ] && echo step_ok=1",
         ("-e", "PGDATA=/tmp/sovra-argv-pgdata"),
     ),
 )
@@ -3335,7 +3356,10 @@ def argv_live_checks(env: dict[str, str]) -> None:
     OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding) no process's
     command line holds a mounted secret's value; a step that does put one there is caught."""
     control = argv_sample(
-        env, "temporal-schema", 'sh -c "sleep 3; true" "$(cat /run/secrets/sovra_db_temporal)"', ()
+        env,
+        "temporal-schema",
+        'python3 -c "import time; time.sleep(0.03)" "$(cat /run/secrets/sovra_db_temporal)"',
+        (),
     )
     live_check(
         "P13",
@@ -3348,7 +3372,7 @@ def argv_live_checks(env: dict[str, str]) -> None:
         live_check(
             "P13",
             f"{service}: no command line during its start holds a mounted secret's value",
-            re.search(r"argv_samples=[1-9]\d* argv_hits=0(?!\d)", out),
+            "step_ok=1" in out and re.search(r"argv_samples=[1-9]\d* argv_hits=0(?!\d)", out),
             out,
         )
 

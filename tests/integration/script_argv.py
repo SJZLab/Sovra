@@ -12,8 +12,9 @@ Two rules, checked on the script text:
    an argument of the shell builtin ``printf``. It is never inside a command's arguments
    (``cmd "$(secret x)"``, ``$(fn "$(secret x)")``).
 2. None of the argument forms that carry a credential appears: ``--pw``, ``--password``,
-   ``--api-key``, ``hash.sh -p``, ``-v pw=``, and no inline program reads ``sys.argv`` (a value
-   handed to ``python -c`` as an argument).
+   ``--api-key``, ``hash.sh -p``, ``-v pw=``, ``-keypass``, ``-kspass``, ``-tspass``, ``pass:``,
+   a bare ``-storepass ``, and no inline program reads ``argv`` (a value handed to it as an
+   argument).
 
 The live checks complement this: during start-up, no process's command line holds a mounted
 secret's value.
@@ -23,11 +24,28 @@ from __future__ import annotations
 
 import re
 
-_READ = re.compile(r"\$\((?:secret\b|cat\s+/run/secrets/)")
+# A read of a Secret file: the `secret` helper, or any command substitution or backtick
+# expression that names /run/secrets/ (cat, a redirect `$(< …)`, head, a quoted path, `cat --`).
+_READ = re.compile(r"\$\(\s*secret\b|\$\([^()]*/run/secrets/|`[^`]*/run/secrets/")
 _ASSIGN = re.compile(
-    r"""^\s*(?:local\s+|export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:\$\((?:secret|cat)\s+[^()]+\)|"\$\((?:secret|cat)\s+[^()]+\)")(?:\s*$|\s+\S)"""
+    r"""^\s*(?:local\s+|export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:\$\([^()]+\)|"\$\([^()]+\)")(?:\s*$|\s+\S)"""
 )
-FORBIDDEN = ("--pw", "--password", "--api-key", "hash.sh -p", "-v pw=", "sys.argv")
+# Argument forms that carry a credential: the CLIs' password flags, Java keystore passwords, an
+# openssl `pass:` source, a bare `-storepass ` (keytool's `-storepass:env` is the safe form), and
+# any inline program reading its own arguments (`sys.argv`, `from sys import argv`).
+FORBIDDEN = (
+    "--pw",
+    "--password",
+    "--api-key",
+    "hash.sh -p",
+    "-v pw=",
+    "argv",
+    "-keypass",
+    "-kspass",
+    "-tspass",
+    "pass:",
+    "-storepass ",
+)
 
 
 def argv_secret_findings(name: str, text: str) -> list[str]:
@@ -44,6 +62,7 @@ def argv_secret_findings(name: str, text: str) -> list[str]:
         if reads and not builtin and (reads != 1 or not _ASSIGN.match(code)):
             findings.append(f"{name}:{number}: a secret is read inside a command's arguments")
         for form in FORBIDDEN:
-            if re.search(r"(?<![A-Za-z0-9_-])" + re.escape(form) + r"(?![A-Za-z0-9_])", code):
+            tail = "" if form.endswith((" ", ":")) else r"(?![A-Za-z0-9_])"
+            if re.search(r"(?<![A-Za-z0-9_-])" + re.escape(form) + tail, code):
                 findings.append(f"{name}:{number}: `{form}` passes a value on a command line")
     return findings
