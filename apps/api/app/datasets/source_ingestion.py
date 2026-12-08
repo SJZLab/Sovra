@@ -32,6 +32,7 @@ This module never reads a database, a secret or a source; its callers inject `up
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
@@ -39,9 +40,13 @@ __all__ = [
     "EXTRACT_PART_BYTES",
     "MAX_EXTRACT_BYTES",
     "MIN_PART_BYTES",
+    "SOURCE_MIN_RATE_BPS",
+    "SOURCE_RATE_WINDOW_S",
+    "STEP_BUDGET_S",
     "ExtractChunk",
     "ExtractProgress",
     "SourceIngestionError",
+    "StepClock",
     "advance_extract",
 ]
 
@@ -50,6 +55,50 @@ MIN_PART_BYTES = 5 * 1024**2
 EXTRACT_PART_BYTES = 8 * 1024**2
 # Section 67.3: the default source object limit (the same 10 GiB as an upload).
 MAX_EXTRACT_BYTES = 10 * 1024**3
+
+# FTF-H012-P3-F1 -- how long one step may read a source, and how slow a source may be. These are
+# the only place the limits live; every connector reads them from here.
+#   * STEP_BUDGET_S: one step's whole source work (and the pin's) -- under the 5-minute lease
+#     (LEASE_TTL) with a 60 s margin. Past half of it a step ends after the part it is storing.
+#   * SOURCE_MIN_RATE_BPS / SOURCE_RATE_WINDOW_S: an HTTP source (S3 window, REST page) that
+#     sends less than 32 KiB/s on average over any 20 s span is cut.
+# A source too slow for these limits cannot be ingested: each step ends `blocked` with
+# `source_too_slow` and the row's `stalled_steps` counts the steps that stored nothing. A step
+# must also store one whole part (EXTRACT_PART_BYTES, 8 MiB) inside STEP_BUDGET_S, so the
+# floor in practice is about 35 KiB/s.
+STEP_BUDGET_S = 240.0
+SOURCE_MIN_RATE_BPS = 32 * 1024
+SOURCE_RATE_WINDOW_S = 20.0
+
+
+class StepClock:
+    """One step's source-time budget, on the monotonic clock from construction."""
+
+    def __init__(
+        self, budget_s: float = STEP_BUDGET_S, now: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._budget = float(budget_s)
+        self._now = now
+        self._started = now()
+
+    @property
+    def budget_s(self) -> float:
+        return self._budget
+
+    def remaining(self) -> float:
+        return self._budget - (self._now() - self._started)
+
+    def require(self) -> float:
+        """The time left, or `source_too_slow` when none is."""
+        left = self.remaining()
+        if left <= 0:
+            raise SourceIngestionError("source_too_slow", transient=True)
+        return left
+
+    def past_soft_stop(self) -> bool:
+        """Past half the budget: a step stores the part in hand and ends there."""
+        return self.remaining() <= self._budget / 2
+
 
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
@@ -86,27 +135,31 @@ class ExtractProgress:
     parts: list[list[object]] = field(default_factory=list)
     bytes_written: int = 0
     done: bool = False
+    # FTF-H012-P3-F1: consecutive steps that ended blocked without storing a part. Kept in the
+    # watermark only while it is not 0, so a step that stores something drops it.
+    stalled_steps: int = 0
 
     def to_json(self) -> dict[str, object]:
-        return {
+        value: dict[str, object] = {
             "position": self.position,
             "skip": self.skip,
             "parts": [list(part) for part in self.parts],
             "bytes_written": self.bytes_written,
             "done": self.done,
         }
+        if self.stalled_steps:
+            value["stalled_steps"] = self.stalled_steps
+        return value
 
     @classmethod
     def from_json(cls, value: object) -> ExtractProgress:
         """Refuses a watermark that is not exactly this shape: a damaged watermark can only
         restart nothing, never guess where the extract ended."""
-        if not isinstance(value, dict) or set(value) != {
-            "position",
-            "skip",
-            "parts",
-            "bytes_written",
-            "done",
-        }:
+        keys = {"position", "skip", "parts", "bytes_written", "done"}
+        if not isinstance(value, dict) or set(value) not in (keys, keys | {"stalled_steps"}):
+            raise SourceIngestionError("watermark_invalid")
+        stalled = value.get("stalled_steps", 0)
+        if type(stalled) is not int or stalled < 0 or ("stalled_steps" in value and not stalled):
             raise SourceIngestionError("watermark_invalid")
         skip, written, done, parts = (
             value["skip"],
@@ -144,6 +197,7 @@ class ExtractProgress:
             parts=[list(part) for part in parts],
             bytes_written=written,
             done=done,
+            stalled_steps=stalled,
         )
 
 
@@ -156,6 +210,7 @@ def advance_extract(
     upload_part: Callable[[int, bytes], str],
     commit: Callable[[ExtractProgress], None],
     max_bytes: int = MAX_EXTRACT_BYTES,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> ExtractProgress:
     """Uploads up to `max_parts` further parts, committing after each, and returns the new
     progress (`done` once the source is exhausted and the last part is stored). A source that
@@ -176,6 +231,7 @@ def advance_extract(
         progress.parts.append([number, len(data), etag])
         progress.bytes_written += len(data)
         progress.position, progress.skip, progress.done = position, offset, last
+        progress.stalled_steps = 0
         commit(progress)
 
     iterator = chunks_from(progress.position)
@@ -194,7 +250,8 @@ def advance_extract(
                     store(bytes(pending), chunk.position, index, last=False)
                     pending.clear()
                     uploaded += 1
-                    if uploaded == max_parts:
+                    # `should_stop`: the step's time is half spent -- end on the part just stored.
+                    if uploaded == max_parts or should_stop():
                         return progress
     finally:
         # A step that stops early must release the source connection it was reading.

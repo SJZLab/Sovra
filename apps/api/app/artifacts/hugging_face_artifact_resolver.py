@@ -78,7 +78,13 @@ from packages.security.acquisition_egress import (
     AcquisitionDestinationRefusedError,
     acquisition_fetch,
 )
-from packages.security.outbound_guard import GuardedResponse, OutboundGuardError, guarded_fetch
+from packages.security.outbound_guard import (
+    FETCH_BODY_S,
+    BodyBudget,
+    GuardedResponse,
+    OutboundGuardError,
+    guarded_fetch,
+)
 from packages.security.url_policy import ConnectionPolicy
 
 from app.artifacts.artifact_schema import (
@@ -118,6 +124,9 @@ _DEFAULT_TIMEOUT_SECONDS = 30.0
 # unbounded amount of work or memory).
 MAX_ACQUIRED_FILES = 200
 MAX_TOTAL_ACQUIRED_BYTES = 200 * 1024 * 1024  # 200 MiB
+# FTF-H012-P3-F1: the slowest average rate a model-file download may have (as the private S3
+# resolver's ARTIFACT_MIN_RATE_BPS); a file's body total is the budget left at this rate.
+ARTIFACT_MIN_RATE_BPS = 1024 * 1024
 
 # Closed allowlist of real model-artifact file-name shapes. Deliberately
 # an allowlist, not a denylist of known dataset shapes (`.parquet`/
@@ -353,8 +362,14 @@ def resolve_huggingface_snapshot(
             f"{base_url}/{repo_id}/resolve/{quote(resolved_commit_sha, safe='')}/"
             f"{quote(filename, safe='')}"
         )
+        # FTF-H012-P3-F1: a model file is read whole, so its body total is sized from what is
+        # left of the acquisition budget at the artifact floor (never below the default).
+        left = MAX_TOTAL_ACQUIRED_BYTES - total_bytes
+        file_budget = BodyBudget(total_s=max(FETCH_BODY_S, left / ARTIFACT_MIN_RATE_BPS))
         try:
-            file_response: GuardedResponse = fetch(file_url, active_policy, timeout=timeout)
+            file_response: GuardedResponse = fetch(
+                file_url, active_policy, timeout=timeout, body_budget=file_budget
+            )
         except OutboundGuardError as exc:
             raise HuggingFaceResolutionError(
                 f"could not download {filename!r} from {repo_id}@{revision}: {exc}"

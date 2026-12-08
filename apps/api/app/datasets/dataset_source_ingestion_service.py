@@ -77,9 +77,11 @@ from app.datasets.direct_object_storage_upload import (
 )
 from app.datasets.source_ingestion import (
     EXTRACT_PART_BYTES,
+    STEP_BUDGET_S,
     ExtractChunk,
     ExtractProgress,
     SourceIngestionError,
+    StepClock,
     advance_extract,
 )
 from app.datasets.source_postgres import (
@@ -155,6 +157,8 @@ class IngestionRuntime:
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     connect: Callable[..., Any] = psycopg.connect
     sleep: Callable[[float], None] = time.sleep
+    # FTF-H012-P3-F1: one pin's or one step's source time (source_ingestion.STEP_BUDGET_S).
+    step_budget_s: float = STEP_BUDGET_S
 
     @classmethod
     def from_env(cls) -> IngestionRuntime | None:
@@ -170,11 +174,21 @@ class IngestionRuntime:
             boundary=runtime_private_boundary(),
         )
 
-    def transport(self, grant: S3SourceGrant) -> SourceTransport:
-        return SourceTransport(source_policy(grant, self.private_networks), self.boundary)
+    def step_clock(self) -> StepClock:
+        """The time budget of one pin or one step, started now."""
+        return StepClock(self.step_budget_s)
 
-    def rest_transport(self, grant: RestSourceGrant) -> SourceTransport:
-        return SourceTransport(rest_policy(grant, self.private_networks), self.boundary)
+    def transport(self, grant: S3SourceGrant, clock: StepClock | None = None) -> SourceTransport:
+        return SourceTransport(
+            source_policy(grant, self.private_networks), self.boundary, clock or self.step_clock()
+        )
+
+    def rest_transport(
+        self, grant: RestSourceGrant, clock: StepClock | None = None
+    ) -> SourceTransport:
+        return SourceTransport(
+            rest_policy(grant, self.private_networks), self.boundary, clock or self.step_clock()
+        )
 
 
 def ingestion_view(row: store.DatasetSourceIngestion) -> dict[str, object]:
@@ -200,6 +214,9 @@ def ingestion_view(row: store.DatasetSourceIngestion) -> dict[str, object]:
         "part_size_bytes": row.part_size_bytes,
         "parts_stored": len(watermark["parts"]),
         "extract_bytes_written": watermark["bytes_written"],
+        # FTF-H012-P3-F1: steps in a row that ended blocked and stored nothing (0 once a part
+        # is stored), so a source too slow to ingest never reads as progress.
+        "stalled_steps": watermark.get("stalled_steps", 0),
         "content_sha256": row.content_sha256,
         "dataset_id": str(row.dataset_id) if row.dataset_id else None,
         "dataset_version": row.dataset_version,
@@ -259,7 +276,7 @@ def _database(
 def _pin_database(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.SnapshotRecord:
     database, address = _database(grant.config_ref, grant.credential_ref, runtime)
     pinned = snapshot_postgres_source(
-        database, address, connect=runtime.connect, clock=runtime.clock
+        database, address, connect=runtime.connect, clock=runtime.clock, step=runtime.step_clock()
     )
     # The extract is the source's own UTF-8 JSON text.
     if encoding != "utf-8":
@@ -614,10 +631,12 @@ def _claim(
 Chunks = Callable[[object], Iterator[ExtractChunk]]
 
 
-def _rest_reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVerifier | None]:
+def _rest_reader(
+    plan: _Plan, runtime: IngestionRuntime, step: StepClock
+) -> tuple[Chunks, ExtractVerifier | None]:
     rest = _rest(plan.grant, runtime)
     pin = rest_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
-    rest_transport = runtime.rest_transport(rest)
+    rest_transport = runtime.rest_transport(rest, step)
 
     def pages(position: object) -> Iterator[ExtractChunk]:
         return rest_extract_chunks(rest, pin, rest_transport, position, sleep=runtime.sleep)
@@ -626,21 +645,25 @@ def _rest_reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, Extrac
 
 
 def _database_reader(
-    plan: _Plan, runtime: IngestionRuntime
+    plan: _Plan, runtime: IngestionRuntime, step: StepClock
 ) -> tuple[Chunks, ExtractVerifier | None]:
     database, address = _database(plan.grant.config_ref, plan.grant.credential_ref, runtime)
     pinned = postgres_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
 
     def rows(position: object) -> Iterator[ExtractChunk]:
-        return postgres_extract_chunks(database, pinned, address, position, connect=runtime.connect)
+        return postgres_extract_chunks(
+            database, pinned, address, position, connect=runtime.connect, step=step
+        )
 
     return rows, ExtractVerifier(pinned)
 
 
-def _s3_reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVerifier | None]:
+def _s3_reader(
+    plan: _Plan, runtime: IngestionRuntime, step: StepClock
+) -> tuple[Chunks, ExtractVerifier | None]:
     grant = _grant(plan.grant.config_ref, plan.grant.credential_ref, runtime)
     snapshot = snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
-    transport = runtime.transport(grant)
+    transport = runtime.transport(grant, step)
 
     def objects(position: object) -> Iterator[ExtractChunk]:
         return s3_extract_chunks(grant, snapshot, transport, position)
@@ -648,16 +671,20 @@ def _s3_reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractV
     return objects, None
 
 
-_READERS: dict[str, Callable[[_Plan, IngestionRuntime], tuple[Chunks, ExtractVerifier | None]]] = {
+_READERS: dict[
+    str, Callable[[_Plan, IngestionRuntime, StepClock], tuple[Chunks, ExtractVerifier | None]]
+] = {
     "s3": _s3_reader,
     "database": _database_reader,
     "rest": _rest_reader,
 }
 
 
-def _reader(plan: _Plan, runtime: IngestionRuntime) -> tuple[Chunks, ExtractVerifier | None]:
+def _reader(
+    plan: _Plan, runtime: IngestionRuntime, step: StepClock
+) -> tuple[Chunks, ExtractVerifier | None]:
     """How this step reads the source, and how the stored extract is checked at the end."""
-    return _READERS[_kind(plan.grant.source_type)](plan, runtime)
+    return _READERS[_kind(plan.grant.source_type)](plan, runtime, step)
 
 
 def _advance(
@@ -667,7 +694,8 @@ def _advance(
     runtime: IngestionRuntime,
     actor: UploadActor,
 ) -> dict[str, object]:
-    chunks_from, verifier = _reader(plan, runtime)
+    step = runtime.step_clock()
+    chunks_from, verifier = _reader(plan, runtime, step)
     progress = ExtractProgress.from_json(plan.watermark)
     client, bucket = runtime.storage.client(), runtime.storage.bucket
     if not progress.done:
@@ -703,6 +731,7 @@ def _advance(
         max_parts=runtime.max_parts_per_step,
         upload_part=upload_part,
         commit=commit,
+        should_stop=step.past_soft_stop,
     )
     if not progress.done:
         with tenant_scoped_session_for(session_factory, context) as session:
@@ -774,5 +803,6 @@ def run_ingestion_step(
             transient=transient,
             now=runtime.clock(),
             actor=actor,
+            stalled_from=plan.watermark,
         )
         return ingestion_view(row)
