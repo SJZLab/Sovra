@@ -11635,10 +11635,15 @@ FTF-1006:
     markup in content, a truncated call, a wrong name, arguments that are not a schema-exact JSON
     string carrying the per-check nonce, and an unconsumed tool result all fail); capable only when both
     targets pass; the alias is not bound to the engine here (FTF-1008 binds it) and the second turn
-    proves the template renders a tool result, not comprehension. UNWIRED, disclosed: the ModelVersion capability record (FTF-1001) and the staging
-    deployment (FTF-1008) do not call it yet, so there is no proving_symbol. Real parser and template
-    output on a GPU is proven against a simulated engine and owed on real hardware (gpu-owed row in the
-    PR description).
+    proves the template renders a tool result, not comprehension. FTF-1006-P2a/P2b: the SERVING half
+    is wired: import validation records the engine tool-call parser of the verified template on the
+    model version (model_versions.tool_call_parser), `serving start` in both placements compiles it
+    in only when the verified template still derives it, and readiness (ToolCallReadinessProbe via
+    readiness_probe) needs one auto call, one forced call and a consumed tool result through the
+    serving address. The LITELLM half is still UNWIRED, disclosed: nothing calls the two-target
+    check on a live route yet, so there is no proving_symbol for the task. Real parser and template
+    output on a GPU is proven against a simulated engine and owed on real hardware (gpu-owed rows in
+    the PR descriptions).
   proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1006.py

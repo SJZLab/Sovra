@@ -27,6 +27,7 @@ from app.serving.serving_deployment_store import (
     approve_for_serving,
     create_deployment,
     get_deployment,
+    tool_calls_of,
     transition_deployment,
 )
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
@@ -106,6 +107,7 @@ class SqlServingStore:
                 model_version_id=str(approved.version.id),
                 weights_digest=str(approved.version.weights_digest),
                 source_uri=approved.artifact.source_uri,
+                tool_call_parser=approved.version.tool_call_parser,
             )
 
     def approve_adapter(
@@ -140,6 +142,14 @@ class SqlServingStore:
             tenant_scoped_session_for(self._session_factory, self._context) as session,
         ):
             return _row(get_deployment(session, self._context, project_id, deployment_id))
+
+    def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str:
+        """FTF-1006-P2: `served` | `not_served` | `unknown` for a deployment's model version."""
+        with (
+            self._reachable(),
+            tenant_scoped_session_for(self._session_factory, self._context) as session,
+        ):
+            return tool_calls_of(session, self._context, project_id, model_version_id)
 
     def transition(
         self,
