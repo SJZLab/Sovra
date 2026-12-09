@@ -20,6 +20,9 @@ in every other case -- never a mix.
   own budget, the call bound on a model-driven case (failing retries bounded by max steps), the
   unit stored for each ending, a backend whose calls the runner cannot see (the turn bound only),
   a request on a thread that runs no case, the step trace.
+  A model request no case's worker makes while a case is live is refused before it is sent and
+  the run is refused (`unattributed_model_turn`); a runaway that also overran the bridge's own
+  deadline stays `model_fail` (the runner's verdict wins) and the run records.
 * STORE: `record_evaluation_run` accepts what the runner now writes (more retries than turns; a
   turn count where no call is seen) and still refuses a turn row with no count.
   Each status admits a closed set of reasons (the FTF-0615 S3 certification's advisory A3): a
@@ -33,11 +36,13 @@ Run: uv run python3 tests/tasks/test_ftf_0615_s4.py
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -152,6 +157,27 @@ def part_hook() -> None:
     hook = _hook(None, sent, failures)
     hook.model_request(_BODY)
     check("HOOK", "a hook with no runner bound charges nothing and still answers", len(sent) == 3)
+    # the runner may name why it refuses; any answer but True refuses (fail closed)
+    got = {
+        repr(answer): _code(
+            lambda answer=answer: _hook(lambda: answer, sent, failures).model_request(_BODY)
+        )
+        for answer in ("unattributed_model_turn", False, None, "", 1)
+    }
+    check(
+        "HOOK",
+        f"a named refusal is raised with its code; any other answer but True is the step limit; nothing is sent ({got}, sent {len(sent)})",
+        got
+        == {
+            "'unattributed_model_turn'": "unattributed_model_turn",
+            "False": LIMIT,
+            "None": LIMIT,
+            "''": LIMIT,
+            "1": LIMIT,
+        }
+        and len(sent) == 3
+        and failures == [],
+    )
 
 
 # ---------------------------------------------------------------------------------------- RUNNER
@@ -180,6 +206,47 @@ class Asks(support.ModelTurnAdapter):
                 if not self.swallow:
                     raise
         return support.IsolatedToolBackendAdapter.invoke(self, request)
+
+
+class AsksOnAHelperThread(support.ModelTurnAdapter):
+    """Every case makes ten model requests on a thread it starts and joins, then the reference
+    tool call: no case's worker makes them, so no case could be charged for them."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.codes: list[str | None] = []
+
+    def invoke(self, request: Any) -> Any:
+        def ask() -> None:
+            for _ in range(10):
+                self.codes.append(
+                    _code(
+                        lambda: self.hook.model_request(
+                            {"messages": [{"role": "user", "content": request.case_id}]}
+                        )
+                    )
+                )
+
+        helper = threading.Thread(target=ask)
+        helper.start()
+        helper.join()
+        return support.IsolatedToolBackendAdapter.invoke(self, request)
+
+
+@contextlib.contextmanager
+def _bridge_overrun(case_key: str) -> Any:
+    """The bridge's own deadline forced to nothing for one case: it overran, whatever it did."""
+    saved = rb._run_case
+
+    def run_case(state: Any, case: Any) -> Any:
+        state.deadline_seconds = 1e-9 if case.case_key == case_key else 60.0
+        return saved(state, case)
+
+    rb._run_case = run_case
+    try:
+        yield
+    finally:
+        rb._run_case = saved
 
 
 def _variant(**attrs: Any) -> type:
@@ -507,7 +574,65 @@ def part_runner() -> None:
         and result.status == "recorded",
     )
 
-    # a model request on a thread that runs no case is no case's turn
+    # a model request no case's worker makes, while a case is live: refused before it is sent,
+    # and the run is refused with its own code (as for a real tool call no case made)
+    result, h, adapter, sent = t15._assistant_run(True, AsksOnAHelperThread, max_steps=2)
+    check(
+        "RUNNER",
+        f"thirty model requests on helper threads of live cases: none is sent, each is refused unattributed_model_turn ({len(sent)} sent, {sorted(set(adapter.codes), key=str)}, {len(adapter.codes)} asked)",
+        sent == [] and adapter.codes == [jr.CODE_UNATTRIBUTED_MODEL_TURN] * 30,
+    )
+    check(
+        "RUNNER",
+        f"... and the run is refused with that code, nothing recorded ({result.status}/{result.code}, {len(h.sink)} recorded)",
+        result.status == "blocked"
+        and result.code == "unattributed_model_turn" == jr.CODE_UNATTRIBUTED_MODEL_TURN
+        and h.sink == [],
+    )
+
+    # a runaway that also overran the bridge's own deadline stays the agent's failure
+    with _bridge_overrun("c-01"):
+        result, h = t15._run(t15._build(t15.Loops))
+    got = _terms(h)
+    check(
+        "RUNNER",
+        f"a loop that overran the bridge deadline is model_fail / loop_detected and the run records ({result.status}/{result.code}, {h.categories()}, {got.get('c-01')})",
+        result.status == "recorded"
+        and h.categories().get("c-01") == "model_fail"
+        and got.get("c-01") == Term("loop_detected", "active", 3, "tool_dispatch", 0),
+    )
+    with _bridge_overrun("c-01"):
+        result, h = t15._run(
+            t15._build(t15.RetriesFailingTool),
+            max_steps=5,
+            allowed_tools=frozenset({"search_records", "get_record"}),
+        )
+    got = _terms(h)
+    check(
+        "RUNNER",
+        f"a step-limit end that overran the bridge deadline is model_fail / max_steps_exceeded and the run records ({result.status}/{result.code}, {h.categories()}, {got.get('c-01')})",
+        result.status == "recorded"
+        and h.categories().get("c-01") == "model_fail"
+        and got.get("c-01") == Term("max_steps_exceeded", "active", 5, "tool_dispatch", 3),
+    )
+    with _bridge_overrun("c-01"):
+        result, h = t15._run(t15._build(t15.Declines))
+    check(
+        "RUNNER",
+        f"... while a case that was no runaway and overran is still a timeout ({result.status}, {h.categories()})",
+        result.status == "recorded" and h.categories().get("c-01") == "timeout",
+    )
+    limited = jr.LimitedRuntimeAdapter(jr.build_isolated_tool_backend_adapter(), p2.limits())
+    check(
+        "RUNNER",
+        "a case the runner never saw was ended by no runaway bound; an adapter without the question neither",
+        limited.ended_by_runaway_bound("never-ran") is False
+        and rb._ended_by_runaway_bound(object(), "c-01") is False
+        and rb._ended_by_runaway_bound(SimpleNamespace(ended_by_runaway_bound=lambda _k: 1), "c-01")
+        is False,
+    )
+
+    # a model request on a thread that runs no case, while no case is live, is no case's turn
     limited = jr.LimitedRuntimeAdapter(
         jr.build_isolated_tool_backend_adapter(), p2.limits(max_steps=1)
     )
