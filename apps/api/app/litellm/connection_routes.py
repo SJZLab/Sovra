@@ -485,6 +485,7 @@ def build_litellm_connection_router(
                     name=_optional_str(payload, "name"),
                     base_url=_optional_str(payload, "base_url"),
                     secret_ref=_optional_str(payload, "secret_ref"),
+                    management_secret_ref=_optional_str(payload, "management_secret_ref"),
                     actor=_actor_from(ctx, request),
                 )
                 body = _serialize(connection)
