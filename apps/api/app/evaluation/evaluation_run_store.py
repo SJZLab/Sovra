@@ -506,11 +506,19 @@ def canonical_sha256(document: Mapping[str, Any]) -> str:
 
 
 def _verified(run: EvaluationRun, cases: Sequence[EvaluationCaseResult]) -> EvaluationRun:
-    """The row, only if its stored columns and case rows still hash to its `result_sha256`."""
+    """The row, only if its stored columns and case rows still hash to its `result_sha256` and
+    every case's status admits its stored termination reason (FTF-0615 F1: a self-consistent row,
+    its hash rewritten with it, is still refused for a pair outside `_REASONS_BY_STATUS`)."""
     recomputed = canonical_sha256(result_document(run, cases))
     stored = run.result_sha256
     if type(stored) is not str or not hmac.compare_digest(recomputed.encode(), stored.encode()):
         raise _fail("evaluation_run_integrity_failed")
+    for case in cases:
+        reason = case.termination_reason
+        # a run recorded before the termination columns has none; any stored reason is read
+        # against its status's closed set exactly as on write (a status missing admits none)
+        if reason is not None and reason not in _REASONS_BY_STATUS.get(case.status, frozenset()):
+            raise _fail("evaluation_run_integrity_failed")
     return run
 
 
