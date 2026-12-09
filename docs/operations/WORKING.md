@@ -64,8 +64,12 @@ rules where they differ. The Laws and hard stops in CLAUDE.md are unchanged.
    **A slow proof may stop early against a mutant, and only then.** The gate sets
    `MUTATION_GATE_MUTANT=1` for a run against a mutant and never for a baseline run. A task test
    may read it to exit non-zero at its first failed check; it must not change a passing run. Use
-   it before asking for a longer job limit: the mutation job stops at 90 minutes (2026-12-02: two
-   pull requests lost a full run to that limit with every mutant so far killed).
+   it before asking for a longer job limit: the mutation job stops at 120 minutes (90 until
+   2026-12-09; three pull requests lost a full run to the old limit with every mutant so far
+   killed, the last at 198 of 200, because the same selection ran 17% slower on another runner).
+   A proof that waits on a mutant carries its own bound, so a hung mutant dies in seconds and
+   not at the gate's 300-second timeout. A diff that generates more mutants than the job's cap
+   runs the job's own selection, or the gate uncapped, locally before it is submitted.
    **The gate runs a function's last killer first.** The command that last failed on a mutant
    of the same function runs before the others for that function's next mutants. Which mutants
    survive does not change while each test command's result does not depend on the commands run

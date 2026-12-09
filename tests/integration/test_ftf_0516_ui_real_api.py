@@ -52,6 +52,14 @@ from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # no
 from app.projects.project_schema import Project  # noqa: E402
 
 CID = "FTF-0516-UI-F"
+
+# CI-SELECT-1: what this job's UI run exercises, in the dotted form scripts/ci_policy.py
+# `select_jobs` reads, so that a change to a shared web module (components/ui, a strings table, a
+# sibling the component imports) selects this job, not only a change to dataset_issue_resolution_ui
+# itself. The run renders the real component (jsdom, not the Next pages), so pages and lib are not
+# named. The selector's module regex stops at a hyphen, so a component under a hyphenated package
+# cannot be named more narrowly than apps.web.components.
+EXERCISES = ("apps.web.components",)
 FAILURES: list[str] = []
 HERE = Path(__file__).resolve().parent
 

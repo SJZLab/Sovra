@@ -90,6 +90,9 @@ SERVING_START_HELP = (
     "The front's bounds (request bytes, output tokens, duration, concurrency) hold at the "
     "serving address only: a local process on the host that holds the key can reach the "
     "engine directly on loopback. "
+    "LoRA adapters: list the route names in `adapters` with `max_lora_rank`, and give each "
+    "route its approved adapter model version id in `adapter_versions` (never a path); an "
+    "adapter that is not approved for this project, or not of the served base, is refused. "
     "On Kubernetes (SOVRA_SERVING_PROVIDER=byoc_kubernetes) you pre-provision two objects in the "
     "namespace, and this command creates neither: the claim that holds the approved weights "
     "(SOVRA_SERVING_BYOC_WEIGHTS_CLAIM) and the Secret key that holds the endpoint key "
@@ -205,6 +208,7 @@ def _byoc(
     organization_id: uuid.UUID,
     project_id: uuid.UUID,
     store: Any,
+    controller_options: Mapping[str, Any] | None = None,
 ) -> int:
     """FTF-1003-P4: `serving start|status|stop` on the operator's Kubernetes namespace
     (SOVRA_SERVING_PROVIDER=byoc_kubernetes). The cluster access, the job identity key and the
@@ -261,7 +265,9 @@ def _byoc(
         store=store,
         provider=provider,
         namespace=namespace,
-        pod_entry=POD_ENTRY,
+        # the pod's command is the production entry; only a proof's harness passes another (a
+        # test image holds no pinned engine), never the command line or the environment
+        pod_entry=tuple((controller_options or {}).get("pod_entry", POD_ENTRY)),
         emit=_print,
     )
     result: ServingOutcome | ServingStatus
@@ -340,7 +346,7 @@ def _main(
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
         if environ.get("SOVRA_SERVING_PROVIDER", "local_nvidia") == "byoc_kubernetes":
-            return _byoc(args, environ, organization_id, project_id, store)
+            return _byoc(args, environ, organization_id, project_id, store, controller_options)
         settings = ServingSettings.from_environment(environ)
         request_id = f"serving-{uuid.uuid4()}"
         if store is None:

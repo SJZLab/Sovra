@@ -71,6 +71,14 @@ from app.datasets.direct_object_storage_upload import UploadStorageSettings  # n
 from app.services.storage_semantics_client import S3Client  # noqa: E402
 
 CID = "FTF-0520-P2-UI"
+
+# CI-SELECT-1: what this job's UI run exercises, in the dotted form scripts/ci_policy.py
+# `select_jobs` reads, so that a change to a shared web module (components/ui, a strings table, a
+# sibling the component imports) selects this job. Its harness runs the FTF-0520-P2 UI spec
+# (dataset_review_ui, real component in jsdom, not the Next pages) through vitest.real-api.config.ts;
+# before this, no web file selected the job at all. The selector's module regex stops at a hyphen,
+# so a component under dataset-factory cannot be named more narrowly than apps.web.components.
+EXERCISES = ("apps.web.components",)
 FAILURES: list[str] = []
 
 

@@ -19,6 +19,15 @@ directory, then behaves per <mode>:
   worker_ignores_term  as serve, plus a same-group worker that ignores SIGTERM: the leader exits
                on TERM, the worker needs the group's KILL
 
+Adapters (FTF-1004-P2): when the argv carries `--lora-modules name=path ...`, /v1/models lists the
+base and each adapter (its `parent` the base) and each adapter route answers with a text derived
+from the BYTES of that path's adapter files (so two names on one directory answer alike, and a
+route can only answer as the files it was really given). This stands in for the engine's routing
+only: it applies no weights, so what an adapter does to the output is real-GPU evidence.
+  lora_ignored   adapter routes answer exactly as the base (the adapter is not applied)
+  lora_extra     /v1/models lists one adapter more than the argv declares
+  lora_orphan    the adapters are listed without a parent
+
 A chat body may carry `"stand_in": {"hold": s, "chunks": n, "delay": s}` (FTF-1003-P3 front tests):
 hold s seconds before answering, or stream n SSE chunks `delay` apart. A request whose client
 closed the connection while it was held or streamed is recorded with `"aborted": true`.
@@ -26,6 +35,7 @@ closed the connection while it was held or streamed is recorded with `"aborted":
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import select
@@ -41,6 +51,26 @@ from typing import Any
 
 def option(argv: list[str], name: str) -> str:
     return argv[argv.index(name) + 1]
+
+
+def lora_modules(argv: list[str]) -> dict[str, str]:
+    """`--lora-modules name=path ...` (one occurrence, values up to the next option)."""
+    if "--lora-modules" not in argv:
+        return {}
+    modules: dict[str, str] = {}
+    for value in argv[argv.index("--lora-modules") + 1 :]:
+        if value.startswith("--"):
+            break
+        name, _, path = value.partition("=")
+        modules[name] = path
+    return modules
+
+
+def adapter_answer(path: str) -> str:
+    digest = hashlib.sha256()
+    for name in ("adapter_config.json", "adapter_model.safetensors"):
+        digest.update(Path(path, name).read_bytes())
+    return f"adapter {digest.hexdigest()[:16]}"
 
 
 def main() -> None:
@@ -84,6 +114,7 @@ def main() -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     key = os.environ.get("VLLM_API_KEY", "")
     served = option(argv, "--served-model-name")
+    adapters = lora_modules(argv)
     health_calls = [0]
 
     class Handler(BaseHTTPRequestHandler):
@@ -116,7 +147,10 @@ def main() -> None:
                     self._send(401, {"error": "unauthorized"})
                     return
                 name = "other-model" if mode == "wrong_model" else served
-                self._send(200, {"object": "list", "data": [{"id": name}]})
+                listed = [*adapters, *(["unrequested"] if mode == "lora_extra" else [])]
+                parent = None if mode == "lora_orphan" else name
+                data = [{"id": name}, *({"id": a, "parent": parent} for a in listed)]
+                self._send(200, {"object": "list", "data": data})
             else:
                 self._send(404, {})
 
@@ -152,9 +186,18 @@ def main() -> None:
                 save()
                 self.close_connection = True
                 return
-            self._send(200, {"id": "chatcmpl-stand-in", "model": body.get("model"),
+            route = body.get("model")
+            if adapters and route not in (served, *adapters):
+                self._send(404, {"error": "model_not_found"})
+                return
+            content = (
+                adapter_answer(adapters[route])
+                if route in adapters and mode != "lora_ignored"
+                else "ok"
+            )
+            self._send(200, {"id": "chatcmpl-stand-in", "model": route,
                              "choices": [{"index": 0, "finish_reason": "length",
-                                          "message": {"role": "assistant", "content": "ok"}}],
+                                          "message": {"role": "assistant", "content": content}}],
                              "usage": {"prompt_tokens": 9, "completion_tokens": 1,
                                        "total_tokens": 10}})  # fmt: skip
 
