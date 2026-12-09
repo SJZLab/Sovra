@@ -57,7 +57,6 @@ the engine's state cannot be known and the answer is `engine_state_unknown` (blo
 from __future__ import annotations
 
 import contextlib
-import hmac
 import ipaddress
 import json
 import os
@@ -1039,13 +1038,12 @@ class ServingController:
 
         def before_launch() -> str | None:
             """Every adapter (and the base under it) re-hashed and re-read immediately before
-            the engine is launched: what is launched is what was compiled, or nothing is."""
+            the engine is launched, against the same recorded digests the compile used: files
+            that changed since are refused, so what is launched is what was compiled."""
             try:
-                again = compiled()
+                compiled()
             except VllmServingConfigError as exc:
                 return exc.code
-            if not hmac.compare_digest(again.serving_config_sha256, first.serving_config_sha256):
-                return "serving_config_mismatch"
             return None
 
         self._before_launch = before_launch if references else (lambda: None)

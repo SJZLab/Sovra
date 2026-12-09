@@ -1,4 +1,4 @@
-# mypy: disable-error-code="assignment,arg-type,func-returns-value,misc,unused-ignore,name-defined"
+# mypy: disable-error-code="assignment,arg-type,func-returns-value,misc,unused-ignore,name-defined,union-attr"
 """FTF-1004-P2 -- LoRA adapters served by the live serving controller (local NVIDIA provider).
 
 `python -m workers.deploy serving start` -> `ServingController.start` now serves adapters:
@@ -61,6 +61,7 @@ def _load(name: str, path: str) -> Any:
 p2 = _load("ftf1003p2_for_1004p2", "tests/tasks/test_ftf_1003_p2.py")
 t1004 = _load("ftf1004_for_p2", "tests/tasks/test_ftf_1004.py")
 
+from workers.deploy import serving_store_binding as binding  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import lora_loading as ll  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import vllm_serving_controller as vc  # noqa: E402
 
@@ -689,6 +690,64 @@ def roots_and_reuse(fx: Any, gate: Any, factory: Any, registry: Registry) -> Non
         f"the re-check belongs to the start that compiled adapters; a base-only start has none ({armed} {disarmed})",
         armed == "artifact_digest_mismatch" and disarmed is None,
     )
+    # the port answers with exactly the version's own facts
+    answer = case.store.approve_adapter(p2.PROJECT, tone)
+    check(
+        f"the store port returns the adapter's own facts and its base's digest ({answer})",
+        isinstance(case.store.inner, binding.SqlServingStore)
+        and answer
+        == vc.ApprovedAdapter(
+            organization_id=str(p2.ORG),
+            project_id=str(p2.PROJECT),
+            model_version_id=str(tone),
+            weights_digest=fx.digest("adapters/p2-tone"),
+            source_uri="adapters/p2-tone",
+            base_weights_digest=fx.artifact.registry_weights_digest,
+        ),
+    )
+    # the bound on adapters is eight: eight resolve, nine are refused (in `refusals`)
+    eight = {f"a{i}": registry.add("adapters/p2-tone") for i in range(8)}
+    resolved = case.controller._approve_adapters(p2.PROJECT, serving(eight))
+    check(
+        "eight adapters are within the bound",
+        isinstance(resolved, dict) and list(resolved) == list(eight),
+    )
+    # an adapter whose recorded location exists under no approved root
+    gone = registry.add("adapters/p2-tone")
+    registry.artifacts[gone].source_uri = "adapters/not-there"
+    result = bounded(p2.Case(fx, gate, factory), "gone", serving({"tone": gone}))
+    check(
+        f"an adapter whose recorded location is under no approved root: REFUSED path_not_approved ({result.status} {result.code})",
+        (result.status, result.code) == ("REFUSED", "path_not_approved"),
+    )
+    # only the exact key is the controller's; a look-alike reaches the compiler and is refused
+    case = p2.Case(fx, gate, factory)
+    result = bounded(case, "lookalike", {**serving({"tone": tone}), "Adapter_Versions ": {}})
+    check(
+        f"a look-alike of the version key is an unknown serving key: REFUSED, nothing started ({result.status} {result.code})",
+        result.status == "REFUSED" and nothing_started(case),
+    )
+    # the gate reads kinds and the base's digest exactly
+    odd = registry.add("adapters/p2-tone")
+    registry.artifacts[odd].source_type = "Local_Filesystem "
+    no_digest_base = uuid.uuid4()
+    registry.versions[no_digest_base] = types.SimpleNamespace(
+        id=no_digest_base,
+        project_id=p2.PROJECT,
+        weights_digest=None,
+        trainable_artifact_id=uuid.uuid4(),
+    )
+    orphan = registry.add("adapters/p2-tone", parent_model_version_id=no_digest_base)
+    for label, version in (
+        ("an artifact source type in another spelling", odd),
+        ("an adapter whose base has no recorded digest", orphan),
+    ):
+        case = p2.Case(fx, gate, factory)
+        result = bounded(case, "exact", serving({"tone": version}))
+        check(
+            f"{label}: {REFUSED} ({result.status} {result.code})",
+            (result.status, result.code) == REFUSED and nothing_started(case),
+        )
 
 
 def gate_unit(gate: Any) -> None:
