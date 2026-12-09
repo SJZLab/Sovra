@@ -35,10 +35,12 @@ import re
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 __all__ = [
     "EXTRACT_PART_BYTES",
     "MAX_EXTRACT_BYTES",
+    "MAX_STEP_WAIT_S",
     "MIN_PART_BYTES",
     "SOURCE_MIN_RATE_BPS",
     "SOURCE_RATE_WINDOW_S",
@@ -69,16 +71,24 @@ MAX_EXTRACT_BYTES = 10 * 1024**3
 STEP_BUDGET_S = 240.0
 SOURCE_MIN_RATE_BPS = 32 * 1024
 SOURCE_RATE_WINDOW_S = 20.0
+# FTF-H012-P4: the longest wait a step spends on its own clock for a source's back-off (a 429's
+# Retry-After). A longer back-off ends the step `blocked` and the next step makes no source call
+# before the source's time (the watermark's `not_before`).
+MAX_STEP_WAIT_S = 5.0
 
 
 class StepClock:
     """One step's source-time budget, on the monotonic clock from construction."""
 
     def __init__(
-        self, budget_s: float = STEP_BUDGET_S, now: Callable[[], float] = time.monotonic
+        self,
+        budget_s: float = STEP_BUDGET_S,
+        now: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._budget = float(budget_s)
         self._now = now
+        self._sleep = sleep
         self._started = now()
 
     @property
@@ -99,6 +109,15 @@ class StepClock:
         """Past half the budget: a step stores the part in hand and ends there."""
         return self.remaining() <= self._budget / 2
 
+    def wait(self, seconds: float) -> bool:
+        """FTF-H012-P4: spends `seconds` of this step's budget waiting (between requests, never
+        inside one) when the wait is at most `MAX_STEP_WAIT_S` and the step keeps time left after
+        it; otherwise waits nothing and returns False, so the caller ends the step instead."""
+        if not 0 <= seconds <= MAX_STEP_WAIT_S or seconds >= self.remaining():
+            return False
+        self._sleep(seconds)
+        return True
+
 
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
@@ -108,12 +127,17 @@ class SourceIngestionError(Exception):
     other code is a terminal `failed`. The message is the code itself: a source error may carry a
     key, a URL or a value, so none of it is kept."""
 
-    def __init__(self, code: str, *, transient: bool = False) -> None:
+    def __init__(
+        self, code: str, *, transient: bool = False, retry_after: float | None = None
+    ) -> None:
         if not isinstance(code, str) or _CODE.fullmatch(code) is None:
             raise ValueError("code must be a stable lowercase identifier")
         super().__init__(code)
         self.code = code
         self.transient = transient
+        # FTF-H012-P4: seconds the source asked to be left alone (a 429's Retry-After), already
+        # bounded by the connector; the step records it as the watermark's `not_before`.
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -138,10 +162,19 @@ class ExtractProgress:
     # FTF-H012-P3-F1: consecutive steps that ended blocked without storing a part. Kept in the
     # watermark only while it is not 0, so a step that stores something drops it.
     stalled_steps: int = 0
+    # FTF-H012-P4: the time (ISO 8601, UTC) before which no step calls the source -- a source's
+    # own back-off. Kept only while set; a step that stores something drops it.
+    not_before: str | None = None
+    # FTF-H012-P4: records a connector dropped as exact duplicates over the whole export, set
+    # with `done` (a REST export with a declared record key).
+    duplicates_total: int | None = None
 
     def to_json(self) -> dict[str, object]:
+        position = self.position
+        # A connector's position may serialize itself when committed (FTF-H012-P4's REST state).
+        to_json = getattr(position, "to_json", None)
         value: dict[str, object] = {
-            "position": self.position,
+            "position": to_json() if callable(to_json) else position,
             "skip": self.skip,
             "parts": [list(part) for part in self.parts],
             "bytes_written": self.bytes_written,
@@ -149,6 +182,10 @@ class ExtractProgress:
         }
         if self.stalled_steps:
             value["stalled_steps"] = self.stalled_steps
+        if self.not_before is not None:
+            value["not_before"] = self.not_before
+        if self.duplicates_total is not None:
+            value["duplicates_total"] = self.duplicates_total
         return value
 
     @classmethod
@@ -156,10 +193,18 @@ class ExtractProgress:
         """Refuses a watermark that is not exactly this shape: a damaged watermark can only
         restart nothing, never guess where the extract ended."""
         keys = {"position", "skip", "parts", "bytes_written", "done"}
-        if not isinstance(value, dict) or set(value) not in (keys, keys | {"stalled_steps"}):
+        if not isinstance(value, dict) or not keys <= set(value) <= keys | _OPTIONAL_KEYS:
             raise SourceIngestionError("watermark_invalid")
         stalled = value.get("stalled_steps", 0)
         if type(stalled) is not int or stalled < 0 or ("stalled_steps" in value and not stalled):
+            raise SourceIngestionError("watermark_invalid")
+        not_before = value.get("not_before")
+        if "not_before" in value and not _is_utc_instant(not_before):
+            raise SourceIngestionError("watermark_invalid")
+        duplicates = value.get("duplicates_total")
+        if "duplicates_total" in value and (
+            type(duplicates) is not int or duplicates < 0 or value["done"] is not True
+        ):
             raise SourceIngestionError("watermark_invalid")
         skip, written, done, parts = (
             value["skip"],
@@ -198,7 +243,23 @@ class ExtractProgress:
             bytes_written=written,
             done=done,
             stalled_steps=stalled,
+            not_before=not_before,
+            duplicates_total=duplicates,
         )
+
+
+_OPTIONAL_KEYS = frozenset({"stalled_steps", "not_before", "duplicates_total"})
+
+
+def _is_utc_instant(value: object) -> bool:
+    """An ISO 8601 instant with a UTC offset, as `datetime.isoformat()` writes it."""
+    if not isinstance(value, str) or len(value) > 40:
+        return False
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return moment.utcoffset() == timedelta(0)
 
 
 def advance_extract(
@@ -232,6 +293,7 @@ def advance_extract(
         progress.bytes_written += len(data)
         progress.position, progress.skip, progress.done = position, offset, last
         progress.stalled_steps = 0
+        progress.not_before = None
         commit(progress)
 
     iterator = chunks_from(progress.position)

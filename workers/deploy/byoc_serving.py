@@ -41,16 +41,19 @@ from typing import Any, Final, cast
 
 from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     VLLM_PINNED_VERSION,
+    ApprovedAdapterRef,
     VerifiedArtifactRef,
     VllmServingConfigError,
     plan_serving_inputs,
 )
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
     _CONTROLLER_KEYS,
+    ADAPTER_VERSIONS_KEY,
     ENGINE_HOST,
     ServingOutcome,
     ServingStatus,
     ServingStore,
+    resolve_adapter_versions,
 )
 from workers.deploy.byoc_serving_manifests import (
     ClientSelector,
@@ -141,11 +144,29 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
         container["terminationMessagePath"] = additions["terminationMessagePath"]
         container["terminationMessagePolicy"] = additions["terminationMessagePolicy"]
         spec["volumes"] = [*spec["volumes"], additions["volume"]]
+        if self._serving.priority_class is not None:
+            # FTF-R008-P2c-S: the declared class, from configuration only (never a request).
+            spec["priorityClassName"] = self._serving.priority_class
         findings = pod_exposure(pod, self._serving)
         if findings:
             # The builder never hands the API server a pod it would itself refuse.
             raise ServingPodRefused(findings)
         return target, pod
+
+    def _template_drift(
+        self, job: Mapping[str, object], admitted: Mapping[str, object], sent: Mapping[str, object]
+    ) -> list[str]:
+        """FTF-0804's drift check plus, when a class is declared, the PriorityClass: the live
+        Job's template keeps the class that was sent (the API server's Priority plugin resolves
+        it on the pod, never on the template, so it is compared with what was sent, as
+        tolerations are). Undeclared, the template's class is the cluster's business, as before."""
+        drift = super()._template_drift(job, admitted, sent)
+        if self._serving.priority_class is not None:
+            template = _dict(_dict(_dict(job).get("spec")).get("template"))
+            live = _dict(template.get("spec")).get("priorityClassName")
+            if live != self._serving.priority_class:
+                drift.append("priorityClassName")
+        return drift
 
     # -- before anything exists ----------------------------------------------------------------
 
@@ -453,6 +474,8 @@ class ByocServingSettings:
                     labels("SOVRA_SERVING_BYOC_CLIENT_NAMESPACE_LABELS"),
                     labels("SOVRA_SERVING_BYOC_CLIENT_POD_LABELS"),
                 ),
+                # FTF-R008-P2c-S: unset, no class; set (even empty), it must be a valid class.
+                priority_class=env.get("SOVRA_SERVING_BYOC_PRIORITY_CLASS"),
             ),
             cpu_millicores=int(env.get("SOVRA_SERVING_BYOC_CPU_MILLICORES", "4000")),
             memory_mib=int(env.get("SOVRA_SERVING_BYOC_MEMORY_MIB", "32768")),
@@ -514,6 +537,9 @@ class ByocServingController:
             approved = self._store.approve(project_id, model_version_id)
         except ServingDeploymentError as exc:
             return _outcome("REFUSED", exc.code)
+        adapters = resolve_adapter_versions(self._store, project_id, serving)
+        if isinstance(adapters, ServingOutcome):
+            return adapters
         deployment_id = uuid.uuid4()
         mount = Path(self._settings.serving.weights_mount)
         artifact = VerifiedArtifactRef(
@@ -523,12 +549,31 @@ class ByocServingController:
             approved_root=mount,
             source_uri=approved.source_uri,
             registry_weights_digest=approved.weights_digest,
+            tool_call_parser=approved.tool_call_parser,
         )
         declaration = pod_declaration(
             self._settings.key_reference, self._settings.engine_port, mount
         )
+        # each adapter lies on the same read-only weights claim, at the approved version's own
+        # recorded location under the mount; the request supplies no path
+        references = tuple(
+            ApprovedAdapterRef(
+                name=name,
+                organization_id=adapter.organization_id,
+                project_id=adapter.project_id,
+                model_version_id=adapter.model_version_id,
+                approved_root=mount,
+                source_uri=adapter.source_uri,
+                registry_weights_digest=adapter.weights_digest,
+                base_weights_digest=adapter.base_weights_digest,
+            )
+            for name, adapter in adapters.items()
+        )
+        engine_request = dict(serving)
+        # the version ids are this controller's own key: they never travel to the pod
+        engine_request.pop(ADAPTER_VERSIONS_KEY, None)
         request = {
-            **dict(serving),
+            **engine_request,
             "organization_id": approved.organization_id,
             "project_id": approved.project_id,
             "model_version_id": approved.model_version_id,
@@ -537,7 +582,9 @@ class ByocServingController:
             "port": self._settings.engine_port,
         }
         try:
-            planned = plan_serving_inputs(request, declaration=declaration, artifact=artifact)
+            planned = plan_serving_inputs(
+                request, declaration=declaration, artifact=artifact, adapters=references
+            )
         except VllmServingConfigError as exc:
             return _outcome("REFUSED", exc.code)
         plan = PodPlan(
@@ -548,6 +595,7 @@ class ByocServingController:
             front_port=self._settings.serving.front_port,
             engine_port=self._settings.engine_port,
             deployment_id=str(deployment_id),
+            adapters=references,
         )
         job = KubernetesJobRequest(
             holder_ref=f"serving:{project_id}:{deployment_key}",

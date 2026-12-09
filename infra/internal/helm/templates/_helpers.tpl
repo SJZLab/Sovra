@@ -14,7 +14,23 @@ app.kubernetes.io/name: {{ .name }}
 {{/* A Factory image built from this repository: repository:tag, the tag is required. */}}
 {{- define "sovra.factoryImage" -}}
 {{- $img := index .Values.images .image -}}
+{{- if $img.digest -}}
+{{- /* FTF-R008-P2c-QW: by digest (the provisioning admission requires it for worker pods). */ -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $img.digest) -}}
+{{- fail (printf "images.%s.digest must be sha256:<64 hex>" .image) -}}
+{{- end -}}
+{{- printf "%s@%s" $img.repository $img.digest -}}
+{{- else -}}
 {{- printf "%s:%s" $img.repository (required (printf "images.%s.tag must name the build" .image) $img.tag) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* FTF-R008-P2c-QW: the PriorityClass of a workload class (serving, control, evaluation, training). */}}
+{{- define "sovra.priorityClass" -}}
+{{- if not (has .class (list "serving" "control" "evaluation" "training")) -}}
+{{- fail (printf "unknown workload class %s" .class) -}}
+{{- end -}}
+{{- printf "%s-%s" .root.Release.Name .class -}}
 {{- end -}}
 
 {{/* The pod security context every workload runs with: non-root, no privilege escalation. */}}
@@ -38,6 +54,15 @@ capabilities:
 - name: provided-ca
   secret:
     secretName: {{ .Values.provided.caSecret | default (include "sovra.tls.caSecret" .) }}
+    items: [{key: ca.crt, path: ca.crt}]
+{{- end -}}
+
+{{/* FTF-R008-P2c-U: the CA a client verifies the upload store against (its own caSecret, else the
+provided stores' CA). */}}
+{{- define "sovra.uploadCaVolume" -}}
+- name: upload-ca
+  secret:
+    secretName: {{ .Values.provided.objectStore.upload.caSecret | default (.Values.provided.caSecret | default (include "sovra.tls.caSecret" .)) }}
     items: [{key: ca.crt, path: ca.crt}]
 {{- end -}}
 
@@ -164,7 +189,7 @@ sovra.productionGuards: what the static proof checks on the CI values, enforced 
 - the API and the web run at least two replicas (Section 71.1);
 - every third-party image is pinned by digest;
 - Temporal's history shard count is a whole number of at least 1 (it is fixed at first start);
-- without the stand-ins, none of the provided networks (stores, identity provider, gateway)
+- without the stand-ins, none of the provided networks (stores, upload store, identity provider, gateway)
   overlaps the cluster's Service or pod network (an ipBlock egress there would reach in-cluster
   pods).
 */ -}}
@@ -182,7 +207,7 @@ sovra.productionGuards: what the static proof checks on the CI values, enforced 
 {{- fail "temporal.numHistoryShards must be a whole number of at least 1 (it is fixed when the cluster first starts)" -}}
 {{- end -}}
 {{- if not .Values.providedStandIn.enabled -}}
-{{- $outside := list (dict "cidr" .Values.provided.network "what" "provided.network") (dict "cidr" .Values.provided.identityProvider.network "what" "provided.identityProvider.network") (dict "cidr" .Values.provided.modelGateway.network "what" "provided.modelGateway.network") -}}
+{{- $outside := list (dict "cidr" .Values.provided.network "what" "provided.network") (dict "cidr" .Values.provided.identityProvider.network "what" "provided.identityProvider.network") (dict "cidr" .Values.provided.modelGateway.network "what" "provided.modelGateway.network") (dict "cidr" .Values.provided.objectStore.upload.network "what" "provided.objectStore.upload.network") -}}
 {{- $inside := list (dict "cidr" .Values.clusterServiceNetwork "what" "clusterServiceNetwork") (dict "cidr" .Values.clusterPodNetwork "what" "clusterPodNetwork") -}}
 {{- range $out := $outside -}}
 {{- $a := include "sovra.cidrBounds" (include "sovra.network" $out) | splitList " " -}}

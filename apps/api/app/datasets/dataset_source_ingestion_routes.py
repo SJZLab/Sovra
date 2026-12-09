@@ -4,6 +4,7 @@
     GET  .../dataset-sources/{connection_id}/ingestions                   list (limit <= 200)
     GET  .../dataset-sources/{connection_id}/ingestions/{ingestion_id}    read one
     POST .../dataset-sources/{connection_id}/ingestions/{ingestion_id}/run  advance one bounded step
+    POST .../dataset-sources/{connection_id}/ingestions/{ingestion_id}/cancel  cancel (FTF-H012-P4)
 
 Role gating is `DATASET_SOURCE_ROLES`. `ml_engineer` may not start a `held_out_evaluation`
 ingestion (403 `purpose_forbidden`) and sees one as the same 404 as a missing id (Section 9/69.1).
@@ -24,7 +25,14 @@ outage: `last_error`, resumable by running again), `completed` (`dataset_id`) or
 `storage_not_configured`. A step's source work is bounded (FTF-H012-P3-F1): 240 s per step, and an
 HTTP source body at no less than 32 KiB/s over 20 s (source_ingestion.STEP_BUDGET_S,
 SOURCE_MIN_RATE_BPS); a source slower than that blocks every step as `source_too_slow` and the
-row's `stalled_steps` counts the steps that stored nothing. Errors are
+row's `stalled_steps` counts the steps that stored nothing.
+Cancel (FTF-H012-P4, the same roles as starting one) answers 200 with the ingestion: `cancelled`
+when no step held it, otherwise `cancel_requested: true` and the running step ends it `cancelled`
+at its next page boundary; nothing partial is ever published. 404 `not_found` (another project's
+or organization's ingestion, or a held-out one `ml_engineer` cannot see), 409
+`ingestion_not_cancellable` (completed, failed, cancelled, or a cancel already requested). A source
+that asks to back off past a step's own wait leaves the ingestion `blocked` with
+`source_rate_limited` and `not_before`; running it earlier answers it unchanged. Errors are
 `{"detail": "<stable_code>"}`. No response carries a source key, a bucket, an endpoint, a storage
 key or a credential.
 """
@@ -37,6 +45,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from packages.litellm_client.secret_manager_integration import SecretManagerConfigurationError
 from sqlalchemy.orm import Session
@@ -61,6 +70,7 @@ from app.datasets.dataset_source_connection_routes import DATASET_SOURCE_ROLES
 from app.datasets.dataset_source_connection_schema import ALLOWED_PURPOSES
 from app.datasets.dataset_source_ingestion_service import (
     IngestionRuntime,
+    cancel_ingestion,
     ingestion_view,
     run_ingestion_step,
     start_ingestion,
@@ -82,6 +92,7 @@ _COLLECTION_PATH = (
 )
 _ITEM_PATH = _COLLECTION_PATH + "/{ingestion_id}"
 _RUN_PATH = _ITEM_PATH + "/run"
+_CANCEL_PATH = _ITEM_PATH + "/cancel"
 _MAX_BODY_BYTES = 16 * 1024
 _FIELDS = frozenset({"purpose", "dataset_name"})
 _OPTIONAL = frozenset({"encoding"})
@@ -92,6 +103,7 @@ _REFUSAL_STATUS = {
     "idempotency_key_reused": 409,
     "idempotency_key_conflict": 409,
     "ingestion_in_progress": 409,
+    "ingestion_not_cancellable": 409,
     "lease_lost": 409,
     "idempotency_key_invalid": 400,
     "invalid_limit": 400,
@@ -187,6 +199,17 @@ def build_dataset_source_ingestion_router(
         body = await _body(request)
         if body["purpose"] in _HELD_OUT and not _may_see_held_out(ctx):
             raise HTTPException(status_code=403, detail="purpose_forbidden")
+        # Pinning reads the source and the database synchronously: off the event loop, so
+        # one slow source never stalls every other request (FTF-H012-P4-F1).
+        return await run_in_threadpool(_start, key, body, project_id, connection_id, ctx)
+
+    def _start(
+        key: str,
+        body: dict[str, Any],
+        project_id: uuid.UUID,
+        connection_id: uuid.UUID,
+        ctx: AuthorizedContext,
+    ) -> JSONResponse:
         runtime = _runtime(runtime_factory)
         try:
             view, created = start_ingestion(
@@ -213,8 +236,10 @@ def build_dataset_source_ingestion_router(
             raise _source_verdict(exc) from exc
         return JSONResponse(view, status_code=201 if created else 200)
 
+    # The handlers below are plain `def`: FastAPI runs them in its threadpool, so a step's
+    # source and database work (up to 240 s) never blocks the event loop (FTF-H012-P4-F1).
     @router.get(_COLLECTION_PATH)
-    async def list_all(
+    def list_all(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         connection_id: uuid.UUID,
@@ -241,7 +266,7 @@ def build_dataset_source_ingestion_router(
         return JSONResponse({"items": items})
 
     @router.get(_ITEM_PATH)
-    async def read_one(
+    def read_one(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         connection_id: uuid.UUID,
@@ -268,7 +293,7 @@ def build_dataset_source_ingestion_router(
         return JSONResponse(view)
 
     @router.post(_RUN_PATH)
-    async def run(
+    def run(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         connection_id: uuid.UUID,
@@ -285,6 +310,37 @@ def build_dataset_source_ingestion_router(
                 connection_id=connection_id,
                 ingestion_id=ingestion_id,
                 include_held_out=_may_see_held_out(ctx),
+                runtime=runtime,
+                actor=_actor(ctx),
+            )
+        except TenantContextError as exc:
+            raise HTTPException(status_code=404, detail="not_found") from exc
+        except store.IngestionStoreError as exc:
+            raise _refusal(exc) from exc
+        return JSONResponse(view)
+
+    @router.post(_CANCEL_PATH)
+    def cancel(
+        organization_id: uuid.UUID,
+        project_id: uuid.UUID,
+        connection_id: uuid.UUID,
+        ingestion_id: uuid.UUID,
+        ctx: AuthorizedContext = dependency,
+    ) -> JSONResponse:
+        del organization_id
+        try:
+            runtime = runtime_factory()
+        except HTTPException:
+            runtime = None  # misconfigured storage never blocks a cancel
+        try:
+            view = cancel_ingestion(
+                session_factory,
+                TenantContext.from_authorized_context(ctx),
+                project_id=project_id,
+                connection_id=connection_id,
+                ingestion_id=ingestion_id,
+                include_held_out=_may_see_held_out(ctx),
+                # Storage removes the partial extract; without it the 24 h sweeper does.
                 runtime=runtime,
                 actor=_actor(ctx),
             )

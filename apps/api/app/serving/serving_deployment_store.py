@@ -71,6 +71,7 @@ __all__ = [
     "approve_for_serving",
     "create_deployment",
     "get_deployment",
+    "tool_calls_of",
     "transition_deployment",
 ]
 
@@ -107,7 +108,7 @@ ERROR_CODES: Final[Mapping[str, str]] = {
     "model_version_not_found": "no such model version in this organization and project",
     "model_version_not_approved": "the version is not validated or has no explicitly assigned role",
     "not_weight_backed": "the version has no Factory-held weights to serve",
-    "adapter_serving_not_in_this_slice": "adapter versions are served from FTF-1003-P3",
+    "adapter_not_approved": "no approved adapter version with this id in this project",
     "artifact_not_usable": "the artifact is not ready or no longer carries the version's digest",
     "license_not_accepted": "the artifact's license is not accepted",
     "artifact_source_not_supported": "only approved local paths are served in this slice",
@@ -118,6 +119,11 @@ ERROR_CODES: Final[Mapping[str, str]] = {
     "transition_refused": "the lifecycle does not allow this state change",
     "state_changed": "the deployment changed state meanwhile",
 }
+
+
+TOOL_CALLS_SERVED: Final = "served"
+TOOL_CALLS_NOT_SERVED: Final = "not_served"
+TOOL_CALLS_UNKNOWN: Final = "unknown"
 
 
 class ServingDeploymentError(Exception):
@@ -188,9 +194,13 @@ def approve_for_serving(
         raise ServingDeploymentError("model_version_not_found") from None
     if not is_validated(session, context, version) or not _active_roles(session, context, version):
         raise ServingDeploymentError("model_version_not_approved")
-    if version.import_kind == "adapter" or version.adapter_only:
-        raise ServingDeploymentError("adapter_serving_not_in_this_slice")
-    if version.import_kind != "full_weight" or version.trainable_artifact_id is None:
+    if (
+        version.import_kind != "full_weight"
+        or version.adapter_only
+        or version.trainable_artifact_id is None
+    ):
+        # an adapter is never the served base: it is served on top of one (FTF-1004,
+        # `approve_adapter_for_serving`)
         raise ServingDeploymentError("not_weight_backed")
     artifact = _artifact_of(session, context, version.trainable_artifact_id)
     if artifact is None or not _weights_artifact_usable(version, artifact):
@@ -200,6 +210,59 @@ def approve_for_serving(
     if artifact.source_type != "local_filesystem":
         raise ServingDeploymentError("artifact_source_not_supported")
     return ApprovedServingVersion(version=version, artifact=artifact)
+
+
+@dataclass(frozen=True)
+class ApprovedServingAdapter:
+    """An adapter version that passed the gate, its artifact, and the recorded weights digest of
+    the base version it was imported against (its `parent_model_version_id`)."""
+
+    version: ModelVersion
+    artifact: TrainableArtifact
+    base_weights_digest: str
+
+
+def approve_adapter_for_serving(
+    session: Session, context: TenantContext, project_id: uuid.UUID, adapter_version_id: uuid.UUID
+) -> ApprovedServingAdapter:
+    """FTF-1004: the gate for one adapter served on top of a base, by version id only. A missing
+    version, another project's or organization's (row-level security), one that is not an adapter,
+    not validated, with no active role (never assigned, or revoked), whose artifact is not ready,
+    licensed and local, or whose base version cannot be read: ONE answer, `adapter_not_approved`,
+    so the refusal tells a caller nothing about what exists elsewhere."""
+    if not isinstance(project_id, uuid.UUID) or not isinstance(adapter_version_id, uuid.UUID):
+        raise ServingDeploymentError("invalid_request")
+    refused = ServingDeploymentError("adapter_not_approved")
+    try:
+        version = get_model_version(session, context, project_id, adapter_version_id)
+    except ModelVersionNotFoundError:
+        raise refused from None
+    if (
+        version.import_kind != "adapter"
+        or not version.adapter_only
+        or version.trainable_artifact_id is None
+        or version.parent_model_version_id is None
+        or not is_validated(session, context, version)
+        or not _active_roles(session, context, version)
+    ):
+        raise refused
+    artifact = _artifact_of(session, context, version.trainable_artifact_id)
+    if (
+        artifact is None
+        or not _weights_artifact_usable(version, artifact)
+        or not _license_accepted(artifact)
+        or artifact.source_type != "local_filesystem"
+    ):
+        raise refused
+    try:
+        base = get_model_version(session, context, project_id, version.parent_model_version_id)
+    except ModelVersionNotFoundError:
+        raise refused from None
+    if not base.weights_digest:
+        raise refused
+    return ApprovedServingAdapter(
+        version=version, artifact=artifact, base_weights_digest=str(base.weights_digest)
+    )
 
 
 def _constraint(exc: DBAPIError) -> str | None:
@@ -305,6 +368,19 @@ def create_deployment(
         },
     )
     return deployment
+
+
+def tool_calls_of(
+    session: Session, context: TenantContext, project_id: uuid.UUID, model_version_id: uuid.UUID
+) -> str:
+    """FTF-1006-P2: whether deployments of this model version serve tool calls, from the parser
+    import validation recorded on it: `served`, `not_served` (no parser recorded) or `unknown`
+    (the version is not readable in this tenant and project)."""
+    try:
+        version = get_model_version(session, context, project_id, model_version_id)
+    except ModelVersionNotFoundError:
+        return TOOL_CALLS_UNKNOWN
+    return TOOL_CALLS_NOT_SERVED if version.tool_call_parser is None else TOOL_CALLS_SERVED
 
 
 def get_deployment(

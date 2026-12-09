@@ -13,10 +13,14 @@ Suites:
 - Q (`supervisor.check_quantization_facts`): the probe's facts against the compiled config: a QLoRA
   run whose trainer holds anything but NF4 `Linear4bit` weights on the GPU, computing in the
   configured dtype, is `qlora_not_quantized`; a LoRA run whose base layer is quantized is refused.
-- W (wiring, Law 7): `run_training_job` -> `qlora_eligibility_of` on the real prepared base
-  artifact and the real FTF-0705 validation of a scripted host, then the supervisor's preflight
-  probe and launch. A SIMULATED GPU only (FTF-0705's scripted host and a stand-in interpreter);
-  production code never simulates one. What a real GPU must still show is owed
+- W (wiring, Law 7): the live commands (`python -m workers.training training-job prepare` then
+  `training-job run`, `--device cuda`, driven through tests/tasks/ftf_r003_live.py):
+  `prepare` -> `qlora_eligibility_of` on the real prepared base artifact and the leased GPU's
+  stored profile (the real FTF-0705 validation of a scripted host, narrowed to the one leased
+  GPU as `SqlHardwareProfiles` returns it) before anything is compiled; `run` -> the recorded
+  launch gate judged again (`judge_launch_gate`), then the supervisor's preflight probe and
+  launch. A SIMULATED GPU only (FTF-0705's scripted host and a stand-in interpreter); production
+  code never simulates one. What a real GPU must still show is owed
   (docs/certifications/gpu-owed.md rows listed in the PR body).
 """
 
@@ -43,10 +47,13 @@ t2: Any = importlib.util.module_from_spec(_spec)
 sys.modules["ftf_r003_p2_task"] = t2
 _spec.loader.exec_module(t2)  # helpers only; its suites do not run
 
-fix, tr, t5 = t2.fix, t2.tr, t2.t5
+fix, t5 = t2.fix, t2.t5
+import ftf_r003_live as live  # noqa: E402
+
 # Imported by name so the mutation gate runs this file against mutants of every module it proves.
 from workers.training import qlora_eligibility as qe  # noqa: E402
-from workers.training import training_run  # noqa: E402
+from workers.training import training_job, training_job_prepare  # noqa: E402
+from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.adapters.axolotl_adapter import preflight_step  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.auto_config_rule_table import RULE_TABLE  # noqa: E402
@@ -83,6 +90,7 @@ def expect(
     code: str,
     reason: str | None = None,
     state: str | None = None,
+    stage: str | None = None,
 ) -> Exception | None:
     try:
         action()
@@ -94,6 +102,10 @@ def expect(
             check(f"{label}: reason {reason} (got {said})", said == reason)
         if state is not None:
             check(f"{label}: state {state} (got {getattr(exc, 'state', None)})", exc.state == state)  # type: ignore[attr-defined]
+        if stage is not None:
+            # Which live command refused (`ftf_r003_live.Refused.stage`).
+            told = getattr(exc, "stage", None)
+            check(f"{label}: refused by `training-job {stage}` (got {told})", told == stage)
         return exc
     check(f"{label}: {code} (got no refusal)", False)
     return None
@@ -626,10 +638,26 @@ def quant_suite() -> None:
     )
 
 
-# -- W: through run_training_job ----------------------------------------------------------------
+# -- W: through `training-job prepare` and `training-job run` ----------------------------------
 
 
-def gpu_run(case: Any, record: Path, *, preflight: str | None = None) -> Any:
+def leased_profile() -> SupportedNvidiaProfile:
+    """The stored profile of the leased GPU, as `SqlHardwareProfiles.leased_profile` returns it:
+    the real FTF-0705 validation of the scripted A100 host (a SIMULATED GPU, 80 GiB), narrowed to
+    the one leased device."""
+    full = a100_profile()
+    leased = full.gpus[0]
+    return dataclasses.replace(full, gpus=(leased,), qualified_device_indices=(leased.index,))
+
+
+def gpu_run(
+    case: Any, record: Path, *, preflight: str | None = None, profile: Any = None
+) -> live.Trained:
+    """`training-job prepare` then `training-job run` with `--device cuda` on the SIMULATED
+    leased A100 (`leased_profile()` unless `profile`): a stand-in interpreter answers the device
+    probe for the one exposed GPU, the preflight and checkpoint children (`preflight` replaces
+    them) and the trainer (it records `launched` and copies a complete output). Raises
+    `live.Refused` naming the command that refused."""
     source = t2.synthetic_output(Path(tempfile.mkdtemp(prefix="ftf0709-syn-")) / "output")
     interpreter = t2.gpu_host_interpreter(
         record,
@@ -639,33 +667,70 @@ def gpu_run(case: Any, record: Path, *, preflight: str | None = None) -> Any:
     )
     if preflight is not None:
         text = Path(interpreter).read_text()
+        assert text.count(t2.PREFLIGHT_STANDIN) == 1
         Path(interpreter).write_text(text.replace(t2.PREFLIGHT_STANDIN, preflight, 1))
-    return t2.run(
+    return live.train(
         case,
-        "gpu",
-        environment=t2.gpu_requirements(case.root),
-        host=t2.scripted_gpu_host(case.root),
+        device="cuda",
+        profiles=live.Profiles(gpu=leased_profile() if profile is None else profile),
         interpreter=interpreter,
+    )
+
+
+def _nothing_prepared(case: Any) -> bool:
+    """A refused `prepare` leaves nothing: no job directory (so nothing compiled, no mount, no
+    preflight log) and no owner marker."""
+    job = case.root / case.config.config_sha256
+    marker = case.root / (case.config.config_sha256 + training_job_prepare.MARKER_SUFFIX)
+    return (
+        not (job / "axolotl").exists()
+        and not (job / "data").exists()
+        and not (job / "run" / "preflight.log").exists()
+        and not job.exists()
+        and not marker.exists()
     )
 
 
 def wiring_suite() -> None:
     record = Path(tempfile.mkdtemp(prefix="ftf0709-w-"))
     case = fix.build(method="qlora", dtype="bf16")
-    done = gpu_run(case, record)
+    profile = leased_profile()
+    done = gpu_run(case, record, profile=profile)
+    # The commands print no QLoRA facts. What the gate judged is in the job directory: the launch
+    # gate `prepare` recorded under the inputs digest, which `run` judged again on the leased
+    # device before it launched. Judged here once more on the same recorded inputs and profile,
+    # it gives the facts the launch was allowed on.
+    job = cc.load_compiled_inputs(done.job_directory, done.inputs_sha256)
+    gate = job.launch_gate or {}
+    allowed = qe.judge_launch_gate(job.launch_gate, job.inputs.config, profile)
     check(
-        "W1 an eligible QLoRA job launches on the simulated A100 and records the gate's facts",
+        "W1 an eligible QLoRA job is prepared, launches on the simulated A100 and its recorded "
+        f"launch gate holds the gate's facts (receipt {done.receipt}, facts {allowed})",
         (record / "launched").exists()
-        and done.qlora is not None
-        and done.qlora.quant_type == "nf4"
-        and done.qlora.compute_dtype == "bf16"
-        and done.qlora.device_index == 0
-        and done.receipt.gpu_indices == (0,)
-        and done.qlora.weights_digest == case.artifact.weights_digest,
+        and done.prepared.get("status") == "PREPARED"
+        and done.result.get("status") == "COMPLETED"
+        and allowed is not None
+        and allowed.quant_type == "nf4"
+        and allowed.compute_dtype == "bf16"
+        and allowed.device_index == 0
+        and done.receipt.get("device") == "cuda"
+        and done.receipt.get("gpu_indices") == [0]
+        and allowed.weights_digest == case.artifact.weights_digest
+        and (gate.get("model_facts") or {}).get("weights_digest") == case.artifact.weights_digest
+        and gate.get("doc", {}).get("method") == "qlora"
+        and gate.get("doc", {}).get("precision") == {"compute_dtype": "bf16", "quantization": "nf4"}
+        and job.inputs.config.get("load_in_4bit") is True,
     )
     lora = fix.build(method="lora", dtype="bf16")
     lora_record = Path(tempfile.mkdtemp(prefix="ftf0709-wl-"))
-    check("W1b a LoRA job carries no QLoRA facts", gpu_run(lora, lora_record).qlora is None)
+    lora_done = gpu_run(lora, lora_record, profile=profile)
+    lora_job = cc.load_compiled_inputs(lora_done.job_directory, lora_done.inputs_sha256)
+    check(
+        "W1b a LoRA job carries no QLoRA facts",
+        (lora_record / "launched").exists()
+        and lora_job.inputs.config.get("load_in_4bit", False) is False
+        and qe.judge_launch_gate(lora_job.launch_gate, lora_job.inputs.config, profile) is None,
+    )
 
     fp32 = fix.build(method="qlora", dtype="fp32")
     refused_record = Path(tempfile.mkdtemp(prefix="ftf0709-wr-"))
@@ -675,18 +740,18 @@ def wiring_suite() -> None:
         "qlora_compute_dtype_unsupported",
         "qlora_computes_in_bf16_or_fp16_only",
         "blocked",
+        stage="prepare",
     )
-    job = fp32.root / fp32.config.config_sha256
     check(
-        "W2b nothing launched, no preflight, nothing compiled, the mount removed",
+        "W2b nothing launched, no preflight, nothing compiled, the mount and the job directory "
+        "removed",
         not (refused_record / "launched").exists()
-        and not (job / "axolotl").exists()
-        and not (job / "data").exists()
-        and not (job / "run" / "preflight.log").exists(),
+        and not any(refused_record.iterdir())
+        and _nothing_prepared(fp32),
     )
 
     # The real gate on the real prepared artifact: a base whose target weights are stored I8 is
-    # refused through `run_training_job` (the facts come from `derive_model_facts` on the
+    # refused by `training-job prepare` (the facts come from `derive_model_facts` on the
     # verified bytes, never a declared flag).
     quantized = fix.build(method="qlora", dtype="bf16", files=_int8_targets(fix.model_files()))
     q_record = Path(tempfile.mkdtemp(prefix="ftf0709-wq-"))
@@ -696,8 +761,14 @@ def wiring_suite() -> None:
         "qlora_model_unsupported",
         "base_artifact_does_not_support_nf4",
         "failed",
+        stage="prepare",
     )
-    check("W3b nothing launched", not (q_record / "launched").exists())
+    check(
+        "W3b nothing launched, nothing compiled, the job directory removed",
+        not (q_record / "launched").exists()
+        and not any(q_record.iterdir())
+        and _nothing_prepared(quantized),
+    )
 
     # The silent full-precision fallback: the trainer's own model holds plain Linear layers
     # although the config asked for 4-bit. The probe sees it; the trainer is never launched.
@@ -717,8 +788,16 @@ def wiring_suite() -> None:
         lambda: gpu_run(f_case, f_record, preflight=fallback),
         "qlora_not_quantized",
         "base_layer_is_not_4bit",
+        "failed",
+        stage="run",
     )
-    check("W4b the trainer never launched", not (f_record / "launched").exists())
+    f_job = f_case.root / f_case.config.config_sha256
+    check(
+        "W4b the trainer never launched (the preflight ran; nothing published)",
+        not (f_record / "launched").exists()
+        and (f_job / "run" / "preflight.log").exists()
+        and not (f_job / "publication.json").exists(),
+    )
     # The gate is chosen by the exact method name: a config whose method is spelled "QLoRA" is not
     # a QLoRA job and never reaches the gate; the compiler refuses its unknown method.
     spelled = fix.build(
@@ -729,10 +808,19 @@ def wiring_suite() -> None:
         "W6 a method spelled QLoRA is not routed to the gate",
         lambda: gpu_run(spelled, s_record),
         "method_not_supported",
+        stage="prepare",
     )
     check(
-        "W5 run_training_job's QLoRA gate is the one in qlora_eligibility",
-        training_run.qlora_eligibility_of is qe.qlora_eligibility_of,
+        "W6b nothing launched, the job directory removed",
+        not (s_record / "launched").exists() and _nothing_prepared(spelled),
+    )
+    check(
+        "W5 `training-job prepare`'s QLoRA gate is the one in qlora_eligibility",
+        training_job_prepare.qlora_eligibility_of is qe.qlora_eligibility_of,
+    )
+    check(
+        "W5b `training-job run` judges the recorded launch gate with qlora_eligibility's own",
+        training_job.judge_launch_gate is qe.judge_launch_gate,
     )
 
 

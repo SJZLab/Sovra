@@ -101,7 +101,10 @@ def _alembic(migration_url: str, *args: str) -> subprocess.CompletedProcess[str]
 def _cli(migration_url: str, *args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["SOVRA_DATABASE_URL"] = migration_url
-    env["PYTHONPATH"] = str(API_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    # The operator CLI imports the shared `packages` tree from the repository root, as the API
+    # does; the production image puts both on the path (infra/internal/factory/Dockerfile:
+    # PYTHONPATH=/srv/sovra:/srv/sovra/apps/api), so the proof runs it the same way.
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(API_ROOT), env.get("PYTHONPATH", "")])
     return subprocess.run(
         [sys.executable, "-m", "app.auth.membership_admin_cli", *args],
         cwd=str(API_ROOT),

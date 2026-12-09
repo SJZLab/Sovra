@@ -69,6 +69,7 @@ from packages.litellm_client.secret_manager_integration import (
 )
 
 from app.artifacts.local_artifact_resolver import resolve_local_artifact
+from app.model_versions.tool_call_parser import TOOL_CALL_PARSERS, infer_tool_call_parser
 
 __all__ = [
     "API_KEY_ENVIRONMENT_VARIABLE",
@@ -88,6 +89,7 @@ __all__ = [
     "build_vllm_lock_entry",
     "check_vllm_arguments",
     "compile_serving_inputs",
+    "derive_tool_call_parser",
     "validate_with_pinned_vllm",
     "verify_engine_lock",
 ]
@@ -160,6 +162,7 @@ VLLM_SERVING_ERROR_CODES: Final = (
     "serving_flag_not_allowed",
     "serving_value_invalid",
     "telemetry_refused",
+    "tool_parser_mismatch",
     "unsafe_weight_format",
     "vllm_config_drifted",
     "vllm_config_rejected",
@@ -207,6 +210,9 @@ class VerifiedArtifactRef:
     approved_root: Path
     source_uri: str
     registry_weights_digest: str
+    # FTF-1006-P2: the engine tool-call parser RECORDED on the approved model version by import
+    # validation (None: the version is served without tool calls). Never a caller's value.
+    tool_call_parser: str | None = None
 
 
 @dataclass(frozen=True)
@@ -236,6 +242,8 @@ class CompiledServingInputs:
     serving_config_sha256: str
     # Section 36 bounds the engine cannot enforce itself, held by the controller's bounded front
     front_limits: Mapping[str, int]
+    # FTF-1006-P2: the engine tool-call parser compiled in, or None (tool calls not served)
+    tool_call_parser: str | None = None
 
 
 @dataclass(frozen=True)
@@ -246,6 +254,8 @@ class PinnedParserResult:
     namespace: Mapping[str, Any]
     engine: Mapping[str, Any]
     switches: Mapping[str, bool]
+    # FTF-1006-P2: the tool-call parser names the pinned release itself registers
+    tool_parsers: tuple[str, ...] = ()
 
 
 # -- the configuration allow-list ----------------------------------------------------------------
@@ -506,6 +516,52 @@ def _check_model_directory(directory: Path) -> None:
         raise _fail("remote_code_refused", "model_config_requests_custom_code")
 
 
+def _chat_template(directory: Path) -> str | None:
+    """The chat template text a verified model directory carries (`chat_template.jinja`,
+    `chat_template.json` or `tokenizer_config.json`), or None. Sources that disagree, and a
+    template that is not one text, are refused: the engine would pick one silently."""
+    found: dict[str, None] = {}
+    jinja = directory / "chat_template.jinja"
+    if jinja.is_file():
+        try:
+            found[jinja.read_text(encoding="utf-8")] = None
+        except (OSError, ValueError):
+            raise _fail("serving_value_invalid", "chat_template_unreadable") from None
+    for name in ("chat_template.json", "tokenizer_config.json"):
+        if (directory / name).is_file():
+            template = _read_json(directory / name).get("chat_template")
+            if template is not None and type(template) is not str:
+                raise _fail("serving_value_invalid", "chat_template_is_not_one_text")
+            if template is not None:
+                found[template] = None
+    if len(found) > 1:
+        raise _fail("serving_value_invalid", "chat_template_sources_disagree")
+    return next(iter(found), None)
+
+
+def derive_tool_call_parser(directory: Path) -> str | None:
+    """FTF-1006-P2: the engine tool-call parser the chat template of a VERIFIED model directory
+    calls for, by the same pinned inference import validation recorded it with, or None."""
+    return infer_tool_call_parser(_chat_template(directory))
+
+
+def _confirmed_tool_call_parser(recorded: str | None, directory: Path) -> str | None:
+    """The parser a deployment is compiled with: the model version's RECORDED parser, and only
+    when the verified files still derive the same one. No record means no tool calls, whatever
+    the files say (a version imported before the record existed). A record the files do not
+    confirm is refused: the files are not the ones the record was made from."""
+    if recorded is None:
+        return None
+    derived = derive_tool_call_parser(directory)
+    try:
+        # the derived parser, looked up by the record exactly as it is stored
+        return {derived: derived}[recorded]
+    except KeyError:
+        raise _fail(
+            "tool_parser_mismatch", "verified_template_does_not_derive_the_recorded_parser"
+        ) from None
+
+
 def _check_adapters(
     request: Mapping[str, Any],
     artifact: VerifiedArtifactRef,
@@ -536,6 +592,11 @@ def _check_adapters(
 
 # -- argv ----------------------------------------------------------------------------------------
 
+# FTF-1006-P2: the engine tool-call parsers a deployment can be started with are the pinned table's
+# (app/model_versions/tool_call_parser.py: the names import validation records). The pinned
+# release re-checks the compiled name against its own parser registry in
+# `validate_with_pinned_vllm`.
+
 # Options the compiler emits, with the value check the guard re-applies. Flags take no value.
 _FLAGS: Final = frozenset(
     {
@@ -546,6 +607,7 @@ _FLAGS: Final = frozenset(
         "--disable-tokenizer-info-endpoint",
         "--enable-lora",
         "--enforce-eager",
+        "--enable-auto-tool-choice",
     }
 )
 _REQUIRED_FLAGS: Final = frozenset(
@@ -579,6 +641,7 @@ _ARG_CHECKS: Final = MappingProxyType(
         "--lora-modules": lambda v: (
             v.count("=") == 1 and _NAME.fullmatch(v.split("=")[0]) is not None
         ),
+        "--tool-call-parser": lambda v: v in TOOL_CALL_PARSERS,
     }
 )
 _REQUIRED_OPTIONS: Final = frozenset(
@@ -673,6 +736,9 @@ def check_vllm_arguments(argv: Sequence[str], declaration: ServingDeclaration) -
         raise _fail("adapter_not_approved", "adapter_arguments_inconsistent")
     if lora and not seen["--max-loras"] == seen["--max-cpu-loras"] == [str(len(lora))]:
         raise _fail("adapter_not_approved", "adapter_count_mismatch")
+    if ("--enable-auto-tool-choice" in seen) != ("--tool-call-parser" in seen):
+        # auto tool choice without a parser (or a parser nothing uses): never half configured
+        raise _fail("serving_value_invalid", "tool_call_arguments_inconsistent")
 
 
 # -- compile -------------------------------------------------------------------------------------
@@ -693,40 +759,79 @@ def compile_serving_inputs(
     artifact: VerifiedArtifactRef,
     adapters: Sequence[ApprovedAdapterRef] = (),
 ) -> CompiledServingInputs:
-    """Compiles one approved serving configuration into vLLM process inputs (see module doc)."""
+    """Compiles one approved serving configuration into vLLM process inputs (see module doc).
+    FTF-1006-P2: the approved version's RECORDED tool-call parser (`artifact.tool_call_parser`;
+    the request refuses every tool key) is compiled in only when the verified template derives
+    the same one."""
     config = _checked_config(request, declaration, artifact)
     model_path = _verified_directory(artifact, declaration)
     _check_model_directory(model_path)
     resolved_adapters = _check_adapters(config, artifact, adapters, declaration)
-    return _assemble(config, declaration, artifact, model_path, resolved_adapters)
+    parser = _confirmed_tool_call_parser(artifact.tool_call_parser, model_path)
+    return _assemble(config, declaration, artifact, model_path, resolved_adapters, parser)
 
 
 def plan_serving_inputs(
-    request: object, *, declaration: ServingDeclaration, artifact: VerifiedArtifactRef
+    request: object,
+    *,
+    declaration: ServingDeclaration,
+    artifact: VerifiedArtifactRef,
+    adapters: Sequence[ApprovedAdapterRef] = (),
 ) -> CompiledServingInputs:
     """FTF-1003-P4: for a controller that cannot read the artifact (it sits on a cluster volume):
     every check that needs no file, and the exact identity -- `serving_config_sha256` -- that the
     pod must reproduce with `compile_serving_inputs` after verifying the files itself. A pod
-    whose verified compile differs refuses to serve. No adapters (live adapter serving is
-    FTF-1004's)."""
+    whose verified compile differs refuses to serve. FTF-1004-P3: the approved adapters are
+    planned the same way (scope, base digest, digest and path shape; the files, and with them
+    each adapter's rank, are the pod's to verify)."""
     config = _checked_config(request, declaration, artifact)
-    if config.get("adapters"):
+    if config.get("adapters") and not adapters:
         raise _fail("adapter_not_approved", "adapters_not_planned_for_this_provider")
     if artifact.approved_root not in declaration.approved_roots:
         raise _fail("path_not_approved", "root_not_declared_for_serving")
     if not _DIGEST.fullmatch(artifact.registry_weights_digest):
         raise _fail("artifact_digest_mismatch", "registry_digest_malformed")
-    source = artifact.source_uri
+    model_path = _planned_directory(artifact)
+    planned = [ref for ref in adapters if _in_scope(ref, config)]
+    by_name = {ref.name: ref for ref in planned}
+    if len(planned) != len(adapters) or list(by_name) != list(config.get("adapters", [])):
+        # exactly the requested adapters, each approved for this scope, in the requested order
+        raise _fail("adapter_not_approved", "adapter_set_differs_from_approved")
+    if len({ref.model_version_id for ref in planned}) != len(planned) or len(
+        {str(Path(str(ref.source_uri))) for ref in planned}
+    ) != len(planned):
+        # one version, or one location, under two route names: one set of weights served twice
+        raise _fail("adapter_not_approved", "adapter_served_under_two_names")
+    resolved: list[tuple[str, Path, str]] = []
+    for ref in planned:
+        if ref.approved_root != artifact.approved_root:
+            raise _fail("path_not_approved", "adapter_outside_the_weights_mount")
+        if not _DIGEST.fullmatch(ref.base_weights_digest) or not hmac.compare_digest(
+            ref.base_weights_digest, artifact.registry_weights_digest
+        ):
+            raise _fail("adapter_not_approved", "adapter_not_approved_for_this_base")
+        if not _DIGEST.fullmatch(ref.registry_weights_digest):
+            raise _fail("artifact_digest_mismatch", "registry_digest_malformed")
+        resolved.append((ref.name, _planned_directory(ref), ref.registry_weights_digest))
+    # FTF-1006-P2: the recorded parser is planned as it stands; the pod confirms it against the
+    # verified template (`compile_serving_inputs`) or refuses
+    return _assemble(config, declaration, artifact, model_path, resolved, artifact.tool_call_parser)
+
+
+def _planned_directory(ref: VerifiedArtifactRef | ApprovedAdapterRef) -> Path:
+    """Where an artifact will lie under its mount, from its recorded location alone (no file is
+    read): a plain relative path of safe segments."""
+    source = ref.source_uri
     if not (
         type(source) is str
         and _SOURCE_URI.fullmatch(source)
         and not {"", ".", ".."} & set(source.split("/"))
     ):
         raise _fail("path_not_approved", "artifact_path_refused")
-    model_path = artifact.approved_root / source
-    if not _SAFE_PATH.fullmatch(str(model_path)):
+    directory = ref.approved_root / source
+    if not _SAFE_PATH.fullmatch(str(directory)):
         raise _fail("path_not_approved", "artifact_is_not_a_safe_directory")
-    return _assemble(config, declaration, artifact, model_path, ())
+    return directory
 
 
 def _checked_config(
@@ -748,7 +853,10 @@ def _assemble(
     artifact: VerifiedArtifactRef,
     model_path: Path,
     resolved_adapters: Sequence[tuple[str, Path, str]],
+    tool_call_parser: str | None = None,
 ) -> CompiledServingInputs:
+    if tool_call_parser is not None and tool_call_parser not in TOOL_CALL_PARSERS:
+        raise _fail("serving_value_invalid", "tool_call_parser_not_pinned")
     argv = [
         "--model", str(model_path),
         "--served-model-name", config["served_model_name"],
@@ -821,6 +929,11 @@ def _assemble(
         namespace["max_lora_rank"] = config["max_lora_rank"]
         namespace["max_loras"] = len(resolved_adapters)
         namespace["lora_modules"] = [[n, str(d)] for n, d, _ in resolved_adapters]
+    if tool_call_parser is not None:
+        # FTF-1006-P2 (Section 36: the parser is part of the immutable serving configuration)
+        argv += ["--enable-auto-tool-choice", "--tool-call-parser", tool_call_parser]
+        namespace["enable_auto_tool_choice"] = True
+        namespace["tool_call_parser"] = tool_call_parser
     engine = {
         key: namespace[key]
         for key in (
@@ -871,6 +984,7 @@ def _assemble(
         expected_engine=MappingProxyType(engine),
         serving_config_sha256=_sha256(_canonical(identity)),
         front_limits=MappingProxyType(front_limits),
+        tool_call_parser=tool_call_parser,
     )
 
 
@@ -909,11 +1023,14 @@ def validate_with_pinned_vllm(
         raise VllmServingConfigError(
             "vllm_engine_not_installed", "pinned_engine_environment_absent", state=STATE_BLOCKED
         )
-    payload = {
+    payload: dict[str, object] = {
         "argv": list(compiled.argv),
         "namespace_keys": sorted(compiled.expected_namespace),
         "engine_keys": sorted(compiled.expected_engine),
     }
+    if compiled.tool_call_parser is not None:
+        # FTF-1006-P2: also ask the release for its own tool-call parser registry
+        payload["tool_parsers"] = True
     with tempfile.TemporaryDirectory(prefix="vllm-probe-") as home:
         environment = {
             **compiled.environment,
@@ -952,6 +1069,14 @@ def validate_with_pinned_vllm(
         raise _fail("vllm_config_drifted", "parser_changed_an_emitted_value")
     if result.get("engine") != dict(compiled.expected_engine):
         raise _fail("vllm_config_drifted", "engine_arguments_changed_an_emitted_value")
+    listed = result.get("tool_parsers")
+    registered = (
+        tuple(listed) if type(listed) is list and all(type(name) is str for name in listed) else ()
+    )
+    if compiled.tool_call_parser is not None and compiled.tool_call_parser not in registered:
+        # FTF-1006-P2: the pinned release's own registry does not know the compiled parser (or
+        # did not report its registry): never launched with it
+        raise _fail("vllm_config_rejected", "tool_call_parser_not_registered_in_pinned_engine")
     return PinnedParserResult(
         record_sha256=qualified[1],
         vllm_version=result["vllm_version"],
@@ -959,6 +1084,7 @@ def validate_with_pinned_vllm(
         namespace=MappingProxyType(result["namespace"]),
         engine=MappingProxyType(result["engine"]),
         switches=MappingProxyType(result["switches"]),
+        tool_parsers=registered,
     )
 
 

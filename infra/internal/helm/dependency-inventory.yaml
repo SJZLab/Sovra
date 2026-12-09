@@ -64,19 +64,58 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (creates the sovra-training and sovra-evaluation buckets and exits)
     license: proprietary
+  - id: upload-bucket
+    kind: one_shot_job
+    owner: factory
+    provision: deployed
+    placement: not_applicable
+    workloads: [upload-bucket]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (writes the upload store's CORS rule, reads it back and exits)
+    license: proprietary
   - id: training-worker
     kind: factory_process
     owner: factory
     provision: deferred
-    deferred_to: FTF-R008-P2c
+    deferred_to: FTF-0801
     placement: isolated
     auth: {method: not_a_network_service}
     backup: none (a command-line job; state is in PostgreSQL and the object store)
     license: proprietary
     notes: >-
-      Its GPU reservation, quotas and the serving-protection proof are P2c. The chart's optional
-      training-worker-probe Job runs its CPU environment check under the boundary (BLOCKED
-      without an NVIDIA GPU).
+      FTF-R008-P2c-QW: shipped as the PodTemplate `training-worker` (class training, one GPU, the
+      GPU nodes' selector, the sovra-worker ServiceAccount, the sovra_app role shared with the API). UNWIRED: no
+      product code instantiates it yet; FTF-0801 (the Temporal worker and its job supervisor) will.
+      The chart's optional training-worker-probe Job runs its CPU environment check under the
+      boundary (BLOCKED without an NVIDIA GPU).
+  - id: evaluation-worker
+    kind: factory_process
+    owner: factory
+    provision: deferred
+    deferred_to: FTF-0801
+    placement: isolated
+    auth: {method: not_a_network_service}
+    backup: none (a command-line job; state is in PostgreSQL and the object store)
+    license: proprietary
+    notes: >-
+      FTF-R008-P2c-QW: shipped as the PodTemplate `evaluation-worker` (class evaluation, its own
+      database role, the Factory object-store identity and its SSE-C key). UNWIRED, as above.
+  - id: orphan-sweeper
+    kind: factory_process
+    owner: factory
+    provision: deployed
+    placement: isolated
+    workloads: [orphan-sweeper]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    ha_owner: placement
+    backup: none (an independent periodic process; its records are in PostgreSQL)
+    license: proprietary
+    notes: >-
+      FTF-0809-P3 in the chart: one replica on the GPU nodes' selector, the sovra_app role only (shared with the API).
+      With no host process view in a pod (no hostPID), its GPU-process check answers
+      host_process_view_unavailable (FTF-0809-F2 adds the Kubernetes form).
 
   # -- Provided by the organisation (D3) ------------------------------------------------------------
   - id: postgres
@@ -117,6 +156,23 @@ entries:
     notes: >-
       The Factory's identity only, S3 over HTTPS. Replication and failover are owed on the
       organisation's infrastructure.
+  - id: object-store-upload
+    kind: object_store
+    owner: factory
+    provision: provided
+    declared_by: [provided.objectStore.upload.host, provided.objectStore.upload.port, provided.objectStore.upload.network, provided.objectStore.upload.caSecret]
+    placement: isolated
+    ha_owner: organisation
+    auth: {method: s3_signature, principals: [upload-api], tls: true}
+    backup: organisation (replicated object store)
+    license: Apache-2.0
+    notes: >-
+      FTF-R008-P2c-U: the dataset upload store browsers PUT presigned parts to, the organisation's
+      own S3 service (never deployed by this chart, never the Factory's store): only the bucket
+      sovra-uploads, the API's identity read, list and write on it only, unsigned requests
+      refused, CORS answered by upload-bucket for settings.publicWebOrigin only. Declared on the
+      boundary's `data` surface; the API's egress to it is an ipBlock of its own network. The kind
+      proof stands it in with a SeaweedFS pod outside the release, labelled provided-stand-in.
   - id: identity-provider
     kind: identity_provider
     owner: platform

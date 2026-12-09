@@ -313,6 +313,24 @@ def section_g(module: Any = sw) -> list[bool]:
         "the alert code is a closed code of the sweeper and of the telemetry kind",
         "unattributed_gpu_process" in module.ALERT_CODES,
     )
+    # FTF-R008-P2c-QW: a placement with no host process view says so, distinct from "no GPU".
+    result, alerts = local(
+        (ORG,),
+        module,
+        gpu=raising(module.HostProcessViewUnavailable()),
+        devices=lambda org: frozenset(),
+    )
+    out = result.to_dict()
+    pin(
+        "G12",
+        f"no host process view: its own reason, not BLOCKED_EXTERNAL, nothing alerted ({out})",
+        out["gpu_processes"]
+        == {"check": "host_process_view_unavailable", "unattributed_devices": 0}
+        and out["status"] == "SWEPT"
+        and not result.gpu_blocked
+        and codes(alerts) == []
+        and module.HOST_PROCESS_VIEW_UNAVAILABLE != module.GPU_NOT_PRESENT,
+    )
     return flags
 
 
@@ -665,6 +683,38 @@ def section_w(module: Any = worker) -> list[bool]:
             f"--every {every}: {'accepted' if ok else 'a usage error'}",
             (rc != 2) if ok else (rc == 2 and "--every must be 10-3600" in err),
         )
+    # FTF-R008-P2c-QW: the placement's declaration of no host process view reaches the check, and
+    # only `unavailable` (or nothing) is accepted.
+    for view, want in (
+        ("unavailable", "host_process_view_unavailable"),
+        ("", "BLOCKED_EXTERNAL"),
+    ):
+        with Stores(module):
+            env = {"PATH": "", **({"SOVRA_SWEEP_GPU_PROCESS_VIEW": view} if view else {})}
+            rc, out, _err = run_sweep(
+                env, "--organization-id", ORG, "--passes", "1", "--every", "10", module=module
+            )
+        pin(
+            f"V1 {view or 'unset'}",
+            f"process view {view or 'unset'}: the GPU check answers {want} ({out[-300:]})",
+            rc != 2 and f'"check": "{want}"' in out,
+        )
+    with Stores(module):
+        rc, _out, err = run_sweep(
+            {"PATH": "", "SOVRA_SWEEP_GPU_PROCESS_VIEW": "host"},
+            "--organization-id",
+            ORG,
+            "--passes",
+            "1",
+            "--every",
+            "10",
+            module=module,
+        )
+    pin(
+        "V2",
+        "any other process-view value is a usage error",
+        rc == 2 and "SOVRA_SWEEP_GPU_PROCESS_VIEW must be unset or unavailable" in err,
+    )
     return flags
 
 
@@ -946,6 +996,11 @@ def section_m() -> None:
             'if not isinstance(data, dict) or not {"at", "status"} <= set(data):',
         ),
         (
+            "M21 no host process view read as an unreadable inventory",
+            "    except HostProcessViewUnavailable:\n        return HOST_PROCESS_VIEW_UNAVAILABLE, 0, False\n",
+            "",
+        ),
+        (
             "M10 a lease store fault attributes",
             '            await alert("lease_store_unavailable")\n            return "lease_store_unavailable", 0, True\n        if not isinstance(held',
             "            held = frozenset()\n        if not isinstance(held",
@@ -991,8 +1046,18 @@ def section_m() -> None:
         ),
         (
             "M17 the probe not wired",
-            "                gpu_devices=lambda: _gpu_compute_devices(probe_host),\n",
-            "",
+            "                    else lambda: _gpu_compute_devices(probe_host)\n",
+            "                    else None\n",
+        ),
+        (
+            "M22 the placement's process view ignored",
+            '                    if process_view == "unavailable"\n',
+            "                    if False\n",
+        ),
+        (
+            "M23 any process-view value accepted",
+            '        if process_view not in ("", "unavailable"):\n',
+            "        if False:\n",
         ),
         (
             "M19 every organization's devices read from the first organization's store",

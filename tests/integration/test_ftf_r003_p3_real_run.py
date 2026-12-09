@@ -35,9 +35,15 @@ owed on real hardware). On an NVIDIA host:
   uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py --profile gpu \
       --method lora --precision bf16 --base-model <local model directory>
 
-run `run_training_job(profile="gpu")` on the real host (the second on a real model family's
-local safetensors directory) and assert a completed, published receipt on cuda with a passing
-preflight. Without a SUPPORTED FTF-0705 profile each prints BLOCKED_EXTERNAL and exits 2.
+run the live commands on the real host -- `training-job prepare --device cuda` then `training-job
+run --device cuda` through `workers.training.__main__.main` (tests/tasks/ftf_r003_live.py), the
+second on a real model family's local safetensors directory -- under one lease on ONE GPU: the
+first GPU this host's real FTF-0705 probe qualified, with the probed profile narrowed to it exactly
+as `SqlHardwareProfiles.leased_profile` narrows the stored one. They assert a completed, published
+receipt on cuda on that GPU with a passing preflight: the command's printed receipt, and the
+`EngineRunReceipt` the supervisor handed the command (observed, unchanged: `engine_receipts`) for
+what the command does not print. Without a SUPPORTED FTF-0705 profile each prints BLOCKED_EXTERNAL
+and exits 2.
 
 Run: uv sync --all-packages --frozen --extra axolotl && uv run --no-sync python3 \
 tests/integration/test_ftf_r003_p3_real_run.py
@@ -45,7 +51,10 @@ tests/integration/test_ftf_r003_p3_real_run.py
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import dataclasses
+import hashlib
 import json
 import logging
 import math
@@ -53,13 +62,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 import ftf_r003_fixture as fix  # noqa: E402
-from workers.training import training_run as tr  # noqa: E402
+import ftf_r003_live as live  # noqa: E402
+from workers.training import training_job  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.nvidia_environment_validation import (  # noqa: E402
@@ -83,7 +94,7 @@ CID = "FTF-R003-P3"
 #   - dropout: `lora_dropout: 0` (the fixture), and the tiny Llama has no other dropout;
 #   - optimizer and schedule: Adam moments and step, and the scheduler's `last_epoch`, restored
 #     from `optimizer.pt` / `scheduler.pt` (content-checked);
-#   - arithmetic: CPU float32 (`cpu_proof` is fp32-only) with the thread count pinned to
+#   - arithmetic: CPU float32 (`--device cpu` is fp32-only) with the thread count pinned to
 #     CPU_THREADS for every child (`pinned_interpreter`), so every reduction runs in the same
 #     order. `torch.use_deterministic_algorithms` is not enabled (the trainer's
 #     `full_determinism` is off); on CPU the kernels this model uses are deterministic for a fixed
@@ -481,12 +492,20 @@ def resume_suite() -> None:
 
 def _republish(job: Path, step: int) -> None:
     """Re-records one checkpoint's hashes in the publication, as if it had been published so."""
+    from workers.training.adapters.axolotl_adapter.checkpoint_manifest import manifest_sha256
+
     document = json.loads((job / "publication.json").read_text())
     for entry in document["checkpoints"]:
         if entry["step"] == step:
             again = sv._publish(job / "output" / f"checkpoint-{step}", step)
             entry["files"] = [list(f) for f in again.files]
             entry["manifest_sha256"] = again.manifest_sha256
+            # FTF-0713-P1: a re-publication re-records the checkpoint in the hash manifest too
+            # (unsigned until FTF-0712), or the resume refuses it before its contents are read.
+            for listed in document["manifest"]["checkpoints"]:
+                if listed["step"] == step:
+                    listed["files"] = sorted(entry["files"])
+            document["manifest"]["manifest_sha256"] = manifest_sha256(document["manifest"])
     (job / "publication.json").write_text(json.dumps(document))
 
 
@@ -564,23 +583,65 @@ def _model_files(directory: Path) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()}
 
 
+@contextlib.contextmanager
+def engine_receipts() -> Iterator[list[sv.EngineRunReceipt]]:
+    """The `EngineRunReceipt`s the supervisor hands `training-job run` while this is open.
+    `training_job.supervise_axolotl_run` is called exactly as the command calls it and its result
+    is recorded and returned unchanged; nothing is replaced. The command prints only hashes and
+    counters of that receipt, so this is where the rest of what the supervisor carried is read."""
+    seen: list[sv.EngineRunReceipt] = []
+    inner = training_job.supervise_axolotl_run
+
+    def observed(*args: Any, **kwargs: Any) -> sv.EngineRunReceipt:
+        receipt = inner(*args, **kwargs)
+        seen.append(receipt)
+        return receipt
+
+    training_job.supervise_axolotl_run = observed
+    try:
+        yield seen
+    finally:
+        training_job.supervise_axolotl_run = inner
+
+
+def _reported_memory(job: Path) -> object:
+    """The `memory` the preflight child itself reported (the last JSON line of the kept
+    `run/preflight.log`), or None."""
+    try:
+        lines = (job / "run" / "preflight.log").read_text("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if line.startswith("{"):
+            try:
+                report = json.loads(line)
+            except ValueError:
+                return None
+            return report.get("memory") if type(report) is dict else None
+    return None
+
+
 def gpu_run(
     method: str,
     precision: str,
     base_model: Path | None,
     oversize: tuple[int, int] | None = None,
 ) -> int:
-    """`--profile gpu`: the GPU profile on THIS host -- the real FTF-0705 probe, then the pinned
-    Axolotl on CUDA with the preflight. Without a SUPPORTED NVIDIA profile: BLOCKED_EXTERNAL, exit
-    2, never a pass.
+    """`--profile gpu`: the live commands on THIS host's GPU -- the real FTF-0705 probe, then
+    `training-job prepare --device cuda` and `training-job run --device cuda` (the pinned Axolotl
+    on CUDA with the preflight) under one lease on the first GPU the probe qualified, the probed
+    profile narrowed to that GPU as the stored profile reader narrows it. Without a SUPPORTED
+    NVIDIA profile: BLOCKED_EXTERNAL, exit 2, never a pass.
 
-    FTF-0710-P1: the receipt must carry the preflight's CUDA peak, one per qualified GPU in their
-    order, each positive and within that GPU's qualified headroom. With `--oversize MICRO_BATCH
-    SEQUENCE_LEN` the same job is run with that batch and sequence length and must instead be
-    refused `preflight_memory_exceeded` (state failed) with no trainer started: no checkpoint and
-    no published adapter. The operator picks a size whose preflight peak lies above 90% of the card
-    but still fits it; a size that does not fit is a CUDA out-of-memory in the preflight, which is
-    `preflight_failed` and FAILS this run (pick a smaller size), never a pass."""
+    FTF-0710-P1: the supervisor's receipt (the one it hands `training-job run`) must carry the
+    preflight's CUDA peak for the leased GPU -- exactly the figure the real child reported -- one
+    positive figure within that GPU's qualified headroom.
+    With `--oversize MICRO_BATCH SEQUENCE_LEN` the same job is prepared and run with that batch and
+    sequence length and `training-job run` must instead be refused `preflight_memory_exceeded`
+    (FAILED) with no trainer started: no checkpoint and no published adapter. The operator picks a
+    size whose preflight peak lies above 90% of the card but still fits it; a size that does not
+    fit is a CUDA out-of-memory in the preflight, which is `preflight_failed` and FAILS this run
+    (pick a smaller size), never a pass."""
     if base_model is not None and not base_model.is_dir():
         print(f"--base-model {base_model} is not a directory")
         return 64
@@ -603,7 +664,17 @@ def gpu_run(
         )
         return 2
     files = None if base_model is None else _model_files(base_model)
-    gpus = tr._qualified_gpus(probed)
+    # The live path trains on the ONE leased GPU: the first the probe qualified, and the probed
+    # profile narrowed to it (`SqlHardwareProfiles.leased_profile` does the same to a stored one).
+    by_index = {device.index: device for device in probed.gpus}
+    if not probed.qualified_device_indices:
+        print(f"FAIL [{CID}] the SUPPORTED profile qualifies no GPU")
+        return 1
+    gpu = by_index[probed.qualified_device_indices[0]]
+    leased = dataclasses.replace(probed, gpus=(gpu,), qualified_device_indices=(gpu.index,))
+    qualified = sv.QualifiedGpu(
+        index=gpu.index, name=gpu.name, memory_total_bytes=gpu.memory_total_bytes
+    )
 
     def enlarge(doc: dict[str, Any]) -> None:
         assert oversize is not None
@@ -615,34 +686,29 @@ def gpu_run(
         method=method, dtype=precision, files=files, edit=None if oversize is None else enlarge
     )
 
-    def run() -> tr.TrainingRun:
-        # The fixture's storage stand-in again (see `compiled_job`); the GPU is what this proves.
-        return tr.run_training_job(
-            case.config,
-            case.artifact,
-            profile="gpu",
-            environment=requirements(case.root),
-            connection=fix.fx.CONNECTION,
-            workspace_root=case.root,
-            mount_datasets=fix.mount,
-            splits_of=lambda _m: case.splits(),
-            fetch=case.store.fetch,
+    def run() -> live.Trained:
+        # `training-job prepare` then `training-job run`, both `--device cuda`, under one lease on
+        # the leased GPU. The base artifact comes from the fixture's storage stand-in (see
+        # `compiled_job`); the GPU is what this proves.
+        return live.train(
+            case, device="cuda", profiles=live.Profiles(gpu=leased), device_uuid=gpu.uuid
         )
 
     if oversize is not None:
-        refused: sv.AxolotlRunError | None = None
+        refused: live.Refused | None = None
         try:
             run()
-        except sv.AxolotlRunError as error:
+        except live.Refused as error:
             refused = error
         started = [p for p in case.root.rglob("*") if p.name.startswith("checkpoint-")]
         published = [p for p in case.root.rglob("adapter_model.safetensors")]
         check(
             f"gpu {method}/{precision} at micro_batch_size={oversize[0]}, sequence_len="
-            f"{oversize[1]} is refused preflight_memory_exceeded before the trainer starts "
-            f"(got {None if refused is None else refused.code}, {len(started)} checkpoint(s), "
-            f"{len(published)} adapter(s))",
+            f"{oversize[1]} is refused preflight_memory_exceeded by `training-job run` before "
+            f"the trainer starts (got {None if refused is None else refused.result}, "
+            f"{len(started)} checkpoint(s), {len(published)} adapter(s))",
             refused is not None
+            and refused.stage == "run"
             and refused.code == "preflight_memory_exceeded"
             and refused.state == sv.STATE_FAILED
             and not started
@@ -653,29 +719,48 @@ def gpu_run(
             return 1
         print(f"{CID} real GPU {method}/{precision} oversize run: refused as required")
         return 0
-    result = run()
-    receipt = result.receipt
+    with engine_receipts() as seen:
+        trained = run()
+    printed = trained.receipt
+    job = trained.job_directory
+    check(f"`training-job run` ran the supervisor once ({len(seen)} receipt(s))", len(seen) == 1)
+    if len(seen) != 1:
+        print("\n".join(FAILURES))
+        return 1
+    receipt = seen[0]
     memory = receipt.preflight_memory
     check(
-        f"the preflight's CUDA peak reached the receipt for each of the {len(gpus)} qualified "
-        f"GPU(s), within its qualified headroom ({memory})",
+        f"the preflight's CUDA peak reached the receipt for the leased GPU {gpu.index}, as the "
+        f"child reported it and within its qualified headroom ({memory}, child "
+        f"{_reported_memory(job)}, headroom {sv.qualified_headroom_bytes(qualified)})",
         memory.device == "cuda"
-        and len(gpus) > 0
-        and len(memory.peak_bytes) == len(gpus)
-        and all(
-            0 < peak <= sv.qualified_headroom_bytes(gpu)
-            for peak, gpu in zip(memory.peak_bytes, gpus, strict=True)
-        ),
+        and len(memory.peak_bytes) == 1
+        and _reported_memory(job) == {"device": "cuda", "peak_bytes": list(memory.peak_bytes)}
+        and 0 < memory.peak_bytes[0] <= sv.qualified_headroom_bytes(qualified),
     )
+    publication = job / "publication.json"
     check(
-        f"gpu {method}/{precision} run completed on cuda after a passing preflight",
-        result.environment_status == "SUPPORTED"
+        f"gpu {method}/{precision} run completed on cuda on the leased GPU after a passing "
+        f"preflight ({trained.result})",
+        trained.result.get("status") == "COMPLETED"
         and receipt.status == "completed"
         and receipt.device == "cuda"
+        and receipt.gpu_indices == (gpu.index,)
         and math.isfinite(receipt.preflight_loss)
         and bool(receipt.adapter_gradient_norms)
         and receipt.max_logit_delta > 0
-        and receipt.publication_path.is_file(),
+        and receipt.publication_path == publication
+        and publication.is_file(),
+    )
+    check(
+        f"the printed receipt is that run's: cuda, the leased GPU, the publication by hash "
+        f"({printed})",
+        printed.get("status") == "completed"
+        and printed.get("device") == "cuda"
+        and printed.get("gpu_indices") == [gpu.index]
+        and printed.get("publication_sha256")
+        == receipt.publication_sha256
+        == hashlib.sha256(publication.read_bytes()).hexdigest(),
     )
     if FAILURES:
         print("\n".join(FAILURES))

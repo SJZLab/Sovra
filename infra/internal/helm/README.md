@@ -157,16 +157,16 @@ Temporal (FTF-R008-P2a2b) is the compact placement's pinned server image (1.24.2
 
 Its frontend (`temporal:7233`) requires mutual TLS with a client certificate from **Temporal's client CA**, which issued one certificate: the Factory API's, mounted only in the API pods (`/etc/sovra/temporal-client`). Temporal's own certificate comes from **Temporal's CA**, which issued nothing else; its own services and its system worker reach each other, and its internal frontend, under that CA and never through the authorizer. No other certificate is accepted at the frontend. Only the Factory API may reach it.
 
-**Authorization (FTF-R008-P2b, Control-plane ruling D2(a)).** The frontend authorizes every call with Temporal's built-in authorizer and its default JWT claim mapper. A call must carry `authorization: Bearer <token>`, a JWT signed by OpenBao's identity token issuer (Temporal fetches the keys from `https://openbao:8200/v1/identity/oidc/.well-known/keys`, verified against the placement CA) whose `permissions` claim names the namespace and role, such as `sovra:write`. A call with no token, an expired token, a token for another namespace, or a read token attempting a write is refused. Until the keys are first fetched (OpenBao initialised and unsealed, and the key below created) every call is refused; Temporal then caches them and refreshes them every minute (`TEMPORAL_JWT_KEY_REFRESH=1m`, set by the chart), so a later seal does not revoke a token already issued before it expires (live check L15 seals OpenBao and shows such a token still accepted).
+**Authorization (FTF-R008-P2b, Control-plane ruling D2(a)).** The frontend authorizes every call with Temporal's built-in authorizer and its default JWT claim mapper. A call must carry `authorization: Bearer <token>`, a JWT signed by OpenBao's identity token issuer (Temporal fetches the keys from `https://openbao:8200/v1/identity/oidc/.well-known/keys`, verified against the placement CA) whose `permissions` claim names the namespace and role, such as `sovra:write`. A call with no token, an expired token, a token for another namespace, or a read token attempting a write is refused. Until the keys are first fetched (OpenBao initialised and unsealed, and the key below created) every call is refused; Temporal then caches them and refreshes them every minute (`TEMPORAL_JWT_KEY_REFRESH=1m`, set by the chart), and a refresh against a sealed OpenBao empties them: within a minute of a seal every call is refused, tokens issued before it included, until a refresh after the unseal (see "Limits"; live check L15 shows both).
 
-What the default claim mapper checks: the signature (a key from OpenBao's issuer), the expiry, and the `permissions` claim (`<namespace>:<role>`). It does **not** check the issuer or the audience, and this Temporal version has no setting for either in its configuration template. So any token OpenBao's issuer signs with a `permissions` claim is honoured, whichever OpenBao role or client it was issued for: give each role a fixed claim and let only the intended identity read it (OpenBao policies on `identity/oidc/token/<role>`).
+What the default claim mapper checks: the signature (a key from OpenBao's issuer), the expiry, and the `permissions` claim (`<namespace>:<role>`). It does **not** check the issuer or the audience: Temporal 1.24.2's configuration template (`/etc/temporal/config/config_template.yaml` in the pinned image) has only `jwtKeyProvider`, `permissionsClaimName`, `authorizer` and `claimMapper` under `authorization`, so neither can be pinned here. So any token OpenBao's issuer signs with a `permissions` claim is honoured, whichever OpenBao role or client it was issued for: give each role a fixed claim and let only the intended identity read it (OpenBao policies on `identity/oidc/token/<role>`).
 
 **Which OpenBao roles can mint a token Temporal accepts:** every OIDC role in OpenBao's namespace whose template emits a `permissions` claim, on any key. Temporal fetches OpenBao's whole key set (`/v1/identity/oidc/.well-known/keys`), which publishes the keys of every key any role uses, not only the `temporal` key; live check L15 shows a role on a second key being accepted. The chart creates no OIDC key or role (checked on the rendered chart, R04). Creating or changing any of them (`identity/oidc/key/*`, `identity/oidc/role/*`, in that namespace) must stay with the operator's OpenBao policy, as must reading the admin role's token. A token signed by a key OpenBao does not publish is refused (L15).
 
 After OpenBao's first install (see "OpenBao"), the operator, with a token that may write `identity/`:
 
-1. `bao write identity/oidc/key/temporal allowed_client_ids='*' rotation_period=24h verification_ttl=24h`
-2. one role per caller and role, each with a short `ttl` and a fixed claim, for example `bao write identity/oidc/role/temporal-sovra-write key=temporal ttl=10m template='{"permissions": ["sovra:write"]}'`, and an admin role (`["temporal-system:admin"]`) readable only under an operator policy, never by a Factory process;
+1. `bao write identity/oidc/key/temporal allowed_client_ids='*' rotation_period=24h verification_ttl=24h` (a key used by Temporal's roles only);
+2. one role per caller and role on that key, each with a short `ttl` and a fixed claim, for example `bao write identity/oidc/role/temporal-sovra-write key=temporal ttl=10m template='{"permissions": ["sovra:write"]}'`, and an admin role (`["temporal-system:admin"]`) readable only under an operator policy, never by a Factory process; then dedicate the key to exactly those roles: `bao write identity/oidc/key/temporal allowed_client_ids=<their client_id values, comma-separated> rotation_period=24h verification_ttl=24h` (each `bao read -field=client_id identity/oidc/role/<role>`), so another role on that key mints nothing (live check L15)
 3. registers the namespace with an admin token: `temporal operator namespace create sovra --grpc-meta "authorization=Bearer <admin token>"` (plus the API's client certificate flags).
 
 A token is read from `identity/oidc/token/<role>` by an OpenBao identity (an entity), never by the root token.
@@ -183,9 +183,21 @@ With `tls.existingSecrets.temporal`, the chart cannot check your certificates: m
 
 Temporal is deployed and reachable only with the API's client certificate, but no Factory workflow runs on it yet: the Factory has no Temporal client in this release. The in-cluster workflow check is owed by FTF-0801, which adds the Temporal SDK and the first workflow.
 
+## Workload classes, workers and the sweeper
+
+FTF-R008-P2c-QW. Every pod of the release runs in one of four classes, each a PriorityClass (`<release>-serving` > `-control` > `-evaluation` > `-training`; training never preempts anything) with its own ResourceQuota (`classes.quotas`). Two more quotas admit no pod at all: one for a pod with no PriorityClass, one for a pod of any other class, so an unclassed pod is refused in the release namespace. Install the chart into a namespace labelled `pod-security.kubernetes.io/enforce=restricted`: every pod it creates meets the restricted Pod Security Standard.
+
+**Worker templates (UNWIRED).** The training and evaluation workers are command-line jobs, not daemons, so the chart ships each as a PodTemplate (`training-worker`, `evaluation-worker`): the exact pod a Job of that worker runs, in its class, as the `sovra-worker` ServiceAccount (no token, no RBAC), with the `sovra_app` database role (shared with the API, as in the compact placement; never another component's role or the API's own OIDC and session Secrets), the Factory object-store identity and (evaluation) its SSE-C key, and no other Secret. The training template holds one GPU and runs on `gpuNode.nodeSelector`. Nothing in the product instantiates them yet: FTF-0801 (the Temporal worker and its job supervisor) will. Each template's pod passes FTF-0805's own pod-security check unchanged; FTF-0805's storage-shape check does not apply, because a Factory worker holds a database role and a BYOC job never does. Give `images.factory.digest` (with the tag) so the templates name the image by digest.
+
+**The orphan sweeper** (FTF-0809-P3) runs as the `orphan-sweeper` Deployment on the GPU nodes' selector, as `sovra-worker` with the `sovra_app` database role only. Set `sweeper.organizations` (canonical organization UUIDs, comma-separated); with none, every pass is BLOCKED and the sweeper stays NotReady. A pod has no view of the host's processes (no `hostPID`), so its GPU-process check answers `host_process_view_unavailable` (not "no GPU"); the Kubernetes form of that check is FTF-0809-F2.
+
+**Serving keeps its place (FTF-R008-P2c-S).** The serving class preempts lower classes; training never preempts. A serving pod is put in the serving class by configuration: the BYOC serving controller (`python -m workers.deploy serving start`, FTF-1003) sets the pod's `priorityClassName` from `SOVRA_SERVING_BYOC_PRIORITY_CLASS` (for this chart `<release>-serving`), refuses a `system-` class, and creates nothing when the admitted pod (server dry run) or the created Job carries another class. Unset, the pod names none. The chart itself deploys no serving workload. Live check L20 shows on kind that, with the serving pod on the GPU node, a training pod from the chart's template that takes all the node's free CPU neither evicts nor preempts it, the serving front answers its declared client throughout, and a training pod beyond capacity stays Pending. Started on a node already full of training pods, serving preempts one: that pod carries the cluster's `DisruptionTarget` condition and its Job fails, never succeeds. **L20 runs the real serving front, pod entry and controller with the FTF-1003-P4 proof's TEST-ONLY stand-in engine** (not vLLM), and **its GPU is SIMULATED**: the test patches `nvidia.com/gpu` into the kind GPU node's status and labels the node `sovra.dev/simulated-gpu`. The chart never advertises or simulates a GPU (R14), and no product code fakes one. Contention on a real NVIDIA GPU is owed evidence (docs/certifications/gpu-owed.md).
+
+**A preempted or evicted training run has no typed product outcome yet.** Kubernetes ends its Job as failed, with no retry (backoffLimit 0). The worker templates are UNWIRED, so the typed outcome (failed with code preempted or evicted, never success, never silently retried) is owed by FTF-0801, the slice that instantiates them.
+
 ## Limits
 
-- **Temporal and a sealed OpenBao.** If OpenBao is sealed (or its OIDC key not yet created) when Temporal starts, Temporal cannot fetch the issuer's keys and refuses every client call until it can. Once fetched, the keys stay in use while OpenBao is sealed: a seal does not revoke a token already issued, which stays valid until it expires (proven live, L15). Keep token lifetimes short.
+- **Temporal and a sealed OpenBao.** If OpenBao is sealed (or its OIDC key not yet created) when Temporal starts, Temporal cannot fetch the issuer's keys and refuses every client call until it can. Temporal refetches the keys every minute, and the pinned release (1.24.2) does not check the answer's HTTP status: a sealed OpenBao's 503 error body reads as an empty key set and replaces the keys it held. So within one minute of a seal Temporal refuses every client call, tokens issued before the seal included, and it accepts them again within one minute of the unseal (proven live, L15). A seal is therefore an outage of every Temporal client call, never a silent acceptance (fail closed); treat sealing OpenBao as stopping Temporal's clients. An unreachable OpenBao is different: the fetch fails with an error and Temporal keeps the keys it holds; and the fetch has no timeout, so a connection that hangs stalls every later refresh until it ends. Keep token lifetimes short.
 - **Whoever can read Secrets in the release namespace is OpenSearch admin.** That was already true before FTF-R008-P2b, through the admin password Secret (`secrets.opensearch`) and the node's own key. The chart's OpenSearch admin certificate (`CN=sovra-opensearch-admin`, from OpenSearch's own CA) is one more such key: it is in its own Secret, mounted only in the OpenSearch pod's `security-admin` container, and like every chart-generated key it is also in Helm's release record (see the next point). OpenSearch cannot bind an admin certificate to a source: anyone holding that key who can reach port 9200 is admin. Only the Argilla pods and the OpenSearch pod itself reach 9200 (NetworkPolicy). Issue it from your own PKI (`tls.existingSecrets.opensearch`) to keep it out of Helm.
 - **Generated private keys are stored by Helm.** With the chart's own CA, every certificate's private key is part of the rendered manifests (the `kubernetes.io/tls` Secrets), so it is also in Helm's release record (a Secret in the release namespace) and in the output of `helm template` or `helm get manifest`. Anyone who can read those can read the keys. To keep private keys out of Helm entirely, issue them with your own PKI and set `tls.existingSecrets`.
 
@@ -207,7 +219,35 @@ Temporal is deployed and reachable only with the API's client certificate, but n
 
 The web image carries its `Content-Security-Policy` from its build (see `infra/internal/README.md`,
 "The web UI's Content-Security-Policy"). Build it with `--build-arg NEXT_PUBLIC_API_BASE_URL=` set to
-`settings.publicApiUrl` and, when dataset upload is configured, `--build-arg NEXT_PUBLIC_UPLOAD_ORIGIN=`
-set to exactly the origin of the API's `SOVRA_UPLOAD_S3_ENDPOINT` (one bare origin, no wildcard). The
-chart has no default for it: without it the browser refuses a direct upload to the object store and
-reports a `connect-src` violation.
+`settings.publicApiUrl` and `--build-arg NEXT_PUBLIC_UPLOAD_ORIGIN=https://<host>:<port>` with the
+`host` and `port` of `provided.objectStore.upload` (the API's `SOVRA_UPLOAD_S3_ENDPOINT`; one bare
+origin, a default port left out, no wildcard). The chart cannot set a build argument: without it the
+browser refuses a direct upload to the store and reports a `connect-src` violation.
+
+## The dataset upload store (FTF-R008-P2c-U)
+
+Browsers PUT dataset parts straight to object storage with presigned URLs; the API never proxies
+object bytes. The upload store is `provided.objectStore.upload`, the organisation's own S3 service,
+declared like the other provided stores and **never deployed by this chart** (and never the
+Factory's own store):
+
+- `host` and `port`: the one name browsers and the API both use over HTTPS (a presigned URL signs
+  its host). `network`: the CIDR that name resolves in (the boundary's `data` endpoint and the API's
+  egress ipBlock; it may not overlap the cluster's networks). `caSecret`: a Secret (key `ca.crt`)
+  with the CA that signed its certificate; empty uses `provided.caSecret`.
+- The operator creates the bucket `sovra-uploads` and one identity for the API that may read, list
+  and write that bucket only (no Admin, no other bucket), and puts its keys in the Secret
+  `secrets.objectStoreUpload` (`api_access_key`, `api_secret_key`). Unsigned requests must be
+  refused for every verb. A read-only identity on the same bucket is declared for the training
+  mount (FTF-R003-P5b) when it is wired.
+- The Job `upload-bucket` writes the bucket's CORS rule (PUT from `settings.publicWebOrigin` only,
+  no wildcard) with the API's identity on every install and upgrade, and reads it back.
+- The API refuses to start with an upload endpoint the boundary does not declare
+  (`upload_endpoint_not_permitted_by_private_boundary`) and refuses to sign a part URL for an
+  undeclared host. A part URL lives at most 300 seconds and binds one key, PUT and one part.
+- The kind proof stands the store in with one SeaweedFS pod outside the release, labelled
+  `provided-stand-in` and created by the proof, never by the chart.
+
+**Abandoned uploads.** The upload sweeper is not deployed yet: an upload abandoned without finalize
+keeps its parts until the API aborts it on expiry or a lifecycle rule on the organisation's store
+does. Its size is bounded only by that store's quota on the bucket; set one.

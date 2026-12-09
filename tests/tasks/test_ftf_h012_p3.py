@@ -25,11 +25,13 @@ Run: python3 tests/tasks/test_ftf_h012_p3.py
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.util
 import ipaddress
 import json
 import sys
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -66,6 +68,29 @@ CONFIG: dict[str, Any] = {
     "fields": ["id", "messages", "label"],
 }
 CREDENTIAL = json.dumps({"value": "Bearer tok-SECRET-55"})
+# FTF-H012-P4: a trace grant declares its time scope and a schema covering what it exports; every
+# record below carries an in-range `at`. Not exported, so the extracts this proof checks are
+# unchanged.
+TRACE_RANGE = {"start": "2026-11-01T00:00:00Z", "end": "2026-12-01T00:00:00Z"}
+
+
+def traced(config: Any, source_type: str = "agent_traces") -> Any:
+    if source_type not in rest.TRACE_SOURCE_TYPES or not isinstance(config, dict):
+        return config
+    listed = config.get("fields")
+    schema: dict[str, Any] = {
+        f: sorted(rest.TRACE_TYPES) for f in (listed if isinstance(listed, list) else [])
+    }
+    schema["at"] = "string"
+    return {
+        **config,
+        "time_field": "at",
+        "time_range": TRACE_RANGE,
+        "time_params": {"start": "since", "end": "until"},
+        "trace_schema": schema,
+    }
+
+
 NETS = (ipaddress.ip_network("10.0.0.0/8"),)
 
 
@@ -79,7 +104,9 @@ def code_of(fn: Any) -> str | None:
 
 
 def grant(source_type: str = "agent_traces", **changes: Any) -> rest.RestSourceGrant:
-    return rest.parse_rest_source_grant({**CONFIG, **changes}, CREDENTIAL, source_type=source_type)
+    return rest.parse_rest_source_grant(
+        traced({**CONFIG, **changes}, source_type), CREDENTIAL, source_type=source_type
+    )
 
 
 def record(i: int) -> dict[str, Any]:
@@ -90,6 +117,7 @@ def record(i: int) -> dict[str, Any]:
             {"role": "assistant", "content": "جواب " + "y" * (i % 9)},
         ],
         "label": "good" if i % 2 else None,
+        "at": f"2026-11-{1 + i % 28:02d}T00:00:00Z",
         "internal_score": 0.5,
         "customer_email": f"c{i}@example.com",
     }
@@ -286,7 +314,7 @@ def part_g() -> None:
             f"{label}: source_config_invalid",
             code_of(
                 lambda config=config: rest.parse_rest_source_grant(
-                    config, CREDENTIAL, source_type="agent_traces"
+                    traced(config), CREDENTIAL, source_type="agent_traces"
                 )
             )
             == "source_config_invalid",
@@ -339,7 +367,7 @@ def part_g() -> None:
                 lambda source_type=source_type,
                 changes=changes,
                 credential=credential: rest.parse_rest_source_grant(
-                    {**CONFIG, **changes}, credential, source_type=source_type
+                    traced({**CONFIG, **changes}, source_type), credential, source_type=source_type
                 )
             )
             is None,
@@ -350,7 +378,7 @@ def part_g() -> None:
             f"a grant for connection type {source_type!r} is refused",
             code_of(
                 lambda source_type=source_type: rest.parse_rest_source_grant(
-                    CONFIG, CREDENTIAL, source_type=source_type
+                    traced(CONFIG, source_type), CREDENTIAL, source_type=source_type
                 )
             )
             == "source_config_invalid",
@@ -375,7 +403,8 @@ def part_g() -> None:
 
 
 def part_u() -> None:
-    g = grant(params={"from": "2026-11-01", "q": "a&b=c d/é"})
+    # FTF-H012-P4: an `api` grant, whose URL carries no trace time scope (pinned in part P4).
+    g = grant("api", params={"from": "2026-11-01", "q": "a&b=c d/é"})
     first = rest._url(g, None)
     check(
         "U-FIRST",
@@ -387,7 +416,7 @@ def part_u() -> None:
         "a source cursor is encoded, never spliced",
         rest._url(g, "x&admin=1#") == first + "&after=x%26admin%3D1%23",
     )
-    bare = grant(params={}, page_size_param=None)
+    bare = grant("api", params={}, page_size_param=None)
     check(
         "U-BARE",
         "no params and no page size: the endpoint alone",
@@ -443,31 +472,40 @@ def part_s() -> None:
         check("S-STATUS", f"HTTP {status} is {want} (got {got})", got == want)
     sleeps: list[float] = []
     api = FakeAPI()
+    # FTF-H012-P4 (control-plane ruling (4)): a Retry-After the step can wait on its own clock
+    # (at most 5 s) is waited; a longer one ends the step `source_rate_limited` with its seconds
+    # (the next step's `not_before`), never a capped wait. Pinned further in FTF-H012-P4.
     api.statuses = [(429, {"Retry-After": "3"}), (429, {"Retry-After": "120"})]
     with h1.wire(api) as streams:
-        snap = rest.snapshot_rest_source(grant(), transport(), sleep=sleeps.append)
+        got = code_of(lambda: rest.snapshot_rest_source(grant(), transport(), sleep=sleeps.append))
     check(
         "S-429",
-        f"429 is retried after Retry-After, capped at 5 s ({sleeps})",
-        sleeps == [3.0, 5.0] and snap.version == "snap-1" and len(api.requests) == 3,
+        f"429 is retried after a Retry-After the step can wait; a longer one is a transient "
+        f"source_rate_limited ({got}, {sleeps})",
+        got == "source_rate_limited~" and sleeps == [3.0] and len(api.requests) == 2,
     )
     check(
         "S-429",
         "every answered stream is closed, retried ones included",
         all(s.closed for s in streams),
     )
+    now = h1.NOW
     for value, want in {
         None: 1.0,
-        "abc": 1.0,
-        "nan": 1.0,
-        "-4": 0.0,
         "0": 0.0,
-        "4.5": 4.5,
         "5": 5.0,
-        "5.01": 5.0,
+        "900": 900.0,
+        "abc": "source_retry_after_invalid",
+        "nan": "source_retry_after_invalid",
+        "-4": "source_retry_after_invalid",
+        "4.5": "source_retry_after_invalid",
+        "901": "source_retry_after_excessive",
     }.items():
+        got_wait: object = code_of(lambda value=value: rest._retry_after(value, now))
+        if got_wait is None:
+            got_wait = rest._retry_after(value, now)
         check(
-            "S-RETRY-AFTER", f"Retry-After {value!r} waits {want}", rest._retry_after(value) == want
+            "S-RETRY-AFTER", f"Retry-After {value!r} is {want} (got {got_wait})", got_wait == want
         )
     api = FakeAPI()
     api.statuses = [(429, {})] * 3
@@ -481,8 +519,8 @@ def part_s() -> None:
     )
     check(
         "S-429",
-        "two retries, three requests at most",
-        rest.RATE_LIMIT_RETRIES == 2 and rest.MAX_RETRY_SECONDS == 5.0,
+        "two retries, three requests at most; a step waits at most 5 s at a time",
+        rest.RATE_LIMIT_RETRIES == 2 and h1.si.MAX_STEP_WAIT_S == 5.0,
     )
     import ssl as _ssl
 
@@ -696,7 +734,8 @@ def part_e() -> None:
     check(
         "E-PAGES",
         "one chunk per page, positioned at the cursor that fetches it",
-        [c.position for c in chunks] == [None, "50", "100"]
+        # FTF-H012-P4: a position is the cursor plus the export's de-duplication state.
+        [c.position.cursor for c in chunks] == [None, "50", "100"]
         and b"".join(c.data for c in chunks) == expected_lines(api.records),
     )
     check(
@@ -711,7 +750,12 @@ def part_e() -> None:
         whole = b"".join(
             c.data
             for c in rest.rest_extract_chunks(
-                whole_api, snap, transport(), None, sleep=lambda s: None
+                # FTF-H012-P4: an api export's pin has no trace scope.
+                whole_api,
+                dataclasses.replace(snap, trace=None),
+                transport(),
+                None,
+                sleep=lambda s: None,
             )
         )
     check(
@@ -890,7 +934,7 @@ def part_e() -> None:
     check(
         "E-EMPTY",
         "an empty page in the middle yields no chunk and the export continues",
-        [c.position for c in gchunks] == [None, "5", "5b"],
+        [c.position.cursor for c in gchunks] == [None, "5", "5b"],
     )
     for label, position in {"an int": 5, "a list": ["5"], "a bool": True}.items():
         check(
@@ -908,7 +952,8 @@ def part_e() -> None:
         "E-DOC",
         "the stored pin reloads with its digest",
         rest.rest_snapshot_from_json(doc, snap.manifest_sha256, "t")
-        == rest.RestSnapshot("snap-1", 50, "t"),
+        # FTF-H012-P4: the pin also carries the declared record key (none) and trace scope.
+        == rest.RestSnapshot("snap-1", 50, "t", record_key=None, trace=snap.trace),
     )
     for label, value in {
         "another content type": {**doc, "content_type": "text/csv"},
@@ -969,7 +1014,9 @@ def part_v() -> None:
             config: dict[str, Any] | None = None,
             credential: str = CREDENTIAL,
         ) -> Any:
-            cid = w.connect(source_type, config=config or {**CONFIG, "page_size": 1000})
+            cid = w.connect(
+                source_type, config=traced(config or {**CONFIG, "page_size": 1000}, source_type)
+            )
             w.secrets[w.connections[cid].credential_secret_ref] = credential
             return cid
 
@@ -994,6 +1041,9 @@ def part_v() -> None:
                 "version": "snap-1",
                 "first_page_records": 1000,
                 "content_type": "application/jsonl",
+                # FTF-H012-P4: no record key declared, and the trace's pinned time scope.
+                "record_key": None,
+                "trace": {"time_field": "at", **TRACE_RANGE},
             }
             and row.watermark_json["position"] is None,
         )
@@ -1056,6 +1106,8 @@ def part_v() -> None:
             (limited["status"], limited["last_error"]) == ("blocked", "source_rate_limited")
             and sleeps[-2:] == [2.0, 2.0],
         )
+        # FTF-H012-P4: no step calls the source before its Retry-After (`not_before`).
+        w.clock[0] += timedelta(seconds=3)
         last = w.run_to_end(cid, view["id"], runtime=runtime)[-1]
         check(
             "V-RESUME",

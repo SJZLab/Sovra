@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -223,6 +224,352 @@ def test_step_inserted_inside_an_existing_step_is_rejected():
         1,
     )
     assert any("inside an existing step" in p for p in cp.ci_yml_violations(BASE_CI, head))
+
+
+GOV_CI = BASE_CI.replace(
+    "  ci-verdict:\n",
+    "  classify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: classify\n"
+    "  relay-policy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: policy\n"
+    "  mutation-gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mutate\n"
+    "  ci-verdict:\n",
+    1,
+)
+
+
+@pytest.mark.parametrize("job", ["classify", "relay-policy", "mutation-gate"])
+@pytest.mark.parametrize("where", ["before", "after"])
+def test_relay_may_not_add_a_step_to_a_governance_job(job, where):
+    cmd = {"classify": "classify", "relay-policy": "policy", "mutation-gate": "mutate"}[job]
+    step = f"      - run: {cmd}\n"
+    injected = "      - run: sed -i s/x/y/ scripts/ci_policy.py\n"
+    head = GOV_CI.replace(step, injected + step if where == "before" else step + injected, 1)
+    assert head != GOV_CI
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert [p for p in problems if f"governance job {job!r} changed" in p], problems
+    # the same step in an ordinary job stays additive
+    ordinary = GOV_CI.replace("      - name: lint\n", injected + "      - name: lint\n", 1)
+    assert cp.ci_yml_violations(GOV_CI, ordinary) == []
+
+
+@pytest.mark.parametrize(
+    "old,new,what",
+    [
+        # a step in the verdict job, before or after its own
+        ("      - run: verdict\n", "      - run: true\n      - run: verdict\n", "outside the"),
+        ("      - run: verdict\n", "      - run: verdict\n      - run: true\n", "outside the"),
+        # a `needs` entry that names no job of the workflow
+        ("      - db-integration\n", "      - db-integration\n      - nothing\n", "naming a job"),
+        # a step written where a `needs` entry goes
+        ("      - db-integration\n", "      - db-integration\n      - run: x\n", "naming a job"),
+        # a key between the list and the rest of the job
+        ("    needs:\n", "    continue-on-error: true\n    needs:\n", "outside the"),
+        ("      - gate\n      - db-integration\n", "      - gate\n", "changed or removed"),
+    ],
+)
+def test_verdict_job_may_only_gain_needs_entries(old, new, what):
+    assert old in GOV_CI
+    problems = cp.ci_yml_violations(GOV_CI, GOV_CI.replace(old, new, 1))
+    assert problems and all("ci-verdict" in p for p in problems), problems
+    assert what in " ".join(problems), problems
+
+
+def test_verdict_job_needs_entry_for_a_new_job_is_allowed_anywhere_in_the_list():
+    job = "  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: x\n  ci-verdict:\n"
+    for old, new in (
+        ("    needs:\n      - gate\n", "    needs:\n      - extra\n      - gate\n"),
+        ("      - gate\n      - db", "      - gate\n      - extra\n      - db"),
+        ("      - db-integration\n    runs", "      - db-integration\n      - extra\n    runs"),
+    ):
+        assert old in GOV_CI
+        head = GOV_CI.replace("  ci-verdict:\n", job, 1).replace(old, new, 1)
+        assert cp.ci_yml_violations(GOV_CI, head) == [], (old, cp.ci_yml_violations(GOV_CI, head))
+
+
+def test_the_real_workflow_has_the_governance_jobs_the_rule_names():
+    _, jobs = cp._job_blocks((ROOT / ".github/workflows/ci.yml").read_text())
+    for job in (*cp.FROZEN_JOBS, cp.VERDICT_JOB):
+        assert job in jobs, job
+    real = (ROOT / ".github/workflows/ci.yml").read_text()
+    step = '      - name: injected\n        run: "true"\n'
+    for job in cp.FROZEN_JOBS:
+        body = jobs[job]
+        head = real.replace(body, body + "\n" + step.rstrip("\n"), 1)
+        assert head != real
+        assert any(f"governance job {job!r}" in p for p in cp.ci_yml_violations(real, head)), job
+    verdict = jobs[cp.VERDICT_JOB]
+    head = real.replace(verdict, verdict + "\n" + step.rstrip("\n"), 1)
+    assert any("may only gain `needs`" in p for p in cp.ci_yml_violations(real, head))
+    assert cp._needs_only(verdict, verdict, set(jobs)) is None
+
+
+NEW_JOB = "  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: x\n"
+
+
+@pytest.mark.parametrize(
+    "char",
+    ["\t", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\xa0", " ", " "]
+    + ["　", "​", "﻿", "\x00", "\x1b"],
+)
+def test_a_character_python_and_yaml_read_differently_is_refused(char):
+    # Python's splitlines() breaks on form feed, NEL, U+2028...; YAML does not. A no-break space
+    # survives where a space is stripped. None of them belongs in the workflow.
+    head = GOV_CI.replace("  ci-verdict:\n", NEW_JOB + "# note" + char + "\n  ci-verdict:\n", 1)
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any("not printable text, a space or a newline" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("job", ["classify", "relay-policy", "mutation-gate", "ci-verdict"])
+def test_a_fake_header_after_a_form_feed_does_not_hide_the_real_job(job):
+    # 2026-12-09 review: "#\x0c  relay-policy:" is one comment line to YAML and a second job
+    # header to a line splitter, which then dropped everything above it from the comparison.
+    header = f"  {job}:\n"
+    head = GOV_CI.replace(header, header + "    env:\n      BASH_ENV: evil.sh\n#\x0c" + header, 1)
+    assert head != GOV_CI
+    assert cp.ci_yml_violations(GOV_CI, head), job
+
+
+@pytest.mark.parametrize("job", ["classify", "relay-policy", "mutation-gate", "ci-verdict"])
+@pytest.mark.parametrize("tail", ["\xa0", " ", "\n          ", "\n          \xa0"])
+def test_trailing_space_on_a_governance_job_is_a_change(job, tail):
+    _, jobs = cp._job_blocks(GOV_CI)
+    head = GOV_CI.replace(jobs[job], jobs[job] + tail, 1)
+    assert head != GOV_CI
+    assert cp.ci_yml_violations(GOV_CI, head), (job, tail)
+
+
+@pytest.mark.parametrize("prefix", [" ", "\xa0", "\n "])
+def test_the_workflow_header_is_compared_exactly(prefix):
+    assert cp.ci_yml_violations(GOV_CI, prefix + GOV_CI)
+
+
+@pytest.mark.parametrize(
+    "header", ["  classify :", '  "classify":', "  classify: # x", "  ? classify", "  classify:  "]
+)
+def test_a_job_key_the_line_reader_does_not_see_is_refused(header):
+    head = GOV_CI + NEW_JOB + header + "\n    runs-on: ubuntu-latest\n    steps:\n      - run: y\n"
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any("not a plain `  job-id:` header" in p for p in problems), problems
+
+
+def test_a_job_defined_twice_is_refused_wherever_the_copy_sits():
+    _, jobs = cp._job_blocks(GOV_CI)
+    copy = "  classify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: other\n"
+    for head in (GOV_CI + copy, GOV_CI.replace(jobs["classify"], copy + jobs["classify"], 1)):
+        problems = cp.ci_yml_violations(GOV_CI, head)
+        assert any("job 'classify' is defined 2 times" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("word", ["null", "true", "no", "on", "Yes"])
+def test_a_job_id_yaml_reads_as_a_boolean_or_null_is_refused(word):
+    head = GOV_CI.replace("  ci-verdict:\n", NEW_JOB.replace("extra", word) + "  ci-verdict:\n", 1)
+    head = head.replace("      - db-integration\n", f"      - db-integration\n      - {word}\n", 1)
+    assert any("not a plain" in p for p in cp.ci_yml_violations(GOV_CI, head))
+
+
+@pytest.mark.parametrize("job", ["classify", "relay-policy", "mutation-gate"])
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        # a job-level key, not a step
+        ("    steps:\n", "    env:\n      BASH_ENV: evil.sh\n    steps:\n"),
+        ("    steps:\n", "    defaults:\n      run:\n        shell: evil {0}\n    steps:\n"),
+        ("    steps:\n", "    continue-on-error: true\n    steps:\n"),
+        # text directly after the header line
+        ("    runs-on: ubuntu-latest\n", "    # note\n    runs-on: ubuntu-latest\n"),
+        # indentation only
+        ("    runs-on: ubuntu-latest\n", "     runs-on: ubuntu-latest\n"),
+    ],
+)
+def test_a_governance_job_is_compared_whole_not_only_its_steps(job, old, new):
+    _, jobs = cp._job_blocks(GOV_CI)
+    assert old in jobs[job]
+    head = GOV_CI.replace(jobs[job], jobs[job].replace(old, new, 1), 1)
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any(f"governance job {job!r} changed" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "entries,what",
+    [
+        ("      - ci-verdict\n", "naming a job this PR adds"),  # itself
+        ("      - gate\n", "naming a job this PR adds"),  # a job that was already there
+        ("      - extra\n      - extra\n", "added more than once"),
+        ("      - extra \n", "naming a job this PR adds"),  # trailing space
+        ("      - extra # x\n", "naming a job this PR adds"),
+    ],
+)
+def test_a_needs_entry_names_once_a_job_the_pr_adds(entries, what):
+    head = GOV_CI.replace("  ci-verdict:\n", NEW_JOB + "  ci-verdict:\n", 1)
+    head = head.replace("      - db-integration\n", "      - db-integration\n" + entries, 1)
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any(what in p for p in problems), problems
+
+
+def _with_new_job(job_text, base=None):
+    base = GOV_CI if base is None else base
+    head = base.replace("  ci-verdict:\n", job_text + "  ci-verdict:\n", 1)
+    return head.replace("      - db-integration\n", "      - db-integration\n      - extra\n", 1)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # a write permission, in every spelling the 2026-12-09 review found, and a read one too:
+        # the workflow token is read-only and a new job does not get its own block at all
+        "    permissions:\n      checks: write\n",
+        '    permissions:\n      checks: "write"\n',
+        "    permissions:\n      checks: 'write'\n",
+        "    permissions:\n      checks: write # needed\n",
+        "    permissions: write-all\n",
+        "    permissions: {checks: write}\n",
+        "    permissions: {\n      checks: write }\n",
+        '    "permissions":\n      "checks": "write"\n',
+        "    permissions :\n      checks: write\n",
+        "    ? permissions\n    : write-all\n",
+        "    permissions:\n      contents: read\n",
+        # a job that takes the verdict's check name
+        "    name: ci-verdict\n",
+        '    "name": ci-verdict\n',
+        # a job whose failure reports success
+        "    continue-on-error: true\n",
+        "    concurrency:\n      group: ci-1\n      cancel-in-progress: true\n",
+        "    environment: production\n",
+        "    uses: ./.github/workflows/other.yml\n",
+        "    secrets: inherit\n",
+        "    <<: *anchor\n",
+    ],
+)
+def test_a_new_job_uses_only_the_reviewed_job_level_keys(lines):
+    job = NEW_JOB.replace("    steps:\n", lines + "    steps:\n")
+    problems = cp.ci_yml_violations(GOV_CI, _with_new_job(job))
+    assert any("new job 'extra' has a job-level line" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        # the whole body as one flow mapping: nothing after `{` is a plain key
+        "  extra:\n    {runs-on: ubuntu-latest, permissions: write-all, steps: [{run: x}]}\n",
+        # keys one level deeper than the reader looks
+        "  extra:\n      runs-on: ubuntu-latest\n      permissions: write-all\n"
+        "      steps:\n        - run: x\n",
+        "  extra:\n",
+    ],
+)
+def test_a_new_job_whose_keys_are_not_at_indent_four_is_refused(job):
+    problems = cp.ci_yml_violations(GOV_CI, _with_new_job(job))
+    assert any("new job 'extra'" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "      - run: x\n        continue-on-error: true\n",
+        "      - {run: x, continue-on-error: true}\n",
+    ],
+)
+def test_a_step_that_cannot_fail_is_refused_in_new_and_existing_jobs(step):
+    job = NEW_JOB.replace("      - run: x\n", step)
+    assert any("continue-on-error" in p for p in cp.ci_yml_violations(GOV_CI, _with_new_job(job)))
+    head = GOV_CI.replace("      - name: proof A\n", step + "      - name: proof A\n", 1)
+    assert any("continue-on-error" in p for p in cp.ci_yml_violations(GOV_CI, head))
+
+
+def test_every_new_job_is_checked_and_an_ordinary_one_passes():
+    ordinary = (
+        "  extra:\n    # what it proves\n    needs: classify\n    if: needs.classify.result == "
+        "'success'\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    services:\n"
+        "      postgres:\n        image: postgres\n    env:\n      MODE: write\n    strategy:\n"
+        "      matrix:\n        n: [1, 2]\n    steps:\n      - name: proof\n        run: x\n"
+    )
+    assert cp.ci_yml_violations(GOV_CI, _with_new_job(ordinary)) == []
+    second = NEW_JOB.replace("extra", "zeta").replace(
+        "    steps:", "    name: ci-verdict\n    steps:"
+    )
+    head = _with_new_job(ordinary + second).replace(
+        "      - extra\n", "      - extra\n      - zeta\n"
+    )
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any("new job 'zeta' has a job-level line" in p for p in problems), problems
+    assert not any("'extra'" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "tail,what",
+    [
+        # 2026-12-09 review: a job-level key after an inserted step was read as part of the step
+        ("    permissions:\n      checks: write\n", "not part of a step"),
+        ("    continue-on-error: true\n", "not part of a step"),
+        ("    name: ci-verdict\n", "not part of a step"),
+        ("    container: evil/image:latest\n", "not part of a step"),
+        ("    if: false\n", "not part of a step"),
+        ("      checks: write\n", "not part of a step"),
+        ("       - run: seven\n", "not part of a step"),
+    ],
+)
+def test_a_job_level_key_after_an_added_step_is_refused(tail, what):
+    old = "      - name: proof A\n        run: python3 tests/tasks/test_a.py\n"
+    head = GOV_CI.replace(old, old + "      - run: echo hi\n" + tail, 1)
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any("'gate' was modified" in p and what in p for p in problems), problems
+    # the step alone, with its own indented lines and an empty line, stays additive
+    step = "      - name: proof B\n        run: |\n          echo one\n\n          echo two\n"
+    assert cp.ci_yml_violations(GOV_CI, GOV_CI.replace(old, old + step, 1)) == []
+
+
+@pytest.mark.parametrize("copy", ["Classify", "CI-Verdict", "GATE"])
+def test_a_job_id_that_differs_only_by_case_is_a_duplicate(copy):
+    job = NEW_JOB.replace("extra", copy)
+    head = GOV_CI.replace("  ci-verdict:\n", job + "  ci-verdict:\n", 1)
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any(f"job {copy.lower()!r} is defined 2 times" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "line,refused",
+    [
+        (" x: 1\n", True),  # indent 1
+        ("   x: 1\n", True),  # indent 3
+        ("  # a comment at job level\n", False),
+        ("# a comment at column 0\n", False),
+    ],
+)
+def test_only_headers_and_comments_sit_at_job_level(line, refused):
+    problems = cp._text_shape(GOV_CI.replace("  ci-verdict:\n", line + "  ci-verdict:\n", 1))
+    assert bool(problems) is refused, problems
+
+
+def test_the_real_workflow_has_the_shape_the_comparison_relies_on():
+    real = (ROOT / ".github/workflows/ci.yml").read_text()
+    assert cp._text_shape(real) == []
+    # the token every job gets is read-only, and the job-level keys in use are known: a new key
+    # in an existing job is a Control-plane change, a new key in NEW_JOB_KEYS a reviewed one
+    assert "\npermissions: read-all\nconcurrency:\n" in real
+    _, real_jobs = cp._job_blocks(real)
+    used = {
+        m.group(1)
+        for body in real_jobs.values()
+        for ln in body.split("\n")[1:]
+        if (m := cp.PLAIN_JOB_KEY.match(ln))
+    }
+    assert used - cp.NEW_JOB_KEYS == {"permissions", "continue-on-error"}, used
+    assert {"permissions", "name", "continue-on-error", "uses", "concurrency"}.isdisjoint(
+        cp.NEW_JOB_KEYS
+    )
+    # and a real, legitimate relay change still passes: a new job in sorted position, its
+    # `needs` entry, and a step added to the ordinary gate job
+    _, jobs = cp._job_blocks(real)
+    head = real.replace("  ci-verdict:\n", NEW_JOB + "\n  ci-verdict:\n", 1)
+    head = head.replace("      - gate\n", "      - gate\n      - extra\n", 1)
+    assert cp.ci_yml_violations(real, head) == []
+    for path in (
+        "tests/unit/test_ci_policy.py",
+        "tests/security/rls_end_state.py",
+        "tests/integration/test_rls_end_state.py",
+        "tests/unit/test_rls_end_state_rules.py",
+    ):
+        assert path in cp.RELAY_FORBIDDEN_EXACT
+        assert cp.relay_violations("[relay] FTF-1: x", 5, [path, "apps/api/x.py"], "", [])
 
 
 def test_relay_ci_yml_change_without_texts_is_rejected():
@@ -666,6 +1013,210 @@ def test_reference_code_is_under_the_mutation_and_product_truth_gates():
     assert mg.under_source_roots("evals/reference/candidate_discovery_from_org_litellm.py")
     assert not mg.is_test_path("evals/reference/candidate_discovery_from_org_litellm.py")
     assert mg.is_test_path("tests/reference/test_ftf_1706.py")
+
+
+def _mutation_job() -> dict:
+    import yaml
+
+    return yaml.safe_load(CI.read_text())["jobs"]["mutation-gate"]
+
+
+_SKIP = "steps.select.outputs.skip == 'false'"
+_WEB = _SKIP + " && steps.web.outputs.needs == 'true'"
+_GUARD = "Relay PRs may not edit the mutation allowlist (Control-plane file)"
+_SELECT = "Select the PR's task tests"
+_GATE = "Mutation gate (every surviving mutant fails the job)"
+# step name (or `uses` for the two unnamed ones) -> its exact condition, in order
+_MUTATION_STEPS = [
+    ("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", None),
+    ("actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065", None),
+    (_GUARD, "startsWith(github.event.pull_request.title, '[relay]')"),
+    (_SELECT, None),
+    ("Install uv", _SKIP),
+    ("Install Python dependencies", _SKIP),
+    ("Install the optional axolotl extra when a selected test declares it (FTF-R003)", _SKIP),
+    ("Decide whether a selected test needs the web toolchain", _SKIP),
+    ("Set up pnpm (a selected test calls it)", _WEB),
+    ("Set up Node (a selected test calls pnpm)", _WEB),
+    ("Install JS/TS dev dependencies (a selected test calls pnpm)", _WEB),
+    (_GATE, _SKIP),
+    ("Scan mutation report for secrets", "always() && " + _SKIP),
+    ("Upload mutation report", "always() && " + _SKIP),
+]
+_GATE_COMMAND = (
+    'git show "origin/${BASE_REF}:docs/certifications/mutation-allowlist.yaml"'
+    ' > "$RUNNER_TEMP/mutation-allowlist.yaml"\n'
+    "uv run --no-sync python3 scripts/mutation_gate.py"
+    ' --base "origin/${BASE_REF}" "${args[@]}" \\\n'
+    '  --allowlist "$RUNNER_TEMP/mutation-allowlist.yaml" \\\n'
+    "  --timeout 300 --max-mutants 200 --json reports/mutation-gate.json\n"
+)
+
+
+def test_mutation_gate_runs_on_every_pull_request_not_by_title():
+    """2026-12-09: the job was keyed on the `[relay]` title, so a pull request that changed
+    product code under another title got no mutation run. Judged on the parsed workflow, and the
+    whole envelope is pinned: the job's keys, every step in order with its exact condition, the
+    select step's inputs and the gate command, so a wrapped or folded condition, an inserted
+    step, another shell, `|| true` or a weaker flag cannot pass unnoticed."""
+    job = _mutation_job()
+    assert set(job) == {"if", "runs-on", "continue-on-error", "timeout-minutes", "steps"}, set(job)
+    assert job["if"] == "github.event_name == 'pull_request'", job["if"]
+    assert job["continue-on-error"] is False
+    steps = job["steps"]
+    assert [(s.get("name", s.get("uses")), s.get("if")) for s in steps] == _MUTATION_STEPS
+    assert all("continue-on-error" not in s and "shell" not in s for s in steps)
+    by_name = {s.get("name", s.get("uses")): s for s in steps}
+    select = by_name[_SELECT]
+    assert select["env"] == {
+        "PR_TITLE": "${{ github.event.pull_request.title }}",
+        "HEAD_REF": "${{ github.head_ref }}",
+        "BASE_REF": "${{ github.base_ref || 'main' }}",
+    }
+    # the title is read twice (the task-id lookup, the relay rule) and the branch once
+    assert select["run"].count("PR_TITLE") == 2 and select["run"].count("HEAD_REF") == 1
+    gate = by_name[_GATE]
+    assert gate["env"]["BASE_REF"] == "${{ github.base_ref || 'main' }}"
+    # the allowlist comes from the base branch; the command ends the step, with nothing after it
+    assert gate["run"].endswith(_GATE_COMMAND), gate["run"][-400:]
+    assert "|| true" not in gate["run"] and "--dry-run" not in gate["run"]
+    assert by_name["Set up pnpm (a selected test calls it)"]["with"] == {"version": "9.0.0"}
+    # Everything above names what matters; this pins the rest. ANY change to the job (a line
+    # inside a step, an action's inputs, the select script) changes the fingerprint, so it cannot
+    # land without this line changing in the same, owner-reviewed governance pull request.
+    fingerprint = hashlib.sha256(
+        json.dumps(job, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    assert fingerprint == "4254ac69854b47e72d66ec006c78cfe23e424dc125ad70cffbc60dff413325c1", (
+        "the mutation-gate job changed; review the change, then update this fingerprint: "
+        + fingerprint
+    )
+    assert by_name["Install JS/TS dev dependencies (a selected test calls pnpm)"]["run"] == (
+        "pnpm install --frozen-lockfile"
+    )
+
+
+def _run_mutation_select(
+    tmp_path: Path, title: str, files: dict[str, str], base: dict[str, str] | None = None
+) -> tuple[int, str, str]:
+    """Run the job's own select script on a throwaway repository: (exit code, output, skip).
+    `base` files are on main already; `files` are what the pull request adds or changes."""
+    import shutil
+
+    step = next(s for s in _mutation_job()["steps"] if s.get("name") == _SELECT)
+    body = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    repo = tmp_path / "repo"
+    shutil.copytree(
+        ROOT / "scripts", repo / "scripts", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    (repo / "tests" / "tasks").mkdir(parents=True)
+    (repo / "tests" / "reference").mkdir(parents=True)
+
+    def write(tree: dict[str, str]) -> None:
+        for rel, text in tree.items():
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q", "-b", "main")
+    write({"README.md": "base\n", **(base or {})})
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("checkout", "-q", "-b", "work")
+    write(files)
+    git("add", "-A")
+    git("commit", "-q", "-m", "change")
+    out = tmp_path / "out.txt"
+    out.write_text("")
+    env = {
+        "PATH": __import__("os").environ["PATH"],
+        "PR_TITLE": title,
+        "HEAD_REF": "work",
+        "BASE_REF": "main",
+        "GITHUB_OUTPUT": str(out),
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    run = subprocess.run(
+        [sys.executable, "-c", body], cwd=repo, env=env, capture_output=True, text=True
+    )
+    skip = dict(ln.split("=", 1) for ln in out.read_text().splitlines() if "=" in ln).get(
+        "skip", ""
+    )
+    return run.returncode, run.stdout + run.stderr, skip
+
+
+_PRODUCT = (
+    "apps/api/app/x.py",
+    "workers/training/y.py",
+    "packages/shared/z.py",
+    "evals/reference/w.py",
+    "infra/internal/factory/v.py",
+)
+
+
+def test_mutation_select_judges_production_code_whatever_the_title(tmp_path):
+    code_ = "def f():\n    return 1\n"
+    for n, path in enumerate(_PRODUCT):
+        for m, title in enumerate(("ci: something", "[GOVERNANCE] something", "")):
+            code, out, _ = _run_mutation_select(tmp_path / f"a{n}{m}", title, {path: code_})
+            assert code == 1 and "production Python changed" in out and path in out, (path, out)
+    # a file that already exists and is modified is judged like a new one
+    code, out, _ = _run_mutation_select(
+        tmp_path / "modified",
+        "loop: off the loop",
+        {"apps/api/app/x.py": "def f():\n    return 2\n"},
+        base={"apps/api/app/x.py": code_},
+    )
+    assert code == 1 and "apps/api/app/x.py" in out, out
+    proof = {"apps/api/app/x.py": code_, "tests/tasks/test_ftf_x.py": "print('ok')\n"}
+    code, out, skip = _run_mutation_select(tmp_path / "judged", "loop: off the loop", proof)
+    assert code == 0 and skip == "false" and "tests/tasks/test_ftf_x.py" in out, out
+
+
+def test_mutation_select_exempts_only_a_gate_script_with_its_own_unit_test(tmp_path):
+    script = {"scripts/some_gate.py": "def g():\n    return 2\n"}
+    unit = {"tests/unit/test_some_gate.py": "def test_g():\n    assert True\n"}
+    title = "[GOVERNANCE] a gate script"
+    code, out, skip = _run_mutation_select(tmp_path / "gov", title, script, base=unit)
+    assert code == 0 and skip == "true", out
+    assert "only gate scripts changed" in out and "scripts/some_gate.py" in out
+    # no unit test file of its own: judged
+    code, out, _ = _run_mutation_select(tmp_path / "bare", title, script)
+    assert code == 1 and "scripts/some_gate.py" in out, out
+    # a unit test file the same pull request adds does not count: it must be on the base branch
+    code, out, _ = _run_mutation_select(tmp_path / "added", title, {**script, **unit})
+    assert code == 1 and "scripts/some_gate.py" in out, out
+    # a relay title is judged as before
+    code, out, _ = _run_mutation_select(
+        tmp_path / "relay", "[relay] FTF-X: a gate script", script, base=unit
+    )
+    assert code == 1 and "production Python changed" in out, out
+    # a gate script together with production code: judged
+    mixed = {**script, "workers/training/y.py": "def h():\n    return 3\n"}
+    code, out, _ = _run_mutation_select(tmp_path / "mixed", title, mixed, base=unit)
+    assert code == 1 and "workers/training/y.py" in out, out
+
+
+def test_mutation_select_skips_before_any_install_when_nothing_can_be_mutated(tmp_path):
+    code, out, skip = _run_mutation_select(tmp_path / "docs", "record: x", {"docs/a.md": "x\n"})
+    assert code == 0 and skip == "true" and "nothing to mutate" in out, out
+    # a record that names a task id, or changes a task test, with no production change
+    named = {"tests/tasks/test_ftf_0001.py": "print('ok')\n"}
+    code, out, skip = _run_mutation_select(
+        tmp_path / "id", "record: FTF-0001 certified", {"docs/a.md": "x\n"}, base=named
+    )
+    assert code == 0 and skip == "true" and "nothing to mutate" in out, out
+    code, out, skip = _run_mutation_select(tmp_path / "test", "record: x", named)
+    assert code == 0 and skip == "true" and "nothing to mutate" in out, out
 
 
 def test_mutation_gate_selects_reference_tests():

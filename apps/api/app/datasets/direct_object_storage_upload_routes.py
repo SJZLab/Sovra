@@ -341,7 +341,9 @@ def build_direct_upload_router(
         return JSONResponse(_serialize(load(ctx, project_id, upload_session_id)))
 
     @router.get(_PARTS_PATH)
-    async def read_parts(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def read_parts(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         upload_session_id: uuid.UUID,

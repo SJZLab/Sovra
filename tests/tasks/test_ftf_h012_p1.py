@@ -2742,6 +2742,10 @@ def part_v() -> None:
                 "parts_stored",
                 "extract_bytes_written",
                 "stalled_steps",
+                # FTF-H012-P4: back-off, cancel and de-duplication.
+                "not_before",
+                "cancel_requested",
+                "duplicates_dropped",
                 "content_sha256",
                 "dataset_id",
                 "dataset_version",
@@ -4074,6 +4078,7 @@ def part_r() -> None:
                 "idempotency_key_reused": 409,
                 "idempotency_key_conflict": 409,
                 "ingestion_in_progress": 409,
+                "ingestion_not_cancellable": 409,  # FTF-H012-P4
                 "lease_lost": 409,
                 "idempotency_key_invalid": 400,
                 "invalid_limit": 400,

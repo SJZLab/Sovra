@@ -152,12 +152,6 @@ def test_config() -> None:
     )
 
 
-def _default(value: object) -> str | None:
-    """The default of a compose `${VAR:-default}` value; None when it has none (required)."""
-    m = re.fullmatch(r"\$\{[A-Z0-9_]+:-([^}]*)\}", str(value))
-    return m.group(1) if m else None
-
-
 def _origin(url: str) -> str:
     parts = urlsplit(url)
     return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else ""
@@ -168,19 +162,22 @@ def test_placement() -> None:
     services = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
     args = services["factory-web"]["build"]["args"]
     arg = args.get("NEXT_PUBLIC_UPLOAD_ORIGIN")
-    check(
-        cid,
-        "compose passes the operator's SOVRA_PUBLIC_UPLOAD_ORIGIN to the web build",
-        str(arg).startswith("${SOVRA_PUBLIC_UPLOAD_ORIGIN:-") and _default(arg) is not None,
-    )
+    # FTF-R008-P2c-U: the placement now has an upload store (the third front door), so the web
+    # build's upload origin is one exact, non-empty origin: a literal equal to the origin of the
+    # API's own SOVRA_UPLOAD_S3_ENDPOINT (no operator variable can make the two differ).
     api_env = services["factory-api"].get("environment") or {}
     endpoint = api_env.get("SOVRA_UPLOAD_S3_ENDPOINT")
-    signed = "" if endpoint is None else _origin(_default(endpoint) or "")
+    signed = _origin(str(endpoint or ""))
     check(
         cid,
-        "the default upload origin is the origin of the upload endpoint the API signs part URLs "
-        f"for (API endpoint {endpoint!r} -> {signed!r}; web default {_default(arg)!r})",
-        _default(arg) == signed and (endpoint is None or signed != ""),
+        f"compose gives the web build one exact, non-empty upload origin ({arg!r})",
+        isinstance(arg, str) and arg != "" and "$" not in arg and _origin(arg) == arg,
+    )
+    check(
+        cid,
+        "the upload origin is the origin of the upload endpoint the API signs part URLs "
+        f"for (API endpoint {endpoint!r} -> {signed!r}; web {arg!r})",
+        signed != "" and arg == signed and "$" not in str(endpoint),
     )
     docker = DOCKERFILE.read_text(encoding="utf-8")
     check(
@@ -344,16 +341,29 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (
         COMPOSE,
-        "a default upload origin the API does not sign for",
-        r"\$\{SOVRA_PUBLIC_UPLOAD_ORIGIN:-\}",
-        "${SOVRA_PUBLIC_UPLOAD_ORIGIN:-http://127.0.0.1:8333}",
+        "an upload origin the API does not sign for",
+        r"NEXT_PUBLIC_UPLOAD_ORIGIN: https://seaweedfs-upload:8333",
+        "NEXT_PUBLIC_UPLOAD_ORIGIN: http://127.0.0.1:8333",
     ),
     (
         COMPOSE,
-        "an upload endpoint on the API with no upload origin for the web build",
-        r"      SOVRA_OIDC_ALLOWED_ORIGIN: ",
-        "      SOVRA_UPLOAD_S3_ENDPOINT: ${SOVRA_UPLOAD_S3_ENDPOINT:-http://seaweedfs:8333}\n"
-        "      SOVRA_OIDC_ALLOWED_ORIGIN: ",
+        "the upload origin empty again (the CSP slice's default)",
+        r"NEXT_PUBLIC_UPLOAD_ORIGIN: https://seaweedfs-upload:8333",
+        "NEXT_PUBLIC_UPLOAD_ORIGIN: ${SOVRA_PUBLIC_UPLOAD_ORIGIN:-}",
+    ),
+    (
+        COMPOSE,
+        "the upload origin from an operator variable (it could differ from the API's endpoint)",
+        r"NEXT_PUBLIC_UPLOAD_ORIGIN: https://seaweedfs-upload:8333",
+        "NEXT_PUBLIC_UPLOAD_ORIGIN: ${SOVRA_PUBLIC_UPLOAD_ORIGIN:-https://seaweedfs-upload:8333}",
+    ),
+    (
+        COMPOSE,
+        "the API's upload endpoint moved without the web build's upload origin",
+        r"      SOVRA_UPLOAD_S3_ENDPOINT: https://seaweedfs-upload:8333\n"
+        r"      SOVRA_UPLOAD_S3_BUCKET: sovra-uploads\n      SOVRA_UPLOAD_S3_REGION",
+        "      SOVRA_UPLOAD_S3_ENDPOINT: https://seaweedfs-factory:8333\n"
+        "      SOVRA_UPLOAD_S3_BUCKET: sovra-uploads\n      SOVRA_UPLOAD_S3_REGION",
     ),
     (
         DOCKERFILE,

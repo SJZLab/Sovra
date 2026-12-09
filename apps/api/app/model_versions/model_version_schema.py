@@ -143,6 +143,7 @@ from app.model_versions.model_import_schema import (
     ModelImportValidationError,
     validate_external_provider_model_ref,
 )
+from app.model_versions.tool_call_parser import TOOL_CALL_PARSERS
 
 __all__ = [
     "ALLOWED_IMPORT_KINDS",
@@ -263,6 +264,9 @@ class ModelVersion(Base):
     tokenizer_revision: Mapped[str | None] = mapped_column(String(200), nullable=True)
     chat_template_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     serving_config_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # FTF-1006-P2 (0062): the engine tool-call parser import validation inferred from the verified
+    # chat template; NULL = served without tool calls.
+    tool_call_parser: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     __table_args__ = (
         UniqueConstraint(
@@ -273,6 +277,12 @@ class ModelVersion(Base):
             name="ck_model_versions_import_kind",
         ),
         CheckConstraint("version_number >= 1", name="ck_model_versions_version_number_positive"),
+        CheckConstraint(
+            "tool_call_parser IS NULL OR tool_call_parser IN ("
+            + ", ".join(f"'{parser}'" for parser in TOOL_CALL_PARSERS)
+            + ")",
+            name="ck_model_versions_tool_call_parser",
+        ),
         # Real, database-level defense-in-depth for this task's own
         # negative_acceptance structural half (see module docstring point
         # 1) -- never only an application-level check a bypassing write

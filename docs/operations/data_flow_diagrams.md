@@ -86,7 +86,9 @@ The map is written for the committed manifest: boundary `sovra-local-stack`, pro
   bootstrap (`app.config.docker_local_stack`), not the product API. CI runs the routed transports
   with `SOVRA_PRIVATE_BOUNDARY` set to this manifest.
 - **Internal placement (FTF-R008-P1b).** `infra/internal/compose.yaml` runs the product API and the
-  web UI as the two declared front doors (Control-plane ruling (A)), the only two published ports, on the operator's host address (loopback
+  web UI as front doors (Control-plane ruling (A)) and, since FTF-R008-P2c-U, the dataset upload
+  store `seaweedfs-upload` as the third (the browser PUTs presigned parts to it, F04's store;
+  see 3.2), the only three published ports, on the operator's host address (loopback
   by default):
   - the browser loads the UI from `factory-web` (static pages, no data of its own) and calls the
     API directly (F01). The API grants CORS to exactly the web front door's origin
@@ -166,6 +168,20 @@ flowchart LR
   evalw -->|F20| objstore
   ops[Operator commands] -->|F26| objstore
 ```
+
+**Uploaded bytes and their readers (FTF-R008-P2c-U).** In both shipped placements "private object
+storage" on F04 is the dataset upload store, separate from the Factory's own store: the compact
+placement's `seaweedfs-upload` and the chart's `provided.objectStore.upload`, declared on the
+boundary's `data` surface. The browser PUTs each part of a presigned URL straight to it (one key,
+PUT, one part, at most 300 s; CORS answers the web origin only); the API never proxies object
+bytes and refuses to start, or to sign a URL, for an undeclared upload endpoint. Every reader of
+uploaded bytes today is the API process with its own identity there (`upload-api`, the single
+writer, read/list/write on `sovra-uploads` only), over F04: finalize and its verification,
+ingestion, the mapping preview, the review queue and the review export (which also writes its
+export objects). The training mount (FTF-R003-P5a) reads dataset versions through the same
+reader with the storage it is given; no worker command wires it yet (FTF-R003-P5b/P5c), and the
+store declares `upload-reader` (read and list only; a write is refused live) for it. No reader
+takes dataset bytes from the Factory's own store (`SOVRA_STORAGE_*`).
 
 ### 3.3 Model
 
@@ -350,8 +366,11 @@ These are the limits of this map. They are not claims about the product.
     load-back) run in an offline environment built from nothing; FTF-R003-P3 also proves the
     whole run inside a network namespace with only loopback. Since FTF-R003-P4 the worker's
     `training-job run` starts that supervisor on a compiled job, after the lease and heartbeat
-    checks over F17; it opens no other connection. The `kubectl` binary is covered
-    separately, as a cluster client.
+    checks over F17; it opens no other connection. Since FTF-R003-P5b `training-job prepare`
+    produces that compiled job: it reads the experiment, artifact, split manifest and dataset
+    rows over F17, the dataset bytes from the upload store's bucket and the base artifact from
+    the artifact bucket (the worker's object-store flows), and beats over F17 from the mount on.
+    The `kubectl` binary is covered separately, as a cluster client.
   - **Code that is not Python.** `apps/web` reaches the API only through the browser (F01).
   - **Subprocesses that open their own sockets.**
   - **Calls a third-party library makes on its own.** The Inspect runtime guard (C-EVAL-01) and
@@ -514,7 +533,7 @@ entry_points:
   - {module: workers.deploy.__main__, commands: [pod, serving, start], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
-  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
+  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, prepare, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
@@ -558,6 +577,7 @@ call_sites:
   - {module: packages.litellm_client.connection_validation, symbol: validate_connection, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.gateway_transport, symbol: gateway_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.gateway_transport, symbol: gateway_stream_fetch, transports: [guarded_stream_fetch, guarded_stream_fetch_in_boundary], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.litellm_registration_capability_detection, symbol: _get_json, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.litellm_registration_capability_detection, symbol: detect_registration_capability, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.model_group_info_optional_enrichment, symbol: enrich_visible_model_groups, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.real_chat_probe, symbol: probe_chat, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}

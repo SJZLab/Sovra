@@ -90,13 +90,18 @@ SERVING_START_HELP = (
     "The front's bounds (request bytes, output tokens, duration, concurrency) hold at the "
     "serving address only: a local process on the host that holds the key can reach the "
     "engine directly on loopback. "
+    "LoRA adapters: list the route names in `adapters` with `max_lora_rank`, and give each "
+    "route its approved adapter model version id in `adapter_versions` (never a path); an "
+    "adapter that is not approved for this project, or not of the served base, is refused. "
     "On Kubernetes (SOVRA_SERVING_PROVIDER=byoc_kubernetes) you pre-provision two objects in the "
     "namespace, and this command creates neither: the claim that holds the approved weights "
     "(SOVRA_SERVING_BYOC_WEIGHTS_CLAIM) and the Secret key that holds the endpoint key "
     "(SOVRA_SERVING_BYOC_KEY_SECRET, SOVRA_SERVING_BYOC_KEY_SECRET_KEY). Job admission "
     "admits exactly those two on the serving pod, the claim mounted read-only, and refuses any "
     "other volume or Secret reference; weights on the claim that differ from the approved "
-    "artifact's digest are refused before the engine starts."
+    "artifact's digest are refused before the engine starts. "
+    "SOVRA_SERVING_BYOC_PRIORITY_CLASS names the PriorityClass the serving pod runs in, so a "
+    "cluster that ranks serving above training keeps it in place; unset, the pod names none."
 )
 
 
@@ -126,6 +131,21 @@ def _parser() -> argparse.ArgumentParser:
     pod.set_defaults(starting=False, act=None)
     pod.add_argument("--plan-part", action="append", required=True)
     return parser
+
+
+def _answer(result: Any, store: Any, project_id: uuid.UUID) -> dict[str, object]:
+    """The command's JSON answer. FTF-1006-P2: a `status` also says whether the deployment's
+    model version serves tool calls (`served` | `not_served` | `unknown`), read from the parser
+    recorded on that version -- a version with no recorded parser is served without them."""
+    body: dict[str, object] = result.to_dict()
+    if isinstance(result, ServingStatus):
+        lookup = getattr(store, "tool_calls", None)
+        body["tool_calls"] = (
+            lookup(project_id, uuid.UUID(result.deployment.model_version_id))
+            if callable(lookup)
+            else "unknown"
+        )
+    return body
 
 
 def _print(document: Mapping[str, object]) -> None:
@@ -205,6 +225,7 @@ def _byoc(
     organization_id: uuid.UUID,
     project_id: uuid.UUID,
     store: Any,
+    controller_options: Mapping[str, Any] | None = None,
 ) -> int:
     """FTF-1003-P4: `serving start|status|stop` on the operator's Kubernetes namespace
     (SOVRA_SERVING_PROVIDER=byoc_kubernetes). The cluster access, the job identity key and the
@@ -261,7 +282,9 @@ def _byoc(
         store=store,
         provider=provider,
         namespace=namespace,
-        pod_entry=POD_ENTRY,
+        # the pod's command is the production entry; only a proof's harness passes another (a
+        # test image holds no pinned engine), never the command line or the environment
+        pod_entry=tuple((controller_options or {}).get("pod_entry", POD_ENTRY)),
         emit=_print,
     )
     result: ServingOutcome | ServingStatus
@@ -278,7 +301,7 @@ def _byoc(
     else:
         action = {"status": controller.status, "stop": controller.stop}[args.command]
         result = action(project_id, _uuid(args.deployment_id))
-    _print(result.to_dict())
+    _print(_answer(result, store, project_id))
     ok = not isinstance(result, ServingOutcome) or result.ok
     return EXIT_OK if ok else EXIT_BLOCKED
 
@@ -340,7 +363,7 @@ def _main(
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
         if environ.get("SOVRA_SERVING_PROVIDER", "local_nvidia") == "byoc_kubernetes":
-            return _byoc(args, environ, organization_id, project_id, store)
+            return _byoc(args, environ, organization_id, project_id, store, controller_options)
         settings = ServingSettings.from_environment(environ)
         request_id = f"serving-{uuid.uuid4()}"
         if store is None:
@@ -420,7 +443,7 @@ def _main(
                 signal.signal(sig, handler)
     else:
         result = args.act(controller, project_id, deployment_id)
-    _print(result.to_dict())
+    _print(_answer(result, store, project_id))
     ok = not isinstance(result, ServingOutcome) or result.ok
     return EXIT_OK if ok else EXIT_BLOCKED
 

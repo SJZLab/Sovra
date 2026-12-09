@@ -35,7 +35,11 @@ header. The dispatcher does no repository work. Lane A stays the owner-created r
 CI the same way:
 - **One result: the `ci-verdict` check on the PR's current head SHA.** It is green only if every
   job passed, with documented exceptions only: `*-integration` jobs skipped on a tracker-only
-  change set, and `mutation-gate`/`relay-policy` skipped on non-`[relay]` PRs. A failed,
+  change set, and `relay-policy` skipped on non-`[relay]` PRs. `mutation-gate` runs on every
+  pull request since 2026-12-09 and decides by the diff. A green `mutation-gate` can therefore
+  mean "nothing to mutate" or "only gate scripts with their own tests/unit file changed, under a
+  non-relay title": its log says which, and a certifier reads it. The nightly and manual runs
+  skip that job; a manually started run's verdict never counts for a pull request. A failed,
   cancelled or unexplained skipped job, or a job missing from the verdict, makes it red. A single
   green job (including `gate`) is never "CI green". If a head has more than one `ci-verdict` run,
   the latest one counts.
@@ -77,7 +81,7 @@ State "Working: <ID>".
 
 STEP 2, contract. `python tools/r1_handoff.py packet <task-id> --plan FINE_TUNING_FACTORY_RELEASE_1.md` (an addendum task reads spec/addenda/<ID>.json). The packet's acceptance and negative_acceptance plus any Control-plane ruling in QUEUE.md is the DoD. A technical choice the documents do not fix: pick the option most consistent with the architecture and say why in the PR; never stop for it. Only a CLAUDE.md hard stop (secret, paid compute, new runtime dependency, keyed external service) parks the item, and then only that part.
 
-STEP 3, work. Test first and show it RED, then implement. No production mocks (Law 11), fail closed on provider errors (Law 17), row-level security on any new table (Law 18). ci.yml edits are additive only, and a new gate step, job block or `ci-verdict` needs entry is inserted in SORTED position (task id / job name), never appended at the end (appends at one shared line make any two PRs conflict). Before every push run locally: ruff, mypy, the web lint/format/typecheck if you touched apps/web, the proving tests exactly as CI runs them, `scripts/validate_spec.py --strict`, `scripts/product_truth_check.py --fail-on-unwired`, `scripts/data_exposure_check.py --backends postgres_rls,s3_identity --fail-on-exposure`, and `scripts/mutation_gate.py` on the changed modules. For every check you add, break it in the production code and show a test turns RED.
+STEP 3, work. Test first and show it RED, then implement. No production mocks (Law 11), fail closed on provider errors (Law 17), row-level security on any new table (Law 18). ci.yml edits are additive only, no step is ever added to the `classify`, `relay-policy`, `mutation-gate` or `ci-verdict` job (`ci-verdict` only gains `needs` entries naming the job you add; relay-policy refuses anything else), a job you add uses only the job-level keys ordinary jobs already use (`needs`, `if`, `runs-on`, `timeout-minutes`, `services`, `env`, `strategy`, `steps`; never `permissions`, `name` or `continue-on-error`, and no step sets `continue-on-error`), every line you add to an existing job is a step or sits under one, and a new gate step, job block or `ci-verdict` needs entry is inserted in SORTED position (task id / job name), never appended at the end (appends at one shared line make any two PRs conflict). Before every push run locally: ruff, mypy, the web lint/format/typecheck if you touched apps/web, the proving tests exactly as CI runs them, `scripts/validate_spec.py --strict`, `scripts/product_truth_check.py --fail-on-unwired`, `scripts/data_exposure_check.py --backends postgres_rls,s3_identity --fail-on-exposure`, and `scripts/mutation_gate.py` on the changed modules. For every check you add, break it in the production code and show a test turns RED.
 
 STEP 4, review once. Give docs/operations/l2-review-brief.md, filled in, to ONE fresh subagent that wrote none of the code. Fix its numbered blocking items; advisory findings go in the PR description and are not fixed now. A second review re-checks only the blocking items and the changed lines.
 
