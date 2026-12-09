@@ -939,6 +939,14 @@ def config_decoder_suite() -> None:
     added = base["added_tokens"]
     highest = max([*base["model"]["vocab"].values(), *(a["id"] for a in added)])
     vocabulary_token, vocabulary_id = sorted(base["model"]["vocab"].items())[0]
+    lower_token = next(
+        t for t in sorted(base["model"]["vocab"]) if t.isascii() and t.isalpha() and t.islower()
+    )
+    folded = f" {lower_token.upper()} "
+    check(
+        "V4 fixture: the case-folded text is not a base token",
+        folded not in base["model"]["vocab"] and folded not in {a["content"] for a in added},
+    )
 
     def entry(content: Any) -> dict[str, Any]:
         return {"content": content, "special": True}
@@ -975,6 +983,11 @@ def config_decoder_suite() -> None:
             "declares an id with a leading zero",
             lambda j: _decoder(j, **{"0" + str(vocabulary_id): entry(vocabulary_token)}),
             "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "declares a base token's text in other case and spacing at its base id",
+            lambda j: _decoder(j, **{str(base["model"]["vocab"][lower_token]): entry(folded)}),
+            "trainer_tokenizer_remaps_a_token",
         ),
         (
             "declares a number for a token",
@@ -1071,6 +1084,44 @@ def config_decoder_suite() -> None:
         refusal,
         "tokenizer_vocabulary_unreadable",
     )
+    for name in fp.TOKENIZER_FILES:
+        for label, change, refused in (
+            ("removed", lambda p: p.unlink(), ("artifact_file_missing", "required_file_absent")),
+            (
+                "rewritten",
+                lambda p: p.write_bytes(p.read_bytes() + b" "),
+                ("artifact_changed_since_publication", "files_differ_from_published"),
+            ),
+        ):
+            compiled, raced = published_job()
+            original = fp._base_tokenizer
+
+            def racing(
+                job_directory: Path,
+                refs: fp.BaseRefs,
+                _target: Path = raced / "output" / name,
+                _change: Callable[[Path], object] = change,
+                _original: Any = original,
+            ) -> Any:
+                result = _original(job_directory, refs)
+                _change(_target)  # after the directory was checked, before the file is read
+                return result
+
+            fp._base_tokenizer = racing  # type: ignore[assignment]
+            try:
+                expect(
+                    f"V8 the trainer's {name} {label} between the directory check and its read",
+                    functools.partial(
+                        fp.build_adapter_package,
+                        raced,
+                        raced / "output",
+                        base_refs(raced),
+                        training_config_sha256=compiled.training_config_sha256,
+                    ),
+                    *refused,
+                )
+            finally:
+                fp._base_tokenizer = original
     refs = base_refs(job)
     (job / "publication.json").write_bytes(b"[" * 200_000 + b"]" * 200_000)
     expect(
