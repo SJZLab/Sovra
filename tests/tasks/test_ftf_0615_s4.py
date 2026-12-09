@@ -398,6 +398,9 @@ class UnseenAsks(t15.Unobserved):
         return t15.Unobserved.invoke(self, request)
 
 
+_ALL_COMPLETED = dict.fromkeys(("c-01", "c-02", "c-03"), "completed")
+
+
 def _terms(h: Any) -> dict[str, Any]:
     return s3._terminations(h) if h.sink else {}
 
@@ -660,6 +663,13 @@ def part_runner() -> None:
         and result.code == "unattributed_model_turn" == jr.CODE_UNATTRIBUTED_MODEL_TURN
         and h.sink == [],
     )
+    check(
+        "RUNNER",
+        f"... and the refused run still says how each case ended, on the result and in the document the worker entry prints ({result.case_outcomes})",
+        dict(result.case_outcomes) == _ALL_COMPLETED
+        and result.document()["case_outcomes"] == _ALL_COMPLETED
+        and result.document()["code"] == "unattributed_model_turn",
+    )
 
     # ... and so is one made with no case live once the cases have begun, on any thread but the
     # driving one: in the gap between two cases, and just after the last case
@@ -677,6 +687,7 @@ def part_runner() -> None:
             and adapter.codes == [jr.CODE_UNATTRIBUTED_MODEL_TURN]
             and result.status == "blocked"
             and result.code == jr.CODE_UNATTRIBUTED_MODEL_TURN
+            and dict(result.case_outcomes) == _ALL_COMPLETED
             and h.sink == [],
         )
     result, h, adapter, sent = t15._assistant_run(True, DriverAsks, max_steps=2)
@@ -885,6 +896,31 @@ def part_store_status_reasons() -> None:
                     )
                 )
                 is None,
+            )
+    # the reason is matched exactly: no trimmed or re-cased form of an admitted reason, no
+    # value that is not text (refused typed, never an untyped error)
+    for label, index, reason in (
+        ("a pass with ' completed '", passed, " completed "),
+        ("a pass with 'Completed'", passed, "Completed"),
+        ("a pass with 'COMPLETED'", passed, "COMPLETED"),
+        ("a pass with a trailing newline", passed, "completed\n"),
+        ("a model_fail with ' Loop_Detected '", failed, " Loop_Detected "),
+        ("a model_fail with 'ERROR'", failed, "ERROR"),
+        ("a pass with no reason (None)", passed, None),
+        ("a pass with a list for a reason", passed, ["completed"]),
+        ("a pass with a number for a reason", passed, 1),
+    ):
+        with r5.sqlite_world() as w:
+            refuses(
+                w,
+                f"refused: {label}",
+                "invalid_evaluation_run",
+                lambda w=w, index=index, reason=reason: r5.record(
+                    w,
+                    s3._with_terms(
+                        w, swapped(index, Term(reason, "active", 1, "tool_dispatch", 0))
+                    ),
+                ),
             )
     check(
         "STORE",

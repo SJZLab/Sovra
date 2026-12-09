@@ -570,7 +570,12 @@ def _termination(termination: object, category: str) -> dict[str, Any]:
         raise _fail("invalid_evaluation_run")
     reason, detection = termination.reason, termination.tool_loop_detection
     steps, unit, retries = termination.steps_used, termination.step_unit, termination.retries
-    if reason not in TERMINATION_REASONS or detection not in TOOL_LOOP_DETECTION:
+    # the reason is read against its status's closed set once, exactly (no trimmed or re-cased
+    # form): a reason the status does not admit, or no reason at all, is refused here
+    admitted = _REASONS_BY_STATUS.get(category, frozenset())
+    if type(reason) is not str or reason not in admitted:
+        raise _fail("invalid_evaluation_run")  # e.g. a pass that did not complete, a runaway
+    if detection not in TOOL_LOOP_DETECTION:
         raise _fail("invalid_evaluation_run")
     if unit not in STEP_UNITS:
         raise _fail("invalid_evaluation_run")
@@ -596,8 +601,6 @@ def _termination(termination: object, category: str) -> dict[str, Any]:
         raise _fail("invalid_evaluation_run")
     if _DISPATCHES[unit] and retries is not None and steps is not None and retries > steps:
         raise _fail("invalid_evaluation_run")  # a retry is a tool dispatch
-    if reason not in _REASONS_BY_STATUS.get(category, frozenset()):
-        raise _fail("invalid_evaluation_run")  # e.g. a pass that did not complete, a runaway
     return dict(zip(TERMINATION_COLUMNS, (reason, detection, steps, unit, retries), strict=True))
 
 

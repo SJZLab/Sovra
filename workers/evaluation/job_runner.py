@@ -549,7 +549,6 @@ _LOOP_VERDICT: Final = _Verdict(
 _STEPS_VERDICT: Final = _Verdict(
     "max_steps_exceeded", "error", ("max_steps", _RUNAWAY_CLASSIFICATION)
 )
-_RUNAWAY_OUTCOMES: Final = frozenset({_LOOP_VERDICT.outcome, _STEPS_VERDICT.outcome})
 # FTF-0615 S4: a model request no case's worker made while a case of the run was live
 CODE_UNATTRIBUTED_MODEL_TURN: Final = "unattributed_model_turn"
 # FTF-0615 S4: the two step bounds of a case (both at `max_steps`); compared by identity
@@ -939,7 +938,7 @@ class LimitedRuntimeAdapter:
         ):
             # FTF-0615 S4: a model-driven case whose calls the runner cannot see has only the
             # turn bound (its stored row says so: calls_unobserved, model_turn)
-            trace.outcome = "max_steps_exceeded"
+            trace.outcome = _STEPS_VERDICT.outcome
             result = self._synthesized(request, "error", result.side_effects, *_STEPS_VERDICT.why)
         elif any(tool not in self._limits.allowed_tools for tool in trace.reported_tools):
             if trace.observed is None:
@@ -1090,7 +1089,10 @@ class LimitedRuntimeAdapter:
         """FTF-0615 S4: whether the runner ended the case at a runaway bound (a loop, the step
         limit). The bridge asks before it relabels an overrun: the runaway verdict wins."""
         trace = self._traces.get(case_key)
-        return trace is not None and trace.outcome in _RUNAWAY_OUTCOMES
+        if trace is None:
+            return False
+        # the runner's own constants, by identity (every verdict stores them)
+        return trace.outcome is _LOOP_VERDICT.outcome or trace.outcome is _STEPS_VERDICT.outcome
 
     def case_termination(self, case_key: str) -> CaseTermination | None:
         """FTF-0615 S3: why the case ended, as stored with its result; None for a case the
@@ -1102,7 +1104,7 @@ class LimitedRuntimeAdapter:
         # the runner's own constants: identity, never a string comparison that could be loosened
         unobserved = detection is TOOL_DETECTION_CALLS_UNOBSERVED
         ended_by_dispatch_bound = (
-            trace.outcome == _STEPS_VERDICT.outcome and trace.step_bound is _BOUND_DISPATCH
+            trace.outcome is _STEPS_VERDICT.outcome and trace.step_bound is _BOUND_DISPATCH
         )
         if trace.model_turns and not ended_by_dispatch_bound:
             # FTF-0615 S4: a case that made a model request has two step bounds, its model turns
