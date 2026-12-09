@@ -69,11 +69,14 @@ l2 = _load("ftf1004p2_for_1006p2", "tests/tasks/test_ftf_1004_p2.py")
 p2 = pb.p2
 
 from workers.deploy import serving_pod as sp  # noqa: E402
+from workers.deploy import serving_store_binding as store_binding  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import serving_config_compiler as sc  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import (  # noqa: E402
     tool_call_compatibility_validation as tcv,
 )
 from workers.deploy.adapters.vllm_adapter import vllm_serving_controller as vc  # noqa: E402
+
+from app.serving import serving_deployment_store as deployment_store  # noqa: E402
 
 CID = "FTF-1006-P2b"
 FAILURES: list[str] = []
@@ -1034,6 +1037,10 @@ def status_suite(gate: Any, factory: Any) -> None:
     from workers.deploy import __main__ as entry
 
     binding = p2.MemoryStore(factory).inner  # the real SqlServingStore over the real store module
+    check(
+        "status: the binding under test is the real one",
+        isinstance(binding, store_binding.SqlServingStore),
+    )
     answers = {}
     for recorded in (None, "hermes", "mistral"):
         gate.version.tool_call_parser = recorded
@@ -1041,6 +1048,31 @@ def status_suite(gate: Any, factory: Any) -> None:
     check(
         f"status: the store reads served / not_served from the version's record ({answers})",
         answers == {None: "not_served", "hermes": "served", "mistral": "served"},
+    )
+    gate.version.tool_call_parser = "hermes"
+    # the store function itself, in a session of the tenant
+    from app.db.tenant_context import TenantContext
+
+    direct: dict[str | None, str] = {}
+    with factory() as session:
+        for recorded in (None, "llama3_json"):
+            gate.version.tool_call_parser = recorded
+            direct[recorded] = deployment_store.tool_calls_of(
+                session, TenantContext(p2.ORG), p2.PROJECT, p2.VERSION
+            )
+    check(
+        f"status: tool_calls_of answers from the version's record ({direct})",
+        direct
+        == {
+            None: deployment_store.TOOL_CALLS_NOT_SERVED,
+            "llama3_json": deployment_store.TOOL_CALLS_SERVED,
+        }
+        and (
+            deployment_store.TOOL_CALLS_SERVED,
+            deployment_store.TOOL_CALLS_NOT_SERVED,
+            deployment_store.TOOL_CALLS_UNKNOWN,
+        )
+        == ("served", "not_served", "unknown"),
     )
     gate.version.tool_call_parser = "hermes"
     check(
