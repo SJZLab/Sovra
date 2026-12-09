@@ -119,7 +119,7 @@ before it: for one stored experiment (`--experiment-id`) under the same lease, i
 experiment's base artifact and its approved dataset version (the locked split manifest the
 experiment was created against) as the application role (`SOVRA_DATABASE_URL`), prepares the job
 directory under `--work-dir` (or `SOVRA_TRAINING_WORK_DIR`) with the dataset mounted from the
-upload store (`SOVRA_STORAGE_*`) by `TrainingDataMount`, compiles it and prints the job directory
+upload store (`SOVRA_UPLOAD_S3_*`) by `TrainingDataMount`, compiles it and prints the job directory
 and inputs digest `run` takes. Every refusal that needs no work sends no beat; from the mount on it
 beats like `run`. Exit 0 for PREPARED / ALREADY_PREPARED, 3 for BLOCKED or FAILED (nothing left
 behind), 2 for a usage error.
@@ -2132,7 +2132,7 @@ def _training_job_run(
 
 def _sql_job_source(environ: Mapping[str, str], organization_id: uuid.UUID) -> Any:
     """The stored experiments, artifacts and dataset versions (app role), or None without a
-    database. The dataset bytes come from the upload store's bucket (`SOVRA_STORAGE_*`)."""
+    database. The dataset bytes come from the upload store's bucket (`SOVRA_UPLOAD_S3_*`)."""
     if not environ.get("SOVRA_DATABASE_URL"):
         return None
     _api_on_path()
