@@ -334,10 +334,10 @@ class LoraEngineProbe:
             answer = self._answer(base, auth, name)
             if answer is None or answer[0] != name:
                 return ProbeResult(False, "adapter_route_unverified")
-            digest = output_sha256(answer[1])
-            if digest in seen:
+            answers = len(seen)
+            seen.add(output_sha256(answer[1]))
+            if len(seen) == answers:
                 # the base's answer (the adapter is not applied) or another route's (two names
-                # on one set of weights): never ready
+                # on one set of weights) added nothing new: never ready
                 return ProbeResult(False, "adapter_not_applied")
-            seen.add(digest)
         return ProbeResult(True, "ready")
