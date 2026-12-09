@@ -137,7 +137,9 @@ __all__ = [
     "EvaluationRunError",
     "EvaluationRunInput",
     "RecordedRun",
+    "ReplayableRun",
     "canonical_sha256",
+    "find_replayable_run",
     "get_evaluation_engine_evidence",
     "record_evaluation_run",
     "result_document",
@@ -416,6 +418,15 @@ class EvaluationCaseResult(Base):
 class RecordedRun:
     run: EvaluationRun
     replayed: bool
+
+
+@dataclass(frozen=True)
+class ReplayableRun:
+    """FTF-0615 F2-C: a recorded run a retry under the same bridge run id may report instead of
+    running again, with its case rows (both verified against `result_sha256`)."""
+
+    run: EvaluationRun
+    cases: tuple[EvaluationCaseResult, ...]
 
 
 def _fail(code: str) -> EvaluationRunError:
@@ -718,13 +729,23 @@ def _locked_suite_sha256(
 ) -> str:
     """The hash the suite was locked at. The suite must be in the project, locked, and of the
     purpose the run may read."""
+    return _locked_hash(session, context, record.project_id, record.suite_id, purpose)
+
+
+def _locked_hash(
+    session: Session,
+    context: TenantContext,
+    project_id: uuid.UUID,
+    suite_id: uuid.UUID,
+    purpose: str,
+) -> str:
     suite = _scalar(
         session,
         context,
         select(EvaluationSuite.status, EvaluationSuite.purpose).where(
             EvaluationSuite.organization_id == context.organization_id,
-            EvaluationSuite.project_id == record.project_id,
-            EvaluationSuite.id == record.suite_id,
+            EvaluationSuite.project_id == project_id,
+            EvaluationSuite.id == suite_id,
         ),
     )
     if suite is None:
@@ -734,7 +755,7 @@ def _locked_suite_sha256(
         context,
         select(EvaluationSuiteSamplePlan.suite_sha256).where(
             EvaluationSuiteSamplePlan.organization_id == context.organization_id,
-            EvaluationSuiteSamplePlan.suite_id == record.suite_id,
+            EvaluationSuiteSamplePlan.suite_id == suite_id,
         ),
     )
     if suite[0] != "locked" or plan is None or not _is_hex64(plan[0]):
@@ -822,6 +843,51 @@ def _artifact_fields(refs: _Artifacts) -> dict[str, str | None]:
         out[f"{kind}_uri"] = None if ref is None else ref[0]
         out[f"{kind}_sha256"] = None if ref is None else ref[1]
     return out
+
+
+def find_replayable_run(
+    session: Session,
+    context: TenantContext,
+    *,
+    actor: EvaluationRunActor,
+    project_id: uuid.UUID,
+    bridge_run_id: str,
+    suite_id: uuid.UUID,
+    purpose: str,
+    model_version_id: uuid.UUID | None,
+    baseline_catalog_entry_id: uuid.UUID | None,
+    identity: Mapping[str, str | None],
+) -> ReplayableRun | None:
+    """FTF-0615 F2-C: the run already recorded under `bridge_run_id` in the caller's own
+    organization and project, for a retry to report instead of running again; None when there is
+    none. The caller must be one that may record a run (`actor_not_permitted` otherwise), exactly
+    as on write. The row and its case rows are returned only once they verify
+    (`evaluation_run_integrity_failed` otherwise). The retry must be the same run: the same suite
+    at the hash it is locked at now, the same purpose, the same target, and the same value for
+    every key of `identity` in the stored compatibility tuple (the adapter's source fingerprint,
+    the model route and its connection); any difference is `evaluation_run_conflict`."""
+    if actor.role not in WRITER_ROLES:
+        raise _fail("actor_not_permitted")
+    if type(bridge_run_id) is not str or _BRIDGE_RUN_ID.fullmatch(bridge_run_id) is None:
+        raise _fail("invalid_evaluation_run")
+    existing = _find_by_bridge_run(session, context, project_id, bridge_run_id)
+    if existing is None:
+        return None
+    cases = _case_rows(session, context, existing)
+    _verified(existing, cases)
+    stored = dict(existing.compatibility_tuple or {})
+    same = (
+        existing.suite_id == suite_id
+        and existing.purpose == purpose
+        and existing.model_version_id == model_version_id
+        and existing.baseline_catalog_entry_id == baseline_catalog_entry_id
+        and all(stored.get(key) == value for key, value in identity.items())
+        and existing.suite_sha256
+        == _locked_hash(session, context, project_id, suite_id, purpose)
+    )
+    if not same:
+        raise _fail("evaluation_run_conflict")
+    return ReplayableRun(run=existing, cases=tuple(cases))
 
 
 def record_evaluation_run(

@@ -143,6 +143,8 @@ from app.evaluation.evaluation_run_store import (
     CaseTermination,
     EvaluationRunActor,
     EvaluationRunError,
+    ReplayableRun,
+    find_replayable_run,
 )
 from app.evaluation.evaluation_suite_crud import EvaluationSuiteNotFoundError
 from app.target_connectors.isolated_real_tool_backend_adapter_contract_tests import (
@@ -1193,6 +1195,53 @@ def _stray_threads(
     return stray
 
 
+def _find_replay(
+    request: JobRequest,
+    open_session: SessionOpener,
+    context: TenantContext,
+    route: GatewayRoute | None,
+) -> ReplayableRun | None:
+    """FTF-0615 F2-C: the run already recorded under the request's bridge run id, if it is this
+    same run (see `find_replayable_run`); None when there is none."""
+    with open_session() as session:
+        return find_replayable_run(
+            session,
+            context,
+            actor=request.actor,
+            project_id=request.project_id,
+            bridge_run_id=request.bridge_run_id,
+            suite_id=request.suite_id,
+            purpose="development",
+            model_version_id=request.model_version_id,
+            baseline_catalog_entry_id=request.baseline_catalog_entry_id,
+            identity={
+                "source_fingerprint": request.expected_source_fingerprint,
+                "model_route": None if route is None else route.alias,
+                "model_route_connection_id": None if route is None else str(route.connection_id),
+            },
+        )
+
+
+def _replayed(replay: ReplayableRun, case_set: SuiteCaseSet) -> JobResult:
+    """The stored run as this attempt's result: its stored status and each case's stored outcome
+    (its termination reason, or its status for a run recorded without one), never recomputed."""
+    keys = {case.case_id: case.case_key for case in case_set.cases}
+    outcomes = tuple(
+        sorted(
+            (keys.get(str(case.case_id), str(case.case_id)), case.termination_reason or case.status)
+            for case in replay.cases
+        )
+    )
+    return JobResult(
+        status="recorded",
+        code=None,
+        evaluation_run_id=replay.run.id,
+        run_status=replay.run.status,
+        replayed=True,
+        case_outcomes=outcomes,
+    )
+
+
 def _load_suite(
     request: JobRequest, open_session: SessionOpener, context: TenantContext
 ) -> SuiteCaseSet:
@@ -1282,6 +1331,19 @@ def run_development_suite(
     adapter = registered.build()
     if adapter.attest().source_fingerprint != request.expected_source_fingerprint:
         return _blocked("target_identity_mismatch")
+    # FTF-0615 F2-C: a retry of a run already recorded under this bridge run id (its record's
+    # acknowledgement was lost: `evaluation_store_unavailable` after the commit) reports that run,
+    # with its STORED status and outcomes, and runs nothing. Asked only now, after every check a
+    # fresh run passes (target, adapter, storage, component lock, the suite read under the
+    # caller's role, the route, the adapter's identity).
+    try:
+        replay = _find_replay(request, open_session, context, route)
+    except EvaluationRunError as exc:
+        return _blocked(exc.code)
+    except _STORE_DOWN:
+        return _blocked(CODE_STORE_UNAVAILABLE)
+    if replay is not None:
+        return _replayed(replay, case_set)
 
     limited = LimitedRuntimeAdapter(adapter, request.limits)
     hook = BridgeHook(
