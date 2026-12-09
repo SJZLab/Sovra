@@ -133,7 +133,7 @@ def _checkpoint_entry(
 ) -> dict[str, Any]:
     listed = sorted([name, size, sha] for name, size, sha in files)
     names = {name for name, _size, _sha in listed}
-    reasons = sorted({reason for name, reason in _RESUME_FILES.items() if name not in names})
+    reasons = sorted({_RESUME_FILES[name] for name in set(_RESUME_FILES) - names})
     if not _order_reproducible(config):
         reasons.append("dataloader_order_not_reproducible")
     return {

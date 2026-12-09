@@ -179,6 +179,13 @@ def manifest_suite() -> None:
         built.sha256 == doc["manifest_sha256"] == cm.manifest_sha256(doc),
     )
     check(
+        "M7a only the field named exactly manifest_sha256 is left out of the hash",
+        all(
+            cm.manifest_sha256({**doc, key: "x"}) != built.sha256
+            for key in ("MANIFEST_SHA256", " manifest_sha256", "manifest_sha256 ")
+        ),
+    )
+    check(
         "M7b any identity changes the hash",
         all(
             build(**{key: value}).sha256 != built.sha256
@@ -246,6 +253,7 @@ def eligibility_suite() -> None:
     for label, config in (
         ("sample packing on", {**CONFIG, "sample_packing": True}),
         ("dataloader workers", {**CONFIG, "dataloader_num_workers": 2}),
+        ("sample packing not stated", {**CONFIG, "sample_packing": None}),
         ("no integer seed", {**CONFIG, "seed": None}),
         ("a boolean seed", {**CONFIG, "seed": True}),
     ):
@@ -387,6 +395,16 @@ def reader_suite() -> None:
     ):
         got = cm.resume_eligibility(document, 4)
         check(f"R8b a publication with {label} is not eligible (got {got})", got[0] is False)
+    check(
+        "R9a the identities compared are the four the publication records",
+        sorted(cm._PUBLICATION_IDENTITIES)
+        == [
+            "base_manifest_sha256",
+            "component_lock_sha256",
+            "config_sha256",
+            "training_config_sha256",
+        ],
+    )
     for name in cm._PUBLICATION_IDENTITIES:
         for label, other in (("another", {**good, name: "9" * 64}), ("no", dict(good))):
             if label == "no":
@@ -467,6 +485,10 @@ def supervisor_suite() -> None:
         and manifest["config"]["config_sha256"] == compiled.config_sha256
         and manifest["model"]["base_manifest_sha256"] == receipt.base_manifest_sha256
         and manifest["model"]["component_lock_sha256"] == receipt.component_lock_sha256
+        and manifest["model"]["dependency_tuple"] == dict(sorted(compiled.dependency_tuple.items()))
+        and len(compiled.dependency_tuple) > 0
+        and manifest["artifact"]["files"] == sorted(list(f) for f in receipt.artifact.files)
+        and len(receipt.artifact.files) > 0
         and [d["sha256"] for d in manifest["data"]] == [d.sha256 for d in compiled.datasets],
     )
     check(
