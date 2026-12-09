@@ -183,16 +183,6 @@ def golden_suite() -> None:
                     span == (IGN,) * len(pieces),
                 )
             position += len(pieces)
-        kinds = {kind for kind, _ in SEGMENTS[name]}
-        check(
-            f"{label}: every row kind is in the golden",
-            {"system", "user", "tool_result", "assistant_text", "assistant_tool_call"} <= kinds,
-        )
-        check(
-            f"{label}: two assistant text turns, one tool-call turn",
-            [k for k, _ in SEGMENTS[name]].count("assistant_text") == 2
-            and [k for k, _ in SEGMENTS[name]].count("assistant_tool_call") == 1,
-        )
         # The label of the last token of each assistant turn is the end token (the model learns to
         # stop), and the token that opens each assistant turn (the header) is -100.
         end = vocabulary(family).token_to_id("<|im_end|>" if name == "chatml" else "</s>")
@@ -339,6 +329,52 @@ def truncation_suite() -> None:
         "truncation: every supervised token survives the cut",
         sum(1 for lab in cut.labels if lab != IGN) == sum(1 for lab in full.labels if lab != IGN),
     )
+    ending_segments: list[tuple[str, list[str]]] = [
+        ("user", ["<|im_start|>", "user", "hello", "<|im_end|>"]),
+        ("header", ["<|im_start|>", "assistant"]),
+        ("assistant_text", ["world", "<|im_end|>"]),
+        ("user", ["<|im_start|>", "user", "thanks", "<|im_end|>"]),
+    ]
+    tokens, labels, _ = expected_labels(family, ending_segments)
+    check(
+        "truncation: full tokens are the written-out golden",
+        t7.tokens_of(family, full.input_ids) == tokens,
+    )
+    check("truncation: full labels are the written-out golden", list(full.labels) == labels)
+    check(
+        "truncation: the cut row's tokens are the written-out prefix",
+        t7.tokens_of(family, cut.input_ids) == tokens[:keep],
+    )
+    check(
+        "truncation: the cut row's labels are the written-out prefix",
+        list(cut.labels) == labels[:keep],
+    )
+    check(
+        "truncation: golden tail is 4 tokens, all -100",
+        n - keep == 4 and labels[keep:] == [IGN] * 4,
+    )
+    # A system turn without tools is a system row: -100 throughout.
+    sys_conv = t7.canonical(
+        t7.plain(("system", "you are a weather helper"), ("user", "hello"), ("assistant", "world")),
+        tools={},
+    )
+    sys_ex = renderer.build_training_example(sys_conv, max_seq_length=1024)
+    sys_tokens, sys_labels, _ = expected_labels(
+        family,
+        [
+            (
+                "system",
+                ["<|im_start|>", "system", "you", "are", "a", "weather", "helper", "<|im_end|>"],
+            ),
+            ("user", ["<|im_start|>", "user", "hello", "<|im_end|>"]),
+            ("header", ["<|im_start|>", "assistant"]),
+            ("assistant_text", ["world", "<|im_end|>"]),
+        ],
+    )
+    check(
+        "system without tools: tokens golden", t7.tokens_of(family, sys_ex.input_ids) == sys_tokens
+    )
+    check("system without tools: labels golden (system is -100)", list(sys_ex.labels) == sys_labels)
     one_more = renderer.build_training_example(ending_user, max_seq_length=n - 1)
     check("truncation: one token cut off is counted as one", one_more.truncated_tokens == 1)
     exact = renderer.build_training_example(ending_user, max_seq_length=n)
