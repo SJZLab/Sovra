@@ -1020,11 +1020,14 @@ def validate_with_pinned_vllm(
         raise VllmServingConfigError(
             "vllm_engine_not_installed", "pinned_engine_environment_absent", state=STATE_BLOCKED
         )
-    payload = {
+    payload: dict[str, object] = {
         "argv": list(compiled.argv),
         "namespace_keys": sorted(compiled.expected_namespace),
         "engine_keys": sorted(compiled.expected_engine),
     }
+    if compiled.tool_call_parser is not None:
+        # FTF-1006-P2: also ask the release for its own tool-call parser registry
+        payload["tool_parsers"] = True
     with tempfile.TemporaryDirectory(prefix="vllm-probe-") as home:
         environment = {
             **compiled.environment,

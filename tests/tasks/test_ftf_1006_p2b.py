@@ -403,6 +403,15 @@ def registry_suite(fx: Any) -> None:
         'result["tool_parsers"] = sorted(ToolParserManager.list_registered())' in probe_source
         and "from vllm.tool_parsers import ToolParserManager" in probe_source,
     )
+    asked = p1.StandIn(fx.base, json.dumps(p1.good_probe(tools, tool_parsers=["hermes"])) + "\n")
+    sc.validate_with_pinned_vllm(tools, engine_python=asked.path)
+    quiet = p1.StandIn(fx.base, json.dumps(p1.good_probe(compiled(fx))) + "\n")
+    sc.validate_with_pinned_vllm(compiled(fx), engine_python=quiet.path)
+    check(
+        "registry: the registry is asked for exactly when a parser is compiled in (the certified request is unchanged otherwise)",
+        json.loads(asked.seen()["stdin"]).get("tool_parsers") is True
+        and "tool_parsers" not in json.loads(quiet.seen()["stdin"]),
+    )
 
 
 def plan_text_suite(fx: Any) -> None:

@@ -69,7 +69,6 @@ def main() -> int:
         from vllm.engine.arg_utils import AsyncEngineArgs
         from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
         from vllm.plugins import load_plugins_by_group
-        from vllm.tool_parsers import ToolParserManager
         from vllm.utils.argparse_utils import FlexibleArgumentParser
 
         parser = make_arg_parser(FlexibleArgumentParser(prog="vllm serve", exit_on_error=False))
@@ -86,8 +85,11 @@ def main() -> int:
             # what vLLM itself would load (e.g. the runtime LoRA resolvers), not what we hope
             "general_plugins_loaded": len(load_plugins_by_group("vllm.general_plugins")),
         }
-        # FTF-1006-P2: the tool-call parser names this release itself registers
-        result["tool_parsers"] = sorted(ToolParserManager.list_registered())
+        if request.get("tool_parsers") is True:
+            # FTF-1006-P2: the tool-call parser names this release itself registers
+            from vllm.tool_parsers import ToolParserManager
+
+            result["tool_parsers"] = sorted(ToolParserManager.list_registered())
         result["ok"] = True
     except BaseException as exc:  # argparse exits with SystemExit; report the class only
         result["error"] = type(exc).__name__

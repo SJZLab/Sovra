@@ -71,6 +71,7 @@ __all__ = [
     "approve_for_serving",
     "create_deployment",
     "get_deployment",
+    "tool_calls_of",
     "transition_deployment",
 ]
 
@@ -118,6 +119,11 @@ ERROR_CODES: Final[Mapping[str, str]] = {
     "transition_refused": "the lifecycle does not allow this state change",
     "state_changed": "the deployment changed state meanwhile",
 }
+
+
+TOOL_CALLS_SERVED: Final = "served"
+TOOL_CALLS_NOT_SERVED: Final = "not_served"
+TOOL_CALLS_UNKNOWN: Final = "unknown"
 
 
 class ServingDeploymentError(Exception):
@@ -362,6 +368,19 @@ def create_deployment(
         },
     )
     return deployment
+
+
+def tool_calls_of(
+    session: Session, context: TenantContext, project_id: uuid.UUID, model_version_id: uuid.UUID
+) -> str:
+    """FTF-1006-P2: whether deployments of this model version serve tool calls, from the parser
+    import validation recorded on it: `served`, `not_served` (no parser recorded) or `unknown`
+    (the version is not readable in this tenant and project)."""
+    try:
+        version = get_model_version(session, context, project_id, model_version_id)
+    except ModelVersionNotFoundError:
+        return TOOL_CALLS_UNKNOWN
+    return TOOL_CALLS_NOT_SERVED if version.tool_call_parser is None else TOOL_CALLS_SERVED
 
 
 def get_deployment(
