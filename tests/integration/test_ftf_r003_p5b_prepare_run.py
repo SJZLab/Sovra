@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+# ruff: noqa: E501
+# mypy: disable-error-code="misc,attr-defined,arg-type,union-attr,index"
+"""FTF-R003-P5b -- `training-job prepare` then `training-job run` on real PostgreSQL 16, as the
+restricted `sovra_app` role, with the real pinned Axolotl on CPU.
+
+Both commands are started through the worker's own entry point
+(`workers.training.__main__.main`) with the environment a worker has (`SOVRA_DATABASE_URL` = the
+application role, `SOVRA_STORAGE_*`, `SOVRA_TRAINING_WORK_DIR`). Real, written by the real stores:
+
+  - four datasets created through the FTF-0501 upload store with REAL JSONL bytes, their
+    mappings proposed and approved, a split manifest proposed and locked through the FTF-0519
+    store (tests/integration/test_ftf_r003_p5a_mount.py's chain);
+  - a ready, licensed `private_s3` base artifact row (the FTF-R003 tiny model) and a training
+    experiment created through `create_training_experiment` against that manifest;
+  - a device lease acquired through `SqlLeaseStore` (a SIMULATED inventory device; the run is on
+    CPU) and the real heartbeat store (`compute_lease_heartbeats`).
+
+Where the bytes live. `--object-store seaweedfs` (the CI job `training-prepare-integration`): the
+dataset bytes are in the live SeaweedFS bucket and the command reads them with the upload-store
+client it builds itself from `SOVRA_STORAGE_*` (no seam). Without the flag (a machine with no
+object store): the dataset bytes are in the P5a storage stand-in, handed to the REAL `SqlJobSource`
+the command would build. In both, the base artifact is fetched from the FTF-0706 store stand-in at
+the entry point's `ARTIFACT_FETCH` seam and the job identity key is the secret manager's, swapped
+(as tests/integration/test_ftf_r003_p4_lease.py does): a worker command has no way yet to name a
+connection policy for a private object-store endpoint (disclosed; the real SeaweedFS base load is
+tests/integration/test_ftf_0706_base_artifact_loading_s3.py).
+
+  - L1 prepare: PREPARED; `data/` holds exactly the locked manifest's train / validation records
+    (the reader's canonical messages, in row order); the first beat is a real row binding the
+    lease to this project, job and worker; nothing but heartbeat rows was written;
+  - L2 run: COMPLETED on CPU by the real pinned Axolotl, on the config the experiment stored;
+    the publication exists; the lease kept beating;
+  - L3 a second prepare: ALREADY_PREPARED, the same digest, no new beat;
+  - L4 Law 12 and scope, each refused before anything is mounted, with no beat, nothing in the
+    work directory and no row written: a dataset version of another project and of another
+    organization, one that is not approved (not locked), one whose frozen hash is not the
+    experiment's, a tampered assignment (a train row turned final-qualification), a source
+    dataset turned held-out after the lock; another organization's or project's caller; another
+    organization's lease;
+  - L5 a fault after the first beat (the stored bytes changed after the lock): typed, the lease
+    beaten once, and nothing left in the work directory.
+
+Requires SOVRA_DATABASE_URL (migration-owner role) and SOVRA_APP_DB_PASSWORD.
+Run as CI does: uv run --no-sync python3 tests/integration/test_ftf_r003_p5b_prepare_run.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+API_ROOT = ROOT / "apps" / "api"
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(API_ROOT))
+sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+sys.path.insert(0, str(ROOT / "tests" / "integration"))
+
+
+def _load(name: str, rel: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    with contextlib.redirect_stdout(io.StringIO()):
+        spec.loader.exec_module(module)
+    return module
+
+
+import ftf_r003_fixture as fix  # noqa: E402
+import test_ftf_0519_p1_split_manifests as split_proof  # noqa: E402
+
+p5a = _load("ftf_r003_p5a_live", "tests/integration/test_ftf_r003_p5a_mount.py")
+exp = _load("ftf_0701_p2_live", "tests/integration/test_ftf_0701_p2_training_experiments.py")
+auto = _load("ftf_0702_p2_live", "tests/integration/test_ftf_0702_p2_auto_inputs.py")
+
+from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
+from workers.training import __main__ as cli  # noqa: E402
+from workers.training import auto_input_recording as recording  # noqa: E402
+from workers.training import local_nvidia_provider as lp  # noqa: E402
+from workers.training import training_job_prepare as tp  # noqa: E402
+from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
+from workers.training.device_lease_binding import SqlLeaseStore  # noqa: E402
+
+from app.datasets.dataset_object_source import DatasetObjectStorage  # noqa: E402
+from app.datasets.direct_object_storage_upload import UploadStorageSettings  # noqa: E402
+
+CID = "FTF-R003-P5b"
+FAILURES: list[str] = []
+CHECKS = [0]
+GIB = 1 << 30
+HOLDER, WORKER = "holder-r003p5b", "worker-r003p5b"
+HEARTBEATS = "compute_lease_heartbeats"
+
+
+def check(description: str, condition: object) -> None:
+    CHECKS[0] += 1
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {description}")
+
+
+def finish() -> None:
+    FAILURES.extend(p5a.FAILURES)
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"{len(FAILURES)} of {CHECKS[0]} {CID} check(s) failed")
+        sys.exit(1)
+    print(f"{CID} prepare then run on real PostgreSQL: all {CHECKS[0]} checks passed")
+    sys.exit(0)
+
+
+class Live:
+    """Everything the sections share."""
+
+    def __init__(self, env: Any, app_url: str, object_store: str) -> None:
+        self.env = env
+        self.app_url = app_url
+        self.object_store = object_store
+        self.proof = p5a.Proof(env)
+        self.proof.seed()
+        self.w = self.proof.w
+        self.org = env.org1
+        self.project = self.w.project_id
+        self.work = Path(tempfile.mkdtemp(prefix="ftf-r003-p5b-"))
+        self.server_key = os.urandom(32)
+        self.suffix = uuid.uuid4().hex[:8]
+        self.devices = 0
+        self.leases = SqlLeaseStore(env.factory, self.org, request_id="req-r003p5b")
+        self.environ = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("SOVRA_")},
+            "SOVRA_DATABASE_URL": app_url,
+            "SOVRA_HEARTBEAT_INTERVAL_SECONDS": "5",
+            "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "60",
+            "SOVRA_TRAINING_WORK_DIR": str(self.work),
+            **self._storage_environment(),
+        }
+        # the experiment fixture of FTF-0701-P2, on the P5a world (its datasets hold real bytes)
+        fx = exp.Fixture.__new__(exp.Fixture)
+        fx.env, fx.world, fx.ctx, fx.project_id = env, self.w, self.w.ctx, self.project
+        fx.manifest_id = self.proof.manifest_id
+        fx.frozen = env.scalar(
+            "SELECT frozen_manifest_sha256 FROM dataset_split_manifests WHERE id=:m",
+            m=self.proof.manifest_id,
+        )
+        self.fx = fx
+        self.artifact = auto.Artifact(fx, "p5b-base", fix.model_files())
+        fx.artifact_id = self.artifact.id
+        fx.budget()
+        self.experiment = self.create_experiment("p5b-experiment")
+        if object_store == "seaweedfs":
+            self._upload_datasets()
+
+    # ---- storage ---------------------------------------------------------------------------
+    def _storage_environment(self) -> dict[str, str]:
+        if self.object_store == "seaweedfs":
+            return {k: v for k, v in os.environ.items() if k.startswith("SOVRA_STORAGE_")}
+        connection = fix.fx.CONNECTION
+        return {
+            "SOVRA_STORAGE_S3_SCHEME": connection.endpoint.scheme,
+            "SOVRA_STORAGE_S3_HOST": connection.endpoint.host,
+            "SOVRA_STORAGE_S3_PORT": str(connection.endpoint.port),
+            "SOVRA_STORAGE_S3_REGION": connection.endpoint.region,
+            "SOVRA_STORAGE_S3_ACCESS_KEY": connection.credentials.access_key,
+            "SOVRA_STORAGE_S3_SECRET_KEY": connection.credentials.secret_key,
+        }
+
+    def _upload_datasets(self) -> None:
+        """The datasets' real bytes into the live bucket, under each upload session's own key."""
+        settings = UploadStorageSettings.from_env(self.environ)
+        assert settings is not None, "SOVRA_STORAGE_* must name the live object store"
+        client = settings.client()
+        client.ensure_bucket(settings.bucket)
+        for key, data in self.proof.storage.objects.items():
+            client.put_object(settings.bucket, key, data)
+        self.live_storage = DatasetObjectStorage(client=client, bucket=settings.bucket)
+
+    def put(self, key: str, data: bytes) -> None:
+        """Replaces a dataset's stored bytes wherever the command reads them."""
+        self.proof.storage.objects[key] = data
+        if self.object_store == "seaweedfs":
+            self.live_storage.client.put_object(self.live_storage.bucket, key, data)
+
+    # ---- seeding ---------------------------------------------------------------------------
+    def create_experiment(self, name: str) -> Any:
+        body = self.fx.body(
+            hyperparameters__max_seq_length=1024,
+            hyperparameters__micro_batch_size=2,
+            hyperparameters__gradient_accumulation_steps=1,
+            hyperparameters__epochs=1,
+            hyperparameters__learning_rate="0.001",
+            hyperparameters__warmup_ratio="0",
+            hyperparameters__weight_decay="0",
+            hyperparameters__gradient_checkpointing=False,
+            hyperparameters__checkpoint_interval_steps=10,
+            hyperparameters__max_checkpoints=50,
+            adapter__lora_rank=4,
+            adapter__lora_alpha=8,
+            adapter__lora_dropout="0",
+            precision__compute_dtype="fp32",
+            method="lora",
+            budget__max_wall_clock_seconds=900,
+        )
+        body["tokenizer"]["revision"] = self.artifact.version
+        created, error = self.fx.create(name, body, f"key-{name}-{self.suffix}")
+        if error is not None:
+            raise error
+        return created.experiment
+
+    def lease(self) -> Any:
+        n = self.devices
+        self.devices += 1
+        device = lp.InventoryDevice(
+            n, "SIMULATED GPU (FTF-R003-P5b)", f"GPU-sim-r003p5b-{self.suffix}-{n}", "550",
+            80 * GIB, 79 * GIB, (8, 0), True,
+        )  # fmt: skip
+        held, _ = self.leases.acquire(f"{HOLDER}-{n}", 10 * GIB, (device,))
+        return held, f"{HOLDER}-{n}"
+
+    def owner_forced(self, sql: str, **params: Any) -> None:
+        """One statement as the migration owner with every trigger off for its transaction
+        (`session_replication_role = replica`): how this proof makes a state the database's own
+        guards refuse, to show the command refuses it too."""
+        from sqlalchemy import text
+
+        with self.env.owner.begin() as connection:
+            connection.execute(text("SET LOCAL session_replication_role = replica"))
+            connection.execute(text(sql), params)
+
+    def forced_experiment(self, label: str, **change: Any) -> uuid.UUID:
+        """A copy of the real experiment row with `change` applied. The plain insert (the owner,
+        guards on) is tried first and its outcome recorded; the row is then written with the
+        guards off."""
+        new_id = uuid.uuid4()
+        columns = [
+            r[0]
+            for r in self.env.rows(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name='training_experiments' ORDER BY ordinal_position"
+            )
+        ]
+        change = {"id": new_id, "name": f"copy-{new_id.hex[:8]}", "idempotency_key": f"copy-{new_id.hex}", **change}  # fmt: skip
+        select = ", ".join(f":{c}" if c in change else c for c in columns)
+        sql = (
+            f"INSERT INTO training_experiments ({', '.join(columns)}) "
+            f"SELECT {select} FROM training_experiments WHERE id=:source"
+        )
+        refusal: str | None = None
+        try:
+            self.env.execute(sql, source=self.experiment.id, **change)
+        except Exception as refused:  # noqa: BLE001 -- the database's own guard
+            refusal = type(refused).__name__
+        else:
+            self.env.execute("DELETE FROM training_experiments WHERE id=:i", i=new_id)
+        check(
+            f"{label}: the database itself refuses to store such an experiment ({refusal})",
+            refusal is not None,
+        )
+        self.owner_forced(sql, source=self.experiment.id, **change)
+        return new_id
+
+    # ---- the commands ----------------------------------------------------------------------
+    def _job_source(self, environ: Any, organization_id: uuid.UUID) -> Any:
+        """Without a live object store: the REAL SqlJobSource the command would build (its own
+        session factory from the environment), reading dataset bytes from the stand-in."""
+        return tp.SqlJobSource(
+            recording.session_factory_from_environment(environ),
+            organization_id,
+            storage=lambda: self.proof.store,
+        )
+
+    def command(self, *argv: str) -> tuple[int, dict[str, Any]]:
+        patches: dict[str, Any] = {
+            "BYOC_IDENTITY_KEY": lambda environ: self.server_key,  # the secret manager, swapped
+            "ARTIFACT_FETCH": self.artifact.store.fetch,
+        }
+        if self.object_store != "seaweedfs":
+            patches["JOB_SOURCE"] = self._job_source
+        saved = {name: getattr(cli, name) for name in patches}
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            for name, value in patches.items():
+                setattr(cli, name, value)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(list(argv), self.environ)
+        finally:
+            for name, value in saved.items():
+                setattr(cli, name, value)
+        try:
+            return code, json.loads(out.getvalue())
+        except ValueError:
+            return code, {"stderr": err.getvalue()[-600:]}
+
+    def prepare(self, lease: Any, holder: str, job: str, **over: str) -> tuple[int, dict[str, Any]]:
+        flags = {
+            "--organization-id": str(self.org),
+            "--project-id": str(self.project),
+            "--experiment-id": str(self.experiment.id),
+            "--job-id": job,
+            "--lease-id": lease.lease_id,
+            "--holder-ref": holder,
+            "--worker-id": WORKER,
+            "--artifact-bucket": auto.t6.BUCKET,
+            "--tenant-key-prefix": auto.t6.TENANT,
+            "--device": "cpu",
+        }
+        flags.update({f"--{k.replace('_', '-')}": v for k, v in over.items()})
+        return self.command("training-job", "prepare", *[x for p in flags.items() for x in p])
+
+    def run(self, lease: Any, holder: str, job: str, directory: str, digest: str) -> tuple[int, dict[str, Any]]:
+        flags = {
+            "--job-directory": directory,
+            "--inputs-sha256": digest,
+            "--organization-id": str(self.org),
+            "--project-id": str(self.project),
+            "--job-id": job,
+            "--lease-id": lease.lease_id,
+            "--holder-ref": holder,
+            "--worker-id": WORKER,
+            "--device": "cpu",
+        }
+        return self.command("training-job", "run", *[x for p in flags.items() for x in p])
+
+    # ---- observations ----------------------------------------------------------------------
+    def beats(self, lease_id: str) -> list[dict[str, Any]]:
+        return [
+            dict(r._mapping)
+            for r in self.env.rows(
+                "SELECT project_id::text AS p, job_id::text AS j, worker_id AS w, provider, "
+                f"holder_ref, last_state, seq FROM {HEARTBEATS} WHERE lease_id = CAST(:l AS uuid)",
+                l=lease_id,
+            )
+        ]
+
+    def counts(self) -> tuple[int, ...]:
+        tables = (*p5a.COUNTED, "training_experiments", "trainable_artifacts", HEARTBEATS)
+        return tuple(int(self.env.scalar(f"SELECT count(*) FROM {t}") or 0) for t in tables)
+
+    def left(self) -> list[str]:
+        return sorted(p.name for p in self.work.iterdir())
+
+    def refused(self, label: str, code: str, **over: str) -> None:
+        """Refused before any work: BLOCKED with the code, no beat on a fresh lease, nothing in
+        the work directory, no row written anywhere."""
+        lease, holder = self.lease()
+        before, left = self.counts(), self.left()
+        exit_code, result = self.prepare(lease, holder, str(uuid.uuid4()), **over)
+        check(
+            f"{label}: BLOCKED {code}, exit 3 ({exit_code} {result})",
+            exit_code == cli.EXIT_BLOCKED
+            and result.get("status") == "BLOCKED"
+            and result.get("code") == code,
+        )
+        check(f"{label}: the lease was not beaten", self.beats(lease.lease_id) == [])
+        check(f"{label}: nothing new in the work directory ({self.left()})", self.left() == left)
+        check(f"{label}: no row was written", self.counts() == before)
+
+
+# ----------------------------------------------------------------------------------------
+def section_prepare_and_run(live: Live) -> None:
+    proof, env = live.proof, live.env
+    lease, holder = live.lease()
+    job = str(uuid.uuid4())
+    before = live.counts()
+    started = time.monotonic()
+    code, prepared = live.prepare(lease, holder, job)
+    prepare_seconds = time.monotonic() - started
+    directory = live.work / live.experiment.config_sha256
+    check(
+        f"L1 prepare: PREPARED, exit 0, the job directory is <work>/<config_sha256> ({code} {prepared})",
+        code == cli.EXIT_SUPPORTED
+        and prepared.get("status") == "PREPARED"
+        and prepared.get("job_directory") == str(directory),
+    )
+    if FAILURES:
+        finish()
+    print(f"prepare on the fixture took {prepare_seconds:.2f} s", flush=True)
+    digest = prepared["inputs_sha256"]
+    check(
+        "L1 the digest is the compiled manifest's, and the manifest records this organization and project",
+        digest == hashlib.sha256((directory / "axolotl" / "compiled.json").read_bytes()).hexdigest()
+        and (lambda j: (j.organization_id, j.project_id))(cc.load_compiled_inputs(directory, digest))
+        == (str(live.org), str(live.project)),
+    )
+    for role in ("train", "validation"):
+        rows = [r for r in proof.view.rows if r.role == role]
+        lines = (directory / "data" / f"{role}.jsonl").read_text("ascii").splitlines()
+        check(
+            f"L1 data/{role}.jsonl holds exactly the locked manifest's {len(rows)} {role} records, in row order",
+            len(rows) == proof.role_count[role]
+            and [json.loads(line)["messages"] for line in lines]
+            == [p5a._plain(proof.content[r.record_id]["messages"]) for r in rows],
+        )
+    check(
+        f"L1 data/ holds the two training roles only ({sorted(p.name for p in (directory / 'data').iterdir())})",
+        sorted(p.name for p in (directory / "data").iterdir()) == ["train.jsonl", "validation.jsonl"],
+    )
+    check(
+        "L1 the compiled train file holds one tokenized row per mounted record",
+        len((directory / "axolotl" / "train.jsonl").read_text().splitlines())
+        == proof.role_count["train"],
+    )
+    beat = live.beats(lease.lease_id)
+    check(
+        f"L1 a real heartbeat row binds the lease to this project, job and worker, `starting` ({beat})",
+        len(beat) == 1
+        and (beat[0]["p"], beat[0]["j"], beat[0]["w"], beat[0]["provider"], beat[0]["holder_ref"], beat[0]["last_state"])
+        == (str(live.project), job, WORKER, "local_nvidia", holder, "starting"),
+    )
+    after = live.counts()
+    check(
+        f"L1 prepare wrote the heartbeat row and nothing else ({before} -> {after})",
+        after[:-1] == before[:-1] and after[-1] == before[-1] + 1,
+    )
+    check(f"L1 no marker is left in the work directory ({live.left()})", live.left() == [directory.name])
+    prepare_seq = beat[0]["seq"]
+
+    code, again = live.prepare(lease, holder, job)
+    check(
+        f"L3 a second prepare: ALREADY_PREPARED with the same digest ({code} {again})",
+        code == cli.EXIT_SUPPORTED
+        and again == {"status": "ALREADY_PREPARED", "job_directory": str(directory), "inputs_sha256": digest},
+    )
+    check(
+        "L3 ...and no new beat",
+        [b["seq"] for b in live.beats(lease.lease_id)] == [prepare_seq],
+    )
+
+    started = time.monotonic()
+    code, result = live.run(lease, holder, job, str(directory), digest)
+    receipt = result.get("receipt", {})
+    steps = proof.role_count["train"] // 2
+    check(
+        f"L2 run: COMPLETED on cpu by the real pinned Axolotl, {steps} steps on the stored config "
+        f"({code} {result}, {time.monotonic() - started:.0f} s)",
+        code == cli.EXIT_SUPPORTED
+        and result.get("status") == "COMPLETED"
+        and receipt.get("device") == "cpu"
+        and receipt.get("global_step") == steps
+        and receipt.get("training_config_sha256") == live.experiment.config_sha256
+        and receipt.get("publication_generation") == 1,
+    )
+    check(
+        "L2 the publication the receipt names exists",
+        (directory / "publication.json").is_file()
+        and receipt.get("publication_sha256")
+        == hashlib.sha256((directory / "publication.json").read_bytes()).hexdigest(),
+    )
+    beat = live.beats(lease.lease_id)
+    check(
+        f"L2 the lease prepare bound kept beating for the same job through the run ({beat})",
+        len(beat) == 1 and beat[0]["j"] == job and beat[0]["seq"] > prepare_seq,
+    )
+    trainers = int(
+        env.scalar(
+            "SELECT count(*) FROM compute_lease_trainers WHERE lease_id = CAST(:l AS uuid)",
+            l=lease.lease_id,
+        )
+        or 0
+    )
+    check(
+        f"L2 the supervised trainers were recorded for the lease by the real store ({trainers})",
+        trainers >= 1,
+    )
+    other = str(uuid.uuid4())
+    code, refused = live.run(lease, holder, other, str(directory), digest)
+    check(
+        f"L2 the same lease for another job: BLOCKED lease_not_found ({refused})",
+        code == cli.EXIT_BLOCKED and refused.get("code") == "lease_not_found",
+    )
+
+
+def section_law12(live: Live) -> None:
+    env, proof = live.env, live.proof
+    other = env.world(f"p5b-other-{live.suffix}")
+    foreign = env.world(f"p5b-foreign-{live.suffix}", org=2)
+
+    # scope of the caller
+    live.refused(
+        "L4 another project's caller asks for this experiment",
+        "experiment_not_found",
+        project_id=str(other.project_id),
+    )
+    lease, holder = live.lease()
+    before = live.counts()
+    code, result = live.prepare(
+        lease,
+        holder,
+        str(uuid.uuid4()),
+        organization_id=str(env.org2),
+        project_id=str(foreign.project_id),
+    )
+    check(
+        f"L4 another organization's caller with this organization's lease and experiment: "
+        f"BLOCKED lease_not_found ({code} {result})",
+        code == cli.EXIT_BLOCKED and result.get("code") == "lease_not_found",
+    )
+    check(
+        "L4 ...no beat, no row, nothing left",
+        live.beats(lease.lease_id) == [] and live.counts() == before,
+    )
+
+    # Dataset versions the store and the database both refuse to bind to an experiment: each is
+    # forced by the migration owner with the guards off, then refused by the command.
+    elsewhere = live.forced_experiment(
+        "L4 an experiment in another project on this project's dataset version",
+        project_id=other.project_id,
+    )
+    live.refused(
+        "L4 a dataset version approved for another project",
+        "dataset_version_not_found",
+        project_id=str(other.project_id),
+        experiment_id=str(elsewhere),
+    )
+    abroad = live.forced_experiment(
+        "L4 an experiment in another organization on this organization's dataset version",
+        organization_id=env.org2,
+        project_id=foreign.project_id,
+    )
+    lease2 = SqlLeaseStore(env.factory, env.org2, request_id="req-r003p5b-org2")
+    device = lp.InventoryDevice(
+        0, "SIMULATED GPU (FTF-R003-P5b)", f"GPU-sim-r003p5b-{live.suffix}-org2", "550",
+        80 * GIB, 79 * GIB, (8, 0), True,
+    )  # fmt: skip
+    held2, _ = lease2.acquire("holder-org2", 10 * GIB, (device,))
+    before, left = live.counts(), live.left()
+    code, result = live.prepare(
+        held2,
+        "holder-org2",
+        str(uuid.uuid4()),
+        organization_id=str(env.org2),
+        project_id=str(foreign.project_id),
+        experiment_id=str(abroad),
+    )
+    check(
+        f"L4 a dataset version approved for another organization: BLOCKED "
+        f"dataset_version_not_found ({code} {result})",
+        code == cli.EXIT_BLOCKED and result.get("code") == "dataset_version_not_found",
+    )
+    check(
+        "L4 ...no beat, no row, nothing mounted",
+        live.beats(held2.lease_id) == [] and live.counts() == before and live.left() == left,
+    )
+
+    # Not approved: the locked manifest forced back to `proposed` (its lock columns cleared, as
+    # the table's own check requires), then restored exactly.
+    saved = dict(
+        env.rows(
+            "SELECT locked_at, approved_by, frozen_manifest_sha256, "
+            "reviewed_leakage_report_sha256 FROM dataset_split_manifests WHERE id=:m",
+            m=proof.manifest_id,
+        )[0]._mapping
+    )
+    live.owner_forced(
+        "UPDATE dataset_split_manifests SET status='proposed', locked_at=NULL, approved_by=NULL, "
+        "frozen_manifest_sha256=NULL, reviewed_leakage_report_sha256=NULL WHERE id=:m",
+        m=proof.manifest_id,
+    )
+    try:
+        live.refused(
+            "L4 a dataset version whose approval is missing (proposed, not locked)",
+            "dataset_version_not_approved",
+        )
+    finally:
+        live.owner_forced(
+            "UPDATE dataset_split_manifests SET status='locked', locked_at=:locked_at, "
+            "approved_by=:approved_by, frozen_manifest_sha256=:frozen_manifest_sha256, "
+            "reviewed_leakage_report_sha256=:reviewed_leakage_report_sha256 WHERE id=:m",
+            m=proof.manifest_id,
+            **saved,
+        )
+    changed = live.forced_experiment(
+        "L4 an experiment whose frozen hash is not its locked manifest's",
+        frozen_manifest_sha256="0" * 64,
+    )
+    live.refused(
+        "L4 a locked version whose frozen hash is not the experiment's",
+        "dataset_version_changed",
+        experiment_id=str(changed),
+    )
+    # Law 12: held-out data inside the version, forced after the lock.
+    victim = next(r for r in proof.view.rows if r.role == "train")
+    live.owner_forced(
+        "UPDATE dataset_split_assignments SET role='final_qualification' "
+        "WHERE manifest_id=:m AND record_id=:r",
+        m=proof.manifest_id,
+        r=victim.record_id,
+    )
+    try:
+        live.refused(
+            "L4 Law 12: a train record of the locked version turned final-qualification",
+            "manifest_tampered",
+        )
+    finally:
+        live.owner_forced(
+            "UPDATE dataset_split_assignments SET role='train' "
+            "WHERE manifest_id=:m AND record_id=:r",
+            m=proof.manifest_id,
+            r=victim.record_id,
+        )
+    live.owner_forced(
+        "UPDATE datasets SET purpose='held_out_evaluation' WHERE id=:d", d=proof.train.id
+    )
+    try:
+        live.refused(
+            "L4 Law 12: a source dataset of the train rows turned held-out",
+            "dataset_purpose_refused",
+        )
+    finally:
+        live.owner_forced("UPDATE datasets SET purpose='training' WHERE id=:d", d=proof.train.id)
+    lease, holder = live.lease()
+    code, result = live.prepare(lease, holder, str(uuid.uuid4()))
+    check(
+        f"L4 with every forced change undone the version is served again ({code} {result})",
+        code == cli.EXIT_SUPPORTED and result.get("status") == "ALREADY_PREPARED",
+    )
+
+
+def section_fault(live: Live) -> None:
+    """Last: it changes the stored bytes of the training dataset."""
+    proof = live.proof
+    key = proof.keys[proof.train.id]
+    original = proof.storage.objects[key]
+    lease, holder = live.lease()
+    job = str(uuid.uuid4())
+    # a new experiment (another config hash, so another job directory) on the same version
+    saved = live.experiment
+    live.experiment = live.create_experiment("p5b-fault")
+    try:
+        live.put(key, original.replace(b"prompt", b"prompt ", 1))
+        left = live.left()
+        code, result = live.prepare(lease, holder, job)
+        check(
+            f"L5 the stored bytes changed after the lock: typed refusal from the mount ({code} {result})",
+            code == cli.EXIT_BLOCKED and result.get("code") in ("source_unreadable", "record_content_changed"),
+        )
+        beat = live.beats(lease.lease_id)
+        check(
+            f"L5 ...after the first beat (one real row, `starting`) ({beat})",
+            len(beat) == 1 and beat[0]["last_state"] == "starting" and beat[0]["j"] == job,
+        )
+        check(f"L5 ...and nothing is left in the work directory ({live.left()})", live.left() == left)
+        live.put(key, original)
+        code, result = live.prepare(lease, holder, job)
+        check(
+            f"L5 with the bytes restored the same lease prepares the job ({code} {result})",
+            code == cli.EXIT_SUPPORTED and result.get("status") == "PREPARED",
+        )
+    finally:
+        live.put(key, original)
+        live.experiment = saved
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--object-store", choices=("standin", "seaweedfs"), default="standin")
+    options = parser.parse_args()
+    migration_url = split_proof._required_env("SOVRA_DATABASE_URL")
+    app_password = split_proof._required_env("SOVRA_APP_DB_PASSWORD")
+    done = split_proof._alembic(["upgrade", "head"], migration_url)
+    check(f"alembic upgrade head\n{done.stdout}\n{done.stderr}", done.returncode == 0)
+    if FAILURES:
+        finish()
+    env = split_proof.Env()
+    env.owner = create_engine(migration_url)
+    app_url = split_proof._app_role_url(migration_url, app_password)
+    app_engine = create_engine(app_url)
+    check("the app engine is the restricted sovra_app role", app_engine.url.username == "sovra_app")
+    env.factory = sessionmaker(bind=app_engine, expire_on_commit=False)
+    split_proof.seed(env)
+    live = Live(env, app_url, options.object_store)
+    try:
+        section_prepare_and_run(live)
+        section_law12(live)
+        section_fault(live)
+    finally:
+        shutil.rmtree(live.work, ignore_errors=True)
+    finish()
+
+
+if __name__ == "__main__":
+    main()
