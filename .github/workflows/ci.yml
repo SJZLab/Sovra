@@ -670,6 +670,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1005.py
       - name: FTF-1006 negative-test proof (Tool-call compatibility validation -- a structured call with the advertised name and schema-exact arguments through the engine and the LiteLLM route; text-JSON impersonation, wrong parser, truncation and an unconsumed tool result fail; simulated engine and gateway, no GPU)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006.py
+      - name: FTF-1006-P2a negative-test proof (the engine tool-call parser as a recorded fact of a model version -- inferred from the verified chat template by import weights validation and written with chat_template_sha256; unknown or ambiguous markup and adapters record NULL; ORM CHECK and migration 0062 name exactly the pinned parsers; no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p2a.py
       - name: FTF-1206 negative-test proof (Organization gateway policy control -- no widening, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1206.py
       - name: FTF-1206A negative-test proof (Organization gateway policy persistence -- RLS/GRANT migration shape + fault injection, no DB required)
@@ -2559,6 +2561,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real ModelVersion schema/API evidence against the live database
         run: uv run python3 tests/integration/test_ftf_1001_model_version_schema_api.py
+      - name: FTF-1006-P2a -- model_versions.tool_call_parser (migration 0062) on the live database, as sovra_app with row-level security on
+        run: uv run python3 tests/integration/test_ftf_1006_p2a_tool_call_parser.py
 
   api-load-test-integration:
     # FTF-1401: real Postgres + real uvicorn API load-test evidence. Seeds
