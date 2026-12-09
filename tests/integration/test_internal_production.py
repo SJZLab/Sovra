@@ -3418,6 +3418,7 @@ def run_static() -> int:
         + serving_protection_selftest()
         + availability_faults_missed(availability_docs(inventory_text), inventory_text)
         + availability_selftest()
+        + bounded_poll_selftest()
     )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
@@ -5224,6 +5225,57 @@ def forged_token() -> str:
     return f"{head}.{body}.{b64(sig)}"
 
 
+def bounded_poll(
+    probe: Callable[[], str],
+    done: Callable[[str], bool],
+    first_wait: float = 60,
+    tries: int = 3,
+    gap: float = 20,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """L15's wait past a key refresh: `first_wait` seconds, then at most `tries` probes `gap`
+    seconds apart, stopping at the first whose output is `done`; the last output either way."""
+    sleep(first_wait)
+    out = ""
+    for attempt in range(tries):
+        if attempt:
+            sleep(gap)
+        out = probe()
+        if done(out):
+            break
+    return out
+
+
+def _scripted_probe(answers: Any, seen: list[str]) -> str:
+    seen.append(next(answers))
+    return seen[-1]
+
+
+def bounded_poll_selftest() -> int:
+    """Static: the poll stops at the first expected answer, gives up after its tries, and never
+    waits past first_wait + (tries - 1) * gap."""
+    missed = 0
+    for label, answers, want_calls, want_wait, want_out in (
+        ("the first probe answers", ["ok"], 1, 60, "ok"),
+        ("the second probe answers", ["no", "ok", "ok"], 2, 80, "ok"),
+        (
+            "no probe answers: three tries, then the last output",
+            ["no", "no", "no", "ok"],
+            3,
+            100,
+            "no",
+        ),
+    ):
+        waited: list[float] = []
+        seen: list[str] = []
+        probe = functools.partial(_scripted_probe, iter(answers), seen)
+        out = bounded_poll(probe, lambda o: o == "ok", sleep=waited.append)
+        ok = len(seen) == want_calls and sum(waited) == want_wait and out == want_out
+        print(f"{'ok  ' if ok else 'FAIL'} L15 bounded poll: {label}")
+        missed += 0 if ok else 1
+    return missed
+
+
 def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     """L15 (FTF-R008-P2b, Control-plane ruling D2(a)): the operator's README steps in OpenBao (an
     OIDC key, one role per caller and role, an entity that reads tokens), then Temporal's frontend,
@@ -5539,14 +5591,12 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     # Precondition: the fresh token is accepted while OpenBao is unsealed (Temporal holds the key).
     before = describe("before")
     bao("operator", "seal", token=root)
-    # Past one refresh (1m) against the seal.
-    time.sleep(70)
+    # Past one refresh (1m) against the seal: probed until refused (bounded).
+    sealed = bounded_poll(lambda: describe("sealed"), lambda out: "sealed=0" in out)
     health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
-    sealed = describe("sealed")
     unsealed = unseal(unseal_key) if unseal_key else "no unseal key"
-    # Past one refresh after the unseal.
-    time.sleep(70)
-    after = describe("after")
+    # Past one refresh after the unseal: probed until accepted (bounded).
+    after = bounded_poll(lambda: describe("after"), lambda out: "after=1" in out)
     kube("delete", "secret", "temporal-proof-tokens", "temporal-seal-token", "--ignore-not-found")
     live_check(
         "L15",

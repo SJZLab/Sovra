@@ -238,6 +238,16 @@ def ma2_l21_verdict() -> None:
             bool(production.availability_verdict(component, same))
             and bool(production.availability_verdict(component, again)),
         )
+    missed, out = _quiet(production.bounded_poll_selftest)
+    print(out, end="")
+    l15 = Path(production.__file__).read_text(encoding="utf-8")
+    l15 = l15[l15.index("def temporal_auth_live(") : l15.index("def opensearch_fail_closed(")]
+    check(
+        "MA2",
+        "L15's seal waits are a bounded poll (60 s, then at most 3 probes 20 s apart, first expected answer wins), no fixed 70 s sleep",
+        missed == 0 and "time.sleep(70)" not in l15 and l15.count("bounded_poll(") == 2,
+        missed,
+    )
     source = Path(production.__file__).read_text(encoding="utf-8")
     run_live = source[source.index("def run_live() -> int:") :]
     check(
