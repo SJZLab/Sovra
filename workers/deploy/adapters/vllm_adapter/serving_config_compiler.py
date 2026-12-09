@@ -88,6 +88,7 @@ __all__ = [
     "build_vllm_lock_entry",
     "check_vllm_arguments",
     "compile_serving_inputs",
+    "derive_tool_call_parser",
     "validate_with_pinned_vllm",
     "verify_engine_lock",
 ]
@@ -160,6 +161,7 @@ VLLM_SERVING_ERROR_CODES: Final = (
     "serving_flag_not_allowed",
     "serving_value_invalid",
     "telemetry_refused",
+    "tool_parser_unknown",
     "unsafe_weight_format",
     "vllm_config_drifted",
     "vllm_config_rejected",
@@ -508,6 +510,43 @@ def _check_model_directory(directory: Path) -> None:
         raise _fail("remote_code_refused", "model_config_requests_custom_code")
 
 
+def _chat_template(directory: Path) -> str | None:
+    """The chat template text a verified model directory carries (`chat_template.jinja`,
+    `chat_template.json` or `tokenizer_config.json`), or None. Sources that disagree, and a
+    template that is not one text, are refused: the engine would pick one silently."""
+    found: dict[str, None] = {}
+    jinja = directory / "chat_template.jinja"
+    if jinja.is_file():
+        try:
+            found[jinja.read_text(encoding="utf-8")] = None
+        except (OSError, ValueError):
+            raise _fail("serving_value_invalid", "chat_template_unreadable") from None
+    for name in ("chat_template.json", "tokenizer_config.json"):
+        if (directory / name).is_file():
+            template = _read_json(directory / name).get("chat_template")
+            if template is not None and type(template) is not str:
+                raise _fail("serving_value_invalid", "chat_template_is_not_one_text")
+            if template is not None:
+                found[template] = None
+    if len(found) > 1:
+        raise _fail("serving_value_invalid", "chat_template_sources_disagree")
+    return next(iter(found), None)
+
+
+def derive_tool_call_parser(directory: Path) -> str | None:
+    """FTF-1006-P2: the engine tool-call parser for the chat template of a VERIFIED model
+    directory, or None when the template renders no tools (the deployment then serves no tool
+    calls). A template that renders tools must carry the call markup of exactly one pinned
+    parser; anything else is refused before a launch, never guessed."""
+    template = _chat_template(directory)
+    if template is None or _RENDERS_TOOLS.search(template) is None:
+        return None
+    parsers = [parser for markup, parser in TOOL_CALL_MARKUP if markup in template]
+    if len(parsers) != 1:
+        raise _fail("tool_parser_unknown", "template_tool_markup_matches_no_single_pinned_parser")
+    return parsers[0]
+
+
 def _check_adapters(
     request: Mapping[str, Any],
     artifact: VerifiedArtifactRef,
@@ -541,6 +580,14 @@ def _check_adapters(
 # FTF-1006-P2: the engine tool-call parsers a deployment can be started with (names of the pinned
 # release, which re-checks them with its own serve parser in `validate_with_pinned_vllm`).
 TOOL_CALL_PARSERS: Final = ("hermes", "llama3_json", "mistral")
+# The call markup a chat template renders -> the parser that reads that markup back. A template is
+# tool-capable when it reads the `tools` variable at all.
+TOOL_CALL_MARKUP: Final = (
+    ("<tool_call>", "hermes"),
+    ("<|python_tag|>", "llama3_json"),
+    ("[TOOL_CALLS]", "mistral"),
+)
+_RENDERS_TOOLS: Final = re.compile(r"\btools\b")
 
 # Options the compiler emits, with the value check the guard re-applies. Flags take no value.
 _FLAGS: Final = frozenset(
@@ -703,14 +750,16 @@ def compile_serving_inputs(
     declaration: ServingDeclaration,
     artifact: VerifiedArtifactRef,
     adapters: Sequence[ApprovedAdapterRef] = (),
-    tool_call_parser: str | None = None,
 ) -> CompiledServingInputs:
-    """Compiles one approved serving configuration into vLLM process inputs (see module doc)."""
+    """Compiles one approved serving configuration into vLLM process inputs (see module doc).
+    FTF-1006-P2: the tool-call parser is derived here from the verified template; no caller
+    supplies one."""
     config = _checked_config(request, declaration, artifact)
     model_path = _verified_directory(artifact, declaration)
     _check_model_directory(model_path)
     resolved_adapters = _check_adapters(config, artifact, adapters, declaration)
-    return _assemble(config, declaration, artifact, model_path, resolved_adapters, tool_call_parser)
+    parser = derive_tool_call_parser(model_path)
+    return _assemble(config, declaration, artifact, model_path, resolved_adapters, parser)
 
 
 def plan_serving_inputs(
