@@ -1,3 +1,4 @@
+# mypy: disable-error-code="assignment,arg-type,func-returns-value,misc,unused-ignore,name-defined"
 """FTF-1004-P2 -- LoRA adapters served by the live serving controller (local NVIDIA provider).
 
 `python -m workers.deploy serving start` -> `ServingController.start` now serves adapters:
