@@ -548,8 +548,11 @@ class ByocServingController:
             )
             for name, adapter in adapters.items()
         )
+        engine_request = dict(serving)
+        # the version ids are this controller's own key: they never travel to the pod
+        engine_request.pop(ADAPTER_VERSIONS_KEY, None)
         request = {
-            **{key: value for key, value in serving.items() if key != ADAPTER_VERSIONS_KEY},
+            **engine_request,
             "organization_id": approved.organization_id,
             "project_id": approved.project_id,
             "model_version_id": approved.model_version_id,
