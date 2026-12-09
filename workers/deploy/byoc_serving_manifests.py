@@ -14,6 +14,13 @@ Pure builders and checks (no cluster access). Control-plane ruling 2026-12-02:
     container hostPort, which FTF-0805 admission does not check by itself.
   * The weights volume is the declared claim, mounted read-only; the endpoint key is a
     `secretKeyRef` to the declared Secret. Neither comes from a request.
+  * FTF-R008-P2c-S: the pod's PriorityClass is the operator's declaration too
+    (`SOVRA_SERVING_BYOC_PRIORITY_CLASS`): on a cluster that keeps serving above training (the
+    internal production chart's `<release>-serving` class, PreemptLowerPriority, over a training
+    class that never preempts), a training run cannot take the serving pod's place. Declared, the
+    built pod and the admitted pod (server dry run) carry exactly that class, or nothing is
+    created; a `system-` class is refused (those are the cluster's own). Undeclared, the pod names
+    none, as before.
 """
 
 from __future__ import annotations
@@ -40,6 +47,10 @@ _LABEL_KEY: Final = re.compile(
 _LABEL_VALUE: Final = re.compile(r"([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?")
 _SECRET_KEY: Final = re.compile(r"[-._a-zA-Z0-9]{1,253}")
 _MOUNT: Final = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
+# A PriorityClass name is a DNS-1123 subdomain; `system-` names are the cluster's own critical
+# classes, never a serving pod's.
+_PRIORITY_CLASS: Final = re.compile(r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?")
+_RESERVED_PRIORITY_PREFIX: Final = "system-"
 WEIGHTS_VOLUME: Final = "weights"
 _EXPOSING_SPEC_KEYS: Final = ("externalIPs", "externalName", "externalTrafficPolicy")
 
@@ -62,8 +73,16 @@ class ServingPodDeclaration:
     api_key_secret_key: str
     front_port: int
     client: ClientSelector
+    # The PriorityClass the serving pod runs in; None: the pod names none.
+    priority_class: str | None = None
 
     def __post_init__(self) -> None:
+        if self.priority_class is not None and (
+            type(self.priority_class) is not str
+            or not _PRIORITY_CLASS.fullmatch(self.priority_class)
+            or self.priority_class.startswith(_RESERVED_PRIORITY_PREFIX)
+        ):
+            raise ValueError("the priority class must be a DNS-1123 name outside system-")
         if not _DNS_LABEL.fullmatch(self.weights_claim):
             raise ValueError("the weights claim must be a DNS-1123 name")
         if not _MOUNT.fullmatch(self.weights_mount) or "/../" in f"{self.weights_mount}/":
@@ -147,10 +166,17 @@ def serving_container_additions(declaration: ServingPodDeclaration) -> dict[str,
 
 def pod_exposure(pod: Mapping[str, object], declaration: ServingPodDeclaration) -> list[str]:
     """Findings on the admitted pod (server dry run): host networking or ports, the weights claim
-    not the declared one or not read-only, the key not from the declared Secret."""
+    not the declared one or not read-only, the key not from the declared Secret, a declared
+    PriorityClass not the pod's."""
     spec = pod.get("spec") if isinstance(pod.get("spec"), Mapping) else {}
     assert isinstance(spec, Mapping)
     findings = [key for key in ("hostNetwork", "hostPID", "hostIPC") if spec.get(key)]
+    # Declared, the class is exactly the declared one (an undeclared class is left to the
+    # cluster: its global default, if it has one, is the API server's choice).
+    if declaration.priority_class is not None and (
+        spec.get("priorityClassName") != declaration.priority_class
+    ):
+        findings.append("priority_class")
     containers = [*(spec.get("initContainers") or []), *(spec.get("containers") or [])]
     for container in containers:
         for port in container.get("ports") or []:

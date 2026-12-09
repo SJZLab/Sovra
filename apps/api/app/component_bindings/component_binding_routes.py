@@ -250,7 +250,9 @@ def build_component_binding_router(
         return JSONResponse(body, status_code=200)
 
     @router.post(_VALIDATE_PATH)
-    async def validate(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def validate(
         organization_id: uuid.UUID,
         binding_id: uuid.UUID,
         ctx: AuthorizedContext = admin_dependency,

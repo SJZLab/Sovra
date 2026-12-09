@@ -551,7 +551,7 @@ _STEPS_VERDICT: Final = _Verdict(
 )
 # FTF-0615 S4: a model request no case's worker made while a case of the run was live
 CODE_UNATTRIBUTED_MODEL_TURN: Final = "unattributed_model_turn"
-# FTF-0615 S4: the two step bounds of a case (both at `max_steps`); compared by identity
+# FTF-0615 S4: the two step bounds of a case (both at `max_steps`); compared by value
 _BOUND_TURN: Final = "model_turn"
 _BOUND_DISPATCH: Final = "tool_dispatch"
 
@@ -1091,8 +1091,9 @@ class LimitedRuntimeAdapter:
         trace = self._traces.get(case_key)
         if trace is None:
             return False
-        # the runner's own constants, by identity (every verdict stores them)
-        return trace.outcome is _LOOP_VERDICT.outcome or trace.outcome is _STEPS_VERDICT.outcome
+        # the runner's own constants, compared by value (FTF-0615 F1: identity held only while
+        # every runaway outcome was assigned from the same objects)
+        return trace.outcome == _LOOP_VERDICT.outcome or trace.outcome == _STEPS_VERDICT.outcome
 
     def case_termination(self, case_key: str) -> CaseTermination | None:
         """FTF-0615 S3: why the case ended, as stored with its result; None for a case the
@@ -1101,10 +1102,10 @@ class LimitedRuntimeAdapter:
         if trace is None:
             return None
         detection = self._detection(trace)
-        # the runner's own constants: identity, never a string comparison that could be loosened
-        unobserved = detection is TOOL_DETECTION_CALLS_UNOBSERVED
+        # the runner's own constants, compared by value and exactly (never trimmed or re-cased)
+        unobserved = detection == TOOL_DETECTION_CALLS_UNOBSERVED
         ended_by_dispatch_bound = (
-            trace.outcome is _STEPS_VERDICT.outcome and trace.step_bound is _BOUND_DISPATCH
+            trace.outcome == _STEPS_VERDICT.outcome and trace.step_bound == _BOUND_DISPATCH
         )
         if trace.model_turns and not ended_by_dispatch_bound:
             # FTF-0615 S4: a case that made a model request has two step bounds, its model turns
@@ -1147,7 +1148,7 @@ class LimitedRuntimeAdapter:
         """Tool loop detection for a case: the run's backend observation, never whether this case
         started; a state that became unreadable during the case makes it state_unobservable."""
         observation = self._backend_observation
-        if observation is TOOL_DETECTION_ACTIVE and trace.loops.unobservable:
+        if observation == TOOL_DETECTION_ACTIVE and trace.loops.unobservable:
             return TOOL_DETECTION_STATE_UNOBSERVABLE
         return observation
 

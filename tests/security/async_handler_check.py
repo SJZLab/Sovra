@@ -120,7 +120,7 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
         },
         "app/component_bindings/component_binding_routes.py": {
             "component_status": _DB, "create": _AWB, "get_one": _DB, "list_all": _DB,
-            "update": _AWB, "validate": _NET,
+            "update": _AWB,
         },
         "app/costs/cost_profile_routes.py": {
             "create": _AWB, "get_one": _DB, "list_one": _DB, "search": _DB, "verify": _DB,
@@ -144,7 +144,6 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
         },
         "app/datasets/direct_object_storage_upload_routes.py": {
             "create": _AWB, "finalize": _AWB, "part_urls": _AWB, "read_one": _DB,
-            "read_parts": _NET,
         },
         "app/evaluation/evaluation_case_routes.py": {
             "get_one": _DB, "import_batch": _AWB, "list_page": _DB, "patch_one": _AWB,
@@ -155,14 +154,12 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "update": _AWB,
         },
         "app/litellm/connection_routes.py": {
-            "create": _AWB, "get_one": _DB, "list_all": _DB, "models": _NET,
-            "registration_capability": _NET, "revoke": _DB, "update": _AWB, "validate": _NET,
+            "create": _AWB, "get_one": _DB, "list_all": _DB, "revoke": _DB, "update": _AWB,
         },
-        "app/litellm/model_capability_routes.py": {"read_capabilities": _NET},
         "app/litellm/model_catalog_mapping_routes.py": {
             "read_changes": _DB, "read_mapping": _DB, "write_mapping": _AWB,
         },
-        "app/litellm/model_catalog_routes.py": {"catalog": _NET, "probe": _AWB},
+        "app/litellm/model_catalog_routes.py": {"probe": _AWB},
         "app/model_versions/model_import_routes.py": {
             "enqueue": _AWB, "get_one": _DB, "list_all": _DB,
         },
@@ -180,8 +177,7 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "create_export": _AWB, "get_export": _DB, "list_exports": _DB,
         },
         "app/reviews/review_queue_routes.py": {
-            "create_queue": _AWB, "get_queue": _DB, "list_items": _NET, "list_queues": _DB,
-            "reconcile": _NET, "respond": _AWB, "sync_reviewers": _NET,
+            "create_queue": _AWB, "get_queue": _DB, "list_queues": _DB, "respond": _AWB,
         },
         "app/target_connectors/agent_manifest_routes.py": {
             "create": _AWB, "get_one": _DB, "list_all": _DB, "lock_endpoint": _AWB,
@@ -216,6 +212,45 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
     }.items()
     for handler, cls in entries.items()
 }  # fmt: skip
+
+
+# FTF-LOOP1A: the ten handlers that reached the network on the loop, made plain `def`. Each must
+# still be served, and stay a plain `def` (FastAPI's threadpool), never `async def` again.
+DEF_HANDLERS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("app/component_bindings/component_binding_routes.py", "validate"),
+        ("app/datasets/direct_object_storage_upload_routes.py", "read_parts"),
+        ("app/litellm/connection_routes.py", "models"),
+        ("app/litellm/connection_routes.py", "registration_capability"),
+        ("app/litellm/connection_routes.py", "validate"),
+        ("app/litellm/model_capability_routes.py", "read_capabilities"),
+        ("app/litellm/model_catalog_routes.py", "catalog"),
+        ("app/reviews/review_queue_routes.py", "list_items"),
+        ("app/reviews/review_queue_routes.py", "reconcile"),
+        ("app/reviews/review_queue_routes.py", "sync_reviewers"),
+    }
+)
+
+
+def def_handler_violations(
+    app: Any, pinned: frozenset[tuple[str, str]] = DEF_HANDLERS
+) -> list[str]:
+    """A pinned handler that is no longer served, or is `async def` again."""
+    served: dict[tuple[str, str], list[Any]] = {}
+    for route in routes_of(app):
+        served.setdefault((_module_of(route.endpoint), route.endpoint.__name__), []).append(
+            route.endpoint
+        )
+    problems = []
+    for module, handler in sorted(pinned):
+        endpoints = served.get((module, handler))
+        if not endpoints:
+            problems.append(f"{module}: `{handler}` is pinned as a plain def but is not served")
+        elif any(inspect.iscoroutinefunction(e) for e in endpoints):
+            problems.append(
+                f"{module}: `{handler}` is `async def` again -- it reaches the network; keep `def`"
+            )
+    return problems
 
 
 # LOOP-0: dependencies. The distinct dependency callables reachable from a route, pinned, and the
@@ -446,6 +481,7 @@ def _real_app() -> Any:
 def main() -> int:
     app = _real_app()
     routes, problems = violations(app)
+    problems += def_handler_violations(app)
     deps, dep_problems = dependency_violations(app)
     problems += dep_problems
     if problems:
@@ -455,6 +491,7 @@ def main() -> int:
         return 1
     counts = {c: sum(v == c for v in ASYNC_HANDLERS.values()) for c in sorted(CLASSES)}
     print(f"async handler check: {routes} routes, {len(ASYNC_HANDLERS)} async handlers {counts}")
+    print(f"plain-def pin: {len(DEF_HANDLERS)} network-reaching handlers are plain def")
     print(
         f"async dependency check: {deps} dependencies, {len(ASYNC_DEPENDENCIES)} async "
         f"({sorted(set(ASYNC_DEPENDENCIES.values()))}), none blocking"

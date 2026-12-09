@@ -99,7 +99,9 @@ SERVING_START_HELP = (
     "(SOVRA_SERVING_BYOC_KEY_SECRET, SOVRA_SERVING_BYOC_KEY_SECRET_KEY). Job admission "
     "admits exactly those two on the serving pod, the claim mounted read-only, and refuses any "
     "other volume or Secret reference; weights on the claim that differ from the approved "
-    "artifact's digest are refused before the engine starts."
+    "artifact's digest are refused before the engine starts. "
+    "SOVRA_SERVING_BYOC_PRIORITY_CLASS names the PriorityClass the serving pod runs in, so a "
+    "cluster that ranks serving above training keeps it in place; unset, the pod names none."
 )
 
 
