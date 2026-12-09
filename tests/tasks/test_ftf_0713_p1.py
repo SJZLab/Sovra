@@ -502,8 +502,11 @@ def held_out_supervisor_suite() -> None:
         == ("held_out_data_refused", "only_train_and_validation_roles"),
     )
     check(
-        "S7b no publication was written",
-        not (job / "publication.json").exists() and not (job / "publication.json.tmp").exists(),
+        "S7b no publication was written and the output is quarantined",
+        not (job / "publication.json").exists()
+        and not (job / "publication.json.tmp").exists()
+        and not out.exists()
+        and (job / "quarantine").is_dir(),
     )
 
 
@@ -695,13 +698,18 @@ def resume_suite() -> None:
 
 
 def main() -> None:
-    manifest_suite()
-    eligibility_suite()
-    reader_suite()
-    supervisor_suite()
-    held_out_supervisor_suite()
-    symbolic_link_publication_suite()
-    resume_suite()
+    try:
+        manifest_suite()
+        eligibility_suite()
+        reader_suite()
+        supervisor_suite()
+        held_out_supervisor_suite()
+        symbolic_link_publication_suite()
+        resume_suite()
+    except BaseException:
+        # a wrongly accepted resume changes the job the next case needs: show what failed first
+        print("\n".join(FAILURES))
+        raise
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)
