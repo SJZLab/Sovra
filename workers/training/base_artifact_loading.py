@@ -240,12 +240,11 @@ def worker_artifact_policy(connection: PrivateS3ConnectionConfig) -> ConnectionP
     endpoint = classify_destination(
         boundary, BOUNDARY_SURFACE, f"{connection.endpoint.base_url}/"
     ).endpoint
-    if endpoint is None:
-        return default
     try:
-        return endpoint_connection_policy(endpoint)
+        return endpoint_connection_policy(endpoint)  # type: ignore[arg-type]
     except PrivacyBoundaryError:
-        # An endpoint that is not fetchable over HTTP(S) carries no artifact read.
+        # Not declared on `training` (no endpoint), or declared with a scheme that carries no
+        # HTTP(S) read: the boundary's own policy builder refuses both, and the default stands.
         return default
 
 
