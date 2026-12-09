@@ -329,6 +329,11 @@ def compile_suite(fx: Any) -> None:
             ("serving_value_invalid", "argument_value_invalid"),
         ),
         (
+            "a parser name that only resembles a pinned one",
+            (*base, "--enable-auto-tool-choice", "--tool-call-parser", " Hermes"),
+            ("serving_value_invalid", "argument_value_invalid"),
+        ),
+        (
             "a parser plugin",
             (*tools.argv, "--tool-parser-plugin", "/tmp/x.py"),
             ("serving_flag_not_allowed", "argument_not_on_allow_list"),
