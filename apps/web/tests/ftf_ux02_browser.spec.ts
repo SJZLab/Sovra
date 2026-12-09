@@ -414,13 +414,18 @@ describe("[UX02-BROWSER] real-Chromium §72.5 evidence", () => {
       await page.waitForSelector('[data-testid="dataset-source-purpose-to-check-select"]', {
         state: "visible",
       });
+      // FTF-H012-P5: the single free-text credential became each connector's own fields.
+      await page.getByTestId("dataset-source-type-select").selectOption("s3");
       for (const width of [1280, 390]) {
         await page.setViewportSize({ width, height: 900 });
         const problems = await page.evaluate(() => {
           const pairs: [string, string][] = [
             ['label[for="dataset-source-type"]', "dataset-source-type-select"],
             ['label[for="dataset-source-display-name"]', "dataset-source-display-name-input"],
-            ['label[for="dataset-source-credential"]', "dataset-source-credential-input"],
+            [
+              'label[for="dataset-source-setting-s3_secret_access_key"]',
+              "dataset-source-setting-s3_secret_access_key",
+            ],
             [
               'label[for="dataset-source-security-classification"]',
               "dataset-source-security-classification-select",
