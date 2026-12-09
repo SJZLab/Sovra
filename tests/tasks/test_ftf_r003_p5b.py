@@ -1501,7 +1501,9 @@ def direct_suite() -> None:
     # The pre-review's race (round 1): prepare B of the same lease opened A's marker while A was
     # still working; A then finished and removed its marker before B locked the file it had
     # opened. B must not take the unlinked file for a killed prepare's marker.
-    def racing(unlink_marker: bool) -> tuple[tp.PrepareOutcome, fix.Case, Mount, dict[str, Any]]:
+    def racing(
+        unlink_marker: bool, new_marker: bool = False
+    ) -> tuple[tp.PrepareOutcome, fix.Case, Mount, dict[str, Any]]:
         case = fix.build()
         first_store = live.Store()
         live.prepare(case, store=first_store)  # A: the job is PREPARED, its marker removed
@@ -1520,6 +1522,10 @@ def direct_suite() -> None:
         def flock_after_a_finished(descriptor: int, operation: int) -> None:
             if unlink_marker:
                 marker_of(case).unlink(missing_ok=True)  # A removes its marker right now
+            if new_marker:
+                # ...and another prepare of the same lease creates ITS marker at the path: the
+                # same owner text, another file (B still holds the old one open).
+                marker_of(case).write_text(owner_text(case))
             real_flock(descriptor, operation)
 
         tp._complete = complete_once_unfinished  # type: ignore[assignment]
@@ -1543,6 +1549,20 @@ def direct_suite() -> None:
         f"I5 ...the PREPARED directory is untouched (its sentinel included), never a second mount, "
         f"no beat ({seen} {mount.calls})",
         seen == {"same": True, "beats": 0} and mount.calls == [],
+    )
+    outcome, case, mount, seen = racing(unlink_marker=True, new_marker=True)
+    check(
+        f"I5b a NEW marker with the same owner text is at the path before B locks the old one: "
+        f"BLOCKED prepare_in_progress ({outcome})",
+        (outcome.status, outcome.code, outcome.reason)
+        == ("BLOCKED", "prepare_in_progress", "marker_changed_while_it_was_taken"),
+    )
+    check(
+        f"I5c ...the new marker and the directory are untouched, never a second mount, no beat "
+        f"({seen} {mount.calls})",
+        seen == {"same": True, "beats": 0}
+        and mount.calls == []
+        and marker_of(case).read_text() == owner_text(case),
     )
     outcome, case, mount, seen = racing(unlink_marker=False)
     check(
