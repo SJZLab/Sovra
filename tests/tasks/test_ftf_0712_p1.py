@@ -64,6 +64,7 @@ class MemoryStore:
         self.crash_after_puts: int | None = None
         self.truncate_key_containing: str | None = None
         self.lose_key_containing: str | None = None
+        self.append_to_key_containing: str | None = None
 
     def put(self, key: str, data: bytes) -> None:
         if self.crash_after_puts is not None and len(self.puts) >= self.crash_after_puts:
@@ -76,7 +77,11 @@ class MemoryStore:
     def get(self, key: str) -> bytes | None:
         if self.lose_key_containing and self.lose_key_containing in key:
             return None
-        return self.objects.get(key)
+        data = self.objects.get(key)
+        marker = self.append_to_key_containing
+        if data is not None and marker and marker in key:
+            return data + b"\n"
+        return data
 
     def head(self, key: str) -> int | None:
         if self.lose_key_containing and self.lose_key_containing in key:
@@ -165,6 +170,11 @@ def suite_a() -> None:
         published.manifest_sha256 == hashlib.sha256(store.objects[mkey]).hexdigest(),
         "receipt digest is the manifest object's",
     )
+    check(
+        "A7b",
+        (published.run_id, published.step, published.epoch) == ("run-1", 40, 3),  # noqa: E501
+        "receipt carries run, step and epoch",
+    )
     got = read(store, mkey)
     check("A8", got.shards == SHARDS, "reader returns every shard byte for byte")
     check("A9", got.step == 40 and got.epoch == 3, "reader carries step and epoch")
@@ -172,6 +182,77 @@ def suite_a() -> None:
     check(
         "A11", publish(MemoryStore()).manifest_sha256 == published.manifest_sha256, "deterministic"
     )
+
+
+def suite_e() -> None:
+    # Boundaries: step 0 and epoch 0 are valid; names keep their exact spelling.
+    store = MemoryStore()
+    mixed = {"Adapter_Model.bin": b"a", "b.txt": b"b"}
+    published = publish(store, step=0, epoch=0, shards=mixed)
+    got = read(store, published.manifest_key, min_epoch=0)
+    check("E1", got.step == 0 and got.epoch == 0 and got.shards == mixed, "step 0, epoch 0, case")
+    # Exactly the shard cap publishes and reads; one more is refused on both sides.
+    store = MemoryStore()
+    cap = {f"s{i}": b"x" for i in range(1024)}
+    published = publish(store, shards=cap)
+    check("E2", len(read(store, published.manifest_key).shards) == 1024, "1024 shards read")
+    doc = json.loads(store.objects[published.manifest_key])
+    doc["shards"].append({"name": "extra", "size": 1, "sha256": "0" * 64})
+    store.objects[published.manifest_key] = resign(doc)
+    check(
+        "E3",
+        refusal(lambda: read(store, published.manifest_key)) == "manifest_malformed",
+        "1025 shards in a manifest",
+    )
+    # A reader names the run exactly: case and surrounding space are other runs.
+    store = MemoryStore()
+    mkey = publish(store).manifest_key
+    for cid, run in (("E4", "RUN-1"), ("E5", " run-1"), ("E6", "run-1 ")):
+        check(
+            cid,
+            refusal(functools.partial(read, store, mkey, run_id=run)) == "manifest_run_mismatch",
+            run,
+        )  # noqa: E501
+    # Names with whitespace are refused whole, never trimmed.
+    for cid, bad in (("E7", " a"), ("E8", "a\n"), ("E9", "a ")):
+        store = MemoryStore()
+        code = publish_refusal(functools.partial(publish, store, shards={bad: b"x"}))
+        check(cid, code == "checkpoint_input_invalid" and not store.puts, f"{bad!r}: {code}")
+    # Immutability, one rule at a time: shards without a manifest (a crashed first try), and a
+    # manifest over other shards.
+    store = MemoryStore()
+    store.crash_after_puts = 1
+    publish_refusal(lambda: publish(store))
+    store.crash_after_puts = None
+    before = dict(store.objects)
+    code = publish_refusal(
+        lambda: publish(store, shards={**SHARDS, "adapter_model.safetensors": b"Z"})
+    )  # noqa: E501
+    check("E10", code == "checkpoint_shard_exists" and store.objects == before, f"{code}")
+    store = MemoryStore()
+    publish(store)
+    before = dict(store.objects)
+    code = publish_refusal(lambda: publish(store, shards={"other.bin": b"x"}))
+    check("E11", code == "checkpoint_manifest_exists" and store.objects == before, f"{code}")
+    # A store that answers the manifest read-back with extra bytes is not trusted.
+    store = MemoryStore()
+    store.append_to_key_containing = "manifest.json"
+    code = publish_refusal(lambda: publish(store))
+    check("E12", code == "checkpoint_manifest_unverified", f"{code}")
+    # Reader refusals on a validly SIGNED but ill-shaped or duplicated document.
+    store = MemoryStore()
+    mkey = publish(store).manifest_key
+    good = store.objects[mkey]
+    store.objects[mkey] = b'{"step": 1, ' + good[1:]
+    check("E13", refusal(lambda: read(store, mkey)) == "manifest_malformed", "duplicate step key")
+    store.objects[mkey] = b"[1, 2]"
+    check("E14", refusal(lambda: read(store, mkey)) == "manifest_malformed", "a list document")
+    doc = json.loads(good)
+    store.objects[mkey] = resign({**doc, "extra": 1})
+    check("E15", refusal(lambda: read(store, mkey)) == "manifest_malformed", "extra key")
+    del doc["step"]
+    store.objects[mkey] = resign(doc)
+    check("E16", refusal(lambda: read(store, mkey)) == "manifest_malformed", "missing key")
 
 
 def suite_b() -> None:
@@ -365,6 +446,7 @@ def main() -> None:
     suite_b()
     suite_c()
     suite_d()
+    suite_e()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} FTF-0712-P1 check(s) failed")

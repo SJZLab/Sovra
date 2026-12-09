@@ -150,7 +150,7 @@ def publish_checkpoint(
         if store.head(_shard_key(prefix, name)) is not None:
             raise CheckpointPublishError("checkpoint_shard_exists")
     if store.head(_manifest_key(prefix)) is not None:
-        raise CheckpointPublishError("checkpoint_shard_exists")
+        raise CheckpointPublishError("checkpoint_manifest_exists")
     entries = []
     for name in names:
         data = shards[name]
@@ -200,17 +200,10 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _refuse_constant(_: str) -> Any:
-    raise ValueError("non-finite number")
-
-
 def _parse(raw: bytes) -> dict[str, Any]:
     try:
-        doc = json.loads(
-            raw.decode("utf-8"),
-            object_pairs_hook=_no_duplicates,
-            parse_constant=_refuse_constant,
-        )
+        # NaN / Infinity parse to floats, which no manifest field accepts (`_shape`).
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise CheckpointRefused("manifest_malformed") from exc
     if not isinstance(doc, dict) or set(doc) != _MANIFEST_KEYS:
@@ -266,7 +259,8 @@ def read_checkpoint(
         raise CheckpointRefused("manifest_missing")
     doc = _parse(raw)
     shards = _shape(doc)
-    body = {k: v for k, v in doc.items() if k != "signature"}
+    body = dict(doc)
+    del body["signature"]
     if not hmac.compare_digest(_sign(body, signing_key), doc["signature"]):
         raise CheckpointRefused("manifest_signature_invalid")
     if doc["complete"] is not True:
