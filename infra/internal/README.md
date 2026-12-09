@@ -91,8 +91,10 @@ Every response of the web UI carries a `Content-Security-Policy` header, fixed w
 The zero-egress qualification report (FTF-0909) lists the probe `private_boundary_enforced`. It stays `not_run` until this deployment's own evidence is collected. Collect it inside the deployment, with the API image, its manifest and its resolver:
 
 ```sh
-docker compose run --rm --no-deps --entrypoint python factory-api -m app.services.private_boundary_evidence --out /path/to/evidence
+docker compose exec -e SSL_CERT_FILE=/tmp/sovra-ca-bundle.crt factory-api python -m app.services.private_boundary_evidence --out /tmp/evidence
 ```
+
+**Run it with the API's own trust.** The API's start script adds the upload store's CA to the system bundle (`/tmp/sovra-ca-bundle.crt`) and uses it as `SSL_CERT_FILE`. A process started beside it does not inherit that, so the command names the bundle. Without it the collector does not trust the upload store's certificate and records `unreachable:tls_untrusted` for it, which says nothing about the deployment.
 
 **Build the Factory image with its commit.** The image has no git metadata, so it records the commit it was built from, and the evidence is tied to that code version:
 

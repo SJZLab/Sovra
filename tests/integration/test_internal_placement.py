@@ -214,6 +214,15 @@ EVIDENCE_DNS_FORWARDING = "answered"
 # that network and the compose file gives the API no OpenBao address, so the name does not
 # resolve from the API. The collector records the cause class; the check fails and the probe
 # reads failed. Pinned as observed in CI (PR #1345), never softened.
+# The collector runs with the trust the API process runs with. The API's start script
+# (infra/internal/factory/api.sh) adds the upload store's CA to the system bundle and exports it
+# as SSL_CERT_FILE; a one-off container started with another entrypoint skips that script, so the
+# same bundle is built here before the collector starts ($1 is the script).
+EVIDENCE_WITH_API_TRUST = (
+    'cat "$(python -c "import ssl; print(ssl.get_default_verify_paths().openssl_cafile)")" '
+    '"$SOVRA_UPLOAD_CA_FILE" > /tmp/sovra-ca-bundle.crt && '
+    'SSL_CERT_FILE=/tmp/sovra-ca-bundle.crt exec python -c "$1"'
+)
 EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:name_not_resolved"}}
 UPLOAD_REFUSAL_TEXT = "the upload endpoint is not permitted by the private boundary"
 # FTF-R008-P2c-U: the front doors and each one's publishing network (its only members).
@@ -4515,9 +4524,11 @@ def boundary_live_checks(env: dict[str, str]) -> None:
         "--rm",
         "--no-deps",
         "--entrypoint",
-        "python",
+        "sh",
         "factory-api",
         "-c",
+        EVIDENCE_WITH_API_TRUST,
+        "sh",
         boundary_evidence_probe.EVIDENCE_SCRIPT,
         timeout=600,
     )
