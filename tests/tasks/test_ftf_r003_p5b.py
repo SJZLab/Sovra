@@ -1820,7 +1820,10 @@ def wiring_suite() -> None:
     trainer_store.write_audit_event = lambda s, **kw: audits.append(kw)  # type: ignore[assignment]
     try:
         record = sql_store.recorder(lease_id, holder_ref="Holder-9", fencing_epoch=7)
-        answered = record(identity) if callable(record) else "no recorder"
+        try:
+            answered = record(identity) if callable(record) else "no recorder"
+        except hb.HeartbeatRefused as refused:
+            answered = f"refused {refused}"
     finally:
         hb.tenant_scoped_session_for, trainer_store.write_audit_event = saved_scope, saved_audit
     row = session.added[0] if len(session.added) == 1 else None
@@ -1838,7 +1841,7 @@ def wiring_suite() -> None:
     )
     check(
         f"H13 the real store's recorder writes one trainer row for exactly the holder and epoch "
-        f"it was given, in this store's organization and session factory ({written} {opened})",
+        f"it was given, in this store's organization and session factory ({answered} {written} {opened})",
         callable(record)
         and answered is None
         and written == ("LeaseTrainerRow", lease_id, ORG, "Holder-9", 7, host, boot, 4242, 4242, 99)
