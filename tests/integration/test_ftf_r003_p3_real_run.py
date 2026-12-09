@@ -481,12 +481,20 @@ def resume_suite() -> None:
 
 def _republish(job: Path, step: int) -> None:
     """Re-records one checkpoint's hashes in the publication, as if it had been published so."""
+    from workers.training.adapters.axolotl_adapter.checkpoint_manifest import manifest_sha256
+
     document = json.loads((job / "publication.json").read_text())
     for entry in document["checkpoints"]:
         if entry["step"] == step:
             again = sv._publish(job / "output" / f"checkpoint-{step}", step)
             entry["files"] = [list(f) for f in again.files]
             entry["manifest_sha256"] = again.manifest_sha256
+            # FTF-0713-P1: a re-publication re-records the checkpoint in the hash manifest too
+            # (unsigned until FTF-0712), or the resume refuses it before its contents are read.
+            for listed in document["manifest"]["checkpoints"]:
+                if listed["step"] == step:
+                    listed["files"] = sorted(entry["files"])
+            document["manifest"]["manifest_sha256"] = manifest_sha256(document["manifest"])
     (job / "publication.json").write_text(json.dumps(document))
 
 
