@@ -1,0 +1,521 @@
+"""LOOP-0 task proof (no database): role checks and other request dependencies off the event loop.
+
+The API runs one uvicorn process with one event loop. `require_role` -- the dependency on 144 of
+the 150 routes -- is `async` (it awaits a mutating request's body for the tenant cross-check) and
+then ran the role lookup, a synchronous PostgreSQL query, ON the loop: a lookup the database held
+(a lock, a slow statement) stalled every request in the process. The my-role guard did the same
+without awaiting anything.
+
+D  tests/security/async_handler_check.py walks every dependency reachable from a route of the
+   real app: 3 distinct dependencies (pinned), the async ones listed with their class, none
+   blocking (`require_role` truly_async, the evaluation-case size guard inert, the my-role guard a
+   plain `def`); on demo apps an unlisted async dependency, a wrongly listed one, a stale entry, a
+   blocking class, a sub-dependency and a miscount are each refused.
+B  behaviour on a real uvicorn loop, with the REAL `require_role` and my-role guard and a role
+   lookup that holds organization A's answer until released: while A's lookup is held, an
+   unguarded request, a guarded request refused before any lookup (401, 400, 403
+   tenant_mismatch on a mutating body) and organization B's guarded requests (GET and a
+   mutating POST, and the my-role guard) are all answered within IN_FLIGHT_S; A's own request
+   then completes with its role once released. The same app with the lookup called on the loop
+   (the code before LOOP-0) stalls B: that half is required RED.
+T  tenant context stays explicit: the lookup receives the organization from the path as an
+   argument, on whatever thread runs it; 32 interleaved requests from two organizations on the
+   threadpool each get their own organization's role (and a refusal for the other's).
+
+The live proof (real server process, PostgreSQL holding the lookup) is
+tests/integration/test_loop_0_role_lookup_off_loop.py.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+sys.path.insert(0, str(ROOT / "tests" / "security"))
+
+import async_handler_check as ahc  # noqa: E402
+from fastapi import Depends, FastAPI, HTTPException, Request  # noqa: E402
+
+from app.auth import my_role_routes  # noqa: E402
+from app.auth.rbac_middleware import (  # noqa: E402
+    AuthenticatedPrincipal,
+    AuthorizedContext,
+    Role,
+    TenantResolutionError,
+    organization_id_from_path,
+    require_role,
+)
+
+CID = "LOOP-0"
+FAILURES: list[str] = []
+IN_FLIGHT_S = 1.5
+HOLD_S = 6.0
+ORG_A = uuid.UUID("aaaaaaaa-0000-0000-0000-000000000001")
+ORG_B = uuid.UUID("bbbbbbbb-0000-0000-0000-000000000002")
+
+
+def check(part: str, label: str, ok: object) -> None:
+    print(f"{'ok  ' if ok else 'FAIL'} [{CID} {part}] {label}")
+    if not ok:
+        FAILURES.append(f"{part}: {label}")
+
+
+# --------------------------------------------------------------------------------------- D
+def part_d() -> None:
+    real = ahc._real_app()
+    count, problems = ahc.dependency_violations(real)
+    check(
+        "D",
+        f"the real app: {count} distinct dependencies walked (pinned {ahc.EXPECTED_DEPENDENCIES}), "
+        f"every async one listed and none blocking {problems[:3]}",
+        count == ahc.EXPECTED_DEPENDENCIES == 3 and problems == [],
+    )
+    deps = ahc.dependencies_of(real)
+    classes = {name: ahc.classify_dependency(fn) for (_, name), fn in deps.items()}
+    check(
+        "D",
+        f"require_role truly_async, the size guard inert, the my-role guard a def ({classes})",
+        classes
+        == {
+            "require_role.<locals>._dependency": "truly_async",
+            "_reject_oversized_body": "inert",
+            "_member_of_path_organization.<locals>._dependency": None,
+        },
+    )
+    _, handler_problems = ahc.violations(real)
+    check("D", f"the handler check still holds {handler_problems[:3]}", handler_problems == [])
+
+    def role_lookup(*_: Any) -> Role:
+        return Role.VIEWER
+
+    def tenant_scoped_session_for() -> None:
+        return None
+
+    async def blocking_dep(request: Request) -> None:
+        role_lookup("i", "s", ORG_A)
+
+    async def awaits_then_blocks_dep(request: Request) -> None:
+        await request.body()
+        tenant_scoped_session_for()
+
+    async def inert_dep(request: Request) -> None:
+        declared = request.headers.get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > 10:
+            raise HTTPException(status_code=400)
+
+    async def calls_unknown(request: Request) -> None:
+        print("x")
+
+    def plain_dep() -> None:
+        return None
+
+    async def outer(inner: None = Depends(blocking_dep)) -> None:
+        return None
+
+    async def aliased(request: Request) -> None:
+        # The lookup under another name, after an await: no known blocking name is called.
+        lookup = role_lookup
+        await request.body()
+        lookup("i", "s", ORG_A)
+
+    async def generator_dep(request: Request) -> Any:
+        role_lookup("i", "s", ORG_A)
+        yield None
+
+    class InstanceDep:
+        async def __call__(self, request: Request) -> None:
+            role_lookup("i", "s", ORG_A)
+
+    async def partial_base(request: Request, scope: str) -> None:
+        role_lookup("i", scope, ORG_A)
+
+    demo = FastAPI()
+
+    @demo.get("/a", dependencies=[Depends(outer)])
+    def a() -> None:
+        return None
+
+    @demo.get("/b", dependencies=[Depends(awaits_then_blocks_dep), Depends(inert_dep)])
+    def b() -> None:
+        return None
+
+    @demo.get("/c", dependencies=[Depends(plain_dep), Depends(calls_unknown)])
+    def c() -> None:
+        return None
+
+    @demo.get(
+        "/d",
+        dependencies=[
+            Depends(aliased),
+            Depends(generator_dep),
+            Depends(InstanceDep()),
+            Depends(functools.partial(partial_base, scope="x")),
+        ],
+    )
+    def d() -> None:
+        return None
+
+    here = ahc._module_of(part_d)
+    found = {
+        name: ahc.classify_dependency(fn) for (_, name), fn in ahc.dependencies_of(demo).items()
+    }
+    q = "part_d.<locals>."
+    check(
+        "D",
+        f"dependencies classified -- a sub-dependency walked, a def not async, an aliased "
+        f"lookup unknown, an async generator, a callable instance and a partial classified "
+        f"({found})",
+        found
+        == {
+            q + "outer": "inert",
+            q + "blocking_dep": "no_await_db",
+            q + "awaits_then_blocks_dep": "awaits_then_blocks",
+            q + "inert_dep": "inert",
+            q + "plain_dep": None,
+            q + "calls_unknown": "unknown",
+            q + "aliased": "unknown",
+            q + "generator_dep": "no_await_db",
+            q + "InstanceDep.__call__": "no_await_db",
+            q + "partial_base": "no_await_db",
+        },
+    )
+    listed = {(here, q + "inert_dep"): "inert"}
+    _, unlisted = ahc.dependency_violations(demo, listed, None)
+    check(
+        "D",
+        f"every unlisted async dependency is refused ({len(unlisted)})",
+        len(unlisted) == 8 and all("is not listed" in p for p in unlisted),
+    )
+    _, blocking = ahc.dependency_violations(
+        demo, {**listed, (here, q + "blocking_dep"): "no_await_db"}, None
+    )
+    check(
+        "D",
+        "a blocking class may not be listed for a dependency",
+        any("only truly_async or inert" in p for p in blocking),
+    )
+    _, wrong = ahc.dependency_violations(
+        demo, {**listed, (here, q + "awaits_then_blocks_dep"): "truly_async"}, None
+    )
+    check(
+        "D",
+        "a dependency listed truly_async whose body blocks is refused",
+        any("listed truly_async, its body is awaits_then_blocks" in p for p in wrong),
+    )
+    _, stale = ahc.dependency_violations(demo, {**listed, (here, q + "plain_dep"): "inert"}, None)
+    check(
+        "D",
+        "a listed dependency that is not async (or gone) is refused",
+        any("no longer an async dependency" in p for p in stale),
+    )
+    _, miscount = ahc.dependency_violations(demo, listed, 99)
+    check(
+        "D",
+        "the pinned dependency count is enforced",
+        any("walked 10 distinct dependencies, expected 99" in p for p in miscount),
+    )
+
+
+# --------------------------------------------------------------------------------------- B, T
+class HeldLookup:
+    """A role lookup that answers each organization's role, holding organization A's answer
+    until `release()`. It records the thread and organization of every call."""
+
+    def __init__(self) -> None:
+        self.release_a = threading.Event()
+        self.a_entered = threading.Event()
+        self.calls: list[tuple[str, uuid.UUID]] = []
+        self.lock = threading.Lock()
+
+    def __call__(self, issuer: str, subject: str, organization_id: uuid.UUID) -> Role | None:
+        with self.lock:
+            self.calls.append((threading.current_thread().name, organization_id))
+        if organization_id == ORG_A and subject == "held":
+            self.a_entered.set()
+            self.release_a.wait(HOLD_S * 3)
+        if subject == f"admin-{organization_id}":
+            return Role.ORGANIZATION_ADMIN
+        if subject == "held" and organization_id == ORG_A:
+            return Role.ORGANIZATION_ADMIN
+        return None
+
+
+def principal_from_header(request: Request) -> AuthenticatedPrincipal | None:
+    subject = request.headers.get("x-subject")
+    return (
+        AuthenticatedPrincipal(issuer="https://idp.example", subject=subject) if subject else None
+    )
+
+
+def on_loop_require_role(role_lookup: Callable[..., Role | None]) -> Callable[..., Any]:
+    """`require_role` as it was before LOOP-0: the lookup called on the loop. Used only for the
+    required-RED half of B."""
+    resolve = organization_id_from_path()
+
+    async def _dependency(request: Request) -> AuthorizedContext:
+        principal = principal_from_header(request)
+        if principal is None:
+            raise HTTPException(status_code=401, detail="not_authenticated")
+        try:
+            organization_id = resolve(request)
+        except TenantResolutionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if request.method == "POST":
+            await request.body()
+        role = role_lookup(principal.issuer, principal.subject, organization_id)
+        if role is None:
+            raise HTTPException(status_code=403, detail="role_not_authorized")
+        return AuthorizedContext(principal=principal, organization_id=organization_id, role=role)
+
+    return _dependency
+
+
+def build_app(lookup: HeldLookup, *, on_loop: bool = False) -> FastAPI:
+    guard: Callable[..., Any]
+    if on_loop:
+        guard = on_loop_require_role(lookup)
+    else:
+        guard = require_role(
+            frozenset(Role), principal_resolver=principal_from_header, role_lookup=lookup
+        )
+    member = my_role_routes._member_of_path_organization(
+        principal_resolver=principal_from_header, role_lookup=lookup
+    )
+    guarded = Depends(guard)
+    membered = Depends(member)
+    app = FastAPI()
+
+    @app.get("/ping")
+    async def ping() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    @app.get("/organizations/{organization_id}/things")
+    def things(organization_id: uuid.UUID, ctx: AuthorizedContext = guarded) -> Any:
+        return {"org": str(ctx.organization_id), "role": ctx.role.value}
+
+    @app.post("/organizations/{organization_id}/things")
+    def make(organization_id: uuid.UUID, ctx: AuthorizedContext = guarded) -> Any:
+        return {"org": str(ctx.organization_id), "role": ctx.role.value}
+
+    @app.get("/organizations/{organization_id}/me")
+    def me(organization_id: uuid.UUID, ctx: AuthorizedContext = membered) -> Any:
+        return {"org": str(ctx.organization_id), "role": ctx.role.value}
+
+    return app
+
+
+def serve(app: FastAPI) -> tuple[Any, threading.Thread, Callable[..., tuple[Any, Any, float]]]:
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True, name="uvicorn-loop")
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.02)
+    port = server.servers[0].sockets[0].getsockname()[1]
+
+    def request(
+        method: str,
+        path: str,
+        *,
+        subject: str | None = None,
+        body: Any = None,
+        timeout: float = IN_FLIGHT_S,
+    ) -> tuple[Any, Any, float]:
+        import http.client
+
+        began = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        headers = {"Content-Type": "application/json"}
+        if subject:
+            headers["X-Subject"] = subject
+        try:
+            data = None if body is None else json.dumps(body).encode()
+            conn.request(method, path, body=data, headers=headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read() or b"null"), time.monotonic() - began
+        except TimeoutError:
+            return "timeout", None, time.monotonic() - began
+        finally:
+            conn.close()
+
+    return server, thread, request
+
+
+def while_a_is_held(*, on_loop: bool, a_route: str = "things") -> dict[str, tuple[Any, Any, float]]:
+    """Holds organization A's lookup -- through `require_role` (`things`) or the my-role guard
+    (`me`) -- and sends the other requests; returns their answers."""
+    lookup = HeldLookup()
+    server, thread, request = serve(build_app(lookup, on_loop=on_loop))
+    a_path = f"/organizations/{ORG_A}/{a_route}"
+    b = f"/organizations/{ORG_B}"
+    results: dict[str, tuple[Any, Any, float]] = {}
+    try:
+        held: list[tuple[Any, Any, float]] = []
+        a = threading.Thread(
+            target=lambda: held.append(request("GET", a_path, subject="held", timeout=HOLD_S * 3))
+        )
+        a.start()
+        lookup.a_entered.wait(5)
+        results["A held"] = ("entered" if lookup.a_entered.is_set() else "not entered", None, 0)
+        admin_b = f"admin-{ORG_B}"
+        results["unguarded"] = request("GET", "/ping")
+        results["guarded 401"] = request("GET", f"{b}/things")
+        results["guarded 400"] = request("GET", "/organizations/not-a-uuid/things", subject=admin_b)
+        results["B guarded GET"] = request("GET", f"{b}/things", subject=admin_b)
+        results["B guarded POST"] = request(
+            "POST", f"{b}/things", subject=admin_b, body={"organization_id": str(ORG_B)}
+        )
+        results["B mismatch 403"] = request(
+            "POST", f"{b}/things", subject=admin_b, body={"organization_id": str(ORG_A)}
+        )
+        results["B my-role"] = request("GET", f"{b}/me", subject=admin_b)
+        lookup.release_a.set()
+        a.join(HOLD_S * 3)
+        results["A after release"] = held[0] if held else ("no answer", None, 0)
+    finally:
+        lookup.release_a.set()
+        server.should_exit = True
+        thread.join(timeout=10)
+    return results
+
+
+def part_b() -> None:
+    got = while_a_is_held(on_loop=False)
+    check(
+        "B",
+        f"organization A's role lookup is held ({got['A held'][0]})",
+        got["A held"][0] == "entered",
+    )
+    want = {
+        "unguarded": 200,
+        "guarded 401": 401,
+        "guarded 400": 400,
+        "B guarded GET": 200,
+        "B guarded POST": 200,
+        "B mismatch 403": 403,
+        "B my-role": 200,
+    }
+    for name, status in want.items():
+        answer, body, took = got[name]
+        check(
+            "B",
+            f"while A's lookup is held, {name} is answered {answer} in {took:.2f} s "
+            f"(bound {IN_FLIGHT_S} s)",
+            answer == status and took < IN_FLIGHT_S,
+        )
+    detail = got["B mismatch 403"][1]
+    check(
+        "B",
+        f"the tenant cross-check still refuses ({detail})",
+        detail == {"detail": "tenant_mismatch"},
+    )
+    check(
+        "B",
+        f"B's guarded answers carry B's role ({got['B guarded GET'][1]}, {got['B my-role'][1]})",
+        got["B guarded GET"][1] == {"org": str(ORG_B), "role": "organization_admin"}
+        and got["B my-role"][1] == {"org": str(ORG_B), "role": "organization_admin"},
+    )
+    check(
+        "B",
+        f"A's request completes with its role once released ({got['A after release'][:2]})",
+        got["A after release"][0] == 200
+        and got["A after release"][1] == {"org": str(ORG_A), "role": "organization_admin"},
+    )
+    # The my-role guard held: A's lookup through `_member_of_path_organization` itself.
+    me = while_a_is_held(on_loop=False, a_route="me")
+    for name in ("unguarded", "B guarded GET", "B my-role"):
+        answer, _, took = me[name]
+        check(
+            "B",
+            f"while A's my-role lookup is held, {name} is answered {answer} in {took:.2f} s",
+            answer == 200 and took < IN_FLIGHT_S,
+        )
+    check(
+        "B",
+        f"A's my-role completes with its role once released ({me['A after release'][:2]})",
+        me["A held"][0] == "entered"
+        and me["A after release"][0] == 200
+        and me["A after release"][1] == {"org": str(ORG_A), "role": "organization_admin"},
+    )
+    # Required RED: the lookup on the loop (before LOOP-0) stalls organization B. A reduced copy of
+    # the old guard (no capped body read, no body-tenant check): enough to show the stall; the real
+    # revert is shown RED as a fault on rbac_middleware.py itself.
+    before = while_a_is_held(on_loop=True)
+    stalled = [
+        n for n in ("B guarded GET", "B guarded POST", "unguarded") if before[n][0] == "timeout"
+    ]
+    check(
+        "B",
+        f"RED with the lookup on the loop: {stalled} not answered within {IN_FLIGHT_S} s "
+        f"(unguarded {before['unguarded'][0]} in {before['unguarded'][2]:.2f} s)",
+        set(stalled) == {"B guarded GET", "B guarded POST", "unguarded"},
+    )
+
+
+def part_t() -> None:
+    lookup = HeldLookup()
+    lookup.release_a.set()
+    server, thread, request = serve(build_app(lookup))
+    try:
+        jobs = []
+        for i in range(32):
+            org = ORG_A if i % 2 else ORG_B
+            other = ORG_B if i % 2 else ORG_A
+            jobs.append((org, f"/organizations/{org}/things", f"admin-{org}"))
+            jobs.append((other, f"/organizations/{other}/things", f"admin-{org}"))
+        with ThreadPoolExecutor(16) as pool:
+            answers = list(
+                pool.map(lambda j: (j, request("GET", j[1], subject=j[2], timeout=10)), jobs)
+            )
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    right = all(
+        (status == 200 and body == {"org": str(org), "role": "organization_admin"})
+        if subject == f"admin-{org}"
+        else status == 403
+        for (org, _, subject), (status, body, _) in answers
+    )
+    threads = {name for name, _ in lookup.calls}
+    loop_thread = thread.name
+    check(
+        "T",
+        f"{len(answers)} interleaved requests from two organizations: each its own role, the "
+        f"other's refused; the lookups ran on {sorted(threads)[:3]}, never the loop's thread "
+        f"({loop_thread})",
+        right and len(answers) == 64 and loop_thread not in threads and threads,
+    )
+    orgs_seen = {org for _, org in lookup.calls}
+    check(
+        "T",
+        "the lookup received the organization from the path as an argument",
+        orgs_seen == {ORG_A, ORG_B},
+    )
+
+
+def main() -> int:
+    part_d()
+    part_b()
+    part_t()
+    if FAILURES:
+        print(f"{CID} task proof: {len(FAILURES)} failed")
+        return 1
+    print(f"{CID} task proof: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

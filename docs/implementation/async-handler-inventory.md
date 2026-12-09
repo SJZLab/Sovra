@@ -74,6 +74,35 @@ FTF-LOOP1A's sweep, over the ten handlers and what they call:
 - **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools` cache
   is reachable from the ten.
 
+## Dependencies (LOOP-0)
+
+A dependency runs before the handler it guards, on the loop when it is `async def`. The check now
+walks every dependency reachable from a route (`route.dependant`, recursively), lists each async
+one in `ASYNC_DEPENDENCIES` with its class, and pins the number of distinct dependencies (3). A
+dependency may only be `truly_async` or `inert` (awaits nothing, calls nothing but reading a
+header and refusing): none may block. The role lookup (`role_lookup` / `lookup_org_role`, a
+PostgreSQL query) is a `DB_CALLS` entry.
+
+| dependency | routes | before LOOP-0 | after |
+|---|---|---|---|
+| `rbac_middleware.require_role` | 144 | awaits the body, then the role lookup on the loop | `truly_async`: the lookup in the threadpool |
+| `my_role_routes._member_of_path_organization` | 1 | awaits nothing, the role lookup on the loop | plain `def` (threadpool) |
+| `evaluation_case_routes._reject_oversized_body` | 2 | awaits nothing, reads `Content-Length` | `inert`, unchanged |
+
+The principal resolver called inside the guards (`SessionPrincipalResolver`) is CPU only: a
+signature check and an in-memory revocation set.
+
+Thread pool after LOOP-0 (measured in tests/integration/test_loop_0_role_lookup_off_loop.py, H3):
+a held role lookup occupies one worker thread for as long as PostgreSQL holds it (no statement or
+lock timeout yet: LOOP-2). With 40 held at once (anyio's default limiter), 15 wait inside
+PostgreSQL on the API's 15 connections (measured: pg_locks and pg_stat_activity; the SQLAlchemy
+pool is 5 + 10 overflow). Inferred, not measured: the other 25 hold a worker thread while waiting
+for a pool connection, and would fail after pool_timeout (30 s); the proof releases the lock
+sooner, so that failure is not exercised. A request the guard settles on the loop
+(401, 400, 403 tenant_mismatch) is still answered at once; any request that needs a worker thread
+(another role lookup, a plain `def` handler such as `/auth/session`) waits until one frees. The
+pool and limiter sizing is LOOP-5.
+
 ## Bounds used in the worst-case column
 
 Each value was traced in the code (read-only research, FTF-H012-P4-F1).
