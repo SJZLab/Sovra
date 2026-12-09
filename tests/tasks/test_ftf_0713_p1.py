@@ -338,6 +338,22 @@ def reader_suite() -> None:
         "R5 a publication whose files differ from the manifest's is not eligible",
         cm.resume_eligibility(swapped, 4) == (False, ("manifest_differs_from_publication",)),
     )
+    for label, flag, reasons in (
+        ("false with no reasons", False, []),
+        ("true with a reason", True, ["optimizer_state_missing"]),
+    ):
+        flagged = copy.deepcopy(good)
+        flagged["manifest"]["checkpoints"][0]["full_resume_eligible"] = flag
+        flagged["manifest"]["checkpoints"][0]["not_eligible_reasons"] = reasons
+        flagged["manifest"]["manifest_sha256"] = cm.manifest_sha256(flagged["manifest"])
+        check(
+            f"R13 a consistently hashed entry whose flag is {label} is not eligible",
+            cm.resume_eligibility(flagged, 4) == (False, ("manifest_inconsistent",)),
+        )
+    check(
+        "R14 a publication that is not an object is not eligible, never an error",
+        cm.resume_eligibility([], 4) == (False, ("manifest_absent",)),  # type: ignore[arg-type]
+    )
     check(
         "R6 a step the manifest does not list",
         cm.resume_eligibility(good, 8) == (False, ("checkpoint_not_in_manifest",)),
@@ -485,11 +501,18 @@ def supervisor_suite() -> None:
         and manifest["config"]["config_sha256"] == compiled.config_sha256
         and manifest["model"]["base_manifest_sha256"] == receipt.base_manifest_sha256
         and manifest["model"]["component_lock_sha256"] == receipt.component_lock_sha256
-        and manifest["model"]["dependency_tuple"] == dict(sorted(compiled.dependency_tuple.items()))
-        and len(compiled.dependency_tuple) > 0
-        and manifest["artifact"]["files"] == sorted(list(f) for f in receipt.artifact.files)
-        and len(receipt.artifact.files) > 0
         and [d["sha256"] for d in manifest["data"]] == [d.sha256 for d in compiled.datasets],
+    )
+    check(
+        "S4b the model identity carries the run's dependency tuple",
+        bool(receipt.dependency_tuple)
+        and manifest["model"]["dependency_tuple"] == dict(receipt.dependency_tuple),
+    )
+    check(
+        "S4c the artifact listing is the published adapter, file for file",
+        bool(receipt.artifact.files)
+        and manifest["artifact"]["files"] == sorted(list(f) for f in receipt.artifact.files)
+        and manifest["artifact"]["files"] == sorted(document["artifact"]["files"]),
     )
     check(
         "S5 the run's checkpoints are eligible for a full resume",

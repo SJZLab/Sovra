@@ -116,7 +116,8 @@ def _canonical(value: object) -> bytes:
 
 def manifest_sha256(document: Mapping[str, Any]) -> str:
     """The sha256 of a manifest's canonical JSON, without its own `manifest_sha256` field."""
-    body = {k: v for k, v in document.items() if k != "manifest_sha256"}
+    body = dict(document)
+    body.pop("manifest_sha256", None)
     return hashlib.sha256(_canonical(body)).hexdigest()
 
 
@@ -132,8 +133,8 @@ def _checkpoint_entry(
     step: int, files: Iterable[Sequence[Any]], config: Mapping[str, Any]
 ) -> dict[str, Any]:
     listed = sorted([name, size, sha] for name, size, sha in files)
-    names = {name for name, _size, _sha in listed}
-    reasons = sorted({_RESUME_FILES[name] for name in set(_RESUME_FILES) - names})
+    missing = _RESUME_FILES.keys() - {name for name, _size, _sha in listed}
+    reasons = sorted({_RESUME_FILES[name] for name in missing})
     if not _order_reproducible(config):
         reasons.append("dataloader_order_not_reproducible")
     return {
@@ -231,6 +232,8 @@ def _judge(
 def resume_eligibility(publication: Mapping[str, Any], step: int) -> tuple[bool, tuple[str, ...]]:
     """Whether the published `checkpoint-<step>` may claim an exact resume, and why not (see the
     module docstring). Never raises: a manifest it cannot read is `manifest_partial`."""
+    if not isinstance(publication, Mapping):
+        return False, ("manifest_absent",)
     manifest = publication.get("manifest")
     if not isinstance(manifest, Mapping) or manifest.get("schema") != MANIFEST_SCHEMA:
         return False, ("manifest_absent",)
