@@ -300,6 +300,7 @@ LOCAL_MODULES: Mapping[str, str] = {
             "email.utils",
             "enum",
             "errno",
+            "fcntl",
             "fnmatch",
             "fractions",
             "functools",
