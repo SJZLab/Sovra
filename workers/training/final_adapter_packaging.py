@@ -18,23 +18,34 @@ re-hashed now:
 2. the directory offered is the published artifact, `<job>/output`, never a checkpoint or any
    other directory, and holds no symbolic link;
 3. its files are, name for name, size for size and sha256 for sha256, the ones published;
-4. the five packaged files are among them: the adapter (`adapter_config.json`,
-   `adapter_model.safetensors`), the tokenizer the run saved (`tokenizer.json`,
-   `tokenizer_config.json`) and its chat template (`chat_template.jinja`). Nothing else in the
-   output is packaged (the trainer's log, its README and the base's `config.json` stay behind; so
-   does every full-resume state file, which lives only in checkpoints);
+4. from the output, three files are packaged: the adapter (`adapter_config.json`,
+   `adapter_model.safetensors`) and the chat template the run saved (`chat_template.jinja`).
+   Nothing else in the output is packaged (the trainer's log, its README, the base's
+   `config.json`, the tokenizer the trainer saved; every full-resume state file lives only in
+   checkpoints);
 5. the base is resolved: a canonical artifact id, a pinned revision (FTF-0301's rule), a sha256
-   weights digest, the tokenizer at that same revision, an accepted license's id, and the base
-   directory manifest the publication recorded (`base_manifest_sha256`);
+   weights digest, the tokenizer at that same revision with the sha256 of each of its files
+   (FTF-0706), an accepted license's id, and the base directory manifest the publication
+   recorded (`base_manifest_sha256`);
 6. the chat template packaged is the base's verified one (its sha256 is the base's
-   `chat_template_sha256`).
+   `chat_template_sha256`);
+7. the TOKENIZER packaged is the base artifact's verified tokenizer, never the trainer's copy: the
+   two files are read from the job's base directory (`<job>/base`), which must still hash to the
+   manifest the publication recorded, and each must hash to its FTF-0706 digest. Only then is the
+   base's tokenizer revision recorded. Training rows were rendered with that tokenizer
+   (FTF-0707), so serving must load the same one;
+8. the tokenizer the trainer saved is recorded by its own digests as an observation, and must
+   assign every token the id the base assigns it and add no token id of its own
+   (`tokenizer_differs_from_base`): a token the trainer added means resized embeddings, which
+   serving on the base tokenizer cannot represent.
 
 The base facts are typed inputs in this slice (`BaseRefs`); FTF-0715-P3 persists them at prepare
 time and binds them by hash into what the publication vouches for.
 
 The manifest (`ftf.adapter_package.v1`) records the files, the base references, the tokenizer
 revision, the chat template digest, the license id inherited from the base artifact, the
-publication (generation, sha256, checkpoint manifest sha256), `full_resume_eligible: false`
+publication (generation, sha256, checkpoint manifest sha256), the trainer-saved tokenizer as an
+observation (`trainer_saved_tokenizer`), `full_resume_eligible: false`
 (`adapter_only`), and `weights_digest`: the FTF-0304 local-manifest digest of the packaged files,
 computed exactly as `app.artifacts.local_artifact_resolver` computes it, so a copy of the package
 materialised under an approved root verifies under the existing serving check unchanged. Its own
@@ -63,7 +74,12 @@ from workers.training.adapters.axolotl_adapter.checkpoint_manifest import (
     manifest_sha256,
     published_artifact,
 )
-from workers.training.adapters.axolotl_adapter.supervisor import _has_symbolic_link, _publish
+from workers.training.adapters.axolotl_adapter.supervisor import (
+    AxolotlRunError,
+    _has_symbolic_link,
+    _publish,
+    base_manifest_sha256,
+)
 
 __all__ = [
     "ADAPTER_FILES",
@@ -95,6 +111,7 @@ PACKAGING_ERROR_CODES: Final = (
     "manifest_refused",
     "not_the_published_artifact",
     "publication_unreadable",
+    "tokenizer_differs_from_base",
 )
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _WEIGHTS_DIGEST: Final = re.compile(WEIGHTS_DIGEST_PATTERN_SOURCE)
@@ -123,6 +140,8 @@ class BaseRefs:
     tokenizer_revision: str
     chat_template_sha256: str
     license_id: str
+    # (file name, sha256) of the base artifact's verified tokenizer files (FTF-0706)
+    tokenizer_files: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -181,6 +200,81 @@ def _check_base(base: BaseRefs) -> None:
         raise _unresolved("chat_template_digest_invalid")
     if not _matches(_LICENSE, base.license_id):
         raise _unresolved("license_id_missing")
+    digests = base.tokenizer_files
+    if (
+        type(digests) is not tuple
+        or [row[0] for row in digests if type(row) is tuple and len(row) == 2]
+        != list(TOKENIZER_FILES)
+        or not all(_matches(_SHA256, row[1]) for row in digests)
+    ):
+        raise _unresolved("base_tokenizer_digests_invalid")
+
+
+def _differs(reason: str) -> PackagingError:
+    return PackagingError("tokenizer_differs_from_base", reason)
+
+
+def _token_ids(body: bytes) -> dict[str, int]:
+    """Every token of a `tokenizer.json` with its id: the model's vocabulary and the added
+    tokens. A document it cannot read that way raises `ValueError`."""
+    document = json.loads(body.decode("utf-8"))
+    vocabulary = document["model"]["vocab"]
+    if type(vocabulary) is list:  # a Unigram model lists [token, score]; the index is the id
+        pairs = [(row[0], index) for index, row in enumerate(vocabulary)]
+    else:
+        pairs = list(vocabulary.items())
+    pairs += [(added["content"], added["id"]) for added in document.get("added_tokens") or []]
+    ids: dict[str, int] = {}
+    for token, token_id in pairs:
+        if (
+            type(token) is not str
+            or type(token_id) is not int
+            or ids.get(token, token_id) != token_id
+        ):
+            raise ValueError
+        ids[token] = token_id
+    if not ids:
+        raise ValueError
+    return ids
+
+
+def _check_trainer_tokenizer(base_body: bytes, trainer_body: bytes) -> None:
+    """The tokenizer the trainer saved assigns every base token its base id and adds no id."""
+    try:
+        base_ids = _token_ids(base_body)
+        trainer_ids = _token_ids(trainer_body)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        raise _differs("tokenizer_vocabulary_unreadable") from None
+    if set(trainer_ids.values()) - set(base_ids.values()):
+        raise _differs("trainer_tokenizer_adds_a_token_id")
+    if trainer_ids != base_ids:
+        raise _differs("trainer_tokenizer_remaps_a_token")
+
+
+def _base_tokenizer(
+    job_directory: Path, base: BaseRefs
+) -> tuple[tuple[tuple[str, int, str], ...], bytes]:
+    """The base artifact's verified tokenizer files as (name, size, sha256), read from the job's
+    base directory, and the bytes of its `tokenizer.json`."""
+    directory = job_directory / "base"
+    bodies: dict[str, bytes] = {}
+    try:
+        plain = directory.is_dir() and not directory.is_symlink()
+        current = base_manifest_sha256(directory) if plain else None
+        for name, _sha in base.tokenizer_files:
+            bodies[name] = (directory / name).read_bytes()
+    except (AxolotlRunError, OSError):  # a link, an absent tokenizer file, an unreadable base
+        current = None
+    if not _same(current, base.base_manifest_sha256):
+        raise PackagingError(
+            "base_differs_from_publication", "base_directory_is_not_the_published_one"
+        )
+    rows = []
+    for name, sha in base.tokenizer_files:
+        if not _same(hashlib.sha256(bodies[name]).hexdigest(), sha):
+            raise _unresolved("base_tokenizer_file_is_not_the_verified_one")
+        rows.append((name, len(bodies[name]), sha))
+    return tuple(rows), bodies["tokenizer.json"]
 
 
 def _read_publication(job_directory: Path, training_config_sha256: str) -> tuple[Any, bytes]:
@@ -237,9 +331,19 @@ def build_adapter_package(
         raise PackagingError("artifact_file_missing", "required_file_absent")
     if sorted(current) != sorted(vouched):
         raise PackagingError("artifact_changed_since_publication", "files_differ_from_published")
-    packaged = tuple(by_name[name] for name in PACKAGED_FILES)
     if not _same(by_name[CHAT_TEMPLATE_FILE][2], base.chat_template_sha256):
         raise PackagingError("chat_template_differs_from_base", "template_is_not_the_verified_one")
+    base_tokenizer, base_tokenizer_body = _base_tokenizer(job_directory, base)
+    try:
+        trainer_body = (artifact_directory / "tokenizer.json").read_bytes()
+    except OSError:
+        raise PackagingError("artifact_file_missing", "required_file_absent") from None
+    if not _same(hashlib.sha256(trainer_body).hexdigest(), by_name["tokenizer.json"][2]):
+        raise PackagingError("artifact_changed_since_publication", "files_differ_from_published")
+    _check_trainer_tokenizer(base_tokenizer_body, trainer_body)
+    from_base = {name: (name, size, sha) for name, size, sha in base_tokenizer}
+    sources = {name: job_directory / "base" for name in from_base}
+    packaged = tuple(from_base.get(name, by_name[name]) for name in PACKAGED_FILES)
     weights_digest = f"sha256:{local_manifest_sha256(packaged)}"
     document: dict[str, Any] = {
         "schema": PACKAGE_SCHEMA,
@@ -257,7 +361,15 @@ def build_adapter_package(
             "weights_digest": base.weights_digest,
             "base_manifest_sha256": base.base_manifest_sha256,
         },
-        "tokenizer": {"revision": base.tokenizer_revision, "files": list(TOKENIZER_FILES)},
+        "tokenizer": {
+            "revision": base.tokenizer_revision,
+            "source": "base_artifact",
+            "files": [list(row) for row in base_tokenizer],
+        },
+        "trainer_saved_tokenizer": {
+            "files": [list(by_name[name]) for name in TOKENIZER_FILES],
+            "token_ids_identical_to_base": True,
+        },
         "chat_template": {"file": CHAT_TEMPLATE_FILE, "sha256": base.chat_template_sha256},
         "license": {
             "license_id": base.license_id,
@@ -270,7 +382,9 @@ def build_adapter_package(
     document["manifest_sha256"] = digest
     return AdapterPackage(
         files=tuple(
-            PackagedFile(name=name, size=size, sha256=sha, path=artifact_directory / name)
+            PackagedFile(
+                name=name, size=size, sha256=sha, path=sources.get(name, artifact_directory) / name
+            )
             for name, size, sha in packaged
         ),
         document=MappingProxyType(document),

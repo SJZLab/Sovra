@@ -7,8 +7,13 @@
 # Configure. Run in the pinned Python base image (it has openssl). The CA key exists only in this
 # container's /tmp (a tmpfs) and is deleted once the certificates are signed. Existing material is
 # kept (idempotent).
+#
+# FTF-R008-P2c-U: the upload store's certificate also serves its S3 gateway over TLS to browsers
+# and the API (subject name seaweedfs-upload, the one name both use); the CA certificate alone
+# (never a key) is copied to /tls/upload-ca for the clients that verify it.
 set -eu
-if [ -s /tls/mlflow/node.pem ] && [ -s /tls/factory/node.pem ]; then
+if [ -s /tls/mlflow/node.pem ] && [ -s /tls/factory/node.pem ] && [ -s /tls/upload/node.pem ] &&
+	[ -s /tls/upload-ca/ca.pem ]; then
 	echo "seaweedfs TLS material already present"
 	exit 0
 fi
@@ -16,7 +21,7 @@ umask 077
 openssl req -x509 -newkey rsa:3072 -nodes -keyout /tmp/ca.key -out /tmp/ca.pem -days 825 \
 	-subj "/CN=sovra-seaweedfs-ca" \
 	-addext "basicConstraints=critical,CA:true" -addext "keyUsage=critical,keyCertSign,cRLSign"
-for owner in mlflow factory; do
+for owner in mlflow factory upload; do
 	T=/tls/$owner
 	cat > /tmp/node.ext <<EXT
 basicConstraints=critical,CA:false
@@ -32,5 +37,7 @@ EXT
 	chmod 644 "$T/ca.pem" "$T/node.pem"
 	chmod 600 "$T/node.key"
 done
+cp /tmp/ca.pem /tls/upload-ca/ca.pem
+chmod 644 /tls/upload-ca/ca.pem
 rm -f /tmp/ca.key /tmp/ca.srl /tmp/node.csr
 echo "seaweedfs TLS material created"
