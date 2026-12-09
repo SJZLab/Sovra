@@ -27,6 +27,14 @@ Classes (`classify`, from the handler's own body; a nested function's body is no
 
 A body that matches none of these (it awaits nothing and makes no recognised blocking call)
 classifies as `unknown`, which no entry may carry: the rule is extended, never bypassed.
+
+LOOP-0 extends the walk from handlers to DEPENDENCIES: every dependency reachable from a route
+(`route.dependant`, recursively) runs on the loop too when it is `async def`. Each async
+dependency must be listed in `ASYNC_DEPENDENCIES` with the class its body has, and a dependency
+may only be `truly_async` (it awaits its blocking work) or `inert` (it awaits nothing and calls
+nothing but `INERT_CALLS`): a dependency runs before every handler it guards, so none may block.
+The number of distinct dependencies walked is pinned (`EXPECTED_DEPENDENCIES`). The role lookup
+(`role_lookup`, a database query) is a `DB_CALLS` entry.
 docs/implementation/async-handler-inventory.md lists each entry with what it blocks on and
 the worst case. The control plane slices the fixes; a fixed handler leaves this list.
 
@@ -54,7 +62,15 @@ CLASSES = frozenset({"no_await_db", "no_await_net", "awaits_then_blocks", "truly
 # Synchronous calls that open a database session: the app's session entry points, and the
 # upload routes' `load` closure (which opens one).
 DB_CALLS = frozenset(
-    {"tenant_scoped_session_for", "execute_tenant_scoped", "create_upload_session", "load"}
+    {
+        "tenant_scoped_session_for",
+        "execute_tenant_scoped",
+        "create_upload_session",
+        "load",
+        # LOOP-0: the RBAC role lookup (app.auth.membership_store.lookup_org_role) is a query.
+        "role_lookup",
+        "lookup_org_role",
+    }
 )
 # Calls that reach the network, a secret manager or the object store (each traced in
 # docs/implementation/async-handler-inventory.md).
@@ -201,6 +217,22 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
 }  # fmt: skip
 
 
+# LOOP-0: dependencies. The distinct dependency callables reachable from a route, pinned, and the
+# async ones, each with its class. Only `truly_async` or `inert` may be listed.
+EXPECTED_DEPENDENCIES = 3
+_INERT = "inert"
+DEPENDENCY_CLASSES = frozenset({_OK, _INERT})
+# The calls an `inert` body may make: reading a header and refusing. Anything else is classified
+# as usual (a new call is `unknown` until a rule names it).
+INERT_CALLS = frozenset({"request.headers.get", "declared.isdigit", "int", "HTTPException"})
+ASYNC_DEPENDENCIES: dict[tuple[str, str], str] = {
+    # Awaits the request body, then the role lookup in the threadpool (LOOP-0).
+    ("app/auth/rbac_middleware.py", "require_role.<locals>._dependency"): _OK,
+    # Refuses a declared oversized body from the Content-Length header; awaits and blocks nothing.
+    ("app/evaluation/evaluation_case_routes.py", "_reject_oversized_body"): _INERT,
+}
+
+
 def _module_of(fn: Callable[..., Any]) -> str:
     source = Path(inspect.getsourcefile(fn) or "").resolve()
     try:
@@ -301,6 +333,65 @@ def violations(
     return routes, problems
 
 
+def classify_dependency(fn: Callable[..., Any]) -> str | None:
+    """`classify`, except that a body which awaits nothing and calls only `INERT_CALLS` is
+    `inert` (harmless on the loop) rather than `unknown`."""
+    cls = classify(fn)
+    if cls != "unknown":
+        return cls
+    body = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+    called = {ast.unparse(n.func) for n in _own(body) if isinstance(n, ast.Call)}
+    return _INERT if called <= INERT_CALLS else "unknown"
+
+
+def dependencies_of(app: Any) -> dict[tuple[str, str], Callable[..., Any]]:
+    """(module, qualname) -> callable, for every dependency reachable from a route."""
+    found: dict[tuple[str, str], Callable[..., Any]] = {}
+
+    def walk(dependant: Any) -> None:
+        for sub in dependant.dependencies:
+            call = sub.call
+            if call is not None:
+                found[(_module_of(call), getattr(call, "__qualname__", repr(call)))] = call
+            walk(sub)
+
+    for route in routes_of(app):
+        walk(route.dependant)
+    return found
+
+
+def dependency_violations(
+    app: Any,
+    listed: dict[tuple[str, str], str] = ASYNC_DEPENDENCIES,
+    expected: int | None = EXPECTED_DEPENDENCIES,
+) -> tuple[int, list[str]]:
+    """(distinct dependencies walked, problems)."""
+    deps = dependencies_of(app)
+    problems = []
+    if expected is not None and len(deps) != expected:
+        problems.append(f"walked {len(deps)} distinct dependencies, expected {expected}")
+    found = {key: classify_dependency(call) for key, call in deps.items()}
+    found_async = {key: cls for key, cls in found.items() if cls is not None}
+    for (module, name), cls in sorted(found_async.items()):
+        entry = listed.get((module, name))
+        if entry is None:
+            problems.append(
+                f"{module}: async dependency `{name}` ({cls}) is not listed -- make it `def`, or "
+                "await its blocking work (run_in_threadpool) and list it truly_async"
+            )
+        elif entry not in DEPENDENCY_CLASSES:
+            problems.append(
+                f"{module}: dependency `{name}` listed {entry!r}; only truly_async or inert"
+            )
+        elif entry != cls:
+            problems.append(f"{module}: dependency `{name}` listed {entry}, its body is {cls}")
+    problems += [
+        f"{module}: dependency `{name}` is listed but is no longer an async dependency -- delete it"
+        for module, name in sorted(set(listed) - set(found_async))
+    ]
+    return len(deps), problems
+
+
 def _real_app() -> Any:
     for path in (ROOT, API_ROOT, ROOT / "tests" / "tasks"):
         if str(path) not in sys.path:
@@ -311,7 +402,10 @@ def _real_app() -> Any:
 
 
 def main() -> int:
-    routes, problems = violations(_real_app())
+    app = _real_app()
+    routes, problems = violations(app)
+    deps, dep_problems = dependency_violations(app)
+    problems += dep_problems
     if problems:
         print(f"async handler check: {len(problems)} problem(s) over {routes} routes")
         for problem in problems:
@@ -319,6 +413,10 @@ def main() -> int:
         return 1
     counts = {c: sum(v == c for v in ASYNC_HANDLERS.values()) for c in sorted(CLASSES)}
     print(f"async handler check: {routes} routes, {len(ASYNC_HANDLERS)} async handlers {counts}")
+    print(
+        f"async dependency check: {deps} dependencies, {len(ASYNC_DEPENDENCIES)} async "
+        f"({sorted(set(ASYNC_DEPENDENCIES.values()))}), none blocking"
+    )
     return 0
 
 
