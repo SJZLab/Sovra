@@ -60,6 +60,14 @@ complete, loadable artifact. In order:
      trained.)
   7. publication: only now are the checkpoint and artifact files hashed and one manifest
      (`<job>/publication.json`, written to a temporary file then renamed) records them.
+     FTF-0713-P1: the publication also carries the checkpoint hash manifest (`manifest`, built
+     by `checkpoint_manifest.build_manifest` from the files as published; its sha256 is the
+     receipt's `manifest_sha256`), which judges each checkpoint's full-resume eligibility; a
+     held-out input role is refused (`held_out_data_refused`) and nothing is published. A
+     symbolic link in the output or a checkpoint is never published (`partial_checkpoint`): the
+     manifest lists regular files only. Before a resume, `trusted_resume_checkpoint` also
+     requires that manifest to judge the checkpoint full-resume eligible
+     (`checkpoint_manifest.resume_eligibility`, else `resume_incompatible`).
      A failed run publishes nothing; its output directory is moved to `<job>/quarantine/`.
 
 Leases, heartbeats and spend (Section 70) -- disclosed remainder: the device lease (FTF-0803-P2),
@@ -97,6 +105,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, Literal, cast
 
+from workers.training.adapters.axolotl_adapter.checkpoint_manifest import (
+    ManifestError,
+    build_manifest,
+    resume_eligibility,
+)
 from workers.training.adapters.axolotl_adapter.component_lock import (
     ComponentLockError,
     build_axolotl_lock_entry,
@@ -181,6 +194,7 @@ AXOLOTL_RUN_ERROR_CODES: Final = (
     "dataset_file_tampered",
     "device_invalid",
     "gpu_unavailable",
+    "held_out_data_refused",
     "lease_lost",
     "metrics_series_invalid",
     "no_supervised_tokens",
@@ -305,6 +319,8 @@ class EngineRunReceipt:
     # FTF-0708-P1: the base model directory's file manifest, identical before launch and after
     # the run (`base_modified` otherwise)
     base_manifest_sha256: str
+    # FTF-0713-P1: the publication's checkpoint hash manifest (its own canonical sha256)
+    manifest_sha256: str
 
 
 # -- the child's environment ---------------------------------------------------------------------
@@ -520,6 +536,10 @@ def _publish(directory: Path, step: int | None) -> PublishedFiles:
         manifest_sha256=hashlib.sha256(manifest).hexdigest(),
         step=step,
     )
+
+
+def _has_symbolic_link(directory: Path) -> bool:
+    return directory.is_symlink() or any(path.is_symlink() for path in directory.iterdir())
 
 
 def _trainer_state(checkpoint: Path) -> dict[str, Any]:
@@ -1107,8 +1127,9 @@ def trusted_resume_checkpoint(
     """`checkpoint` -- the exact path the resume config names -- is a checkpoint this supervisor
     published for this job (`<job>/output/checkpoint-N`, the only place it publishes), unchanged
     since: its files re-hash to the published manifest, and it was trained under the same
-    resolved config. Anything else is `resume_incompatible` (Section 17: never a silent
-    restart)."""
+    resolved config. FTF-0713-P1: none of it is a symbolic link, and the publication's checkpoint
+    hash manifest judges it full-resume eligible (`resume_eligibility`). Anything else is
+    `resume_incompatible` (Section 17: never a silent restart)."""
     match = _CHECKPOINT.fullmatch(checkpoint.name)
     if match is None or checkpoint.parent != job_directory / "output":
         raise _fail("resume_incompatible", "checkpoint_is_not_a_published_location")
@@ -1128,10 +1149,15 @@ def trusted_resume_checkpoint(
         raise _fail("resume_incompatible", "checkpoint_not_published")
     if not checkpoint.is_dir():
         raise _fail("resume_incompatible", "published_checkpoint_missing")
+    if _has_symbolic_link(checkpoint):
+        raise _fail("resume_incompatible", "checkpoint_contains_a_symbolic_link")
     current = _publish(checkpoint, step)
     # Every file's name, size and sha256 as published (the manifest hash is a function of these).
     if [list(f) for f in current.files] != entries[0].get("files"):
         raise _fail("resume_incompatible", "checkpoint_changed_since_publication")
+    eligible, reasons = resume_eligibility(document, step)
+    if not eligible:
+        raise _fail("resume_incompatible", f"not_full_resume_eligible_{reasons[0]}")
     return checkpoint
 
 
@@ -1378,6 +1404,8 @@ def _launch_and_publish(
         if not output_directory.is_dir():
             raise _fail("artifact_missing", "trainer_wrote_no_output")
         checkpoints, step, loss = verify_run_outputs(output_directory)
+        if any(_has_symbolic_link(d) for d in (output_directory, *(p for _n, p in checkpoints))):
+            raise _fail("partial_checkpoint", "output_contains_a_symbolic_link")
         metrics, eval_metrics = training_metrics(checkpoints[-1][1], step)
         _check_checkpoints(
             deadline=deadline,
@@ -1407,6 +1435,21 @@ def _launch_and_publish(
 
     artifact = _publish(output_directory, None)
     published = tuple(_publish(path, n) for n, path in checkpoints)
+    try:
+        manifest = build_manifest(
+            training_config_sha256=compiled.training_config_sha256,
+            config_sha256=compiled.config_sha256,
+            component_lock_sha256=lock_sha256,
+            dependency_tuple=compiled.dependency_tuple,
+            base_manifest_sha256=base_before,
+            datasets=compiled.datasets,
+            config=compiled.config,
+            checkpoints=[(c.step, c.files) for c in published if c.step is not None],
+            artifact=artifact.files,
+        )
+    except ManifestError as exc:
+        _quarantine(job_directory, output_directory)
+        raise _fail(exc.code, exc.reason) from None
     document = {
         "generation": generation,
         "resumed_from_step": resumed_from,
@@ -1419,6 +1462,7 @@ def _launch_and_publish(
             {"step": c.step, "manifest_sha256": c.manifest_sha256, "files": c.files}
             for c in published
         ],
+        "manifest": dict(manifest.document),
     }
     body = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
     publication = job_directory / "publication.json"
@@ -1453,6 +1497,7 @@ def _launch_and_publish(
         metrics=metrics,
         eval_metrics=eval_metrics,
         base_manifest_sha256=base_before,
+        manifest_sha256=manifest.sha256,
     )
 
 

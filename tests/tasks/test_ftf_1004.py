@@ -4,6 +4,12 @@
 and the per-route readiness proof (no GPU needed; the engine here is a SIMULATED stand-in that
 answers per route, listed in docs/certifications/gpu-owed.md until a real GPU run).
 
+Nothing a caller claims is trusted: rank, template and tokenizer facts are read from the adapter's
+and the base's own verified files. Readiness proves each route is listed as a child of the served
+base, names itself in its answer and answers differently from the base and from every other
+adapter route. NOT proven: that a route's output equals an APPROVED reference output -- nothing
+stores one today (follow-up FTF-1004-F1), so a distinct answer of any text reads ready.
+
 Acceptance: "Load verified base+adapter via supported configuration and prove output/parity for
 correct model route."
 Negative: "Wrong rank/base/template or cross-tenant adapter guessing cannot produce accepted ready
@@ -159,23 +165,16 @@ class Fixture:
         doc.update(over)
         return doc
 
-    def bindings(self) -> tuple[ll.LoraAdapterBinding, ...]:
-        template = hashlib.sha256(TEMPLATE.encode()).hexdigest()
-        return tuple(
-            ll.LoraAdapterBinding(n, r, template, ll.output_sha256(ANSWERS[n]))
-            for n, r in (("tone", 8), ("billing", 16))
-        )
-
     def verify(self, request: dict[str, Any] | None = None, **kw: Any) -> None:
         args: dict[str, Any] = {
             "artifact": self.artifact, "adapters": self.adapters,
-            "declaration": self.declaration, "bindings": self.bindings(),
+            "declaration": self.declaration,
         }  # fmt: skip
         args.update(kw)
         ll.verify_lora_loading(request or self.request(), **args)
 
     def plan(self) -> ll.LoraLoadingPlan:
-        return ll.LoraLoadingPlan(SERVED, self.bindings(), ll.output_sha256(ANSWERS[SERVED]))
+        return ll.LoraLoadingPlan(SERVED, ("tone", "billing"))
 
     def close(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -258,6 +257,20 @@ def probe_with(plan: ll.LoraLoadingPlan, **mode: Any) -> Any:
         server.server_close()
 
 
+def probe_split(plan: ll.LoraLoadingPlan, front: dict[str, Any], engine: dict[str, Any]) -> Any:
+    """The serving address and the engine's own address are two servers."""
+    front_server, endpoint = serve_engine(**front)
+    engine_server, engine_address = serve_engine(**engine)
+    try:
+        return ll.LoraEngineProbe(plan).probe(
+            endpoint, plan.served_model_name, KEY, engine=engine_address
+        )
+    finally:
+        for server in (front_server, engine_server):
+            server.shutdown()
+            server.server_close()
+
+
 def main() -> int:
     fx = Fixture()
     try:
@@ -273,18 +286,25 @@ def main() -> int:
         ok = probe_with(fx.plan())
         check("ready on the correct routes", ok.ready and ok.code == "ready")
 
-        # negative: wrong rank (artifact vs declared; and above the deployment ceiling)
-        fx.write("adapters/tone", fx.adapter_files(16))
-        fx.refresh()
-        refused("rank on disk differs from declared", fx.verify, "adapter_rank_mismatch")
+        # negative: wrong rank (the adapter's own config vs its own tensors; and above the
+        # deployment ceiling). No rank is declared by a caller any more.
+        for label, config_rank, tensor_rank in (
+            ("config r below the rank of its tensors", 8, 16),
+            ("config r above the rank of its tensors", 8, 4),
+        ):
+            fx.write("adapters/tone", {**fx.adapter_files(config_rank),
+                     "adapter_model.safetensors": lora_weights(tensor_rank)})  # fmt: skip
+            fx.refresh()
+            refused(label, fx.verify, "adapter_rank_mismatch",
+                    "adapter_tensor_ranks_differ_from_its_config")  # fmt: skip
         fx.write("adapters/tone", fx.adapter_files(8))
         fx.refresh()
         fx.verify()
-        refused("declared rank differs", lambda: fx.verify(bindings=tuple(
-            dataclasses.replace(b, declared_rank=4) if b.name == "tone" else b
-            for b in fx.bindings())), "adapter_rank_mismatch")  # fmt: skip
         refused("rank above ceiling", lambda: fx.verify(fx.request(max_lora_rank=8)),
-                "adapter_rank_mismatch")  # fmt: skip
+                "adapter_rank_mismatch", "adapter_rank_above_declared_ceiling")  # fmt: skip
+        refused("rank one above ceiling", lambda: fx.verify(fx.request(max_lora_rank=15)),
+                "adapter_rank_mismatch", "adapter_rank_above_declared_ceiling")  # fmt: skip
+        fx.verify(fx.request(max_lora_rank=16))  # a rank exactly at the ceiling is accepted
 
         # negative: wrong base
         other_base = dataclasses.replace(fx.artifact, registry_weights_digest="sha256:" + "0" * 64)
@@ -296,23 +316,37 @@ def main() -> int:
             "recorded base digest differs",
             lambda: fx.verify(adapters=other),
             "adapter_not_approved",
+            "adapter_not_approved_for_this_base",
         )
 
         # negative: wrong template
         other_tpl = json.dumps({"chat_template": "x"})
         fx.write("adapters/tone", {**fx.adapter_files(8), "tokenizer_config.json": other_tpl})
         fx.refresh()
-        refused("adapter carries another template", fx.verify, "adapter_template_mismatch")
+        refused("adapter carries another template", fx.verify, "adapter_template_mismatch",
+                "adapter_template_differs_from_base")  # fmt: skip
         same_tpl = json.dumps({"chat_template": TEMPLATE})
         fx.write("adapters/tone", {**fx.adapter_files(8), "tokenizer_config.json": same_tpl})
         fx.refresh()
         fx.verify()  # the same template is accepted
-        wrong = hashlib.sha256(b"other").hexdigest()
-        refused("binding records another base template", lambda: fx.verify(bindings=tuple(
-            dataclasses.replace(b, base_chat_template_sha256=wrong) for b in fx.bindings())),
-            "adapter_template_mismatch")  # fmt: skip
+        # the base's template is read from the base's own files: when the base changes its
+        # template, or carries none, an adapter still carrying the old one is refused
+        base_tokenizer = fx.root / "models/base/tokenizer_config.json"
+        base_tokenizer.write_text(json.dumps({"chat_template": "{{ changed }}"}))
+        fx.refresh()
+        refused("base carries another template than the adapter", fx.verify,
+                "adapter_template_mismatch", "adapter_template_differs_from_base")  # fmt: skip
+        base_tokenizer.write_text(json.dumps({"bos_token": "<s>"}))
+        fx.refresh()
+        refused("adapter carries a template while the base carries none", fx.verify,
+                "adapter_template_mismatch", "adapter_template_differs_from_base")  # fmt: skip
+        shutil.rmtree(fx.root / "adapters/tone")
         fx.write("adapters/tone", fx.adapter_files(8))
         fx.refresh()
+        fx.verify()  # neither the base nor the adapters carry a template: accepted
+        base_tokenizer.write_text(json.dumps({"chat_template": TEMPLATE}))
+        fx.refresh()
+        fx.verify()
 
         # negative: tokenizer additions, extra modules, non-LoRA
         fx.write("adapters/tone", {**fx.adapter_files(8), "added_tokens.json": "{}"})
@@ -334,43 +368,72 @@ def main() -> int:
 
         # negative: cross-tenant adapter guessing
         fx.refresh(org=OTHER_ORG)
-        refused("adapter of another organization", fx.verify, "adapter_not_approved")
+        refused("adapter of another organization", fx.verify, "adapter_not_approved",
+                "adapter_set_differs_from_approved")  # fmt: skip
         fx.refresh()
         refused("name never approved", lambda: fx.verify(fx.request(adapters=["tone", "ghost"])),
-                "adapter_not_approved")  # fmt: skip
+                "adapter_not_approved", "adapter_set_differs_from_approved")  # fmt: skip
         one = fx.request(adapters=["tone"])
-        refused(
-            "binding for an unrequested adapter", lambda: fx.verify(one), "adapter_not_approved"
+        refused("an approved adapter that is not requested", lambda: fx.verify(one),
+                "adapter_not_approved", "adapter_set_differs_from_approved")  # fmt: skip
+        refused("a requested adapter with no approved ref",
+                lambda: fx.verify(adapters=fx.adapters[:1]),
+                "adapter_not_approved", "adapter_set_differs_from_approved")  # fmt: skip
+        foreign = dataclasses.replace(
+            fx.adapters[0], name="extra", organization_id=OTHER_ORG, model_version_id="mv-extra"
         )
+        refused("a ref of another organization handed in beside the approved ones",
+                lambda: fx.verify(adapters=(*fx.adapters, foreign)),
+                "adapter_not_approved", "adapter_set_differs_from_approved")  # fmt: skip
+        other_project = dataclasses.replace(foreign, organization_id=ORG, project_id="proj-other")
+        refused("a ref of another project handed in beside the approved ones",
+                lambda: fx.verify(adapters=(*fx.adapters, other_project)),
+                "adapter_not_approved", "adapter_set_differs_from_approved")  # fmt: skip
+        # one set of weights is never served under two route names
+        same_version = (
+            fx.adapters[0],
+            dataclasses.replace(fx.adapters[1], model_version_id=fx.adapters[0].model_version_id),
+        )
+        refused("two refs with the same model version", lambda: fx.verify(adapters=same_version),
+                "adapter_not_approved", "adapter_served_under_two_names")  # fmt: skip
+        same_directory = (
+            fx.adapters[0],
+            dataclasses.replace(fx.adapters[0], name="billing", model_version_id="mv-billing"),
+        )
+        refused("two refs pointing at the same directory under two names",
+                lambda: fx.verify(adapters=same_directory),
+                "adapter_not_approved", "adapter_served_under_two_names")  # fmt: skip
         fx.verify()
 
         # negative: unreadable inputs refuse with a typed code (never an unhandled error)
         refused("adapters not a list", lambda: fx.verify(fx.request(adapters="tone")),
                 "adapter_config_invalid", "adapters_must_be_a_list")  # fmt: skip
-        good = fx.bindings()
-        for label, bad in (
-            ("uppercase binding name", dataclasses.replace(good[0], name="Tone")),
-            ("padded binding name", dataclasses.replace(good[0], name=" tone")),
+        # requested names are used exactly as written (never normalized) and never repeated
+        for label, requested in (
+            ("uppercase requested name", ["Tone", "billing"]),
+            ("padded requested name", [" tone", "billing"]),
+            ("empty requested name", ["", "tone", "billing"]),
+            ("duplicate requested name", ["tone", "tone", "billing"]),
         ):
-            refused(label, lambda bad=bad: fx.verify(bindings=(bad, good[1])),
-                    "adapter_config_invalid", "binding_names_invalid")  # fmt: skip
-        refused("duplicate binding", lambda: fx.verify(bindings=(good[0], good[0], good[1])),
-                "adapter_config_invalid", "binding_names_invalid")  # fmt: skip
-        for label, rank in (("string rank", "8"), ("boolean rank", True), ("zero rank", 0)):
-            fx.write("adapters/tone", fx.adapter_files(rank))  # type: ignore[arg-type]
+            refused(label, lambda requested=requested: fx.verify(fx.request(adapters=requested)),
+                    "adapter_config_invalid", "adapter_names_invalid")  # fmt: skip
+        # the rank is the adapter's own `r`: anything but a positive integer is unreadable
+        unreadable: tuple[tuple[str, Any], ...] = (
+            ("string rank", "8"), ("boolean rank", True), ("zero rank", 0),
+            ("negative rank", -8), ("float rank", 8.0), ("null rank", None),
+        )  # fmt: skip
+        for label, rank in unreadable:
+            fx.write("adapters/tone", fx.adapter_files(rank))
             fx.refresh()
-            declared = 1 if rank is True else 0 if rank == 0 else 8
-            refused(label, lambda declared=declared: fx.verify(bindings=(
-                dataclasses.replace(good[0], declared_rank=declared), good[1])),
-                "adapter_config_invalid", "adapter_rank_unreadable")  # fmt: skip
-        fx.write("adapters/tone", fx.adapter_files(8))
+            refused(label, fx.verify, "adapter_config_invalid", "adapter_rank_unreadable")
+        fx.write("adapters/tone", {**fx.adapter_files(8),
+                 "adapter_config.json": json.dumps({"peft_type": "LORA"})})  # fmt: skip
         fx.refresh()
-        refused("declared rank is not an integer", lambda: fx.verify(bindings=(
-            dataclasses.replace(good[0], declared_rank="8"), good[1])),  # type: ignore[arg-type]
-            "adapter_config_invalid", "adapter_rank_unreadable")  # fmt: skip
+        refused("adapter config names no rank", fx.verify, "adapter_config_invalid",
+                "adapter_rank_unreadable")  # fmt: skip
         fx.write("adapters/tone", fx.adapter_files(1))  # the smallest rank is a valid rank
         fx.refresh()
-        fx.verify(bindings=(dataclasses.replace(good[0], declared_rank=1), good[1]))
+        fx.verify()
         fx.write("adapters/tone", fx.adapter_files(8))
         fx.refresh()
         # a template that is not text, and an adapter tokenizer config with no template
@@ -405,7 +468,7 @@ def main() -> int:
         )
         fx.refresh()
         refused("tensors of another rank than r", fx.verify, "adapter_rank_mismatch",
-                "adapter_tensor_ranks_differ_from_declared")  # fmt: skip
+                "adapter_tensor_ranks_differ_from_its_config")  # fmt: skip
         shutil.rmtree(fx.root / "adapters/tone")
         fx.write(
             "adapters/tone",
@@ -539,12 +602,16 @@ def main() -> int:
             ("adapter not a child of the base", {"parent": "other"}, "adapter_not_a_child_of_base"),
             ("adapter route answers the base's output", {"answers": {"tone": ANSWERS[SERVED]}},
              "adapter_not_applied"),
-            ("adapter output off the approved reference", {"answers": {"tone": "drifted"}},
-             "adapter_output_parity_failed"),
+            ("second adapter route answers the base's output",
+             {"answers": {"billing": ANSWERS[SERVED]}}, "adapter_not_applied"),
+            ("two adapter routes answer the same text as each other",
+             {"answers": {"billing": ANSWERS["tone"]}}, "adapter_not_applied"),
+            ("one adapter's weights answer on both adapter routes",
+             {"route_alias": {"billing": "tone"}}, "adapter_not_applied"),
+            ("adapter route answers as the base", {"echo": {"tone": SERVED}},
+             "adapter_route_unverified"),
             ("route answered by another model", {"echo": {"tone": "billing"}},
              "adapter_route_unverified"),
-            ("base output off the reference", {"answers": {SERVED: "drifted"}},
-             "base_output_parity_failed"),
             ("base listed as a child of another model", {"base_parent": "x"},
              "served_model_missing"),
             ("base route fails", {"fail_base": True}, "inference_probe_failed"),
@@ -564,15 +631,41 @@ def main() -> int:
             result = probe_with(plan, **mode)
             check(f"{label}: not ready", not result.ready)
             check(f"{label}: code {code} (got {result.code})", result.code == code)
+        # NOT proven (follow-up FTF-1004-F1): equality with an approved reference output. Nothing
+        # stores one, so a route whose answer is distinct reads ready whatever its text is.
+        for label, drifted in (("adapter", "tone"), ("base", SERVED)):
+            check(
+                f"{label} answer of another text is still ready (no reference: FTF-1004-F1)",
+                probe_with(plan, answers={drifted: "drifted"}).code == "ready",
+            )
+        check(
+            "no parity code is left to report",
+            not any("parity" in code for code in ll.LORA_LOADING_ERROR_CODES)
+            and not hasattr(ll, "LoraAdapterBinding"),
+        )
+        # `engine=`: /health is asked on the engine's own address, everything else on the endpoint
+        down = probe_split(plan, front={}, engine={"health": 503})
+        check(
+            f"healthy endpoint, engine address 503: engine_health_unavailable (got {down.code})",
+            not down.ready and down.code == "engine_health_unavailable",
+        )
+        up = probe_split(plan, front={"health": 503}, engine={"ids": [SERVED], "no_auth": True})
+        check(
+            f"endpoint /health 503, engine address healthy: ready (got {up.code})",
+            up.ready and up.code == "ready",
+        )
+        listing = probe_split(plan, front={"ids": [SERVED, "tone"]}, engine={})
+        check(
+            f"the listing is asked on the endpoint, not the engine address (got {listing.code})",
+            not listing.ready and listing.code == "adapter_set_unexpected",
+        )
         # route names are used exactly as approved (case and padding are never normalized)
         mixed = dataclasses.replace(plan, served_model_name="Support-V7")
         check(
             "mixed-case served name is ready",
             probe_with(mixed, served="Support-V7", answers={"Support-V7": ANSWERS[SERVED]}).ready,
         )
-        capital = dataclasses.replace(
-            plan, adapters=(dataclasses.replace(plan.adapters[0], name="Tone"), plan.adapters[1])
-        )
+        capital = dataclasses.replace(plan, adapters=("Tone", plan.adapters[1]))
         check(
             "mixed-case adapter name is ready",
             probe_with(
