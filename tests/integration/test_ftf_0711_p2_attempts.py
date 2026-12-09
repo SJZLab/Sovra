@@ -20,6 +20,12 @@ tests/integration/test_ftf_0711_p1_metrics.py, on experiments that checkpoint ev
     and the failed attempt as partial progress only.
   - M3 nothing more for a completed attempt (`attempt_complete`), nothing from the released
     lease (`lease_not_active`); nothing is stored by either.
+  - M0 the backfill's FORCE row-level-security lift is transaction-scoped: after the upgrade,
+    after a downgrade to 0065 and after upgrading again, the table's row-level security is
+    enabled and forced.
+  - M4 (A7) the guard serialises one job's writers: a writer of an older generation waits for an
+    open writer of a later one and is then refused `stale_generation`; a release of the lease
+    waits for an open metrics write to commit (the lease row is held FOR SHARE).
 
 Requires SOVRA_DATABASE_URL (migration-owner role) and SOVRA_APP_DB_PASSWORD.
 Run as CI does: uv run --no-sync python3 tests/integration/test_ftf_0711_p2_attempts.py --object-store seaweedfs
@@ -306,6 +312,107 @@ def section_failed_then_retry(live: Any) -> None:
     check(
         f"M3 nothing was stored by either ({m1.total(live)} vs {before})", m1.total(live) == before
     )
+    section_locks(live, job, lease, holder)
+
+
+HOLD_SECONDS = 3.0
+
+
+def force_rls(live_env: Any) -> bool:
+    return bool(
+        live_env.scalar(
+            "SELECT relforcerowsecurity AND relrowsecurity FROM pg_class "
+            "WHERE relname = 'training_run_metrics' AND relkind = 'r'"
+        )
+    )
+
+
+def section_force_rls(env: Any, migration_url: str) -> None:
+    """M0: the backfill lifts FORCE row-level security inside the migration's own transaction
+    only: after the upgrade, after the downgrade and after upgrading again it is forced."""
+    split_proof = p5b.split_proof
+    check("M0 after `alembic upgrade head`: row-level security enabled and FORCED", force_rls(env))
+    done = split_proof._alembic(["downgrade", "0065_training_run_metrics"], migration_url)
+    check(f"M0 downgrade to 0065 succeeds\n{done.stderr[-400:]}", done.returncode == 0)
+    check("M0 ...and leaves row-level security enabled and FORCED", force_rls(env))
+    done = split_proof._alembic(["upgrade", "head"], migration_url)
+    check(f"M0 upgrade again succeeds\n{done.stderr[-400:]}", done.returncode == 0)
+    check("M0 ...and leaves row-level security enabled and FORCED", force_rls(env))
+
+
+def section_locks(live: Any, job: Any, lease: Any, holder: str) -> None:
+    """M4 (A7): the guard serialises one job's writers (advisory transaction lock on
+    (organization, job)) and holds the lease row FOR SHARE until the write commits."""
+    from app.db.tenant_context import tenant_scoped_session_for
+
+    ctx = live.w.ctx
+    live.owner_forced(
+        "UPDATE compute_lease_heartbeats SET expires_at = now() + interval '10 minutes' "
+        "WHERE lease_id = CAST(:l AS uuid)",
+        l=lease.lease_id,
+    )
+    point = [
+        rm.TrainMetric(
+            step=1, epoch=0.1, loss=1.0, learning_rate=0.0, grad_norm=0.0, trainable_tokens=1
+        )
+    ]
+
+    def held_write(generation: int, ready: threading.Event, outcome: dict[str, Any]) -> None:
+        try:
+            with tenant_scoped_session_for(live.env.factory, ctx) as session:
+                rm.record_run_metrics(
+                    session, ctx, actor=m1.ACTOR, attempt_id=uuid.uuid4(), evals=[], memory=[],
+                    **job.common(lease=lease, holder=holder, publication_generation=generation, train=point),
+                )  # fmt: skip
+                ready.set()
+                time.sleep(HOLD_SECONDS)
+        except BaseException as error:  # noqa: BLE001 -- inspected below
+            outcome["error"] = error
+            ready.set()
+
+    # A writer of generation 2 holds its transaction open; a writer of generation 1 of the same
+    # job must wait for it, then see generation 2 and be refused.
+    ready = threading.Event()
+    outcome: dict[str, Any] = {}
+    first = threading.Thread(target=held_write, args=(2, ready, outcome), daemon=True)
+    first.start()
+    ready.wait(30)
+    started = time.monotonic()
+    _r, error = m1.write(
+        live, ctx, **job.common(lease=lease, holder=holder, publication_generation=1, train=point)
+    )
+    waited = time.monotonic() - started
+    first.join(30)
+    check(
+        f"M4 a concurrent writer of an older generation waits for the open writer of a later one, then is refused stale_generation ({waited:.1f} s, {m1.code_of(error)}, {outcome})",
+        "error" not in outcome
+        and waited >= HOLD_SECONDS - 0.5
+        and m1.code_of(error) == "stale_generation",
+    )
+    # A writer holds its transaction open; releasing the lease must wait for it to commit.
+    ready = threading.Event()
+    outcome = {}
+    first = threading.Thread(target=held_write, args=(2, ready, outcome), daemon=True)
+    first.start()
+    ready.wait(30)
+    started = time.monotonic()
+    live.owner_forced(
+        "UPDATE compute_device_leases SET state = 'released', released_at = now() WHERE id = CAST(:l AS uuid)",
+        l=lease.lease_id,
+    )
+    waited = time.monotonic() - started
+    first.join(30)
+    check(
+        f"M4 releasing the lease waits for the open metrics write to commit (its lease row is held FOR SHARE) ({waited:.1f} s, {outcome})",
+        "error" not in outcome and waited >= HOLD_SECONDS - 0.5,
+    )
+    _r, error = m1.write(
+        live, ctx, **job.common(lease=lease, holder=holder, publication_generation=2, train=point)
+    )
+    check(
+        f"M4 ...after the release nothing more is accepted: lease_not_active ({m1.code_of(error)})",
+        m1.code_of(error) == "lease_not_active",
+    )
 
 
 def main() -> None:
@@ -325,6 +432,7 @@ def main() -> None:
     app_engine = create_engine(app_url)
     check("the app engine is the restricted sovra_app role", app_engine.url.username == "sovra_app")
     env.factory = sessionmaker(bind=app_engine, expire_on_commit=False)
+    section_force_rls(env, migration_url)
     split_proof.seed(env)
     live = p5b.Live(env, app_url, options.object_store)
     try:

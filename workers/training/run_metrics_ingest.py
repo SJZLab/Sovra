@@ -15,21 +15,26 @@ epoch.
   still beating (the end-of-run write cannot lose a race with its own expiry) -- writes the
   receipt's remaining steps and evaluations, the preflight peak memory and the attempt's `end`
   row (step = the last global step), all in one write.
-- A refusal (`stale_epoch`, `lease_not_active`, `attempt_complete`, ...) or a store fault stops
-  the attempt's reporting; it is reported as `metrics` (REFUSED / FAILED, typed, content-free) and
-  never changes the run's status, exit code or receipt. A run that FAILED keeps what it reported
+- A refusal (`stale_epoch`, `lease_not_active`, `attempt_complete`, ...), a database or
+  transport fault (`metrics_store_unavailable`, its class logged, never its content) or any other
+  error (`metrics_internal_error`) stops the attempt's reporting; it is reported as `metrics`
+  (REFUSED / FAILED, typed, content-free) and never changes the run's status, exit code or
+  receipt. A run that FAILED keeps what it reported
   (PARTIAL: that attempt's progress, never the generation's result).
 """
 
 from __future__ import annotations
 
 import contextlib
+import logging
 import re
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Final
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from workers.training import worker_heartbeat as wh
 from workers.training.adapters.axolotl_adapter.supervisor import (
@@ -45,6 +50,7 @@ CPU_DEVICE_INDEX: Final = -1
 # How long `watching()` waits for an in-flight poll to end (each store call is itself bounded by
 # the store's 5 s statement timeout); past it the attempt reports `metrics_ingest_stuck`.
 JOIN_SECONDS: Final = 30.0
+_LOG: Final = logging.getLogger(__name__)
 _CHECKPOINT: Final = re.compile(r"checkpoint-([1-9][0-9]{0,8})")
 
 TrainPoint = tuple[int, float, float, float, float, int]
@@ -143,8 +149,15 @@ class MetricsIngest:
         except wh.HeartbeatRefused as refused:
             self.stopped = {"status": "REFUSED", "code": f"metrics_{refused.code}"}
             return
-        except Exception:  # noqa: BLE001 -- a store fault is reported, never a changed run status
+        except (SQLAlchemyError, OSError) as fault:
+            # A9: the database or the connection to it -- the class only, never its content.
+            _LOG.warning("run metrics store unavailable: %s", type(fault).__name__)
             self.stopped = {"status": "FAILED", "code": "metrics_store_unavailable"}
+            return
+        except Exception as fault:  # noqa: BLE001 -- reported, never a changed run status
+            # Not a store outage: a defect in this worker, named as one.
+            _LOG.error("run metrics write failed: %s", type(fault).__name__)
+            self.stopped = {"status": "FAILED", "code": "metrics_internal_error"}
             return
         if new_train:
             self.last_step = max(p[0] for p in new_train)

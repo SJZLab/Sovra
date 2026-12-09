@@ -17,7 +17,15 @@ points would collide with the failed attempt's and be refused. So:
    an attempt as the generation's result only when it has this row; any other attempt is that
    attempt's partial progress, never the generation's result.
 3. The guard: 0065's conditions unchanged, plus `training_metrics_attempt_complete` -- once an
-   attempt has its `end` row nothing more is accepted for it.
+   attempt has its `end` row nothing more is accepted for it. It reads the lease row FOR SHARE
+   (a release or reap claim waits for the write to commit) and takes one advisory transaction
+   lock per (organization, job) before its checks (the job's writers are serialised, so the
+   later-generation check sees every committed generation); its search path is pinned
+   (`pg_catalog, public`).
+
+The FORCE row-level-security lift in (1) is deliberate and transaction-scoped: PostgreSQL DDL is
+transactional and this revision runs in one transaction, so the NO FORCE and the FORCE that
+follows it commit together or not at all; no committed state ever has FORCE lifted.
 
 Row-level security (ENABLE + FORCE), the `tenant_isolation` policy and the grants (`sovra_app`
 SELECT and INSERT only) are unchanged.
@@ -92,10 +100,29 @@ _COMPLETE = (
     f"AND m.attempt_id = NEW.attempt_id AND m.kind = {KIND_END}) THEN "
     "RAISE EXCEPTION 'training_metrics_attempt_complete' USING ERRCODE = '23514'; END IF; "
 )
-assert GUARD_0065.count(_STAMP) == 1
+# A7: the lease row is read FOR SHARE (a release or a reap claim waits for this write to commit,
+# so the lease cannot end between the guard's check and the row landing), and one advisory
+# transaction lock per (organization, job) serialises the job's writers, so the generation check
+# sees every committed generation (two writers of different generations cannot both pass).
+_LEASE_READ = "FROM compute_device_leases WHERE id = NEW.lease_id; "
+_LEASE_READ_SHARED = "FROM compute_device_leases WHERE id = NEW.lease_id FOR SHARE; "
+_BEGIN = "DECLARE l record; BEGIN "
+_JOB_LOCK = (
+    "PERFORM pg_advisory_xact_lock(hashtextextended("
+    "NEW.organization_id::text || ':' || NEW.job_id::text, 0)); "
+)
+# A8: the guard resolves every name through a pinned search path, never the caller's.
+_LANGUAGE = "$$ LANGUAGE plpgsql"
+_PINNED = "$$ LANGUAGE plpgsql SET search_path = pg_catalog, public"
+for _part in (_STAMP, _LEASE_READ, _BEGIN, _LANGUAGE):
+    assert GUARD_0065.count(_part) == 1, _part
 assert GUARD_0065.startswith(f"CREATE FUNCTION {GUARD}()")
-GUARD_SQL = GUARD_0065.replace(_STAMP, _COMPLETE + _STAMP).replace(
-    "CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1
+GUARD_SQL = (
+    GUARD_0065.replace(_STAMP, _COMPLETE + _STAMP)
+    .replace(_LEASE_READ, _LEASE_READ_SHARED)
+    .replace(_BEGIN, _BEGIN + _JOB_LOCK)
+    .replace(_LANGUAGE, _PINNED)
+    .replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
 )
 RESTORE_GUARD_0065 = GUARD_0065.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
 

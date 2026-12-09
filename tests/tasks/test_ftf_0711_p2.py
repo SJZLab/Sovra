@@ -58,7 +58,7 @@ sys.modules["ftf_r003_p4_task"] = p4
 _spec.loader.exec_module(p4)  # helpers only; its suites do not run
 t3, t2 = p4.t3, p4.t2
 
-from sqlalchemy.exc import IntegrityError  # noqa: E402
+from sqlalchemy.exc import IntegrityError, OperationalError  # noqa: E402
 from workers.training import __main__ as cli  # noqa: E402
 from workers.training import run_metrics_ingest as ri  # noqa: E402
 from workers.training import worker_heartbeat as wh  # noqa: E402
@@ -89,9 +89,15 @@ def check(label: str, description: str, condition: object) -> None:
 class Writes:
     """The store's `record_run_metrics` as the ingest calls it; `refuse` / `fault` answer instead."""
 
-    def __init__(self, refuse: str | None = None, fault: bool = False, delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        refuse: str | None = None,
+        fault: bool = False,
+        delay: float = 0.0,
+        defect: bool = False,
+    ) -> None:
         self.calls: list[dict[str, Any]] = []
-        self.refuse, self.fault, self.delay = refuse, fault, delay
+        self.refuse, self.fault, self.delay, self.defect = refuse, fault, delay, defect
 
     def record_run_metrics(self, lease_id: uuid.UUID, **kwargs: Any) -> int:
         if self.delay:
@@ -99,7 +105,9 @@ class Writes:
         if self.refuse is not None:
             raise wh.HeartbeatRefused(self.refuse)
         if self.fault:
-            raise RuntimeError("the database is gone")
+            raise OperationalError("INSERT", {}, Exception("server closed the connection"))
+        if self.defect:
+            raise TypeError("a defect in the worker")
         self.calls.append({"lease_id": lease_id, **kwargs})
         end = 1 if kwargs.get("end_step") is not None else 0
         return len(kwargs["train"]) + len(kwargs["evals"]) + len(kwargs["memory"]) + end
@@ -301,6 +309,7 @@ def part_g_ingest() -> None:
     for label, store_, code in (
         ("a refusal", Writes(refuse="stale_epoch"), "metrics_stale_epoch"),
         ("a store fault", Writes(fault=True), "metrics_store_unavailable"),
+        ("a defect that is not a store fault", Writes(defect=True), "metrics_internal_error"),
     ):
         stopped = ingest(store_, output)
         stopped.poll()
@@ -751,6 +760,26 @@ def part_k_migration() -> None:
         and "hb.fencing_epoch > NEW.fencing_epoch" in text
         and text.index("training_metrics_attempt_complete")
         < text.index("NEW.recorded_at := now()"),
+    )
+    begin, commit = up.find("BEGIN;"), up.find("COMMIT;")
+    check(
+        "K1b",
+        "the FORCE lift is transaction-scoped: one BEGIN ... COMMIT around the whole revision, NO FORCE and FORCE both inside it, no COMMIT between them",
+        0 <= begin < lift < force < commit
+        and up.count("COMMIT;") == 1
+        and "COMMIT" not in up[lift:force],
+    )
+    check(
+        "K5b",
+        "A7: the lease row is read FOR SHARE and one advisory transaction lock per (organization, job) is taken before any check",
+        "FROM compute_device_leases WHERE id = NEW.lease_id FOR SHARE;" in text
+        and "DECLARE l record; BEGIN PERFORM pg_advisory_xact_lock(hashtextextended(NEW.organization_id::text || ':' || NEW.job_id::text, 0));"
+        in text,
+    )
+    check(
+        "K5c",
+        "A8: the guard's search path is pinned",
+        "$$ LANGUAGE plpgsql SET search_path = pg_catalog, public" in up,
     )
     check(
         "K6",

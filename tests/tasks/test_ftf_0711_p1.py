@@ -673,7 +673,21 @@ def part_d_wiring() -> None:
 
     class Faulty(p4.Store):
         def record_run_metrics(self, lease_id: uuid.UUID, **written: Any) -> int:
-            raise RuntimeError("the database is gone")
+            raise OperationalError("INSERT", {}, _Orig("server closed the connection"))
+
+    class Broken(p4.Store):
+        def record_run_metrics(self, lease_id: uuid.UUID, **written: Any) -> int:
+            raise TypeError("a defect in the worker, not the store")
+
+    exit_code, broken, _job, _digest = _run(Broken())
+    check(
+        "D9b",
+        f"a defect that is not a store fault: metrics FAILED metrics_internal_error, never labelled a store outage; the run still COMPLETED ({broken.get('metrics')})",
+        exit_code == cli.EXIT_SUPPORTED
+        and broken.get("status") == "COMPLETED"
+        and broken.get("metrics", {}).get("status") == "FAILED"
+        and broken.get("metrics", {}).get("code") == "metrics_internal_error",
+    )
 
     exit_code, faulty, _job, _digest = _run(Faulty())
     check(
