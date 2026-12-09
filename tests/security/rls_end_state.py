@@ -45,9 +45,14 @@ policy grants access, so each of its expressions must:
   compares a column with a value that was set. A plan with an InitPlan never passes this way: an
   uncorrelated subquery runs once and gates the whole scan (a membership arm that forgot
   `m.organization_id = <table>.organization_id` lets every member see every tenant). Write the
-  subquery correlated, or as `organization_id IN (SELECT m.organization_id ...)`. This
-  refuses an arm that opens on an identity alone, such as `... OR subject IS NOT NULL`,
-  `(subject IS NOT NULL AND issuer IS NULL)` or `(id IS NOT NULL AND length(subject) > 0)`;
+  subquery correlated, or as `organization_id IN (SELECT m.organization_id ...)`. When the
+  plan reads another relation, a value named on that relation counts only if the relation is
+  tied to the table's rows: a condition naming `<table>.` (a join or a correlated subquery) or a
+  `hashed SubPlan` tested on the table's rows. A correlation written wrong
+  (`<table>.organization_id = <table>.organization_id`, or `<table>.id IS NOT NULL`, inside the
+  subquery) ties nothing and is reported. This refuses an arm that opens on an identity alone,
+  such as `... OR subject IS NOT NULL`, `(subject IS NOT NULL AND issuer IS NULL)` or
+  `(id IS NOT NULL AND length(subject) > 0)`;
 * depend on no function, operator or cast a migration created: the planner folds a function
   declared IMMUTABLE when it plans, as whoever is planning, so its answer here proves nothing
   about its answer for the application role;
@@ -76,7 +81,11 @@ owner's rights), no `SECURITY DEFINER` function outside `REVIEWED_DEFINER_FUNCTI
 LEAKPROOF function (the planner may run it before the row filter), and no foreign server.
 
 What it does not do: prove a policy's logic is right (a comparison that is true for every row,
-such as `id::text <> subject`, still names the value it compares). Nor does it see a built-in
+such as `id::text <> subject`, still names the value it compares, and so does an `OR` with one
+branch that names it: `id = <ctx> OR id IN (SELECT organization_id FROM memberships)`). A
+per-row condition on the table's own rows that names a set value is enough, whatever else the
+expression joins: `organization_id = <ctx> AND EXISTS (...)` is the plain tenant policy,
+narrowed. Nor does it see a built-in
 function marked LEAKPROOF by a migration: there is no record of the initdb marks to compare with.
 Nor that an expression compares the right column: it can pass every rule above and still
 compare the wrong one. The per-table isolation proofs do that. The reviewed
@@ -122,6 +131,13 @@ PRESENT_VALUES = {
 _ROW_CONDITION = re.compile(
     r"^\s*(?:Filter|Index Cond|Recheck Cond|Hash Cond|Join Filter|Merge Cond):", re.M
 )
+# The empty copy a policy expression is planned against (_probe_absent_context names it), and
+# what a plan prints about the nodes around it.
+_PROBE_TABLE = "end_state_probe"
+_SCAN_NODE = re.compile(r"\bScan(?: Backward)?(?: using \S+)? on (\S+)(?: (\S+))?")
+_SUBPLAN_BLOCK = re.compile(r"SubPlan \d+")
+_HASHED_SUBPLAN = re.compile(r"\bhashed SubPlan (\d+)\b")
+_QUALIFIER = re.compile(r"([a-z_][a-z0-9_]*)\.")
 
 
 def partial_contexts() -> list[tuple[str, dict[str, str]]]:
@@ -429,15 +445,71 @@ def _probe_absent_context(
     return absent, partial
 
 
-def _context_filters_rows(plan: str) -> bool:
+def _plan_nodes(plan: str) -> list[dict[str, Any]]:
+    """The plan's nodes in order: the relation and alias a scan reads (None for any other node),
+    the per-row conditions printed under it, and the SubPlans it sits in. (A bitmap index scan's
+    condition is also printed as its heap scan's Recheck Cond.)"""
+    nodes: list[dict[str, Any]] = []
+    subplans: list[tuple[int, str]] = []  # (indent, "SubPlan 2") blocks still open
+    for number, line in enumerate(plan.splitlines()):
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        while subplans and subplans[-1][0] >= indent:
+            subplans.pop()
+        if _SUBPLAN_BLOCK.fullmatch(stripped):
+            subplans.append((indent, stripped))
+        elif number == 0 or stripped.startswith("->"):
+            scan = _SCAN_NODE.search(stripped)
+            relation = scan.group(1) if scan else None
+            alias = (scan.group(2) or scan.group(1)) if scan else None
+            blocks = {name for _, name in subplans}
+            nodes.append({"relation": relation, "alias": alias, "conditions": [], "blocks": blocks})
+        elif _ROW_CONDITION.match(line) and nodes:
+            nodes[-1]["conditions"].append(stripped)
+    return nodes
+
+
+def _plan_alias(table: str) -> str:
+    """How a plan prints the probe's alias: the table name, quoted the way quote_ident does."""
+    if re.fullmatch(r"[a-z_][a-z0-9_$]*", table):
+        return table
+    return '"' + table.replace('"', '""') + '"'
+
+
+def _context_filters_rows(plan: str, alias: str) -> bool:
     """A plan made with some settings set whose rows still depend on what was set: a per-row
-    condition that names one of the fixed values."""
+    condition that names one of the fixed values, either on the probed table itself or on a
+    relation the probed table's rows are joined to (a condition naming `<alias>.` correlates
+    them; a `hashed SubPlan` tested on the probed rows is one). A value named only on a relation
+    nothing ties to the probed rows (`EXISTS (... WHERE t.c = t.c AND m.subject = ...)`) gates
+    nothing per row."""
     if plan.startswith("PROBE-ERROR") or re.search(r"^\s*InitPlan\b", plan, re.M):
         return False
     values = [v.split("'")[1] for v in PRESENT_VALUES.values()]
-    for line in plan.splitlines():
-        if _ROW_CONDITION.match(line) and any(value in line for value in values):
-            return True
+    outer = re.compile(rf"(?<![\w$]){re.escape(alias)}\.")
+
+    def names_value(condition: str) -> bool:
+        return any(value in condition for value in values)
+
+    nodes = _plan_nodes(plan)
+    probed = [n for n in nodes if n["relation"] == _PROBE_TABLE]
+    if any(names_value(c) for n in probed for c in n["conditions"]):
+        return True
+    correlated: set[str] = set()
+    hashed: set[str] = set()
+    for node in nodes:
+        for condition in node["conditions"]:
+            if outer.search(condition):
+                correlated.update(_QUALIFIER.findall(condition))
+                if node["alias"]:
+                    correlated.add(node["alias"])
+            if node["relation"] == _PROBE_TABLE:
+                hashed.update(f"SubPlan {n}" for n in _HASHED_SUBPLAN.findall(condition))
+    for node in nodes:
+        tied = node["alias"] in correlated or bool(node["blocks"] & hashed)
+        for condition in node["conditions"]:
+            if names_value(condition) and (tied or outer.search(condition)):
+                return True
     return False
 
 
@@ -510,9 +582,10 @@ def _policy_problems(policy: dict[str, Any]) -> list[str]:
         expected_partial - {(p["expression"], p["context"]) for p in partial}
     ):
         found.append(f"{where} {label} was not planned with {context}")
+    alias = _plan_alias(policy["table"])
     for probe in partial:
         plan = probe["plan"]
-        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan):
+        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan, alias):
             continue
         first = plan.splitlines()[0][:100] if plan else ""
         found.append(

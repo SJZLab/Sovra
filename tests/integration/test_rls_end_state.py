@@ -266,6 +266,37 @@ FAULTS = [
         f"WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS}) > 0))",
         "{t}: policy {p} USING " + _EVERY_ROW + " issuer and subject set",
     ),
+    # the same arm opened only when every setting is set, the organization included
+    (
+        _SWAP + f"USING (({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND {_SUBJ} IS NOT NULL AND "
+        f"{_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} "
+        f"AND m.issuer = {_ISS})))",
+        "{t}: policy {p} USING " + _EVERY_ROW + " issuer and organization_id and subject set",
+    ),
+    # a correlation written wrong: the subquery names the table but ties none of its rows
+    (
+        _EXTRA + "USING (EXISTS (SELECT 1 FROM memberships m WHERE {t}.{c} = {t}.{c} "
+        f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS}))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW + " issuer and subject set",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS "
+        "(SELECT 1 FROM memberships m WHERE {t}.{c} = {t}.{c} "
+        f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+        "{t}: policy {p} USING " + _EVERY_ROW + " issuer and subject set",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS "
+        "(SELECT 1 FROM memberships m WHERE {t}.{c} IS NOT NULL "
+        f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+        "{t}: policy {p} USING " + _EVERY_ROW + " issuer and subject set",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND {{c}}::text IN "
+        "(SELECT {t}.{c}::text FROM memberships m "
+        f"WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+        "{t}: policy {p} USING " + _EVERY_ROW + " issuer and subject set",
+    ),
     # -- built-in objects --
     (
         "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",
@@ -446,6 +477,15 @@ ALLOWED = [
     f"(SELECT m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))",
     "CREATE POLICY end_state_exists ON {t} FOR SELECT USING (EXISTS (SELECT 1 FROM memberships m "
     f"WHERE m.organization_id::text = {{t}}.{{c}}::text AND m.subject = {_SUBJ}))",
+    # a correlated membership arm under OR (planned as a hashed SubPlan on the table's rows)
+    f"CREATE POLICY end_state_member_or ON {{t}} FOR SELECT USING (({{u}}) OR ({_SUBJ} IS NOT NULL "
+    f"AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM memberships m WHERE "
+    f"m.organization_id::text = {{t}}.{{c}}::text AND m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+    # the tenant policy narrowed by a correlated membership (the planner may drop the join
+    # condition and compare both sides with the value instead)
+    "CREATE POLICY end_state_tenant_member ON {t} FOR SELECT USING (({u}) AND EXISTS (SELECT 1 "
+    "FROM memberships m WHERE m.organization_id::text = {t}.{c}::text "
+    f"AND m.subject = {_SUBJ}))",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
