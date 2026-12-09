@@ -61,6 +61,8 @@ _SIDE = "CREATE SCHEMA end_state_side; CREATE TABLE end_state_side.rows (organiz
 _NO_FILTER = "readable by the application role with no row filter in its plan"
 _ABSENT = "admits rows when the request's context is absent"
 _SUBJ = "NULLIF(current_setting('app.current_subject', true), '')"
+_ISS = "NULLIF(current_setting('app.current_issuer', true), '')"
+_EVERY_ROW = "admits every row with only"
 _OWN = (
     "CREATE TABLE {n} (organization_id uuid){tail}; ALTER TABLE {n} ENABLE ROW LEVEL SECURITY; "
     "ALTER TABLE {n} FORCE ROW LEVEL SECURITY; "
@@ -236,6 +238,48 @@ FAULTS = [
         "FUNCTION = end_state_eq); " + _EXTRA + f"USING ({{c}}::text === {_CTX})",
         "{t}: policy end_state_extra depends on operator ===, which a migration created",
     ),
+    # -- policies: an arm that opens when only some settings are set --
+    (
+        _SWAP + f"USING (({{u}}) OR {_SUBJ} IS NOT NULL)",
+        "{t}: policy {p} USING " + _EVERY_ROW + " subject set",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NULL))",
+        "{t}: policy {p} USING " + _EVERY_ROW + " subject set",
+    ),
+    (
+        _EXTRA + f"USING ({{c}} IS NOT NULL AND length({_SUBJ}) > 0)",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW + " subject set",
+    ),
+    (
+        _SWAP + f"USING ({{u}}) WITH CHECK (({{u}}) OR {_ISS} IS NOT NULL)",
+        "{t}: policy {p} WITH CHECK " + _EVERY_ROW + " issuer set",
+    ),
+    # -- built-in objects --
+    (
+        "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",
+        "built-in current_setting(text,boolean) is no longer STABLE",
+    ),
+    (
+        "ALTER FUNCTION pg_catalog.query_to_xml(text, boolean, boolean, text) SECURITY DEFINER",
+        "built-in query_to_xml(text,boolean,boolean,text) is SECURITY DEFINER",
+    ),
+    (
+        "GRANT SELECT ON pg_authid TO PUBLIC",
+        f"the application role {APP} holds SELECT on pg_authid (readable by it)",
+    ),
+    (
+        f"GRANT SELECT (rolname, rolpassword) ON pg_authid TO {APP}",
+        f"the application role {APP} holds SELECT on pg_authid (readable by it)",
+    ),
+    (
+        "GRANT SELECT ON pg_statistic TO PUBLIC",
+        f"the application role {APP} holds SELECT on pg_statistic (readable by it)",
+    ),
+    (
+        "GRANT SELECT (subconninfo) ON pg_subscription TO PUBLIC",
+        f"the application role {APP} holds SELECT on pg_subscription.subconninfo",
+    ),
     # -- roles --
     (f"ALTER ROLE {APP} BYPASSRLS", f"the application role {APP} has BYPASSRLS"),
     (f"ALTER ROLE {APP} SUPERUSER", f"the application role {APP} is a superuser"),
@@ -367,6 +411,9 @@ ALLOWED = [
     "CREATE POLICY end_state_no_delete ON {t} AS RESTRICTIVE FOR DELETE USING (false)",
     "CREATE POLICY end_state_narrow ON {t} AS RESTRICTIVE FOR SELECT USING ({c} IS NOT NULL)",
     "CREATE POLICY end_state_second ON {t} FOR SELECT USING ({u})",
+    # an identity-scoped policy (the shape memberships.identity_self_lookup has)
+    "CREATE POLICY end_state_self ON {t} FOR SELECT USING "
+    f"({{c}}::text = {_SUBJ} AND {{c}}::text <> {_ISS})",
     # a subquery policy, uncorrelated and correlated (the outer table named in the subquery)
     "CREATE POLICY end_state_in ON {t} FOR SELECT USING ({c}::text IN "
     f"(SELECT m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))",

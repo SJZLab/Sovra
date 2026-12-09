@@ -61,7 +61,17 @@ def _policy(table, name="tenant_isolation", **over):
     }
     row = {**row, **over}
     row.setdefault("absent_context", _probes(row["using"], row["with_check"]))
+    row.setdefault("partial_context", _partial(row["using"], row["with_check"]))
     return row
+
+
+def _partial(using, with_check, plan=NO_ROWS):
+    return [
+        {"expression": label, "context": context, "plan": plan}
+        for label, expression in (("USING", using), ("WITH CHECK", with_check))
+        if expression is not None
+        for context, _ in es.partial_contexts()
+    ]
 
 
 def _role(name, **over):
@@ -102,6 +112,7 @@ def _clean() -> dict:
         "definer_functions": [],
         "exempt_grants": [],
         "system_grants": [],
+        "altered_builtins": [],
         "rules": [],
         "foreign_servers": [],
         "leakproof_functions": [],
@@ -269,6 +280,45 @@ CASES = [
         ),
         "datasets: readable by the application role with no row filter in its plan",
     ),
+    # an arm that opens when only some reviewed settings are set
+    (
+        lambda s: _p(s)["partial_context"][0].update(plan="Seq Scan on end_state_probe datasets"),
+        "policy tenant_isolation USING admits every row with only issuer set: Seq Scan",
+    ),
+    (
+        lambda s: _p(s)["partial_context"][0].update(
+            plan="Result\n  One-Time Filter: ($0)\n  InitPlan 1\n    ->  Result\n"
+            "  ->  Seq Scan on end_state_probe datasets"
+        ),
+        "policy tenant_isolation USING admits every row with only issuer set: Result",
+    ),
+    (
+        lambda s: _p(s)["partial_context"][0].update(plan="PROBE-ERROR Filter: x"),
+        "admits every row with only issuer set: PROBE-ERROR",
+    ),
+    (
+        # a per-row condition that does not depend on what was set
+        lambda s: _p(s)["partial_context"][3].update(
+            plan="Seq Scan on end_state_probe datasets\n  Filter: (id IS NOT NULL)"
+        ),
+        "policy tenant_isolation USING admits every row with only subject set: Seq Scan",
+    ),
+    (
+        # the value named only in a one-time filter gates the whole scan, not a row
+        lambda s: _p(s)["partial_context"][3].update(
+            plan="Result\n  One-Time Filter: (length("
+            f"{es.PRESENT_VALUES['app.current_subject']}) > 0)\n  ->  Seq Scan on x"
+        ),
+        "policy tenant_isolation USING admits every row with only subject set: Result",
+    ),
+    (
+        lambda s: _p(s)["partial_context"].pop(),
+        "policy tenant_isolation WITH CHECK was not planned with only organization_id and subject",
+    ),
+    (
+        lambda s: s["altered_builtins"].append("current_setting(text,boolean) is no longer STABLE"),
+        "built-in current_setting(text,boolean) is no longer STABLE (a migration altered it)",
+    ),
     # a function, operator or cast a migration made decides nothing the planner can vouch for
     (
         lambda s: _p(s)["depends_on"].append("function is_app"),
@@ -330,6 +380,15 @@ NARROWING = [
     # a restrictive policy is not probed at all, and may call what it likes
     lambda s: _extra(s, permissive=False, command="r", using="true", absent_context=[]),
     lambda s: _extra(s, permissive=False, command="r", depends_on=["function archived"]),
+    # with only some settings set, a per-row condition may remain (an identity-scoped policy)
+    lambda s: _p(s)["partial_context"][4].update(
+        plan="Seq Scan on end_state_probe datasets\n"
+        f"  Filter: ((subject)::text = {es.PRESENT_VALUES['app.current_subject']})"
+    ),
+    lambda s: _p(s)["partial_context"][1].update(
+        plan="Index Scan using x on end_state_probe datasets\n  Index Cond: (organization_id = "
+        f"({es.PRESENT_VALUES['app.current_organization_id']})::uuid)"
+    ),
     # trailing whitespace around the planner's no-rows result is still that result
     lambda s: _p(s)["absent_context"][0].update(plan="Result\n  One-Time Filter: false\n"),
     # a second sound permissive policy
@@ -383,6 +442,22 @@ def test_the_sets_that_widen_the_rule_are_as_reviewed():
     assert es.APP_ROLE == "sovra_app"
     assert es.REVIEWED_LOGIN_ROLES == frozenset({"sovra_app"})
     assert es.ABSENT_CONTEXT == (("absent", "NULL::text"), ("empty", "''::text"))
+    assert set(es.PRESENT_VALUES) == es.REVIEWED_SETTINGS
+    # every combination with at least one setting set and at least one absent, once each
+    combos = es.partial_contexts()
+    assert len(combos) == 2 ** len(es.REVIEWED_SETTINGS) - 2
+    assert len({frozenset(v) for _, v in combos}) == len(combos)
+    assert all(0 < len(v) < len(es.REVIEWED_SETTINGS) for _, v in combos)
+
+
+def test_each_setting_is_replaced_by_its_own_value():
+    expression = (
+        "((a = current_setting('app.current_subject'::text, true)) AND "
+        "(b = current_setting('app.current_issuer'::text, true)))"
+    )
+    assert es.with_context(expression, {"app.current_subject": "'s'::text"}, "NULL::text") == (
+        "((a = 's'::text) AND (b = NULL::text))"
+    )
 
 
 @pytest.mark.parametrize(

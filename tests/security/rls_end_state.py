@@ -39,6 +39,12 @@ policy grants access, so each of its expressions must:
   `ctx IS NULL OR ...`, `COALESCE(ctx, column)` and `NOT EXISTS (...)` in any policy, for reads
   and writes alike. A call compared without `NULLIF(..., '')` cannot be planned with an empty
   context and is refused: write `NULLIF(current_setting('...', true), '')`;
+* admit no row unless a row filter remains whenever only SOME of the reviewed settings are set:
+  the expression is also planned for every other combination of each setting absent or set (to
+  a fixed value), and must then either fold to no rows or keep a per-row condition that compares
+  a column with a value that was set. This refuses an arm that opens on an identity alone, such
+  as `... OR subject IS NOT NULL`, `(subject IS NOT NULL AND issuer IS NULL)` or
+  `(id IS NOT NULL AND length(subject) > 0)`;
 * depend on no function, operator or cast a migration created: the planner folds a function
   declared IMMUTABLE when it plans, as whoever is planning, so its answer here proves nothing
   about its answer for the application role;
@@ -56,6 +62,11 @@ Roles:
 * no setting is stored for any role or database (a default tenant; a search path for the
   migration role), and no default privileges are defined (they would grant on tables not yet
   made).
+
+Built-in objects: no built-in function made SECURITY DEFINER, `current_setting` still STABLE (made
+IMMUTABLE, a cached plan keeps the first tenant it saw), and the application role cannot read a
+secret-bearing catalog (`pg_authid`, `pg_statistic`, `pg_statistic_ext_data`, `pg_user_mapping`,
+`pg_largeobject`, `pg_subscription.subconninfo`), whether the grant names it or PUBLIC.
 
 Other objects: no view without `security_invoker` and no materialized view (both read with their
 owner's rights), no `SECURITY DEFINER` function outside `REVIEWED_DEFINER_FUNCTIONS`, no
@@ -91,10 +102,33 @@ _SETTING = re.compile(r"\bcurrent_setting\s*\(\s*'([^']*)'")
 _NO_ROWS_PLAN = "Result\n  One-Time Filter: false"
 # One whole call, as pg_get_expr prints it: current_setting('name'::text[, true]).
 _CALL = re.compile(
-    r"\b(?:pg_catalog\.)?current_setting\s*\(\s*'[^']*'(?:::text)?(?:\s*,\s*(?:true|false))?\s*\)"
+    r"\b(?:pg_catalog\.)?current_setting\s*\(\s*'([^']*)'(?:::text)?(?:\s*,\s*(?:true|false))?\s*\)"
 )
 # What a request with no context, or an empty one, makes every such call return.
 ABSENT_CONTEXT = (("absent", "NULL::text"), ("empty", "''::text"))
+# A fixed value per reviewed setting, for the combinations where only some of them are set.
+PRESENT_VALUES = {
+    "app.current_organization_id": "'00000000-0000-4000-8000-0000000e5001'::text",
+    "app.current_subject": "'00000000-0000-4000-8000-0000000e5002'::text",
+    "app.current_issuer": "'00000000-0000-4000-8000-0000000e5003'::text",
+}
+# A per-row condition in a plan (a one-time filter gates the whole scan, not a row).
+_ROW_CONDITION = re.compile(
+    r"^\s*(?:Filter|Index Cond|Recheck Cond|Hash Cond|Join Filter|Merge Cond):", re.M
+)
+
+
+def partial_contexts() -> list[tuple[str, dict[str, str]]]:
+    """Every combination of the reviewed settings with at least one set and at least one absent,
+    as (label, {setting: SQL value}); a setting left out of the mapping is absent."""
+    names = sorted(PRESENT_VALUES)
+    combos: list[tuple[str, dict[str, str]]] = []
+    for mask in range(1, 2 ** len(names) - 1):
+        present = [n for i, n in enumerate(names) if mask >> i & 1]
+        label = "only " + " and ".join(n.removeprefix("app.current_") for n in present) + " set"
+        combos.append((label, {n: PRESENT_VALUES[n] for n in present}))
+    return combos
+
 
 _NAME = (
     "CASE WHEN n.nspname = 'public' THEN quote_ident({rel}) "
@@ -159,6 +193,24 @@ UNION ALL
 SELECT a.privilege_type || ' on ' || c.oid::regclass::text
 FROM pg_class c, aclexplode(c.relacl) AS a
 WHERE c.oid < 16384 AND a.grantee = to_regrole(:role)
+UNION ALL
+SELECT 'SELECT on ' || s.rel || COALESCE('.' || s.col, '') || ' (readable by it)'
+FROM (VALUES ('pg_authid', NULL), ('pg_statistic', NULL), ('pg_statistic_ext_data', NULL),
+             ('pg_user_mapping', NULL), ('pg_largeobject', NULL),
+             ('pg_subscription', 'subconninfo')) AS s(rel, col)
+WHERE CASE WHEN s.col IS NULL
+           THEN has_any_column_privilege(to_regrole(:role)::oid, ('pg_catalog.' || s.rel)::regclass,
+                                         'SELECT')
+           ELSE has_column_privilege(to_regrole(:role)::oid, ('pg_catalog.' || s.rel)::regclass,
+                                     s.col, 'SELECT') END
+ORDER BY 1
+"""
+ALTERED_BUILTINS_SQL = """
+SELECT p.oid::regprocedure::text
+       || CASE WHEN p.prosecdef THEN ' is SECURITY DEFINER' ELSE ' is no longer STABLE' END
+FROM pg_proc p
+WHERE p.oid < 16384
+  AND (p.prosecdef OR (p.proname = 'current_setting' AND p.provolatile <> 's'))
 ORDER BY 1
 """
 RULES_SQL = f"""
@@ -265,9 +317,12 @@ def collect(connection: Any) -> dict[str, Any]:
             "references_column": bool(col),
             "depends_on": list(depends),
             "absent_context": [],
+            "partial_context": [],
         }
         if policy["permissive"]:
-            policy["absent_context"] = _probe_absent_context(connection, quoted, alias, u, w)
+            policy["absent_context"], policy["partial_context"] = _probe_absent_context(
+                connection, quoted, alias, u, w
+            )
         policies.append(policy)
 
     return {
@@ -289,6 +344,7 @@ def collect(connection: Any) -> dict[str, Any]:
         "memberships": [(r[0], r[1]) for r in rows(MEMBERSHIPS_SQL)],
         "settings": [r[0] for r in rows(SETTINGS_SQL)],
         "system_grants": [r[0] for r in rows(SYSTEM_GRANTS_SQL, role=APP_ROLE)],
+        "altered_builtins": [r[0] for r in rows(ALTERED_BUILTINS_SQL)],
         "rules": [r[0] for r in rows(RULES_SQL)],
         "foreign_servers": [r[0] for r in rows(FOREIGN_SERVERS_SQL)],
         "leakproof_functions": [r[0] for r in rows(LEAKPROOF_SQL)],
@@ -305,22 +361,46 @@ def collect(connection: Any) -> dict[str, Any]:
     }
 
 
-def without_context(expression: str, value: str) -> str | None:
-    """`expression` with every current_setting('...') call replaced by `value`, or None when a
-    call is written in a form this cannot replace (then nothing was proven about it)."""
-    replaced = _CALL.sub(value, expression)
+def with_context(expression: str, values: dict[str, str], default: str) -> str | None:
+    """`expression` with each current_setting('name') call replaced by `values[name]`, or by
+    `default` for a setting not in `values`; None when a call is written in a form this cannot
+    replace (then nothing was proven about it)."""
+    replaced = _CALL.sub(lambda m: values.get(m.group(1), default), expression)
     return None if "current_setting" in replaced else replaced
+
+
+def without_context(expression: str, value: str) -> str | None:
+    """`expression` with every current_setting('...') call replaced by `value`."""
+    return with_context(expression, {}, value)
 
 
 def _probe_absent_context(
     connection: Any, quoted_table: str, alias: str, using: str | None, with_check: str | None
-) -> list[dict[str, str]]:
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Plan each expression of a permissive policy as it reads when the request carries no
-    context, or an empty one. The plan is made by the migration role against an empty copy of the
-    table's columns, so only the expression decides it: a sound one folds to no rows. The copy
-    is named in `pg_temp` (no search path can put another table in its place) and aliased as the
-    table itself, so a subquery that names the outer table still resolves."""
-    probes: list[dict[str, str]] = []
+    context, or an empty one (first list), and with only some reviewed settings set (second
+    list). The plan is made by the migration role against an empty copy of the table's columns,
+    so only the expression decides it. The copy is named in `pg_temp` (no search path can put
+    another table in its place) and aliased as the table itself, so a subquery that names the
+    outer table still resolves."""
+    absent: list[dict[str, str]] = []
+    partial: list[dict[str, str]] = []
+
+    def plan(probe: str | None) -> str:
+        if probe is None:
+            return "PROBE-ERROR a current_setting call in a form that cannot be replaced"
+        inner = connection.begin_nested()
+        try:
+            result = connection.exec_driver_sql(
+                "EXPLAIN (COSTS OFF) SELECT 1 FROM pg_temp.end_state_probe "
+                f"AS {alias} WHERE {probe}"
+            )
+            return "\n".join(r[0] for r in result)
+        except Exception as exc:  # noqa: BLE001 - reported, never skipped
+            return f"PROBE-ERROR {type(exc).__name__}: {str(exc).splitlines()[0][:120]}"
+        finally:
+            inner.rollback()
+
     outer = connection.begin_nested()
     try:
         connection.exec_driver_sql(
@@ -330,29 +410,29 @@ def _probe_absent_context(
             if expression is None:
                 continue
             for context, value in ABSENT_CONTEXT:
-                probe = without_context(expression, value)
-                if probe is None:
-                    plan = "PROBE-ERROR a current_setting call in a form that cannot be replaced"
-                else:
-                    inner = connection.begin_nested()
-                    try:
-                        result = connection.exec_driver_sql(
-                            "EXPLAIN (COSTS OFF) SELECT 1 FROM pg_temp.end_state_probe "
-                            f"AS {alias} WHERE {probe}"
-                        )
-                        plan = "\n".join(r[0] for r in result)
-                    except Exception as exc:  # noqa: BLE001 - reported, never skipped
-                        first = str(exc).splitlines()[0][:120]
-                        plan = f"PROBE-ERROR {type(exc).__name__}: {first}"
-                    finally:
-                        inner.rollback()
-                probes.append({"expression": label, "context": context, "plan": plan})
+                probe_plan = plan(without_context(expression, value))
+                absent.append({"expression": label, "context": context, "plan": probe_plan})
+            for context, values in partial_contexts():
+                probe_plan = plan(with_context(expression, values, "NULL::text"))
+                partial.append({"expression": label, "context": context, "plan": probe_plan})
     except Exception as exc:  # noqa: BLE001 - reported, never skipped
         first = str(exc).splitlines()[0][:120]
-        probes.append({"expression": "USING", "context": "absent", "plan": f"PROBE-ERROR {first}"})
+        absent.append({"expression": "USING", "context": "absent", "plan": f"PROBE-ERROR {first}"})
     finally:
         outer.rollback()
-    return probes
+    return absent, partial
+
+
+def _context_filters_rows(plan: str) -> bool:
+    """A plan made with some settings set whose rows still depend on what was set: a per-row
+    condition that names one of the fixed values."""
+    if plan.startswith("PROBE-ERROR"):
+        return False
+    values = [v.split("'")[1] for v in PRESENT_VALUES.values()]
+    for line in plan.splitlines():
+        if _ROW_CONDITION.match(line) and any(value in line for value in values):
+            return True
+    return False
 
 
 def _is_bare_true(expression: str) -> bool:
@@ -413,6 +493,25 @@ def _policy_problems(policy: dict[str, Any]) -> list[str]:
                 f"{where} {probe['expression']} admits rows when the request's context is "
                 f"{probe['context']}: {first}"
             )
+    expected_partial = {
+        (label, context)
+        for label, expression in (("USING", policy["using"]), ("WITH CHECK", policy["with_check"]))
+        if expression is not None
+        for context, _ in partial_contexts()
+    }
+    partial = policy.get("partial_context", [])
+    for label, context in sorted(
+        expected_partial - {(p["expression"], p["context"]) for p in partial}
+    ):
+        found.append(f"{where} {label} was not planned with {context}")
+    for probe in partial:
+        plan = probe["plan"]
+        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan):
+            continue
+        first = plan.splitlines()[0][:100] if plan else ""
+        found.append(
+            f"{where} {probe['expression']} admits every row with {probe['context']}: {first}"
+        )
     for dependency in policy["depends_on"]:
         found.append(f"{where} depends on {dependency}, which a migration created")
     return found
@@ -447,6 +546,8 @@ def _role_problems(state: dict[str, Any]) -> list[str]:
         found.append(f"the application role {APP_ROLE} may CREATE in {target}")
     for grant in state["system_grants"]:
         found.append(f"the application role {APP_ROLE} holds {grant}")
+    for builtin in state["altered_builtins"]:
+        found.append(f"built-in {builtin} (a migration altered it)")
     for entry in state["default_privileges"]:
         found.append(f"default privileges are defined: {entry[:120]}")
     return found
