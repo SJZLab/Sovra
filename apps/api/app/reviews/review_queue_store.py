@@ -84,19 +84,12 @@ from packages.litellm_client.secret_manager_integration import OpenBaoConfig, re
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from workers.data.dataset_mapping_review import _EVENTS_BY_CONTENT_TYPE
 from workers.data.immutable_split_manifest import excluded_positions_sha256
 from workers.data.import_common import (
     DEFAULT_LIMITS,
     IMPORTER_RECORD_ID_NAMESPACE,
-    AcceptedRecord,
-    BlankLine,
-    ChunkReader,
     ImportAborted,
     ImportMapping,
-    RowMappingError,
-    RowRejection,
-    apply_mapping,
 )
 from workers.data.quality_issue_engine import QualityBlockedError, assert_clear_for_split
 
@@ -104,17 +97,14 @@ from app.auth.audit_event_writer import write_audit_event
 from app.auth.organization_workspace_schema import set_tenant_context
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped, tenant_scoped_session
 from app.datasets.dataset_mapping_service import _live_tool_schemas
-from app.datasets.dataset_object_source import (
-    DatasetObjectStorage,
-    DatasetSourceInconsistentError,
-    open_dataset_source,
-)
+from app.datasets.dataset_object_source import DatasetObjectStorage, open_dataset_source
 from app.datasets.dataset_quality_store import (
     QualityReportNotFoundError,
     excluded_batch_positions,
     get_latest_report,
     load_resolved_quality_report,
 )
+from app.datasets.dataset_record_reader import DatasetRecordReadError, read_dataset_records
 from app.datasets.dataset_source_connection_crud import (
     DatasetSourceAuthorizationError,
     DatasetSourceConnectionNotFoundError,
@@ -127,7 +117,6 @@ from app.datasets.dataset_upload_store import (
     get_upload_session,
 )
 from app.db.tenant_context import TenantContext
-from app.services.json_schema_tool_validation import validate_instance
 
 __all__ = [
     "CODES",
@@ -389,78 +378,37 @@ def _read_queue_items(
     excluded: frozenset[int],
     keep_content: bool = False,
 ) -> list[_QueueItem]:
+    # The records come from the shared reader (FTF-R003-P5a: the loop moved there unchanged);
+    # this consumer keeps the review queue's own exclusions, payloads and limits.
     try:
-        source = open_dataset_source(
+        opened = read_dataset_records(
             session,
             context,
             project_id=project_id,
             dataset_id=dataset_id,
-            include_held_out=True,
+            mapping=mapping,
             storage=storage,
+            # this module's own references: what the queue reads is decided here, as before
+            open_source=open_dataset_source,
+            tool_schemas_of=_live_tool_schemas,
+            limits=DEFAULT_LIMITS,
         )
-    except (DatasetNotFoundError, DatasetSourceInconsistentError, UploadSessionNotFoundError):
+    except DatasetRecordReadError:
         raise ReviewQueueError("source_unreadable") from None
-    events_fn = _EVENTS_BY_CONTENT_TYPE.get(source.verified_content_type)
-    if events_fn is None:
-        raise ReviewQueueError("source_unreadable")
-    group_keys: list[str | None] = []
-
-    def observe(row: Any, headers: Any) -> None:
-        # The importer calls this once per row reaching `apply_mapping`, before that row's
-        # event; the group key is read the same way FTF-0506 reads it.
-        try:
-            group_keys.append(
-                apply_mapping(
-                    dataclasses.replace(mapping, row_observer=None), row, headers=headers
-                ).group_key
-            )
-        except RowMappingError:
-            group_keys.append(None)
-
-    observed = dataclasses.replace(mapping, row_observer=observe)
-    reader = ChunkReader(
-        source.chunks,
-        expected_size=source.expected_size,
-        expected_sha256=source.expected_sha256,
-        limits=DEFAULT_LIMITS,
-    )
-    stream = events_fn(
-        reader,
-        observed,
-        verified_content_type=source.verified_content_type,
-        dataset_sha256=source.expected_sha256,
-        limits=DEFAULT_LIMITS,
-        tool_schemas=_live_tool_schemas(session, context, project_id),
-        tool_argument_validator=validate_instance,
-    )
     items: list[_QueueItem] = []
     total_chars = 0
-    accepted = 0
     try:
-        for event in stream:
-            if isinstance(event, BlankLine | RowRejection):
-                group_keys.clear()
-                continue
-            assert isinstance(event, AcceptedRecord)  # the importers yield only these three
-            key = group_keys.pop() if group_keys else None
-            group_keys.clear()
-            candidate = event.candidate
-            # Batch position (FTF-0511/0516): the ordinal among the accepted candidates handed to
-            # the detectors. `record_index` also counts rejected rows, so it is only the
-            # importer's own record number (the group id and record id formulas use it).
-            position = accepted
-            accepted += 1
-            source_index = candidate["record_index"]
-            assert type(source_index) is int
+        for record in opened.records:
+            position = record.batch_position
             if position in excluded:
                 continue
-            content = candidate["content"]
-            assert isinstance(content, Mapping)
+            content = record.content
             messages = content["messages"]
-            record_id = f"{dataset_id}:{position}"
-            normalized = candidate["normalized_sha256"]
-            assert isinstance(normalized, str)
-            group_id = _group_id_for(mapping, source.expected_sha256, source_index, key)
+            record_id = record.record_id
+            normalized = record.normalized_sha256
+            group_id = _group_id_for(
+                mapping, opened.dataset_sha256, record.source_index, record.group_key
+            )
             payload = review_record_payload(
                 record_id=record_id,
                 group_id=group_id,
@@ -484,8 +432,6 @@ def _read_queue_items(
                     content=content if keep_content else None,
                 )
             )
-        for _ in reader:  # drain: size and sha256 are verified when the stream ends
-            pass
     except ImportAborted as exc:
         raise ReviewQueueError(_ABORT_CODES.get(exc.failure_code, "source_unreadable")) from None
     except ReviewMappingError as exc:
