@@ -2361,9 +2361,271 @@ def section_p4() -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------------
+# SV FTF-0805-F1b: the serving allowance (FTF-1003-P4 ruling), pinned by this control's own proof
+# ------------------------------------------------------------------------------------------------
+
+SV_ALLOWANCE = psp.ServingPodAllowance(
+    weights_claim="sovra-weights",
+    weights_mount="/weights",
+    api_key_secret="serving-key",
+    api_key_secret_key="api-key",
+)
+SV_VOLUME = {
+    "name": "weights",
+    "persistentVolumeClaim": {"claimName": "sovra-weights", "readOnly": True},
+}
+SV_MOUNT = {"name": "weights", "mountPath": "/weights", "readOnly": True}
+SV_KEY = {
+    "name": "SOVRA_SERVING_API_KEY",
+    "valueFrom": {"secretKeyRef": {"name": "serving-key", "key": "api-key"}},
+}
+SV_WEIGHTS_REFUSED = ("storage_injection_unexpected", "volume:weights")
+SV_KEY_REFUSED = ("storage_injection_unexpected", "env:SOVRA_SERVING_API_KEY")
+SV_ON_TRAINING = ("serving_declaration_on_training_target", "training")
+
+
+def _serving_pod(t: psp.ProvisioningTarget) -> dict:
+    """The job pod this module builds, plus the three serving parts, written out literally."""
+    pod = copy.deepcopy(psp.build_job_pod_manifest(t, "sovra-serving-sv"))
+    spec = pod["spec"]
+    main = spec["containers"][0]
+    spec["volumes"] = [*(spec.get("volumes") or []), copy.deepcopy(SV_VOLUME)]
+    main["volumeMounts"] = [*(main.get("volumeMounts") or []), copy.deepcopy(SV_MOUNT)]
+    main["env"] = [*(main.get("env") or []), copy.deepcopy(SV_KEY)]
+    return pod
+
+
+def _sv_judged(t: psp.ProvisioningTarget, mutate=None, pod=None) -> tuple[str, list]:
+    cluster = FakeCluster()
+    cluster.mutate = mutate
+    result = admit(cluster, t, job_manifest=pod or _serving_pod(t))
+    return result.status, sorted({(f.code, f.detail) for f in getattr(result, "findings", ())})
+
+
+def section_sv() -> None:
+    serving = target(workload="serving", serving=SV_ALLOWANCE)
+
+    def main_of(a: dict) -> dict:
+        return a["spec"]["containers"][0]
+
+    def part(items: list, name: str) -> dict:
+        return next(i for i in items if i["name"] == name)
+
+    def volume(a: dict) -> dict:
+        return part(a["spec"]["volumes"], "weights")
+
+    def mount(a: dict) -> dict:
+        return part(main_of(a)["volumeMounts"], "weights")
+
+    def key(a: dict) -> dict:
+        return part(main_of(a)["env"], "SOVRA_SERVING_API_KEY")
+
+    def extra(a: dict, where: str, **parts) -> None:
+        other = {**copy.deepcopy(main_of(a)), "name": "other", "env": [], "volumeMounts": []}
+        other.update(parts)
+        a["spec"].setdefault(where, []).append(other)
+
+    def key_moved(a: dict) -> None:
+        main_of(a)["env"].remove(SV_KEY)
+        extra(a, "containers", env=[SV_KEY])
+
+    check(
+        "SV1",
+        f"a serving target with the declaration: the declared pod is ADMITTED ({_sv_judged(serving)})",
+        _sv_judged(serving) == ("ADMITTED", []),
+    )
+    check(
+        "SV2",
+        "the same pod with no declaration: exactly the claim and the key are refused",
+        _sv_judged(target(workload="serving"))
+        == ("BLOCKED", sorted([SV_WEIGHTS_REFUSED, SV_KEY_REFUSED])),
+    )
+    training = target(serving=SV_ALLOWANCE)
+    check(
+        "SV3",
+        f"the declaration on a training target grants nothing and is itself a finding ({_sv_judged(training)})",
+        _sv_judged(training)
+        == ("BLOCKED", sorted([SV_ON_TRAINING, SV_WEIGHTS_REFUSED, SV_KEY_REFUSED])),
+    )
+    plain = psp.build_job_pod_manifest(target(), "sovra-job-sv")
+    for tag, t in (("SV4", target()), ("SV5", target(workload="serving"))):
+        check(
+            tag,
+            f"a {t.workload} target with no declaration and the plain job pod: ADMITTED, nothing added ({_sv_judged(t, pod=plain)})",
+            _sv_judged(t, pod=plain) == ("ADMITTED", []),
+        )
+    check(
+        "SV6",
+        "the finding code is declared in the module and in 08-interface, once each",
+        psp.FINDING_CODES.count("serving_declaration_on_training_target") == 1
+        and (ROOT / "packages" / "contracts" / "openapi" / "08-interface.yaml")
+        .read_text()
+        .count("    - serving_declaration_on_training_target\n")
+        == 1,
+    )
+    ref = {"name": "serving-key", "key": "api-key"}
+    cases = [
+        (
+            "the key only in a second container",
+            key_moved,
+            SV_KEY_REFUSED,
+        ),
+        (
+            "an init container (nothing mounted)",
+            lambda a: extra(a, "initContainers"),
+            SV_WEIGHTS_REFUSED,
+        ),
+        ("an init container: no key either", lambda a: extra(a, "initContainers"), SV_KEY_REFUSED),
+        (
+            "an ephemeral container (nothing mounted)",
+            lambda a: extra(a, "ephemeralContainers"),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "an ephemeral container that mounts the claim",
+            lambda a: extra(a, "ephemeralContainers", volumeMounts=[SV_MOUNT]),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "a second container (nothing mounted)",
+            lambda a: extra(a, "containers"),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "the claim as a raw block device",
+            lambda a: main_of(a).update(
+                volumeDevices=[{"name": "weights", "devicePath": "/dev/x"}]
+            ),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "a raw block device of any other name",
+            lambda a: main_of(a).update(volumeDevices=[{"name": "other", "devicePath": "/dev/y"}]),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "a second volume named like the weights volume",
+            lambda a: a["spec"]["volumes"].append({"name": "weights", "emptyDir": {}}),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "no weights volume",
+            lambda a: a["spec"]["volumes"].remove(SV_VOLUME),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "the key twice",
+            lambda a: main_of(a)["env"].append(copy.deepcopy(SV_KEY)),
+            SV_KEY_REFUSED,
+        ),
+        ("no key", lambda a: main_of(a)["env"].remove(SV_KEY), SV_KEY_REFUSED),
+        (
+            "readOnly: 1 (not true) on the claim source",
+            lambda a: volume(a)["persistentVolumeClaim"].update(readOnly=1),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "readOnly: 1 (not true) on the mount",
+            lambda a: mount(a).update(readOnly=1),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "a claim whose name the declared one is a prefix of",
+            lambda a: volume(a)["persistentVolumeClaim"].update(claimName="sovra-weights-2"),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "the claim read-write",
+            lambda a: volume(a)["persistentVolumeClaim"].update(readOnly=False),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "a Secret whose name the declared one is a prefix of",
+            lambda a: key(a).update(valueFrom={"secretKeyRef": {**ref, "name": "serving-key-2"}}),
+            SV_KEY_REFUSED,
+        ),
+        (
+            "another key of the declared Secret",
+            lambda a: key(a).update(valueFrom={"secretKeyRef": {**ref, "key": "other"}}),
+            SV_KEY_REFUSED,
+        ),
+        (
+            "a literal beside the key's source",
+            lambda a: key(a).update(value="literal"),
+            SV_KEY_REFUSED,
+        ),
+        (
+            "the key optional",
+            lambda a: key(a).update(valueFrom={"secretKeyRef": {**ref, "optional": True}}),
+            SV_KEY_REFUSED,
+        ),
+        ("the mount read-write", lambda a: mount(a).update(readOnly=False), SV_WEIGHTS_REFUSED),
+        (
+            "the mount with a subPath",
+            lambda a: mount(a).update(subPath="models"),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "the mount at another path",
+            lambda a: mount(a).update(mountPath="/else"),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "a second mount of the claim",
+            lambda a: main_of(a)["volumeMounts"].append(
+                {"name": "weights", "mountPath": "/again", "readOnly": True}
+            ),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "no mount of the claim",
+            lambda a: main_of(a)["volumeMounts"].remove(SV_MOUNT),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
+            "a second claim",
+            lambda a: a["spec"]["volumes"].append(
+                {"name": "more", "persistentVolumeClaim": {"claimName": "other", "readOnly": True}}
+            ),
+            ("storage_injection_unexpected", "volume:more"),
+        ),
+        (
+            "the declared Secret as a volume",
+            lambda a: a["spec"]["volumes"].append(
+                {"name": "more", "secret": {"secretName": "serving-key"}}
+            ),
+            ("storage_injection_unexpected", "volume:more"),
+        ),
+        (
+            "another secretKeyRef env",
+            lambda a: main_of(a)["env"].append(
+                {"name": "MORE", "valueFrom": {"secretKeyRef": dict(ref)}}
+            ),
+            ("storage_injection_unexpected", "env:MORE"),
+        ),
+    ]
+    for number, (label, mutate, expected) in enumerate(cases, start=1):
+        status, found = _sv_judged(serving, mutate)
+        check(
+            f"SV7.{number}",
+            f"a serving pod with {label} is refused: {expected} ({found})",
+            status == "BLOCKED" and expected in found,
+        )
+    status, found = _sv_judged(
+        serving, lambda a: key(a).update(valueFrom={"secretKeyRef": {**ref, "optional": False}})
+    )
+    check(
+        "SV8",
+        f"`optional: false` spelled out on the key is the same entry: ADMITTED ({found})",
+        (status, found) == ("ADMITTED", []),
+    )
+
+
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
+        section_sv,  # first: a fault in the allowance shows as an SV line before anything else
         section_a,
         section_b,
         section_c,
