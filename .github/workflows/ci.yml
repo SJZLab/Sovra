@@ -3907,6 +3907,52 @@ jobs:
       - name: Prove the real registration-capability evidence against the live database and live gateway
         run: uv run python3 tests/integration/test_ftf_1201_registration_capability.py
 
+  litellm-real-proxy-integration:
+    # FTF-1201-F1 (reused by FTF-1006-P3): registration capability detection against a REAL
+    # LiteLLM proxy. The proxy is a TEST SERVICE only: the organization's own gateway is never
+    # deployed or pinned by the Factory (spec/component-maintenance.yaml); this job pins the
+    # published image by digest so the proof is reproducible. The proxy keeps its models in its
+    # own database on the job's Postgres, uses a master key generated for this run, and serves
+    # TLS with a per-run CA the proof trusts through SSL_CERT_FILE
+    # (tests/integration/litellm_proxy_harness.py). Keys of a proxy_admin, an internal_user and a
+    # proxy_admin_viewer user, the master key, a deleted key and a stopped proxy each give their
+    # typed capability state -- tests/integration/test_ftf_1201_f1_real_litellm.py -- and the
+    # certified FTF-1201 route (real uvicorn, real Postgres through the app role) is re-run against
+    # the same proxy: each state, 401 unauthenticated, 404 another organization, 409 revoked.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' litellm-real-proxy-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest already pinned by every prior live-Postgres integration
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_litellm
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_litellm"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_litellm
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+      # a test-service pin (not a Factory dependency): ghcr.io/berriai/litellm main-v1.81.12-stable
+      SOVRA_LITELLM_PROXY_IMAGE: ghcr.io/berriai/litellm@sha256:bbe33922e37bb76a065f85b847cb34744e98b408df66c6c4b4425e48b9e8c573
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - name: Pull the pinned LiteLLM proxy test image
+        run: docker pull "$SOVRA_LITELLM_PROXY_IMAGE"
+      - name: Prove registration capability detection against the real LiteLLM proxy (FTF-1201-F1)
+        run: uv run python3 tests/integration/test_ftf_1201_f1_real_litellm.py
+
   dependency-scanning-integration:
     # FTF-1506: real vulnerability-feed integration against OSV.dev's
     # public API (uv.lock + pnpm-lock.yaml, every real pinned PyPI/npm
@@ -7041,6 +7087,7 @@ jobs:
       - connection-validation-integration
       - model-discovery-integration
       - litellm-registration-capability-integration
+      - litellm-real-proxy-integration
       - dependency-scanning-integration
       - discovered-agent-candidate-integration
       - agent-manifest-integration
