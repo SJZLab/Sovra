@@ -32,8 +32,8 @@ binding, never its inference key.
 Downgrade refuses while any binding is live (`registering` or `registered`): dropping the table
 would forget a registration the gateway still holds.
 
-Revision ID: 0064_gateway_alias_bindings
-Revises: 0063_case_status_reason_pair
+Revision ID: 0066_gateway_alias_bindings
+Revises: 0065_training_run_metrics
 Create Date: 2026-12-09
 """
 
@@ -44,8 +44,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision = "0064_gateway_alias_bindings"
-down_revision = "0063_case_status_reason_pair"
+revision = "0066_gateway_alias_bindings"
+down_revision = "0065_training_run_metrics"
 branch_labels = None
 depends_on = None
 

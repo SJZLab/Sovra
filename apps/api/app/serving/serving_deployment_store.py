@@ -170,7 +170,7 @@ class ServingDeployment(Base):
     provider_ref: Mapped[str] = mapped_column(String(128), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False)
     failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # FTF-1006-P3a (0064): the REFERENCE of this deployment's own engine key, never a value
+    # FTF-1006-P3a (0066): the REFERENCE of this deployment's own engine key, never a value
     engine_key_ref: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_by: Mapped[str] = mapped_column(String(200), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
