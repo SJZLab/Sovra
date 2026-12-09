@@ -30,6 +30,7 @@ Stdlib only: the classify/verdict jobs install nothing.
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as _dt
 import difflib
 import hashlib
@@ -517,6 +518,88 @@ def _needs_only(before: str, after: str, new_jobs: set[str]) -> str | None:
     return None
 
 
+# A [relay] PR's inserted lines are each whole steps, but YAML reads a quoted scalar or a flow
+# collection on across line breaks: a quote opened in a line inserted before an existing step and
+# closed in a line inserted after it turns that step into string content.
+def _close_quote(line: str, start: int) -> int | None:
+    """The index just after the quoted scalar that opens at `start`, or None if the line ends
+    first. Double quotes escape with a backslash; single quotes by doubling."""
+    quote, i = line[start], start + 1
+    while i < len(line):
+        if quote == '"' and line[i] == "\\":
+            i += 2
+            continue
+        if line[i] == quote:
+            if quote == "'" and line[i + 1 : i + 2] == "'":
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return None
+
+
+def _scan_line(line: str) -> tuple[bool, int | None]:
+    """Read one YAML line outside any block scalar: (True if it starts a quoted scalar or a flow
+    collection, `[` or `{`, that it does not finish; the column a block scalar (`|`, `>`) it
+    starts must be indented past, or None). A quote inside a plain scalar (`run: echo "x`)
+    opens nothing."""
+    i, depth, expect_value = len(line) - len(line.lstrip(" ")), 0, True
+    parent = token = i
+    while i < len(line):
+        c = line[i]
+        nxt = line[i + 1 : i + 2]
+        if expect_value:
+            if c == " ":
+                i += 1
+                continue
+            token = i
+            if c in "-?" and nxt in ("", " "):  # a list entry or a complex key
+                parent, i = i, i + 1
+            elif c in "&!":  # an anchor or a tag: the value follows it
+                while i < len(line) and line[i] != " ":
+                    i += 1
+            elif c in "\"'":
+                end = _close_quote(line, i)
+                if end is None:
+                    return True, None
+                i, expect_value = end, False
+            elif c in "[{":
+                depth, i = depth + 1, i + 1
+            elif c in "|>" and depth == 0:
+                return False, parent
+            elif c == "#":
+                break
+            else:
+                expect_value = False
+            continue
+        if c == "#" and line[i - 1] == " ":
+            break
+        if c == ":" and (depth or nxt in ("", " ")):  # in a flow, `"k":"v"` is a pair too
+            expect_value, parent = True, token
+        elif depth and c == ",":
+            expect_value = True
+        elif depth and c in "]}":
+            depth -= 1
+        i += 1
+    return depth > 0, None
+
+
+def _lines_left_open(text: str) -> list[str]:
+    """The lines of `text`, outside block scalars, that open a quoted or flow value and do not
+    close it (see _scan_line). A block scalar's content is every following line that is blank
+    or indented past the column its header line gives."""
+    found: list[str] = []
+    block: int | None = None
+    for line in text.split("\n"):
+        indent = len(line) - len(line.lstrip(" "))
+        if block is not None and (not line.strip() or indent > block):
+            continue
+        left_open, block = _scan_line(line)
+        if left_open:
+            found.append(line)
+    return found
+
+
 def ci_yml_violations(base_text: str, head_text: str) -> list[str]:
     """A [relay] PR may only ADD to ci.yml: new jobs, new steps, new `needs` entries. The
     workflow header (triggers, concurrency) and every existing line stay as they are, so an
@@ -525,6 +608,13 @@ def ci_yml_violations(base_text: str, head_text: str) -> list[str]:
     uses only the job-level keys in NEW_JOB_KEYS: no `permissions`, `name` or
     `continue-on-error`."""
     problems: list[str] = _text_shape(head_text) if head_text != base_text else []
+    base_open = collections.Counter(_lines_left_open(base_text))
+    for line, count in collections.Counter(_lines_left_open(head_text)).items():
+        if count > base_open[line]:
+            problems.append(
+                "ci.yml: an inserted line opens a quoted or flow value it does not close on the "
+                f"same line: {line.strip()[:80]!r}"
+            )
     base_head, base_jobs = _job_blocks(base_text)
     head_head, head_jobs = _job_blocks(head_text)
     if base_head.rstrip("\n") != head_head.rstrip("\n"):

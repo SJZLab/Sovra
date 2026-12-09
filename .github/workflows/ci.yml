@@ -21,8 +21,13 @@ on:
 # its own `permissions:` block, which a [relay] PR may not add (scripts/ci_policy.py NEW_JOB_KEYS).
 permissions: read-all
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # The nightly run is never cancelled: each scheduled run has a group of its own, and only a
+  # pull request's run cancels an older one (2026-12-09: three red nightlies in a row went
+  # unread; a nightly another run can cancel hides a red main the same way). A run started on
+  # demand on main does not cancel the one in progress; GitHub still cancels an already
+  # pending run in the same group when a newer one queues behind it.
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'schedule' && format('schedule-{0}', github.run_id)) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   classify:
     # Decides the verification scope from the PR's own change set (scripts/ci_policy.py,
@@ -606,6 +611,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_s4.py
       - name: FTF-0615-F2 negative-test proof (the owed real-gateway proof prints BLOCKED_EXTERNAL and exits 2 without a gateway and its checks can fail, PostgreSQL unreachable while reading, resolving or recording -> blocked evaluation_store_unavailable and other database errors not hidden, an idempotent write's state-changing first call never counted, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_f2.py
+      - name: FTF-0615-F2-C negative-test proof (a retry under the same bridge run id reports the run already recorded -- the stored run id, status and outcomes, nothing run or written -- only for the same suite at its locked hash, purpose, target, adapter fingerprint and route, after every check a fresh run passes; a conflict, a tampered row or a database that is down blocked and typed, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_f2c.py
       - name: FTF-0615-F2-B negative-test proof (the owed real-gateway loop case sends temperature 0 and a fixed integer seed past the screen, the gateway proof's docstring matches the owed gpu-owed.md row, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_f2b.py
       - name: FTF-0615-F1 negative-test proof (status/reason pair -- migration 0063 freezes the store's table and its CHECK admits exactly those pairs, a self-consistent row with a pair outside the table refused on read, runner constants compared by value, a runaway wins over a failed model request, no DB required)
@@ -779,6 +786,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p3c1a.py
       - name: FTF-H027-P3c-1b negative-test proof (the web app's Content-Security-Policy -- the exact policy from apps/web/csp.mjs for every combination of the two build settings, scripts with no 'unsafe-inline' and no 'unsafe-eval', an upload origin that is not one bare origin stops the build; sent on every path of a built app; the compact placement's default upload origin pinned to the upload endpoint the API signs for; the live-build suite reports every violation, never bypasses the policy and serves upload parts from the store's own origin; fault-injected in place, needs node only)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p3c1b.py
+      - name: FTF-H027-P3c-2 negative-test proof (per-deployment private-boundary evidence -- one FTF-0909 evidence file with the 28 fixed checks, bound to the boundary's id and digest; a refusal passes only with zero connections at the collector's listener and a control dial that reached it; routed is reached/declared through the surface's own entry point; a DNS answer for an undeclared public name fails; evidence from another boundary is failed and a gap incomplete; one content-free boundary_manifest_invalid event per refusing load; only the origin spelling a browser sends is admitted; the chart refuses a browser origin that is not the public web origin; fault-injected in place, no Docker or DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p3c2.py
       - name: FTF-H027-P4c-B2 negative-test proof (component-binding health checks through the boundary on the component kind's surface -- MLflow on registry, Argilla on review, LiteLLM on gateway, Temporal on history; an unmapped kind refused while the boundary is enforced; a refusal typed as not permitted by the private boundary, never unhealthy, with the stored health state and audit trail unchanged and 403 at the route; fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_b2.py
       - name: FTF-H027-P4c-B3 negative-test proof (component health of declared plain-http components -- under an enforced boundary http only to an endpoint declared on the component kind's own surface, refused by the boundary with its event otherwise, https-only with no boundary; a caller-policy denial (port, userinfo) is destination_denied with no boundary event; enforcement decided once from the loaded boundary; the write path admits http only when declared, typed approved_endpoint_http_not_declared otherwise, create and update alike; fault-injected module copies, no DB required)
@@ -4604,6 +4613,8 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0615_s5_runaway_bounds.py
       - name: Prove the worker as a subprocess with the production registry, an idempotent write's loop state, and PostgreSQL lost mid-run (FTF-0615 F2)
         run: uv run python3 tests/integration/test_ftf_0615_f2_real_store.py
+      - name: Prove a lost commit acknowledgement and its retry (replayed, nothing added) against PostgreSQL 16 and SeaweedFS (FTF-0615 F2-C)
+        run: uv run python3 tests/integration/test_ftf_0615_f2c_replay.py
 
   evaluation-suite-integration:
     # FTF-0601: real Postgres EvaluationSuite evidence (Section 23-30/69/
@@ -6263,6 +6274,10 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0713_p2.py
       - name: Prove the checkpoint hash manifest through training-job run on the real stores, the resume after a kill at checkpoint 4 and the eligibility refusals (FTF-0713-P2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0713_p2_run.py --object-store seaweedfs
+      - name: Prove the numeric metric store, its generation fence and the write in training-job run (FTF-0711-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p1.py
+      - name: Prove a run's numeric metrics on the real stores, bound to the current worker generation; stale and malformed writes refused, never changing the run (FTF-0711-P1)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0711_p1_metrics.py --object-store seaweedfs
 
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity

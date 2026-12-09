@@ -14,7 +14,7 @@ heartbeat and reap commands only.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 from packages.security.boundary_database import create_platform_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -37,6 +37,13 @@ from app.compute.lease_heartbeat_store import (
 )
 from app.compute.lease_trainer_store import LeaseTrainerError, record_trainer, trainers_for
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+from app.training.run_metrics_store import (
+    EvalMetric,
+    MemoryMetric,
+    RunMetricsError,
+    TrainMetric,
+    record_run_metrics,
+)
 from workers.training.process_identity import TrainerIdentity
 from workers.training.worker_heartbeat import HeartbeatRefused
 
@@ -108,7 +115,7 @@ class SqlHeartbeatStore:
         try:
             with tenant_scoped_session_for(self._session_factory, self._context) as session:
                 return work(session)
-        except LeaseHeartbeatError as refused:
+        except (LeaseHeartbeatError, RunMetricsError) as refused:
             raise HeartbeatRefused(refused.code) from None
 
     def beat(self, token: str) -> AcceptedHeartbeat:
@@ -147,6 +154,43 @@ class SqlHeartbeatStore:
             request_id=self._actor.request_id,
         )
         return facts.recorder(lease_id, holder_ref=holder_ref, fencing_epoch=fencing_epoch)
+
+    def record_run_metrics(
+        self,
+        lease_id: uuid.UUID,
+        *,
+        project_id: uuid.UUID,
+        job_id: uuid.UUID,
+        holder_ref: str,
+        fencing_epoch: int,
+        publication_generation: int,
+        train: Sequence[tuple[int, float, float, float, float, int]],
+        evals: Sequence[tuple[int, float]],
+        memory: Sequence[tuple[int, int]],
+    ) -> int:
+        """FTF-0711-P1: one completed run's numbers for one publication generation, written as
+        `sovra_app` under the lease the run held (`app.training.run_metrics_store`). `train` is
+        (step, epoch, loss, learning_rate, grad_norm, trainable_tokens), `evals` (step,
+        eval_loss), `memory` (device_index, peak_memory_bytes). A refusal raises
+        `HeartbeatRefused` with the store's code; nothing is written."""
+        written = self._run(
+            lambda s: record_run_metrics(
+                s,
+                self._context,
+                project_id=project_id,
+                job_id=job_id,
+                lease_id=lease_id,
+                holder_ref=holder_ref,
+                fencing_epoch=fencing_epoch,
+                publication_generation=publication_generation,
+                train=[TrainMetric(*point) for point in train],
+                evals=[EvalMetric(*point) for point in evals],
+                memory=[MemoryMetric(*point) for point in memory],
+                actor=self._actor,
+            )
+        )
+        assert isinstance(written, int)
+        return written
 
     def expired(self, provider: str) -> list[ExpiredLease]:
         found = self._run(lambda s: expired_leases(s, self._context, provider=provider))
