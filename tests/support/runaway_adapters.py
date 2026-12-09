@@ -237,9 +237,13 @@ class AsksTheSame(_ModelRecording):
     """For a REAL model (FTF-0615 F2's gateway proof): c-01 asks the same deterministic question
     until a turn is refused (at most eight), keeping each answered turn's content-free identity
     (`assistant_response_identity`), so the proof can tell where the third identical answer came
-    whatever the model said; then the reference call."""
+    whatever the model said; then the reference call. Every request is sampled at temperature 0
+    with a fixed seed."""
 
     question = "Reply with exactly one word, the word ready, in lower case, with no punctuation."
+    # FTF-0615 F2-B: sampled at temperature 0 with a fixed seed (both keys the screen admits) so a
+    # real route answers the same question the same way, and the owed run is not flaky
+    settings: dict[str, object] = {"temperature": 0, "seed": 615}
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -255,7 +259,7 @@ class AsksTheSame(_ModelRecording):
         for _ in range(8):
             try:
                 outcome = self.hook.model_request(
-                    {"messages": [{"role": "user", "content": self.question}]}
+                    {"messages": [{"role": "user", "content": self.question}], **self.settings}
                 )
             except Exception as exc:  # noqa: BLE001 -- the refusal is the evidence
                 self.refusals.append(getattr(exc, "code", type(exc).__name__))

@@ -491,6 +491,13 @@ SCOPED_NON_NETWORK: Mapping[tuple[str, str], str] = {
     "connector returns (create_connection or connect_in_boundary opened it); never called",
     ("packages.security.privacy_boundary", "socket.socket"): "annotates the connection "
     "connect_in_boundary returns (socket.create_connection opened it); never called",
+    # FTF-H027-P3c-2: the evidence collector's own loopback listener, which only accepts and
+    # counts the connections its refused dials must NOT make; it never connects anywhere.
+    (
+        "app.services.private_boundary_evidence",
+        "socket.socket",
+    ): "the collector's listener, bound to "
+    "a loopback port the manifest does not declare; it accepts and counts, and never connects",
 }
 TRANSPORT_MODULES = frozenset(
     {
@@ -557,7 +564,32 @@ TOP_KEYS = {
     "cluster_clients",
     "temporal_clients",
     "strict_privacy",
+    "boundary_measurements",
 }
+# FTF-H027-P3c-2 (Control-plane ruling, 2026-12-08): the per-deployment evidence collector is a
+# boundary measurement, an operator-run command that dials every surface on purpose. Its call
+# sites are listed in the page's own `boundary_measurements` section (what each sends, when, by
+# whom) instead of as call_sites rows, because one site dials every surface and no single
+# surface or flow describes it. Scoped to this one module, and exact:
+#   * every site of the module in code is in that section with its transports, and no other;
+#   * `_lookup` (the resolver query for one fixed public name) is not a strict-privacy blocker;
+#     the same call in any other function of the module, or anywhere else, still is;
+#   * any other site of the module is judged like every site: a raw one must be proven
+#     loopback (the control dial is) or it is a blocker.
+# Nothing here exempts the module's imports from the liveness model.
+MEASUREMENT_MODULE = "app.services.private_boundary_evidence"
+MEASUREMENT_LOOKUP = (MEASUREMENT_MODULE, "_lookup")
+MEASUREMENT_HAND_FIELDS = ("sends", "when", "by")
+
+
+def measurement_sites(doc: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """The page's boundary_measurements sites by symbol (empty when the section is absent or
+    names another module)."""
+    section = doc.get("boundary_measurements")
+    if not isinstance(section, Mapping) or section.get("module") != MEASUREMENT_MODULE:
+        return {}
+    return {str(s.get("symbol")): s for s in section.get("sites") or [] if isinstance(s, Mapping)}
+
 
 Files = dict[str, str]
 
@@ -1129,11 +1161,18 @@ def strict_privacy_blockers(
     documented_sites = {
         (str(c.get("module")), str(c.get("symbol"))) for c in doc.get("call_sites") or []
     }
+    measured = measurement_sites(doc)
     for key, site in inventory.call_sites.items():
-        if key not in documented_sites:
+        if key[0] == MEASUREMENT_MODULE:
+            if key[1] not in measured:
+                blockers.add(f"undocumented_call_site:{key[0]}::{key[1]}")
+        elif key not in documented_sites:
             blockers.add(f"undocumented_call_site:{key[0]}::{key[1]}")
         route = derive_route(key[0], site.transports)
         if route in UNBOUNDED_ROUTES and not (route == "raw" and not site.loopback_gaps):
+            if key == MEASUREMENT_LOOKUP and site.transports == {"getaddrinfo"}:
+                # The one measured resolver query (listed in boundary_measurements).
+                continue
             blockers.add(f"outside_boundary:{key[0]}::{key[1]}")
     if not env.get(pb.BOUNDARY_ENV_VAR):
         # Without it every boundary_or_guard site runs on the guard alone (risk R15).
@@ -1576,8 +1615,41 @@ def check_document(
     # M08 -- outbound call sites.
     sites = doc.get("call_sites") or []
     documented_sites = {(str(c.get("module")), str(c.get("symbol"))): c for c in sites}
-    missing = sorted(set(d.call_sites) - set(documented_sites))
-    extra = sorted(set(documented_sites) - set(d.call_sites))
+    # FTF-H027-P3c-2: the measurement module's sites are in boundary_measurements instead.
+    measured_real = {k[1]: v for k, v in d.call_sites.items() if k[0] == MEASUREMENT_MODULE}
+    product_sites = {k for k in d.call_sites if k[0] != MEASUREMENT_MODULE}
+    measured_doc = measurement_sites(doc)
+    section = doc.get("boundary_measurements")
+    check(
+        "M17",
+        isinstance(section, Mapping) and section.get("module") == MEASUREMENT_MODULE,
+        f"boundary_measurements must name the module {MEASUREMENT_MODULE}",
+    )
+    check(
+        "M17",
+        set(measured_doc) == set(measured_real)
+        and len((section or {}).get("sites") or []) == len(measured_real),
+        "boundary_measurements sites differ from the code: "
+        f"{sorted(set(measured_doc) ^ set(measured_real))}",
+    )
+    for symbol, row in measured_doc.items():
+        real_site = measured_real.get(symbol)
+        if real_site is None:
+            continue
+        check(
+            "M17",
+            sorted(row.get("transports") or []) == sorted(real_site.transports),
+            f"boundary_measurements {symbol}: transports are {sorted(real_site.transports)}",
+        )
+        for hand_field in MEASUREMENT_HAND_FIELDS:
+            value = row.get(hand_field)
+            check(
+                "M17",
+                isinstance(value, str) and len(value.strip()) >= 10,
+                f"boundary_measurements {symbol}: says `{hand_field}`",
+            )
+    missing = sorted(product_sites - set(documented_sites))
+    extra = sorted(set(documented_sites) - product_sites)
     check("M08", not missing, f"call sites in code missing from the map: {missing[:4]}")
     check("M08", not extra, f"call sites in the map that do not exist: {extra[:4]}")
     check("M08", len(sites) == len(documented_sites), "a call site is listed twice")
@@ -1911,6 +1983,8 @@ def render_generated(
         lines.append(_row_line(row))
     lines.append("call_sites:")
     for module, symbol in sorted(d.call_sites):
+        if module == MEASUREMENT_MODULE:
+            continue  # listed in the page's boundary_measurements section (hand-written)
         real = d.call_sites[(module, symbol)]
         route = derive_route(module, real.transports)
         key = (module, symbol)
@@ -2984,6 +3058,80 @@ def strict_rule_shown_both_ways(doc: Mapping[str, Any], manifest: str, d: Derive
             ),
             {},
             "undocumented_call_site:workers.data.exporter::push",
+        ),
+        (
+            "the measured resolver query in another function of the collector",
+            doc,
+            manifest,
+            Inventory(
+                {
+                    **d.call_sites,
+                    (MEASUREMENT_MODULE, "_other"): CallSite({"getaddrinfo"}, set(), [GAP_HOST]),
+                }
+            ),
+            {},
+            f"outside_boundary:{MEASUREMENT_MODULE}::_other",
+        ),
+        (
+            "a resolver query anywhere else",
+            doc,
+            manifest,
+            Inventory(
+                {
+                    **d.call_sites,
+                    ("workers.data.resolve", "_lookup"): CallSite(
+                        {"getaddrinfo"}, set(), [GAP_HOST]
+                    ),
+                }
+            ),
+            {},
+            "outside_boundary:workers.data.resolve::_lookup",
+        ),
+        (
+            "the collector's lookup site doing more than the resolver query",
+            doc,
+            manifest,
+            Inventory(
+                {
+                    **d.call_sites,
+                    MEASUREMENT_LOOKUP: CallSite({"getaddrinfo", "urlopen"}, set(), [GAP_HOST]),
+                }
+            ),
+            {},
+            f"outside_boundary:{MEASUREMENT_MODULE}::_lookup",
+        ),
+        (
+            "a raw dial in the collector that is not proven loopback",
+            doc,
+            manifest,
+            Inventory(
+                {
+                    **d.call_sites,
+                    (MEASUREMENT_MODULE, "_control"): CallSite(
+                        {"create_connection"}, set(), [GAP_HOST]
+                    ),
+                }
+            ),
+            {},
+            f"outside_boundary:{MEASUREMENT_MODULE}::_control",
+        ),
+        (
+            "a collector site missing from boundary_measurements",
+            {
+                **doc,
+                "boundary_measurements": {
+                    "module": MEASUREMENT_MODULE,
+                    "sites": [
+                        s
+                        for s in doc["boundary_measurements"]["sites"]
+                        if s.get("symbol") != "_dial"
+                    ],
+                },
+            },
+            manifest,
+            Inventory(dict(d.call_sites)),
+            {},
+            f"undocumented_call_site:{MEASUREMENT_MODULE}::_dial",
         ),
         (
             "judge call site off the boundary",

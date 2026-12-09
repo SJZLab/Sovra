@@ -32,6 +32,13 @@ RUN --mount=type=secret,id=build_ca,required=false \
 # user so a job can stage files there; nothing else in the image is writable (FTF-R008-P1-F1, A7).
 RUN mkdir -p /var/lib/sovra/training-work && chown 10001:10001 /var/lib/sovra/training-work \
     && chmod 0700 /var/lib/sovra/training-work
+# FTF-H027-P3c-2: the image records the commit it was built from (it carries no git metadata),
+# so evidence collected in it is tied to its code version:
+#   docker build --build-arg SOVRA_BUILD_COMMIT="$(git rev-parse HEAD)" ...
+# A build-time claim, not a signature. Left unset, the record is not a commit id and the
+# evidence collector refuses to write anything.
+ARG SOVRA_BUILD_COMMIT=unrecorded
+RUN printf '%s' "$SOVRA_BUILD_COMMIT" > /srv/sovra/BUILD_COMMIT
 # Unprivileged: no root; state lives in Postgres and object storage.
 USER 10001:10001
 ENV HOME=/tmp PATH=/opt/venv/bin:$PATH PYTHONPATH=/srv/sovra:/srv/sovra/apps/api

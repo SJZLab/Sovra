@@ -336,6 +336,81 @@ def main() -> None:
                 f"a deleted key -> forbidden ({getattr(result, 'state', None)})",
                 getattr(result, "state", None) in (RegistrationCapabilityState.FORBIDDEN,),
             )
+
+            # -- FTF-1201-F1b: a proxy_admin user's key restricted by its own allowed_routes --
+            def restricted_key(**fields: object) -> str:
+                status, made = harness.call(
+                    proxy,
+                    "POST",
+                    "/key/generate",
+                    proxy.master_key,
+                    {"user_id": "sovra-mgmt", **fields},
+                )
+                if status != 200 or not isinstance(made, dict) or type(made.get("key")) is not str:
+                    raise RuntimeError(f"the proxy did not generate the key ({status})")
+                return str(made["key"])
+
+            probe_id = [0]
+
+            def registers(key: str) -> int:
+                probe_id[0] += 1
+                model = f"ftf1201f1b-probe-{probe_id[0]}"
+                status, _ = harness.call(
+                    proxy, "POST", "/model/new", key, {**body, "model_info": {"id": model}}
+                )
+                if status == 200:
+                    harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": model})
+                return status
+
+            for label, routes, expected in (
+                ("info_routes", ["info_routes"], (RegistrationCapabilityState.INFERENCE_ONLY,)),
+                (
+                    "an explicit route list",
+                    ["/chat/completions", "/user/info", "/key/info"],
+                    (RegistrationCapabilityState.INFERENCE_ONLY,),
+                ),
+                (
+                    "llm_api_routes",
+                    ["llm_api_routes"],
+                    # its own lookups are refused too: a typed blocker, never capable
+                    (
+                        RegistrationCapabilityState.FORBIDDEN,
+                        RegistrationCapabilityState.INFERENCE_ONLY,
+                    ),
+                ),
+            ):
+                key = restricted_key(allowed_routes=routes)
+                result = detect(f"f1b-{probe_id[0]}-{label.replace(' ', '-')}", key)
+                refused = registers(key)
+                check(
+                    f"F1b: a proxy_admin user's key limited to {label} -> {getattr(result, 'state', None)}, never capable, and the real proxy refuses it a registration ({refused})",
+                    getattr(result, "state", None) in expected and refused == 403,
+                )
+            for label, routes in (
+                ("management_routes", ["management_routes"]),
+                (
+                    "an explicit list with both registration routes",
+                    ["/user/info", "/key/info", "/model/new", "/model/delete"],
+                ),
+            ):
+                key = restricted_key(allowed_routes=routes)
+                result = detect(f"f1b-ok-{label.replace(' ', '-')}", key)
+                allowed = registers(key)
+                check(
+                    f"F1b: a proxy_admin user's key allowed {label} -> {getattr(result, 'state', None)}, and the real proxy lets it register ({allowed})",
+                    getattr(result, "state", None) == RegistrationCapabilityState.MANAGEMENT_CAPABLE
+                    and allowed == 200,
+                )
+            expiring = restricted_key(duration="1s")
+            import time
+
+            time.sleep(3)
+            status, raw = harness.call(proxy, "GET", "/user/info", expiring)
+            result = detect("f1b-expired", expiring)
+            check(
+                f"F1b: an expired key -> forbidden (the proxy answers {status} {json.dumps(raw)[:80]}; got {getattr(result, 'state', None)})",
+                getattr(result, "state", None) == RegistrationCapabilityState.FORBIDDEN,
+            )
             KEYS["litellm/after"] = admin
         # the proxy is stopped now
         result = detect_registration_capability(

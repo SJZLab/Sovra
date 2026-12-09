@@ -281,13 +281,26 @@ def _generate_trusted_server_cert() -> tuple[Path, Path]:
             str(ca_crt),
             "-subj",
             "/CN=FTF-1201 Integration Test CA",
+            # a CA Python 3.13's strict verification accepts (FTF-1201-F1b)
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext",
+            "subjectKeyIdentifier=hash",
         ]
     )
     _run_openssl(["genrsa", "-out", str(leaf_key), "2048"])
     _run_openssl(
         ["req", "-new", "-key", str(leaf_key), "-out", str(leaf_csr), "-subj", "/CN=127.0.0.1"]
     )
-    leaf_ext.write_text("subjectAltName=IP:127.0.0.1\n")
+    leaf_ext.write_text(
+        "subjectAltName=IP:127.0.0.1\n"
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "authorityKeyIdentifier=keyid\n"
+    )
     _run_openssl(
         [
             "x509",
@@ -332,6 +345,12 @@ def _make_gateway_handler(*, valid_token: str, role: str) -> type[BaseHTTPReques
                     self._respond(401, b'{"error":"invalid token"}')
                     return
                 self._respond(200, json.dumps({"user_role": role}).encode("utf-8"))
+            elif (
+                self.path == "/key/info"
+                and self.headers.get("Authorization") == f"Bearer {valid_token}"
+            ):
+                # FTF-1201-F1b: the key's own record, unrestricted
+                self._respond(200, b'{"key":"h","info":{"user_id":"u","allowed_routes":[]}}')
             else:
                 self._respond(404, b"")
 

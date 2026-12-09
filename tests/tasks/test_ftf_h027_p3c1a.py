@@ -127,7 +127,6 @@ def test_origin() -> None:
         ("http://ui.corp.internal", "http://ui.corp.internal:80/"),
         ("https://ui.corp.internal:8443", "https://ui.corp.internal:8443/"),
         ("http://127.0.0.1:3000", "http://127.0.0.1:3000/"),
-        ("https://ui.corp.internal:443", "https://ui.corp.internal:443/"),
         ("http://[fd00::5]:3000", "http://[fd00::5]:3000/"),
         ("https://UI.corp.internal", "https://UI.corp.internal:443/"),
     ):
@@ -162,9 +161,15 @@ def test_origin() -> None:
         and u("https://" + "a" * 2041) is None,
     )
     declared = _boundary(browser=[WEB])
-    for origin in ("https://ui.corp.internal", "https://ui.corp.internal:443"):
+    # FTF-H027-P3c-2 (E1): only the spelling a browser sends is an origin; the default port
+    # written out is refused (pinned in tests/tasks/test_ftf_h027_p3c2.py).
+    for origin in ("https://ui.corp.internal",):
         out = _outcome(partial(bo.require_browser_origin_in_boundary, origin, declared))
         check(cid, f"declared origin {origin!r} admitted ({out!r})", out is None)
+    out = _outcome(
+        partial(bo.require_browser_origin_in_boundary, "https://ui.corp.internal:443", declared)
+    )
+    check(cid, f"the default port written out is refused ({out!r})", _refused(out))
     cases: tuple[tuple[str, str | None, pb.PrivateBoundary], ...] = (
         ("another port", "https://ui.corp.internal:8443", declared),
         ("another scheme", "http://ui.corp.internal", declared),
@@ -619,25 +624,24 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         r'\{"http": 80, "https": 443\}',
         '{"http": 443, "https": 80}',
     ),
+    # FTF-H027-P3c-2 (E1): a path, query or fragment now fails the canonical-spelling comparison.
     (
         MODULE,
-        "a path admitted in an origin",
-        r"if parsed\.path or parsed\.query",
-        "if parsed.query",
+        "any spelling admitted (a path, a query, a fragment)",
+        r"    if origin != written or port == default or netloc\.endswith\(\":\"\):\n"
+        r"        return None\n",
+        "",
     ),
-    (MODULE, "userinfo admitted", r' or "@" in parsed\.netloc', ""),
+    (MODULE, "userinfo admitted", r'    if "@" in parsed\.netloc:\n        return None\n', ""),
     (
         MODULE,
         "the host lowercased (case-insensitive match)",
         r"    netloc = parsed\.netloc\n",
         "    netloc = parsed.netloc.lower()\n",
     ),
-    (
-        MODULE,
-        "a trailing dot dropped from the host",
-        r"    host = netloc\[: netloc\.rindex\(\":\"\)\] if port is not None else netloc\n",
-        '    host = (netloc[: netloc.rindex(":")] if port is not None else netloc).rstrip(".")\n',
-    ),
+    # ("a trailing dot dropped from the host" is no longer a separate fault: since FTF-H027-P3c-2
+    # a host rewritten in any way fails the canonical-spelling comparison; the near-miss case
+    # "a trailing dot" above still asserts the refusal.)
     (
         MAIN,
         "the start check removed",
