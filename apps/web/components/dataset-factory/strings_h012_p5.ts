@@ -120,6 +120,10 @@ export const MH012P5 = {
   traceTimeField: { en: "Time field", ar: "حقل الوقت" },
   traceStart: { en: "Export from (UTC)", ar: "التصدير من (UTC)" },
   traceEnd: { en: "Export until (UTC, not included)", ar: "التصدير حتى (UTC، غير مشمول)" },
+  traceTimeHelp: {
+    en: "In UTC, written as 2026-11-01T00:00.",
+    ar: "بالتوقيت العالمي المنسّق (UTC)، بالصيغة 2026-11-01T00:00.",
+  },
   traceStartParam: { en: "Start parameter", ar: "معامل البداية" },
   traceEndParam: { en: "End parameter", ar: "معامل النهاية" },
   traceSchemaLegend: { en: "Allowed types per field", ar: "الأنواع المسموح بها لكل حقل" },
@@ -258,6 +262,10 @@ export const MH012P5 = {
   errTimeRange: {
     en: "Enter a start before the end, at most {max} days apart.",
     ar: "أدخل بداية قبل النهاية، بفارق لا يزيد على {max} يومًا.",
+  },
+  errTimeFormat: {
+    en: "Write the time in UTC as year-month-dayThour:minute, for example 2026-11-01T00:00.",
+    ar: "اكتب الوقت بالتوقيت العالمي المنسّق بالصيغة سنة-شهر-يومTساعة:دقيقة، مثل 2026-11-01T00:00.",
   },
   errSchema: {
     en: "Check at least one type for every exported field.",

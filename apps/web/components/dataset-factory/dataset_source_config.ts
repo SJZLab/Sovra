@@ -39,7 +39,7 @@ export function isTraceType(type: string): boolean {
   return (TRACE_SOURCE_TYPES as readonly string[]).includes(type);
 }
 
-export type FieldKind = "text" | "url" | "number" | "secret" | "lines" | "sslmode" | "datetime";
+export type FieldKind = "text" | "url" | "number" | "secret" | "lines" | "sslmode";
 
 export interface SettingField {
   /** The value's key in the form state (unique across connectors' fields). */
@@ -149,8 +149,8 @@ const REST_FIELDS: SettingField[] = [
 ];
 const TRACE_FIELDS: SettingField[] = [
   { key: "trace_time_field", label: "traceTimeField", kind: "text", required: true },
-  { key: "trace_start", label: "traceStart", kind: "datetime", required: true },
-  { key: "trace_end", label: "traceEnd", kind: "datetime", required: true },
+  { key: "trace_start", label: "traceStart", help: "traceTimeHelp", kind: "text", required: true },
+  { key: "trace_end", label: "traceEnd", help: "traceTimeHelp", kind: "text", required: true },
   { key: "trace_start_param", label: "traceStartParam", kind: "text", required: true },
   { key: "trace_end_param", label: "traceEndParam", kind: "text", required: true },
 ];
@@ -311,7 +311,7 @@ export function parseParams(v: string): [string, string][] | null {
   return out;
 }
 
-/** `datetime-local` (minutes) read as UTC, as the API's RFC 3339 instant. */
+/** A UTC time written `YYYY-MM-DDTHH:MM[:SS]`, as the API's RFC 3339 instant. */
 export function utcInstant(v: string): string | null {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(v)) return null;
   const instant = `${v.length === 16 ? `${v}:00` : v}Z`;
@@ -473,6 +473,8 @@ export function validateSettings(type: string, state: SettingsState): Record<str
         check("trace_time_field", FIELD.test(v.trace_time_field), { key: "errField" });
       const start = utcInstant(v.trace_start ?? "");
       const end = utcInstant(v.trace_end ?? "");
+      if (v.trace_start) check("trace_start", start !== null, { key: "errTimeFormat" });
+      if (v.trace_end) check("trace_end", end !== null, { key: "errTimeFormat" });
       if (v.trace_start && v.trace_end) {
         const span = start && end ? Date.parse(end) - Date.parse(start) : -1;
         check("trace_end", span > 0 && span <= REST.maxTimeRangeDays * 86_400_000, {

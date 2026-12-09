@@ -757,6 +757,10 @@ function DatasetSourceSelectorInner({
             <Button
               type="submit"
               data-testid="dataset-source-review-button"
+              // FTF-H012-P5: a mouse press keeps focus in the field being edited, so its blur
+              // check (which adds an error line above) cannot shift this button away before the
+              // click lands; the click itself then checks every field and shows the summary.
+              onMouseDown={(event) => event.preventDefault()}
               disabled={!formIsReadyForReview}
             >
               {phrase("reviewButton", locale)}

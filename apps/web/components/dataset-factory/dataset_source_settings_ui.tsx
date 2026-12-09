@@ -199,9 +199,7 @@ export function DatasetSourceSettings({
           ? "url"
           : f.kind === "number"
             ? "number"
-            : f.kind === "datetime"
-              ? "datetime-local"
-              : "text";
+            : "text";
     return (
       <Field
         key={f.key}
