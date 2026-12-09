@@ -26,9 +26,11 @@ proofs are in tests/integration/test_ftf_h012_p4_rest_controls.py.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import importlib.util
 import json
+import logging
 import sys
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -42,6 +44,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 from sqlalchemy.orm import Session  # noqa: E402
 
+from app.datasets import dataset_source_ingestion_routes as routes  # noqa: E402
 from app.datasets import dataset_source_ingestion_service as service  # noqa: E402
 from app.datasets import dataset_source_ingestion_store as store  # noqa: E402
 from app.datasets import source_ingestion as si  # noqa: E402
@@ -938,6 +941,24 @@ def at(chunk: si.ExtractChunk) -> Any:
     return chunk.position
 
 
+@contextlib.contextmanager
+def logged() -> Any:
+    """The error records the ingestion service logs inside the block."""
+    records: list[logging.LogRecord] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.ERROR:
+                records.append(record)
+
+    handler = Keep()
+    service._log.addHandler(handler)
+    try:
+        yield records
+    finally:
+        service._log.removeHandler(handler)
+
+
 def held_by_storage(w: Any) -> tuple[int, int]:
     return len(w.storage.uploads), len(w.storage.objects)
 
@@ -1060,10 +1081,13 @@ def part_c() -> None:
 
         api.handle = handle
         api.requests.clear()
-        try:
-            ran = w.run(cid, view["id"], runtime=runtime)
-        finally:
-            api.handle = original
+        c3_calls = len(w.storage.calls)
+        with logged() as c3_errors:
+            try:
+                ran = w.run(cid, view["id"], runtime=runtime)
+            finally:
+                api.handle = original
+        c3_deletes = w.storage.calls[c3_calls:].count("delete")
         key = store.extract_object_key(w.rows()[-1])
         check(
             "C",
@@ -1076,6 +1100,9 @@ def part_c() -> None:
             and fired[0]["cancel_requested"] is True
             and ran["status"] == "cancelled"
             and len(api.requests) == 1
+            # Ended as a cancel, not as a failure: the extract removed once, no error logged.
+            and c3_deletes == 1
+            and c3_errors == []
             and key not in w.storage.objects
             and all(u["key"] != key for u in w.storage.uploads.values()),
         )
@@ -1092,10 +1119,13 @@ def part_c() -> None:
             return result
 
         service._finalize = finalize_then_cancel
-        try:
-            raced = w.run_to_end(cid, view["id"], runtime=runtime)[-1]
-        finally:
-            service._finalize = saved
+        c4_calls = len(w.storage.calls)
+        with logged() as c4_errors:
+            try:
+                raced = w.run_to_end(cid, view["id"], runtime=runtime)[-1]
+            finally:
+                service._finalize = saved
+        c4_deletes = w.storage.calls[c4_calls:].count("delete")
         key = store.extract_object_key(w.rows()[-1])
         with Session(w.engine) as session:
             datasets = session.query(h1.ustore.Dataset).count()
@@ -1104,6 +1134,8 @@ def part_c() -> None:
             f"cancel before completion wins: cancelled, the finished object removed, no dataset "
             f"({raced['status']}, {raced['dataset_id']}, object kept: {key in w.storage.objects})",
             raced["status"] == "cancelled"
+            and c4_deletes == 1
+            and c4_errors == []
             and raced["dataset_id"] is None
             and key not in w.storage.objects,
         )
@@ -1341,7 +1373,7 @@ def part_c() -> None:
     check(
         "C",
         "the routes map ingestion_not_cancellable to 409",
-        h1.routes._REFUSAL_STATUS.get("ingestion_not_cancellable") == 409,
+        routes._REFUSAL_STATUS.get("ingestion_not_cancellable") == 409,
     )
 
 
@@ -1546,7 +1578,7 @@ def part_g() -> None:
 
         app = FastAPI()
         app.include_router(
-            h1.routes.build_dataset_source_ingestion_router(
+            routes.build_dataset_source_ingestion_router(
                 cast(Any, None),
                 principal_resolver=resolver,
                 role_lookup=lookup,
@@ -1573,16 +1605,16 @@ def part_g() -> None:
         unconfigured = post(second["id"])
         from app.auth.tenant_isolation_query_guards import TenantContextError
 
-        saved_cancel = h1.routes.cancel_ingestion
+        saved_cancel = routes.cancel_ingestion
 
         def no_tenant(*_a: Any, **_k: Any) -> Any:
             raise TenantContextError("no tenant")
 
-        h1.routes.cancel_ingestion = no_tenant
+        routes.cancel_ingestion = no_tenant
         try:
             tenantless = post(str(uuid.uuid4()))
         finally:
-            h1.routes.cancel_ingestion = saved_cancel
+            routes.cancel_ingestion = saved_cancel
         check(
             "G",
             f"route: a tenant context error is the same 404 as a missing ingestion ({tenantless})",
