@@ -76,7 +76,8 @@ const optionTexts = (testId: string): Array<[string, string]> =>
 test("F-A under ar the source-type, classification and purpose labels are Arabic; values stay the API codes", async () => {
   await mount("ar");
   const types = optionTexts("dataset-source-type-select");
-  expect(types.map(([v]) => v)).toEqual([...DATASET_SOURCE_TYPES]);
+  // FTF-H012-P5: grouped (sources the Factory reads from, then direct upload); the same set.
+  expect(types.map(([v]) => v).sort()).toEqual([...DATASET_SOURCE_TYPES].sort());
   for (const [v, text] of types) {
     // s3 and minio are product names, kept as written.
     if (v === "s3" || v === "minio") expect(text, v).toBe(v === "s3" ? "S3" : "MinIO");
