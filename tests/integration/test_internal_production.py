@@ -197,6 +197,10 @@ LINKS = {
 CI_PROVIDED_LINKS = {
     ("factory-api", "cidr:10.244.0.0/16", 9443),
     ("factory-api", "cidr:10.244.0.0/16", 4000),
+    # FTF-R008-P2c-U: the upload store (the organisation's; in CI a stand-in pod outside the
+    # release): the API and its CORS job, an ipBlock of the store's own network, its port only.
+    ("factory-api", "cidr:10.244.0.0/16", 8333),
+    ("upload-bucket", "cidr:10.244.0.0/16", 8333),
 }
 # R12: the production shape renders no stand-in, so every link is an ipBlock of a declared network.
 # Derived from that values file (its store ports are deliberately not the defaults).
@@ -241,6 +245,14 @@ PROVIDED_LINKS = {
         int(_P["identityProvider"]["port"]),
     ),
     ("factory-api", "cidr:" + _P["modelGateway"]["network"], int(_P["modelGateway"]["port"])),
+    *(
+        (
+            src,
+            "cidr:" + _P["objectStore"]["upload"]["network"],
+            int(_P["objectStore"]["upload"]["port"]),
+        )
+        for src in ("factory-api", "upload-bucket")
+    ),
 }
 # Section 79.1 / 79.2: every supporting kind the inventory must list (as provided, deployed or
 # deferred): a seven-container inventory is incomplete.
@@ -266,10 +278,15 @@ Docs = list[dict[str, Any]]
 
 
 def run(
-    args: list[str], *, timeout: float = 600, check: bool = False, inp: str | None = None
+    args: list[str],
+    *,
+    timeout: float = 600,
+    check: bool = False,
+    inp: str | None = None,
+    cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        args, capture_output=True, text=True, timeout=timeout, check=check, input=inp
+        args, capture_output=True, text=True, timeout=timeout, check=check, input=inp, cwd=cwd
     )
 
 
@@ -919,6 +936,9 @@ def check_rendered(docs: Docs) -> list[str]:
 
     # R09 boundary
     errors.extend(check_boundary(docs))
+
+    # R15 the upload store (FTF-R008-P2c-U)
+    errors.extend(check_upload_store(docs, CI_VALUES))
     return errors
 
 
@@ -1281,6 +1301,111 @@ def boundary_text(docs: Docs) -> str:
     )
 
 
+CI_VALUES = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
+UPLOAD_KEYRING = "sovra-object-store-upload"  # values.yaml secrets.objectStoreUpload
+UPLOAD_KEYS = {(UPLOAD_KEYRING, "api_access_key"), (UPLOAD_KEYRING, "api_secret_key")}
+
+
+def rendered_boundary(docs: Docs) -> Any:
+    from packages.security import privacy_boundary as pb
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "b.yaml"
+        path.write_text(boundary_text(docs), encoding="utf-8")
+        try:
+            return pb.load_private_boundary(path)
+        except pb.PrivacyBoundaryError:
+            return None
+
+
+def check_upload_store(docs: Docs, values: dict[str, Any]) -> list[str]:
+    """R15 (FTF-R008-P2c-U): the dataset upload store is `provided.objectStore.upload`, declared
+    like the other provided stores and never deployed by the chart. The API's upload endpoint is
+    exactly that declaration, on the boundary's `data` surface (the product's own start check
+    passes it); only the API and its CORS job hold the upload identity's keys; the CORS job writes
+    exactly settings.publicWebOrigin and verifies the store against its own CA, which the API's
+    trust bundle carries too."""
+    from app.datasets import direct_object_storage_upload as dos
+
+    errors: list[str] = []
+    up = values["provided"]["objectStore"]["upload"]
+    endpoint = f"https://{up['host']}:{int(up['port'])}"
+    ca_secret = up.get("caSecret") or values["provided"].get("caSecret")
+    # The chart never deploys an object store of its own: SeaweedFS runs only as the labelled
+    # stand-ins of the Factory's and MLflow's stores, and nothing named for the upload store.
+    for name, tmpl in workloads(docs):
+        images = [c["image"] for c in tmpl["spec"]["containers"]]
+        labels = (tmpl.get("metadata") or {}).get("labels") or {}
+        if any("seaweedfs" in i for i in images) and not (
+            name in STAND_INS and labels.get("sovra.dev/provision") == "provided-stand-in"
+        ):
+            errors.append(f"R15: {name} is an object store the chart deploys")
+    for d in docs:
+        n = str((d.get("metadata") or {}).get("name", ""))
+        if "upload" in n and d.get("kind") in ("StatefulSet", "Deployment", "Service", "Pod"):
+            errors.append(
+                f"R15: the chart renders {d.get('kind')} {n} (the upload store is provided)"
+            )
+    api = next((t for n, t in workloads(docs) if n == "factory-api"), None)
+    job = next((t for n, t in workloads(docs) if n == "upload-bucket"), None)
+    if api is None or job is None:
+        return [*errors, "R15: the API or the upload-bucket Job is not rendered"]
+    e = env_of(api["spec"]["containers"][0])
+    if e.get("SOVRA_UPLOAD_S3_ENDPOINT") != endpoint or e.get("SOVRA_UPLOAD_S3_BUCKET") != (
+        "sovra-uploads"
+    ):
+        errors.append(
+            f"R15: the API's upload endpoint is not {endpoint} (provided.objectStore.upload)"
+        )
+    if any(k in e for k in ("SOVRA_UPLOAD_S3_ACCESS_KEY", "SOVRA_UPLOAD_S3_SECRET_KEY")):
+        errors.append("R15: an upload key is set in the API's environment (it is a Secret file)")
+    boundary = rendered_boundary(docs)
+    if boundary is None:
+        errors.append("R15: the rendered boundary does not load")
+    else:
+        try:
+            dos.require_upload_endpoint_in_boundary(e.get("SOVRA_UPLOAD_S3_ENDPOINT"), boundary)
+        except dos.UploadEndpointNotPermittedError:
+            errors.append("R15: the API would refuse to start (its upload endpoint is undeclared)")
+        where = sorted(
+            surface
+            for surface, entries in boundary.surfaces.items()
+            for x in entries
+            if x.host == up["host"] and x.port == int(up["port"])
+        )
+        if where != ["data"]:
+            errors.append(f"R15: the upload store is declared on {where}, not on data alone")
+    holders = {
+        n: secret_refs(t["spec"])
+        & {(UPLOAD_KEYRING, k) for k in ("*", "api_access_key", "api_secret_key")}
+        for n, t in workloads(docs)
+    }
+    held = {n: h for n, h in holders.items() if h}
+    if held != {"factory-api": UPLOAD_KEYS, "upload-bucket": UPLOAD_KEYS}:
+        errors.append(
+            f"R15: the upload identity's keys are held by {sorted(held)}, not the API and its CORS job"
+        )
+    j = env_of(job["spec"]["containers"][0])
+    if (
+        j.get("SOVRA_FACTORY_ROLE") != "upload-bucket"
+        or j.get("SOVRA_UPLOAD_S3_ENDPOINT") != endpoint
+        or j.get("SOVRA_UPLOAD_ALLOWED_ORIGIN") != values["settings"]["publicWebOrigin"]
+        or j.get("AWS_CA_BUNDLE") != "/etc/sovra/upload-ca/ca.crt"
+    ):
+        errors.append("R15: the CORS job does not write exactly the web origin to the upload store")
+    for n, t in (("factory-api", api), ("upload-bucket", job)):
+        vols = {v["name"]: v for v in t["spec"].get("volumes") or []}
+        mounted = ((vols.get("upload-ca") or {}).get("secret") or {}).get("secretName")
+        if ca_secret and mounted != ca_secret:
+            errors.append(f"R15: {n} verifies the upload store against {mounted}, not {ca_secret}")
+    trust: dict[str, Any] = next(
+        (c for c in api["spec"].get("initContainers") or [] if c["name"] == "trust-bundle"), {}
+    )
+    if "/etc/sovra/upload-ca/ca.crt" not in json.dumps(trust.get("command")):
+        errors.append("R15: the API's trust bundle does not carry the upload store's CA")
+    return errors
+
+
 def check_boundary(docs: Docs) -> list[str]:
     from packages.security import privacy_boundary as pb
 
@@ -1567,12 +1692,39 @@ def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
         if url and f":{PROVIDED_PG_PORT}/" not in url:
             errors.append(f"R12: {name}'s database URL is not on the database port")
     inner += check_inventory(docs, inv)
+    inner += check_upload_store(docs, yaml.safe_load(VALUES_PROVIDED.read_text(encoding="utf-8")))
     errors.extend("R12: " + e for e in inner)
     return errors
 
 
 # R12: values the chart must refuse to render (a substring of the refusal it must give).
 RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
+    # FTF-R008-P2c-U: the upload store must be declared (host, network) and inside the boundary.
+    (
+        "no upload store host",
+        ["--set", "provided.objectStore.upload.host="],
+        "provided.objectStore.upload.host is required",
+    ),
+    (
+        "an upload store host in another case",
+        ["--set", "provided.objectStore.upload.host=Uploads.sovra.invalid"],
+        "provided.objectStore.upload.host must be a lower-case DNS name",
+    ),
+    (
+        "no upload store network",
+        ["--set", "provided.objectStore.upload.network="],
+        "provided.objectStore.upload.network is required",
+    ),
+    (
+        "the upload store network 0.0.0.0/0",
+        ["--set", "provided.objectStore.upload.network=0.0.0.0/0"],
+        "narrower than /0",
+    ),
+    (
+        "the upload store network inside the cluster's pod network",
+        ["--set", "provided.objectStore.upload.network=10.244.1.0/24"],
+        "provided.objectStore.upload.network overlaps clusterPodNetwork",
+    ),
     ("no store network", ["--set", "provided.network="], "provided.network is required"),
     ("the store network 0.0.0.0/0", ["--set", "provided.network=0.0.0.0/0"], "narrower than /0"),
     (
@@ -2026,7 +2178,71 @@ def _boundary_public(docs: Docs) -> None:
     )
 
 
+def _upload_holder(docs: Docs) -> None:
+    w = _first(docs, "Deployment", "factory-web")["spec"]["template"]["spec"]
+    w.setdefault("volumes", []).append(
+        {
+            "name": "up",
+            "secret": {
+                "secretName": UPLOAD_KEYRING,
+                "items": [{"key": "api_access_key", "path": "k"}],
+            },
+        }
+    )
+
+
+def _upload_store_deployed(docs: Docs) -> None:
+    sts = copy.deepcopy(_first(docs, "StatefulSet", "seaweedfs-factory"))
+    sts["metadata"]["name"] = "seaweedfs-upload"
+    sts["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/name"] = "seaweedfs-upload"
+    docs.append(sts)
+
+
 FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
+    # FTF-R008-P2c-U (R15)
+    (
+        "R15",
+        "the API's upload endpoint is another port",
+        lambda d: _set_env(
+            d,
+            "Deployment",
+            "factory-api",
+            "SOVRA_UPLOAD_S3_ENDPOINT",
+            "https://sovra-upload-store:9333",
+        ),
+    ),
+    (
+        "R15",
+        "the boundary does not declare the upload store",
+        lambda d: _boundary_line(
+            d,
+            "        - {name: upload-store, scheme: https, host: sovra-upload-store, port: 8333, network: 10.244.0.0/16}\n",
+            "",
+        ),
+    ),
+    (
+        "R15",
+        "the boundary declares the upload store on training too",
+        lambda d: _boundary_line(
+            d,
+            "      training:\n",
+            "      training:\n        - {name: upload-store, scheme: https, host: sovra-upload-store, port: 8333, network: 10.244.0.0/16}\n",
+        ),
+    ),
+    ("R15", "the web UI mounts the upload identity's key", _upload_holder),
+    ("R15", "the chart deploys an upload store of its own", _upload_store_deployed),
+    (
+        "R15",
+        "the CORS job answers every origin",
+        lambda d: _set_env(d, "Job", "upload-bucket", "SOVRA_UPLOAD_ALLOWED_ORIGIN", "*"),
+    ),
+    (
+        "R15",
+        "an upload key in the API's environment",
+        lambda d: _container(d, "Deployment", "factory-api")["env"].append(
+            {"name": "SOVRA_UPLOAD_S3_SECRET_KEY", "value": "x"}
+        ),
+    ),
     (
         "R01",
         "a third-party image by tag",
@@ -3336,6 +3552,14 @@ def create_secrets() -> dict[str, dict[str, str]]:
         "sovra-opensearch": {"admin_password": pw(), "argilla_password": pw()},
         "sovra-api": {"oidc_client_secret": pw(), "session_signing_key": secrets.token_hex(32)},
         "sovra-evaluation": {"sse_c_key": base64.b64encode(secrets.token_bytes(32)).decode()},
+        # FTF-R008-P2c-U: the upload store's two identities (the chart reads the API's only; the
+        # stand-in store holds both).
+        UPLOAD_KEYRING: {
+            "api_access_key": "AK" + secrets.token_hex(8),
+            "api_secret_key": pw(),
+            "reader_access_key": "AK" + secrets.token_hex(8),
+            "reader_secret_key": pw(),
+        },
     }
     run(["kubectl", "--context", f"kind-{CLUSTER}", "create", "namespace", NAMESPACE], check=True)
     # FTF-R008-P2c-QW: the release namespace enforces the restricted Pod Security Standard before
@@ -3433,6 +3657,308 @@ def start_stub() -> str:
     return f"{ip}/32"
 
 
+UPLOAD_STORE = "sovra-upload-store"
+UPLOAD_CA_SECRET = "sovra-upload-ca"
+UPLOAD_TLS_SECRET = "sovra-upload-store-tls"
+SEAWEEDFS = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))["images"][
+    "seaweedfs"
+]
+# FTF-R008-P2c-U: the organisation's upload store, stood in by ONE SeaweedFS pod outside the
+# release, created here and labelled provided-stand-in (the chart never deploys an object store of
+# its own). It runs the compact placement's own start script and identity declaration, so it holds
+# only sovra-uploads and the two upload identities; its certificate is from a CA made here, given
+# to the chart as provided.objectStore.upload.caSecret. A headless Service, so the name resolves to
+# the pod's own address (the network the chart is installed with).
+UPLOAD_MANIFEST = f"""
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {UPLOAD_STORE}
+  labels: {{app: {UPLOAD_STORE}, sovra.dev/provision: provided-stand-in}}
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: {{type: RuntimeDefault}}
+  containers:
+    - name: seaweedfs
+      image: {SEAWEEDFS}
+      imagePullPolicy: IfNotPresent
+      command: [/bin/sh, /etc/sovra/start.sh, upload]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {{drop: [ALL]}}
+      ports: [{{containerPort: 8333}}]
+      readinessProbe:
+        exec: {{command: [wget, -q, -O, /dev/null, "http://127.0.0.1:8888/buckets/sovra-uploads/"]}}
+        periodSeconds: 5
+      volumeMounts:
+        - {{name: data, mountPath: /data}}
+        - {{name: tmp, mountPath: /tmp}}
+        - {{name: start, mountPath: /etc/sovra/start.sh, subPath: start.sh, readOnly: true}}
+        - {{name: start, mountPath: /etc/sovra/upload-s3-identity.json, subPath: upload-s3-identity.json, readOnly: true}}
+        - {{name: tls, mountPath: /etc/sovra/seaweedfs-tls, readOnly: true}}
+        - {{name: run-secrets, mountPath: /run/secrets, readOnly: true}}
+  volumes:
+    - {{name: data, emptyDir: {{}}}}
+    - {{name: tmp, emptyDir: {{}}}}
+    - {{name: start, configMap: {{name: {UPLOAD_STORE}-start}}}}
+    - {{name: tls, secret: {{secretName: {UPLOAD_TLS_SECRET}, defaultMode: 0440}}}}
+    - name: run-secrets
+      projected:
+        defaultMode: 0440
+        sources:
+          - secret:
+              name: {UPLOAD_KEYRING}
+              items:
+                - {{key: api_access_key, path: sovra_s3_upload_api_access_key}}
+                - {{key: api_secret_key, path: sovra_s3_upload_api_secret_key}}
+                - {{key: reader_access_key, path: sovra_s3_upload_reader_access_key}}
+                - {{key: reader_secret_key, path: sovra_s3_upload_reader_secret_key}}
+---
+apiVersion: v1
+kind: Service
+metadata: {{name: {UPLOAD_STORE}, labels: {{sovra.dev/provision: provided-stand-in}}}}
+spec:
+  clusterIP: None
+  selector: {{app: {UPLOAD_STORE}}}
+  ports: [{{name: s3-https, port: 8333}}]
+"""
+
+
+def start_upload_store() -> str:
+    """Start the upload store's stand-in; return the /32 the chart is installed with."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "node.ext").write_text(
+            "basicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth,clientAuth\n"
+            f"subjectAltName=DNS:{UPLOAD_STORE},DNS:localhost,IP:127.0.0.1\n",
+            encoding="utf-8",
+        )
+        for args in (
+            [
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:3072",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=sovra-upload-proof-ca",
+                "-addext",
+                "basicConstraints=critical,CA:true",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+            ],
+            [
+                "req",
+                "-newkey",
+                "rsa:3072",
+                "-nodes",
+                "-keyout",
+                "node.key",
+                "-out",
+                "node.csr",
+                "-subj",
+                "/CN=sovra-seaweedfs-upload",
+            ],
+            [
+                "x509",
+                "-req",
+                "-in",
+                "node.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-days",
+                "2",
+                "-extfile",
+                "node.ext",
+                "-out",
+                "node.pem",
+            ],
+        ):
+            run(["openssl", *args], check=True, timeout=120, cwd=tmp)
+        for name, files in (
+            (UPLOAD_CA_SECRET, [f"ca.crt={d / 'ca.pem'}"]),
+            (
+                UPLOAD_TLS_SECRET,
+                [
+                    f"node.pem={d / 'node.pem'}",
+                    f"node.key={d / 'node.key'}",
+                    f"ca.pem={d / 'ca.pem'}",
+                ],
+            ),
+        ):
+            out = kube("create", "secret", "generic", name, *(f"--from-file={f}" for f in files))
+            if out.returncode != 0:
+                raise SystemExit(f"upload store secret {name}: {out.stderr[-500:]}")
+    out = kube(
+        "create",
+        "configmap",
+        f"{UPLOAD_STORE}-start",
+        f"--from-file=start.sh={ROOT / 'infra/internal/seaweedfs/start.sh'}",
+        f"--from-file=upload-s3-identity.json={ROOT / 'infra/internal/seaweedfs/upload-s3-identity.json'}",
+    )
+    if out.returncode != 0:
+        raise SystemExit(f"upload store config: {out.stderr[-500:]}")
+    out = kube("apply", "-f", "-", inp=UPLOAD_MANIFEST, timeout=120)
+    if out.returncode != 0:
+        raise SystemExit(f"upload store apply failed: {out.stderr[-1000:]}")
+    kube("wait", "--for=condition=Ready", f"pod/{UPLOAD_STORE}", "--timeout=300s", timeout=330)
+    ip = kube(
+        "get", "pod", UPLOAD_STORE, "-o", "jsonpath={.status.podIP}", timeout=60
+    ).stdout.strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+        raise SystemExit(f"upload store has no IPv4 address: {ip!r}")
+    return f"{ip}/32"
+
+
+def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
+    """L19 (FTF-R008-P2c-U): the dataset upload journey (tests/integration/upload_journey.py) in a
+    probe pod outside the release -- the browser -- through the API front door and the upload
+    store (the stand-in, reached by the API under the boundary's `data` declaration): a real
+    resumable upload from the web origin ends as a stored object whose verified sha256 is the
+    bytes' own; another origin gets no CORS grant; unsigned verbs, the API identity outside its
+    bucket, a write by the reader identity and the Factory's own identity are refused."""
+    import uuid
+
+    import upload_journey
+
+    ids = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
+    subject = "upload-journey-" + ids["org"][:8]
+    issuer = CI_VALUES["settings"]["oidc"]["issuer"]
+    seeded = kube(
+        "exec",
+        "-i",
+        "statefulset/postgres",
+        "--",
+        "psql",
+        "-U",
+        "postgres",
+        "-d",
+        "factory",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-At",
+        inp=upload_journey.seed_sql(
+            org=ids["org"],
+            workspace=ids["workspace"],
+            project=ids["project"],
+            connection=ids["connection"],
+            issuer=issuer,
+            subject=subject,
+        ),
+        timeout=120,
+    )
+    live_check("L19", "the upload tenant is seeded", seeded.returncode == 0, seeded.stderr[-600:])
+    # The API's own trust bundle (public CA certificates only) verifies its front door.
+    bundle = kube(
+        "exec", "deploy/factory-api", "--", "cat", "/etc/sovra/trust/ca-bundle.crt"
+    ).stdout
+    up = kube("get", "secret", UPLOAD_CA_SECRET, "-o", "jsonpath={.data.ca\\.crt}").stdout
+    upload_ca = base64.b64decode(up).decode() if up else ""
+    params = {
+        "repo": "/srv/sovra",
+        "api": {
+            "scheme": "https",
+            "host": f"factory-api.{NAMESPACE}.svc.cluster.local",
+            "port": 8443,
+            "cafile": "/tmp/api-ca.pem",
+        },
+        "store": {"name": UPLOAD_STORE, "port": 8333, "cafile": "/tmp/upload-ca.pem"},
+        "origin": CI_VALUES["settings"]["publicWebOrigin"],
+        "other_origin": "https://elsewhere.sovra.invalid",
+        "cookie": upload_journey.session_cookie(
+            str(ROOT),
+            creds["sovra-api"]["session_signing_key"].encode("utf-8"),
+            issuer=issuer,
+            subject=subject,
+        ),
+        "org": ids["org"],
+        "project": ids["project"],
+        "connection": ids["connection"],
+        "bucket": "sovra-uploads",
+        "api_keys": [
+            creds[UPLOAD_KEYRING]["api_access_key"],
+            creds[UPLOAD_KEYRING]["api_secret_key"],
+        ],
+        "reader_keys": [
+            creds[UPLOAD_KEYRING]["reader_access_key"],
+            creds[UPLOAD_KEYRING]["reader_secret_key"],
+        ],
+        "factory_keys": [
+            creds["sovra-object-store-factory"]["access_key"],
+            creds["sovra-object-store-factory"]["secret_key"],
+        ],
+    }
+    prelude = (
+        f"open('/tmp/api-ca.pem', 'w').write({bundle!r})\n"
+        f"open('/tmp/upload-ca.pem', 'w').write({upload_ca!r})\n"
+    )
+    # The program carries a session cookie and keys: a Secret mounted into the probe, never a
+    # command line.
+    journey = "journey-program"
+    secret = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": journey},
+        "type": "Opaque",
+        "stringData": {"journey.py": prelude + upload_journey.program(params)},
+    }
+    kube("apply", "-f", "-", inp=json.dumps(secret))
+    overrides = {
+        "spec": {
+            "containers": [
+                {
+                    "name": "upload-journey",
+                    "image": f"{BUILT['factory']}:{tag}",
+                    "imagePullPolicy": "Never",
+                    "command": ["python3", "/etc/journey/journey.py"],
+                    "volumeMounts": [
+                        {"name": "journey", "mountPath": "/etc/journey", "readOnly": True},
+                        {"name": "tmp", "mountPath": "/tmp"},
+                    ],
+                }
+            ],
+            "volumes": [
+                {"name": "journey", "secret": {"secretName": journey, "defaultMode": 0o440}},
+                {"name": "tmp", "emptyDir": {}},
+            ],
+            "securityContext": {"fsGroup": 10001},
+        }
+    }
+    try:
+        phase, logs = run_to_end(
+            "upload-journey",
+            [f"--image={BUILT['factory']}:{tag}", f"--overrides={json.dumps(overrides)}"],
+        )
+    finally:
+        kube("delete", "secret", journey, "--ignore-not-found")
+    steps = upload_journey.verdict(logs) or {}
+    live_check("L19", "the upload journey ran every step", len(steps) >= 30, (phase, logs[-1500:]))
+    for name, (ok, detail) in steps.items():
+        live_check("L19", name, ok, detail)
+    store = kube("get", "pod", UPLOAD_STORE, "-o", "jsonpath={.metadata.labels}").stdout
+    live_check(
+        "L19",
+        "the stand-in upload store is outside the release and labelled provided-stand-in",
+        "provided-stand-in" in store and "app.kubernetes.io/instance" not in store,
+        store,
+    )
+
+
 def helm(action: str, tag: str, extra: list[str]) -> None:
     out = run(
         [
@@ -3485,6 +4011,7 @@ def wait_release() -> subprocess.CompletedProcess[str]:
             "--for=condition=complete",
             "job/factory-migrate",
             "job/factory-buckets",
+            "job/upload-bucket",
             "job/mlflow-bucket",
             "job/temporal-schema",
             "--timeout=900s",
@@ -3498,12 +4025,15 @@ def wait_release() -> subprocess.CompletedProcess[str]:
     return out
 
 
-def stub_values(net: str) -> list[str]:
+def stub_values(net: str, upload_net: str) -> list[str]:
     return [
         "--set",
         f"provided.identityProvider.network={net}",
         "--set",
         f"provided.modelGateway.network={net}",
+        # FTF-R008-P2c-U: the API's egress to the upload store is exactly the stand-in's /32.
+        "--set",
+        f"provided.objectStore.upload.network={upload_net}",
     ]
 
 
@@ -5528,9 +6058,10 @@ def run_live() -> int:
         create_cluster()
         build_and_load(tag)
         creds = create_secrets()
-        extra = stub_values(start_stub())
+        extra = stub_values(start_stub(), start_upload_store())
         install(tag, extra)
         live(creds)
+        upload_live(creds, tag)
         provided_links()
         mlflow_live(creds)
         classes_live()
