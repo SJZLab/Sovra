@@ -2500,6 +2500,11 @@ def section_sv() -> None:
             SV_WEIGHTS_REFUSED,
         ),
         (
+            "a raw block device of any other name",
+            lambda a: main_of(a).update(volumeDevices=[{"name": "other", "devicePath": "/dev/y"}]),
+            SV_WEIGHTS_REFUSED,
+        ),
+        (
             "a second volume named like the weights volume",
             lambda a: a["spec"]["volumes"].append({"name": "weights", "emptyDir": {}}),
             SV_WEIGHTS_REFUSED,
@@ -2620,6 +2625,7 @@ def section_sv() -> None:
 def main() -> None:
     os.environ.pop("KUBECONFIG", None)
     for section in (
+        section_sv,  # first: a fault in the allowance shows as an SV line before anything else
         section_a,
         section_b,
         section_c,
@@ -2633,7 +2639,6 @@ def main() -> None:
         section_s,
         section_p4,
         section_f1,
-        section_sv,
     ):
         section()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
