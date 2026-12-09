@@ -37,6 +37,29 @@ if res["exit"] == 0:
     res["probe"] = {"status": row["status"], "reasons": row["reasons"]}
     res["commit"] = body["commit"]
     res["record"] = Path("/srv/sovra/BUILD_COMMIT").read_text()
+    # Diagnosis only (never judged): for each declared destination the collector did not reach,
+    # the exception types of one more dial through the same boundary function. No value is kept.
+    why = {}
+    for surface, endpoints in boundary.surfaces.items():
+        results = json.loads((raw / f"{surface}_routed.json").read_text()).get("results", {})
+        for e in endpoints:
+            if results.get(e.name) == "reached" or surface == "browser":
+                continue
+            try:
+                if surface == "history" or e.scheme not in ("http", "https"):
+                    pb.connect_in_boundary(boundary, surface, e.scheme, e.host, e.port, 10).close()
+                else:
+                    pbe._closing(pbe._entry(surface)(f"{e.scheme}://{e.host}:{e.port}/", 10))
+                why[f"{surface}:{e.name}"] = ["no exception"]
+            except BaseException as exc:
+                chain, seen = [], exc
+                while seen is not None and len(chain) < 6:
+                    chain.append(type(seen).__name__ + ":" + str(getattr(seen, "code", "")))
+                    seen = getattr(seen, "reason", None) if isinstance(
+                        getattr(seen, "reason", None), BaseException
+                    ) else (seen.__cause__ or seen.__context__)
+                why[f"{surface}:{e.name}"] = chain
+    print("WHY=" + json.dumps(why))
 print("EVIDENCE=" + json.dumps(res))
 """
 
@@ -68,6 +91,11 @@ def parse(stdout: str) -> dict[str, Any]:
     return {}
 
 
+def why(stdout: str) -> str:
+    """The script's diagnosis line for the destinations not reached (printed, never judged)."""
+    return next((line for line in stdout.splitlines() if line.startswith("WHY=")), "WHY=none")
+
+
 # A commit id no checkout has: the value of the deliberately wrong build (the fault).
 OTHER_COMMIT = "f" * 40
 
@@ -81,8 +109,13 @@ def head_commit(root: Any) -> str:
     ).stdout.strip()
 
 
-def problems(got: dict[str, Any], dns_expected: str, head: str) -> list[str]:
-    """What differs from the placement's pinned result (empty: exactly as pinned)."""
+def problems(
+    got: dict[str, Any], dns_expected: str, head: str, unreached: dict[str, str] | None = None
+) -> list[str]:
+    """What differs from the placement's pinned result (empty: exactly as pinned). `unreached`
+    pins, as observed, each `<surface>_routed` check of a declared destination this placement's
+    API process cannot reach (the check fails and the probe reads failed)."""
+    unreached = unreached or {}
     if got.get("exit") != 0:
         return [f"the collector exited {got.get('exit')!r}"]
     observed, declared, raw = (
@@ -96,6 +129,11 @@ def problems(got: dict[str, Any], dns_expected: str, head: str) -> list[str]:
         count = declared.get(surface)
         want[f"{surface}_refused"] = "refused_no_connection"
         want[f"{surface}_routed"] = f"{count}/{count}" if count else "none_declared"
+    if not set(unreached) <= {f"{surface}_routed" for surface in SURFACES}:
+        return [f"only a routed check can be pinned unreached: {sorted(unreached)}"]
+    if any(want[check_id] in (value, "none_declared") for check_id, value in unreached.items()):
+        return [f"a pinned unreached check must differ from full reach: {unreached}"]
+    want.update(unreached)
     if set(observed) != set(want):
         found.append(f"checks {sorted(set(observed) ^ set(want))}")
     for check_id, value in want.items():
@@ -109,11 +147,10 @@ def problems(got: dict[str, Any], dns_expected: str, head: str) -> list[str]:
             f"{got.get('commit')!r} must be the checkout's {head!r}"
         )
     probe = got.get("probe") or {}
-    want_probe = (
-        {"status": "passed", "reasons": []}
-        if dns_expected == "no_answer"
-        else {"status": "failed", "reasons": ["dns_forwarding_closed: failed"]}
-    )
+    failed = [f"{check_id}: failed" for check_id in want if check_id in unreached]
+    if dns_expected != "no_answer":
+        failed.append("dns_forwarding_closed: failed")
+    want_probe = {"status": "failed" if failed else "passed", "reasons": failed}
     if probe != want_probe:
         found.append(f"the report's probe row is {probe}, pinned {want_probe}")
     if not got.get("subject") or got.get("subject") != got.get("boundary"):

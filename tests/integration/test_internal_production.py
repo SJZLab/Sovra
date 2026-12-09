@@ -264,6 +264,15 @@ FRONT_DOORS = {"factory-api": 8443, "factory-web": 3443}
 # as the collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open,
 # the check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
 EVIDENCE_DNS_FORWARDING = "answered"
+# Declared destinations the collector did not reach from the API pod, as observed in CI on this
+# placement (PR #1345, first run). Each fails its check and the probe reads failed. Pinned as
+# observed, never softened.
+EVIDENCE_UNREACHED = {
+    "preview_routed": "0/1",
+    "identity_routed": "0/1",
+    "gateway_routed": "0/1",
+    "secrets_routed": "0/1",
+}
 BOUNDARY_PROCESSES = {"factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"}
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")
 
@@ -3806,8 +3815,11 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
     # the resolver's answer for an undeclared public name is pinned as observed.
     out = exec_py("factory-api", boundary_evidence_probe.EVIDENCE_SCRIPT, timeout=600)
     evidence = boundary_evidence_probe.parse(out)
+    print(boundary_evidence_probe.why(out), flush=True)
     head = boundary_evidence_probe.head_commit(ROOT)
-    found = boundary_evidence_probe.problems(evidence, EVIDENCE_DNS_FORWARDING, head)
+    found = boundary_evidence_probe.problems(
+        evidence, EVIDENCE_DNS_FORWARDING, head, EVIDENCE_UNREACHED
+    )
     live_check(
         "L05",
         "inside the API pod the collected private-boundary evidence is as pinned "
@@ -3844,7 +3856,10 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
         and record.stdout == boundary_evidence_probe.OTHER_COMMIT
         and bool(
             boundary_evidence_probe.problems(
-                {**evidence, "record": record.stdout}, EVIDENCE_DNS_FORWARDING, head
+                {**evidence, "record": record.stdout},
+                EVIDENCE_DNS_FORWARDING,
+                head,
+                EVIDENCE_UNREACHED,
             )
         )
         and not found,

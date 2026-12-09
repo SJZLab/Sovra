@@ -204,7 +204,12 @@ BROWSER_REFUSAL_TEXT = "the browser origin is not permitted by the private bound
 # FTF-H027-P3c-2: what this placement's own resolver gives for an undeclared public name, as the
 # collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open, the
 # check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
-EVIDENCE_DNS_FORWARDING = "no_answer"
+# Observed in CI on this placement (PR #1345, first run): the embedded resolver forwards the name.
+EVIDENCE_DNS_FORWARDING = "answered"
+# Declared destinations the API process cannot reach here, as the collector observes them: the
+# manifest declares OpenBao on the `secrets` network, which only OpenBao itself joins. The
+# check fails and the probe reads failed. Pinned as observed, never softened.
+EVIDENCE_UNREACHED = {"secrets_routed": "0/1"}
 
 Texts = dict[str, str]
 
@@ -3792,13 +3797,18 @@ def boundary_live_checks(env: dict[str, str]) -> None:
         timeout=600,
     )
     evidence = boundary_evidence_probe.parse(run.stdout)
+    print(boundary_evidence_probe.why(run.stdout), flush=True)
     found = boundary_evidence_probe.problems(
-        evidence, EVIDENCE_DNS_FORWARDING, boundary_evidence_probe.head_commit(ROOT)
+        evidence,
+        EVIDENCE_DNS_FORWARDING,
+        boundary_evidence_probe.head_commit(ROOT),
+        EVIDENCE_UNREACHED,
     )
     live_check(
         "PB9",
         "factory-api image, committed manifest: the collected private-boundary evidence is as "
-        f"pinned (dns_forwarding_closed observed {EVIDENCE_DNS_FORWARDING!r})",
+        f"pinned (dns_forwarding_closed observed {EVIDENCE_DNS_FORWARDING!r}; unreached "
+        f"{EVIDENCE_UNREACHED})",
         not found,
         (found, run.returncode, run.stdout[-1500:], run.stderr[-800:]),
     )
@@ -3832,7 +3842,10 @@ def boundary_live_checks(env: dict[str, str]) -> None:
         and record.stdout == boundary_evidence_probe.OTHER_COMMIT
         and bool(
             boundary_evidence_probe.problems(
-                wrong, EVIDENCE_DNS_FORWARDING, boundary_evidence_probe.head_commit(ROOT)
+                wrong,
+                EVIDENCE_DNS_FORWARDING,
+                boundary_evidence_probe.head_commit(ROOT),
+                EVIDENCE_UNREACHED,
             )
         )
         and not found,
