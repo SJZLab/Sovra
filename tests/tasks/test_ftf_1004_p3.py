@@ -671,6 +671,15 @@ def controller_suite(fx: Any) -> None:
                 "two versions at one location under two route names",
                 l2.serving({"tone": tone, "tone2": registry.add("adapters/p3-tone")}),
             )
+            for lookalike in ("Adapter_Versions ", "ADAPTER_VERSIONS", " adapter_versions"):
+                world = pb.World(factory)
+                outcome = world.start(
+                    key="lookalike", serving={**l2.serving({"tone": tone}), lookalike: {}}
+                )
+                check(
+                    f"controller: {lookalike!r} is not the controller's key: an unknown serving key, REFUSED, nothing applied ({outcome.status} {outcome.code})",
+                    outcome.status == "REFUSED" and nothing_applied(world),
+                )
             check(
                 "controller: this is the Kubernetes serving controller",
                 isinstance(w.controller, bs.ByocServingController),
