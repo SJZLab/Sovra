@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import re
 import sys
 from pathlib import Path
 
@@ -17,6 +18,15 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import ci_policy as cp  # noqa: E402
 import rls_end_state as es  # noqa: E402
+
+# The probe table's real name is random per run; the plans below are written with this one.
+PROBE = "end_state_probe"
+
+
+@pytest.fixture(autouse=True)
+def _probe_named_as_in_these_plans(monkeypatch):
+    monkeypatch.setattr(es, "_PROBE_TABLE", PROBE)
+
 
 TENANT = (
     "(organization_id = (NULLIF(current_setting('app.current_organization_id'::text, true), "
@@ -58,6 +68,7 @@ def _policy(table, name="tenant_isolation", **over):
         "with_check": TENANT,
         "references_column": True,
         "depends_on": [],
+        "alias": table,
     }
     row = {**row, **over}
     row.setdefault("absent_context", _probes(row["using"], row["with_check"]))
@@ -133,6 +144,475 @@ def _t(state, name="datasets"):
 
 def _extra(state, **over):
     state["policies"].append(_policy("datasets", "extra", **over))
+
+
+_V_ORG = es.PRESENT_VALUES["app.current_organization_id"]
+_V_SUB = es.PRESENT_VALUES["app.current_subject"]
+_MEMBER = f"Index Only Scan using ix on memberships m\n          Index Cond: (subject = {_V_SUB})"
+# EXISTS (SELECT 1 FROM memberships m WHERE datasets.c = datasets.c AND m.subject = ...)
+_UNTIED_SEMI_JOIN = (
+    "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe datasets\n"
+    "        Filter: (organization_id IS NOT NULL)\n  ->  Materialize\n"
+    f"        ->  Index Only Scan using ix on memberships m\n"
+    f"              Index Cond: (subject = {_V_SUB})"
+)
+_TIED_HASH_JOIN = (
+    "Hash Semi Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
+    "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+    f"        ->  {_MEMBER}"
+)
+_JOINED = (
+    "Nested Loop Semi Join\n  {cond}\n  ->  Seq Scan on end_state_probe datasets\n"
+    f"  ->  Materialize\n        ->  {_MEMBER}"
+)
+_HASHED = (
+    "Seq Scan on end_state_probe datasets\n  Filter: {test}\n  SubPlan 2\n" f"    ->  {_MEMBER}"
+)
+# A value named on a relation tied to the probed rows: the rows depend on what was set.
+TIED = {
+    "a join condition names the table": _TIED_HASH_JOIN,
+    "a hashed SubPlan tested on the table's rows": (_HASHED.format(test="(hashed SubPlan 2)"), {2}),
+    "a hashed SubPlan as an arm of an OR": (
+        _HASHED.format(test="((id IS NULL) OR (hashed SubPlan 2))"),
+        {2},
+    ),
+    "a hashed SubPlan as a term of an AND": (
+        _HASHED.format(test="((id IS NOT NULL) AND (hashed SubPlan 2))"),
+        {2},
+    ),
+    "a hashed SubPlan in extra parentheses": (_HASHED.format(test="(((hashed SubPlan 2)))"), {2}),
+    "a correlation alias with a digit": (
+        _TIED_HASH_JOIN.replace("m.organization_id", "m2.organization_id").replace(
+            "memberships m\n", "memberships m2\n"
+        ),
+    ),
+    "an equality term cast on both sides among other terms": _JOINED.format(
+        cond="Join Filter: (((datasets.organization_id)::text = (m.organization_id)::text) AND "
+        f"((m.subject)::text = {_V_SUB}))"
+    ).replace(f"        ->  {_MEMBER}", "        ->  Seq Scan on memberships m"),
+    "a string literal in a tied join condition names nothing": _JOINED.format(
+        cond="Join Filter: ((m.organization_id = datasets.organization_id) AND "
+        f"((m.role)::text <> 'q.r'::text) AND ((m.subject)::text = {_V_SUB}))"
+    ).replace(f"        ->  {_MEMBER}", "        ->  Seq Scan on memberships m"),
+    "a parameterised inner scan names the table": (
+        "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe datasets\n"
+        "  ->  Index Scan using ix on memberships m\n"
+        "        Index Cond: ((organization_id = datasets.organization_id) AND "
+        f"(subject = {_V_SUB}))"
+    ),
+    "the value is on the table's own rows, whatever is joined": (
+        "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe datasets\n"
+        f"        Filter: (organization_id = ({_V_ORG})::uuid)\n"
+        "  ->  Index Scan using ix on memberships m\n"
+        f"        Filter: (organization_id = ({_V_ORG})::uuid)"
+    ),
+    "the value is on a bitmap heap scan of the joined relation": (
+        "Hash Semi Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        "        ->  Bitmap Heap Scan on memberships m\n"
+        f"              Recheck Cond: (subject = {_V_SUB})\n"
+        "              ->  Bitmap Index Scan on ix_memberships_subject\n"
+        f"                    Index Cond: (subject = {_V_SUB})"
+    ),
+    "the value and the table on one condition of a join": (
+        "Nested Loop Semi Join\n"
+        "  Join Filter: ((m.organization_id = datasets.organization_id) AND "
+        f"(m.subject = {_V_SUB}))\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Seq Scan on memberships m"
+    ),
+    "the joined relation is printed without an alias": (
+        "Hash Semi Join\n  Hash Cond: (datasets.organization_id = memberships.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        "        ->  Index Scan using ix on memberships\n"
+        f"              Index Cond: (subject = {_V_SUB})"
+    ),
+    "one condition of a scan names the table, another the value": (
+        "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe datasets\n"
+        "  ->  Index Scan using ix on memberships m\n"
+        "        Index Cond: (organization_id = datasets.organization_id)\n"
+        f"        Filter: (subject = {_V_SUB})"
+    ),
+    "a backward index scan of the joined relation": (
+        "Hash Semi Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        "        ->  Index Scan Backward using ix on memberships m\n"
+        f"              Index Cond: (subject = {_V_SUB})"
+    ),
+    "a hashed SubPlan numbered past nine": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (hashed SubPlan 12)\n  SubPlan 12\n"
+        f"    ->  {_MEMBER}",
+        {12},
+    ),
+    "a quoted name compared with a quoted alias": (
+        _TIED_HASH_JOIN.replace("(datasets.", '("Data Sets".')
+        .replace("m.organization_id", '"M x".organization_id')
+        .replace("memberships m\n", 'memberships "M x"\n'),
+        set(),
+        '"Data Sets"',
+    ),
+    "an equality cast to character varying and to uuid": (
+        _TIED_HASH_JOIN.replace(
+            "(datasets.organization_id = m.organization_id)",
+            "((datasets.organization_id)::character varying = (m.organization_id)::uuid)",
+        ),
+    ),
+    "an equality written IS NOT DISTINCT FROM, cast on both sides": (
+        _TIED_HASH_JOIN.replace(
+            "(datasets.organization_id = m.organization_id)",
+            "((datasets.organization_id)::text IS NOT DISTINCT FROM (m.organization_id)::text)",
+        ),
+    ),
+}
+# A value named only where nothing ties it to the probed rows: it gates nothing per row.
+UNTIED = {
+    "the table is named only inside a string literal": (
+        "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe datasets\n"
+        "        Filter: (id IS NOT NULL)\n  ->  Materialize\n"
+        "        ->  Index Scan using ix on memberships m\n"
+        f"              Index Cond: (subject = {_V_SUB})\n"
+        "              Filter: ((role)::text <> "
+        "'x AND datasets.organization_id = m.organization_id AND y'::text)"
+    ),
+    "the table is compared with an inequality": _JOINED.format(
+        cond="Join Filter: (m.created_at > (datasets.created_at - '1000 years'::interval))"
+    ),
+    "the table is named inside a COALESCE": _JOINED.format(
+        cond="Join Filter: (COALESCE(datasets.organization_id, m.organization_id) IS NOT NULL)"
+    ),
+    "the equality is one arm of an OR": _JOINED.format(
+        cond="Join Filter: ((m.organization_id = datasets.organization_id) OR "
+        "((m.role)::text = 'organization_admin'::text))"
+    ),
+    "the equality compares an expression of the row, not a column": (
+        "Hash Semi Join\n  Hash Cond: (('organization_admin'::text || "
+        '"left"((datasets.id)::text, 0)) = (m.role)::text)\n'
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        f"        ->  {_MEMBER}"
+    ),
+    "the hashed SubPlan's test does not compare a column of the row": (
+        _HASHED.format(test="(hashed SubPlan 2)"),
+        set(),
+    ),
+    "an inequality between two columns": (
+        _TIED_HASH_JOIN.replace(
+            "Hash Semi Join\n  Hash Cond: (datasets.organization_id = ",
+            "Nested Loop Semi Join\n  Join Filter: (datasets.organization_id > ",
+        )
+    ),
+    "an equality inside an AND inside an OR arm": _JOINED.format(
+        cond="Join Filter: ((m.organization_id = datasets.organization_id AND m.b = 2) OR "
+        "(m.a = 1))"
+    ),
+    "the table named in another relation's own filter": (
+        "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe datasets\n"
+        "  ->  Index Scan using ix on memberships m\n"
+        f"        Filter: ((datasets.id IS NOT NULL) AND (subject = {_V_SUB}))"
+    ),
+    "a join condition naming only values": _JOINED.format(
+        cond=f"Join Filter: ({_V_SUB} = {_V_SUB})"
+    ).replace(f"        ->  {_MEMBER}", "        ->  Seq Scan on memberships m"),
+    # round 2: a quoted alias is a name like any other, and a join's own condition must tie
+    # every relation it names
+    "a join condition with an untied quoted alias": (
+        "Nested Loop Semi Join\n"
+        '  Join Filter: ((("M2".subject)::text || (datasets.id)::text) = '
+        f"({_V_SUB} || (datasets.id)::text))\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Materialize\n"
+        '        ->  Seq Scan on memberships "M2"'
+    ),
+    "an OR with an untied quoted alias": (
+        "Nested Loop Semi Join\n"
+        f'  Join Filter: ((("M2".subject)::text = {_V_SUB}) OR (datasets.id IS NULL))\n'
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Materialize\n"
+        '        ->  Seq Scan on memberships "M2"'
+    ),
+    "one tied relation, the value on an untied quoted one": (
+        "Hash Semi Join\n  Hash Cond: (datasets.organization_id = m1.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n        ->  Nested Loop\n"
+        '              Join Filter: (((m1.subject)::text || ("M2".subject)::text) = '
+        f"((m1.subject)::text || {_V_SUB}))\n"
+        "              ->  Seq Scan on memberships m1\n              ->  Materialize\n"
+        '                    ->  Seq Scan on memberships "M2"'
+    ),
+    "a quote inside a quoted identifier does not open a literal": (
+        "Nested Loop Semi Join\n"
+        """  Join Filter: ((m."o'" = datasets.organization_id) OR v."')")\n"""
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Materialize\n        ->  Nested Loop\n"
+        "              ->  Index Scan using ix on memberships m\n"
+        f"                    Index Cond: ((subject)::text = {_V_SUB})\n"
+        "              ->  Function Scan on unnest v"
+    ),
+    "an equality through a cast that can map many values to one": (
+        "Hash Semi Join\n  Hash Cond: ((((datasets.organization_id)::text)::character "
+        "varying(1))::text = (((m.organization_id)::text)::character varying(1))::text)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        f"        ->  {_MEMBER}"
+    ),
+    "an equality through a cast to boolean": _TIED_HASH_JOIN.replace(
+        "(datasets.organization_id = m.organization_id)",
+        "((datasets.organization_id)::boolean = (m.organization_id)::boolean)",
+    ),
+    "a value only inside a quoted identifier": _TIED_HASH_JOIN.replace(
+        f"Index Cond: (subject = {_V_SUB})",
+        'Index Cond: (subject = m."' + _V_SUB.strip("'").split("'")[0] + '")',
+    ),
+    "the hashed SubPlan is under NOT": (_HASHED.format(test="(NOT (hashed SubPlan 2))"), {2}),
+    "the hashed SubPlan is under IS NOT NULL": (
+        _HASHED.format(test="((hashed SubPlan 2) IS NOT NULL)"),
+        {2},
+    ),
+    "the correlation compares the table's column with itself": _UNTIED_SEMI_JOIN,
+    "the correlation is a one-time filter inside the subquery": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
+        "    ->  Result\n          One-Time Filter: (datasets.id = datasets.id)\n"
+        f"          ->  {_MEMBER}"
+    ),
+    "the tied relation carries no value, the one with the value is not tied": (
+        "Nested Loop Semi Join\n  ->  Hash Semi Join\n"
+        "        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on end_state_probe datasets\n        ->  Hash\n"
+        "              ->  Seq Scan on memberships m\n"
+        "  ->  Index Only Scan using ix on memberships m2\n"
+        f"        Index Cond: (subject = {_V_SUB})"
+    ),
+    "the hashed SubPlan is tested on another relation's rows": (
+        "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe datasets\n"
+        "  ->  Seq Scan on organizations o\n        Filter: (hashed SubPlan 1)\n"
+        "        SubPlan 1\n"
+        f"          ->  {_MEMBER}",
+        {1},
+    ),
+    "the value sits in a SubPlan that is not the hashed one": (
+        "Seq Scan on end_state_probe datasets\n"
+        "  Filter: ((hashed SubPlan 1) OR (SubPlan 2))\n  SubPlan 1\n"
+        "    ->  Seq Scan on memberships m1\n  SubPlan 2\n"
+        f"    ->  Index Only Scan using ix on memberships m2\n"
+        f"          Index Cond: (subject = {_V_SUB})"
+    ),
+    "a longer name that ends in the table's name is not the table": (
+        "Hash Semi Join\n  Hash Cond: (old_datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        f"        ->  {_MEMBER}"
+    ),
+    "an InitPlan gates the whole scan even beside a tied join": (
+        "Result\n  One-Time Filter: $0\n  InitPlan 1 (returns $0)\n"
+        f"    ->  {_MEMBER}\n"
+        "  ->  Hash Semi Join\n        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on end_state_probe datasets"
+    ),
+    "a one-time filter naming the table and the value is not a per-row condition": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
+        f"    ->  Result\n          One-Time Filter: ((datasets.id)::text <> {_V_SUB})\n"
+        "          ->  Seq Scan on memberships m"
+    ),
+    "a longer name that starts with the table's name is not the table": (
+        "Hash Semi Join\n  Hash Cond: (datasets_v.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        f"        ->  {_MEMBER}"
+    ),
+    "a join's own condition is not tied by another join naming the table": (
+        f"Nested Loop Semi Join\n  Join Filter: (m2.subject = {_V_SUB})\n"
+        "  ->  Hash Semi Join\n        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on end_state_probe datasets\n        ->  Hash\n"
+        "              ->  Seq Scan on memberships m\n  ->  Seq Scan on memberships m2"
+    ),
+    "a SubPlan numbered past nine is not the hashed SubPlan 1": (
+        "Seq Scan on end_state_probe datasets\n"
+        "  Filter: ((hashed SubPlan 1) OR (SubPlan 12))\n  SubPlan 1\n"
+        "    ->  Seq Scan on memberships m1\n  SubPlan 12\n"
+        f"    ->  {_MEMBER}"
+    ),
+    "a name that ends in the table's name after a $ is not the table": (
+        "Hash Semi Join\n  Hash Cond: (x$datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        f"        ->  {_MEMBER}"
+    ),
+}
+
+
+def _judge(case):
+    case = case if isinstance(case, tuple) else (case,)
+    plan, ties, alias = case + (set(), "datasets")[len(case) - 1 :]
+    return es._context_filters_rows(plan, alias, frozenset(f"SubPlan {n}" for n in ties))
+
+
+@pytest.mark.parametrize("case", TIED.values(), ids=list(TIED))
+def test_a_value_on_a_relation_tied_to_the_rows_filters_them(case):
+    assert _judge(case) is True
+
+
+@pytest.mark.parametrize("case", UNTIED.values(), ids=list(UNTIED))
+def test_a_value_nothing_ties_to_the_rows_filters_nothing(case):
+    assert _judge(case) is False
+
+
+def _subplan(test, hashed="true", number=2):
+    return (
+        f"{{SUBPLAN :subLinkType 2 :testexpr {test} :paramIds (i 1) :plan_id {number} "
+        f":plan_name SubPlan\\ {number} :firstColType 25 :useHashTable {hashed} "
+        ":unknownEqFalse true :setParam <> :parParam <> :args <>}"
+    )
+
+
+_VAR = "{VAR :varno 1 :varattno 2 :vartype 2950 :varnullingrels (b) :varlevelsup 0 :location 9}"
+_PARAM = "{PARAM :paramkind 1 :paramid 1 :paramtype 25 :location -1}"
+
+
+def _test(left, right=_PARAM):
+    return f"{{OPEXPR :opno 98 :opfuncid 67 :args ({left} {right}) :location -1}}"
+
+
+def _relabel(node):
+    return f"{{RELABELTYPE :arg {node} :resulttype 25 :resulttypmod -1 :resultcollid 100}}"
+
+
+def _io(node):
+    return f"{{COERCEVIAIO :arg {node} :resulttype 25 :coerceformat 1 :location 5}}"
+
+
+@pytest.mark.parametrize(
+    "tree,tied",
+    [
+        (_subplan(_test(_VAR)), ["SubPlan 2"]),
+        (_subplan(_test(_io(_VAR)), number=12), ["SubPlan 12"]),
+        (_subplan(_test(_relabel(_VAR))), ["SubPlan 2"]),
+        (_subplan(_test(_relabel(_io(_VAR)))), ["SubPlan 2"]),
+        (_subplan(_test(_VAR, _relabel(_PARAM))), ["SubPlan 2"]),
+        (_subplan(_test(_io(_VAR).replace(":resulttype 25 ", ":resulttype 1043 "))), ["SubPlan 2"]),
+        # a cast that can map many values to one does not tie: `::"char"`, `::varchar(1)`,
+        # an I/O coercion to another type, a relabel that sets a length
+        (
+            _subplan(
+                _test(f"{{FUNCEXPR :funcid 1 :funcformat 1 :args ({_io(_VAR)}) :location 3}}")
+            ),
+            [],
+        ),
+        (_subplan(_test(_io(_VAR).replace(":resulttype 25 ", ":resulttype 18 "))), []),
+        (_subplan(_test(_relabel(_VAR).replace(":resulttypmod -1 ", ":resulttypmod 5 "))), []),
+        (
+            _subplan(
+                _test(
+                    _io(_relabel(_VAR)).replace(
+                        " :resulttype 25 :coerceformat", " :resulttype 18 :coerceformat"
+                    )
+                )
+            ),
+            [],
+        ),
+        (_subplan(_test(f"{{COERCETODOMAIN :arg {_VAR} :resulttype 9 :resulttypmod -1 }}")), []),
+        # a function of the column, a constant, or another level's column ties nothing
+        (
+            _subplan(
+                _test(f"{{FUNCEXPR :funcid 3060 :funcformat 0 :args ({_io(_VAR)}) :location 3}}")
+            ),
+            [],
+        ),
+        (_subplan(_test("{CONST :consttype 25 :constisnull false :location 1}")), []),
+        (_subplan(_test(_VAR.replace(":varno 1 ", ":varno 2 "))), []),
+        (_subplan(_test(_VAR.replace(":varattno 2 ", ":varattno 0 "))), []),
+        (_subplan(_test(_VAR.replace(":varlevelsup 0 ", ":varlevelsup 1 "))), []),
+        (_subplan(_test(_VAR, _VAR)), []),
+        (_subplan(_test(_VAR), hashed="false"), []),
+        (
+            _subplan(_test(f"{{FUNCEXPR :funcid 1 :funcformat 2 :args ({_VAR}) :location 3}}")),
+            [],
+        ),
+        (_subplan(_test(_VAR)).replace(" ", "\n  "), ["SubPlan 2"]),
+        (_subplan(_test(_VAR).replace("{OPEXPR ", "{SCALARARRAYOPEXPR ")), []),
+        (_subplan(f"{{BOOLEXPR :boolop and :args ({_test(_VAR)}) :location 1}}"), []),
+        ("{SEQSCAN :plan_node_id 0}", []),
+    ],
+)
+def test_the_planner_tree_shows_which_hashed_subplans_test_a_column_of_the_row(tree, tied):
+    assert es.hashed_ties("{PLANNEDSTMT :subplans (" + tree + ")}") == tied
+
+
+def test_the_policy_s_own_alias_names_the_table_in_its_plan():
+    plan = _TIED_HASH_JOIN.replace("(datasets.", '("Data Sets".')
+    state = copy.deepcopy(_clean())
+    _p(state)["partial_context"][4].update(plan=plan)
+    assert any(
+        "admits every row with only issuer and subject set" in f for f in es.violations(state)
+    )
+    _p(state)["alias"] = '"Data Sets"'
+    assert es.violations(state) == []
+
+
+def test_the_plan_is_read_node_by_node():
+    plan = (
+        "Hash Semi Join\n  Hash Cond: (datasets.organization_id = m2.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n        Filter: (SubPlan 12)\n"
+        "        SubPlan 12\n          ->  Seq Scan on memberships _m\n"
+        "                Filter: ((_m.subject)::text = (m2.subject)::text)\n"
+        "        SubPlan 3 (not a block)\n          ->  Seq Scan on memberships m3\n"
+        "  ->  Index Scan Backward using ix on memberships m2"
+    )
+    assert [(n["relation"], n["alias"], n["blocks"]) for n in es._plan_nodes(plan)] == [
+        (None, None, set()),
+        ("end_state_probe", "datasets", set()),
+        ("memberships", "_m", {"SubPlan 12"}),
+        ("memberships", "m3", set()),
+        ("memberships", "m2", set()),
+    ]
+    assert es._QUALIFIER.findall(
+        "((datasets.organization_id)::text = (m2.organization_id)::text)"
+    ) == [
+        "datasets",
+        "m2",
+    ]
+    assert es._QUALIFIER.findall("(_m.subject = 'v'::text)") == ["_m"]
+    assert es._QUALIFIER.findall("(datasets.id = memberships_1.organization_id)") == [
+        "datasets",
+        "memberships_1",
+    ]
+
+
+@pytest.mark.parametrize(
+    "text,masked,literals",
+    [
+        ("(a = 'x') OR b", "(a = '') OR b", [["x"]]),
+        ("a <> 'it''s (x'", "a <> ''", [["it's (x"]]),
+        ('m."o\'" = d.id OR v."\')"', 'm."o\x03" = d.id OR v."\x03\x02"', [[]]),
+        ('"a""b c".x', '"a""b\x04c".x', [[]]),
+        ('"a.b,c:d(e"', '"a\x05b\x06c\x07d\x01e"', [[]]),
+        ("'x\ny' z\nw 'v'", "''\n z\nw ''", [["x\ny"], [], ["v"]]),
+        ('"x\ny" z', '"x\ny" z', [[], []]),
+        ("'open", "''", [["open"]]),
+    ],
+)
+def test_literals_and_quoted_identifiers_are_read_as_tokens(text, masked, literals):
+    assert es._mask(text) == (masked, literals)
+
+
+def test_the_probe_table_s_name_is_new_on_every_run(monkeypatch):
+    import importlib
+
+    names = {importlib.reload(es)._PROBE_TABLE for _ in range(2)}
+    assert len(names) == 2 and all(re.fullmatch(r"end_state_probe_[0-9a-f]{16}", n) for n in names)
+    # a table a migration made under the old fixed name is just another relation
+    monkeypatch.setattr(es, "_PROBE_TABLE", "end_state_probe_0123456789abcdef")
+    plan = (
+        "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe_0123456789abcdef datasets\n"
+        "        Filter: (id IS NOT NULL)\n  ->  Seq Scan on end_state_probe e\n"
+        f"        Filter: (subject = {_V_SUB})"
+    )
+    assert es._context_filters_rows(plan, "datasets") is False
+
+
+def test_the_parser_reads_the_probe_the_probe_query_plans():
+    assert "pg_temp.{_PROBE_TABLE}" in inspect.getsource(es._probe_absent_context)
+    plan = (
+        'Seq Scan on "end state" "My Table"\n  ->  Index Scan using "a b" on "x y" "M z"\n'
+        '  ->  Seq Scan on "x""y" "M""z"'
+    )
+    assert [(n["relation"], n["alias"]) for n in es._plan_nodes(plan)] == [
+        ('"end\x04state"', '"My\x04Table"'),
+        ('"x\x04y"', '"M\x04z"'),
+        ('"x""y"', '"M""z"'),
+    ]
+    assert es._node_after("x {a {b} c} d", "x") == "{a {b} c}"
+    assert es._node_after("x {a \\} {b} c} d", "x") == "{a \\} {b} c}"
+    assert es._node_after("x {a", "x") is None and es._node_after("x", "y") is None
 
 
 CASES = [
@@ -326,6 +806,11 @@ CASES = [
         "tenant_isolation WITH CHECK was not planned with only issuer and organization_id and",
     ),
     (
+        # a membership subquery whose correlation compares the table's column with itself
+        lambda s: _p(s)["partial_context"][4].update(plan=_UNTIED_SEMI_JOIN),
+        "policy tenant_isolation USING admits every row with only issuer and subject set: Nested",
+    ),
+    (
         lambda s: s["altered_builtins"].append("current_setting(text,boolean) is no longer STABLE"),
         "built-in current_setting(text,boolean) is no longer STABLE (a migration altered it)",
     ),
@@ -399,6 +884,12 @@ NARROWING = [
         plan="Index Scan using x on end_state_probe datasets\n  Index Cond: (organization_id = "
         f"({es.PRESENT_VALUES['app.current_organization_id']})::uuid)"
     ),
+    # a hashed SubPlan the planner's tree shows testing a column of the row
+    lambda s: _p(s)["partial_context"][4].update(
+        plan=_HASHED.format(test="(hashed SubPlan 2)"), ties=["SubPlan 2"]
+    ),
+    # a membership subquery joined to the table's own rows (the table is named `datasets.`)
+    lambda s: _p(s)["partial_context"][4].update(plan=_TIED_HASH_JOIN),
     # trailing whitespace around the planner's no-rows result is still that result
     lambda s: _p(s)["absent_context"][0].update(plan="Result\n  One-Time Filter: false\n"),
     # a second sound permissive policy
@@ -504,7 +995,7 @@ def test_the_catalog_queries_find_objects_by_oid_not_by_schema_name():
     assert "WHERE" not in es.SETTINGS_SQL
     # the probe table cannot be replaced through a search path, and the no-rows result is exact
     source = inspect.getsource(es._probe_absent_context)
-    assert source.count("pg_temp.end_state_probe") == 2 and " end_state_probe" not in source
+    assert source.count("pg_temp.{_PROBE_TABLE}") == 2 and "end_state_probe" not in source
     assert es._NO_ROWS_PLAN == "Result\n  One-Time Filter: false"
     for kind in ("pg_proc", "pg_operator", "pg_cast"):
         assert f"'{kind}'::regclass" in es.POLICIES_SQL
