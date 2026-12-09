@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import copy
 import inspect
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -173,8 +175,23 @@ TIED = {
     "a join condition names the table": _TIED_HASH_JOIN,
     "a hashed SubPlan tested on the table's rows": (_HASHED.format(test="(hashed SubPlan 2)"), {2}),
     "a hashed SubPlan as an arm of an OR": (
-        _HASHED.format(test="((id IS NULL) OR (hashed SubPlan 2))"),
+        _HASHED.format(test=f"((organization_id = {_V_ORG}) OR (hashed SubPlan 2))"),
         {2},
+    ),
+    # GOV-F2: every OR branch restricts
+    "every branch of an OR names a value": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        f"((id)::text = {_V_SUB}))"
+    ),
+    "a correlated SubPlan tied by an equality with the table": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        "(SubPlan 1))\n  SubPlan 1\n    ->  Index Scan using ix on memberships m\n"
+        "          Index Cond: ((organization_id = datasets.organization_id) AND "
+        f"(subject = {_V_SUB}))"
+    ),
+    "an AND that holds an OR whose branches all restrict": (
+        "Seq Scan on end_state_probe datasets\n  Filter: ((id IS NOT NULL) AND "
+        f"((organization_id = {_V_ORG}) OR ((id)::text = {_V_SUB})))"
     ),
     "a hashed SubPlan as a term of an AND": (
         _HASHED.format(test="((id IS NOT NULL) AND (hashed SubPlan 2))"),
@@ -265,6 +282,72 @@ TIED = {
 }
 # A value named only where nothing ties it to the probed rows: it gates nothing per row.
 UNTIED = {
+    # an InitPlan, even one that is "no rows", gates the scan once: never a row filter
+    "an OR branch that is an InitPlan false whatever the row": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $0)\n"
+        "  InitPlan 1 (returns $0)\n    ->  Result\n          One-Time Filter: false"
+    ),
+    "a false InitPlan numbered past nine": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $12)\n"
+        "  InitPlan 13 (returns $12)\n    ->  Result\n          One-Time Filter: false\n"
+        "          ->  Seq Scan on memberships m3"
+    ),
+    # GOV-F2: an OR branch that only checks that a setting is present, or that the row exists
+    "an OR branch that does not restrict the row": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        "(id IS NOT NULL))"
+    ),
+    "a tied hashed SubPlan OR a branch that does not restrict": (
+        _HASHED.format(test="((hashed SubPlan 2) OR (id IS NOT NULL))"),
+        {2},
+    ),
+    "an AND whose only restricting term is an OR with an open branch": (
+        "Seq Scan on end_state_probe datasets\n  Filter: ((id IS NOT NULL) AND "
+        f"((organization_id = {_V_ORG}) OR (status IS NOT NULL)))"
+    ),
+    "a hashed SubPlan whose rows name no value": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        "(hashed SubPlan 2))\n  SubPlan 2\n    ->  Seq Scan on memberships m\n"
+        "          Filter: (role IS NOT NULL)",
+        {2},
+    ),
+    "a correlated SubPlan not tied to the table": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        "(SubPlan 1))\n  SubPlan 1\n    ->  Result\n          One-Time Filter: "
+        "(datasets.id IS NOT NULL)\n          ->  Index Scan using ix on memberships m\n"
+        f"                Index Cond: (subject = {_V_SUB})"
+    ),
+    "a tied relation whose condition has an open OR branch": _TIED_HASH_JOIN.replace(
+        f"Index Cond: (subject = {_V_SUB})", f"Filter: ((subject = {_V_SUB}) OR (role IS NOT NULL))"
+    ),
+    "OR binds looser than AND": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: (organization_id = {_V_ORG}) AND "
+        "id IS NOT NULL OR status IS NOT NULL"
+    ),
+    "a tied correlated SubPlan OR a branch that does not restrict": (
+        "Seq Scan on end_state_probe datasets\n  Filter: ((SubPlan 1) OR (id IS NOT NULL))\n"
+        "  SubPlan 1\n    ->  Index Scan using ix on memberships m\n"
+        "          Index Cond: ((organization_id = datasets.organization_id) AND "
+        f"(subject = {_V_SUB}))"
+    ),
+    "an InitPlan that reads a relation under a false gate": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $0)\n"
+        "  InitPlan 1 (returns $0)\n    ->  Seq Scan on memberships m2\n"
+        "          Filter: (SubPlan 2)\n          SubPlan 2\n            ->  Result\n"
+        "                  One-Time Filter: false"
+    ),
+    "an InitPlan label with no node of its own under it": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $0)\n"
+        "  InitPlan 1 (returns $0)\n  ->  Result\n        One-Time Filter: false"
+    ),
+    "a false InitPlan under NOT": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        "(NOT $0))\n  InitPlan 1 (returns $0)\n    ->  Result\n          One-Time Filter: false"
+    ),
+    "an InitPlan that is not false whatever the row": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $0)\n"
+        "  InitPlan 1 (returns $0)\n    ->  Seq Scan on memberships m2"
+    ),
     "the table is named only inside a string literal": (
         "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe datasets\n"
         "        Filter: (id IS NOT NULL)\n  ->  Materialize\n"
@@ -575,8 +658,9 @@ def test_the_plan_is_read_node_by_node():
         ('m."o\'" = d.id OR v."\')"', 'm."o\x03" = d.id OR v."\x03\x02"', [[]]),
         ('"a""b c".x', '"a""b\x04c".x', [[]]),
         ('"a.b,c:d(e"', '"a\x05b\x06c\x07d\x01e"', [[]]),
-        ("'x\ny' z\nw 'v'", "''\n z\nw ''", [["x\ny"], [], ["v"]]),
-        ('"x\ny" z', '"x\ny" z', [[], []]),
+        # a line break inside a literal or an identifier is never a new line
+        ("'x\ny' z\nw 'v'", "''\x08 z\nw ''", [["x\ny"], ["v"]]),
+        ('"x\ny" z', '"x\x08y" z', [[]]),
         ("'open", "''", [["open"]]),
     ],
 )
@@ -584,11 +668,48 @@ def test_literals_and_quoted_identifiers_are_read_as_tokens(text, masked, litera
     assert es._mask(text) == (masked, literals)
 
 
-def test_the_probe_table_s_name_is_new_on_every_run(monkeypatch):
-    import importlib
+def test_the_planned_policy_and_alias_cannot_fake_plan_lines():
+    """A quoted alias with line breaks in it (`memberships "m<LF>  One-Time Filter: false<LF> x"`)
+    or a literal with them could print lines the plan does not have: such a plan is reported."""
+    plan = _TIED_HASH_JOIN.replace("memberships m\n", 'memberships "m\n  Filter: (x)\n x" m\n')
+    assert es._context_filters_rows(_TIED_HASH_JOIN, "datasets") is True
+    assert es._context_filters_rows(plan, "datasets") is False
+    literal = _TIED_HASH_JOIN.replace(
+        f"(subject = {_V_SUB})", f"(subject = {_V_SUB[:-7]}\nx'::text)"
+    )
+    assert es._context_filters_rows(literal, "datasets") is False
+    # a table whose plan names current_setting only inside a quoted name has no row filter
+    state = copy.deepcopy(_clean())
+    state["plans"]["datasets"] = "Seq Scan on \"current_setting('app.x')\" datasets"
+    assert any("no row filter in its plan" in f for f in es.violations(state))
 
-    names = {importlib.reload(es)._PROBE_TABLE for _ in range(2)}
-    assert len(names) == 2 and all(re.fullmatch(r"end_state_probe_[0-9a-f]{16}", n) for n in names)
+
+def _a_fresh_import():
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, rls_end_state as es; "
+            "print(json.dumps([es._PROBE_TABLE, es.PRESENT_VALUES]))",
+        ],
+        cwd=ROOT / "tests" / "security",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(out.stdout)
+
+
+def test_the_probe_table_and_the_set_values_are_new_on_every_run(monkeypatch):
+    (name1, values1), (name2, values2) = _a_fresh_import(), _a_fresh_import()
+    assert name1 != name2 and all(
+        re.fullmatch(r"end_state_probe_[0-9a-f]{16}", n) for n in (name1, name2)
+    )
+    assert values1.keys() == values2.keys() == es.REVIEWED_SETTINGS
+    for setting in values1:
+        assert values1[setting] != values2[setting]
+        assert re.fullmatch(r"'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'::text", values1[setting])
+    assert len(set(values1.values())) == 3
     # a table a migration made under the old fixed name is just another relation
     monkeypatch.setattr(es, "_PROBE_TABLE", "end_state_probe_0123456789abcdef")
     plan = (

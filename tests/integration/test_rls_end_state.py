@@ -392,6 +392,45 @@ FAULTS = [
         f"FROM memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
         "{t}: policy {p} USING " + _EVERY_ROW,
     ),
+    # GOV-F2: every OR branch must restrict by the request context: a branch that only checks
+    # that a setting is present, or that holds for every row, opens the table to that request
+    (
+        _SWAP + f"USING (({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND {{c}} IS NOT NULL))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING ({_SUBJ} IS NOT NULL AND ({{c}}::text IN (SELECT m.organization_id::text "
+        f"FROM memberships m WHERE m.subject = {_SUBJ}) OR {{c}} IS NOT NULL))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND length({{c}}::text) >= 0))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND "
+        "(organization_id IS NOT NULL OR {c} IS NULL)))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {{c}}::text IN "
+        "(SELECT m.organization_id::text FROM memberships m "
+        f"WHERE m.subject = {_SUBJ} OR m.role IS NOT NULL)))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    # an InitPlan gates the scan once, whatever it reads: one that is "no rows" for one probe
+    # value can return rows for another, and a quoted alias with line breaks in it could print
+    # a fake "no rows" line
+    (
+        _SWAP + f"USING (({{u}}) OR EXISTS (SELECT 1 FROM memberships m WHERE "
+        f"m.subject = {_SUBJ} AND length({_SUBJ}) <> 36))",
+        "{t}: policy {p} USING ",
+    ),
+    (
+        _SWAP + "USING (({u}) OR EXISTS (SELECT 1 FROM memberships "
+        '"m\n        One-Time Filter: false\n x"))',
+        "{t}: policy {p} USING ",
+    ),
     # -- built-in objects --
     (
         "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",
