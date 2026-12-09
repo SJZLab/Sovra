@@ -6,8 +6,20 @@ organization's LiteLLM gateway.
 
 Like the FTF-0614-P3 real-gateway proof (Control-plane ruling (d)), this needs a real gateway
 and its key, which CI does not have. Without them it prints BLOCKED_EXTERNAL with the exact need
-and exits 2 -- it never exits 0 without having run, and it is not a passing CI step. It is the
-command the owed row in docs/certifications/gpu-owed.md names.
+and exits 2 -- it never exits 0 without having run, and it is not a passing CI step.
+
+The owed row FTF-0615 in docs/certifications/gpu-owed.md names this script, run with the three
+variables below, as the command that proves its clause on the real gateway. What each part of
+that row rests on:
+- "an assistant loop and the model-turn bound over real model turns through the gateway are
+  stopped": this script, cases a and b below;
+- "... and stored as model_fail with loop_detected and max_steps_exceeded": this script records
+  each run through the real recorder into the FTF-0614-P2 harness's sink and checks the stored
+  status and termination there; the same verdicts written into PostgreSQL are the S5 and F2
+  real-store proofs' (a scripted transport behind the real hook), not this script's;
+- the row's "BLOCKED, exit 3, nothing recorded" is what the worker does with no gateway route or
+  key configured; this script's own refusal to run without its variables is BLOCKED_EXTERNAL,
+  exit 2.
 
 With them, the route is resolved once under the FTF-H006 policy (https only, no private range,
 the first validated address pinned) and every model turn goes through `run_development_suite`'s
@@ -15,8 +27,8 @@ real hook and the production transport (`chat_transport`) to that gateway, under
 network guard. The runner's own sink and object store are the FTF-0614-P2 harness's (the stored
 path of the same verdicts is the S5 and F2 PostgreSQL proofs'):
 
-  a. ASSISTANT LOOP: case c-01 asks the same deterministic question until a turn is refused (at
-     most eight). The turn refused is the one whose answer is the third identical one (judged
+  a. ASSISTANT LOOP: case c-01 asks the same deterministic question, at temperature 0 with a
+     fixed seed, until a turn is refused (at most eight). The turn refused is the one whose answer is the third identical one (judged
      from the content-free identities of the answered turns, whatever the model said): the case
      ends `loop_detected`, model_fail, and its stored termination counts the model turns it was
      charged; the run records, and nothing failed at the gateway.
