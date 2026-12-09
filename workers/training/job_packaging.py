@@ -8,7 +8,9 @@ base again, and builds, stores and registers the candidate adapter version throu
 (`adapter_package_registration.package_and_register`) as the training worker's own identity
 (`ActorInfo("worker", WORKER_ACTOR_ID, ...)`; the submitter stays on the submission's own trail).
 Every refusal is recorded as one `adapter_package.failed` audit event and raised as
-`training_job.PackagingRefused` with the step's own code.
+`training_job.PackagingRefused` with the step's own code. A database that fails under it is
+`registry_unavailable` (its audit event written when the database takes it), never an untyped
+crash; objects already stored stay, and the next run registers the same package.
 
 `packager_from_environment` is the worker's configuration: the database (`SOVRA_DATABASE_URL`,
 app role), the object store (`SOVRA_STORAGE_S3_*`, bucket `SOVRA_TRAINING_OBJECT_STORE_BUCKET`)
@@ -27,6 +29,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from packages.security.boundary_database import create_platform_engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.artifacts.artifact_crud import ActorInfo
@@ -55,6 +58,8 @@ __all__ = [
 ]
 
 SSE_C_KEY_ENV: Final = "SOVRA_ADAPTER_PACKAGE_SSE_C_KEY"
+SSE_C_KEY_BYTES: Final = 32
+REGISTRY_UNAVAILABLE: Final = "registry_unavailable"
 DATABASE_URL_ENV: Final = "SOVRA_DATABASE_URL"
 
 
@@ -70,20 +75,32 @@ class StoragePackager:
     def _actor(self) -> ActorInfo:
         return ActorInfo(actor_type="worker", actor_id=WORKER_ACTOR_ID, request_id=self.request_id)
 
+    def _record(self, job: CompiledJob, request: JobRequest, code: str, reason: str) -> None:
+        record_package_failure(
+            self.session_factory,
+            organization_id=request.organization_id,
+            project_id=uuid.UUID(request.project_id),
+            training_config_sha256=job.inputs.training_config_sha256,
+            actor=self._actor(),
+            code=code,
+            reason=reason,
+        )
+
+    def _registry_unavailable(self, job: CompiledJob, request: JobRequest) -> PackagingRefused:
+        try:
+            self._record(job, request, REGISTRY_UNAVAILABLE, "database_error")
+        except SQLAlchemyError:
+            pass  # the database that failed cannot take the audit event either
+        return PackagingRefused(REGISTRY_UNAVAILABLE, "database_error")
+
     def _base(self, job: CompiledJob, request: JobRequest) -> BaseRefs:
-        training_config_sha256 = job.inputs.training_config_sha256
         try:
             return base_refs_from_facts(job.base_facts)
         except PackagingError as refused:
-            record_package_failure(
-                self.session_factory,
-                organization_id=request.organization_id,
-                project_id=uuid.UUID(request.project_id),
-                training_config_sha256=training_config_sha256,
-                actor=self._actor(),
-                code=refused.code,
-                reason=refused.reason,
-            )
+            try:
+                self._record(job, request, refused.code, refused.reason)
+            except SQLAlchemyError:
+                raise self._registry_unavailable(job, request) from None
             raise PackagingRefused(refused.code, refused.reason) from None
 
     def check(self, job: CompiledJob, request: JobRequest) -> None:
@@ -105,6 +122,8 @@ class StoragePackager:
             )
         except AdapterRegistrationError as refused:  # recorded by package_and_register
             raise PackagingRefused(refused.code, refused.reason) from None
+        except SQLAlchemyError:
+            raise self._registry_unavailable(job, request) from None
         return {
             "model_version_id": str(registered.model_version_id),
             "trainable_artifact_id": str(registered.trainable_artifact_id),
@@ -130,6 +149,8 @@ def _storage(environ: Mapping[str, str]) -> PackageStorage | str:
         key = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError):
         return "package_key_invalid"
+    if len(key) != SSE_C_KEY_BYTES:
+        return "package_key_invalid"
     try:
         return PackageStorage(
             endpoint=S3Endpoint(
@@ -144,8 +165,8 @@ def _storage(environ: Mapping[str, str]) -> PackageStorage | str:
             bucket=values["bucket"],
             sse_c_key=key,
         )
-    except ValueError as invalid:  # a key that is not 32 bytes, a bucket name that is not one
-        return "package_key_invalid" if "key" in str(invalid) else "object_store_settings_invalid"
+    except ValueError:  # a bucket name that is not one (the key length is checked above)
+        return "object_store_settings_invalid"
 
 
 def packager_from_environment(

@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
@@ -752,6 +753,7 @@ def _refusal_cases(world: World, base_id: uuid.UUID) -> None:
         and (result.get("status"), result.get("code")) == ("FAILED", "lease_lost")
         and world.rows() == rows,
     )
+    _outage_cases(world, base_id)
     job = _job(base_id)
     for reason in ("package_key_missing", "database_not_configured"):
         store = live.Store()
@@ -763,6 +765,52 @@ def _refusal_cases(world: World, base_id: uuid.UUID) -> None:
             == ("BLOCKED", "adapter_package_storage_unconfigured", reason)
             and store.beats == []
             and _launches(job) == 0,
+        )
+
+
+class _FailingFactory:
+    """A session factory whose first `failures` sessions raise as an unreachable database does
+    (`OperationalError`); then the real one (or always, with `failures=None`)."""
+
+    def __init__(self, real: Any, failures: int | None) -> None:
+        self.real, self.failures = real, failures
+
+    def __call__(self) -> Any:
+        if self.failures is None or self.failures > 0:
+            if self.failures is not None:
+                self.failures -= 1
+            raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+        return self.real()
+
+
+def _outage_cases(world: World, base_id: uuid.UUID) -> None:
+    """The registry's database failing under the package: typed, never a crash."""
+    for label, failures, facts, audited in (
+        ("down for the whole package", None, True, False),
+        ("down for the registration, back for the audit", 1, True, True),
+        ("down while refusing missing base facts", None, False, False),
+    ):
+        job = _job(base_id, facts=facts)
+        packager = jp.StoragePackager(
+            p2.storage(), _FailingFactory(world.db.factory, failures), "req-0715-p3", world.s3
+        )
+        rows, failed = world.rows(), len(world.audits(apr.AUDIT_FAILED))
+        code, result = _run(job, packager)
+        check(
+            f"W14 the registry database {label}: FAILED artifact_validation_failed/"
+            f"registry_unavailable, exit 3 ({code} {result})",
+            code == cli.EXIT_BLOCKED
+            and (result.get("status"), result.get("code"), result.get("reason"))
+            == ("FAILED", "artifact_validation_failed", "registry_unavailable")
+            and world.rows() == rows,
+        )
+        events = world.audits(apr.AUDIT_FAILED)
+        check(
+            f"W14 ...{label}: the failure audited only where the database took it",
+            len(events) == failed + (1 if audited else 0)
+            and (
+                not audited or events[-1].details_json.get("failure_code") == "registry_unavailable"
+            ),
         )
 
 
