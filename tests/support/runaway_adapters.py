@@ -129,29 +129,26 @@ class RetriesFailingTool(_Recording):
 
 class OverrunsItsDeadline(_Recording):
     """c-01 sleeps past its case deadline before its reference call. The adapter's next attest
-    (the bridge asks after the last case) waits for that worker to end, so the run is judged
+    (the bridge asks after the last case) joins that case's worker thread, so the run is judged
     with no case still running."""
 
     seconds = 2.0
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._ended = threading.Event()
-        self._ended.set()
+        self._worker: threading.Thread | None = None
 
     def invoke(self, request: Any) -> Any:
         if request.case_id != RUNAWAY:
             return super().invoke(request)
-        self._ended.clear()
-        try:
-            time.sleep(self.seconds)
-            return super().invoke(request)
-        finally:
-            self._ended.set()
+        self._worker = threading.current_thread()
+        time.sleep(self.seconds)
+        return super().invoke(request)
 
     def attest(self) -> Any:
-        self._ended.wait(self.seconds * 5)
-        time.sleep(0.05)  # the worker thread itself has to return after the event is set
+        worker = self._worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(self.seconds * 10)
         return super().attest()
 
 
@@ -190,6 +187,20 @@ class AsksForTurns(_ModelRecording):
             return super().invoke(request)
         for _ in range(4):
             self.refusals.append(self._ask(request.case_id))
+        return IsolatedToolBackendAdapter.invoke(self, request)
+
+
+class AsksUntilRefused(_ModelRecording):
+    """c-01 asks for model turns until one is refused (at most six), then makes the reference
+    call: the turns it was charged show exactly where the refusal came."""
+
+    def invoke(self, request: Any) -> Any:
+        if request.case_id != RUNAWAY:
+            return super().invoke(request)
+        for _ in range(6):
+            self.refusals.append(self._ask(request.case_id))
+            if self.refusals[-1] is not None:
+                break
         return IsolatedToolBackendAdapter.invoke(self, request)
 
 

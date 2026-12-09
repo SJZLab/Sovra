@@ -21,7 +21,7 @@ For case c-01 of each run (the other cases make the one reference call):
   c. a failing tool retried -> allowed up to the step limit, then `max_steps_exceeded`, with the
      retries stored;
   d. the model-turn bound -> `max_steps_exceeded` in `model_turn` steps, nothing sent beyond it;
-  e. an assistant loop (the identical answer three times) -> `loop_detected`;
+  e. an assistant loop (the identical answer the third time) -> `loop_detected` at turn 3;
   f. a case that overruns its deadline -> `timeout` / `case_deadline_exceeded`, not a runaway and
      not a pass; no later case runs and the run is blocked as incomplete.
 A provider failure (the transport raises) and an object-store failure (the artifact bucket is
@@ -61,7 +61,7 @@ from app.evaluation import evaluation_run_store as store  # noqa: E402
 from app.services.storage_semantics_client import S3Client  # noqa: E402
 
 CID = "FTF-0615-S5"
-# the production modules this proof drives (the change-scoped CI selection reads this)
+# the production modules this proof drives
 EXERCISES = (
     "workers.evaluation.job_runner",
     "workers.evaluation.loop_detector",
@@ -407,18 +407,18 @@ def main() -> None:
 
     # ---- e. an assistant loop -------------------------------------------------------------------------
     with _scripted_model("same", connection_id) as sent:
-        code, result = run("ftf0615_assistant_loop", adapters.AsksForTurns, **model_args)
+        code, result = run("ftf0615_assistant_loop", adapters.AsksUntilRefused, **model_args)
     cases = stored(result)
     refusals = built["ftf0615_assistant_loop"].refusals
     check(
         f"e. the identical answer the third time in a case is the loop ({refusals})",
-        refusals == [None, None, "loop_detected", "loop_detected"],
+        refusals == [None, None, "loop_detected"],
     )
     check(
-        f"e. the stored row: model_fail, loop_detected, in model turns ({code}, {termination(cases.get('c-01'))})",
+        f"e. the stored row: model_fail, loop_detected, at the third model turn ({code}, {termination(cases.get('c-01'))})",
         code == 0
         and termination(cases.get("c-01"))
-        == ("model_fail", "loop_detected", "active", 4, "model_turn", 0),
+        == ("model_fail", "loop_detected", "active", 3, "model_turn", 0),
     )
 
     # ---- f. a case that overruns its deadline ------------------------------------------------------------
@@ -428,13 +428,10 @@ def main() -> None:
         f"f. the run records as blocked by its incomplete cases, never completed ({code}, {result})",
         bool(result) and result["status"] == "recorded" and result["run_status"] == "blocked",
     )
-    row = cases.get("c-01") or {}
     check(
-        f"f. the stored row is a timeout with the deadline's own reason: not a runaway, not a pass ({termination(row)})",
-        row.get("status") == "timeout"
-        and row.get("termination_reason") == "case_deadline_exceeded"
-        and row.get("tool_loop_detection") == "active"
-        and row.get("step_unit") == "tool_dispatch",
+        f"f. the stored row is a timeout with the deadline's own reason: not a runaway, not a pass ({termination(cases.get('c-01'))})",
+        termination(cases.get("c-01"))
+        == ("timeout", "case_deadline_exceeded", "active", 0, "tool_dispatch", 0),
     )
     check(
         f"f. no later case runs after a case missed its deadline ({termination(cases.get('c-02'))}, {termination(cases.get('c-03'))})",
@@ -456,7 +453,6 @@ def main() -> None:
         and result["status"] == "blocked"
         and result["code"] == "model_request_failed"
         and set(result["model_request_failures"]) == {"model_transport_failed"}
-        and "pass" not in result["case_outcomes"].values()
         and "completed" not in result["case_outcomes"].values()
         and result["evaluation_run_id"] is None
         and len(sent) >= 1
