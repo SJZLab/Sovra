@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -666,6 +667,210 @@ def test_reference_code_is_under_the_mutation_and_product_truth_gates():
     assert mg.under_source_roots("evals/reference/candidate_discovery_from_org_litellm.py")
     assert not mg.is_test_path("evals/reference/candidate_discovery_from_org_litellm.py")
     assert mg.is_test_path("tests/reference/test_ftf_1706.py")
+
+
+def _mutation_job() -> dict:
+    import yaml
+
+    return yaml.safe_load(CI.read_text())["jobs"]["mutation-gate"]
+
+
+_SKIP = "steps.select.outputs.skip == 'false'"
+_WEB = _SKIP + " && steps.web.outputs.needs == 'true'"
+_GUARD = "Relay PRs may not edit the mutation allowlist (Control-plane file)"
+_SELECT = "Select the PR's task tests"
+_GATE = "Mutation gate (every surviving mutant fails the job)"
+# step name (or `uses` for the two unnamed ones) -> its exact condition, in order
+_MUTATION_STEPS = [
+    ("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", None),
+    ("actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065", None),
+    (_GUARD, "startsWith(github.event.pull_request.title, '[relay]')"),
+    (_SELECT, None),
+    ("Install uv", _SKIP),
+    ("Install Python dependencies", _SKIP),
+    ("Install the optional axolotl extra when a selected test declares it (FTF-R003)", _SKIP),
+    ("Decide whether a selected test needs the web toolchain", _SKIP),
+    ("Set up pnpm (a selected test calls it)", _WEB),
+    ("Set up Node (a selected test calls pnpm)", _WEB),
+    ("Install JS/TS dev dependencies (a selected test calls pnpm)", _WEB),
+    (_GATE, _SKIP),
+    ("Scan mutation report for secrets", "always() && " + _SKIP),
+    ("Upload mutation report", "always() && " + _SKIP),
+]
+_GATE_COMMAND = (
+    'git show "origin/${BASE_REF}:docs/certifications/mutation-allowlist.yaml"'
+    ' > "$RUNNER_TEMP/mutation-allowlist.yaml"\n'
+    "uv run --no-sync python3 scripts/mutation_gate.py"
+    ' --base "origin/${BASE_REF}" "${args[@]}" \\\n'
+    '  --allowlist "$RUNNER_TEMP/mutation-allowlist.yaml" \\\n'
+    "  --timeout 300 --max-mutants 200 --json reports/mutation-gate.json\n"
+)
+
+
+def test_mutation_gate_runs_on_every_pull_request_not_by_title():
+    """2026-12-09: the job was keyed on the `[relay]` title, so a pull request that changed
+    product code under another title got no mutation run. Judged on the parsed workflow, and the
+    whole envelope is pinned: the job's keys, every step in order with its exact condition, the
+    select step's inputs and the gate command, so a wrapped or folded condition, an inserted
+    step, another shell, `|| true` or a weaker flag cannot pass unnoticed."""
+    job = _mutation_job()
+    assert set(job) == {"if", "runs-on", "continue-on-error", "timeout-minutes", "steps"}, set(job)
+    assert job["if"] == "github.event_name == 'pull_request'", job["if"]
+    assert job["continue-on-error"] is False
+    steps = job["steps"]
+    assert [(s.get("name", s.get("uses")), s.get("if")) for s in steps] == _MUTATION_STEPS
+    assert all("continue-on-error" not in s and "shell" not in s for s in steps)
+    by_name = {s.get("name", s.get("uses")): s for s in steps}
+    select = by_name[_SELECT]
+    assert select["env"] == {
+        "PR_TITLE": "${{ github.event.pull_request.title }}",
+        "HEAD_REF": "${{ github.head_ref }}",
+        "BASE_REF": "${{ github.base_ref || 'main' }}",
+    }
+    # the title is read twice (the task-id lookup, the relay rule) and the branch once
+    assert select["run"].count("PR_TITLE") == 2 and select["run"].count("HEAD_REF") == 1
+    gate = by_name[_GATE]
+    assert gate["env"]["BASE_REF"] == "${{ github.base_ref || 'main' }}"
+    # the allowlist comes from the base branch; the command ends the step, with nothing after it
+    assert gate["run"].endswith(_GATE_COMMAND), gate["run"][-400:]
+    assert "|| true" not in gate["run"] and "--dry-run" not in gate["run"]
+    assert by_name["Set up pnpm (a selected test calls it)"]["with"] == {"version": "9.0.0"}
+    # Everything above names what matters; this pins the rest. ANY change to the job (a line
+    # inside a step, an action's inputs, the select script) changes the fingerprint, so it cannot
+    # land without this line changing in the same, owner-reviewed governance pull request.
+    fingerprint = hashlib.sha256(
+        json.dumps(job, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    assert fingerprint == "4254ac69854b47e72d66ec006c78cfe23e424dc125ad70cffbc60dff413325c1", (
+        "the mutation-gate job changed; review the change, then update this fingerprint: "
+        + fingerprint
+    )
+    assert by_name["Install JS/TS dev dependencies (a selected test calls pnpm)"]["run"] == (
+        "pnpm install --frozen-lockfile"
+    )
+
+
+def _run_mutation_select(
+    tmp_path: Path, title: str, files: dict[str, str], base: dict[str, str] | None = None
+) -> tuple[int, str, str]:
+    """Run the job's own select script on a throwaway repository: (exit code, output, skip).
+    `base` files are on main already; `files` are what the pull request adds or changes."""
+    import shutil
+
+    step = next(s for s in _mutation_job()["steps"] if s.get("name") == _SELECT)
+    body = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    repo = tmp_path / "repo"
+    shutil.copytree(
+        ROOT / "scripts", repo / "scripts", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    (repo / "tests" / "tasks").mkdir(parents=True)
+    (repo / "tests" / "reference").mkdir(parents=True)
+
+    def write(tree: dict[str, str]) -> None:
+        for rel, text in tree.items():
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q", "-b", "main")
+    write({"README.md": "base\n", **(base or {})})
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("checkout", "-q", "-b", "work")
+    write(files)
+    git("add", "-A")
+    git("commit", "-q", "-m", "change")
+    out = tmp_path / "out.txt"
+    out.write_text("")
+    env = {
+        "PATH": __import__("os").environ["PATH"],
+        "PR_TITLE": title,
+        "HEAD_REF": "work",
+        "BASE_REF": "main",
+        "GITHUB_OUTPUT": str(out),
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    run = subprocess.run(
+        [sys.executable, "-c", body], cwd=repo, env=env, capture_output=True, text=True
+    )
+    skip = dict(ln.split("=", 1) for ln in out.read_text().splitlines() if "=" in ln).get(
+        "skip", ""
+    )
+    return run.returncode, run.stdout + run.stderr, skip
+
+
+_PRODUCT = (
+    "apps/api/app/x.py",
+    "workers/training/y.py",
+    "packages/shared/z.py",
+    "evals/reference/w.py",
+    "infra/internal/factory/v.py",
+)
+
+
+def test_mutation_select_judges_production_code_whatever_the_title(tmp_path):
+    code_ = "def f():\n    return 1\n"
+    for n, path in enumerate(_PRODUCT):
+        for m, title in enumerate(("ci: something", "[GOVERNANCE] something", "")):
+            code, out, _ = _run_mutation_select(tmp_path / f"a{n}{m}", title, {path: code_})
+            assert code == 1 and "production Python changed" in out and path in out, (path, out)
+    # a file that already exists and is modified is judged like a new one
+    code, out, _ = _run_mutation_select(
+        tmp_path / "modified",
+        "loop: off the loop",
+        {"apps/api/app/x.py": "def f():\n    return 2\n"},
+        base={"apps/api/app/x.py": code_},
+    )
+    assert code == 1 and "apps/api/app/x.py" in out, out
+    proof = {"apps/api/app/x.py": code_, "tests/tasks/test_ftf_x.py": "print('ok')\n"}
+    code, out, skip = _run_mutation_select(tmp_path / "judged", "loop: off the loop", proof)
+    assert code == 0 and skip == "false" and "tests/tasks/test_ftf_x.py" in out, out
+
+
+def test_mutation_select_exempts_only_a_gate_script_with_its_own_unit_test(tmp_path):
+    script = {"scripts/some_gate.py": "def g():\n    return 2\n"}
+    unit = {"tests/unit/test_some_gate.py": "def test_g():\n    assert True\n"}
+    title = "[GOVERNANCE] a gate script"
+    code, out, skip = _run_mutation_select(tmp_path / "gov", title, script, base=unit)
+    assert code == 0 and skip == "true", out
+    assert "only gate scripts changed" in out and "scripts/some_gate.py" in out
+    # no unit test file of its own: judged
+    code, out, _ = _run_mutation_select(tmp_path / "bare", title, script)
+    assert code == 1 and "scripts/some_gate.py" in out, out
+    # a unit test file the same pull request adds does not count: it must be on the base branch
+    code, out, _ = _run_mutation_select(tmp_path / "added", title, {**script, **unit})
+    assert code == 1 and "scripts/some_gate.py" in out, out
+    # a relay title is judged as before
+    code, out, _ = _run_mutation_select(
+        tmp_path / "relay", "[relay] FTF-X: a gate script", script, base=unit
+    )
+    assert code == 1 and "production Python changed" in out, out
+    # a gate script together with production code: judged
+    mixed = {**script, "workers/training/y.py": "def h():\n    return 3\n"}
+    code, out, _ = _run_mutation_select(tmp_path / "mixed", title, mixed, base=unit)
+    assert code == 1 and "workers/training/y.py" in out, out
+
+
+def test_mutation_select_skips_before_any_install_when_nothing_can_be_mutated(tmp_path):
+    code, out, skip = _run_mutation_select(tmp_path / "docs", "record: x", {"docs/a.md": "x\n"})
+    assert code == 0 and skip == "true" and "nothing to mutate" in out, out
+    # a record that names a task id, or changes a task test, with no production change
+    named = {"tests/tasks/test_ftf_0001.py": "print('ok')\n"}
+    code, out, skip = _run_mutation_select(
+        tmp_path / "id", "record: FTF-0001 certified", {"docs/a.md": "x\n"}, base=named
+    )
+    assert code == 0 and skip == "true" and "nothing to mutate" in out, out
+    code, out, skip = _run_mutation_select(tmp_path / "test", "record: x", named)
+    assert code == 0 and skip == "true" and "nothing to mutate" in out, out
 
 
 def test_mutation_gate_selects_reference_tests():
