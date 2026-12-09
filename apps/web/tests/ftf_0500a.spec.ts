@@ -27,6 +27,22 @@ import {
 } from "../components/dataset-factory/dataset_source_selector_purpose_authorization_ui";
 import { vocabLabel } from "../components/dataset-factory/dataset_source_selector_purpose_authorization_ui";
 
+// FTF-H012-P5: an S3 source is configured in the form; this fills its settings and credentials.
+function fillS3Settings(secret = "super-secret-token"): void {
+  for (const [key, value] of [
+    ["s3_endpoint", "https://s3.example.com"],
+    ["s3_region", "eu-west-1"],
+    ["s3_bucket", "tickets-bucket"],
+    ["s3_prefix", "exports/"],
+    ["s3_access_key_id", "AKIAEXAMPLE"],
+    ["s3_secret_access_key", secret],
+  ]) {
+    fireEvent.change(screen.getByTestId(`dataset-source-setting-${key}`), {
+      target: { value },
+    });
+  }
+}
+
 const API_BASE = "http://localhost:8000";
 const ORG_ID = "11111111-1111-1111-1111-111111111111";
 const PROJECT_ID = "22222222-2222-2222-2222-222222222222";
@@ -281,9 +297,7 @@ test("Review shows a real preview of exactly what will be submitted, never the r
   fireEvent.change(screen.getByTestId("dataset-source-display-name-input"), {
     target: { value: "Support tickets export" },
   });
-  fireEvent.change(screen.getByTestId("dataset-source-credential-input"), {
-    target: { value: "super-secret-token" },
-  });
+  fillS3Settings();
   fireEvent.click(screen.getByTestId("dataset-source-purpose-training"));
   fireEvent.change(screen.getByTestId("dataset-source-security-classification-select"), {
     target: { value: "confidential" },
@@ -363,6 +377,7 @@ test("Confirm and create POSTs the real payload, selects the new connection, and
   fireEvent.change(screen.getByTestId("dataset-source-display-name-input"), {
     target: { value: "Support tickets export" },
   });
+  fillS3Settings();
   fireEvent.click(screen.getByTestId("dataset-source-purpose-training"));
   fireEvent.change(screen.getByTestId("dataset-source-security-classification-select"), {
     target: { value: "confidential" },
@@ -378,13 +393,23 @@ test("Confirm and create POSTs the real payload, selects the new connection, and
     );
     expect(writeCall).toBeTruthy();
     const body = JSON.parse(writeCall![1]!.body as string);
+    // FTF-H012-P5: the S3 source's settings and its key pair, in the API's own shapes.
     expect(body).toEqual({
       source_type: "s3",
       display_name: "Support tickets export",
       allowed_purposes: ["training"],
       security_classification: "confidential",
+      connection_config: {
+        endpoint: "https://s3.example.com",
+        region: "eu-west-1",
+        bucket: "tickets-bucket",
+        prefix: "exports/",
+      },
+      credential: JSON.stringify({
+        access_key_id: "AKIAEXAMPLE",
+        secret_access_key: "super-secret-token",
+      }),
     });
-    expect(Object.prototype.hasOwnProperty.call(body, "credential")).toBe(false);
   });
 
   // Form resets and the newly created connection is selected for the
@@ -1023,9 +1048,8 @@ test("FTF-UX02 r2 pre-review r2 finding 2: the preview notice and credential-pro
   fireEvent.change(screen.getByTestId("dataset-source-display-name-input"), {
     target: { value: "x" },
   });
-  fireEvent.change(screen.getByTestId("dataset-source-credential-input"), {
-    target: { value: "secret" },
-  });
+  fireEvent.change(screen.getByTestId("dataset-source-type-select"), { target: { value: "s3" } });
+  fillS3Settings("secret");
   fireEvent.click(screen.getByTestId("dataset-source-purpose-training"));
   fireEvent.change(screen.getByTestId("dataset-source-security-classification-select"), {
     target: { value: "confidential" },
@@ -1523,7 +1547,7 @@ test("FTF-UX02 r2 pre-review r2 finding 5 (LABELS-ABOVE-FIELDS-PURPOSE-TO-CHECK,
   });
 });
 
-test("FTF-UX02 r2 pre-review r1 finding 5 (LABELS-ABOVE-FIELDS misclaimed): the Credential label is not duplicated as '(optional) (optional)'", async () => {
+test("FTF-UX02 r2 pre-review r1 finding 5 (LABELS-ABOVE-FIELDS misclaimed): a credential label is not duplicated as '(required) (required)'", async () => {
   vi.stubGlobal("fetch", mockFetch({ list: () => ({ ok: true, json: async () => [] }) }));
   render(
     createElement(DatasetSourceSelectorPurposeAuthorizationUi, {
@@ -1533,8 +1557,10 @@ test("FTF-UX02 r2 pre-review r1 finding 5 (LABELS-ABOVE-FIELDS misclaimed): the 
     }),
   );
   await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
-  const label = document.querySelector('label[for="dataset-source-credential"]');
-  expect(label?.textContent?.replace(/\s+/g, " ").trim()).toBe("Credential (optional)");
+  // FTF-H012-P5: the single free-text credential became each connector's own credential fields.
+  fireEvent.change(screen.getByTestId("dataset-source-type-select"), { target: { value: "s3" } });
+  const label = document.querySelector('label[for="dataset-source-setting-s3_secret_access_key"]');
+  expect(label?.textContent?.replace(/\s+/g, " ").trim()).toBe("Secret access key (required)");
 });
 
 // FTF-0500A-F1 / FTF-UX07: the bare codes are worded in English too, and an access refusal names
