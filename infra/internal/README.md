@@ -69,6 +69,15 @@ The placement runs with the private boundary enforced. `boundary.json` is the co
 - The two one-shot setup jobs: `factory-migrate` (psycopg) and `factory-buckets` (boto3). Their clients are not routed.
 - The reused engines: MLflow, Argilla, Temporal, OpenBao and the stores. The application boundary does not apply inside them.
 
+### Name resolution (FTF-H027-P3c-3a)
+
+No Factory process resolves a public name. Every service built from the Factory's own images (`factory-api`, `factory-web`, `factory-migrate`, `factory-buckets`, `training-worker`, `evaluation-worker`, `orphan-sweeper`) sets `dns: ["127.0.0.1"]`. Docker's embedded resolver still answers the placement's own service names; every other name is forwarded to the container's own loopback, where nothing listens, so a public name gets no answer and no query leaves the container. No resolver service is added.
+
+- **Provided hosts.** The identity provider and the LiteLLM gateway must resolve without DNS: name them by address, or add a hosts entry for them.
+- **Do not remove the option from a Factory service.** `factory-api` and `factory-web` join `edge`, the one network that is not internal; without the option the engine forwards their lookups to the host's resolvers.
+- **The reused engines** set no resolver option. Each joins internal networks only.
+- **Proof.** `tests/tasks/test_ftf_h027p3c3a.py` checks the compose file; PB10 in `tests/integration/test_internal_placement.py` asks the resolver from inside each Factory service.
+
 ### The browser origin (`browser`)
 
 The `browser` surface lists the origins a browser may call the API from: exactly what `SOVRA_PUBLIC_WEB_ORIGIN` sets (the API reads it as `SOVRA_OIDC_ALLOWED_ORIGIN`, the one origin it grants CORS to and accepts at login). It is ingress, not a destination: nothing is ever dialled on it. The committed file declares the compose file's own default front door, `http://127.0.0.1:3000` (the web UI's published port on the default `SOVRA_FRONT_DOOR_ADDRESS`), so set `SOVRA_PUBLIC_WEB_ORIGIN=http://127.0.0.1:3000` for the stack as shipped.

@@ -265,6 +265,12 @@ services:
   # One image (infra/internal/factory) runs the migration job, the API and the workers; the web UI
   # has its own (infra/internal/web). The API and the web UI are the front door: the only services
   # that publish a port, each only its own, on the operator-chosen host address (default loopback).
+  # FTF-H027-P3c-3a: no Factory process resolves a public name. Docker's embedded resolver answers
+  # the placement's own service names itself and forwards every other name to the container's
+  # configured DNS server; `dns: ["127.0.0.1"]` makes that server the container's own loopback,
+  # where nothing listens, so a public name gets no answer and no query leaves the container. A
+  # provided host (identity provider, LiteLLM) must therefore resolve without DNS: it is named by
+  # address, or by a hosts entry the operator adds.
   factory-migrate:
     build: &factory-build {context: ../.., dockerfile: infra/internal/factory/Dockerfile}
     environment:
@@ -273,6 +279,7 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
     networks: [data]
+    dns: ["127.0.0.1"]
     restart: "no"
 
   factory-buckets:
@@ -283,6 +290,7 @@ services:
     depends_on:
       seaweedfs-factory: {condition: service_healthy}
     networks: [data]
+    dns: ["127.0.0.1"]
     restart: "no"
 
   factory-api:
@@ -317,6 +325,7 @@ services:
       factory-buckets: {condition: service_completed_successfully}
     ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8080:8080"]
     networks: [edge, data, control]
+    dns: ["127.0.0.1"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/openapi.json', timeout=3)"]
       interval: 5s
@@ -337,6 +346,7 @@ services:
         NEXT_PUBLIC_UPLOAD_ORIGIN: ${SOVRA_PUBLIC_UPLOAD_ORIGIN:-}
     ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000"]
     networks: [edge]
+    dns: ["127.0.0.1"]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
       interval: 5s
@@ -364,6 +374,7 @@ services:
       - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
     secrets: [sovra_db_sovra_app, sovra_s3_factory_access_key, sovra_s3_factory_secret_key]
     networks: [data, control]
+    dns: ["127.0.0.1"]
     restart: "no"
 
   # FTF-0809-P3: the orphan sweeper, an independent periodic process (Section 70.3, every 60 s):
@@ -390,6 +401,7 @@ services:
     depends_on:
       factory-migrate: {condition: service_completed_successfully}
     networks: [data]
+    dns: ["127.0.0.1"]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "/srv/sovra/infra/internal/factory/sweeper_health.py"]
@@ -418,6 +430,7 @@ services:
       - sovra_s3_factory_secret_key
       - sovra_evaluation_sse_c_key
     networks: [data, control]
+    dns: ["127.0.0.1"]
     restart: "no"
 
   # vLLM serves verified artifacts on an NVIDIA GPU (profile `gpu`; not started on a CPU host). Its
