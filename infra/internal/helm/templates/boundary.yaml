@@ -17,6 +17,10 @@ is given must name exactly those endpoints or the chart refuses to render. Nothi
 {{- $idp := .Values.provided.identityProvider }}
 {{- $gw := .Values.provided.modelGateway }}
 {{- $oidc := .Values.settings.oidc }}
+{{- /* FTF-R008-P2c-U: the upload store browsers and the API reach under one name, on `data`. */}}
+{{- $up := .Values.provided.objectStore.upload }}
+{{- $upnet := include "sovra.network" (dict "cidr" $up.network "what" "provided.objectStore.upload.network") }}
+{{- include "sovra.declaredUrl" (dict "url" (printf "https://%s:%v" $up.host $up.port) "endpoint" (dict "scheme" "https" "host" $up.host "port" $up.port) "what" "the upload endpoint" "on" "provided.objectStore.upload") }}
 {{- include "sovra.declaredUrl" (dict "url" $oidc.tokenEndpoint "endpoint" $idp "what" "settings.oidc.tokenEndpoint" "on" "provided.identityProvider") }}
 {{- include "sovra.declaredUrl" (dict "url" $oidc.jwksUri "endpoint" $idp "what" "settings.oidc.jwksUri" "on" "provided.identityProvider") }}
 {{- include "sovra.declaredUrl" (dict "url" .Values.settings.litellm.gatewayUrl "endpoint" $gw "what" "settings.litellm.gatewayUrl" "on" "provided.modelGateway") }}
@@ -50,6 +54,7 @@ data:
       data:
         - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}
         - {name: postgres, scheme: tcp, host: {{ $pg.host }}, port: {{ $pg.port }}, network: {{ $net }}}
+        - {name: upload-store, scheme: https, host: {{ $up.host }}, port: {{ $up.port }}, network: {{ $upnet }}}
       embedding: []
       training:
         - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}

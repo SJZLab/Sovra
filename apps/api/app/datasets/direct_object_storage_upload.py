@@ -49,7 +49,14 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 from xml.parsers import expat
 
+from packages.security.privacy_boundary import (
+    PrivateBoundary,
+    classify_destination,
+    runtime_private_boundary,
+)
+
 from app.services.storage_semantics_client import (
+    _FROM_ENVIRONMENT,
     PRESIGN_MAX_EXPIRES_SECONDS,
     S3Client,
     S3Credentials,
@@ -70,6 +77,8 @@ __all__ = [
     "encodings_for",
     "PartGrant",
     "PartPlan",
+    "UPLOAD_SURFACE",
+    "UploadEndpointNotPermittedError",
     "UploadExpired",
     "UploadIncomplete",
     "UploadRejection",
@@ -84,6 +93,7 @@ __all__ = [
     "normalize_content_type",
     "plan_parts",
     "presign_part_urls",
+    "require_upload_endpoint_in_boundary",
     "sniff_content",
     "inspect_xlsx",
     "start_multipart",
@@ -177,6 +187,59 @@ class UploadStorageUnavailableError(RuntimeError):
     unexpected way. Content-free: only an operation name and a status/code."""
 
 
+# FTF-R008-P2c-U: the boundary surface the upload store is declared on. The API's own calls to it
+# already go through the boundary on `data` (S3Client's default surface); a presigned URL is the
+# browser's call to the same store, so it is governed by the same declaration.
+UPLOAD_SURFACE = "data"
+
+
+class UploadEndpointNotPermittedError(UploadStorageUnavailableError):
+    """The configured upload endpoint (`SOVRA_UPLOAD_S3_ENDPOINT`) is not a declared `data`
+    endpoint of the enforced private boundary (exact scheme, host and port). Raised at API start,
+    so the API refuses to start rather than hand browsers URLs to an undeclared host, and again by
+    `presign_part_urls` before any URL is signed. Content-free: it names no host. A subclass of
+    `UploadStorageUnavailableError`, so a route that meets it answers 503 and never a success
+    (Law 17)."""
+
+    code = "upload_endpoint_not_permitted_by_private_boundary"
+
+    def __init__(self) -> None:
+        super().__init__("the upload endpoint is not permitted by the private boundary")
+
+
+def _parse_endpoint(value: str, region: str) -> S3Endpoint:
+    parts = urlsplit(value)
+    default_port = _DEFAULT_PORT_BY_SCHEME.get(parts.scheme)
+    if default_port is None or not parts.hostname:
+        raise ValueError("SOVRA_UPLOAD_S3_ENDPOINT must be an http(s) URL with a host")
+    return S3Endpoint(parts.scheme, parts.hostname, parts.port or default_port, region)
+
+
+def _endpoint_declared(endpoint: S3Endpoint, boundary: PrivateBoundary) -> bool:
+    """True only for an exact declared (scheme, host, port) on `data`: the URL a presigned grant
+    starts with (`S3Endpoint.base_url`, the port always written)."""
+    url = f"{endpoint.base_url}/"
+    return classify_destination(boundary, UPLOAD_SURFACE, url).endpoint is not None
+
+
+def require_upload_endpoint_in_boundary(endpoint: str | None, boundary: object) -> None:
+    """Raise `UploadEndpointNotPermittedError` when a private boundary is enforced and the
+    configured upload endpoint is not a declared `data` endpoint. No boundary, or no upload
+    endpoint configured, checks nothing (the upload routes then answer 503
+    `storage_not_configured`, as before). An endpoint that does not parse is refused too: under a
+    boundary an upload destination is either declared or the API does not start. Pure: no DNS
+    lookup, no socket."""
+    value = (endpoint or "").strip()
+    if boundary is None or not value:
+        return
+    try:
+        parsed = _parse_endpoint(value, "us-east-1")
+    except ValueError:
+        raise UploadEndpointNotPermittedError() from None
+    if not _endpoint_declared(parsed, cast(PrivateBoundary, boundary)):
+        raise UploadEndpointNotPermittedError()
+
+
 @dataclass(frozen=True)
 class UploadStorageSettings:
     endpoint: S3Endpoint
@@ -201,14 +264,9 @@ class UploadStorageSettings:
         missing = [name for name, value in values.items() if not value]
         if missing:
             raise ValueError(f"upload storage is partly configured; missing {sorted(missing)}")
-        parts = urlsplit(values["SOVRA_UPLOAD_S3_ENDPOINT"])
-        default_port = _DEFAULT_PORT_BY_SCHEME.get(parts.scheme)
-        if default_port is None or not parts.hostname:
-            raise ValueError("SOVRA_UPLOAD_S3_ENDPOINT must be an http(s) URL with a host")
-        port = parts.port or default_port
         region = source.get("SOVRA_UPLOAD_S3_REGION", "").strip() or "us-east-1"
         return cls(
-            endpoint=S3Endpoint(parts.scheme, parts.hostname, port, region),
+            endpoint=_parse_endpoint(values["SOVRA_UPLOAD_S3_ENDPOINT"], region),
             credentials=S3Credentials(
                 values["SOVRA_UPLOAD_S3_ACCESS_KEY"], values["SOVRA_UPLOAD_S3_SECRET_KEY"]
             ),
@@ -630,9 +688,20 @@ def presign_part_urls(
     part_numbers: list[int],
     *,
     now: datetime | None = None,
+    boundary: PrivateBoundary | None | object = _FROM_ENVIRONMENT,
 ) -> list[PartGrant]:
     """Short-lived PUT URLs, one per requested part. Raises `UploadExpired`
-    when the session has no lifetime left, `ValueError` for a bad part list."""
+    when the session has no lifetime left, `ValueError` for a bad part list.
+
+    FTF-R008-P2c-U: under an enforced private boundary (the process's, unless one is passed) no
+    URL is signed for an endpoint the boundary does not declare on `data`:
+    `UploadEndpointNotPermittedError`, before any URL exists. Each grant lives at most
+    PRESIGN_MAX_EXPIRES_SECONDS (300 s) and never past the session's own expiry."""
+    enforced = runtime_private_boundary() if boundary is _FROM_ENVIRONMENT else boundary
+    if enforced is not None and not _endpoint_declared(
+        settings.endpoint, cast(PrivateBoundary, enforced)
+    ):
+        raise UploadEndpointNotPermittedError()
     moment = now if now is not None else datetime.now(UTC)
     plan = plan_parts(target.declared_size_bytes)
     if (

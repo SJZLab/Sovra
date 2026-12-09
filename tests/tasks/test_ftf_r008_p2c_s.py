@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # mypy: disable-error-code="attr-defined,index,misc,union-attr,arg-type,assignment,no-untyped-def,no-untyped-call"
 # ruff: noqa: E501
-"""FTF-R008-P2c-S -- the serving pod's PriorityClass comes from configuration; L19's verdicts.
+"""FTF-R008-P2c-S -- the serving pod's PriorityClass comes from configuration; L20's verdicts.
 
 Section 71.1: "Training, evaluation and serving have independent quotas; a large training run
 cannot starve production inference." The internal production chart ranks serving above training
-(R14); live check L19 (tests/integration/test_internal_production.py) shows the controller's real
+(R14); live check L20 (tests/integration/test_internal_production.py) shows the controller's real
 serving pod keeping its place on kind. What this proof pins, with no cluster:
 
 S1 workers/deploy/byoc_serving_manifests.py: the declaration's `priority_class` is optional (None:
@@ -23,10 +23,10 @@ S4 refusals, nothing created and no lease taken: the admitted pod (server dry ru
    finding `priority_class`.
 S5 the created Job's template in another class or in none (a Job-level mutating webhook), when
    one is declared -> not started, the Job deleted, the lease released.
-S6 Law 11: the simulated GPU of L19 (the node label `sovra.dev/simulated-gpu`, the pod variable
+S6 Law 11: the simulated GPU of L20 (the node label `sovra.dev/simulated-gpu`, the pod variable
    SOVRA_SIMULATED_GPU) appears in no product code or manifest (apps/, packages/, workers/,
    infra/; documentation excepted); a source carrying it is caught.
-S7 L19's own arithmetic and verdicts (free CPU, the watch stream, the serving pod undisturbed, the
+S7 L20's own arithmetic and verdicts (free CPU, the watch stream, the serving pod undisturbed, the
    client loop, the preempted Job) with their faults, and the live proof's settings reach the
    serving class through the environment.
 
@@ -407,10 +407,10 @@ def s7_live_proof() -> None:
     with contextlib.redirect_stdout(out):
         missed = live.serving_protection_selftest()
     print(out.getvalue(), end="")
-    faults = out.getvalue().count("-> RED (L19)")
+    faults = out.getvalue().count("-> RED (L20)")
     check(
         "S7",
-        f"L19's self-test: every verdict holds and each of its {faults} faults reddens",
+        f"L20's self-test: every verdict holds and each of its {faults} faults reddens",
         missed == 0 and faults >= 15,
         missed,
     )
@@ -428,7 +428,7 @@ def s7_live_proof() -> None:
     )
     check(
         "S7",
-        "run_live ends with the serving-protection check (L19)",
+        "run_live ends with the serving-protection check (L20)",
         "serving_protection_live(tag, extra)" in Path(live.__file__).read_text(encoding="utf-8"),
     )
 

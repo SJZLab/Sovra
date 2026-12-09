@@ -191,7 +191,7 @@ FTF-R008-P2c-QW. Every pod of the release runs in one of four classes, each a Pr
 
 **The orphan sweeper** (FTF-0809-P3) runs as the `orphan-sweeper` Deployment on the GPU nodes' selector, as `sovra-worker` with the `sovra_app` database role only. Set `sweeper.organizations` (canonical organization UUIDs, comma-separated); with none, every pass is BLOCKED and the sweeper stays NotReady. A pod has no view of the host's processes (no `hostPID`), so its GPU-process check answers `host_process_view_unavailable` (not "no GPU"); the Kubernetes form of that check is FTF-0809-F2.
 
-**Serving keeps its place (FTF-R008-P2c-S).** The serving class preempts lower classes; training never preempts. A serving pod is put in the serving class by configuration: the BYOC serving controller (`python -m workers.deploy serving start`, FTF-1003) sets the pod's `priorityClassName` from `SOVRA_SERVING_BYOC_PRIORITY_CLASS` (for this chart `<release>-serving`), refuses a `system-` class, and creates nothing when the admitted pod (server dry run) or the created Job carries another class. Unset, the pod names none. The chart itself deploys no serving workload. Live check L19 shows on kind that, with the serving pod on the GPU node, a training pod from the chart's template that takes all the node's free CPU neither evicts nor preempts it, the serving front answers its declared client throughout, and a training pod beyond capacity stays Pending. Started on a node already full of training pods, serving preempts one: that pod carries the cluster's `DisruptionTarget` condition and its Job fails, never succeeds. **L19 runs the real serving front, pod entry and controller with the FTF-1003-P4 proof's TEST-ONLY stand-in engine** (not vLLM), and **its GPU is SIMULATED**: the test patches `nvidia.com/gpu` into the kind GPU node's status and labels the node `sovra.dev/simulated-gpu`. The chart never advertises or simulates a GPU (R14), and no product code fakes one. Contention on a real NVIDIA GPU is owed evidence (docs/certifications/gpu-owed.md).
+**Serving keeps its place (FTF-R008-P2c-S).** The serving class preempts lower classes; training never preempts. A serving pod is put in the serving class by configuration: the BYOC serving controller (`python -m workers.deploy serving start`, FTF-1003) sets the pod's `priorityClassName` from `SOVRA_SERVING_BYOC_PRIORITY_CLASS` (for this chart `<release>-serving`), refuses a `system-` class, and creates nothing when the admitted pod (server dry run) or the created Job carries another class. Unset, the pod names none. The chart itself deploys no serving workload. Live check L20 shows on kind that, with the serving pod on the GPU node, a training pod from the chart's template that takes all the node's free CPU neither evicts nor preempts it, the serving front answers its declared client throughout, and a training pod beyond capacity stays Pending. Started on a node already full of training pods, serving preempts one: that pod carries the cluster's `DisruptionTarget` condition and its Job fails, never succeeds. **L20 runs the real serving front, pod entry and controller with the FTF-1003-P4 proof's TEST-ONLY stand-in engine** (not vLLM), and **its GPU is SIMULATED**: the test patches `nvidia.com/gpu` into the kind GPU node's status and labels the node `sovra.dev/simulated-gpu`. The chart never advertises or simulates a GPU (R14), and no product code fakes one. Contention on a real NVIDIA GPU is owed evidence (docs/certifications/gpu-owed.md).
 
 **A preempted or evicted training run has no typed product outcome yet.** Kubernetes ends its Job as failed, with no retry (backoffLimit 0). The worker templates are UNWIRED, so the typed outcome (failed with code preempted or evicted, never success, never silently retried) is owed by FTF-0801, the slice that instantiates them.
 
@@ -219,7 +219,35 @@ FTF-R008-P2c-QW. Every pod of the release runs in one of four classes, each a Pr
 
 The web image carries its `Content-Security-Policy` from its build (see `infra/internal/README.md`,
 "The web UI's Content-Security-Policy"). Build it with `--build-arg NEXT_PUBLIC_API_BASE_URL=` set to
-`settings.publicApiUrl` and, when dataset upload is configured, `--build-arg NEXT_PUBLIC_UPLOAD_ORIGIN=`
-set to exactly the origin of the API's `SOVRA_UPLOAD_S3_ENDPOINT` (one bare origin, no wildcard). The
-chart has no default for it: without it the browser refuses a direct upload to the object store and
-reports a `connect-src` violation.
+`settings.publicApiUrl` and `--build-arg NEXT_PUBLIC_UPLOAD_ORIGIN=https://<host>:<port>` with the
+`host` and `port` of `provided.objectStore.upload` (the API's `SOVRA_UPLOAD_S3_ENDPOINT`; one bare
+origin, a default port left out, no wildcard). The chart cannot set a build argument: without it the
+browser refuses a direct upload to the store and reports a `connect-src` violation.
+
+## The dataset upload store (FTF-R008-P2c-U)
+
+Browsers PUT dataset parts straight to object storage with presigned URLs; the API never proxies
+object bytes. The upload store is `provided.objectStore.upload`, the organisation's own S3 service,
+declared like the other provided stores and **never deployed by this chart** (and never the
+Factory's own store):
+
+- `host` and `port`: the one name browsers and the API both use over HTTPS (a presigned URL signs
+  its host). `network`: the CIDR that name resolves in (the boundary's `data` endpoint and the API's
+  egress ipBlock; it may not overlap the cluster's networks). `caSecret`: a Secret (key `ca.crt`)
+  with the CA that signed its certificate; empty uses `provided.caSecret`.
+- The operator creates the bucket `sovra-uploads` and one identity for the API that may read, list
+  and write that bucket only (no Admin, no other bucket), and puts its keys in the Secret
+  `secrets.objectStoreUpload` (`api_access_key`, `api_secret_key`). Unsigned requests must be
+  refused for every verb. A read-only identity on the same bucket is declared for the training
+  mount (FTF-R003-P5b) when it is wired.
+- The Job `upload-bucket` writes the bucket's CORS rule (PUT from `settings.publicWebOrigin` only,
+  no wildcard) with the API's identity on every install and upgrade, and reads it back.
+- The API refuses to start with an upload endpoint the boundary does not declare
+  (`upload_endpoint_not_permitted_by_private_boundary`) and refuses to sign a part URL for an
+  undeclared host. A part URL lives at most 300 seconds and binds one key, PUT and one part.
+- The kind proof stands the store in with one SeaweedFS pod outside the release, labelled
+  `provided-stand-in` and created by the proof, never by the chart.
+
+**Abandoned uploads.** The upload sweeper is not deployed yet: an upload abandoned without finalize
+keeps its parts until the API aborts it on expiry or a lifecycle rule on the organisation's store
+does. Its size is bounded only by that store's quota on the bucket; set one.

@@ -808,6 +808,8 @@ INTERNAL_SERVICES = frozenset(
         "seaweedfs-tls",
         "seaweedfs-mlflow",
         "seaweedfs-factory",
+        # FTF-R008-P2c-U: the dataset upload store (the third front door) and its CORS one-shot.
+        "seaweedfs-upload",
         "openbao",
         "mlflow-bucket",
         "mlflow",
@@ -821,6 +823,7 @@ INTERNAL_SERVICES = frozenset(
         "temporal",
         "factory-migrate",
         "factory-buckets",
+        "upload-bucket",
         "factory-api",
         "factory-web",
         "training-worker",
@@ -846,8 +849,11 @@ BOUNDARY_MOUNT_RESOLVED: Mount = (
     "/etc/sovra/boundary.json",
     True,
 )
+# FTF-R008-P2c-U: the upload store's CA certificate (never a key), for its clients.
+UPLOAD_CA_MOUNT: Mount = ("volume", "seaweedfs_upload_ca", "/etc/sovra/upload-ca", True)
 INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
-    (INTERNAL_COMPOSE, "factory-api"): (BOUNDARY_MOUNT_RAW,),
+    (INTERNAL_COMPOSE, "factory-api"): (BOUNDARY_MOUNT_RAW, UPLOAD_CA_MOUNT),
+    (INTERNAL_COMPOSE, "upload-bucket"): (UPLOAD_CA_MOUNT,),
     (INTERNAL_COMPOSE, "training-worker"): (BOUNDARY_MOUNT_RAW,),
     (INTERNAL_COMPOSE, "orphan-sweeper"): (BOUNDARY_MOUNT_RAW,),
     (INTERNAL_COMPOSE, "evaluation-worker"): (BOUNDARY_MOUNT_RAW,),
@@ -865,6 +871,8 @@ INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
         ("bind", "./seaweedfs/tls.sh", "/etc/sovra/tls.sh", True),
         ("volume", "seaweedfs_tls_mlflow", "/tls/mlflow", False),
         ("volume", "seaweedfs_tls_factory", "/tls/factory", False),
+        ("volume", "seaweedfs_tls_upload", "/tls/upload", False),
+        ("volume", "seaweedfs_upload_ca", "/tls/upload-ca", False),
     ),
     (INTERNAL_COMPOSE, "seaweedfs-mlflow"): (
         ("bind", "./seaweedfs/start.sh", "/etc/sovra/start.sh", True),
@@ -875,6 +883,12 @@ INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
         ("bind", "./seaweedfs/start.sh", "/etc/sovra/start.sh", True),
         ("volume", "seaweedfs_factory_data", "/data", False),
         ("volume", "seaweedfs_tls_factory", "/etc/sovra/seaweedfs-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-upload"): (
+        ("bind", "./seaweedfs/start.sh", "/etc/sovra/start.sh", True),
+        ("bind", "./seaweedfs/upload-s3-identity.json", "/etc/sovra/upload-s3-identity.json", True),
+        ("volume", "seaweedfs_upload_data", "/data", False),
+        ("volume", "seaweedfs_tls_upload", "/etc/sovra/seaweedfs-tls", True),
     ),
     (INTERNAL_COMPOSE, "openbao"): (("volume", "openbao_data", "/openbao/data", False),),
     (INTERNAL_COMPOSE, "redis"): (("bind", "./redis/start.sh", "/etc/sovra/start.sh", True),),
@@ -914,7 +928,8 @@ INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
     ),
 }
 INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
-    (INTERNAL_COMPOSE, "factory-api"): (BOUNDARY_MOUNT_RESOLVED,),
+    (INTERNAL_COMPOSE, "factory-api"): (BOUNDARY_MOUNT_RESOLVED, UPLOAD_CA_MOUNT),
+    (INTERNAL_COMPOSE, "upload-bucket"): (UPLOAD_CA_MOUNT,),
     (INTERNAL_COMPOSE, "training-worker"): (BOUNDARY_MOUNT_RESOLVED,),
     (INTERNAL_COMPOSE, "orphan-sweeper"): (BOUNDARY_MOUNT_RESOLVED,),
     (INTERNAL_COMPOSE, "evaluation-worker"): (BOUNDARY_MOUNT_RESOLVED,),
@@ -932,6 +947,8 @@ INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
         ("bind", "infra/internal/seaweedfs/tls.sh", "/etc/sovra/tls.sh", True),
         ("volume", "seaweedfs_tls_mlflow", "/tls/mlflow", False),
         ("volume", "seaweedfs_tls_factory", "/tls/factory", False),
+        ("volume", "seaweedfs_tls_upload", "/tls/upload", False),
+        ("volume", "seaweedfs_upload_ca", "/tls/upload-ca", False),
     ),
     (INTERNAL_COMPOSE, "seaweedfs-mlflow"): (
         ("bind", "infra/internal/seaweedfs/start.sh", "/etc/sovra/start.sh", True),
@@ -942,6 +959,17 @@ INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
         ("bind", "infra/internal/seaweedfs/start.sh", "/etc/sovra/start.sh", True),
         ("volume", "seaweedfs_factory_data", "/data", False),
         ("volume", "seaweedfs_tls_factory", "/etc/sovra/seaweedfs-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-upload"): (
+        ("bind", "infra/internal/seaweedfs/start.sh", "/etc/sovra/start.sh", True),
+        (
+            "bind",
+            "infra/internal/seaweedfs/upload-s3-identity.json",
+            "/etc/sovra/upload-s3-identity.json",
+            True,
+        ),
+        ("volume", "seaweedfs_upload_data", "/data", False),
+        ("volume", "seaweedfs_tls_upload", "/etc/sovra/seaweedfs-tls", True),
     ),
     (INTERNAL_COMPOSE, "openbao"): (("volume", "openbao_data", "/openbao/data", False),),
     (INTERNAL_COMPOSE, "redis"): (
@@ -1014,6 +1042,20 @@ INTERNAL_KEYS: dict[tuple[str, str], frozenset[str]] = {
             "volumes",
         }
     ),
+    # FTF-R008-P2c-U: the upload store publishes its one front-door port (INFRA_INTERPOLATIONS).
+    (INTERNAL_COMPOSE, "seaweedfs-upload"): frozenset(
+        {
+            "command",
+            "depends_on",
+            "entrypoint",
+            "healthcheck",
+            "image",
+            "networks",
+            "ports",
+            "secrets",
+            "volumes",
+        }
+    ),
     (INTERNAL_COMPOSE, "openbao"): frozenset({"build", "healthcheck", "networks", "volumes"}),
     (INTERNAL_COMPOSE, "mlflow-bucket"): frozenset(
         {"build", "depends_on", "entrypoint", "networks", "restart", "secrets"}
@@ -1068,6 +1110,9 @@ INTERNAL_KEYS: dict[tuple[str, str], frozenset[str]] = {
     ),
     (INTERNAL_COMPOSE, "factory-buckets"): frozenset(
         {"build", "depends_on", "environment", "networks", "restart", "secrets"}
+    ),
+    (INTERNAL_COMPOSE, "upload-bucket"): frozenset(
+        {"build", "depends_on", "environment", "networks", "restart", "secrets", "volumes"}
     ),
     (INTERNAL_COMPOSE, "vllm"): frozenset(
         {
@@ -1129,6 +1174,7 @@ INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "postgres"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "seaweedfs-mlflow"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "seaweedfs-factory"): frozenset({"data"}),
+    (INTERNAL_COMPOSE, "seaweedfs-upload"): frozenset({"upload", "upload-edge"}),
     (INTERNAL_COMPOSE, "openbao"): frozenset({"secrets"}),
     (INTERNAL_COMPOSE, "mlflow-bucket"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "mlflow"): frozenset({"control", "data"}),
@@ -1140,14 +1186,20 @@ INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "temporal"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "factory-migrate"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "factory-buckets"): frozenset({"data"}),
-    (INTERNAL_COMPOSE, "factory-api"): frozenset({"control", "data", "edge"}),
+    (INTERNAL_COMPOSE, "upload-bucket"): frozenset({"upload"}),
+    (INTERNAL_COMPOSE, "factory-api"): frozenset({"control", "data", "edge", "upload"}),
     (INTERNAL_COMPOSE, "factory-web"): frozenset({"edge"}),
     (INTERNAL_COMPOSE, "training-worker"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "vllm"): frozenset({"control"}),
 }
-FRONT_DOOR_NETWORKS = {"edge": frozenset({"factory-api", "factory-web"})}
+FRONT_DOOR_NETWORKS = {
+    "edge": frozenset({"factory-api", "factory-web"}),
+    # FTF-R008-P2c-U: the upload store's own publishing network (no masquerade: no egress).
+    "upload-edge": frozenset({"seaweedfs-upload"}),
+}
+UPLOAD_EDGE = {"driver_opts": {"com.docker.network.bridge.enable_ip_masquerade": "false"}}
 NETWORK_MODE_NONE = frozenset(
     {
         (INTERNAL_COMPOSE, "seaweedfs-tls"),
@@ -1174,6 +1226,17 @@ INFRA_SECRETS: dict[tuple[str, str], frozenset[str]] = {
     ),
     (INTERNAL_COMPOSE, "seaweedfs-factory"): frozenset(
         {"sovra_s3_factory_access_key", "sovra_s3_factory_secret_key"}
+    ),
+    (INTERNAL_COMPOSE, "seaweedfs-upload"): frozenset(
+        {
+            "sovra_s3_upload_api_access_key",
+            "sovra_s3_upload_api_secret_key",
+            "sovra_s3_upload_reader_access_key",
+            "sovra_s3_upload_reader_secret_key",
+        }
+    ),
+    (INTERNAL_COMPOSE, "upload-bucket"): frozenset(
+        {"sovra_s3_upload_api_access_key", "sovra_s3_upload_api_secret_key"}
     ),
     (INTERNAL_COMPOSE, "mlflow-bucket"): frozenset(
         {"sovra_s3_mlflow_access_key", "sovra_s3_mlflow_secret_key"}
@@ -1231,6 +1294,7 @@ INFRA_BUILDS_RAW: dict[str, object] = {
     "mlflow-bucket": "./mlflow",
     "factory-migrate": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
     "factory-buckets": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "upload-bucket": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
 INFRA_BUILDS_RESOLVED: dict[str, dict[str, str]] = {
     "openbao": {"context": "infra/internal/openbao", "dockerfile": "Dockerfile"},
@@ -1238,11 +1302,19 @@ INFRA_BUILDS_RESOLVED: dict[str, dict[str, str]] = {
     "mlflow-bucket": {"context": "infra/internal/mlflow", "dockerfile": "Dockerfile"},
     "factory-migrate": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
     "factory-buckets": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "upload-bucket": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
 # product service -> its only secrets (its own credentials, nothing else)
 PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "factory-api"): frozenset(
-        {"sovra_db_sovra_app", "sovra_oidc_client_secret", "sovra_session_signing_key"}
+        {
+            "sovra_db_sovra_app",
+            "sovra_oidc_client_secret",
+            "sovra_session_signing_key",
+            # FTF-R008-P2c-U: the API's own identity on the upload store (upload-api)
+            "sovra_s3_upload_api_access_key",
+            "sovra_s3_upload_api_secret_key",
+        }
     ),
     (INTERNAL_COMPOSE, "factory-web"): frozenset(),
     (INTERNAL_COMPOSE, "training-worker"): frozenset(
@@ -1282,9 +1354,6 @@ PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
     },
     (INTERNAL_COMPOSE, "factory-web"): {
         "build.args.NEXT_PUBLIC_API_BASE_URL": "${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}",
-        # FTF-H027-P3c-1b: the upload origin for the web UI's Content-Security-Policy (empty
-        # by default: no upload origin in the policy).
-        "build.args.NEXT_PUBLIC_UPLOAD_ORIGIN": "${SOVRA_PUBLIC_UPLOAD_ORIGIN:-}",
         "ports.0": "${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000",
     },
     (INTERNAL_COMPOSE, "training-worker"): {
@@ -1304,6 +1373,15 @@ PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
 FRONT_DOOR_PORTS_RAW: dict[tuple[str, str], list[object]] = {
     (INTERNAL_COMPOSE, "factory-api"): ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8080:8080"],
     (INTERNAL_COMPOSE, "factory-web"): ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000"],
+    (INTERNAL_COMPOSE, "seaweedfs-upload"): ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8333:8333"],
+}
+# FTF-R008-P2c-U: the one interpolation an infrastructure service may hold outside a required
+# environment variable -- the upload store's front-door port, on the same operator-chosen host
+# address as the API's and the web UI's -- by exact (field, literal).
+INFRA_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
+    (INTERNAL_COMPOSE, "seaweedfs-upload"): {
+        "ports.0": "${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8333:8333"
+    },
 }
 FRONT_DOOR_PORTS_RESOLVED: dict[tuple[str, str], list[object]] = {
     (INTERNAL_COMPOSE, "factory-api"): [
@@ -1321,6 +1399,15 @@ FRONT_DOOR_PORTS_RESOLVED: dict[tuple[str, str], list[object]] = {
             "host_ip": "127.0.0.1",
             "target": 3000,
             "published": "3000",
+            "protocol": "tcp",
+        }
+    ],
+    (INTERNAL_COMPOSE, "seaweedfs-upload"): [
+        {
+            "mode": "ingress",
+            "host_ip": "127.0.0.1",
+            "target": 8333,
+            "published": "8333",
             "protocol": "tcp",
         }
     ],
@@ -1348,7 +1435,9 @@ INTERNAL_BUILDS_RAW: dict[str, object] = {
         "dockerfile": "infra/internal/web/Dockerfile",
         "args": {
             "NEXT_PUBLIC_API_BASE_URL": "${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}",
-            "NEXT_PUBLIC_UPLOAD_ORIGIN": "${SOVRA_PUBLIC_UPLOAD_ORIGIN:-}",
+            # FTF-R008-P2c-U: the upload store's one origin, a literal (it is the API's
+            # SOVRA_UPLOAD_S3_ENDPOINT; no operator variable can make them differ).
+            "NEXT_PUBLIC_UPLOAD_ORIGIN": "https://seaweedfs-upload:8333",
         },
     },
     "training-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
@@ -1363,7 +1452,7 @@ INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
         "dockerfile": "infra/internal/web/Dockerfile",
         "args": {
             "NEXT_PUBLIC_API_BASE_URL": "resolved-config-check",
-            "NEXT_PUBLIC_UPLOAD_ORIGIN": "",
+            "NEXT_PUBLIC_UPLOAD_ORIGIN": "https://seaweedfs-upload:8333",
         },
     },
     "training-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
@@ -1379,12 +1468,14 @@ INTERNAL_ISOLATED: dict[str, object] = {
 }
 # FTF-H027-P3b: each internal network has a fixed subnet, so the committed boundary manifest
 # (infra/internal/boundary.json) declares every component on exactly the networks it is reached on.
-INTERNAL_TOP_NETWORKS = {
+INTERNAL_TOP_NETWORKS: dict[str, dict[str, Any]] = {
     "edge": {},
+    "upload-edge": UPLOAD_EDGE,
     "data": {**INTERNAL_ISOLATED, "ipam": {"config": [{"subnet": "10.231.0.0/24"}]}},
     "control": {**INTERNAL_ISOLATED, "ipam": {"config": [{"subnet": "10.231.1.0/24"}]}},
     "review": {**INTERNAL_ISOLATED, "ipam": {"config": [{"subnet": "10.231.2.0/24"}]}},
     "secrets": {**INTERNAL_ISOLATED, "ipam": {"config": [{"subnet": "10.231.4.0/24"}]}},
+    "upload": {**INTERNAL_ISOLATED, "ipam": {"config": [{"subnet": "10.231.5.0/24"}]}},
 }
 INTERNAL_TOP_VOLUMES = {
     "postgres_data": None,
@@ -1392,6 +1483,9 @@ INTERNAL_TOP_VOLUMES = {
     "seaweedfs_factory_data": None,
     "seaweedfs_tls_mlflow": None,
     "seaweedfs_tls_factory": None,
+    "seaweedfs_upload_data": None,
+    "seaweedfs_tls_upload": None,
+    "seaweedfs_upload_ca": None,
     "openbao_data": None,
     "opensearch_tls": None,
     "opensearch_ca": None,
@@ -1411,6 +1505,10 @@ INTERNAL_TOP_SECRETS = {
     "sovra_s3_mlflow_secret_key": {"environment": "SOVRA_S3_MLFLOW_SECRET_KEY"},
     "sovra_s3_factory_access_key": {"environment": "SOVRA_S3_FACTORY_ACCESS_KEY"},
     "sovra_s3_factory_secret_key": {"environment": "SOVRA_S3_FACTORY_SECRET_KEY"},
+    "sovra_s3_upload_api_access_key": {"environment": "SOVRA_S3_UPLOAD_API_ACCESS_KEY"},
+    "sovra_s3_upload_api_secret_key": {"environment": "SOVRA_S3_UPLOAD_API_SECRET_KEY"},
+    "sovra_s3_upload_reader_access_key": {"environment": "SOVRA_S3_UPLOAD_READER_ACCESS_KEY"},
+    "sovra_s3_upload_reader_secret_key": {"environment": "SOVRA_S3_UPLOAD_READER_SECRET_KEY"},
     "sovra_mlflow_admin_password": {"environment": "SOVRA_MLFLOW_ADMIN_PASSWORD"},
     "sovra_mlflow_factory_password": {"environment": "SOVRA_MLFLOW_FACTORY_PASSWORD"},
     "sovra_mlflow_flask_secret_key": {"environment": "SOVRA_MLFLOW_FLASK_SECRET_KEY"},
@@ -1731,10 +1829,24 @@ def service_violations(
         allowed_keys = INFRA_KEYS.get((rel, name), frozenset())
         found.extend(f"{name}: key {k} is not allowed" for k in sorted(set(keys) - allowed_keys))
         if not resolved:
-            outside_env = json.dumps({k: v for k, v in keys.items() if k != "environment"})
+            allowed_vars = INFRA_INTERPOLATIONS.get((rel, name), {})
+            outside = [
+                (path, value)
+                for path, value in _dollar_paths(
+                    {k: v for k, v in keys.items() if k != "environment"}
+                )
+                if allowed_vars.get(path) != value
+            ]
             env_text = _REQUIRED_VAR.sub("", json.dumps(keys.get("environment")))
-            if "$" in outside_env or "$" in env_text:
+            if outside or "$" in env_text:
                 found.append(f"{name}: variable interpolation other than a required env variable")
+        if rel in ENUMERATED_NETWORK_FILES:
+            # FTF-R008-P2c-U: an infrastructure service publishes only a declared front door's port.
+            ports = (FRONT_DOOR_PORTS_RESOLVED if resolved else FRONT_DOOR_PORTS_RAW).get(
+                (rel, name), []
+            )
+            if (keys.get("ports") or []) != ports:
+                found.append(f"{name}: ports {keys.get('ports')!r} are not {ports!r}")
         networks = keys.get("networks")
         if rel in ENUMERATED_NETWORK_FILES:
             found.extend(internal_network_violations(rel, name, keys))
@@ -2241,10 +2353,15 @@ def part_d_isolation() -> None:
         all(
             # FTF-H027-P3b: an internal network may add only its fixed subnet
             {k: x for k, x in v.items() if k != "ipam"} == INTERNAL_ISOLATED
-            or (n in FRONT_DOOR_NETWORKS and v == {})
+            or (n == "edge" and v == {})
+            or (n == "upload-edge" and v == UPLOAD_EDGE)
             for n, v in INTERNAL_TOP_NETWORKS.items()
         )
-        and FRONT_DOOR_NETWORKS == {"edge": frozenset({"factory-api", "factory-web"})},
+        and FRONT_DOOR_NETWORKS
+        == {
+            "edge": frozenset({"factory-api", "factory-web"}),
+            "upload-edge": frozenset({"seaweedfs-upload"}),
+        },
     )
     p1b_faults: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
         # (A) secrets: own credentials only, never a credential in an environment value
@@ -2338,6 +2455,41 @@ def part_d_isolation() -> None:
         ),
         ("D166", lambda c: c["services"]["factory-api"].update(ports=["8080:8080", "5678:5678"])),
         ("D167", lambda c: c["services"]["training-worker"].update(ports=["9000:9000"])),
+        # FTF-R008-P2c-U: the upload store (the third front door) and its CORS one-shot.
+        ("D199", lambda c: c["services"]["seaweedfs-upload"].update(ports=["0.0.0.0:8333:8333"])),
+        (
+            "D200",
+            lambda c: c["services"]["seaweedfs-factory"].update(
+                ports=["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8333:8333"]
+            ),
+        ),
+        ("D201", lambda c: c["networks"].update({"upload-edge": {}})),
+        (
+            "D202",
+            lambda c: c["services"]["seaweedfs-upload"]["secrets"].append(
+                "sovra_s3_factory_access_key"
+            ),
+        ),
+        ("D203", lambda c: c["services"]["factory-web"]["networks"].append("upload-edge")),
+        (
+            "D204",
+            lambda c: c["services"]["factory-web"]["build"]["args"].update(
+                NEXT_PUBLIC_UPLOAD_ORIGIN="${SOVRA_PUBLIC_UPLOAD_ORIGIN:-}"
+            ),
+        ),
+        (
+            "D205",
+            lambda c: c["services"]["upload-bucket"]["secrets"].append(
+                "sovra_s3_upload_reader_secret_key"
+            ),
+        ),
+        ("D206", lambda c: c["services"]["training-worker"]["networks"].append("upload")),
+        (
+            "D207",
+            lambda c: c["services"]["factory-api"]["secrets"].append(
+                "sovra_s3_upload_reader_access_key"
+            ),
+        ),
     ]
     for svc_tag, svc in enumerate(sorted(INTERNAL_PRODUCTS)):
         for key_tag, (key, value) in enumerate(

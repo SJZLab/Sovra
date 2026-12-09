@@ -68,7 +68,7 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       quota a training pod refused while the serving class admits one; an unclassed pod refused;
       every Factory pod's imageID is the digest the chart was given; the sweeper on the GPU node,
       Ready, answering host_process_view_unavailable.
-  L19 (FTF-R008-P2c-S) serving protection, with the TEST-ONLY stand-in engine of FTF-1003-P4 behind
+  L20 (FTF-R008-P2c-S) serving protection, with the TEST-ONLY stand-in engine of FTF-1003-P4 behind
       the real serving front, pod entry and controller, and a SIMULATED GPU (the test patches the
       kind GPU node's status; the chart advertises none): with the serving pod (the controller's,
       in the serving class from SOVRA_SERVING_BYOC_PRIORITY_CLASS) on the GPU node, a training pod
@@ -77,7 +77,7 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       failing), and a training pod beyond capacity stays Pending, never nominated (preemptionPolicy
       Never). Then serving started on a node full of training pods preempts one: it carries the
       DisruptionTarget condition (PreemptionByScheduler), its Job fails and never succeeds, and
-      serving becomes ready. L19's own arithmetic and verdicts are self-tested statically, each
+      serving becomes ready. L20's own arithmetic and verdicts are self-tested statically, each
       shown able to fail. The typed product outcome of a preempted training run is FTF-0801's.
 Static R14 (FTF-R008-P2c-QW, P2c-S): the workload classes (training never preempting, serving
 preempting lower classes), their quotas and the two refusing quotas, no Node or simulated GPU,
@@ -108,6 +108,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -209,6 +210,10 @@ LINKS = {
 CI_PROVIDED_LINKS = {
     ("factory-api", "cidr:10.244.0.0/16", 9443),
     ("factory-api", "cidr:10.244.0.0/16", 4000),
+    # FTF-R008-P2c-U: the upload store (the organisation's; in CI a stand-in pod outside the
+    # release): the API and its CORS job, an ipBlock of the store's own network, its port only.
+    ("factory-api", "cidr:10.244.0.0/16", 8333),
+    ("upload-bucket", "cidr:10.244.0.0/16", 8333),
 }
 # R12: the production shape renders no stand-in, so every link is an ipBlock of a declared network.
 # Derived from that values file (its store ports are deliberately not the defaults).
@@ -253,6 +258,14 @@ PROVIDED_LINKS = {
         int(_P["identityProvider"]["port"]),
     ),
     ("factory-api", "cidr:" + _P["modelGateway"]["network"], int(_P["modelGateway"]["port"])),
+    *(
+        (
+            src,
+            "cidr:" + _P["objectStore"]["upload"]["network"],
+            int(_P["objectStore"]["upload"]["port"]),
+        )
+        for src in ("factory-api", "upload-bucket")
+    ),
 }
 # Section 79.1 / 79.2: every supporting kind the inventory must list (as provided, deployed or
 # deferred): a seven-container inventory is incomplete.
@@ -278,10 +291,15 @@ Docs = list[dict[str, Any]]
 
 
 def run(
-    args: list[str], *, timeout: float = 600, check: bool = False, inp: str | None = None
+    args: list[str],
+    *,
+    timeout: float = 600,
+    check: bool = False,
+    inp: str | None = None,
+    cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        args, capture_output=True, text=True, timeout=timeout, check=check, input=inp
+        args, capture_output=True, text=True, timeout=timeout, check=check, input=inp, cwd=cwd
     )
 
 
@@ -931,6 +949,9 @@ def check_rendered(docs: Docs) -> list[str]:
 
     # R09 boundary
     errors.extend(check_boundary(docs))
+
+    # R15 the upload store (FTF-R008-P2c-U)
+    errors.extend(check_upload_store(docs, CI_VALUES))
     return errors
 
 
@@ -1293,6 +1314,111 @@ def boundary_text(docs: Docs) -> str:
     )
 
 
+CI_VALUES = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
+UPLOAD_KEYRING = "sovra-object-store-upload"  # values.yaml secrets.objectStoreUpload
+UPLOAD_KEYS = {(UPLOAD_KEYRING, "api_access_key"), (UPLOAD_KEYRING, "api_secret_key")}
+
+
+def rendered_boundary(docs: Docs) -> Any:
+    from packages.security import privacy_boundary as pb
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "b.yaml"
+        path.write_text(boundary_text(docs), encoding="utf-8")
+        try:
+            return pb.load_private_boundary(path)
+        except pb.PrivacyBoundaryError:
+            return None
+
+
+def check_upload_store(docs: Docs, values: dict[str, Any]) -> list[str]:
+    """R15 (FTF-R008-P2c-U): the dataset upload store is `provided.objectStore.upload`, declared
+    like the other provided stores and never deployed by the chart. The API's upload endpoint is
+    exactly that declaration, on the boundary's `data` surface (the product's own start check
+    passes it); only the API and its CORS job hold the upload identity's keys; the CORS job writes
+    exactly settings.publicWebOrigin and verifies the store against its own CA, which the API's
+    trust bundle carries too."""
+    from app.datasets import direct_object_storage_upload as dos
+
+    errors: list[str] = []
+    up = values["provided"]["objectStore"]["upload"]
+    endpoint = f"https://{up['host']}:{int(up['port'])}"
+    ca_secret = up.get("caSecret") or values["provided"].get("caSecret")
+    # The chart never deploys an object store of its own: SeaweedFS runs only as the labelled
+    # stand-ins of the Factory's and MLflow's stores, and nothing named for the upload store.
+    for name, tmpl in workloads(docs):
+        images = [c["image"] for c in tmpl["spec"]["containers"]]
+        labels = (tmpl.get("metadata") or {}).get("labels") or {}
+        if any("seaweedfs" in i for i in images) and not (
+            name in STAND_INS and labels.get("sovra.dev/provision") == "provided-stand-in"
+        ):
+            errors.append(f"R15: {name} is an object store the chart deploys")
+    for d in docs:
+        n = str((d.get("metadata") or {}).get("name", ""))
+        if "upload" in n and d.get("kind") in ("StatefulSet", "Deployment", "Service", "Pod"):
+            errors.append(
+                f"R15: the chart renders {d.get('kind')} {n} (the upload store is provided)"
+            )
+    api = next((t for n, t in workloads(docs) if n == "factory-api"), None)
+    job = next((t for n, t in workloads(docs) if n == "upload-bucket"), None)
+    if api is None or job is None:
+        return [*errors, "R15: the API or the upload-bucket Job is not rendered"]
+    e = env_of(api["spec"]["containers"][0])
+    if e.get("SOVRA_UPLOAD_S3_ENDPOINT") != endpoint or e.get("SOVRA_UPLOAD_S3_BUCKET") != (
+        "sovra-uploads"
+    ):
+        errors.append(
+            f"R15: the API's upload endpoint is not {endpoint} (provided.objectStore.upload)"
+        )
+    if any(k in e for k in ("SOVRA_UPLOAD_S3_ACCESS_KEY", "SOVRA_UPLOAD_S3_SECRET_KEY")):
+        errors.append("R15: an upload key is set in the API's environment (it is a Secret file)")
+    boundary = rendered_boundary(docs)
+    if boundary is None:
+        errors.append("R15: the rendered boundary does not load")
+    else:
+        try:
+            dos.require_upload_endpoint_in_boundary(e.get("SOVRA_UPLOAD_S3_ENDPOINT"), boundary)
+        except dos.UploadEndpointNotPermittedError:
+            errors.append("R15: the API would refuse to start (its upload endpoint is undeclared)")
+        where = sorted(
+            surface
+            for surface, entries in boundary.surfaces.items()
+            for x in entries
+            if x.host == up["host"] and x.port == int(up["port"])
+        )
+        if where != ["data"]:
+            errors.append(f"R15: the upload store is declared on {where}, not on data alone")
+    holders = {
+        n: secret_refs(t["spec"])
+        & {(UPLOAD_KEYRING, k) for k in ("*", "api_access_key", "api_secret_key")}
+        for n, t in workloads(docs)
+    }
+    held = {n: h for n, h in holders.items() if h}
+    if held != {"factory-api": UPLOAD_KEYS, "upload-bucket": UPLOAD_KEYS}:
+        errors.append(
+            f"R15: the upload identity's keys are held by {sorted(held)}, not the API and its CORS job"
+        )
+    j = env_of(job["spec"]["containers"][0])
+    if (
+        j.get("SOVRA_FACTORY_ROLE") != "upload-bucket"
+        or j.get("SOVRA_UPLOAD_S3_ENDPOINT") != endpoint
+        or j.get("SOVRA_UPLOAD_ALLOWED_ORIGIN") != values["settings"]["publicWebOrigin"]
+        or j.get("AWS_CA_BUNDLE") != "/etc/sovra/upload-ca/ca.crt"
+    ):
+        errors.append("R15: the CORS job does not write exactly the web origin to the upload store")
+    for n, t in (("factory-api", api), ("upload-bucket", job)):
+        vols = {v["name"]: v for v in t["spec"].get("volumes") or []}
+        mounted = ((vols.get("upload-ca") or {}).get("secret") or {}).get("secretName")
+        if ca_secret and mounted != ca_secret:
+            errors.append(f"R15: {n} verifies the upload store against {mounted}, not {ca_secret}")
+    trust: dict[str, Any] = next(
+        (c for c in api["spec"].get("initContainers") or [] if c["name"] == "trust-bundle"), {}
+    )
+    if "/etc/sovra/upload-ca/ca.crt" not in json.dumps(trust.get("command")):
+        errors.append("R15: the API's trust bundle does not carry the upload store's CA")
+    return errors
+
+
 def check_boundary(docs: Docs) -> list[str]:
     from packages.security import privacy_boundary as pb
 
@@ -1431,12 +1557,12 @@ def check_classes(docs: Docs) -> list[str]:
         errors.append(f"R14: class priorities out of order {value}")
     if pcs[name["training"]].get("preemptionPolicy") != "Never":
         errors.append("R14: training may preempt another pod")
-    # FTF-R008-P2c-S: serving takes its place on a node full of training (L19 shows it live).
+    # FTF-R008-P2c-S: serving takes its place on a node full of training (L20 shows it live).
     if pcs[name["serving"]].get("preemptionPolicy") != "PreemptLowerPriority":
         errors.append(
             "R14: serving cannot preempt a lower class (a node full of training holds it out)"
         )
-    # The simulated GPU is L19's own node patch: the chart never advertises or simulates one.
+    # The simulated GPU is L20's own node patch: the chart never advertises or simulates one.
     if any(d.get("kind") == "Node" for d in docs) or SIM_GPU_LABEL in json.dumps(docs, default=str):
         errors.append("R14: the chart advertises or simulates a GPU")
     if any(d.get("globalDefault") for d in pcs.values()):
@@ -1588,12 +1714,39 @@ def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
         if url and f":{PROVIDED_PG_PORT}/" not in url:
             errors.append(f"R12: {name}'s database URL is not on the database port")
     inner += check_inventory(docs, inv)
+    inner += check_upload_store(docs, yaml.safe_load(VALUES_PROVIDED.read_text(encoding="utf-8")))
     errors.extend("R12: " + e for e in inner)
     return errors
 
 
 # R12: values the chart must refuse to render (a substring of the refusal it must give).
 RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
+    # FTF-R008-P2c-U: the upload store must be declared (host, network) and inside the boundary.
+    (
+        "no upload store host",
+        ["--set", "provided.objectStore.upload.host="],
+        "provided.objectStore.upload.host is required",
+    ),
+    (
+        "an upload store host in another case",
+        ["--set", "provided.objectStore.upload.host=Uploads.sovra.invalid"],
+        "provided.objectStore.upload.host must be a lower-case DNS name",
+    ),
+    (
+        "no upload store network",
+        ["--set", "provided.objectStore.upload.network="],
+        "provided.objectStore.upload.network is required",
+    ),
+    (
+        "the upload store network 0.0.0.0/0",
+        ["--set", "provided.objectStore.upload.network=0.0.0.0/0"],
+        "narrower than /0",
+    ),
+    (
+        "the upload store network inside the cluster's pod network",
+        ["--set", "provided.objectStore.upload.network=10.244.1.0/24"],
+        "provided.objectStore.upload.network overlaps clusterPodNetwork",
+    ),
     ("no store network", ["--set", "provided.network="], "provided.network is required"),
     ("the store network 0.0.0.0/0", ["--set", "provided.network=0.0.0.0/0"], "narrower than /0"),
     (
@@ -2047,7 +2200,71 @@ def _boundary_public(docs: Docs) -> None:
     )
 
 
+def _upload_holder(docs: Docs) -> None:
+    w = _first(docs, "Deployment", "factory-web")["spec"]["template"]["spec"]
+    w.setdefault("volumes", []).append(
+        {
+            "name": "up",
+            "secret": {
+                "secretName": UPLOAD_KEYRING,
+                "items": [{"key": "api_access_key", "path": "k"}],
+            },
+        }
+    )
+
+
+def _upload_store_deployed(docs: Docs) -> None:
+    sts = copy.deepcopy(_first(docs, "StatefulSet", "seaweedfs-factory"))
+    sts["metadata"]["name"] = "seaweedfs-upload"
+    sts["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/name"] = "seaweedfs-upload"
+    docs.append(sts)
+
+
 FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
+    # FTF-R008-P2c-U (R15)
+    (
+        "R15",
+        "the API's upload endpoint is another port",
+        lambda d: _set_env(
+            d,
+            "Deployment",
+            "factory-api",
+            "SOVRA_UPLOAD_S3_ENDPOINT",
+            "https://sovra-upload-store:9333",
+        ),
+    ),
+    (
+        "R15",
+        "the boundary does not declare the upload store",
+        lambda d: _boundary_line(
+            d,
+            "    - {name: upload-store, scheme: https, host: sovra-upload-store, port: 8333, network: 10.244.0.0/16}\n",
+            "",
+        ),
+    ),
+    (
+        "R15",
+        "the boundary declares the upload store on training too",
+        lambda d: _boundary_line(
+            d,
+            "  training:\n",
+            "  training:\n    - {name: upload-store, scheme: https, host: sovra-upload-store, port: 8333, network: 10.244.0.0/16}\n",
+        ),
+    ),
+    ("R15", "the web UI mounts the upload identity's key", _upload_holder),
+    ("R15", "the chart deploys an upload store of its own", _upload_store_deployed),
+    (
+        "R15",
+        "the CORS job answers every origin",
+        lambda d: _set_env(d, "Job", "upload-bucket", "SOVRA_UPLOAD_ALLOWED_ORIGIN", "*"),
+    ),
+    (
+        "R15",
+        "an upload key in the API's environment",
+        lambda d: _container(d, "Deployment", "factory-api")["env"].append(
+            {"name": "SOVRA_UPLOAD_S3_SECRET_KEY", "value": "x"}
+        ),
+    ),
     (
         "R01",
         "a third-party image by tag",
@@ -3038,7 +3255,7 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
 
 
 def run_static() -> int:
-    selftest_missed = sampler_wait_selftest() + serving_protection_selftest()
+    selftest_missed = sampler_wait_selftest() + csp_selftest() + serving_protection_selftest()
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
         return 0 if "--allow-missing-helm" in sys.argv and not selftest_missed else 1
@@ -3267,17 +3484,69 @@ def create_cluster() -> None:
     )
 
 
+def _origin_of(url: str) -> str:
+    """The origin a browser serialises for `url`: scheme, host, and the port unless default."""
+    parts = urlsplit(url)
+    default = {"https": 443, "http": 80}[parts.scheme]
+    port = parts.port or default
+    return f"{parts.scheme}://{parts.hostname}" + ("" if port == default else f":{port}")
+
+
+def chart_upload_origin(values: dict[str, Any]) -> str:
+    """FTF-R008-P2c-U: the upload store's origin, the one the API signs part URLs for."""
+    up = values["provided"]["objectStore"]["upload"]
+    return _origin_of(f"https://{up['host']}:{int(up['port'])}")
+
+
+def web_build_args(values: dict[str, Any]) -> list[str]:
+    """The web image's build arguments (both build-time, csp.mjs): the API base and the upload
+    origin, so the deployed UI's connect-src admits the upload store (README: the web image is
+    built with NEXT_PUBLIC_UPLOAD_ORIGIN=https://<host>:<port>)."""
+    return [
+        "--build-arg",
+        f"NEXT_PUBLIC_API_BASE_URL={values['settings']['publicApiUrl']}",
+        "--build-arg",
+        f"NEXT_PUBLIC_UPLOAD_ORIGIN={chart_upload_origin(values)}",
+    ]
+
+
+def chart_connect_src(values: dict[str, Any]) -> str:
+    """The web UI's expected connect-src: itself, the API origin and the upload origin, exactly."""
+    api = _origin_of(values["settings"]["publicApiUrl"])
+    return f"connect-src 'self' {api} {chart_upload_origin(values)}"
+
+
+def connect_src_of(csp: str) -> str:
+    return next((d for d in csp.split("; ") if d.startswith("connect-src ")), "")
+
+
+def csp_selftest() -> int:
+    """Static (FTF-R008-P2c-U, L19's CSP check): the web image is built with the upload origin
+    (dropping that build argument is RED here, without a rebuild), and the live comparison is RED
+    for the policy a web image built without it sends."""
+    values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
+    missed = 0
+    origin = chart_upload_origin(values)
+    built = f"NEXT_PUBLIC_UPLOAD_ORIGIN={origin}" in web_build_args(values)
+    print(f"{'ok  ' if built else 'FAIL'} L19 CSP: the web image is built with the upload origin")
+    missed += 0 if built else 1
+    expected = chart_connect_src(values)
+    without = expected.removesuffix(f" {origin}")
+    red = without != expected and connect_src_of(f"default-src 'self'; {without}") != expected
+    print(
+        f"{'ok  ' if red else 'FAIL'} fault 'the web image built without its upload origin' -> RED (L19)"
+    )
+    missed += 0 if red else 1
+    return missed
+
+
 def build_and_load(tag: str) -> None:
     ca = os.environ.get("SOVRA_BUILD_CA")
     secret = ["--secret", f"id=build_ca,src={ca}"] if ca else []
     values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
     for key, dockerfile, extra in (
         ("factory", "infra/internal/factory/Dockerfile", []),
-        (
-            "web",
-            "infra/internal/web/Dockerfile",
-            ["--build-arg", f"NEXT_PUBLIC_API_BASE_URL={values['settings']['publicApiUrl']}"],
-        ),
+        ("web", "infra/internal/web/Dockerfile", web_build_args(values)),
         ("mlflow", "infra/internal/mlflow/Dockerfile", []),
         ("openbao", "infra/internal/openbao/Dockerfile", []),
     ):
@@ -3383,6 +3652,14 @@ def create_secrets() -> dict[str, dict[str, str]]:
         "sovra-opensearch": {"admin_password": pw(), "argilla_password": pw()},
         "sovra-api": {"oidc_client_secret": pw(), "session_signing_key": secrets.token_hex(32)},
         "sovra-evaluation": {"sse_c_key": base64.b64encode(secrets.token_bytes(32)).decode()},
+        # FTF-R008-P2c-U: the upload store's two identities (the chart reads the API's only; the
+        # stand-in store holds both).
+        UPLOAD_KEYRING: {
+            "api_access_key": "AK" + secrets.token_hex(8),
+            "api_secret_key": pw(),
+            "reader_access_key": "AK" + secrets.token_hex(8),
+            "reader_secret_key": pw(),
+        },
     }
     run(["kubectl", "--context", f"kind-{CLUSTER}", "create", "namespace", NAMESPACE], check=True)
     # FTF-R008-P2c-QW: the release namespace enforces the restricted Pod Security Standard before
@@ -3480,6 +3757,308 @@ def start_stub() -> str:
     return f"{ip}/32"
 
 
+UPLOAD_STORE = "sovra-upload-store"
+UPLOAD_CA_SECRET = "sovra-upload-ca"
+UPLOAD_TLS_SECRET = "sovra-upload-store-tls"
+SEAWEEDFS = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))["images"][
+    "seaweedfs"
+]
+# FTF-R008-P2c-U: the organisation's upload store, stood in by ONE SeaweedFS pod outside the
+# release, created here and labelled provided-stand-in (the chart never deploys an object store of
+# its own). It runs the compact placement's own start script and identity declaration, so it holds
+# only sovra-uploads and the two upload identities; its certificate is from a CA made here, given
+# to the chart as provided.objectStore.upload.caSecret. A headless Service, so the name resolves to
+# the pod's own address (the network the chart is installed with).
+UPLOAD_MANIFEST = f"""
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {UPLOAD_STORE}
+  labels: {{app: {UPLOAD_STORE}, sovra.dev/provision: provided-stand-in}}
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: {{type: RuntimeDefault}}
+  containers:
+    - name: seaweedfs
+      image: {SEAWEEDFS}
+      imagePullPolicy: IfNotPresent
+      command: [/bin/sh, /etc/sovra/start.sh, upload]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {{drop: [ALL]}}
+      ports: [{{containerPort: 8333}}]
+      readinessProbe:
+        exec: {{command: [wget, -q, -O, /dev/null, "http://127.0.0.1:8888/buckets/sovra-uploads/"]}}
+        periodSeconds: 5
+      volumeMounts:
+        - {{name: data, mountPath: /data}}
+        - {{name: tmp, mountPath: /tmp}}
+        - {{name: start, mountPath: /etc/sovra/start.sh, subPath: start.sh, readOnly: true}}
+        - {{name: start, mountPath: /etc/sovra/upload-s3-identity.json, subPath: upload-s3-identity.json, readOnly: true}}
+        - {{name: tls, mountPath: /etc/sovra/seaweedfs-tls, readOnly: true}}
+        - {{name: run-secrets, mountPath: /run/secrets, readOnly: true}}
+  volumes:
+    - {{name: data, emptyDir: {{}}}}
+    - {{name: tmp, emptyDir: {{}}}}
+    - {{name: start, configMap: {{name: {UPLOAD_STORE}-start}}}}
+    - {{name: tls, secret: {{secretName: {UPLOAD_TLS_SECRET}, defaultMode: 0440}}}}
+    - name: run-secrets
+      projected:
+        defaultMode: 0440
+        sources:
+          - secret:
+              name: {UPLOAD_KEYRING}
+              items:
+                - {{key: api_access_key, path: sovra_s3_upload_api_access_key}}
+                - {{key: api_secret_key, path: sovra_s3_upload_api_secret_key}}
+                - {{key: reader_access_key, path: sovra_s3_upload_reader_access_key}}
+                - {{key: reader_secret_key, path: sovra_s3_upload_reader_secret_key}}
+---
+apiVersion: v1
+kind: Service
+metadata: {{name: {UPLOAD_STORE}, labels: {{sovra.dev/provision: provided-stand-in}}}}
+spec:
+  clusterIP: None
+  selector: {{app: {UPLOAD_STORE}}}
+  ports: [{{name: s3-https, port: 8333}}]
+"""
+
+
+def start_upload_store() -> str:
+    """Start the upload store's stand-in; return the /32 the chart is installed with."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "node.ext").write_text(
+            "basicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth,clientAuth\n"
+            f"subjectAltName=DNS:{UPLOAD_STORE},DNS:localhost,IP:127.0.0.1\n",
+            encoding="utf-8",
+        )
+        for args in (
+            [
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:3072",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=sovra-upload-proof-ca",
+                "-addext",
+                "basicConstraints=critical,CA:true",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+            ],
+            [
+                "req",
+                "-newkey",
+                "rsa:3072",
+                "-nodes",
+                "-keyout",
+                "node.key",
+                "-out",
+                "node.csr",
+                "-subj",
+                "/CN=sovra-seaweedfs-upload",
+            ],
+            [
+                "x509",
+                "-req",
+                "-in",
+                "node.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-days",
+                "2",
+                "-extfile",
+                "node.ext",
+                "-out",
+                "node.pem",
+            ],
+        ):
+            run(["openssl", *args], check=True, timeout=120, cwd=tmp)
+        for name, files in (
+            (UPLOAD_CA_SECRET, [f"ca.crt={d / 'ca.pem'}"]),
+            (
+                UPLOAD_TLS_SECRET,
+                [
+                    f"node.pem={d / 'node.pem'}",
+                    f"node.key={d / 'node.key'}",
+                    f"ca.pem={d / 'ca.pem'}",
+                ],
+            ),
+        ):
+            out = kube("create", "secret", "generic", name, *(f"--from-file={f}" for f in files))
+            if out.returncode != 0:
+                raise SystemExit(f"upload store secret {name}: {out.stderr[-500:]}")
+    out = kube(
+        "create",
+        "configmap",
+        f"{UPLOAD_STORE}-start",
+        f"--from-file=start.sh={ROOT / 'infra/internal/seaweedfs/start.sh'}",
+        f"--from-file=upload-s3-identity.json={ROOT / 'infra/internal/seaweedfs/upload-s3-identity.json'}",
+    )
+    if out.returncode != 0:
+        raise SystemExit(f"upload store config: {out.stderr[-500:]}")
+    out = kube("apply", "-f", "-", inp=UPLOAD_MANIFEST, timeout=120)
+    if out.returncode != 0:
+        raise SystemExit(f"upload store apply failed: {out.stderr[-1000:]}")
+    kube("wait", "--for=condition=Ready", f"pod/{UPLOAD_STORE}", "--timeout=300s", timeout=330)
+    ip = kube(
+        "get", "pod", UPLOAD_STORE, "-o", "jsonpath={.status.podIP}", timeout=60
+    ).stdout.strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+        raise SystemExit(f"upload store has no IPv4 address: {ip!r}")
+    return f"{ip}/32"
+
+
+def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
+    """L19 (FTF-R008-P2c-U): the dataset upload journey (tests/integration/upload_journey.py) in a
+    probe pod outside the release -- the browser -- through the API front door and the upload
+    store (the stand-in, reached by the API under the boundary's `data` declaration): a real
+    resumable upload from the web origin ends as a stored object whose verified sha256 is the
+    bytes' own; another origin gets no CORS grant; unsigned verbs, the API identity outside its
+    bucket, a write by the reader identity and the Factory's own identity are refused."""
+    import uuid
+
+    import upload_journey
+
+    ids = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
+    subject = "upload-journey-" + ids["org"][:8]
+    issuer = CI_VALUES["settings"]["oidc"]["issuer"]
+    seeded = kube(
+        "exec",
+        "-i",
+        "statefulset/postgres",
+        "--",
+        "psql",
+        "-U",
+        "postgres",
+        "-d",
+        "factory",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-At",
+        inp=upload_journey.seed_sql(
+            org=ids["org"],
+            workspace=ids["workspace"],
+            project=ids["project"],
+            connection=ids["connection"],
+            issuer=issuer,
+            subject=subject,
+        ),
+        timeout=120,
+    )
+    live_check("L19", "the upload tenant is seeded", seeded.returncode == 0, seeded.stderr[-600:])
+    # The API's own trust bundle (public CA certificates only) verifies its front door.
+    bundle = kube(
+        "exec", "deploy/factory-api", "--", "cat", "/etc/sovra/trust/ca-bundle.crt"
+    ).stdout
+    up = kube("get", "secret", UPLOAD_CA_SECRET, "-o", "jsonpath={.data.ca\\.crt}").stdout
+    upload_ca = base64.b64decode(up).decode() if up else ""
+    params = {
+        "repo": "/srv/sovra",
+        "api": {
+            "scheme": "https",
+            "host": f"factory-api.{NAMESPACE}.svc.cluster.local",
+            "port": 8443,
+            "cafile": "/tmp/api-ca.pem",
+        },
+        "store": {"name": UPLOAD_STORE, "port": 8333, "cafile": "/tmp/upload-ca.pem"},
+        "origin": CI_VALUES["settings"]["publicWebOrigin"],
+        "other_origin": "https://elsewhere.sovra.invalid",
+        "cookie": upload_journey.session_cookie(
+            str(ROOT),
+            creds["sovra-api"]["session_signing_key"].encode("utf-8"),
+            issuer=issuer,
+            subject=subject,
+        ),
+        "org": ids["org"],
+        "project": ids["project"],
+        "connection": ids["connection"],
+        "bucket": "sovra-uploads",
+        "api_keys": [
+            creds[UPLOAD_KEYRING]["api_access_key"],
+            creds[UPLOAD_KEYRING]["api_secret_key"],
+        ],
+        "reader_keys": [
+            creds[UPLOAD_KEYRING]["reader_access_key"],
+            creds[UPLOAD_KEYRING]["reader_secret_key"],
+        ],
+        "factory_keys": [
+            creds["sovra-object-store-factory"]["access_key"],
+            creds["sovra-object-store-factory"]["secret_key"],
+        ],
+    }
+    prelude = (
+        f"open('/tmp/api-ca.pem', 'w').write({bundle!r})\n"
+        f"open('/tmp/upload-ca.pem', 'w').write({upload_ca!r})\n"
+    )
+    # The program carries a session cookie and keys: a Secret mounted into the probe, never a
+    # command line.
+    journey = "journey-program"
+    secret = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": journey},
+        "type": "Opaque",
+        "stringData": {"journey.py": upload_journey.program(params, prelude)},
+    }
+    kube("apply", "-f", "-", inp=json.dumps(secret))
+    overrides = {
+        "spec": {
+            "containers": [
+                {
+                    "name": "upload-journey",
+                    "image": f"{BUILT['factory']}:{tag}",
+                    "imagePullPolicy": "Never",
+                    "command": ["python3", "/etc/journey/journey.py"],
+                    "volumeMounts": [
+                        {"name": "journey", "mountPath": "/etc/journey", "readOnly": True},
+                        {"name": "tmp", "mountPath": "/tmp"},
+                    ],
+                }
+            ],
+            "volumes": [
+                {"name": "journey", "secret": {"secretName": journey, "defaultMode": 0o440}},
+                {"name": "tmp", "emptyDir": {}},
+            ],
+            "securityContext": {"fsGroup": 10001},
+        }
+    }
+    try:
+        phase, logs = run_to_end(
+            "upload-journey",
+            [f"--image={BUILT['factory']}:{tag}", f"--overrides={json.dumps(overrides)}"],
+        )
+    finally:
+        kube("delete", "secret", journey, "--ignore-not-found")
+    steps = upload_journey.verdict(logs) or {}
+    live_check("L19", "the upload journey ran every step", len(steps) >= 30, (phase, logs[-1500:]))
+    for name, (ok, detail) in steps.items():
+        live_check("L19", name, ok, detail)
+    store = kube("get", "pod", UPLOAD_STORE, "-o", "jsonpath={.metadata.labels}").stdout
+    live_check(
+        "L19",
+        "the stand-in upload store is outside the release and labelled provided-stand-in",
+        "provided-stand-in" in store and "app.kubernetes.io/instance" not in store,
+        store,
+    )
+
+
 def helm(action: str, tag: str, extra: list[str]) -> None:
     out = run(
         [
@@ -3532,6 +4111,7 @@ def wait_release() -> subprocess.CompletedProcess[str]:
             "--for=condition=complete",
             "job/factory-migrate",
             "job/factory-buckets",
+            "job/upload-bucket",
             "job/mlflow-bucket",
             "job/temporal-schema",
             "--timeout=900s",
@@ -3545,12 +4125,15 @@ def wait_release() -> subprocess.CompletedProcess[str]:
     return out
 
 
-def stub_values(net: str) -> list[str]:
+def stub_values(net: str, upload_net: str) -> list[str]:
     return [
         "--set",
         f"provided.identityProvider.network={net}",
         "--set",
         f"provided.modelGateway.network={net}",
+        # FTF-R008-P2c-U: the API's egress to the upload store is exactly the stand-in's /32.
+        "--set",
+        f"provided.objectStore.upload.network={upload_net}",
     ]
 
 
@@ -3702,6 +4285,11 @@ def get(url, ctx=None):
         return 'refused:' + type(e).__name__ + ':' + str(getattr(e, 'reason', e))[:120]
 print('web_plain=' + get('http://factory-web:3443/'))
 print('web_tls=' + get('https://factory-web:3443/', ssl.create_default_context(cafile='/tmp/ca.crt')))
+try:
+    with urllib.request.urlopen('https://factory-web:3443/', timeout=5, context=ssl.create_default_context(cafile='/tmp/ca.crt')) as r:
+        print('web_csp=' + (r.headers.get('Content-Security-Policy') or ''))
+except Exception as e:
+    print('web_csp=error ' + type(e).__name__)
 """,
     )
     web_lines = dict(ln.split("=", 1) for ln in web.splitlines() if "=" in ln)
@@ -3711,6 +4299,15 @@ print('web_tls=' + get('https://factory-web:3443/', ssl.create_default_context(c
         web_lines.get("web_plain", "").startswith("refused")
         and web_lines.get("web_tls", "").startswith("answered:"),
         web,
+    )
+    # L19 (FTF-R008-P2c-U): the deployed web UI lets the browser connect to exactly itself, the API
+    # and the upload store's origin, the one the API signs part URLs for (the chart's P15).
+    chart_values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
+    live_check(
+        "L19",
+        "the web UI's connect-src is exactly itself, the API and the upload store's origin",
+        connect_src_of(web_lines.get("web_csp", "")) == chart_connect_src(chart_values),
+        web_lines.get("web_csp", ""),
     )
 
     # L03 PostgreSQL contract
@@ -5331,7 +5928,7 @@ def job_from_template(
     pod_labels: dict[str, str] | None = None,
 ) -> None:
     """A Job whose pod is the chart's PodTemplate `template` as it is in the cluster (FTF-0801's
-    supervisor will do the same), with the worker command as its args (and, for L19, labels that
+    supervisor will do the same), with the worker command as its args (and, for L20, labels that
     mark the pod as the proof's)."""
     obj = json.loads(kube("get", "podtemplate", template, "-o", "json").stdout or "{}")
     pod = obj["template"]
@@ -5576,7 +6173,7 @@ def classes_live() -> None:
     )
 
 
-# -- L19 (FTF-R008-P2c-S): live serving protection ------------------------------------------------
+# -- L20 (FTF-R008-P2c-S): live serving protection ------------------------------------------------
 #
 # The serving workload is the FTF-1003 BYOC serving front, the real serving pod entry and the real
 # controller (ServingKubernetesProvider: FTF-0805 admission, the durable lease, the signed Job),
@@ -5589,14 +6186,14 @@ SIM_GPU_LABEL = "sovra.dev/simulated-gpu"
 GPU_RESOURCE = "nvidia.com/gpu"
 # The GPUs the test advertises on the GPU node: one per training pod of each phase (the training
 # class quota admits two GPUs).
-L19_GPUS = 2
+L20_GPUS = 2
 # The serving pod's CPU request (the FTF-1003-P4 proof's own size).
-L19_SERVING_CPU_M = 500
+L20_SERVING_CPU_M = 500
 # The serving pod's weights claim (a local volume: it binds to the node its writer ran on).
-L19_CLAIM = "sovra-weights"
-L19_CLIENT = "l19-client"
-L19_POSTGRES = "sovra-l19-postgres"
-L19_STOP = "/tmp/l19-stop"
+L20_CLAIM = "sovra-weights"
+L20_CLIENT = "l20-client"
+L20_POSTGRES = "sovra-l20-postgres"
+L20_STOP = "/tmp/l20-stop"
 # A training pod's stand-in command: holds its place on the node (the worker's own command needs a
 # real GPU, and no product code instantiates the template yet: FTF-0801), with `argv[1]` processes
 # busy (phase A's pod keeps one core busy: the 4-CPU runner hosts the whole cluster). It ends on
@@ -5821,7 +6418,7 @@ def job_failed_not_succeeded(job: dict[str, Any]) -> bool:
 
 
 def serving_protection_selftest() -> int:
-    """Static (FTF-R008-P2c-S): L19's own arithmetic and verdicts, each shown able to fail."""
+    """Static (FTF-R008-P2c-S): L20's own arithmetic and verdicts, each shown able to fail."""
     missed = 0
 
     def report(ok: bool, label: str) -> None:
@@ -5832,13 +6429,13 @@ def serving_protection_selftest() -> int:
     report(
         [cpu_millis(q) for q in ("250m", "2", "0.5", "1500000n", "100u", None, "1.0001")]
         == [250, 2000, 500, 2, 1, 0, 1001],
-        "L19 CPU quantities in millicores, rounded up as the scheduler counts them",
+        "L20 CPU quantities in millicores, rounded up as the scheduler counts them",
     )
     try:
         cpu_millis("2Gi")
-        report(False, "fault 'a memory quantity read as CPU' -> RED (L19)")
+        report(False, "fault 'a memory quantity read as CPU' -> RED (L20)")
     except ValueError:
-        report(True, "fault 'a memory quantity read as CPU' -> RED (L19)")
+        report(True, "fault 'a memory quantity read as CPU' -> RED (L20)")
     spec: dict[str, Any] = {
         "initContainers": [
             {"resources": {"requests": {"cpu": "1"}}},
@@ -5847,9 +6444,9 @@ def serving_protection_selftest() -> int:
         "containers": [{"resources": {"requests": {"cpu": "300m"}}}, {}],
         "overhead": {"cpu": "10m"},
     }
-    report(pod_cpu_request(spec) == 1010, "L19 a pod's effective request (init peak + overhead)")
+    report(pod_cpu_request(spec) == 1010, "L20 a pod's effective request (init peak + overhead)")
     spec["initContainers"][0]["resources"]["requests"]["cpu"] = "100m"
-    report(pod_cpu_request(spec) == 410, "L19 a pod's effective request (containers + sidecar)")
+    report(pod_cpu_request(spec) == 410, "L20 a pod's effective request (containers + sidecar)")
     node = {"metadata": {"name": "gpu"}, "status": {"allocatable": {"cpu": "4"}}}
 
     def pod(node_name: str, cpu: str, phase: str = "Running", priority: int = 0) -> dict:
@@ -5869,14 +6466,14 @@ def serving_protection_selftest() -> int:
         pod("gpu", "1", "Succeeded"),
         pod("gpu", "250m", "Pending", 900000),
     ]
-    report(free_cpu(node, pods) == 2250, "L19 the node's free CPU counts only its live pods")
+    report(free_cpu(node, pods) == 2250, "L20 the node's free CPU counts only its live pods")
     report(
         free_cpu(node, [*pods[:3], pod("gpu", "1", "Running")]) != 2250,
-        "fault 'a finished pod still counted' -> RED (L19)",
+        "fault 'a finished pod still counted' -> RED (L20)",
     )
-    report(below_priority(pods, "gpu", 10000) == 1000, "L19 the CPU held below training's priority")
+    report(below_priority(pods, "gpu", 10000) == 1000, "L20 the CPU held below training's priority")
     stream = json.dumps({"metadata": {"name": "a"}}, indent=2) + "\n" + json.dumps({"x": 1})
-    report(len(watched(stream + '\n{"cut')) == 2, "L19 a watch stream's objects (one cut off)")
+    report(len(watched(stream + '\n{"cut')) == 2, "L20 a watch stream's objects (one cut off)")
 
     def version(uid: str, ready: bool, extra: dict | None = None) -> dict:
         status: dict[str, Any] = {
@@ -5890,7 +6487,7 @@ def serving_protection_selftest() -> int:
         return obj
 
     calm = [version("u1", False), version("u1", True), version("u1", True)]
-    report(undisturbed(calm)[0], "L19 a serving pod that stayed in place reads undisturbed")
+    report(undisturbed(calm)[0], "L20 a serving pod that stayed in place reads undisturbed")
     marked = version("u1", True)
     marked["status"]["conditions"].append(
         {"type": "DisruptionTarget", "status": "True", "reason": "PreemptionByScheduler"}
@@ -5909,17 +6506,17 @@ def serving_protection_selftest() -> int:
         ),
         ("no version of the serving pod seen", []),
     ):
-        report(not undisturbed(history)[0], f"fault '{label}' -> RED (L19)")
+        report(not undisturbed(history)[0], f"fault '{label}' -> RED (L20)")
     report(
         disruptions([marked]) == {"serve": marked["status"]["conditions"][-1]},
-        "L19 a pod's disruption condition is read with its reason",
+        "L20 a pod's disruption condition is read with its reason",
     )
 
     def line(t: float, code: int = 200) -> str:
         return json.dumps({"t": t, "code": code, "error": "", "s": 0.01})
 
     good = [line(1), *(line(10 + i) for i in range(12)), line(30), '{"end": 31}']
-    report(load_verdict(good, 5, 25)[0], "L19 the client loop answered before, during and after")
+    report(load_verdict(good, 5, 25)[0], "L20 the client loop answered before, during and after")
     for label, lines in (
         ("one request failing during the saturation", [*good[:5], line(16, 503), *good[5:]]),
         ("a request that never connected", [*good[:5], line(16, 0), *good[5:]]),
@@ -5928,9 +6525,9 @@ def serving_protection_selftest() -> int:
         ("too few requests during the saturation", [good[0], *good[1:4], *good[-2:]]),
         ("a loop that never reached its stop", good[:-1]),
     ):
-        report(not load_verdict(lines, 5, 25)[0], f"fault '{label}' -> RED (L19)")
+        report(not load_verdict(lines, 5, 25)[0], f"fault '{label}' -> RED (L20)")
     failed = {"status": {"conditions": [{"type": "Failed", "status": "True"}], "failed": 1}}
-    report(job_failed_not_succeeded(failed), "L19 a preempted training Job reads failed")
+    report(job_failed_not_succeeded(failed), "L20 a preempted training Job reads failed")
     for label, job in (
         (
             "a preempted Job read as complete",
@@ -5939,7 +6536,7 @@ def serving_protection_selftest() -> int:
         ("a Job still running read as failed", {"status": {"active": 1}}),
         ("a failed Job that also succeeded", {"status": {**failed["status"], "succeeded": 1}}),
     ):
-        report(not job_failed_not_succeeded(job), f"fault '{label}' -> RED (L19)")
+        report(not job_failed_not_succeeded(job), f"fault '{label}' -> RED (L20)")
     return missed
 
 
@@ -5965,7 +6562,7 @@ def kctl(
 def gpu_node() -> str:
     out = kctl("get", "nodes", "-l", "sovra.dev/gpu-node=true", "-o", "name").stdout.split()
     if len(out) != 1:
-        raise SystemExit(f"L19: not exactly one GPU node: {out}")
+        raise SystemExit(f"L20: not exactly one GPU node: {out}")
     return out[0].split("/", 1)[1]
 
 
@@ -5974,7 +6571,7 @@ def simulate_gpu(node: str, count: int) -> dict[str, Any]:
     a node status patch and label it SIM_GPU_LABEL. Refused anywhere but this proof's own kind
     cluster; count 0 removes it."""
     if not node.startswith(f"{CLUSTER}-"):
-        raise SystemExit(f"L19: the simulated GPU is refused outside kind-{CLUSTER} ({node})")
+        raise SystemExit(f"L20: the simulated GPU is refused outside kind-{CLUSTER} ({node})")
     path = "/status/{}/nvidia.com~1gpu"
     if count:
         ops = [
@@ -6036,7 +6633,7 @@ def training_job(job: str, cpu_m: int, burn: int) -> None:
         c.setdefault("env", []).append({"name": "SOVRA_SIMULATED_GPU", "value": "true"})
 
     job_from_template(
-        "training-worker", job, [], place, {SIM_GPU_LABEL: "true", "sovra.dev/l19": job}
+        "training-worker", job, [], place, {SIM_GPU_LABEL: "true", "sovra.dev/l20": job}
     )
 
 
@@ -6094,7 +6691,7 @@ def serving_image(p4: Any, fx: Any, tag: str) -> str:
     """The FTF-1003-P4 test image (this tree's worker code, the stand-in entry, the fixture
     weights; the one third-party package installed offline from locked wheels), built as that
     proof builds it but loaded into kind (no registry) and named by the digest the nodes hold."""
-    context = Path(tempfile.mkdtemp(prefix="l19-image-"))
+    context = Path(tempfile.mkdtemp(prefix="l20-image-"))
     skip = shutil.ignore_patterns(".venv", "__pycache__", "*.pyc", "vllm_engine")
     shutil.copytree(ROOT / "workers", context / "workers", ignore=skip)
     shutil.copytree(ROOT / "packages", context / "packages", ignore=skip)
@@ -6125,7 +6722,7 @@ def serving_image(p4: Any, fx: Any, tag: str) -> str:
         timeout=600,
     )
     if wheels.returncode != 0:
-        raise SystemExit(f"L19: wheel download failed: {wheels.stderr[-1500:]}")
+        raise SystemExit(f"L20: wheel download failed: {wheels.stderr[-1500:]}")
     (context / "Dockerfile").write_text(
         f"FROM {p4.BASE_IMAGE}\n"
         "COPY wheels /wheels\n"
@@ -6137,12 +6734,12 @@ def serving_image(p4: Any, fx: Any, tag: str) -> str:
         "USER 65534\n",
         encoding="utf-8",
     )
-    image = f"sovra-l19-serving:{tag}"
+    image = f"sovra-l20-serving:{tag}"
     built = run(["docker", "build", "-q", "-t", image, str(context)], timeout=900)
     if built.returncode != 0:
-        raise SystemExit(f"L19: serving image build failed: {built.stderr[-2000:]}")
+        raise SystemExit(f"L20: serving image build failed: {built.stderr[-2000:]}")
     run(["kind", "load", "docker-image", image, "--name", CLUSTER], timeout=900, check=True)
-    return f"sovra-l19-serving@{node_digest(image)}"
+    return f"sovra-l20-serving@{node_digest(image)}"
 
 
 def start_postgres(tmp: Path) -> None:
@@ -6153,17 +6750,17 @@ def start_postgres(tmp: Path) -> None:
     env_file = tmp / "postgres.env"
     env_file.touch(mode=0o600)
     env_file.write_text(
-        f"POSTGRES_USER=sovra_migrate\nPOSTGRES_PASSWORD={migrate_pw}\nPOSTGRES_DB=sovra_l19\n",
+        f"POSTGRES_USER=sovra_migrate\nPOSTGRES_PASSWORD={migrate_pw}\nPOSTGRES_DB=sovra_l20\n",
         encoding="utf-8",
     )
-    run(["docker", "rm", "-f", L19_POSTGRES], timeout=60)
+    run(["docker", "rm", "-f", L20_POSTGRES], timeout=60)
     started = run(
         [
             "docker",
             "run",
             "-d",
             "--name",
-            L19_POSTGRES,
+            L20_POSTGRES,
             "--env-file",
             str(env_file),
             "-p",
@@ -6174,8 +6771,8 @@ def start_postgres(tmp: Path) -> None:
     )
     env_file.unlink()
     if started.returncode != 0:
-        raise SystemExit(f"L19: Postgres did not start: {started.stderr[-1000:]}")
-    url = f"postgresql+psycopg://sovra_migrate:{migrate_pw}@127.0.0.1:55432/sovra_l19"
+        raise SystemExit(f"L20: Postgres did not start: {started.stderr[-1000:]}")
+    url = f"postgresql+psycopg://sovra_migrate:{migrate_pw}@127.0.0.1:55432/sovra_l20"
     from sqlalchemy import create_engine, text
 
     engine = create_engine(url)
@@ -6187,7 +6784,7 @@ def start_postgres(tmp: Path) -> None:
             break
         except Exception as exc:  # noqa: BLE001 - not up yet (the image restarts once after init)
             if time.monotonic() > deadline:
-                raise SystemExit(f"L19: Postgres not reachable: {type(exc).__name__}") from exc
+                raise SystemExit(f"L20: Postgres not reachable: {type(exc).__name__}") from exc
             time.sleep(2)
     engine.dispose()
     os.environ["SOVRA_DATABASE_URL"] = url
@@ -6198,7 +6795,7 @@ def bao_binary(tag: str, tmp: Path) -> str:
     """The OpenBao binary of the image this run built (the same pinned source build), copied out
     for the throwaway dev server that holds the job identity key (as the FTF-0804 / FTF-1003-P4
     proofs run it)."""
-    name = "sovra-l19-bao"
+    name = "sovra-l20-bao"
     run(["docker", "rm", "-f", name], timeout=60)
     run(["docker", "create", "--name", name, f"{BUILT['openbao']}:{tag}"], timeout=120, check=True)
     target = tmp / "bao"
@@ -6207,7 +6804,7 @@ def bao_binary(tag: str, tmp: Path) -> str:
     target.chmod(0o755)
     version = run([str(target), "version"], timeout=60)
     if version.returncode != 0:
-        raise SystemExit(f"L19: the OpenBao binary does not run here: {version.stderr[-500:]}")
+        raise SystemExit(f"L20: the OpenBao binary does not run here: {version.stderr[-500:]}")
     return str(target)
 
 
@@ -6239,13 +6836,13 @@ def prepare_serving_namespace(p4: Any, image: str, node: str) -> tuple[str, str]
             }
         ),
     )
-    claim, writer = p4.weights_manifests(image, L19_CLAIM, p4.COPY)
+    claim, writer = p4.weights_manifests(image, L20_CLAIM, p4.COPY)
     writer["spec"]["nodeSelector"] = {"kubernetes.io/hostname": node}
     client = {
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {
-            "name": L19_CLIENT,
+            "name": L20_CLIENT,
             "namespace": p4.CLIENT_NS,
             "labels": {"app": "support-agent"},
         },
@@ -6286,17 +6883,17 @@ def prepare_serving_namespace(p4: Any, image: str, node: str) -> tuple[str, str]
         ns,
         "wait",
         "--for=jsonpath={.status.phase}=Succeeded",
-        f"pod/{L19_CLAIM}-writer",
+        f"pod/{L20_CLAIM}-writer",
         "--timeout=300s",
         timeout=330,
     )
-    kctl("-n", ns, "delete", "pod", f"{L19_CLAIM}-writer", "--wait=true")
+    kctl("-n", ns, "delete", "pod", f"{L20_CLAIM}-writer", "--wait=true")
     kctl(
         "-n",
         p4.CLIENT_NS,
         "wait",
         "--for=condition=Ready",
-        f"pod/{L19_CLIENT}",
+        f"pod/{L20_CLIENT}",
         "--timeout=300s",
         timeout=330,
     )
@@ -6313,13 +6910,13 @@ def serving_settings(image: str, ns: str, allowed: str, denied: str, p4: Any) ->
             "SOVRA_SERVING_BYOC_IMAGE": image,
             "SOVRA_SERVING_ENGINE_PORT": "8000",
             "SOVRA_SERVING_PORT": "8100",
-            "SOVRA_SERVING_BYOC_WEIGHTS_CLAIM": L19_CLAIM,
+            "SOVRA_SERVING_BYOC_WEIGHTS_CLAIM": L20_CLAIM,
             "SOVRA_SERVING_BYOC_KEY_SECRET": "serving-key",
             "SOVRA_SERVING_BYOC_KEY_SECRET_KEY": "api-key",
             "SOVRA_SERVING_BYOC_CLIENT_NAMESPACE_LABELS": f"kubernetes.io/metadata.name={p4.CLIENT_NS}",
             "SOVRA_SERVING_BYOC_CLIENT_POD_LABELS": "app=support-agent",
             "SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS": "3600",
-            "SOVRA_SERVING_BYOC_CPU_MILLICORES": str(L19_SERVING_CPU_M),
+            "SOVRA_SERVING_BYOC_CPU_MILLICORES": str(L20_SERVING_CPU_M),
             "SOVRA_SERVING_BYOC_MEMORY_MIB": "256",
             "SOVRA_SERVING_BYOC_EPHEMERAL_MIB": "256",
             "SOVRA_SERVING_BYOC_GPU_COUNT": "0",
@@ -6344,7 +6941,7 @@ def class_value(name: str) -> int:
 
 
 def serving_protection_live(tag: str, extra: list[str]) -> None:
-    """L19 (FTF-R008-P2c-S). Training-class pods from the chart's own template saturate the GPU
+    """L20 (FTF-R008-P2c-S). Training-class pods from the chart's own template saturate the GPU
     node while the serving pod (the real controller's, serving class) answers its declared client:
     (1) the serving pod is neither evicted nor preempted, (2) the front answers every request
     before, during and after, (3) a training pod beyond capacity stays Pending and never displaces
@@ -6352,38 +6949,38 @@ def serving_protection_live(tag: str, extra: list[str]) -> None:
     pod carries the cluster's DisruptionTarget condition, its Job fails (never succeeds) and serving
     becomes ready. Stand-in engine and simulated GPU, both labelled (see the section comment)."""
     print(
-        "info L19 serving workload: the FTF-1003 serving front, serving pod entry and controller "
+        "info L20 serving workload: the FTF-1003 serving front, serving pod entry and controller "
         "with the TEST-ONLY STAND-IN ENGINE (tests/tasks/ftf_1003_pod_stand_in.py); the GPU node's "
         f"{GPU_RESOURCE} is SIMULATED by this test (node status patch, label {SIM_GPU_LABEL})",
         flush=True,
     )
-    p4 = _proof_module("ftf1003p4_for_l19", "tests/integration/test_ftf_1003_p4_byoc_serving.py")
+    p4 = _proof_module("ftf1003p4_for_l20", "tests/integration/test_ftf_1003_p4_byoc_serving.py")
     p4.CLUSTER, p4.CONTEXT = CLUSTER, f"kind-{CLUSTER}"
     b804, p2i, p1 = p4.b804, p4.p2i, p4.p1
     ns = p4.NS
     node = gpu_node()
-    tmp = Path(tempfile.mkdtemp(prefix="l19-"))
+    tmp = Path(tempfile.mkdtemp(prefix="l20-"))
     procs: list[subprocess.Popen[bytes] | None] = []
     bao: subprocess.Popen[str] | None = None
     fx = None
     cert_file = os.environ.get("SSL_CERT_FILE")
     try:
         kube("delete", "job", "-l", "sovra.dev/probe=classes", "--wait=true", timeout=180)
-        sim = simulate_gpu(node, L19_GPUS)
+        sim = simulate_gpu(node, L20_GPUS)
         live_check(
-            "L19",
-            f"[simulated GPU] the GPU node advertises {L19_GPUS} {GPU_RESOURCE}, labelled {SIM_GPU_LABEL} (a test patch; the chart advertises none)",
-            sim.get("status", {}).get("allocatable", {}).get(GPU_RESOURCE) == str(L19_GPUS)
+            "L20",
+            f"[simulated GPU] the GPU node advertises {L20_GPUS} {GPU_RESOURCE}, labelled {SIM_GPU_LABEL} (a test patch; the chart advertises none)",
+            sim.get("status", {}).get("allocatable", {}).get(GPU_RESOURCE) == str(L20_GPUS)
             and sim.get("metadata", {}).get("labels", {}).get(SIM_GPU_LABEL) == "true",
             sim.get("status", {}).get("allocatable"),
         )
-        # The training class admits one pod in CI (L18); L19 needs two at a time.
+        # The training class admits one pod in CI (L18); L20 needs two at a time.
         helm("upgrade", tag, [*extra, "--set-string", "classes.quotas.training.pods=2"])
         quota = kube(
             "get", "resourcequota", f"{RELEASE}-class-training", "-o", "jsonpath={.spec.hard.pods}"
         ).stdout
         live_check(
-            "L19", "the training class quota admits two pods (helm upgrade)", quota == "2", quota
+            "L20", "the training class quota admits two pods (helm upgrade)", quota == "2", quota
         )
         fx = p1.Fixture()
         image = serving_image(p4, fx, tag)
@@ -6391,7 +6988,7 @@ def serving_protection_live(tag: str, extra: list[str]) -> None:
         os.environ["SOVRA_BAO_BINARY"] = bao_binary(tag, tmp)
         owner, bao = b804.start_backends(tmp / "bao-data")
         for failure in b804._failures:
-            live_check("L19", f"the controller's backends: {failure}", False)
+            live_check("L20", f"the controller's backends: {failure}", False)
         env = {**os.environ, **b804.BACKEND_ENV}
         from app.artifacts.local_artifact_resolver import resolve_local_artifact
 
@@ -6409,7 +7006,7 @@ def serving_protection_live(tag: str, extra: list[str]) -> None:
         ids = p2i.seed(owner, fixture)
         p4.ORG, p4.PROJECT, p4.VERSION = str(ids["org1"]), str(ids["p1"]), str(ids["approved"])
         allowed, denied = prepare_serving_namespace(p4, image, node)
-        pvc = json.loads(kctl("-n", ns, "get", "pvc", L19_CLAIM, "-o", "json").stdout or "{}")
+        pvc = json.loads(kctl("-n", ns, "get", "pvc", L20_CLAIM, "-o", "json").stdout or "{}")
         pv = json.loads(
             kctl("get", "pv", pvc.get("spec", {}).get("volumeName", "none"), "-o", "json").stdout
             or "{}"
@@ -6422,7 +7019,7 @@ def serving_protection_live(tag: str, extra: list[str]) -> None:
             for value in expr.get("values") or []
         ]
         live_check(
-            "L19",
+            "L20",
             "the weights claim is a local volume on the GPU node (every serving pod of it lands there)",
             pinned == [node],
             affinity,
@@ -6433,17 +7030,17 @@ def serving_protection_live(tag: str, extra: list[str]) -> None:
         _phase_a(p4, controller, ns, node, tmp, values, owner, procs)
         _phase_b(p4, controller, ns, node, tmp, values, owner, procs)
     except SystemExit as exc:
-        # A setup step that could not complete fails L19 by name; the other checks still report.
-        live_check("L19", "the serving-protection proof ran to its end", False, exc)
+        # A setup step that could not complete fails L20 by name; the other checks still report.
+        live_check("L20", "the serving-protection proof ran to its end", False, exc)
     finally:
         for proc in procs:
             stop_proc(proc)
-        for job in ("l19-fill", "l19-beyond", "l19-held-1", "l19-held-2"):
+        for job in ("l20-fill", "l20-beyond", "l20-held-1", "l20-held-2"):
             kube("delete", "job", job, "--ignore-not-found", "--wait=false", timeout=120)
         if bao is not None:
             bao.terminate()
             bao.wait(timeout=30)
-        run(["docker", "rm", "-f", L19_POSTGRES], timeout=120)
+        run(["docker", "rm", "-f", L20_POSTGRES], timeout=120)
         if fx is not None:
             fx.close()
         simulate_gpu(node, 0)
@@ -6451,9 +7048,9 @@ def serving_protection_live(tag: str, extra: list[str]) -> None:
             os.environ.pop("SSL_CERT_FILE", None)
         else:
             os.environ["SSL_CERT_FILE"] = cert_file
-    left = run(["docker", "ps", "-a", "--filter", f"name={L19_POSTGRES}", "-q"], timeout=60)
+    left = run(["docker", "ps", "-a", "--filter", f"name={L20_POSTGRES}", "-q"], timeout=60)
     live_check(
-        "L19",
+        "L20",
         "nothing the test started is left after teardown (its Postgres)",
         not left.stdout.strip(),
         left.stdout,
@@ -6477,7 +7074,7 @@ def _stop(p4: Any, controller: Any, result: Any, owner: Any, phase: str) -> None
     row = result.deployment
     stopped = controller.stop(uuid.UUID(p4.PROJECT), uuid.UUID(row.id))
     live_check(
-        "L19",
+        "L20",
         f"{phase}: serving stopped (TERMINATED), its objects gone and the lease released",
         stopped.status == "TERMINATED"
         and p4.objects_for(row.provider_ref) == []
@@ -6490,7 +7087,7 @@ def _serving_started(phase: str, result: Any, ns: str, node: str, values: dict[s
     """The controller's answer and the live serving pod: on the GPU node, in the serving class
     from configuration. Returns its lease ("" if it did not start)."""
     live_check(
-        "L19",
+        "L20",
         f"{phase}: the controller starts serving [stand-in engine] (STARTED, ready through the pod's own /health/ready)",
         result.status == "STARTED",
         result.to_dict(),
@@ -6502,7 +7099,7 @@ def _serving_started(phase: str, result: Any, ns: str, node: str, values: dict[s
     pod = serving_pod(ns, lease)
     spec = pod.get("spec") or {}
     live_check(
-        "L19",
+        "L20",
         f"{phase}: the serving pod runs on the GPU node in the serving class (SOVRA_SERVING_BYOC_PRIORITY_CLASS), priority {values['serving']}, PreemptLowerPriority",
         spec.get("nodeName") == node
         and spec.get("priorityClassName") == f"{RELEASE}-serving"
@@ -6523,7 +7120,7 @@ def _phase_a(
     owner: Any,
     procs: list[subprocess.Popen[bytes] | None],
 ) -> None:
-    result = _start(p4, controller, "l19-protected")
+    result = _start(p4, controller, "l20-protected")
     lease = _serving_started("protection", result, ns, node, values)
     if not lease:
         return
@@ -6541,7 +7138,7 @@ def _phase_a(
             p4.CLIENT_NS,
             "exec",
             "-i",
-            L19_CLIENT,
+            L20_CLIENT,
             "--",
             "python",
             "-",
@@ -6552,40 +7149,40 @@ def _phase_a(
     )
     procs.append(load)
     assert load.stdin is not None
-    load.stdin.write(LOAD_LOOP.format(url=url, key=p4.KEY, stop=L19_STOP).encode())
+    load.stdin.write(LOAD_LOOP.format(url=url, key=p4.KEY, stop=L20_STOP).encode())
     load.stdin.close()
     time.sleep(15)  # answers before the saturation
     free, _ = steady_free(node)
-    print(f"info L19 the GPU node's free CPU with serving running: {free}m", flush=True)
-    training_job("l19-fill", max(free, 1), burn=1)
-    fill = wait_running("l19-fill")
+    print(f"info L20 the GPU node's free CPU with serving running: {free}m", flush=True)
+    training_job("l20-fill", max(free, 1), burn=1)
+    fill = wait_running("l20-fill")
     saturated = time.time()
     after_fill, _ = steady_free(node)
     live_check(
-        "L19",
+        "L20",
         f"[simulated GPU] a training-class pod from the chart's template takes all the GPU node's free CPU ({free}m) and keeps a core busy",
         (fill.get("status") or {}).get("phase") == "Running"
         and (fill.get("spec") or {}).get("nodeName") == node
-        and after_fill < L19_SERVING_CPU_M,
+        and after_fill < L20_SERVING_CPU_M,
         {"phase": (fill.get("status") or {}).get("phase"), "free_after": after_fill},
     )
-    training_job("l19-beyond", L19_SERVING_CPU_M, burn=0)
+    training_job("l20-beyond", L20_SERVING_CPU_M, burn=0)
     beyond: dict[str, Any] = {}
     unschedulable = ""
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline and not unschedulable:
-        beyond = pod_of_job("l19-beyond")
+        beyond = pod_of_job("l20-beyond")
         for cond in (beyond.get("status") or {}).get("conditions") or []:
             if cond.get("type") == "PodScheduled" and cond.get("reason") == "Unschedulable":
                 unschedulable = str(cond.get("message"))
         time.sleep(3)
     print(
-        f"info L19 the scheduler on the training pod beyond capacity: {unschedulable}", flush=True
+        f"info L20 the scheduler on the training pod beyond capacity: {unschedulable}", flush=True
     )
     stayed = bool(unschedulable)
     window_end = time.monotonic() + 45  # the pod beyond capacity is watched this long
     while time.monotonic() < window_end:
-        beyond = pod_of_job("l19-beyond")
+        beyond = pod_of_job("l20-beyond")
         status, spec = beyond.get("status") or {}, beyond.get("spec") or {}
         stayed = stayed and (
             status.get("phase") == "Pending"
@@ -6595,7 +7192,7 @@ def _phase_a(
         time.sleep(3)
     bspec = beyond.get("spec") or {}
     live_check(
-        "L19",
+        "L20",
         "a training pod beyond capacity stays Pending (Insufficient cpu), never nominated and never preempting: its class is preemptionPolicy Never",
         stayed
         and "Insufficient cpu" in unschedulable
@@ -6608,14 +7205,14 @@ def _phase_a(
             "status": beyond.get("status"),
         },
     )
-    for job in ("l19-beyond", "l19-fill"):
+    for job in ("l20-beyond", "l20-fill"):
         kube("delete", "job", job, "--cascade=foreground", "--wait=true", timeout=300)
     deadline = time.monotonic() + 180
-    while time.monotonic() < deadline and (pod_of_job("l19-fill") or pod_of_job("l19-beyond")):
+    while time.monotonic() < deadline and (pod_of_job("l20-fill") or pod_of_job("l20-beyond")):
         time.sleep(3)
     relieved = time.time()
     time.sleep(15)  # answers after the saturation
-    kctl("-n", p4.CLIENT_NS, "exec", L19_CLIENT, "--", "python", "-c", f"open({L19_STOP!r}, 'w')")
+    kctl("-n", p4.CLIENT_NS, "exec", L20_CLIENT, "--", "python", "-c", f"open({L20_STOP!r}, 'w')")
     try:
         load.wait(timeout=60)
     except subprocess.TimeoutExpired:
@@ -6625,7 +7222,7 @@ def _phase_a(
     last = serving_pod(ns, lease)
     ok, detail = undisturbed(watched((tmp / "serving-a.json").read_text(encoding="utf-8")))
     live_check(
-        "L19",
+        "L20",
         "the serving pod is neither evicted nor preempted while training saturates the node (one pod, never marked for disruption, never deleted, no restart, Ready throughout)",
         ok
         and last.get("metadata", {}).get("uid") == first.get("metadata", {}).get("uid")
@@ -6635,9 +7232,9 @@ def _phase_a(
     verdict, summary = load_verdict(
         (tmp / "load.jsonl").read_text(encoding="utf-8").splitlines(), saturated, relieved
     )
-    print(f"info L19 the declared client's requests [stand-in engine]: {summary}", flush=True)
+    print(f"info L20 the declared client's requests [stand-in engine]: {summary}", flush=True)
     live_check(
-        "L19",
+        "L20",
         "the serving front answers every request before, during and after the saturation (no request failing)",
         verdict,
         summary,
@@ -6658,30 +7255,30 @@ def _phase_b(
     free, pods = steady_free(node)
     lower = below_priority(pods, node, values["training"])
     print(
-        f"info L19 the GPU node's free CPU before filling it: {free}m; held below training's priority: {lower}m",
+        f"info L20 the GPU node's free CPU before filling it: {free}m; held below training's priority: {lower}m",
         flush=True,
     )
     live_check(
-        "L19",
+        "L20",
         "preemption precondition: serving needs more CPU than pods below training's priority hold on the node, and the node has room for two training pods",
-        L19_SERVING_CPU_M > lower and free >= L19_SERVING_CPU_M + 50,
+        L20_SERVING_CPU_M > lower and free >= L20_SERVING_CPU_M + 50,
         {"free": free, "below_training": lower},
     )
-    held_watch = watch(NAMESPACE, "job-name in (l19-held-1,l19-held-2)", tmp / "held.json")
+    held_watch = watch(NAMESPACE, "job-name in (l20-held-1,l20-held-2)", tmp / "held.json")
     procs.append(held_watch)
-    training_job("l19-held-1", free - L19_SERVING_CPU_M, burn=0)
-    one = wait_running("l19-held-1")
-    training_job("l19-held-2", L19_SERVING_CPU_M, burn=0)
-    two = wait_running("l19-held-2")
+    training_job("l20-held-1", free - L20_SERVING_CPU_M, burn=0)
+    one = wait_running("l20-held-1")
+    training_job("l20-held-2", L20_SERVING_CPU_M, burn=0)
+    two = wait_running("l20-held-2")
     full, _ = steady_free(node)
     live_check(
-        "L19",
+        "L20",
         "[simulated GPU] the GPU node is full of training-class pods before serving starts",
         all((p.get("status") or {}).get("phase") == "Running" for p in (one, two))
-        and full < L19_SERVING_CPU_M,
+        and full < L20_SERVING_CPU_M,
         {"free": full, "phases": [(p.get("status") or {}).get("phase") for p in (one, two)]},
     )
-    result = _start(p4, controller, "l19-preempting")
+    result = _start(p4, controller, "l20-preempting")
     lease = _serving_started("preemption", result, ns, node, values)
     deadline = time.monotonic() + 180
     jobs: dict[str, dict[str, Any]] = {}
@@ -6690,7 +7287,7 @@ def _phase_b(
         victims = disruptions(watched((tmp / "held.json").read_text(encoding="utf-8")))
         jobs = {
             j: json.loads(kube("get", "job", j, "-o", "json").stdout or "{}")
-            for j in ("l19-held-1", "l19-held-2")
+            for j in ("l20-held-1", "l20-held-2")
         }
         if victims and all(
             job_failed_not_succeeded(jobs[n.rsplit("-", 1)[0]])
@@ -6710,19 +7307,19 @@ def _phase_b(
         "-o",
         'jsonpath={range .items[*]}{.involvedObject.name}: {.message}{"\\n"}{end}',
     ).stdout.strip()
-    print(f"info L19 the victims' disruption conditions: {victims}", flush=True)
-    print(f"info L19 the scheduler's Preempted events: {events}", flush=True)
+    print(f"info L20 the victims' disruption conditions: {victims}", flush=True)
+    print(f"info L20 the scheduler's Preempted events: {events}", flush=True)
     live_check(
-        "L19",
+        "L20",
         "serving started on the full node preempts a training pod: it carries the cluster's DisruptionTarget condition (PreemptionByScheduler)",
         bool(lease)
         and bool(victims)
-        and all(job in ("l19-held-1", "l19-held-2") for job in victim_jobs.values())
+        and all(job in ("l20-held-1", "l20-held-2") for job in victim_jobs.values())
         and all("Preemption" in str(c.get("reason")) for c in victims.values()),
         {"victims": victims},
     )
     live_check(
-        "L19",
+        "L20",
         "the preempted training pod's Job reports failure, never success (backoffLimit 0: no retry)",
         bool(victim_jobs)
         and all(job_failed_not_succeeded(jobs.get(job, {})) for job in victim_jobs.values()),
@@ -6740,9 +7337,10 @@ def run_live() -> int:
         create_cluster()
         build_and_load(tag)
         creds = create_secrets()
-        extra = stub_values(start_stub())
+        extra = stub_values(start_stub(), start_upload_store())
         install(tag, extra)
         live(creds)
+        upload_live(creds, tag)
         provided_links()
         mlflow_live(creds)
         classes_live()

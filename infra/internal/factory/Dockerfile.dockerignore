@@ -10,6 +10,7 @@
 !infra/internal/factory/run.sh
 !infra/internal/factory/migrate.py
 !infra/internal/factory/buckets.py
+!infra/internal/factory/upload_bucket.py
 !infra/internal/factory/api.sh
 !infra/internal/factory/worker.sh
 !infra/internal/factory/sweeper.sh
