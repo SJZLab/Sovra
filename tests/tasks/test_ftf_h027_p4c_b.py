@@ -820,9 +820,9 @@ def test_training_job_prepare() -> None:
     Two halves, neither substituting the fetch:
 
       - `prepare_job` with its own default fetch and a connection policy that admits the
-        stand-in store: routed on `training` only when declared, refused when not. The
-        command itself takes no connection policy (its default admits no private address and
-        no plain-http store), so a local stand-in is reachable only at this level.
+        stand-in store: routed on `training` only when declared, refused when not. (Since
+        FTF-R003-P5c the command derives that policy itself from the declared endpoint;
+        routed through the command with no policy given is tests/tasks/test_ftf_r003_p5c.py.)
       - the live command (`workers.training.__main__.main`, `ARTIFACT_FETCH` left at None)
         against a store its default policy accepts by shape (https, port 443): with the
         store outside the boundary it ends BLOCKED `artifact_location_denied`, refused by the

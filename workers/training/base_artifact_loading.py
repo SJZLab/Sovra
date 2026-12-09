@@ -89,7 +89,14 @@ from pathlib import Path
 from typing import Any, Final
 
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
-from packages.security.privacy_boundary import guarded_fetch_in_boundary
+from packages.security.privacy_boundary import (
+    FETCH_SCHEMES,
+    PrivacyBoundaryError,
+    classify_destination,
+    endpoint_connection_policy,
+    guarded_fetch_in_boundary,
+    runtime_private_boundary,
+)
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 from tokenizers import Tokenizer
 
@@ -139,6 +146,7 @@ __all__ = [
     "LoadedBaseArtifact",
     "load_base_artifact",
     "verify_base_artifact",
+    "worker_artifact_policy",
 ]
 
 MANIFEST_NAME: Final = "sovra-artifact-manifest.json"
@@ -203,6 +211,44 @@ def _fetch_in_boundary(url: str, policy: Any, **kwargs: Any) -> GuardedResponse:
     """FTF-H006 `guarded_fetch` when no private boundary is configured; through the
     declared boundary on the `training` surface when one is (FTF-H027-P4b)."""
     return guarded_fetch_in_boundary(url, policy, surface="training", **kwargs)
+
+
+BOUNDARY_SURFACE: Final = "training"
+
+
+def worker_artifact_policy(connection: PrivateS3ConnectionConfig) -> ConnectionPolicy:
+    """The connection policy every worker command fetches a base artifact under when it is given
+    none (FTF-R003-P5c; `training-job prepare`, `preflight-calibration`, `record-auto-inputs`).
+
+    The default (`default_private_s3_resolver_policy`: https, no private or loopback address)
+    stands unless an enforced private boundary (`SOVRA_PRIVATE_BOUNDARY`) declares the object
+    store's exact scheme, host and port on the `training` surface. Only then is the policy that
+    one endpoint's own (`endpoint_connection_policy`: its scheme, its port, its declared network
+    and nothing else), so a private store is reachable exactly where the operator declared it.
+    There is no general private-address policy: with no boundary, with the store not declared,
+    declared only on another surface, or declared with another scheme, host or port, the default
+    stands and a private address is refused as before. The request still goes through FTF-H006's
+    guard on the `training` surface (`_fetch_in_boundary`): address pinned into the declared
+    network, no redirect, no rebinding. A boundary that is configured but does not load leaves
+    the default, and the fetch then fails closed in the boundary itself."""
+    default = default_private_s3_resolver_policy()
+    try:
+        boundary = runtime_private_boundary()
+    except PrivacyBoundaryError:
+        return default
+    if boundary is None:
+        return default
+    if connection.endpoint.scheme not in FETCH_SCHEMES:
+        # A store whose scheme is not exactly `http` or `https` (a `tcp` endpoint, another
+        # spelling): no HTTP(S) read is derived for it, whatever the boundary declares.
+        return default
+    endpoint = classify_destination(
+        boundary, BOUNDARY_SURFACE, f"{connection.endpoint.base_url}/"
+    ).endpoint
+    if endpoint is None:
+        # Not declared on `training`: the default stands and a private address is refused.
+        return default
+    return endpoint_connection_policy(endpoint)
 
 
 class BaseArtifactLoadError(Exception):
@@ -613,7 +659,7 @@ def load_base_artifact(
     (which must not exist yet) and returns it, or raises `BaseArtifactLoadError`. Nothing from
     the artifact is written or loaded until every digest has been verified."""
     started = time.monotonic()
-    active_policy = policy or default_private_s3_resolver_policy()
+    active_policy = policy or worker_artifact_policy(connection)
     try:
         loaded = _load(config, artifact, connection, directory, active_policy, fetch)
     except BaseArtifactLoadError as exc:
@@ -653,7 +699,7 @@ def verify_base_artifact(
     record check, digest, listing, file and header check runs unchanged; only the job <-> record
     agreement is absent, because there is no job."""
     started = time.monotonic()
-    active_policy = policy or default_private_s3_resolver_policy()
+    active_policy = policy or worker_artifact_policy(connection)
     try:
         loaded = _load(None, artifact, connection, directory, active_policy, fetch)
     except BaseArtifactLoadError as exc:

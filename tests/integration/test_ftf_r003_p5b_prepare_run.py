@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-# mypy: disable-error-code="misc,attr-defined,arg-type,union-attr,index"
+# mypy: disable-error-code="misc,attr-defined,arg-type,union-attr,index,method-assign"
 """FTF-R003-P5b -- `training-job prepare` then `training-job run` on real PostgreSQL 16, as the
 restricted `sovra_app` role, with the real pinned Axolotl on CPU.
 
@@ -18,14 +18,23 @@ application role, `SOVRA_UPLOAD_S3_*`, `SOVRA_STORAGE_S3_*`, `SOVRA_TRAINING_WOR
 
 Where the bytes live. `--object-store seaweedfs` (the CI job `training-prepare-integration`): the
 dataset bytes are in the live SeaweedFS bucket and the command reads them with the upload-store
-client it builds itself from the upload-store settings `SOVRA_UPLOAD_S3_*`, the names the API uses, separate from the artifact store's `SOVRA_STORAGE_S3_*` (no seam). Without the flag (a machine with no
-object store): the dataset bytes are in the P5a storage stand-in behind a read-only client (the
-windowed read only: a prepare that needed a write could not make one), handed to the REAL `SqlJobSource`
-the command would build. In both, the base artifact is fetched from the FTF-0706 store stand-in at
-the entry point's `ARTIFACT_FETCH` seam and the job identity key is the secret manager's, swapped
-(as tests/integration/test_ftf_r003_p4_lease.py does): a worker command has no way yet to name a
-connection policy for a private object-store endpoint (disclosed; the real SeaweedFS base load is
-tests/integration/test_ftf_0706_base_artifact_loading_s3.py).
+client it builds itself from the upload-store settings `SOVRA_UPLOAD_S3_*`, the names the API
+uses, separate from the artifact store's `SOVRA_STORAGE_S3_*` (no seam). Without the flag (a
+machine with no object store): the dataset bytes are in the P5a storage stand-in behind a
+read-only client (the windowed read only: a prepare that needed a write could not make one),
+handed to the REAL `SqlJobSource`
+the command would build.
+
+The base artifact (FTF-R003-P5c): no fetch is substituted. Every command runs inside an enforced
+private boundary loaded from a manifest FILE (`SOVRA_PRIVATE_BOUNDARY`), as a deployed placement
+has, declaring the platform database (and, with a live object store, the upload store) on `data`
+and the artifact store on `training`; the command fetches the base with its own production fetch
+under the policy it derives from that declaration. With `--object-store seaweedfs` the artifact is
+in a real versioned SeaweedFS bucket; without it, in the FTF-0706 fixture store behind a real
+loopback HTTP server. L6: with the artifact store not declared on `training`, or with no boundary
+at all, prepare is BLOCKED `artifact_location_denied` and not one request reaches the store. The
+job identity key is the secret manager's, swapped (as tests/integration/test_ftf_r003_p4_lease.py
+does).
 
   - L1 prepare: PREPARED; `data/` holds exactly the locked manifest's train / validation records
     (the reader's canonical messages, in row order); the first beat is a real row binding the
@@ -50,19 +59,22 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -89,7 +101,9 @@ p5a = _load("ftf_r003_p5a_live", "tests/integration/test_ftf_r003_p5a_mount.py")
 exp = _load("ftf_0701_p2_live", "tests/integration/test_ftf_0701_p2_training_experiments.py")
 auto = _load("ftf_0702_p2_live", "tests/integration/test_ftf_0702_p2_auto_inputs.py")
 
+from packages.security import privacy_boundary as pb  # noqa: E402
 from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.engine import make_url  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 from workers.training import __main__ as cli  # noqa: E402
 from workers.training import auto_input_recording as recording  # noqa: E402
@@ -100,6 +114,7 @@ from workers.training.device_lease_binding import SqlLeaseStore  # noqa: E402
 
 from app.datasets.dataset_object_source import DatasetObjectStorage  # noqa: E402
 from app.datasets.direct_object_storage_upload import UploadStorageSettings  # noqa: E402
+from app.services.storage_semantics_client import S3Client, S3Endpoint  # noqa: E402
 
 CID = "FTF-R003-P5b"
 FAILURES: list[str] = []
@@ -155,12 +170,72 @@ class ReadOnlyClient:
         return self._objects.stream_object_windows(bucket, key, **kwargs)
 
 
+class LoopbackArtifactStore:
+    """Without a live object store: the FTF-0706 fixture store behind a real HTTP server on
+    127.0.0.1, so the command fetches the base artifact with its own production fetch (no seam).
+    Every request path is recorded."""
+
+    def __init__(self, store: Any) -> None:
+        self.requests: list[str] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                outer.requests.append(self.path)
+                answer = store.fetch(
+                    f"http://127.0.0.1:{outer.port}{self.path}",
+                    None,
+                    headers=dict(self.headers.items()),
+                )
+                self.send_response(answer.status)
+                for name, value in answer.headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(answer.body)))
+                self.end_headers()
+                self.wfile.write(answer.body)
+
+            def log_message(self, *args: object) -> None:
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.handle_error = lambda *_a: None
+        self.port: int = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+class LiveBucketStore:
+    """With a live object store: the `put` the artifact fixture calls, into a real versioned
+    bucket; the version ids are the ones the server returned."""
+
+    def __init__(self, client: Any, bucket: str) -> None:
+        self.client, self.bucket = client, bucket
+
+    def put(self, key: str, body: bytes) -> str:
+        version: str = self.client.put_object(self.bucket, key, body)["version_id"]
+        return version
+
+
+def _literal(host: str) -> str:
+    return "127.0.0.1" if host == "localhost" else host
+
+
+def _network_of(host: str) -> str:
+    """The network a declared endpoint's address must lie in: the address itself for a literal,
+    loopback for a local name (the CI services are published on localhost)."""
+    try:
+        return f"{ipaddress.ip_address(host)}/32"
+    except ValueError:
+        return "127.0.0.0/8"
+
+
 class Live:
     """Everything the sections share."""
 
     def __init__(self, env: Any, app_url: str, object_store: str) -> None:
         self.env = env
-        self.app_url = app_url
+        # as the worker is configured: the database by its literal address (see `_literal`)
+        url = make_url(app_url)
+        self.app_url = url.set(host=_literal(str(url.host))).render_as_string(hide_password=False)
         self.object_store = object_store
         self.proof = p5a.Proof(env)
         self.proof.seed()
@@ -171,17 +246,8 @@ class Live:
         self.server_key = os.urandom(32)
         self.suffix = uuid.uuid4().hex[:8]
         self.devices = 0
-        self.fetched: list[str] = []
         self.reads: list[str] = []
         self.leases = SqlLeaseStore(env.factory, self.org, request_id="req-r003p5b")
-        self.environ = {
-            **{k: v for k, v in os.environ.items() if not k.startswith("SOVRA_")},
-            "SOVRA_DATABASE_URL": app_url,
-            "SOVRA_HEARTBEAT_INTERVAL_SECONDS": "5",
-            "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "60",
-            "SOVRA_TRAINING_WORK_DIR": str(self.work),
-            **self._storage_environment(),
-        }
         # the experiment fixture of FTF-0701-P2, on the P5a world (its datasets hold real bytes)
         fx = exp.Fixture.__new__(exp.Fixture)
         fx.env, fx.world, fx.ctx, fx.project_id = env, self.w, self.w.ctx, self.project
@@ -191,39 +257,133 @@ class Live:
             m=self.proof.manifest_id,
         )
         self.fx = fx
-        self.artifact = auto.Artifact(fx, "p5b-base", fix.model_files())
-        fx.artifact_id = self.artifact.id
+        self.artifact_endpoint, artifact_credentials = self._publish_artifact()
+        self.environ = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("SOVRA_")},
+            "SOVRA_DATABASE_URL": self.app_url,
+            "SOVRA_HEARTBEAT_INTERVAL_SECONDS": "5",
+            "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "60",
+            "SOVRA_TRAINING_WORK_DIR": str(self.work),
+            **self._storage_environment(artifact_credentials),
+        }
+        self.boundary_file = self._write_boundary(training=True)
+        self.boundary_without_training = self._write_boundary(training=False)
+        self.boundary: Path | None = self.boundary_file
+        self.seam_seen: list[Any] = []
         fx.budget()
         self.experiment = self.create_experiment("p5b-experiment")
         if object_store == "seaweedfs":
             self._upload_datasets()
 
     # ---- storage ---------------------------------------------------------------------------
-    def _storage_environment(self) -> dict[str, str]:
-        """The base-artifact connection is the fixture's (its fetch is the stand-in store's);
-        with a live object store, the upload-store variables name its endpoint and a bucket of
-        this run."""
-        connection = fix.fx.CONNECTION
-        environ = {
-            "SOVRA_STORAGE_S3_SCHEME": connection.endpoint.scheme,
-            "SOVRA_STORAGE_S3_HOST": connection.endpoint.host,
-            "SOVRA_STORAGE_S3_PORT": str(connection.endpoint.port),
-            "SOVRA_STORAGE_S3_REGION": connection.endpoint.region,
-            "SOVRA_STORAGE_S3_ACCESS_KEY": connection.credentials.access_key,
-            "SOVRA_STORAGE_S3_SECRET_KEY": connection.credentials.secret_key,
-        }
+    def _publish_artifact(self) -> tuple[Any, Any]:
+        """The ready, licensed base artifact row and where its bytes are: the live bucket, or
+        the fixture store behind a loopback HTTP server. Returns the artifact store's endpoint
+        and credentials: what `SOVRA_STORAGE_S3_*` name for the worker."""
+        files = fix.model_files()
         if self.object_store == "seaweedfs":
             endpoint, credentials = s3_fixture()
+            # The boundary pins a name only when EVERY address it resolves to is in the declared
+            # network, and `localhost` is also ::1: the worker is configured with the literal.
+            endpoint = dataclasses.replace(endpoint, host=_literal(endpoint.host))
+            client = S3Client(endpoint, credentials)
+            try:
+                client.create_bucket(auto.t6.BUCKET)
+            except Exception as exists:  # noqa: BLE001 -- the fixed-name bucket may be there
+                check(
+                    f"the artifact bucket exists or was created ({exists!r})",
+                    "exist" in repr(exists).lower() or "owned" in repr(exists).lower(),
+                )
+            client.put_bucket_versioning(auto.t6.BUCKET, enabled=True)
+            real_store = auto.t6.Store
+            auto.t6.Store = lambda: LiveBucketStore(client, auto.t6.BUCKET)
+            try:
+                self.artifact = auto.Artifact(self.fx, "p5b-base", files)
+            finally:
+                auto.t6.Store = real_store
+            self.artifact_server = None
+        else:
+            self.artifact = auto.Artifact(self.fx, "p5b-base", files)
+            self.artifact_server = LoopbackArtifactStore(self.artifact.store)
+            endpoint = S3Endpoint(scheme="http", host="127.0.0.1", port=self.artifact_server.port)
+            credentials = fix.fx.CONNECTION.credentials
+        self.fx.artifact_id = self.artifact.id
+        return endpoint, credentials
+
+    def _storage_environment(self, artifact_credentials: Any) -> dict[str, str]:
+        """`SOVRA_STORAGE_S3_*`: the artifact store. `SOVRA_UPLOAD_S3_*` (with a live object
+        store): the upload store's endpoint and a bucket of this run."""
+        endpoint = self.artifact_endpoint
+        environ = {
+            "SOVRA_STORAGE_S3_SCHEME": endpoint.scheme,
+            "SOVRA_STORAGE_S3_HOST": endpoint.host,
+            "SOVRA_STORAGE_S3_PORT": str(endpoint.port),
+            "SOVRA_STORAGE_S3_REGION": endpoint.region,
+            "SOVRA_STORAGE_S3_ACCESS_KEY": artifact_credentials.access_key,
+            "SOVRA_STORAGE_S3_SECRET_KEY": artifact_credentials.secret_key,
+        }
+        if self.object_store == "seaweedfs":
             environ.update(
                 {
                     "SOVRA_UPLOAD_S3_ENDPOINT": f"{endpoint.scheme}://{endpoint.host}:{endpoint.port}",
                     "SOVRA_UPLOAD_S3_REGION": endpoint.region,
                     "SOVRA_UPLOAD_S3_BUCKET": f"ftf-r003-p5b-{uuid.uuid4().hex[:12]}",
-                    "SOVRA_UPLOAD_S3_ACCESS_KEY": credentials.access_key,
-                    "SOVRA_UPLOAD_S3_SECRET_KEY": credentials.secret_key,
+                    "SOVRA_UPLOAD_S3_ACCESS_KEY": artifact_credentials.access_key,
+                    "SOVRA_UPLOAD_S3_SECRET_KEY": artifact_credentials.secret_key,
                 }
             )
         return environ
+
+    def _write_boundary(self, *, training: bool) -> Path:
+        """A private boundary manifest FILE, as a deployed placement has: the platform database
+        and (with a live object store) the upload store on `data`, the artifact store on
+        `training` -- or, for the refusal checks, not declared there at all."""
+        database = make_url(self.app_url)
+        store = self.artifact_endpoint
+        object_store = {
+            "scheme": store.scheme,
+            "host": store.host,
+            "port": store.port,
+            "network": _network_of(store.host),
+        }
+        surfaces: dict[str, list[dict[str, Any]]] = {name: [] for name in pb.BOUNDARY_SURFACES}
+        surfaces["data"].append(
+            {
+                "name": "platform-database",
+                "scheme": "tcp",
+                "host": database.host,
+                "port": database.port or 5432,
+                "network": _network_of(str(database.host)),
+            }
+        )
+        if self.object_store == "seaweedfs":
+            surfaces["data"].append({"name": "upload-store", **object_store})
+        if training:
+            surfaces["training"].append({"name": "artifact-store", **object_store})
+        document = {
+            "schema_version": 1,
+            "boundary_id": f"ftf-r003-p5c-{self.suffix}",
+            "profile": "zero_egress",
+            "deployment": {
+                "account": "ci",
+                "cluster": "none",
+                "network": "loopback",
+                "storage": "local",
+                "region": "local",
+                "operator_identities": ["ci"],
+            },
+            "threat_model_exclusions": [
+                "authorized_operator_access",
+                "model_memorization",
+                "privileged_host_compromise",
+                "ciphertext_only_capture",
+            ],
+            "surfaces": surfaces,
+        }
+        name = f"{self.work.name}-boundary-{'with' if training else 'without'}-training.json"
+        path = self.work.parent / name
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
 
     def _upload_datasets(self) -> None:
         """The datasets' real bytes into the live bucket, under each upload session's own key."""
@@ -341,29 +501,37 @@ class Live:
             ),
         )
 
-    def _artifact_fetch(self, url: str, policy: Any, **kwargs: Any) -> Any:
-        """The seam's stand-in store, for the base artifact only: every URL asked of it is
-        recorded so the proof can show no dataset byte ever goes through it."""
-        self.fetched.append(url)
-        return self.artifact.store.fetch(url, policy, **kwargs)
-
     def command(self, *argv: str) -> tuple[int, dict[str, Any]]:
+        """One worker command through `main`, inside the process's private boundary (the
+        manifest file `SOVRA_PRIVATE_BOUNDARY` names; `self.boundary = None` is a process with
+        none). The fetch seam is left exactly as production has it."""
         patches: dict[str, Any] = {
             "BYOC_IDENTITY_KEY": lambda environ: self.server_key,  # the secret manager, swapped
-            "ARTIFACT_FETCH": self._artifact_fetch,
         }
         if self.object_store != "seaweedfs":
             patches["JOB_SOURCE"] = self._job_source
         saved = {name: getattr(cli, name) for name in patches}
+        saved_boundary = os.environ.get(pb.BOUNDARY_ENV_VAR)
         out, err = io.StringIO(), io.StringIO()
         try:
             for name, value in patches.items():
                 setattr(cli, name, value)
+            pb._RUNTIME.clear()
+            if self.boundary is None:
+                os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+            else:
+                os.environ[pb.BOUNDARY_ENV_VAR] = str(self.boundary)
+            self.seam_seen.append(cli.ARTIFACT_FETCH)
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = cli.main(list(argv), self.environ)
         finally:
             for name, value in saved.items():
                 setattr(cli, name, value)
+            pb._RUNTIME.clear()
+            if saved_boundary is None:
+                os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+            else:
+                os.environ[pb.BOUNDARY_ENV_VAR] = saved_boundary
         try:
             return code, json.loads(out.getvalue())
         except ValueError:
@@ -611,16 +779,24 @@ def section_prepare_and_run(live: Live) -> None:
                 for key, data in proof.storage.objects.items()
             ),
         )
-    dataset_keys = set(proof.keys.values())
     check(
-        f"L2 the fetch seam served the base artifact only ({len(live.fetched)} request(s)): "
-        f"never a dataset object",
-        len(live.fetched) >= 1
-        and all(
-            urlsplit(url).path.lstrip("/").partition("/")[0] == auto.t6.BUCKET
-            for url in live.fetched
+        "L2 the base artifact was fetched by the command's own production fetch: the fetch seam "
+        "was None at every command",
+        live.seam_seen != [] and all(seam is None for seam in live.seam_seen),
+    )
+    if live.artifact_server is not None:
+        asked = live.artifact_server.requests
+        dataset_keys = set(proof.keys.values())
+        check(
+            f"L2 ...over real HTTP from the artifact store declared on `training` "
+            f"({len(asked)} requests), and never for a dataset object",
+            len(asked) >= 3
+            and all(path.lstrip("/").startswith(auto.t6.BUCKET) for path in asked)
+            and not any(key in path for path in asked for key in dataset_keys),
         )
-        and not any(key in url for url in live.fetched for key in dataset_keys),
+    check(
+        f"L2 ...inside the enforced boundary, which refused nothing ({pb.refusal_events()[-3:]})",
+        live.boundary == live.boundary_file and len(pb.refusal_events()) == 0,
     )
     other = str(uuid.uuid4())
     code, refused = live.run(lease, holder, other, str(directory), digest)
@@ -777,6 +953,53 @@ def section_law12(live: Live) -> None:
     )
 
 
+def section_boundary(live: Live) -> None:
+    """FTF-R003-P5c: the private artifact store is reachable only where the enforced boundary
+    declares it on `training`."""
+    saved_experiment, saved_boundary = live.experiment, live.boundary
+    # another config hash, so another job directory: nothing is already prepared
+    live.experiment = live.create_experiment("p5c-denied", hyperparameters__max_checkpoints=48)
+    try:
+        for label, boundary in (
+            (
+                "L6 the artifact store not declared on `training` (database and upload store still declared)",
+                live.boundary_without_training,
+            ),
+            ("L6 no private boundary at all (the default policy)", None),
+        ):
+            live.boundary = boundary
+            lease, holder = live.lease()
+            before, left = live.counts(), live.left()
+            asked = [] if live.artifact_server is None else list(live.artifact_server.requests)
+            code, result = live.prepare(lease, holder, str(uuid.uuid4()))
+            check(
+                f"{label}: BLOCKED artifact_location_denied, exit 3 ({code} {result})",
+                code == cli.EXIT_BLOCKED
+                and (result.get("status"), result.get("code"))
+                == ("BLOCKED", "artifact_location_denied"),
+            )
+            check(
+                f"{label}: no beat, nothing in the work directory, no row written",
+                live.beats(lease.lease_id) == []
+                and live.left() == left
+                and live.counts() == before,
+            )
+            if live.artifact_server is not None:
+                check(
+                    f"{label}: not one request reached the artifact store",
+                    live.artifact_server.requests == asked,
+                )
+        live.boundary = saved_boundary
+        lease, holder = live.lease()
+        code, result = live.prepare(lease, holder, str(uuid.uuid4()))
+        check(
+            f"L6 the same job with the store declared on `training`: PREPARED ({code} {result})",
+            code == cli.EXIT_SUPPORTED and result.get("status") == "PREPARED",
+        )
+    finally:
+        live.experiment, live.boundary = saved_experiment, saved_boundary
+
+
 def section_fault(live: Live) -> None:
     """Last: it changes the stored bytes of the training dataset."""
     proof = live.proof
@@ -837,6 +1060,7 @@ def main() -> None:
     try:
         section_prepare_and_run(live)
         section_law12(live)
+        section_boundary(live)
         section_fault(live)
     finally:
         shutil.rmtree(live.work, ignore_errors=True)

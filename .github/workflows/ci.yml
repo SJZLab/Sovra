@@ -16,6 +16,10 @@ on:
 # different merge candidates and keep separate runs. A superseded (cancelled) run gets no
 # ci-verdict at all, so it can never read as a pass; only the newest run's verdict counts.
 # Scope: this workflow only. Release/smoke workflows and Railway deploys are untouched.
+# The workflow's token can read and nothing else, whatever the repository default is. No job here
+# writes with it (artifacts and caches use the runner's own token). A job that asks for more needs
+# its own `permissions:` block, which a [relay] PR may not add (scripts/ci_policy.py NEW_JOB_KEYS).
+permissions: read-all
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -600,6 +604,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_s3.py
       - name: FTF-0615-S4 negative-test proof (max steps over model turns -- turn max_steps + 1 refused before it is sent, call bound kept for a model-driven case, the stored unit of each ending, turn bound only where calls are not seen, a pass admits only completed, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_s4.py
+      - name: FTF-0615-F2 negative-test proof (the owed real-gateway proof prints BLOCKED_EXTERNAL and exits 2 without a gateway and its checks can fail, PostgreSQL unreachable while reading, resolving or recording -> blocked evaluation_store_unavailable and other database errors not hidden, an idempotent write's state-changing first call never counted, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_f2.py
+      - name: FTF-0615-F1 negative-test proof (status/reason pair -- migration 0063 freezes the store's table and its CHECK admits exactly those pairs, a self-consistent row with a pair outside the table refused on read, runner constants compared by value, a runaway wins over a failed model request, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_f1.py
       - name: FTF-0517 negative-test proof (Group-aware split engine, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0517.py
       - name: FTF-0518 negative-test proof (Split leakage detector, no DB required)
@@ -4421,6 +4429,8 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0614_p2_job_runner.py
       - name: Prove the stored case termination (migration 0060) against PostgreSQL 16 -- checks, row-level security, grants, integrity
         run: uv run python3 tests/integration/test_ftf_0615_s3_termination.py
+      - name: Prove the status/reason pair (migration 0063) against PostgreSQL 16 -- the certifier's probe refused by the CHECK, and refused on read in a scratch copy without it
+        run: uv run python3 tests/integration/test_ftf_0615_f1_status_reason.py
 
   evaluation-run-integration:
     # FTF-R004-P5: migration 0041 (evaluation_runs + evaluation_case_results) on real Postgres --
@@ -4495,6 +4505,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the runaway bounds through the real worker entry against PostgreSQL 16 and SeaweedFS
         run: uv run python3 tests/integration/test_ftf_0615_s5_runaway_bounds.py
+      - name: Prove the worker as a subprocess with the production registry, an idempotent write's loop state, and PostgreSQL lost mid-run (FTF-0615 F2)
+        run: uv run python3 tests/integration/test_ftf_0615_f2_real_store.py
 
   evaluation-suite-integration:
     # FTF-0601: real Postgres EvaluationSuite evidence (Section 23-30/69/
@@ -6144,6 +6156,8 @@ jobs:
         run: uv sync --all-packages --frozen --extra axolotl
       - name: Prove training-job prepare (refusals, job directory, beats, the mount reached) (FTF-R003-P5b)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p5b.py
+      - name: Prove the worker's base-artifact policy comes from the enforced boundary (FTF-R003-P5c)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p5c.py
       - name: Prove prepare then run on PostgreSQL, the object store and the real Axolotl (FTF-R003-P5b)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p5b_prepare_run.py --object-store seaweedfs
 

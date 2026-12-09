@@ -2700,11 +2700,11 @@ def boundary_fetch_suite() -> None:
     `training` endpoint is refused, and a declared one is reached through the boundary.
 
     Refused: through the live command, its fetch seam left as the worker ships it. Routed: the
-    boundary manifest declares the training object store on plain http at a private address, and
-    the command takes no connection policy (its default admits neither), so the declared store is
-    reached through `prepare_job` itself -- the function the command calls and the owner of the
-    fetch default -- with the connection policy the old stage was given; `training-job run` then
-    runs on the directory it prepared."""
+    boundary manifest declares the training object store on plain http at a private address; the
+    declared store is reached through `prepare_job` itself -- the function the command calls and
+    the owner of the fetch default -- with the connection policy the old stage was given, and
+    `training-job run` then runs on the directory it prepared. (Since FTF-R003-P5c the command
+    derives the declared endpoint's policy itself: tests/tasks/test_ftf_r003_p5c.py.)"""
     import uuid
 
     import packages.security.privacy_boundary as pb

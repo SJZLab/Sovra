@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+# mypy: disable-error-code="assignment,method-assign,index,attr-defined,arg-type,name-defined,misc"
+# ruff: noqa: E501
+"""FTF-0615 F2 -- the owed gateway proof, the store going away, the loop detector's state.
+
+* GATEWAY: tests/integration/test_ftf_0615_f2_gateway.py with no gateway (no env, part of it, a
+  non-https URL) prints BLOCKED_EXTERNAL and exits 2, never 0. Its checks are shown able to
+  fail: run with a scripted model behind the real hook they pass for identical answers and fail
+  for answers that never repeat, and for a gateway that fails every request.
+* STORE: PostgreSQL unreachable (`OperationalError` / `InterfaceError`) while the suite is read,
+  while the route is resolved, or when the run is recorded -> `blocked`,
+  `evaluation_store_unavailable`, nothing recorded (Law 17); any other database error is not
+  hidden behind that code (it propagates).
+* LOOP STATE: an idempotent write repeated (one idempotency key): the first call changes the
+  state and is never counted, so the fourth -- the third in the unchanged state -- is the loop.
+
+No database, gateway or object store is needed (the FTF-0614-P2 harness); the real-service
+halves are tests/integration/test_ftf_0615_f2_real_store.py and the gateway proof.
+
+Run: uv run python3 tests/tasks/test_ftf_0615_f2.py
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError  # noqa: E402
+from workers.evaluation import gateway_route as gr  # noqa: E402
+from workers.evaluation import job_runner as jr  # noqa: E402
+
+CID = "FTF-0615-F2"
+FAILURES: list[str] = []
+CHECKS = [0]
+GATEWAY = ROOT / "tests" / "integration" / "test_ftf_0615_f2_gateway.py"
+
+
+def check(area: str, description: str, condition: bool) -> None:
+    CHECKS[0] += 1
+    if not condition:
+        FAILURES.append(f"FAIL [{CID} {area}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            print(FAILURES[-1])
+            sys.exit(1)
+
+
+def _load(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    return module
+
+
+t15 = _load("ftf_0615_task", ROOT / "tests" / "tasks" / "test_ftf_0615.py")
+s3 = _load("ftf_0615_s3_task", ROOT / "tests" / "tasks" / "test_ftf_0615_s3.py")
+p2 = t15.p2
+adapters = _load(
+    "sovra_test_support_runaway_adapters", ROOT / "tests" / "support" / "runaway_adapters.py"
+)
+gateway = _load("ftf_0615_f2_gateway", GATEWAY)
+ROUTE = gr.GatewayRoute(
+    alias="eval-route",
+    scheme="https",
+    host="gateway.example",
+    port=443,
+    address="203.0.113.7",
+    base_path="",
+    connection_id=uuid.uuid4(),
+    credential="x",
+)
+
+
+# ---------------------------------------------------------------------------------------- GATEWAY
+
+
+def part_gateway_blocked() -> None:
+    base = {k: v for k, v in os.environ.items() if k not in gateway.NEEDS}
+    for label, extra in (
+        ("no gateway env at all", {}),
+        (
+            "no key",
+            {"SOVRA_LITELLM_GATEWAY_URL": "https://gw.example", "SOVRA_LITELLM_MODEL_ROUTE": "r"},
+        ),
+        (
+            "a blank route",
+            {
+                "SOVRA_LITELLM_GATEWAY_URL": "https://gw.example",
+                "SOVRA_LITELLM_GATEWAY_KEY": "k",
+                "SOVRA_LITELLM_MODEL_ROUTE": "  ",
+            },
+        ),
+        (
+            "a plain-http gateway",
+            {
+                "SOVRA_LITELLM_GATEWAY_URL": "http://gw.example",
+                "SOVRA_LITELLM_GATEWAY_KEY": "k",
+                "SOVRA_LITELLM_MODEL_ROUTE": "r",
+            },
+        ),
+    ):
+        done = subprocess.run(
+            [sys.executable, str(GATEWAY)],
+            cwd=str(ROOT),
+            env={**base, **extra},
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        check(
+            "GATEWAY",
+            f"{label}: BLOCKED_EXTERNAL, exit 2, never a pass ({done.returncode}, {done.stdout.strip()[:160]!r})",
+            done.returncode == 2 and done.stdout.startswith("BLOCKED_EXTERNAL"),
+        )
+
+
+def _scripted(mode: str) -> Any:
+    sent: list[int] = []
+
+    def transport(_route: Any, _body: dict[str, object]) -> object:
+        sent.append(1)
+        n = len(sent)
+        if mode == "fails":
+            raise ConnectionError("the gateway is down")
+        answer = dict(t15._ANSWER, id=f"chatcmpl-{n}", created=n)
+        if mode == "vary":
+            answer["choices"] = [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": f"answer {n}"},
+                }
+            ]
+        if mode == "abab":
+            answer["choices"] = [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "ab"[n % 2]},
+                }
+            ]
+        return answer
+
+    return transport
+
+
+def part_gateway_logic() -> None:
+    failures, count = gateway.prove(ROUTE, _scripted("same"))
+    check(
+        "GATEWAY",
+        f"its checks pass for a model that answers identically ({count} checks, {failures[:2]})",
+        failures == [] and count >= 7,
+    )
+    failures, _ = gateway.prove(ROUTE, _scripted("abab"))
+    check(
+        "GATEWAY",
+        f"... and for two alternating answers (the loop at the fifth turn, the third 'a') ({failures[:2]})",
+        failures == [],
+    )
+    failures, _ = gateway.prove(ROUTE, _scripted("vary"))
+    check(
+        "GATEWAY",
+        f"they fail for a model whose answers never repeat (no loop is no pass) ({len(failures)})",
+        any("a. a turn is refused as the loop" in f for f in failures),
+    )
+    failures, _ = gateway.prove(ROUTE, _scripted("fails"))
+    check(
+        "GATEWAY",
+        f"they fail for a gateway that fails every request ({len(failures)})",
+        any("no request failed" in f for f in failures)
+        and any("b. exactly 2 + 1 + 1 requests" in f for f in failures),
+    )
+
+
+# ------------------------------------------------------------------------------------------ STORE
+
+
+def _run(h: Any, *args: Any) -> Any:
+    """The run's result; an exception that escaped it (an untyped crash) as a result that fails
+    every check by name."""
+    from types import SimpleNamespace
+
+    try:
+        return h.run(*args)
+    except Exception as exc:  # noqa: BLE001 -- the escaped exception is the evidence
+        return SimpleNamespace(
+            status=f"raised {type(exc).__name__}",
+            code=None,
+            evaluation_run_id=None,
+            run_status=None,
+            case_outcomes=(),
+        )
+
+
+def _down(kind: type) -> BaseException:
+    return kind("SELECT 1", {}, Exception("connection refused"))
+
+
+def part_store() -> None:
+    for kind in (OperationalError, InterfaceError):
+        h = p2.Harness(load_error=_down(kind))
+        result = _run(h)
+        check(
+            "STORE",
+            f"{kind.__name__} reading the suite -> blocked evaluation_store_unavailable, nothing recorded ({result.status}, {result.code})",
+            (result.status, result.code) == ("blocked", jr.CODE_STORE_UNAVAILABLE)
+            and h.sink == []
+            and result.evaluation_run_id is None,
+        )
+    check(
+        "STORE",
+        "the code is evaluation_store_unavailable",
+        jr.CODE_STORE_UNAVAILABLE == "evaluation_store_unavailable",
+    )
+
+    for kind in (OperationalError, InterfaceError):
+        h = p2.Harness()
+        saved = jr.record_bridge_run
+
+        def failing(*_a: Any, kind: type = kind, **_k: Any) -> Any:
+            raise _down(kind)
+
+        jr.record_bridge_run = failing
+        try:
+            result = _run(h)
+        finally:
+            jr.record_bridge_run = saved
+        check(
+            "STORE",
+            f"{kind.__name__} recording the run -> blocked evaluation_store_unavailable, never recorded ({result.status}, {result.code}, {dict(result.case_outcomes)})",
+            (result.status, result.code) == ("blocked", jr.CODE_STORE_UNAVAILABLE)
+            and result.evaluation_run_id is None
+            and result.run_status is None
+            and dict(result.case_outcomes) == dict.fromkeys(("c-01", "c-02", "c-03"), "completed"),
+        )
+
+    saved_route = jr._resolve_route
+
+    def route_down(*_a: Any, **_k: Any) -> Any:
+        raise _down(OperationalError)
+
+    jr._resolve_route = route_down
+    try:
+        h = p2.Harness()
+        result = _run(h, p2.request(model_route="eval-route", gateway_connection_id=uuid.uuid4()))
+    finally:
+        jr._resolve_route = saved_route
+    check(
+        "STORE",
+        f"OperationalError resolving the route -> blocked evaluation_store_unavailable, nothing runs ({result.status}, {result.code}, {h.events})",
+        (result.status, result.code) == ("blocked", jr.CODE_STORE_UNAVAILABLE)
+        and "record" not in h.events,
+    )
+
+    # any other database error is not hidden behind the store-down code
+    for where in ("load", "record"):
+        h = p2.Harness(load_error=_down(IntegrityError) if where == "load" else None)
+        saved = jr.record_bridge_run
+        if where == "record":
+
+            def integrity(*_a: Any, **_k: Any) -> Any:
+                raise _down(IntegrityError)
+
+            jr.record_bridge_run = integrity
+        try:
+            try:
+                result = h.run()
+                got: str = f"returned {result.status}/{result.code}"
+            except IntegrityError:
+                got = "raised IntegrityError"
+        finally:
+            jr.record_bridge_run = saved
+        check(
+            "STORE",
+            f"an IntegrityError while {where}ing is not reported as the store being down ({got})",
+            got == "raised IntegrityError",
+        )
+
+
+# ------------------------------------------------------------------------------------- LOOP STATE
+
+
+def part_loop_state() -> None:
+    adapter = adapters.build(adapters.IdempotentWrite)
+    h = p2.Harness()
+    result = h.run(
+        p2.request(
+            expected_source_fingerprint=adapter.attest().source_fingerprint,
+            limits=p2.limits(
+                max_steps=6, allowed_tools=frozenset({"search_records", "create_note"})
+            ),
+        ),
+        adapter=adapter,
+    )
+    check(
+        "LOOP STATE",
+        f"the first idempotent write changes the state and is not counted: the fourth is the loop ({adapter.refusals})",
+        adapter.refusals == [None, None, None, "loop_detected", "loop_detected"],
+    )
+    terms = s3._terminations(h) if h.sink else {}
+    got = terms.get("c-01")
+    check(
+        "LOOP STATE",
+        f"the case ends loop_detected, model_fail, 4 real calls ({result.status}, {h.categories().get('c-01')}, {got})",
+        result.status == "recorded"
+        and h.categories().get("c-01") == "model_fail"
+        and got is not None
+        and (got.reason, got.steps_used, got.step_unit) == ("loop_detected", 4, "tool_dispatch"),
+    )
+
+
+def main() -> None:
+    part_gateway_blocked()
+    part_gateway_logic()
+    part_store()
+    part_loop_state()
+    if FAILURES:
+        for failure in FAILURES[:80]:
+            print(failure, file=sys.stderr)
+        print(f"{CID}: {len(FAILURES)} failure(s) of {CHECKS[0]} checks", file=sys.stderr)
+        sys.exit(1)
+    print(f"{CID} gateway, store and loop state: all {CHECKS[0]} checks passed")
+
+
+if __name__ == "__main__":
+    main()

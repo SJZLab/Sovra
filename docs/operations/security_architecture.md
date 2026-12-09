@@ -627,14 +627,16 @@ controls:
     title: A training job is prepared only on its own approved dataset version, with no held-out data
     areas: [tenant_isolation_rls, private_data_path]
     status: merged-unreviewed
-    tasks: [FTF-R003-P5a, FTF-R003-P5b]
+    tasks: [FTF-R003-P5a, FTF-R003-P5b, FTF-R003-P5c]
     implementation:
       - workers/training/training_job_prepare.py::prepare_job
       - workers/training/training_job_prepare.py::SqlJobSource
       - workers/training/training_data_mount.py::TrainingDataMount
       - apps/api/app/datasets/dataset_record_reader.py::read_dataset_records
+      - workers/training/base_artifact_loading.py::worker_artifact_policy
     tests:
       - tests/tasks/test_ftf_r003_p5b.py
+      - tests/tasks/test_ftf_r003_p5c.py
       - tests/integration/test_ftf_r003_p5b_prepare_run.py
       - tests/tasks/test_ftf_r003_p5a.py
       - tests/integration/test_ftf_r003_p5a_mount.py
@@ -643,7 +645,7 @@ controls:
     proof: >-
       The training-job prepare command reads the stored experiment, its base artifact and its split manifest as the application role in the organization's tenant-scoped session, under the same lease check training-job run makes; a dataset version of another project or organization is dataset_version_not_found, one that is not locked is dataset_version_not_approved, one whose frozen hash is not the experiment's is dataset_version_changed; every served row's role and every source dataset's purpose, project and approved mapping is checked before any work (a held-out row or source is refused), and again by the mount, which binds each record to the manifest's normalized hash and never replaces an existing data directory; each of these refusals sends no heartbeat and writes nothing; the job directory is prepared under an exclusively created, locked owner marker and a prepare removes only its own lease's unfinished work; the compile records the organization and project that training-job run then requires.
     limits: >-
-      The base artifact is fetched with the default connection policy (no private-address allowlist), so a worker command cannot yet name a policy for a private object-store endpoint; the first heartbeat is sent when the mount begins, so the base artifact's download counts against the lease's first-beat window; a lost lease whose work does not stop within the grace leaves its directory and marker for an operator, as does a prepare killed under a lease that then ends; the signed job-spec receive and the activity that invokes prepare then run are FTF-0801; cuda is proven on a simulated GPU profile only (docs/certifications/gpu-owed.md).
+      A worker command names no connection policy of its own: the base artifact is fetched under the default (no private address, no plain http) unless the enforced private boundary declares the object store's exact scheme, host and port on the training surface, and then under that one endpoint's policy only (FTF-R003-P5c); with no boundary a private object store is not reachable at all; the first heartbeat is sent when the mount begins, so the base artifact's download counts against the lease's first-beat window; a lost lease whose work does not stop within the grace leaves its directory and marker for an operator, as does a prepare killed under a lease that then ends; the signed job-spec receive and the activity that invokes prepare then run are FTF-0801; cuda is proven on a simulated GPU profile only (docs/certifications/gpu-owed.md).
   - id: C-PROV-01
     title: Provisioning security policies for the training namespace
     areas: [provisioning_policies, network_egress_policy]

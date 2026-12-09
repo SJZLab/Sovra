@@ -305,6 +305,12 @@ RELAY_FORBIDDEN_EXACT = {
     "scripts/data_exposure_check.py",
     "scripts/validate_spec.py",
     "scripts/check_test_harness.py",
+    # The proofs of this file (the judging script is the base copy; its tests are not relay work).
+    "tests/unit/test_ci_policy.py",
+    # The Law 18 end-state judge and its two proofs (a migration and a weaker judge in one PR).
+    "tests/security/rls_end_state.py",
+    "tests/integration/test_rls_end_state.py",
+    "tests/unit/test_rls_end_state_rules.py",
 }
 RELAY_FORBIDDEN_PREFIXES = (".github/workflows/",)
 # The relay is told to add its new test as a CI job (Relay STEP 5), so ci.yml alone is allowed,
@@ -346,12 +352,14 @@ def _job_blocks(text: str) -> tuple[str, dict[str, str]]:
             blocks[current].append(line)
         else:
             head.append(line)
-    return "".join(head), {k: "".join(v).rstrip() for k, v in blocks.items()}
+    return "".join(head), {k: "".join(v).rstrip("\n") for k, v in blocks.items()}
 
 
 def _additive_only(before: str, after: str) -> str | None:
     """None if `after` is `before` plus whole new list items (steps, or `needs` entries) only;
-    otherwise a description of the first non-additive change."""
+    otherwise a description of the first non-additive change. Every inserted line must be part of
+    a list item: a line that starts one, or text indented under it. A job-level key that follows
+    an inserted step (`permissions:`, `continue-on-error:`, `name:`) is not."""
     a, b = before.splitlines(), after.splitlines()
     for op, i1, _i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if op == "equal":
@@ -363,24 +371,183 @@ def _additive_only(before: str, after: str) -> str | None:
         added = b[j1:j2]
         if not added[0].startswith("      - "):
             return f"inserted text does not start a new step/list item: {added[0].strip()[:80]!r}"
+        for line in added:
+            if line and not line.startswith(("      - ", "        ")):
+                return f"inserted line is not part of a step/list item: {line.strip()[:80]!r}"
+            if STEP_NEVER_FAILS in line:
+                return f"inserted step may not set {STEP_NEVER_FAILS}: {line.strip()[:80]!r}"
         nxt = a[i1] if i1 < len(a) else ""
         if nxt and not (nxt.startswith("      - ") or re.match(r"^    \S", nxt)):
             return f"inserted inside an existing step, before: {nxt.strip()[:80]!r}"
     return None
 
 
+# The jobs that decide scope, policy, the mutation result and the verdict. A step added to one of
+# them runs in the same workspace as the job's own steps and could rewrite what those steps read
+# (the base copy of this script, the allowlist, the test selection), so a [relay] PR may not add
+# one: the first three stay byte-identical, and the verdict job may only gain `needs` entries.
+FROZEN_JOBS = ("classify", "relay-policy", "mutation-gate")
+VERDICT_JOB = "ci-verdict"
+NEEDS_ITEM = re.compile(r"^      - ([A-Za-z0-9_-]+)$")
+PLAIN_JOB_HEADER = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*):$")
+# Words YAML 1.1 reads as a boolean or null: as a job id they are not the string they look like.
+YAML_WORDS = frozenset({"null", "true", "false", "yes", "no", "on", "off", "y", "n"})
+# The job-level keys a job added by a [relay] PR may use: the ones ordinary jobs here use. Not
+# among them, on purpose: `permissions` (the workflow's token is read-only; with `checks: write` a
+# job could post a check run), `name` (a job named like the verdict job shows up as a second,
+# later check of that name), `continue-on-error` (a failed job would report success), `uses`,
+# `secrets`, `concurrency` and `environment`.
+NEW_JOB_KEYS = frozenset(
+    {
+        "runs-on",
+        "needs",
+        "if",
+        "timeout-minutes",
+        "env",
+        "services",
+        "steps",
+        "strategy",
+        "defaults",
+        "container",
+        "outputs",
+    }
+)
+PLAIN_JOB_KEY = re.compile(r"^    ([A-Za-z-]+):(?: .*)?$")
+STEP_NEVER_FAILS = "continue-on-error"
+
+
+def _new_job_problems(job: str, body: str) -> list[str]:
+    """A job a [relay] PR adds: its keys sit at indent 4, each a plain `key:` from NEW_JOB_KEYS.
+    Checked on the text, so a quoted, flow-style or otherwise respelled key is refused rather
+    than read."""
+    lines = [ln for ln in body.split("\n")[1:] if ln.strip() and not ln.lstrip(" ").startswith("#")]
+    if not lines:
+        return [f"ci.yml: new job {job!r} has no body"]
+    problems: list[str] = []
+    first = len(lines[0]) - len(lines[0].lstrip(" "))
+    if first != 4:
+        problems.append(f"ci.yml: new job {job!r} does not start with a job-level key at indent 4")
+    for line in lines:
+        if STEP_NEVER_FAILS in line:
+            problems.append(f"ci.yml: new job {job!r} may not set {STEP_NEVER_FAILS}")
+        if len(line) - len(line.lstrip(" ")) != 4:
+            continue
+        m = PLAIN_JOB_KEY.match(line)
+        if not m or m.group(1) not in NEW_JOB_KEYS:
+            problems.append(
+                f"ci.yml: new job {job!r} has a job-level line a [relay] PR may not add: "
+                f"{line.strip()[:60]!r}"
+            )
+    return problems
+
+
+def _text_shape(text: str) -> list[str]:
+    """What the line-based comparison below relies on, checked on the head a [relay] PR proposes.
+
+    The comparison splits lines the way Python does and finds jobs by a plain `  id:` line. YAML
+    disagrees with both in corners: a form feed, NEL or U+2028 is a line break to Python and not
+    to YAML (text after one, inside a comment, would be read here as a job header and hide the
+    real job from the comparison), a no-break space survives where a space is stripped, and a
+    key written `"id":`, `id :` or `? id` is a job to YAML and not to this file. So the head must
+    use only printable characters, spaces and newlines, every line at job level must be a plain
+    `  id:` header or a comment, and no job id may appear twice."""
+    problems: list[str] = []
+    odd = sorted({c for c in text if c not in " \n" and (c.isspace() or not c.isprintable())})
+    if odd:
+        shown = ", ".join(f"U+{ord(c):04X}" for c in odd[:5])
+        problems.append(
+            "ci.yml: contains a character that is not printable text, a space or a newline "
+            f"({shown}); tabs, carriage returns and other separators are refused"
+        )
+    lines = text.split("\n")
+    seen: dict[str, int] = {}
+    in_jobs = False
+    for line in lines:
+        if line == "jobs:":
+            in_jobs = True
+            continue
+        if not in_jobs or not line.strip() or line.lstrip(" ").startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            in_jobs = False  # a top-level key: the header comparison judges it
+            continue
+        if indent >= 4:
+            continue
+        m = PLAIN_JOB_HEADER.match(line)
+        if not m or m.group(1).lower() in YAML_WORDS:
+            problems.append(
+                f"ci.yml: line at job level is not a plain `  job-id:` header: {line[:60]!r}"
+            )
+        else:  # GitHub compares job ids without regard to case
+            seen[m.group(1).lower()] = seen.get(m.group(1).lower(), 0) + 1
+    problems += [f"ci.yml: job {job!r} is defined {n} times" for job, n in seen.items() if n > 1]
+    return problems
+
+
+def _needs_only(before: str, after: str, new_jobs: set[str]) -> str | None:
+    """None if `after` is `before` plus new entries in its block-form `needs:` list, each naming
+    once a job this PR adds; otherwise a description of the first other change."""
+    a, b = before.split("\n"), after.split("\n")
+    if "    needs:" not in a:
+        return "it has no block-form `needs:` list"
+    start = a.index("    needs:")
+    end = start + 1
+    while end < len(a) and NEEDS_ITEM.match(a[end]):
+        end += 1
+    added: list[str] = []
+    for op, i1, _i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        if op != "insert":
+            return f"line {i1 + 1} changed or removed: {a[i1].strip()[:80]!r}"
+        if not start < i1 <= end:
+            return f"text inserted outside the `needs:` list: {b[j1].strip()[:80]!r}"
+        for line in b[j1:j2]:
+            m = NEEDS_ITEM.match(line)
+            if not m or m.group(1) not in new_jobs:
+                return (
+                    "inserted line is not a `needs` entry naming a job this PR adds: "
+                    f"{line.strip()[:80]!r}"
+                )
+            added.append(m.group(1))
+    repeated = sorted({j for j in added if added.count(j) > 1})
+    if repeated:
+        return f"`needs` entry added more than once: {', '.join(repeated)}"
+    return None
+
+
 def ci_yml_violations(base_text: str, head_text: str) -> list[str]:
     """A [relay] PR may only ADD to ci.yml: new jobs, new steps, new `needs` entries. The
     workflow header (triggers, concurrency) and every existing line stay as they are, so an
-    added step can never edit, weaken or skip an existing check."""
-    problems: list[str] = []
+    added step can never edit, weaken or skip an existing check. The governance jobs are
+    stricter (FROZEN_JOBS, VERDICT_JOB): no step may be added to them at all. A job the PR adds
+    uses only the job-level keys in NEW_JOB_KEYS: no `permissions`, `name` or
+    `continue-on-error`."""
+    problems: list[str] = _text_shape(head_text) if head_text != base_text else []
     base_head, base_jobs = _job_blocks(base_text)
     head_head, head_jobs = _job_blocks(head_text)
-    if base_head.strip() != head_head.strip():
+    if base_head.rstrip("\n") != head_head.rstrip("\n"):
         problems.append("ci.yml: the workflow header (on/concurrency/top-level keys) changed")
+    new_jobs = set(head_jobs) - set(base_jobs)
+    for job in sorted(new_jobs):
+        problems.extend(_new_job_problems(job, head_jobs[job]))
     for job, body in base_jobs.items():
         if job not in head_jobs:
             problems.append(f"ci.yml: existing job {job!r} was removed")
+            continue
+        if job in FROZEN_JOBS:
+            if body != head_jobs[job]:
+                problems.append(
+                    f"ci.yml: governance job {job!r} changed; a [relay] PR may not add to it"
+                )
+            continue
+        if job == VERDICT_JOB:
+            why = _needs_only(body, head_jobs[job], new_jobs)
+            if why:
+                problems.append(
+                    f"ci.yml: governance job {job!r} may only gain `needs` entries: {why}"
+                )
             continue
         why = _additive_only(body, head_jobs[job])
         if why:
