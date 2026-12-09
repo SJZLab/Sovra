@@ -61,6 +61,7 @@ t3, t2 = p4.t3, p4.t2
 from sqlalchemy.exc import IntegrityError, OperationalError  # noqa: E402
 from workers.training import __main__ as cli  # noqa: E402
 from workers.training import run_metrics_ingest as ri  # noqa: E402
+from workers.training import training_job as tj  # noqa: E402
 from workers.training import worker_heartbeat as wh  # noqa: E402
 
 from app.compute.device_lease_store import DeviceLeaseActor  # noqa: E402
@@ -362,6 +363,119 @@ def part_g_ingest() -> None:
         slow.stopped == {"status": "FAILED", "code": "metrics_ingest_stuck"},
     )
     time.sleep(1.2)
+    part_g_branches(source)
+
+
+def part_g_branches(source: Path) -> None:
+    """Each branch of the ingest's skip and stop logic, observed on its own."""
+    output = t3.scratch("both") / "output"
+    output.mkdir(parents=True)
+    for name in ("checkpoint-4", "checkpoint-8"):
+        shutil.copytree(source / name, output / name)
+    reads: list[int] = []
+
+    def counted(path: Path, step: int) -> Any:
+        reads.append(step)
+        return ri.training_metrics(path, step)
+
+    store = Writes()
+    run = ingest(store, output, read_checkpoint=counted)
+    run.poll()
+    check(
+        "G21",
+        f"one poll with two whole checkpoints reports both, 1..8 ({steps_of(store.calls)})",
+        steps_of(store.calls) == list(range(1, 9)) and reads == [4, 8],
+    )
+    run.poll()
+    check("G22", f"a checkpoint already reported is never read again ({reads})", reads == [4, 8])
+    calls = len(store.calls)
+    old_train = [p for c in store.calls for p in c["train"]]
+    old_evals = [e for c in store.calls for e in c["evals"]]
+    run._write(old_train, old_evals)
+    check("G23", "a write of nothing new sends nothing", len(store.calls) == calls)
+    run._write([], [], memory=[(-1, 5)])
+    check(
+        "G24",
+        "memory alone is written",
+        len(store.calls) == calls + 1 and store.calls[-1]["memory"] == [(-1, 5)],
+    )
+    run._write([], [], end_step=8)
+    check(
+        "G25",
+        "an end row alone is written",
+        len(store.calls) == calls + 2 and store.calls[-1]["end_step"] == 8,
+    )
+    fresh = Writes()
+    single = ingest(fresh, output)
+    single._write([(1, 0.5, 2.0, 0.001, 1.0, 10)], [])
+    single._write([], [(0, 3.0)])
+    check(
+        "G26",
+        f"new steps alone, then a new evaluation alone, are each written ({[(steps_of([c]), c['evals']) for c in fresh.calls]})",
+        len(fresh.calls) == 2
+        and steps_of(fresh.calls[:1]) == [1]
+        and fresh.calls[1]["evals"] == [(0, 3.0)],
+    )
+    # A refusal at the first checkpoint: the second is never read, and nothing is ever written
+    # again for the attempt even once the store would accept.
+    reads.clear()
+    refusing = Writes(refuse="stale_epoch")
+    stopped = ingest(refusing, output, read_checkpoint=counted)
+    stopped.poll()
+    check("G27", f"after a refusal the poll reads no further checkpoint ({reads})", reads == [4])
+    refusing.refuse = None
+    stopped._write([(9, 1.0, 1.0, 0.0, 0.0, 99)], [], memory=[(-1, 1)], end_step=9)
+    check(
+        "G28",
+        "a stopped attempt writes nothing more, even when the store would accept",
+        refusing.calls == [] and stopped.stopped is not None,
+    )
+    # A trainer_state.json that is a symbolic link is never followed.
+    linked = t3.scratch("link") / "output"
+    (linked / "checkpoint-4").mkdir(parents=True)
+    for item in (source / "checkpoint-4").iterdir():
+        if item.name != "trainer_state.json":
+            shutil.copy(item, linked / "checkpoint-4" / item.name)
+    (linked / "checkpoint-4" / "trainer_state.json").symlink_to(
+        source / "checkpoint-4" / "trainer_state.json"
+    )
+    reads.clear()
+    follow = ingest(Writes(), linked, read_checkpoint=counted)
+    follow.poll()
+    check(
+        "G29",
+        f"a symlinked trainer_state.json is never read ({reads})",
+        reads == [] and follow._store.calls == [] and follow.stopped is None,
+    )
+
+    def deep(path: Path, step: int) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    broken = ingest(Writes(), output, read_checkpoint=deep)
+    broken.poll()
+    check(
+        "G30",
+        f"any other read error stops reporting as metrics_internal_error, never escapes ({broken.stopped})",
+        broken.stopped == {"status": "FAILED", "code": "metrics_internal_error"},
+    )
+    for spelling in ("CUDA", " cuda", "gpu", "CPU"):
+        receipt = SimpleNamespace(
+            metrics=(),
+            eval_metrics=(),
+            gpu_indices=(0,),
+            preflight_memory=SimpleNamespace(device=spelling, peak_bytes=(100,)),
+        )
+        try:
+            ri.metric_points(receipt)
+        except ValueError:
+            check("G31", f"a device spelled {spelling!r} is refused, never guessed", True)
+        else:
+            check("G31", f"a device spelled {spelling!r} is refused, never guessed", False)
+    check(
+        "G32",
+        "training_job's receipt mapping is the ingest's",
+        tj._metric_points is ri.metric_points,
+    )
 
 
 # --- H: through `training-job run` --------------------------------------------------------------

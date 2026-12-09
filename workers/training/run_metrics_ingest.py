@@ -178,11 +178,19 @@ class MetricsIngest:
             for step, path in sorted(steps):
                 if step <= self.last_step:
                     continue
+                if (path / "trainer_state.json").is_symlink():
+                    # The trainer writes a regular file: a link could point at another job's
+                    # numbers. Never followed; the run's own content check refuses it at the end.
+                    continue
                 try:
                     points, evals = self._read(path, step)
                 except AxolotlRunError:
                     # still being written (or not a whole log yet): read again next poll
                     continue
+                except Exception as fault:  # noqa: BLE001 -- reported, never a changed run status
+                    _LOG.error("run metrics read failed: %s", type(fault).__name__)
+                    self.stopped = {"status": "FAILED", "code": "metrics_internal_error"}
+                    return
                 self._write(
                     [
                         (p.step, p.epoch, p.loss, p.learning_rate, p.grad_norm, p.trainable_tokens)
