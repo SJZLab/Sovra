@@ -1579,6 +1579,7 @@ def direct_suite() -> None:
         f"I6 the directory was completed between B's first look and B's lock: ALREADY_PREPARED "
         f"under the lock, never redone ({outcome.status})",
         outcome.status == "ALREADY_PREPARED"
+        and outcome.job_directory == str(job_dir(case))
         and outcome.inputs_sha256
         == hashlib.sha256((job_dir(case) / "axolotl" / "compiled.json").read_bytes()).hexdigest(),
     )
