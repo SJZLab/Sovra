@@ -922,6 +922,48 @@ def part_store_status_reasons() -> None:
                     ),
                 ),
             )
+    # an invoked case that returned no result reported no count: on a backend whose calls are not
+    # seen, a no-result reason (admitted by its status) with a reported count is refused -- every
+    # earlier check admits the row; with no count it is accepted
+    unscored = next(
+        i for i, c in enumerate(categories) if c in ("infra_error", "tool_fail", "timeout")
+    )
+    for reason in ("adapter_exception", "case_deadline_exceeded", "adapter_contract_violation"):
+        for count in (0, 3):
+            with r5.sqlite_world() as w:
+                refuses(
+                    w,
+                    f"refused: a {categories[unscored]} case with the no-result reason {reason} and a reported count of {count}",
+                    "invalid_evaluation_run",
+                    lambda w=w, reason=reason, count=count: r5.record(
+                        w,
+                        s3._with_terms(
+                            w,
+                            swapped(
+                                unscored,
+                                Term(reason, "calls_unobserved", count, "reported_tool_call", None),
+                            ),
+                        ),
+                    ),
+                )
+        with r5.sqlite_world() as w:
+            check(
+                "STORE",
+                f"accepted: the same {reason} row with no count",
+                r5.code_of(
+                    lambda w=w, reason=reason: r5.record(
+                        w,
+                        s3._with_terms(
+                            w,
+                            swapped(
+                                unscored,
+                                Term(reason, "calls_unobserved", None, "reported_tool_call", None),
+                            ),
+                        ),
+                    )
+                )
+                is None,
+            )
     check(
         "STORE",
         "the mapping names every status, pass admits only completed, and only model_fail admits a runaway",
