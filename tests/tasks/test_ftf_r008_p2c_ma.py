@@ -15,6 +15,12 @@ MA2 L21's verdict: a recovered component holds; a success, a raw error or a refu
     TrackingUnavailableError (MLflow client), ArgillaUnavailableError (Argilla client, which the
     review routes return as 503 argilla_unavailable), secret_backend_error (the secret resolver's
     typed state). run_live runs L21 before L10's regenerate.
+MA3 the compact placement's envelope (infra/internal/dependency-inventory.yaml): one per long-running
+    service compose starts on a CPU host, on the entry that runs it (S20, its faults RED); P16's
+    comparison fails closed (a value over its ceiling, a service or metric not measured) and reads
+    `docker stats` units exactly; the live run measures before any check that stops a service, and
+    ci.yml's internal-placement-integration job uploads the raw results with the pinned
+    upload-artifact action.
 
 Under MUTATION_GATE_MUTANT=1 the first failed check ends the run (tests/tasks/ftf_1003_mutant_exit.py).
 """
@@ -83,6 +89,11 @@ def _quiet(call: Any) -> tuple[Any, str]:
 production = _load(
     "internal_production_for_r008p2cma", "tests/integration/test_internal_production.py"
 )
+placement = _load(
+    "internal_placement_for_r008p2cma", "tests/integration/test_internal_placement.py"
+)
+CI = ROOT / ".github/workflows/ci.yml"
+UPLOAD_ACTION = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 
 
 # -- MA1 -----------------------------------------------------------------------------------------
@@ -198,9 +209,83 @@ def ma2_l21_verdict() -> None:
     )
 
 
+# -- MA3 -----------------------------------------------------------------------------------------
+
+
+def ma3_envelope() -> None:
+    texts = placement.read_sources()
+    errors = [e for e in placement.check_static(texts) if e.startswith("S20")]
+    check(
+        "MA3",
+        "S20: an envelope for exactly the long-running services, each on its own entry",
+        not errors,
+        errors,
+    )
+    envelope = placement.declared_envelope()
+    check(
+        "MA3",
+        f"the envelope covers the compact profile's {len(envelope)} long-running services (vLLM's gpu profile excepted)",
+        len(envelope) >= 14
+        and "vllm" not in envelope
+        and {"postgres", "opensearch", "factory-api", "factory-web"} <= set(envelope),
+        sorted(envelope),
+    )
+    s20 = [f for f in placement.FAULTS if f[2] == "S20"]
+    reds = 0
+    for _name, mutate, _tag in s20:
+        reds += any(e.startswith("S20:") for e in placement.check_static(mutate(texts)))
+    check("MA3", f"S20's faults each turn it RED ({reds} of {len(s20)})", reds == len(s20) >= 3)
+    missed, out = _quiet(placement.envelope_selftest)
+    print(out, end="")
+    check(
+        "MA3",
+        f"P16's comparison and parsing hold and its {out.count('-> RED (P16)')} faults are RED",
+        missed == 0 and out.count("-> RED (P16)") >= 8,
+        missed,
+    )
+    ceiling = {"x": {"cpu_percent": 10, "memory_mib": 10, "connections": 10}}
+    at = {
+        p: {"x": {"cpu_percent": 10, "memory_mib": 10, "connections": 10}} for p in ("idle", "load")
+    }
+    over = {
+        p: {"x": {"cpu_percent": 10, "memory_mib": 10.001, "connections": 10}}
+        for p in ("idle", "load")
+    }
+    check(
+        "MA3",
+        "the comparison is strictly 'above the ceiling' (equal is within, any excess is RED)",
+        placement.envelope_breaches(at, ceiling) == []
+        and len(placement.envelope_breaches(over, ceiling)) == 2,
+    )
+    source = Path(placement.__file__).read_text(encoding="utf-8")
+    live = source[source.index("def live(secrets_env") :]
+    check(
+        "MA3",
+        "the live run measures after P10 and before the checks that stop a service",
+        live.index("# P10 (FTF-R008-P1b)")
+        < live.index("measure_live(env)")
+        < live.index("health_live_checks(env)"),
+    )
+    ci = CI.read_text(encoding="utf-8")
+    job = ci[
+        ci.index("  internal-placement-integration:") : ci.index(
+            "  internal-production-integration:"
+        )
+    ]
+    check(
+        "MA3",
+        "internal-placement-integration uploads reports/placement-measure.json with the pinned upload-artifact action, always",
+        UPLOAD_ACTION in job
+        and "path: reports/placement-measure.json" in job
+        and "if: always()" in job
+        and str(placement.MEASURE_REPORT.relative_to(ROOT)) == "reports/placement-measure.json",
+    )
+
+
 def main() -> int:
     ma1_inventory()
     ma2_l21_verdict()
+    ma3_envelope()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{CID}: {len(FAILURES)} check(s) failed")

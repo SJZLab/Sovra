@@ -155,6 +155,21 @@
           },
           "description": "INTERNAL_PRODUCTION (FTF-R008-P2c-MA): a single-replica component the chart deploys makes no availability claim; this records the effect of losing its pod and the recovery path, proven live by L21."
         },
+        "envelope": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[a-z][a-z0-9-]{1,62}$"},
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["cpu_percent", "memory_mib", "connections"],
+            "properties": {
+              "cpu_percent": {"type": "number", "exclusiveMinimum": 0, "description": "Ceiling on `docker stats` CPU % (100 = one core), any sample."},
+              "memory_mib": {"type": "integer", "minimum": 1, "description": "Ceiling on the container's memory use in MiB, any sample."},
+              "connections": {"type": "integer", "minimum": 1, "description": "Ceiling on established TCP connections in the container's network namespace, any sample."}
+            }
+          },
+          "description": "INTERNAL_COMPACT (FTF-R008-P2c-MA): for each long-running compose service of this entry, the declared resource envelope of the compact profile. The live placement test measures every service at idle and under the API smoke load (P16) and fails when any measured value exceeds it."
+        },
         "factory_reachable": {
           "type": "boolean",
           "description": "For a component the Factory calls: whether the Factory's own client can authenticate to it as deployed here. False is stated, never hidden."

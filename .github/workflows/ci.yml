@@ -6747,6 +6747,13 @@ jobs:
         run: uv sync --all-packages
       - name: Build, boot and probe the internal compact placement
         run: uv run python3 tests/integration/test_internal_placement.py
+      - name: Upload the compact placement's measurements (FTF-R008-P2c-MA P16 raw results, no secret)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: internal-placement-measure
+          path: reports/placement-measure.json
+          if-no-files-found: warn
       - name: FTF-0809-P3 -- the deployed orphan sweeper with nobody invoking a CLI (compose; reuses the Factory image built above)
         run: uv run python3 tests/integration/test_ftf_0809_p3_sweeper_service.py
       - name: FTF-0809-P3-F1 -- the deployed sweeper on a SIMULATED GPU (the shipped service via docker compose run, a scripted nvidia-smi from tests/ added only by -v and -e on that command line, owner rule 2026-12-02; no compose file added); a free device's never-beaten lease released and CLEARED, a busy one held RECONCILIATION_REQUIRED, both kill points re-driven, no pid in any log (reuses the Factory image built above)

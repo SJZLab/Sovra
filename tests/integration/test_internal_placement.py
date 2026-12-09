@@ -52,6 +52,8 @@ Static part (no Docker; `--static-only`), each check shown able to fail on a mut
       creates and gives to the worker's uid (A7).
   S08 also pins (P1-F1): every internal network is gateway-isolated (the host has no address on
       it) and has no IPv6.
+  S20 (P2c-MA) the compact profile's declared envelope (CPU, memory and connection ceilings) covers
+      exactly the long-running services compose starts on a CPU host, each on its own entry.
 
 Live part (Docker): `docker compose build` and `up --wait` on the real images, then from a
 separate container on each private network, every store refuses a client with no credential and
@@ -95,6 +97,10 @@ one with a wrong credential, and each component's identity is held to its own sc
       its own to write (A7); the training worker reaches its object store and is
       BLOCKED without an NVIDIA GPU (exit 3); the evaluation worker reads through Postgres as
       sovra_app and an unknown suite is not_found (exit 3).
+  P16 (P2c-MA) every enveloped service's CPU, memory and established connections, at idle and under
+      the API smoke load (P10's front-door calls from 8 clients for 30 s), written raw to
+      reports/placement-measure.json (CI uploads it); RED when any value exceeds the declared
+      envelope, and shown RED on the live measurements by a ceiling just below one of them.
   vLLM (profile `gpu`) is not started on a CPU host: its live probe is owed on real hardware
   (docs/certifications/gpu-owed.md).
 
@@ -985,7 +991,38 @@ def check_static(t: Texts) -> list[str]:
         f"SOVRA_TRAINING_WORK_DIR {work_dir!r} is not created for uid {uid} in the Factory image",
     )
     check_upload_store(t, compose, check)
+    check_envelope(compose, inv, check)
     return errors
+
+
+def check_envelope(
+    compose: dict[str, Any], inv: dict[str, Any], check: Callable[..., None]
+) -> None:
+    """S20 (FTF-R008-P2c-MA): the compact profile's declared envelope covers exactly the
+    long-running services compose starts on a CPU host (every `listens` service outside a profile),
+    each on the entry that runs it; P16 measures them against it."""
+    services = compose.get("services") or {}
+    long_running = {
+        s
+        for e in inv["entries"]
+        for s in (e.get("listens") or {})
+        if not (services.get(s) or {}).get("profiles")
+    }
+    declared: dict[str, Any] = {}
+    for e in inv["entries"]:
+        for s, ceiling in (e.get("envelope") or {}).items():
+            check("S20", s not in declared, f"{s} has two envelopes")
+            check(
+                "S20",
+                s in (e.get("compose_services") or []),
+                f"{e['id']} declares an envelope for {s}, which it does not run",
+            )
+            declared[s] = ceiling
+    check(
+        "S20",
+        set(declared) == long_running,
+        f"envelopes for {sorted(declared)}; the long-running services are {sorted(long_running)}",
+    )
 
 
 def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., None]) -> None:
@@ -1204,6 +1241,30 @@ def _re(key: str, pattern: str, new: str) -> Callable[[Texts], Texts]:
 EXTRA_SERVICE = "\n  sidecar:\n    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    networks: [data]\n"
 
 FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
+    # S20 (FTF-R008-P2c-MA) the declared envelope
+    (
+        "the web front door's envelope left out",
+        _re("inventory", r"^    envelope: \{factory-web: [^\n]*\n", ""),
+        "S20",
+    ),
+    (
+        "an envelope for vLLM (the gpu profile: not started on a CPU host, never measured)",
+        _sub(
+            "inventory",
+            "    listens: {vllm: [8000]}\n",
+            "    listens: {vllm: [8000]}\n    envelope: {vllm: {cpu_percent: 100, memory_mib: 100, connections: 1}}\n",
+        ),
+        "S20",
+    ),
+    (
+        "Redis's envelope declared on the OpenBao entry",
+        _sub(
+            "inventory",
+            "    envelope: {openbao: {",
+            "    envelope: {redis: {cpu_percent: 1, memory_mib: 1, connections: 1}, openbao: {",
+        ),
+        "S20",
+    ),
     (
         "Redis's health check given its password as an argument",
         _sub(
@@ -2141,6 +2202,7 @@ def run_static() -> int:
         print("FAIL clean sources no longer pass after the faults")
         return 1
     missed += gate_verdict_faults()
+    missed += envelope_selftest()
     if missed:
         print(f"FTF-R008 placement static: {missed} fault(s) not detected")
         return 1
@@ -2642,6 +2704,309 @@ def run_in(
         args += ["--entrypoint", entrypoint]
     out = sh([*args, image, *script], timeout=300)
     return (out.stdout + out.stderr).strip()
+
+
+# -- P16 (FTF-R008-P2c-MA): the compact profile measured against its declared envelope ------------
+
+MEASURE_REPORT = ROOT / "reports" / "placement-measure.json"
+METRICS = ("cpu_percent", "memory_mib", "connections")
+LOAD_SECONDS = 30
+LOAD_CLIENTS = 8
+_UNITS = {
+    "b": 1 / 1048576,
+    "kib": 1 / 1024,
+    "kb": 1 / 1024,
+    "mib": 1,
+    "mb": 1,
+    "gib": 1024,
+    "gb": 1024,
+}
+
+# Established TCP connections in a container's network namespace (both ends of a connection inside
+# it count once each).
+_ESTABLISHED = r"""
+n = 0
+for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        rows = open(name).read().splitlines()[1:]
+    except OSError:
+        continue
+    n += sum(1 for row in rows if row.split()[3] == "01")
+print(n)
+"""
+
+
+def memory_mib(usage: str) -> float:
+    """`docker stats` MemUsage ("123.4MiB / 7.7GiB") -> the used part in MiB."""
+    m = re.match(r"^\s*([0-9.]+)\s*([A-Za-z]+)\s*/", usage or "")
+    if not m or m.group(2).lower() not in _UNITS:
+        raise ValueError(f"unreadable memory usage {usage!r}")
+    return round(float(m.group(1)) * _UNITS[m.group(2).lower()], 3)
+
+
+def cpu_percent(text: str) -> float:
+    m = re.match(r"^\s*([0-9.]+)%\s*$", text or "")
+    if not m:
+        raise ValueError(f"unreadable CPU {text!r}")
+    return float(m.group(1))
+
+
+def envelope_breaches(
+    measured: dict[str, dict[str, dict[str, Any]]], envelope: dict[str, dict[str, Any]]
+) -> list[str]:
+    """Every value above its declared ceiling, in either phase; a service or metric with no
+    measurement is a breach too (fail closed). A value equal to its ceiling is within it."""
+    breaches = []
+    for service, ceiling in sorted(envelope.items()):
+        for phase in ("idle", "load"):
+            got = (measured.get(phase) or {}).get(service)
+            if not got:
+                breaches.append(f"{service} {phase}: not measured")
+                continue
+            for metric in METRICS:
+                value = got.get(metric)
+                if not isinstance(value, int | float) or isinstance(value, bool):
+                    breaches.append(f"{service} {phase} {metric}: not measured")
+                elif value > ceiling[metric]:
+                    breaches.append(f"{service} {phase} {metric} {value} > {ceiling[metric]}")
+    return breaches
+
+
+def envelope_selftest() -> int:
+    """Static (FTF-R008-P2c-MA, P16): the measured values' parsing and the envelope comparison,
+    each fault shown RED."""
+    envelope = {"postgres": {"cpu_percent": 200, "memory_mib": 1024, "connections": 200}}
+    within = {"cpu_percent": 3.5, "memory_mib": 80.0, "connections": 12}
+    good = {"idle": {"postgres": dict(within)}, "load": {"postgres": dict(within)}}
+    missed = 0
+
+    def expect(label: str, ok: bool) -> None:
+        nonlocal missed
+        print(f"{'ok  ' if ok else 'FAIL'} {label}")
+        missed += 0 if ok else 1
+
+    expect("P16 a service within its envelope: no breach", envelope_breaches(good, envelope) == [])
+    edge = {
+        p: {"postgres": {"cpu_percent": 200, "memory_mib": 1024, "connections": 200}}
+        for p in ("idle", "load")
+    }
+    expect("P16 a value equal to its ceiling is within it", envelope_breaches(edge, envelope) == [])
+    expect(
+        "P16 docker stats units: 1.5GiB, 512KiB, 0B, 12.5MiB",
+        [memory_mib(u) for u in ("1.5GiB / 7GiB", "512KiB / 7GiB", "0B / 0B", "12.5MiB / 1GiB")]
+        == [1536.0, 0.5, 0.0, 12.5]
+        and cpu_percent("123.45%") == 123.45,
+    )
+    for label, mutate in (
+        (
+            "CPU above its ceiling under load",
+            lambda m: m["load"]["postgres"].update(cpu_percent=200.01),
+        ),
+        (
+            "memory above its ceiling at idle",
+            lambda m: m["idle"]["postgres"].update(memory_mib=1025),
+        ),
+        (
+            "connections above their ceiling under load",
+            lambda m: m["load"]["postgres"].update(connections=201),
+        ),
+        ("a service not measured under load", lambda m: m["load"].pop("postgres")),
+        ("a metric not measured", lambda m: m["idle"]["postgres"].pop("connections")),
+        ("a metric read as text", lambda m: m["idle"]["postgres"].update(memory_mib="80MiB")),
+    ):
+        faulty = json.loads(json.dumps(good))
+        mutate(faulty)
+        expect(f"fault '{label}' -> RED (P16)", bool(envelope_breaches(faulty, envelope)))
+    for label, bad in (("memory", "lots"), ("cpu", "12")):
+        try:
+            memory_mib(bad) if label == "memory" else cpu_percent(bad)
+            expect(f"fault 'unreadable {label} reading' -> RED (P16)", False)
+        except ValueError:
+            expect(f"fault 'unreadable {label} reading' -> RED (P16)", True)
+    return missed
+
+
+def declared_envelope() -> dict[str, dict[str, Any]]:
+    inv = yaml.safe_load(INVENTORY.read_text(encoding="utf-8"))
+    return {s: v for e in inv["entries"] for s, v in (e.get("envelope") or {}).items()}
+
+
+def stats_sample(targets: dict[str, str]) -> dict[str, dict[str, float]]:
+    """One `docker stats` reading of every target: {service: {cpu_percent, memory_mib}}."""
+    out = sh(
+        ["docker", "stats", "--no-stream", "--format", "{{json .}}", *targets.values()], timeout=120
+    )
+    by_id = {}
+    for line in out.stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        by_id[str(row.get("ID", ""))[:12]] = row
+    found = {}
+    for service, cid in targets.items():
+        row = by_id.get(cid[:12])
+        if row:
+            found[service] = {
+                "cpu_percent": cpu_percent(row.get("CPUPerc", "")),
+                "memory_mib": memory_mib(row.get("MemUsage", "")),
+            }
+    return found
+
+
+def connection_counts(targets: dict[str, str]) -> dict[str, int]:
+    """Established TCP connections in each target's network namespace, read from a probe container
+    that joins it (no tool is needed in the service's own image)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(cid: str) -> int | None:
+        out = sh(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                f"container:{cid}",
+                PY,
+                "python3",
+                "-c",
+                _ESTABLISHED,
+            ],
+            timeout=120,
+        )
+        return int(out.stdout.strip()) if out.stdout.strip().isdigit() else None
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        counts = dict(zip(targets, pool.map(one, targets.values()), strict=True))
+    return {s: n for s, n in counts.items() if n is not None}
+
+
+def _merge_max(into: dict[str, dict[str, float]], sample: dict[str, dict[str, float]]) -> None:
+    for service, values in sample.items():
+        slot = into.setdefault(service, {})
+        for metric, value in values.items():
+            slot[metric] = max(slot.get(metric, value), value)
+
+
+def smoke_load(stop: Any, tally: dict[str, int]) -> None:
+    """P10's front-door calls, over and over until `stop` is set: the web UI at /, the API's
+    OpenAPI document, and a tenant route refused without a session."""
+    import urllib.error
+    import urllib.request
+
+    urls = (
+        "http://127.0.0.1:3000/",
+        "http://127.0.0.1:8080/openapi.json",
+        "http://127.0.0.1:8080/api/v1/organizations/00000000-0000-4000-8000-000000000001/projects",
+    )
+    i = 0
+    while not stop.is_set():
+        url = urls[i % len(urls)]
+        i += 1
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                r.read()
+                key = str(r.status)
+        except urllib.error.HTTPError as e:
+            key = str(e.code)
+        except OSError as e:
+            key = type(e).__name__
+        tally[key] = tally.get(key, 0) + 1
+
+
+def measure_live(env: dict[str, str]) -> None:
+    """P16 (FTF-R008-P2c-MA): every enveloped service's CPU, memory and established connections at
+    idle and under the API smoke load, written raw to reports/placement-measure.json (CI uploads it),
+    and RED when any value exceeds the declared envelope."""
+    import threading
+    import time
+
+    envelope = declared_envelope()
+    running = running_containers(env)
+    targets = {s: running[s] for s in envelope if s in running}
+    measured: dict[str, dict[str, dict[str, float]]] = {"idle": {}, "load": {}}
+    samples: dict[str, list[Any]] = {"idle": [], "load": []}
+    time.sleep(20)  # settle after the checks before
+    for _ in range(3):
+        sample = stats_sample(targets)
+        samples["idle"].append(sample)
+        _merge_max(measured["idle"], sample)
+    conns = connection_counts(targets)
+    samples["idle"].append({"connections": conns})
+    _merge_max(measured["idle"], {s: {"connections": n} for s, n in conns.items()})
+    stop = threading.Event()
+    tallies: list[dict[str, int]] = [{} for _ in range(LOAD_CLIENTS)]
+    clients = [
+        threading.Thread(target=smoke_load, args=(stop, tally), daemon=True) for tally in tallies
+    ]
+    began = time.monotonic()
+    for c in clients:
+        c.start()
+    time.sleep(5)
+    conns = connection_counts(targets)
+    samples["load"].append({"connections": conns})
+    _merge_max(measured["load"], {s: {"connections": n} for s, n in conns.items()})
+    while time.monotonic() - began < LOAD_SECONDS:
+        sample = stats_sample(targets)
+        samples["load"].append(sample)
+        _merge_max(measured["load"], sample)
+    stop.set()
+    for c in clients:
+        c.join(timeout=30)
+    load: dict[str, int] = {}
+    for tally in tallies:
+        for key, n in tally.items():
+            load[key] = load.get(key, 0) + n
+    breaches = envelope_breaches(measured, envelope)
+    MEASURE_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    MEASURE_REPORT.write_text(
+        json.dumps(
+            {
+                "profile": "INTERNAL_COMPACT",
+                "load": {"clients": LOAD_CLIENTS, "seconds": LOAD_SECONDS, "answers": load},
+                "envelope": envelope,
+                "measured": measured,
+                "samples": samples,
+                "breaches": breaches,
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    print(
+        f"info P16 measured (max per phase) -> {MEASURE_REPORT.relative_to(ROOT)}: {json.dumps(measured, sort_keys=True)}",
+        flush=True,
+    )
+    live_check(
+        "P16",
+        f"every enveloped service ran and was measured at idle and under the API smoke load ({len(envelope)} services)",
+        set(targets) == set(envelope)
+        and all(
+            set(measured[p].get(s, {})) == set(METRICS) for p in ("idle", "load") for s in envelope
+        ),
+        {"not running": sorted(set(envelope) - set(targets)), "measured": measured},
+    )
+    live_check(
+        "P16",
+        f"the smoke load ran ({LOAD_CLIENTS} clients, {LOAD_SECONDS}s) and the front doors answered it (200 and 401 only)",
+        sum(load.values()) >= LOAD_CLIENTS and set(load) <= {"200", "401"},
+        load,
+    )
+    live_check("P16", "no measured value exceeds the declared envelope", not breaches, breaches)
+    # The check on these very measurements, each ceiling just below a measured value: RED.
+    tight = json.loads(json.dumps(envelope))
+    for service in tight:
+        got = measured["load"].get(service) or {}
+        if "memory_mib" in got:
+            tight[service]["memory_mib"] = max(int(got["memory_mib"]) - 1, 0)
+            break
+    live_check(
+        "P16",
+        "fault 'a memory ceiling just below its measured use' -> RED on the live measurements",
+        any("memory_mib" in b for b in envelope_breaches(measured, tight)),
+        tight,
+    )
 
 
 def live(secrets_env: dict[str, str]) -> None:
@@ -3597,6 +3962,10 @@ EOF""",
         and location.startswith(SETTINGS["SOVRA_OIDC_AUTHORIZATION_ENDPOINT"] + "?"),
         (status, login in page, hop_status, location[:120]),
     )
+
+    # P16 (FTF-R008-P2c-MA) the compact profile measured at idle and under the API smoke load,
+    # against its declared envelope (before any check that stops a service).
+    measure_live(env)
 
     # P11 (FTF-R008-P1b) the workers run from the Factory image as command-line jobs: the training
     # worker reaches its own object store and still reports BLOCKED without an NVIDIA GPU (exit 3,
