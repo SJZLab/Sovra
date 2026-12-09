@@ -202,8 +202,20 @@ describe("F: a source of every type created through the form", () => {
       const page = await context.newPage();
       await openSourceForm(page);
       const name = `p5-${type}`;
-      const logged: string[] = [];
-      page.on("console", (m) => logged.push(m.text()));
+      // Every console call's ARGUMENT VALUES (an object logged shows as "Object" in text()).
+      const consoleCalls: Promise<string>[] = [];
+      page.on("console", (m) =>
+        consoleCalls.push(
+          Promise.all(
+            m.args().map((a) =>
+              a.jsonValue().then(
+                (v: unknown) => JSON.stringify(v) ?? String(v),
+                () => String(a),
+              ),
+            ),
+          ).then((values) => values.join(" ")),
+        ),
+      );
       const created = page.waitForResponse(
         (r) => r.url() === sourcesPath() && r.request().method() === "POST",
       );
@@ -221,6 +233,7 @@ describe("F: a source of every type created through the form", () => {
         JSON.stringify({ ...window.localStorage, ...window.sessionStorage }),
       );
       const html = await page.content();
+      const logged = await Promise.all(consoleCalls);
       for (const secret of secrets) {
         expect(response, "the create response echoes no credential").not.toContain(secret);
         expect(listedText, "the stored source read back carries no credential").not.toContain(

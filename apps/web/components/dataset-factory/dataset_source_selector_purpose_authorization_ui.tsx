@@ -88,7 +88,9 @@ import {
   type SettingsState,
 } from "./dataset_source_config";
 import { SOURCE_TYPES } from "./dataset_source_contract.gen";
+import { DatasetSourceIngestionPanel } from "./dataset_source_ingestion_panel_ui";
 import { DatasetSourceSettings, settingId } from "./dataset_source_settings_ui";
+import { t6 } from "./strings_h012_p6";
 import { t5 } from "./strings_h012_p5";
 
 // FTF-H012-P5: the API's own `ALLOWED_SOURCE_TYPES`, generated from
@@ -236,6 +238,22 @@ function translateServerDetailToArabic(detail: string): string {
     return phrase("detailFieldRequiredTemplate", "ar").replace("{field}", phrase(labelKey, "ar"));
   }
   return phrase("detailUnexpectedRetryable", "ar");
+}
+
+/** FTF-H012-P6-F1: a source as the API describes it -- the fields this screen reads. A 200 that is not
+ * one (a list item or a create answer) is never taken as success (Law 17). */
+export function isConnectionSummary(value: unknown): value is DatasetSourceConnectionSummary {
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.id === "string" &&
+    v.id !== "" &&
+    typeof v.source_type === "string" &&
+    typeof v.display_name === "string" &&
+    typeof v.connection_status === "string" &&
+    Array.isArray(v.allowed_purposes) &&
+    v.allowed_purposes.every((p) => typeof p === "string")
+  );
 }
 
 async function readErrorDetail(response: Response, locale: Locale): Promise<string> {
@@ -409,7 +427,7 @@ function DatasetSourceSelectorInner({
       // an array (an object like `{items: []}`, `null`, a string, ...) used to crash the component
       // outright (`connections?.find is not a function`) or spin the loading state forever -- a
       // malformed 2xx is never success (Law 17), so it becomes a typed, retryable, announced error.
-      if (!Array.isArray(body)) {
+      if (!Array.isArray(body) || !body.every(isConnectionSummary)) {
         failed(phrase("responseMalformedRetryable", locale));
         return;
       }
@@ -523,8 +541,13 @@ function DatasetSourceSelectorInner({
         setCreateError(await readErrorDetail(response, locale));
         return;
       }
-      const created: DatasetSourceConnectionSummary = await response.json();
+      const created: unknown = await response.json().catch(() => null);
       if (!aliveRef.current) return;
+      if (!isConnectionSummary(created)) {
+        // FTF-H012-P6-F1: an answer that is not a source is said, and the draft is kept (Law 17).
+        setCreateError(phrase("responseMalformedRetryable", locale));
+        return;
+      }
       setConnections((previous) => (previous ? [...previous, created] : [created]));
       setSelectedConnectionId(created.id);
       setAuthorizeState("idle");
@@ -896,6 +919,20 @@ function DatasetSourceSelectorInner({
             <p role="alert" data-testid="dataset-source-authorization-error">
               {authorizeMessage}
             </p>
+          )}
+          {/* FTF-H012-P6: imports from the selected source (never from a direct upload). */}
+          {connectorOf(selectedConnection.source_type) !== null ? (
+            <DatasetSourceIngestionPanel
+              key={selectedConnection.id}
+              apiBaseUrl={apiBaseUrl}
+              organizationId={organizationId}
+              projectId={projectId}
+              connectionId={selectedConnection.id}
+              allowedPurposes={selectedConnection.allowed_purposes}
+              locale={locale}
+            />
+          ) : (
+            <p data-testid="ingestion-upload-note">{t6("uploadNote", locale)}</p>
           )}
         </section>
       )}
