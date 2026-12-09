@@ -57,6 +57,15 @@ capabilities:
     items: [{key: ca.crt, path: ca.crt}]
 {{- end -}}
 
+{{/* FTF-R008-P2c-U: the CA a client verifies the upload store against (its own caSecret, else the
+provided stores' CA). */}}
+{{- define "sovra.uploadCaVolume" -}}
+- name: upload-ca
+  secret:
+    secretName: {{ .Values.provided.objectStore.upload.caSecret | default (.Values.provided.caSecret | default (include "sovra.tls.caSecret" .)) }}
+    items: [{key: ca.crt, path: ca.crt}]
+{{- end -}}
+
 {{/* A service's own certificate and key, mounted read-only. */}}
 {{- define "sovra.tlsVolume" -}}
 - name: tls
@@ -180,7 +189,7 @@ sovra.productionGuards: what the static proof checks on the CI values, enforced 
 - the API and the web run at least two replicas (Section 71.1);
 - every third-party image is pinned by digest;
 - Temporal's history shard count is a whole number of at least 1 (it is fixed at first start);
-- without the stand-ins, none of the provided networks (stores, identity provider, gateway)
+- without the stand-ins, none of the provided networks (stores, upload store, identity provider, gateway)
   overlaps the cluster's Service or pod network (an ipBlock egress there would reach in-cluster
   pods).
 */ -}}
@@ -198,7 +207,7 @@ sovra.productionGuards: what the static proof checks on the CI values, enforced 
 {{- fail "temporal.numHistoryShards must be a whole number of at least 1 (it is fixed when the cluster first starts)" -}}
 {{- end -}}
 {{- if not .Values.providedStandIn.enabled -}}
-{{- $outside := list (dict "cidr" .Values.provided.network "what" "provided.network") (dict "cidr" .Values.provided.identityProvider.network "what" "provided.identityProvider.network") (dict "cidr" .Values.provided.modelGateway.network "what" "provided.modelGateway.network") -}}
+{{- $outside := list (dict "cidr" .Values.provided.network "what" "provided.network") (dict "cidr" .Values.provided.identityProvider.network "what" "provided.identityProvider.network") (dict "cidr" .Values.provided.modelGateway.network "what" "provided.modelGateway.network") (dict "cidr" .Values.provided.objectStore.upload.network "what" "provided.objectStore.upload.network") -}}
 {{- $inside := list (dict "cidr" .Values.clusterServiceNetwork "what" "clusterServiceNetwork") (dict "cidr" .Values.clusterPodNetwork "what" "clusterPodNetwork") -}}
 {{- range $out := $outside -}}
 {{- $a := include "sovra.cidrBounds" (include "sovra.network" $out) | splitList " " -}}

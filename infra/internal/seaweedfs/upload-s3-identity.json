@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "upload-api",
+      "credentials": [{"accessKey": "@UPLOAD_API_ACCESS_KEY@", "secretKey": "@UPLOAD_API_SECRET_KEY@"}],
+      "actions": ["Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"]
+    },
+    {
+      "name": "upload-reader",
+      "credentials": [{"accessKey": "@UPLOAD_READER_ACCESS_KEY@", "secretKey": "@UPLOAD_READER_SECRET_KEY@"}],
+      "actions": ["Read:sovra-uploads", "List:sovra-uploads"]
+    }
+  ]
+}
