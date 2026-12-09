@@ -35,9 +35,7 @@ policy grants access, so each of its expressions must:
   the call written inline (a helper function that hides it is reported; inline it);
 * admit NO row when the context is absent or empty: the expression is planned with every
   `current_setting(...)` call replaced by NULL and by '' and the whole plan must be the
-  planner's "no rows" result, or a one-time filter on an InitPlan that is itself "no rows"
-  (`x OR EXISTS (...)` plans that way when the EXISTS needs a missing setting), nothing else.
-  This is what refuses `true OR ...`,
+  planner's "no rows" result, nothing else. This is what refuses `true OR ...`,
   `ctx IS NULL OR ...`, `COALESCE(ctx, column)` and `NOT EXISTS (...)` in any policy, for reads
   and writes alike. A call compared without `NULLIF(..., '')` cannot be planned with an empty
   context and is refused: write `NULLIF(current_setting('...', true), '')`;
@@ -48,8 +46,7 @@ policy grants access, so each of its expressions must:
   that condition must restrict the row this way (an AND needs one restricting term): a branch
   that only checks that a setting is present or that holds for every row
   (`org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)`) opens the table to any request
-  that sets it, and is reported. A plan with an InitPlan never passes this way (unless the
-  InitPlan is "no rows" itself): an
+  that sets it, and is reported. A plan with an InitPlan never passes this way: an
   uncorrelated subquery runs once and gates the whole scan (a membership arm that forgot
   `m.organization_id = <table>.organization_id` lets every member see every tenant). Write the
   subquery correlated, or as `organization_id IN (SELECT m.organization_id ...)`. When the
@@ -97,7 +94,10 @@ such as `id::text <> subject`, still names the value it compares, and so does an
 branch that names it: `id = <ctx> OR id IN (SELECT organization_id FROM memberships)`). A
 per-row condition on the table's own rows that names a set value is enough, whatever else the
 expression joins: `organization_id = <ctx> AND EXISTS (...)` is the plain tenant policy,
-narrowed. Nor does it see a built-in
+narrowed. `org = <ctx> OR EXISTS (correlated membership)` (or `... OR org IN (SELECT ...)`)
+is reported although sound: with no subject the EXISTS becomes an InitPlan the no-rows rule
+does not read through. Write it as two permissive policies, one per branch. Nor does it see a
+built-in
 function marked LEAKPROOF by a migration: there is no record of the initdb marks to compare with.
 Nor that an expression compares the right column: it can pass every rule above and still
 compare the wrong one (`m.status = t.status`), or that an OR inside a tied subquery
@@ -174,7 +174,10 @@ _HIDDEN = {
     ".": "\x05",
     ",": "\x06",
     ":": "\x07",
+    "\n": "\x08",
 }
+# A line break inside a literal or a quoted identifier: never a new plan line (see _mask).
+_LINE_BREAK_IN_TOKEN = "\x08"
 # A column, qualified or not, in parentheses or cast without loss: `m.organization_id`,
 # `(workspaces.organization_id)::text`, `organization_id`.
 _COLUMN = rf"\(?(?:({_IDENTIFIER})\.)?{_IDENTIFIER}\)?(?:::(?:text|character varying|uuid))?"
@@ -529,13 +532,11 @@ def _mask(text: str) -> tuple[str, list[list[str]]]:
                     break
                 body.append(text[j])
                 j += 1
-            newlines = "".join(body).count("\n")
-            if c == "'":  # blanked, keeping its line breaks so lines stay where they are
+            if c == "'":
                 literals[-1].append("".join(body))
-                out.append("''" + "\n" * newlines)
+                out.append("''" + _LINE_BREAK_IN_TOKEN * "".join(body).count("\n"))
             else:
                 out.append('"' + "".join(_HIDDEN.get(x, x) for x in body) + '"')
-            literals += [[] for _ in range(newlines)]
             i = j + 1
         else:
             out.append(c)
@@ -656,47 +657,6 @@ def _conjuncts(condition: str) -> list[str]:
     return [_split(term, "AND")[0] for term in _split(body, "AND")]
 
 
-_INITPLAN = re.compile(r"InitPlan \d+ \(returns (\$\d+)\)")
-
-
-def _false_params(plan: str) -> tuple[set[str], bool]:
-    """The InitPlan parameters that are false whatever the row (an InitPlan whose top node is
-    gated by `One-Time Filter: false`: an EXISTS over nothing), and whether every InitPlan in
-    the plan is one of them."""
-    lines = plan.split("\n")
-    false: set[str] = set()
-    every = True
-    for number, line in enumerate(lines):
-        label = _INITPLAN.fullmatch(line.strip())
-        if not label:
-            continue
-        indent = len(line) - len(line.lstrip())
-        body = []
-        for inner in lines[number + 1 :]:
-            if len(inner) - len(inner.lstrip()) <= indent:
-                break
-            body.append(inner.strip())
-        if body[1:2] == ["One-Time Filter: false"]:  # its top node, and so its children, never run
-            false.add(label.group(1))
-        else:
-            every = False
-    return false, every
-
-
-def admits_nothing(plan: str) -> bool:
-    """The planner's own "no rows" plan, or a one-time filter on an InitPlan that is false
-    whatever the row (`x OR EXISTS (... m.subject = NULL ...)` plans that way)."""
-    if plan.strip() == _NO_ROWS_PLAN:
-        return True
-    false, every = _false_params(plan)
-    lines = plan.split("\n")
-    return (
-        every
-        and len(lines) > 1
-        and lines[1].strip() in {f"One-Time Filter: {param}" for param in false}
-    )
-
-
 def _with_literals(parts: list[str], literals: list[str]) -> list[tuple[str, list[str]]]:
     """Each part of a masked expression with the literals that were blanked inside it."""
     paired, used = [], 0
@@ -715,7 +675,7 @@ def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozense
     literals, when it is a SubPlan whose rows are restricted and tied to the probed row (a
     `hashed SubPlan` whose test, read from the planner's tree, compares a column of the row:
     `ties`; or a correlated SubPlan whose restricted relation is tied by an equality with the
-    table), or when it is an InitPlan that is false whatever the row. So
+    table). So
     `org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)` does not restrict: its second branch
     only checks that a setting is present. The rows restrict when a condition of the probed table
     does, or when a relation the table is joined to (outside any SubPlan) has a restricting
@@ -723,11 +683,10 @@ def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozense
     as a top-level AND term (`datasets.organization_id = m.organization_id`), or, for a join's
     own condition, when every relation it names is tied. Names, operators and parentheses are
     read outside string literals and quoted identifiers (_mask)."""
-    if plan.startswith("PROBE-ERROR"):
-        return False
-    false, every = _false_params(plan)
-    if not every:  # an InitPlan runs once and gates the whole scan
-        return False
+    if plan.startswith("PROBE-ERROR") or re.search(r"^\s*InitPlan\b", plan, re.M):
+        return False  # an InitPlan runs once and gates the whole scan
+    if _LINE_BREAK_IN_TOKEN in _mask(plan)[0]:
+        return False  # a name or literal with a line break in it could fake plan lines
     values = [v.split("'")[1] for v in PRESENT_VALUES.values()]
     alias = _mask(alias)[0]
     nodes = _plan_nodes(plan)
@@ -765,7 +724,7 @@ def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozense
             if len(parts) > 1:
                 return combine(restricts(p, lits) for p, lits in _with_literals(parts, literals))
         atom = _split(expression, "AND")[0]
-        if any(value in literal for literal in literals for value in values) or atom in false:
+        if any(value in literal for literal in literals for value in values):
             return True
         hashed = _HASHED_SUBPLAN.fullmatch(atom)
         if hashed:
@@ -830,7 +789,7 @@ def _policy_problems(policy: dict[str, Any]) -> list[str]:
         found.append(f"{where} {label} was not planned with the context {context}")
     for probe in policy["absent_context"]:
         plan = probe["plan"]
-        if admits_nothing(plan):
+        if plan.strip() == _NO_ROWS_PLAN:
             continue
         first = plan.splitlines()[0][:100] if plan else ""
         if plan.startswith("PROBE-ERROR"):
@@ -858,7 +817,7 @@ def _policy_problems(policy: dict[str, Any]) -> list[str]:
     for probe in partial:
         plan = probe["plan"]
         ties = frozenset(probe.get("ties", ()))
-        if admits_nothing(plan) or _context_filters_rows(plan, alias, ties):
+        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan, alias, ties):
             continue
         first = plan.splitlines()[0][:100] if plan else ""
         found.append(
@@ -930,7 +889,9 @@ def violations(state: dict[str, Any]) -> list[str]:
         for privilege in table["app_privileges"]:
             found.append(f"{name}: the application role {APP_ROLE} holds {privilege}")
         plan = state["plans"].get(name)
-        if plan is not None and not (_SETTING.search(plan) or plan.strip() == _NO_ROWS_PLAN):
+        if plan is not None and not (
+            _SETTING.search(_mask(plan)[0]) or plan.strip() == _NO_ROWS_PLAN
+        ):
             first = plan.splitlines()[0][:100] if plan else ""
             found.append(
                 f"{name}: readable by the application role with no row filter in its plan: {first}"

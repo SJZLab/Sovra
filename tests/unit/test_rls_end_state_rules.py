@@ -189,15 +189,6 @@ TIED = {
         "          Index Cond: ((organization_id = datasets.organization_id) AND "
         f"(subject = {_V_SUB}))"
     ),
-    "an OR branch that is an InitPlan false whatever the row": (
-        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $0)\n"
-        "  InitPlan 1 (returns $0)\n    ->  Result\n          One-Time Filter: false"
-    ),
-    "a false InitPlan numbered past nine": (
-        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $12)\n"
-        "  InitPlan 13 (returns $12)\n    ->  Result\n          One-Time Filter: false\n"
-        "          ->  Seq Scan on memberships m3"
-    ),
     "an AND that holds an OR whose branches all restrict": (
         "Seq Scan on end_state_probe datasets\n  Filter: ((id IS NOT NULL) AND "
         f"((organization_id = {_V_ORG}) OR ((id)::text = {_V_SUB})))"
@@ -291,6 +282,16 @@ TIED = {
 }
 # A value named only where nothing ties it to the probed rows: it gates nothing per row.
 UNTIED = {
+    # an InitPlan, even one that is "no rows", gates the scan once: never a row filter
+    "an OR branch that is an InitPlan false whatever the row": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $0)\n"
+        "  InitPlan 1 (returns $0)\n    ->  Result\n          One-Time Filter: false"
+    ),
+    "a false InitPlan numbered past nine": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $12)\n"
+        "  InitPlan 13 (returns $12)\n    ->  Result\n          One-Time Filter: false\n"
+        "          ->  Seq Scan on memberships m3"
+    ),
     # GOV-F2: an OR branch that only checks that a setting is present, or that the row exists
     "an OR branch that does not restrict the row": (
         f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
@@ -657,8 +658,9 @@ def test_the_plan_is_read_node_by_node():
         ('m."o\'" = d.id OR v."\')"', 'm."o\x03" = d.id OR v."\x03\x02"', [[]]),
         ('"a""b c".x', '"a""b\x04c".x', [[]]),
         ('"a.b,c:d(e"', '"a\x05b\x06c\x07d\x01e"', [[]]),
-        ("'x\ny' z\nw 'v'", "''\n z\nw ''", [["x\ny"], [], ["v"]]),
-        ('"x\ny" z', '"x\ny" z', [[], []]),
+        # a line break inside a literal or an identifier is never a new line
+        ("'x\ny' z\nw 'v'", "''\x08 z\nw ''", [["x\ny"], ["v"]]),
+        ('"x\ny" z', '"x\x08y" z', [[]]),
         ("'open", "''", [["open"]]),
     ],
 )
@@ -666,60 +668,20 @@ def test_literals_and_quoted_identifiers_are_read_as_tokens(text, masked, litera
     assert es._mask(text) == (masked, literals)
 
 
-_FALSE_INIT = "  InitPlan 1 (returns $0)\n    ->  Result\n          One-Time Filter: false\n"
-
-
-@pytest.mark.parametrize(
-    "plan,nothing",
-    [
-        ("Result\n  One-Time Filter: false", True),
-        ("Result\n  One-Time Filter: false\n", True),
-        (
-            "Result\n  One-Time Filter: $0\n" + _FALSE_INIT + "  ->  Seq Scan on end_state_probe d",
-            True,
-        ),
-        ("Result\n  One-Time Filter: (NOT $0)\n" + _FALSE_INIT + "  ->  Seq Scan on x d", False),
-        ("Result\n  One-Time Filter: $1\n" + _FALSE_INIT + "  ->  Seq Scan on x d", False),
-        (
-            "Result\n  One-Time Filter: $0\n  InitPlan 1 (returns $0)\n    ->  Seq Scan on m\n"
-            "  ->  Seq Scan on x d",
-            False,
-        ),
-        (
-            "Result\n  One-Time Filter: $0\n"
-            + _FALSE_INIT
-            + "  InitPlan 2 (returns $1)\n    ->  Seq Scan on m\n  ->  Seq Scan on x d",
-            False,
-        ),
-        ("Seq Scan on x d\n  Filter: $0\n" + _FALSE_INIT, False),
-        ("Result\n  One-Time Filter: $0", False),
-        (
-            "Result\n  One-Time Filter: $0\n"
-            + _FALSE_INIT.replace("false\n", "false\n            ->  Seq Scan on m\n"),
-            True,
-        ),
-        ("Result", False),
-    ],
-)
-def test_a_plan_admits_nothing_when_its_gate_is_an_initplan_false_for_every_row(plan, nothing):
-    assert es.admits_nothing(plan) is nothing
-
-
-def test_an_or_with_an_exists_that_folds_to_nothing_is_not_reported_absent_context():
+def test_the_planned_policy_and_alias_cannot_fake_plan_lines():
+    """A quoted alias with line breaks in it (`memberships "m<LF>  One-Time Filter: false<LF> x"`)
+    or a literal with them could print lines the plan does not have: such a plan is reported."""
+    plan = _TIED_HASH_JOIN.replace("memberships m\n", 'memberships "m\n  Filter: (x)\n x" m\n')
+    assert es._context_filters_rows(_TIED_HASH_JOIN, "datasets") is True
+    assert es._context_filters_rows(plan, "datasets") is False
+    literal = _TIED_HASH_JOIN.replace(
+        f"(subject = {_V_SUB})", f"(subject = {_V_SUB[:-7]}\nx'::text)"
+    )
+    assert es._context_filters_rows(literal, "datasets") is False
+    # a table whose plan names current_setting only inside a quoted name has no row filter
     state = copy.deepcopy(_clean())
-    plan = (
-        "Result\n  One-Time Filter: $0\n"
-        + _FALSE_INIT
-        + "  ->  Seq Scan on end_state_probe datasets"
-    )
-    for probe in _p(state)["absent_context"] + _p(state)["partial_context"]:
-        probe["plan"] = plan
-    assert es.violations(state) == []
-    for probe in _p(state)["absent_context"]:
-        probe["plan"] = plan.replace("One-Time Filter: false", "One-Time Filter: true")
-    assert any(
-        "admits rows when the request's context is absent" in f for f in es.violations(state)
-    )
+    state["plans"]["datasets"] = "Seq Scan on \"current_setting('app.x')\" datasets"
+    assert any("no row filter in its plan" in f for f in es.violations(state))
 
 
 def _a_fresh_import():

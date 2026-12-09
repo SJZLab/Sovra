@@ -418,6 +418,19 @@ FAULTS = [
         f"WHERE m.subject = {_SUBJ} OR m.role IS NOT NULL)))",
         "{t}: policy {p} USING " + _EVERY_ROW,
     ),
+    # an InitPlan gates the scan once, whatever it reads: one that is "no rows" for one probe
+    # value can return rows for another, and a quoted alias with line breaks in it could print
+    # a fake "no rows" line
+    (
+        _SWAP + f"USING (({{u}}) OR EXISTS (SELECT 1 FROM memberships m WHERE "
+        f"m.subject = {_SUBJ} AND length({_SUBJ}) <> 36))",
+        "{t}: policy {p} USING ",
+    ),
+    (
+        _SWAP + "USING (({u}) OR EXISTS (SELECT 1 FROM memberships "
+        '"m\n        One-Time Filter: false\n x"))',
+        "{t}: policy {p} USING ",
+    ),
     # -- built-in objects --
     (
         "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",
@@ -616,11 +629,6 @@ ALLOWED = [
     'WHERE m.organization_id = "Docs".organization_id '
     f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS})) WITH CHECK (organization_id = "
     f"NULLIF({_CTX}, '')::uuid)",
-    # the tenant policy OR an ungated correlated membership: both branches restrict (with no
-    # subject the EXISTS folds to an InitPlan that is false for every row)
-    f"CREATE POLICY end_state_tenant_or_member ON {{t}} FOR SELECT USING (({{u}}) OR EXISTS "
-    "(SELECT 1 FROM memberships m WHERE m.organization_id::text = {t}.{c}::text "
-    f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS}))",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
