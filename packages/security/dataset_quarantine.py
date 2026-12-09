@@ -275,9 +275,9 @@ def _scan_tool_arguments(messages: list[Mapping[str, object]], policy: Poisoning
                 if isinstance(function, Mapping)
                 else call.get("arguments")
             )
-            if isinstance(raw, str) and len(raw) > _MAX_STRING:
-                raise PoisoningDetectionError("tool arguments too large")
             if isinstance(raw, str):
+                if len(raw) > _MAX_STRING:
+                    raise PoisoningDetectionError("tool arguments too large")
                 try:
                     parsed = json.loads(raw)
                 except (ValueError, RecursionError):
@@ -301,10 +301,8 @@ def _scan_tool_arguments(messages: list[Mapping[str, object]], policy: Poisoning
 
 
 def _calls_key(calls: object) -> str:
-    """Identity of a message's tool calls. Not size-limited here: every argument
-    string is bounded where it is scanned."""
-    if calls is None:
-        return ""
+    """Identity of a message's tool calls (each argument string is bounded where
+    it is scanned)."""
     return json.dumps(calls, sort_keys=True, default=str)
 
 
