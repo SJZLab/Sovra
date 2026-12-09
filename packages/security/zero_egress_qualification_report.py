@@ -440,7 +440,7 @@ def _recorded_commit(root: Path) -> str | None:
         text = path.read_bytes().decode("ascii")
     except (OSError, UnicodeDecodeError) as exc:
         raise BuildCommitRecordError("the build commit record cannot be read") from exc
-    if _COMMIT_ID.fullmatch(text) is None or text == "0" * 40:
+    if _COMMIT_ID.fullmatch(text) is None or set(text) == {"0"}:
         raise BuildCommitRecordError("the build commit record is not a commit id")
     return text
 
@@ -462,7 +462,7 @@ def _git_head(root: Path) -> str:
         if recorded is not None and not (root / ".git").exists():
             return recorded
         raise ZeroEgressReportError("cannot read the git commit being qualified") from exc
-    if recorded is not None and recorded != out[:40]:
+    if recorded not in (None, out[:40]):
         raise BuildCommitRecordError("the build commit record disagrees with the checkout")
     return out[:40]
 

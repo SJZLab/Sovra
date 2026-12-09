@@ -23,7 +23,7 @@ The live runs are in tests/integration/test_internal_placement.py and
 tests/integration/test_internal_production.py (CI only).
 
 Criterion ids FTF-H027-P3C2-COLLECT, -REFUSED, -ROUTED, -DNS, -BOUND, -EVENT, -ORIGIN, -CHART,
--CLI, -MEASURE, -COMMIT. Self-injected faults (FAULTS) must each turn it RED.
+-CLI, -MEASURE, -COMMIT, -EXACT. Self-injected faults (FAULTS) must each turn it RED.
 
 Run directly: uv run python3 tests/tasks/test_ftf_h027_p3c2.py
 """
@@ -1302,6 +1302,255 @@ def test_commit_record(tmp: Path) -> None:
         )
 
 
+def test_exact_values(tmp: Path) -> None:
+    """Small exact behaviours the mutation gate asks for: every comparison in the collector and
+    in the binding is on the value as written (no case- or space-tolerant match), and every
+    guard is observed."""
+    import dataclasses
+    import time
+    import types
+
+    cid = "FTF-H027-P3C2-EXACT"
+    policy = pbe._policy()
+    check(
+        cid,
+        "the collector's caller policy is named and admits every private range and port",
+        policy.name == "private-boundary-evidence"
+        and policy.allowed_schemes == frozenset({"http", "https"})
+        and policy.allowed_ports == frozenset(range(1, 65536))
+        and len(policy.explicit_private_allowlist) == 5,
+    )
+    full = _outcome(lambda: pbe._Listener({("127.0.0.1", p) for p in range(1, 65536)}))
+    check(
+        cid,
+        f"no undeclared loopback port is that refusal, by name ({full!r})",
+        type(full) is OSError and str(full) == "no undeclared loopback port",
+    )
+    listener = pbe._Listener(set())
+    try:
+        started = time.monotonic()
+        settled = listener.settle(listener.count, 300)
+        check(
+            cid,
+            "settle returns at once when the count is already reached",
+            settled == listener.count and time.monotonic() - started < 1.0,
+        )
+    finally:
+        listener.close()
+    closed: list[str] = []
+    pbe._closing(types.SimpleNamespace(close=lambda: closed.append("closed")))
+    pbe._closing(object())
+    check(cid, "a response that can be closed is closed", closed == ["closed"])
+    for bad in (" Guarded_Fetch_In_Boundary ", "GUARDED_FETCH_IN_BOUNDARY", "no_such_function"):
+        with _patched(pbe, "BOUNDARY_ENTRY_FUNCTIONS", {"x": bad}):
+            out = _outcome(lambda: pbe._entry("x"))
+        check(
+            cid, f"an entry function spelled {bad!r} is no entry ({out!r})", type(out) is KeyError
+        )
+    with _enforced(None, tmp):
+        pb._RUNTIME["boundary"] = None
+        out = _outcome(pbe._runtime)
+        check(
+            cid,
+            f"no boundary: the collector's runtime lookup refuses ({out!r})",
+            type(out) is pb.InvalidBoundaryRequestError,
+        )
+    with _enforced(_document(gateway=[_ep("gw", SERVICE)]), tmp):
+        paths: list[str] = []
+
+        def tcp(*args: Any) -> Any:
+            paths.append(f"tcp:{args[2]}")
+            raise pb.DestinationOutsideBoundaryError("spy")
+
+        def http(surface: str) -> Any:
+            paths.append("http")
+            raise KeyError(surface)
+
+        with _patched(pb, "connect_in_boundary", tcp), _patched(pbe, "_entry", http):
+            for scheme in ("http", "https", "HTTP", " http ", "tcp"):
+                _outcome(partial(pbe._dial, "gateway", scheme, "127.0.0.1", SERVICE))
+        check(
+            cid,
+            f"only `http` and `https` exactly take the HTTP function; any other spelling is "
+            f"dialled as TCP under its own name ({paths})",
+            paths == ["http", "http", "tcp:HTTP", "tcp: http ", "tcp:tcp"],
+        )
+        check(
+            cid,
+            "a TCP dial refused by the boundary on a guarded surface is `refused`",
+            pbe._dial("gateway", "tcp", "127.0.0.1", _dead_port()) == "refused",
+        )
+        check(
+            cid,
+            "an undeclared default-port origin is refused by the start check",
+            pbe._dial_browser_default("https", "nowhere.internal") == "refused",
+        )
+    dialled: list[Any] = []
+
+    class _Padded:
+        count = 0
+
+        class _sock:  # noqa: N801 -- stands in for the listener's socket attribute
+            @staticmethod
+            def getsockname() -> tuple[str, int]:
+                return (" 127.0.0.1 ", 9)
+
+        @staticmethod
+        def settle(_want: int) -> int:
+            return 1
+
+    def record(address: Any, **_k: object) -> Any:
+        dialled.append(address)
+        raise OSError("not dialled in this test")
+
+    padded: Any = _Padded()
+    with _patched(pbe.socket, "create_connection", record):
+        reached = pbe._control(padded)
+    check(
+        cid,
+        "a listener address that only resembles loopback is never dialled",
+        reached is False and dialled == [],
+    )
+    # The surface names are compared as written.
+    seen: list[tuple[str, str]] = []
+
+    def spy_dial(surface: str, scheme: str, host: str, port: int) -> str:
+        seen.append((surface, scheme))
+        return "refused"
+
+    fake_listener: Any = types.SimpleNamespace(count=0, port=9, settle=lambda *_a: 0)
+    with _patched(pbe, "_dial", spy_dial), _patched(pbe, "_control", lambda _l: True):
+        pbe._refused_check("history", fake_listener)
+        pbe._refused_check("HISTORY", fake_listener)
+        pbe._refused_check(" history ", fake_listener)
+    check(
+        cid,
+        f"only `history` exactly is dialled as TCP ({seen})",
+        seen == [("history", "tcp"), ("HISTORY", "http"), (" history ", "http")],
+    )
+    endpoint = types.SimpleNamespace(name="web", scheme="https", host="ui.internal", port=443)
+    fake_boundary: Any = types.SimpleNamespace(
+        surfaces={"BROWSER": (endpoint,), "gateway": (endpoint,)}
+    )
+    seen.clear()
+    with (
+        _patched(pbe, "_dial", spy_dial),
+        _patched(pbe, "_dial_browser_default", lambda *_a: "reached"),
+    ):
+        upper = pbe._routed_check("BROWSER", fake_boundary)
+    with _patched(pbe, "_dial", lambda *_a: " Reached "):
+        padded_outcome = pbe._routed_check("gateway", fake_boundary)
+    with _patched(pbe, "_dial", lambda *_a: "REACHED"):
+        upper_outcome = pbe._routed_check("gateway", fake_boundary)
+    check(
+        cid,
+        f"only `browser` exactly takes the origin path, and only `reached` exactly counts "
+        f"({upper}, {padded_outcome}, {upper_outcome})",
+        seen == [("BROWSER", "https")]
+        and upper[0] == "0/1"
+        and padded_outcome[0] == "0/1"
+        and upper_outcome[0] == "0/1",
+    )
+    # collect(): only `browser` exactly takes the ingress check; `not_run` exactly has no raw file.
+    calls: list[str] = []
+
+    def dialled_check(surface: str, _listener: Any) -> tuple[str, dict[str, Any]]:
+        calls.append(f"dial:{surface}")
+        return "x", {}
+
+    def ingress_check(_listener: Any) -> tuple[str, dict[str, Any]]:
+        calls.append("ingress")
+        return "x", {}
+
+    with (
+        _enforced(_document(), tmp),
+        _patched(pbe, "BOUNDARY_EVIDENCE_SURFACES", ("BROWSER",)),
+        _patched(pbe, "_refused_check", dialled_check),
+        _patched(pbe, "_browser_refused_check", ingress_check),
+        _patched(pbe, "_routed_check", lambda s, _b: ("none_declared", {})),
+        _patched(pbe, "_dns_check", lambda _h: ("no_answer", {})),
+        _patched(pbe, "write_probe_evidence", lambda *a, **k: tmp / "unused"),
+    ):
+        pbe.collect(tmp / "exact-surface")
+    check(
+        cid,
+        f"a surface named BROWSER is dialled, not treated as ingress ({calls})",
+        calls == ["dial:BROWSER"],
+    )
+    with (
+        _enforced(_document(), tmp),
+        _patched(pbe, "_dns_check", lambda _h: ("NOT_RUN", {"reason": "spelled another way"})),
+    ):
+        written = _outcome(lambda: pbe.collect(tmp / "exact-not-run"))
+        body = json.loads(written.read_bytes()) if isinstance(written, Path) else {}
+    dns: dict[str, Any] = next(
+        (c for c in body.get("checks", []) if c["check_id"] == "dns_forwarding_closed"), {}
+    )
+    check(
+        cid,
+        f"only `not_run` exactly is a check without raw evidence ({written!r}, {dns})",
+        dns.get("observed") == "NOT_RUN" and "ref" in dns and "reason" not in dns,
+    )
+    # manifest_bound: ids and digests are compared exactly, on both sides.
+    with _enforced(_document(), tmp) as manifest:
+        real = pb.load_private_boundary(manifest)
+        for label, runtime, reloaded, want in (
+            ("identical", real, real, "bound"),
+            (
+                "a reloaded digest in another case",
+                real,
+                dataclasses.replace(real, digest=real.digest.upper()),
+                "manifest_changed_since_start",
+            ),
+            (
+                "a reloaded id in another case",
+                real,
+                dataclasses.replace(real, boundary_id=real.boundary_id.upper()),
+                "manifest_changed_since_start",
+            ),
+        ):
+            pb._RUNTIME["boundary"] = runtime
+            with (
+                _patched(pb, "load_private_boundary", lambda _p, reloaded=reloaded: reloaded),
+                _patched(pbe, "_lookup", _no_dns),
+            ):
+                got = _observed(pbe.collect(tmp / ("bound-exact-" + re.sub(r"\W+", "-", label))))
+            check(
+                cid,
+                f"manifest_bound, {label}: {want} ({got['manifest_bound']})",
+                got["manifest_bound"] == want,
+            )
+        pb._RUNTIME.clear()
+        # The report's binding: the builder's manifest is compared exactly too.
+        subject = {"boundary_id": real.boundary_id, "boundary_digest": real.digest}
+        for label, built, bound in (
+            ("identical", real, True),
+            (
+                "an id in another case",
+                dataclasses.replace(real, boundary_id=real.boundary_id.upper()),
+                False,
+            ),
+            (
+                "an id with spaces",
+                dataclasses.replace(real, boundary_id=f" {real.boundary_id} "),
+                False,
+            ),
+            (
+                "a digest in another case",
+                dataclasses.replace(real, digest=real.digest.upper()),
+                False,
+            ),
+            ("a digest with spaces", dataclasses.replace(real, digest=f" {real.digest} "), False),
+        ):
+            with _patched(pb, "load_private_boundary", lambda _p, built=built: built):
+                reasons = zeq._boundary_binding_reasons(subject)
+            check(
+                cid,
+                f"the report's binding, {label}: bound is {bound} ({reasons})",
+                (reasons == []) is bound,
+            )
+
+
 def _sample() -> pb.PrivateBoundary:
     return pb.parse_private_boundary(_document())
 
@@ -1560,7 +1809,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         COLLECTOR,
         "manifest_bound asserted, not observed",
-        r"    bound = reloaded\.digest == boundary\.digest and [^\n]*\n",
+        r"    bound = \(reloaded\.boundary_id, reloaded\.digest\) == [^\n]*\n",
         "    bound = True\n",
     ),
     (
@@ -1609,13 +1858,13 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         REPORT,
         "a malformed build commit record accepted",
-        r'    if _COMMIT_ID\.fullmatch\(text\) is None or text == "0" \* 40:\n',
+        r'    if _COMMIT_ID\.fullmatch\(text\) is None or set\(text\) == \{"0"\}:\n',
         "    if not text:\n",
     ),
     (
         REPORT,
         "the all-zero placeholder accepted as a commit",
-        r' or text == "0" \* 40:',
+        r' or set\(text\) == \{"0"\}:',
         ":",
     ),
     (
@@ -1633,7 +1882,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         REPORT,
         "a build record overrides the checkout",
-        r"    if recorded is not None and recorded != out\[:40\]:\n        raise [^\n]*\n",
+        r"    if recorded not in \(None, out\[:40\]\):\n        raise [^\n]*\n",
         "    if recorded is not None:\n        return recorded\n",
     ),
     (
@@ -1772,6 +2021,7 @@ def main() -> int:
         logging.getLogger("sovra.boundary").setLevel(logging.CRITICAL + 1)
         test_origin()
         test_commit_record(tmp)
+        test_exact_values(tmp)
         test_measurement()
         test_chart()
         test_cli(tmp)

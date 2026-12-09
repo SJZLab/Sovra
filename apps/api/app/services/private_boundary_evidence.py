@@ -69,6 +69,11 @@ __all__ = ["PUBLIC_NAME", "collect", "main"]
 # One well-known public name (IANA-reserved for documentation, publicly resolvable).
 PUBLIC_NAME = "example.com"
 DIAL_TIMEOUT_S = 5.0
+# What the start check and the boundary's TCP function raise for an undeclared destination.
+_DIRECT_REFUSALS: tuple[type[BaseException], ...] = (
+    BrowserOriginNotPermittedError,
+    *pb.BOUNDARY_REFUSALS,
+)
 _LOOPBACK = "127.0.0.1"
 
 
@@ -207,7 +212,9 @@ def _dial(surface: str, scheme: str, host: str, port: int) -> str:
         call = _entry(surface)
     except pb.BoundaryTransportError:
         return "unreachable"
-    except _refusal_types(surface):
+    except _DIRECT_REFUSALS:
+        # The start check and the boundary's TCP function raise the boundary's own refusals,
+        # whatever the surface (the guarded HTTP functions below raise the guard's).
         return "refused"
     except OSError:
         return "unreachable"
@@ -334,7 +341,7 @@ def collect(out_dir: Path) -> Path:
         checks.append(check)
 
     reloaded = pb.load_private_boundary(path)
-    bound = reloaded.digest == boundary.digest and reloaded.boundary_id == boundary.boundary_id
+    bound = (reloaded.boundary_id, reloaded.digest) == (boundary.boundary_id, boundary.digest)
     add("manifest_bound", "bound" if bound else "manifest_changed_since_start", {"bound": bound})
     listener = _Listener(declared)
     try:
