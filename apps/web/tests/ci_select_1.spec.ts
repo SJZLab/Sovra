@@ -60,6 +60,22 @@ function uiRealApiJobs(): { job: string; harnesses: string[] }[] {
   return out;
 }
 
+describe("FTF-H012-P5-F2: the live-build job names the whole web app", () => {
+  test("web-live-build-integration runs a spec whose EXERCISES names apps.web", () => {
+    const block = jobBlocks(CI).get("web-live-build-integration") ?? "";
+    const specs = [
+      ...new Set(block.match(/apps\/web\/tests\/[\w./-]+\.livebuild\.ts/g) ?? []),
+    ].filter((s) => existsSync(resolve(ROOT, s)));
+    expect(specs.length, "the job runs no live-build spec").toBeGreaterThan(0);
+    const named = specs.filter((s) =>
+      /^export const EXERCISES = \[[^\]]*"apps\.web"[^\]]*\]/m.test(
+        readFileSync(resolve(ROOT, s), "utf8"),
+      ),
+    );
+    expect(named, `${specs} have no EXERCISES naming "apps.web"`).not.toEqual([]);
+  });
+});
+
 describe("CI-SELECT-1: UI real-API harnesses name what they exercise", () => {
   const jobs = uiRealApiJobs();
 

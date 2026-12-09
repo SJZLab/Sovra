@@ -83,12 +83,16 @@ CARRIERS = frozenset({"factory-api", "training-worker", "evaluation-worker", "or
 SETUP_JOBS = {
     "factory-migrate": "one-shot schema migration (psycopg in migrate.py; not routed)",
     "factory-buckets": "one-shot bucket creation (boto3; not routed)",
+    # FTF-R008-P2c-U: on the internal `upload` network only, with the upload store's own identity.
+    "upload-bucket": "one-shot upload-store CORS rule, written and read back (boto3; not routed)",
 }
 # surface -> {(name, scheme, host, port, network)}: the committed manifest, exactly.
 EXPECTED: dict[str, set[tuple[str, str, str, int, str]]] = {
     "data": {
         ("postgres", "tcp", "postgres", 5432, "10.231.0.0/24"),
         ("object-store", "http", "seaweedfs-factory", 8333, "10.231.0.0/24"),
+        # FTF-R008-P2c-U: the dataset upload store (TLS), on its own internal network.
+        ("upload-store", "https", "seaweedfs-upload", 8333, "10.231.5.0/24"),
     },
     "training": {("object-store", "http", "seaweedfs-factory", 8333, "10.231.0.0/24")},
     "registry": {("mlflow", "http", "mlflow", 5000, "10.231.0.0/23")},
@@ -176,8 +180,8 @@ def test_manifest() -> None:
     check(
         cid,
         "every internal network has its own fixed subnet, all distinct, in 10.231/16",
-        set(subnets) == {"data", "control", "review", "secrets"}
-        and len(set(subnets.values())) == 4
+        set(subnets) == {"data", "control", "review", "secrets", "upload"}
+        and len(set(subnets.values())) == 5
         and all(n.subnet_of(ipaddress.IPv4Network("10.231.0.0/16")) for n in subnets.values()),
     )
     listens = _listens()

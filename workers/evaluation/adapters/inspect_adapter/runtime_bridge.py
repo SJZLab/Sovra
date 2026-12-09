@@ -160,6 +160,8 @@ CODE_MODEL_TRANSPORT_FAILED = "model_transport_failed"
 # FTF-0615: the response that repeats an identical assistant answer the loop limit's time; the
 # case ends as a loop (a scored failure), the run is not blocked (it is not a provider failure)
 CODE_LOOP_DETECTED = "loop_detected"
+# FTF-0615 S4: the case's step limit is spent -- a model turn beyond it is never begun
+CODE_MAX_STEPS_EXCEEDED = "max_steps_exceeded"
 # response fields that differ between two otherwise identical answers (never compared)
 _VOLATILE_RESPONSE_KEYS = frozenset(
     {"id", "call_id", "created", "created_at", "system_fingerprint", "usage"}
@@ -293,6 +295,11 @@ class BridgeHook:
     # FTF-0615: told each answered response's identity (content-free) on the thread that made the
     # request; returns True when it is the loop (Section 25: an identical answer the 3rd time)
     on_model_response: Callable[[str], bool] | None = field(default=None, repr=False)
+    # FTF-0615 S4: asked before every model request, on the thread that makes it (a step is one
+    # iteration of the runtime loop: one model turn). True lets the turn begin; anything else
+    # refuses it -- a code names why (the runner's `unattributed_model_turn`), and without one
+    # it is the case's spent step limit
+    on_model_turn: Callable[[], object] | None = field(default=None, repr=False)
     requests_screened: int = 0
     requests_denied: int = 0
     attempts_captured: int = 0
@@ -388,7 +395,16 @@ class BridgeHook:
         admit one DNS lookup of the route's host and one connection to the address resolved
         before the run. The response's attempted calls are captured and filtered (P2).
         P3-F1: a request that fails or is refused, at any step, is counted with its code before
-        the error reaches the adapter -- an adapter that catches it cannot make the run pass."""
+        the error reaches the adapter -- an adapter that catches it cannot make the run pass.
+        FTF-0615 S4: a turn beyond the case's step limit is refused before it is screened or
+        sent. It is the runner's refusal of a turn that never began, not a failed model request
+        (nothing is counted as one): the runner ends the case `max_steps_exceeded`."""
+        charge = self.on_model_turn
+        if charge is not None:
+            answer = charge()
+            if answer is not True:
+                refusal = answer if type(answer) is str and answer else CODE_MAX_STEPS_EXCEEDED
+                raise BridgeError(refusal, "model turn")
         sent: list[bool] = []
         try:
             outcome = self._model_request(body, sent)
@@ -1079,7 +1095,11 @@ def _run_case(state: _RunState, case: BridgeCase) -> CaseRunRecord:
     status = invoked.status
     if not matches:
         status = STATUS_OUTCOME_MISMATCH
-    if overran:
+    if overran and not _ended_by_runaway_bound(state.adapter, case.case_key):
+        # FTF-0615 S4: a case the runner ended at a runaway bound (a loop, the step limit) stays
+        # the agent's own failure when it also overran this deadline (Section 69.2: a runaway
+        # remains a failed outcome, never relabelled a timeout); `deadline_exceeded` still says
+        # that it overran
         status = STATUS_DEADLINE_EXCEEDED
     return CaseRunRecord(
         case_key=case.case_key,
@@ -1096,6 +1116,14 @@ def _run_case(state: _RunState, case: BridgeCase) -> CaseRunRecord:
         deadline_exceeded=overran,
         adapter_exception_type=None,
     )
+
+
+def _ended_by_runaway_bound(adapter: object, case_key: str) -> bool:
+    """Whether the runner that wraps the adapter ended the case at a runaway bound. Asked of the
+    object the bridge itself drives (the runner's wrapper), never read from the result an
+    adapter returned; an adapter without the question never ended one."""
+    asked = getattr(adapter, "ended_by_runaway_bound", None)
+    return callable(asked) and asked(case_key) is True
 
 
 def _build_solver(state: _RunState) -> Any:
