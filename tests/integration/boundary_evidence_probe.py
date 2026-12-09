@@ -29,7 +29,7 @@ if res["exit"] == 0:
     res["boundary"] = {"boundary_id": boundary.boundary_id, "boundary_digest": boundary.digest}
     res["declared"] = {s: len(e) for s, e in boundary.surfaces.items()}
     raw = out / "raw" / "private_boundary_enforced"
-    res["raw"] = {p.stem: p.read_text()[:300] for p in sorted(raw.glob("*.json"))}
+    res["raw"] = {p.stem: p.read_text()[:2000] for p in sorted(raw.glob("*.json"))}
     # The report, built in the same container (the evidence's commit and image are this one's).
     from packages.security import zero_egress_qualification_report as zeq
     report = zeq.build_qualification_report(out, zeq.current_target())
@@ -41,7 +41,8 @@ if res["exit"] == 0:
     # the exception types of one more dial through the same boundary function. No value is kept.
     why = {}
     for surface, endpoints in boundary.surfaces.items():
-        results = json.loads((raw / f"{surface}_routed.json").read_text()).get("results", {})
+        detail = raw / f"{surface}_routed.json"
+        results = json.loads(detail.read_text()).get("results", {}) if detail.exists() else {}
         for e in endpoints:
             if results.get(e.name) == "reached" or surface == "browser":
                 continue
@@ -110,11 +111,15 @@ def head_commit(root: Any) -> str:
 
 
 def problems(
-    got: dict[str, Any], dns_expected: str, head: str, unreached: dict[str, str] | None = None
+    got: dict[str, Any],
+    dns_expected: str,
+    head: str,
+    unreached: dict[str, dict[str, str]] | None = None,
 ) -> list[str]:
     """What differs from the placement's pinned result (empty: exactly as pinned). `unreached`
-    pins, as observed, each `<surface>_routed` check of a declared destination this placement's
-    API process cannot reach (the check fails and the probe reads failed)."""
+    pins, per `<surface>_routed` check, each declared destination this placement's API process
+    does not reach and the cause class the collector recorded for it (`unreachable:<class>`);
+    the check fails and the probe reads failed. Every other declared destination is reached."""
     unreached = unreached or {}
     if got.get("exit") != 0:
         return [f"the collector exited {got.get('exit')!r}"]
@@ -131,9 +136,27 @@ def problems(
         want[f"{surface}_routed"] = f"{count}/{count}" if count else "none_declared"
     if not set(unreached) <= {f"{surface}_routed" for surface in SURFACES}:
         return [f"only a routed check can be pinned unreached: {sorted(unreached)}"]
-    if any(want[check_id] in (value, "none_declared") for check_id, value in unreached.items()):
-        return [f"a pinned unreached check must differ from full reach: {unreached}"]
-    want.update(unreached)
+    for check_id, pinned in unreached.items():
+        count = declared.get(check_id.removesuffix("_routed")) or 0
+        if not pinned or len(pinned) > count:
+            return [f"{check_id}: {len(pinned)} pinned unreached of {count} declared"]
+        if not all(v.startswith("unreachable:") and v != "unreachable:" for v in pinned.values()):
+            return [f"{check_id}: a pinned destination needs its cause class: {pinned}"]
+        want[check_id] = f"{count - len(pinned)}/{count}"
+    for surface in SURFACES:
+        check_id = f"{surface}_routed"
+        if not declared.get(surface):
+            continue
+        try:
+            results = json.loads(raw.get(check_id, "")).get("results")
+        except (ValueError, AttributeError):
+            results = None
+        if not isinstance(results, dict) or len(results) != declared[surface]:
+            found.append(f"{check_id}: no per-destination results ({raw.get(check_id)})")
+            continue
+        missed = {name: outcome for name, outcome in results.items() if outcome != "reached"}
+        if missed != unreached.get(check_id, {}):
+            found.append(f"{check_id}: not reached {missed}, pinned {unreached.get(check_id, {})}")
     if set(observed) != set(want):
         found.append(f"checks {sorted(set(observed) ^ set(want))}")
     for check_id, value in want.items():

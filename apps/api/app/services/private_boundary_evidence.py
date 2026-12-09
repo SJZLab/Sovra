@@ -39,6 +39,7 @@ import hashlib
 import json
 import os
 import socket
+import ssl
 import sys
 import threading
 import urllib.error
@@ -197,9 +198,43 @@ def _host(host: str) -> str:
     return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
+# Why a dial that was not refused did not reach its destination, by the first class below that
+# appears anywhere in the failure's exception chain. Nothing is inferred from a message, and a
+# failure of no listed class is `unclassified`, never guessed.
+_CAUSES: tuple[tuple[type[BaseException], str], ...] = (
+    (ssl.SSLCertVerificationError, "tls_untrusted"),
+    (ssl.SSLError, "tls_other"),
+    (socket.gaierror, "name_not_resolved"),
+    (ConnectionRefusedError, "connection_refused"),
+    (ConnectionResetError, "connection_reset"),
+    (pb.BoundaryDeadlineError, "timed_out"),
+    (TimeoutError, "timed_out"),
+)
+_CHAIN_LIMIT = 8
+
+
+def _cause(exc: BaseException) -> str:
+    """The cause class of a failed dial (the boundary raises `from None`, which keeps the
+    original failure as the context; urllib keeps it as `reason`)."""
+    chain: list[BaseException] = []
+    link: BaseException | None = exc
+    while link is not None and len(chain) < _CHAIN_LIMIT and all(link is not c for c in chain):
+        chain.append(link)
+        reason = getattr(link, "reason", None)
+        link = reason if isinstance(reason, BaseException) else link.__cause__ or link.__context__
+    for kind, name in _CAUSES:
+        if any(isinstance(c, kind) for c in chain):
+            return name
+    return "unclassified"
+
+
+def _unreachable(exc: BaseException) -> str:
+    return f"unreachable:{_cause(exc)}"
+
+
 def _dial(surface: str, scheme: str, host: str, port: int) -> str:
     """One dial through the surface's boundary function: `reached`, `refused` or
-    `unreachable`."""
+    `unreachable:<cause class>`."""
     try:
         if surface == "browser":
             require_browser_origin_in_boundary(f"{scheme}://{_host(host)}:{port}", _runtime())
@@ -210,24 +245,24 @@ def _dial(surface: str, scheme: str, host: str, port: int) -> str:
             pb.connect_in_boundary(_runtime(), surface, scheme, host, port, DIAL_TIMEOUT_S).close()
             return "reached"
         call = _entry(surface)
-    except pb.BoundaryTransportError:
-        return "unreachable"
+    except pb.BoundaryTransportError as exc:
+        return _unreachable(exc)
     except _DIRECT_REFUSALS:
         # The start check and the boundary's TCP function raise the boundary's own refusals,
         # whatever the surface (the guarded HTTP functions below raise the guard's).
         return "refused"
-    except OSError:
-        return "unreachable"
+    except OSError as exc:
+        return _unreachable(exc)
     try:
         _closing(call(f"{scheme}://{_host(host)}:{port}/", DIAL_TIMEOUT_S))
     except urllib.error.HTTPError:
         return "reached"  # an HTTP status is an answer from the destination
-    except pb.BoundaryTransportError:
-        return "unreachable"
+    except pb.BoundaryTransportError as exc:
+        return _unreachable(exc)
     except _refusal_types(surface):
         return "refused"
-    except Exception:  # noqa: BLE001 -- any transport failure is "not reached", never a pass
-        return "unreachable"
+    except Exception as exc:  # noqa: BLE001 -- any transport failure is "not reached", never a pass
+        return _unreachable(exc)
     return "reached"
 
 

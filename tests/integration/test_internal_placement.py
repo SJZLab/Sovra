@@ -209,7 +209,7 @@ EVIDENCE_DNS_FORWARDING = "answered"
 # Declared destinations the API process cannot reach here, as the collector observes them: the
 # manifest declares OpenBao on the `secrets` network, which only OpenBao itself joins. The
 # check fails and the probe reads failed. Pinned as observed, never softened.
-EVIDENCE_UNREACHED = {"secrets_routed": "0/1"}
+EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:to-be-observed"}}
 
 Texts = dict[str, str]
 

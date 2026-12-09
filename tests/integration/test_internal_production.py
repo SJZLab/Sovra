@@ -268,10 +268,10 @@ EVIDENCE_DNS_FORWARDING = "answered"
 # placement (PR #1345, first run). Each fails its check and the probe reads failed. Pinned as
 # observed, never softened.
 EVIDENCE_UNREACHED = {
-    "preview_routed": "0/1",
-    "identity_routed": "0/1",
-    "gateway_routed": "0/1",
-    "secrets_routed": "0/1",
+    "preview_routed": {"api": "unreachable:to-be-observed"},
+    "identity_routed": {"identity-provider": "unreachable:to-be-observed"},
+    "gateway_routed": {"litellm": "unreachable:to-be-observed"},
+    "secrets_routed": {"openbao": "unreachable:to-be-observed"},
 }
 BOUNDARY_PROCESSES = {"factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"}
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")

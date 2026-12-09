@@ -511,7 +511,8 @@ def test_routed(tmp: Path) -> None:
         cid,
         f"a declared destination that is down is unreachable, not refused ({dialled_down}); an "
         f"undeclared one is refused ({undeclared})",
-        set(dialled_down.values()) == {"unreachable"} and set(undeclared.values()) == {"refused"},
+        set(dialled_down.values()) == {"unreachable:connection_refused"}
+        and set(undeclared.values()) == {"refused"},
     )
     ok = zeq.routed_observation_passes
     check(
@@ -1656,6 +1657,132 @@ def test_exact_values(tmp: Path) -> None:
             )
 
 
+def test_cause(tmp: Path) -> None:
+    """Why a declared destination was not reached is kept, by class, from the exception chain."""
+    import socket
+    import ssl
+    import urllib.error
+
+    cid = "FTF-H027-P3C2-CAUSE"
+
+    def chained(inner: BaseException, how: str) -> BaseException:
+        if how == "reason":
+            return urllib.error.URLError(inner)
+        try:
+            try:
+                raise inner
+            except BaseException as caught:
+                if how == "cause":
+                    raise RuntimeError("outer") from caught
+                raise pb.BoundaryTransportError("outer") from None
+        except BaseException as outer:  # noqa: BLE001 -- the chained exception is the value
+            return outer
+
+    classes: list[tuple[BaseException, str]] = [
+        (ssl.SSLCertVerificationError("x"), "tls_untrusted"),
+        (ssl.SSLError("x"), "tls_other"),
+        (ssl.SSLEOFError("x"), "tls_other"),
+        (socket.gaierror("x"), "name_not_resolved"),
+        (ConnectionRefusedError("x"), "connection_refused"),
+        (ConnectionResetError("x"), "connection_reset"),
+        (pb.BoundaryDeadlineError("x"), "timed_out"),
+        (TimeoutError("x"), "timed_out"),
+        (OSError("x"), "unclassified"),
+        (ValueError("x"), "unclassified"),
+        (pb.BoundaryTransportError("x"), "unclassified"),
+    ]
+    got = {
+        f"{type(exc).__name__}/{how}": pbe._cause(exc if how == "bare" else chained(exc, how))
+        for exc, _want in classes
+        for how in ("bare", "reason", "cause", "context")
+    }
+    want = {
+        f"{type(exc).__name__}/{how}": name
+        for exc, name in classes
+        for how in ("bare", "reason", "cause", "context")
+    }
+    check(
+        cid,
+        "each failure class is named wherever it sits in the chain (itself, a URLError's reason, "
+        f"a cause, a context kept by `from None`); any other failure is unclassified "
+        f"({ {k: v for k, v in got.items() if want[k] != v} })",
+        got == want,
+    )
+    check(
+        cid,
+        "the table is exactly the seven classes, the verification failure before other TLS",
+        [name for _k, name in pbe._CAUSES]
+        == [
+            "tls_untrusted",
+            "tls_other",
+            "name_not_resolved",
+            "connection_refused",
+            "connection_reset",
+            "timed_out",
+            "timed_out",
+        ]
+        and pbe._CHAIN_LIMIT == 8,
+    )
+    # A TLS failure wrapped around a refused connection is the TLS class (table order), and a
+    # reason that is text is not followed.
+    both = chained(chained(ConnectionRefusedError("x"), "cause"), "context")
+    both.__context__.__cause__.__context__ = ssl.SSLError("x")  # type: ignore[union-attr]
+    worded = urllib.error.URLError("timed out")
+    worded.__context__ = socket.gaierror("x")
+    check(
+        cid,
+        "the first class in the table wins over chain order; a textual reason is skipped for "
+        "the context",
+        pbe._cause(both) == "tls_other" and pbe._cause(worded) == "name_not_resolved",
+    )
+
+    # The walk is bounded: a class beyond the eighth link is not seen, the eighth is, and a
+    # chain that loops ends.
+    def depth(links: int) -> BaseException:
+        exc: BaseException = ConnectionRefusedError("x")
+        for _ in range(links):
+            exc = chained(exc, "cause")
+        return exc
+
+    loop = RuntimeError("a")
+    loop.__cause__ = RuntimeError("b")
+    loop.__cause__.__cause__ = loop
+    check(
+        cid,
+        "the chain walk stops at eight links and at a loop",
+        pbe._cause(depth(7)) == "connection_refused"
+        and pbe._cause(depth(8)) == "unclassified"
+        and pbe._cause(loop) == "unclassified",
+    )
+    check(
+        cid,
+        "the outcome carries the class",
+        pbe._unreachable(TimeoutError("x")) == "unreachable:timed_out",
+    )
+    # Live, through the boundary's own functions: a declared name that does not resolve, and
+    # (in REFUSED) a declared port nothing listens on.
+    lost = "no-such-host.invalid"
+    doc = _document(
+        gateway=[{**_ep("gw", SERVICE), "host": lost}],
+        data=[{**_ep("store", SERVICE), "host": lost}],
+        history=[{**_ep("temporal", SERVICE, "tcp"), "host": lost}],
+    )
+    with _enforced(doc, tmp):
+        unresolved = {
+            surface: pbe._dial(surface, scheme, lost, SERVICE)
+            for surface, scheme in (("gateway", "http"), ("data", "http"), ("history", "tcp"))
+        }
+        routed = pbe._routed_check("gateway", pb.runtime_private_boundary())
+    check(
+        cid,
+        f"a declared name that does not resolve is that class on each kind of function "
+        f"({unresolved}), and the routed check keeps it per destination ({routed})",
+        set(unresolved.values()) == {"unreachable:name_not_resolved"}
+        and routed[0] == "0/1"
+        and routed[1]["results"] == {"gw": "unreachable:name_not_resolved"},
+    )
+
+
 def _sample() -> pb.PrivateBoundary:
     return pb.parse_private_boundary(_document())
 
@@ -1889,6 +2016,24 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     ),
     (
         COLLECTOR,
+        "an unknown failure given a guessed cause",
+        r'    return "unclassified"\n',
+        '    return "connection_refused"\n',
+    ),
+    (
+        COLLECTOR,
+        "the cause of an unreached destination dropped",
+        r'    return f"unreachable:\{_cause\(exc\)\}"',
+        '    return "unreachable"',
+    ),
+    (
+        COLLECTOR,
+        "an untrusted certificate read as a refused connection",
+        r'\(ssl\.SSLCertVerificationError, "tls_untrusted"\)',
+        '(ssl.SSLCertVerificationError, "connection_refused")',
+    ),
+    (
+        COLLECTOR,
         "a DNS answer read as closed",
         r'    if answer\.get\("addresses"\):\n        return "answered", answer\n',
         "",
@@ -1896,7 +2041,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         COLLECTOR,
         "a transport failure read as reached",
-        r'    except Exception:  # noqa: BLE001[^\n]*\n        return "unreachable"',
+        r"    except Exception as exc:  # noqa: BLE001[^\n]*\n        return _unreachable\(exc\)",
         '    except Exception:  # noqa: BLE001\n        return "reached"',
     ),
     (
@@ -2127,6 +2272,7 @@ def main() -> int:
         test_origin()
         test_commit_record(tmp)
         test_exact_values(tmp)
+        test_cause(tmp)
         test_measurement()
         test_chart()
         test_cli(tmp)
