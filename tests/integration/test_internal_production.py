@@ -3652,6 +3652,7 @@ def create_secrets() -> dict[str, dict[str, str]]:
         "sovra-opensearch": {"admin_password": pw(), "argilla_password": pw()},
         "sovra-api": {"oidc_client_secret": pw(), "session_signing_key": secrets.token_hex(32)},
         "sovra-evaluation": {"sse_c_key": base64.b64encode(secrets.token_bytes(32)).decode()},
+        "sovra-adapter-package": {"sse_c_key": base64.b64encode(secrets.token_bytes(32)).decode()},
         # FTF-R008-P2c-U: the upload store's two identities (the chart reads the API's only; the
         # stand-in store holds both).
         UPLOAD_KEYRING: {

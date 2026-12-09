@@ -1318,7 +1318,13 @@ PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
     ),
     (INTERNAL_COMPOSE, "factory-web"): frozenset(),
     (INTERNAL_COMPOSE, "training-worker"): frozenset(
-        {"sovra_db_sovra_app", "sovra_s3_factory_access_key", "sovra_s3_factory_secret_key"}
+        {
+            "sovra_db_sovra_app",
+            "sovra_s3_factory_access_key",
+            "sovra_s3_factory_secret_key",
+            # FTF-0715-P3: the adapter package key, the training worker's own
+            "sovra_adapter_package_sse_c_key",
+        }
     ),
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset(
         {
@@ -1522,6 +1528,7 @@ INTERNAL_TOP_SECRETS = {
     "sovra_oidc_client_secret": {"environment": "SOVRA_OIDC_CLIENT_SECRET"},
     "sovra_session_signing_key": {"environment": "SOVRA_SESSION_SIGNING_KEY"},
     "sovra_evaluation_sse_c_key": {"environment": "SOVRA_EVALUATION_SSE_C_KEY"},
+    "sovra_adapter_package_sse_c_key": {"environment": "SOVRA_ADAPTER_PACKAGE_SSE_C_KEY"},
     "sovra_vllm_api_key": {"environment": "SOVRA_VLLM_API_KEY"},
 }
 INTERNAL_POSTGRES_IMAGE = (

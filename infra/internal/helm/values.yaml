@@ -131,6 +131,8 @@ secrets:
   api: sovra-api
   # key: sse_c_key
   evaluation: sovra-evaluation
+  # key: sse_c_key (FTF-0715-P3: the training worker's adapter package key, never the evaluation's)
+  adapterPackage: sovra-adapter-package
 
 # The organisation's identity provider and LiteLLM gateway (provided, never deployed here) and the
 # URLs browsers use. Names of settings the Factory already reads.
