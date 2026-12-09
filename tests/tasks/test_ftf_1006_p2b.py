@@ -1004,6 +1004,73 @@ def byoc_suite(fx: Any, gate: Any, factory: Any) -> None:
     gate.version.tool_call_parser = None
 
 
+# -- status says whether tool calls are served -----------------------------------------------------
+
+
+def status_suite(gate: Any, factory: Any) -> None:
+    from workers.deploy import __main__ as entry
+
+    binding = p2.MemoryStore(factory).inner  # the real SqlServingStore over the real store module
+    answers = {}
+    for recorded in (None, "hermes", "mistral"):
+        gate.version.tool_call_parser = recorded
+        answers[recorded] = binding.tool_calls(p2.PROJECT, p2.VERSION)
+    check(
+        f"status: the store reads served / not_served from the version's record ({answers})",
+        answers == {None: "not_served", "hermes": "served", "mistral": "served"},
+    )
+    gate.version.tool_call_parser = "hermes"
+    check(
+        "status: a version of another project, or one that does not exist, reads unknown (never the record)",
+        binding.tool_calls(uuid.uuid4(), p2.VERSION) == "unknown"
+        and binding.tool_calls(p2.PROJECT, uuid.uuid4()) == "unknown",
+    )
+    row = vc.DeploymentRow(
+        id=str(uuid.uuid4()),
+        project_id=str(p2.PROJECT),
+        model_version_id=str(p2.VERSION),
+        deployment_key="k",
+        serving_provider="local_nvidia",
+        serving_config_sha256="0" * 64,
+        weights_digest="sha256:" + "0" * 64,
+        vllm_version="0.34.0",
+        endpoint="127.0.0.1:1",
+        health_endpoint="127.0.0.1:2",
+        provider_ref="lease",
+        state="ready",
+        failure_code=None,
+    )
+    status = vc.ServingStatus(row, "ready", "controller_ready")
+    asked: list[tuple[Any, Any]] = []
+
+    class Recording:
+        def tool_calls(self, project_id: Any, model_version_id: Any) -> str:
+            asked.append((project_id, model_version_id))
+            return binding.tool_calls(project_id, model_version_id)
+
+    body = entry._answer(status, Recording(), p2.PROJECT)
+    check(
+        f"status: the command's answer is the status document plus tool_calls, read for this deployment's own version ({body.get('tool_calls')} {asked})",
+        body == {**status.to_dict(), "tool_calls": "served"}
+        and "tool_calls" not in status.to_dict()
+        and asked == [(p2.PROJECT, p2.VERSION)],
+    )
+    gate.version.tool_call_parser = None
+    check(
+        "status: a version with no recorded parser says not_served",
+        entry._answer(status, binding, p2.PROJECT)["tool_calls"] == "not_served",
+    )
+    check(
+        "status: a store that cannot say reads unknown",
+        entry._answer(status, object(), p2.PROJECT)["tool_calls"] == "unknown",
+    )
+    outcome = vc.ServingOutcome("TERMINATED", None, row)
+    check(
+        "status: start and stop answers are unchanged (no tool_calls key)",
+        entry._answer(outcome, binding, p2.PROJECT) == outcome.to_dict(),
+    )
+
+
 def main() -> None:
     fx = p2.p1.Fixture()
     try:
@@ -1017,13 +1084,15 @@ def main() -> None:
         with p2.sqlite_world() as (factory, _audit, gate):
             controller_suite(fx, gate, factory)
             byoc_suite(fx, gate, factory)
+            status_suite(gate, factory)
     finally:
         fx.close()
     failures = FAILURES + p2.FAILURES + l2.FAILURES + p4.FAILURES + pb.FAILURES
     if failures:
         print("\n".join(dict.fromkeys(failures)))
-        print(f"{len(failures)} {CID} check(s) failed")
-        sys.exit(1)
+        # a failed run can leave a controller or an engine of this proof alive: end them and
+        # exit 1 now, never block on them
+        mutant_exit.end_mutant_run(f"{len(failures)} {CID} check(s) failed")
     print(f"{CID}: all checks passed")
 
 
