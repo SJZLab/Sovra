@@ -694,6 +694,15 @@ def source_suite() -> None:
             stores.served_frozen = served
 
         refused(f"{label} is not the experiment's hash", "dataset_version_changed", variant)
+
+    def stored_in_another_case(stores: Stores) -> None:
+        stores.frozen = "F" * 64 + " "  # the experiment's own stored value is the odd one
+
+    refused(
+        "C12d a served hash that equals the experiment's only after normalising the experiment's",
+        "dataset_version_changed",
+        stored_in_another_case,
+    )
     stores = refused("C13 no dataset storage configured", "storage_not_configured", lambda s: None, storage=None)  # fmt: skip
     check(f"C13 ...no dataset was read ({stores.names()})", "get_dataset" not in stores.names())
 
