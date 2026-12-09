@@ -1,0 +1,533 @@
+"""Database-free proof of the rules in tests/security/rls_end_state.py (Law 18 end state).
+
+The same rules run against a real Postgres in tests/integration/test_rls_end_state.py."""
+
+from __future__ import annotations
+
+import copy
+import inspect
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "security"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import ci_policy as cp  # noqa: E402
+import rls_end_state as es  # noqa: E402
+
+TENANT = (
+    "(organization_id = (NULLIF(current_setting('app.current_organization_id'::text, true), "
+    "''::text))::uuid)"
+)
+SELF = "((subject)::text = NULLIF(current_setting('app.current_subject'::text, true), ''::text))"
+PLAN = f"Seq Scan on x\n  Filter: {TENANT}"
+NO_ROWS = "Result\n  One-Time Filter: false"
+
+
+def _probes(using, with_check, plan=NO_ROWS):
+    return [
+        {"expression": label, "context": context, "plan": plan}
+        for label, expression in (("USING", using), ("WITH CHECK", with_check))
+        if expression is not None
+        for context, _ in es.ABSENT_CONTEXT
+    ]
+
+
+def _table(name, **over):
+    row = {
+        "name": name,
+        "kind": "r",
+        "rls": True,
+        "force": True,
+        "owner": "sovra_migrate",
+        "app_privileges": [],
+    }
+    return {**row, **over}
+
+
+def _policy(table, name="tenant_isolation", **over):
+    row = {
+        "table": table,
+        "name": name,
+        "command": "*",
+        "permissive": True,
+        "using": TENANT,
+        "with_check": TENANT,
+        "references_column": True,
+        "depends_on": [],
+    }
+    row = {**row, **over}
+    row.setdefault("absent_context", _probes(row["using"], row["with_check"]))
+    row.setdefault("partial_context", _partial(row["using"], row["with_check"]))
+    return row
+
+
+def _partial(using, with_check, plan=NO_ROWS):
+    return [
+        {"expression": label, "context": context, "plan": plan}
+        for label, expression in (("USING", using), ("WITH CHECK", with_check))
+        if expression is not None
+        for context, _ in es.partial_contexts()
+    ]
+
+
+def _role(name, **over):
+    row = {
+        "name": name,
+        "superuser": False,
+        "bypassrls": False,
+        "replication": False,
+        "createrole": False,
+        "createdb": False,
+        "login": False,
+    }
+    return {**row, **over}
+
+
+def _clean() -> dict:
+    return {
+        "migration_role": "sovra_migrate",
+        "tables": [
+            _table("alembic_version", rls=False, force=False),
+            _table("datasets"),
+            _table("memberships"),
+        ],
+        "policies": [
+            _policy("datasets"),
+            _policy("memberships"),
+            _policy(
+                "memberships", "identity_self_lookup", command="r", using=SELF, with_check=None
+            ),
+        ],
+        "roles": [_role("sovra_app", login=True)],
+        "memberships": [],
+        "settings": [],
+        "create_grants": [],
+        "default_privileges": [],
+        "plans": {"datasets": PLAN, "memberships": PLAN},
+        "views": [],
+        "definer_functions": [],
+        "exempt_grants": [],
+        "system_grants": [],
+        "altered_builtins": [],
+        "rules": [],
+        "foreign_servers": [],
+        "leakproof_functions": [],
+    }
+
+
+def test_a_clean_end_state_has_no_violation():
+    assert es.violations(_clean()) == []
+
+
+def _p(state, table="datasets", name="tenant_isolation"):
+    return next(p for p in state["policies"] if p["table"] == table and p["name"] == name)
+
+
+def _t(state, name="datasets"):
+    return next(t for t in state["tables"] if t["name"] == name)
+
+
+def _extra(state, **over):
+    state["policies"].append(_policy("datasets", "extra", **over))
+
+
+CASES = [
+    # the two shapes the static gate missed on 2026-12-09
+    (lambda s: _p(s).update(using="true"), "policy tenant_isolation USING is a bare `true`"),
+    (lambda s: _t(s).update(force=False), "datasets: row-level security is not forced"),
+    # the table
+    (lambda s: _t(s).update(rls=False), "datasets: row-level security is not enabled"),
+    (lambda s: _t(s).update(owner="sovra_app"), "owned by sovra_app, not the migration role"),
+    (lambda s: _t(s).update(owner="group_owner"), "owned by group_owner, not the migration role"),
+    (lambda s: _t(s).update(kind="f"), "datasets: a foreign table cannot carry row-level security"),
+    (
+        lambda s: _t(s).update(app_privileges=["TRUNCATE"]),
+        "datasets: the application role sovra_app holds TRUNCATE",
+    ),
+    (
+        lambda s: s["policies"].__setitem__(
+            slice(None), [p for p in s["policies"] if p["table"] != "datasets"]
+        ),
+        "datasets: has no policy",
+    ),
+    (
+        lambda s: s["tables"].append(_table("raw.new_table", rls=False, force=False)),
+        "raw.new_table: row-level security is not enabled",
+    ),
+    (
+        lambda s: s["plans"].update(datasets="Seq Scan on datasets"),
+        "datasets: readable by the application role with no row filter in its plan",
+    ),
+    (
+        lambda s: s["plans"].update(datasets="PLAN-ERROR ProgrammingError: role missing"),
+        "datasets: readable by the application role with no row filter in its plan: PLAN-ERROR",
+    ),
+    # permissive policies
+    (lambda s: _p(s).update(with_check="(true)"), "WITH CHECK is a bare `true`"),
+    (lambda s: _p(s).update(using="( TRUE )"), "USING is a bare `true`"),
+    (lambda s: _p(s).update(using=None), "has no USING expression"),
+    (
+        lambda s: _extra(s, command="w", using=None, with_check=None),
+        "policy extra has no USING expression",
+    ),
+    (
+        lambda s: _extra(s, command="d", using=None, with_check=None),
+        "policy extra has no USING expression",
+    ),
+    (
+        lambda s: _extra(s, command="a", using=None, with_check=None),
+        "policy extra has no WITH CHECK expression",
+    ),
+    (
+        lambda s: _extra(s, command="r", using="(deleted_at IS NULL)", with_check=None),
+        "policy extra USING does not depend on the request's context",
+    ),
+    (
+        lambda s: _extra(
+            s, command="r", using="((current_setting('x'::text, true) IS NULL) OR true)"
+        ),
+        "policy extra USING reads a setting outside the reviewed set: x",
+    ),
+    (
+        lambda s: _p(s).update(
+            with_check="((current_setting('app.system'::text, true) = 'on'::text) OR "
+            + TENANT
+            + ")"
+        ),
+        "WITH CHECK reads a setting outside the reviewed set: app.system",
+    ),
+    (
+        lambda s: _p(s).update(using="(organization_id = (current_setting(name_column))::uuid)"),
+        "USING does not depend on the request's context",
+    ),
+    (
+        lambda s: _p(s).update(references_column=False),
+        "policy tenant_isolation does not reference a column of its table",
+    ),
+    # roles
+    (
+        lambda s: s["roles"][0].update(bypassrls=True),
+        "the application role sovra_app has BYPASSRLS",
+    ),
+    (
+        lambda s: s["roles"][0].update(superuser=True),
+        "the application role sovra_app is a superuser",
+    ),
+    (lambda s: s["roles"][0].update(replication=True), "sovra_app has REPLICATION"),
+    (lambda s: s["roles"][0].update(createrole=True), "sovra_app has CREATEROLE"),
+    (lambda s: s["roles"][0].update(createdb=True), "sovra_app has CREATEDB"),
+    (lambda s: s["roles"].clear(), "the application role sovra_app does not exist"),
+    (lambda s: s["roles"].append(_role("worker", bypassrls=True)), "role worker has BYPASSRLS"),
+    (lambda s: s["roles"].append(_role("root2", superuser=True)), "role root2 is a superuser"),
+    (lambda s: s["roles"].append(_role("repl", replication=True)), "role repl has REPLICATION"),
+    (
+        lambda s: s["memberships"].append(("sovra_app", "group_owner")),
+        "the application role sovra_app is a member of group_owner",
+    ),
+    (
+        lambda s: s["memberships"].append(("worker", "sovra_migrate")),
+        "role worker is a member of sovra_migrate",
+    ),
+    (
+        lambda s: s["roles"].append(_role("worker", login=True)),
+        "role worker can log in and is not a reviewed login role",
+    ),
+    (
+        lambda s: s["settings"].append("every role in database x: app.current_organization_id=0"),
+        "a setting is stored for every role in database x: app.current_organization_id=0",
+    ),
+    # rows admitted when the request carries no context
+    (
+        lambda s: _p(s)["absent_context"][0].update(plan="Seq Scan on end_state_probe"),
+        "policy tenant_isolation USING admits rows when the request's context is absent: Seq Scan",
+    ),
+    (
+        lambda s: _p(s)["absent_context"][3].update(
+            plan="Seq Scan on end_state_probe\n  Filter: (archived = false)"
+        ),
+        "policy tenant_isolation WITH CHECK admits rows when the request's context is empty",
+    ),
+    (
+        lambda s: _p(s)["absent_context"][1].update(plan="PROBE-ERROR InvalidTextRepresentation"),
+        "USING could not be planned with the request's context empty (compare through NULLIF",
+    ),
+    # the no-rows plan must be the whole plan: not a sub-node of it, not a string inside it
+    (
+        lambda s: _p(s)["absent_context"][0].update(
+            plan="Result\n  One-Time Filter: (NOT $0)\n  InitPlan 1 (returns $0)\n"
+            "    ->  Result\n          One-Time Filter: false\n  ->  Seq Scan on end_state_probe"
+        ),
+        "USING admits rows when the request's context is absent: Result",
+    ),
+    (
+        lambda s: _p(s)["absent_context"][0].update(
+            plan="Seq Scan on end_state_probe\n"
+            "  Filter: ((name)::text <> 'One-Time Filter: false'::text)"
+        ),
+        "USING admits rows when the request's context is absent: Seq Scan",
+    ),
+    (
+        lambda s: _p(s)["absent_context"][0].update(plan="Result\n  One-Time Filter: false\nX"),
+        "USING admits rows when the request's context is absent",
+    ),
+    (
+        lambda s: s["plans"].update(
+            datasets="Seq Scan on datasets\n  Filter: (name <> 'Result\n  One-Time Filter: false')"
+        ),
+        "datasets: readable by the application role with no row filter in its plan",
+    ),
+    # an arm that opens when only some reviewed settings are set
+    (
+        lambda s: _p(s)["partial_context"][0].update(plan="Seq Scan on end_state_probe datasets"),
+        "policy tenant_isolation USING admits every row with only issuer set: Seq Scan",
+    ),
+    (
+        lambda s: _p(s)["partial_context"][0].update(
+            plan="Result\n  One-Time Filter: ($0)\n  InitPlan 1\n    ->  Result\n"
+            "  ->  Seq Scan on end_state_probe datasets"
+        ),
+        "policy tenant_isolation USING admits every row with only issuer set: Result",
+    ),
+    (
+        lambda s: _p(s)["partial_context"][0].update(plan="PROBE-ERROR Filter: x"),
+        "admits every row with only issuer set: PROBE-ERROR",
+    ),
+    (
+        # an InitPlan runs once and gates the whole scan, even when its condition names a value
+        lambda s: _p(s)["partial_context"][4].update(
+            plan="Result\n  One-Time Filter: $0\n  InitPlan 1 (returns $0)\n"
+            "    ->  Index Only Scan using m_pk on memberships m\n"
+            f"          Index Cond: (subject = {es.PRESENT_VALUES['app.current_subject']})\n"
+            "  ->  Seq Scan on end_state_probe datasets"
+        ),
+        "policy tenant_isolation USING admits every row with only issuer and subject set: Result",
+    ),
+    (
+        # a per-row condition that does not depend on what was set
+        lambda s: _p(s)["partial_context"][3].update(
+            plan="Seq Scan on end_state_probe datasets\n  Filter: (id IS NOT NULL)"
+        ),
+        "policy tenant_isolation USING admits every row with only subject set: Seq Scan",
+    ),
+    (
+        # the value named only in a one-time filter gates the whole scan, not a row
+        lambda s: _p(s)["partial_context"][3].update(
+            plan="Result\n  One-Time Filter: (length("
+            f"{es.PRESENT_VALUES['app.current_subject']}) > 0)\n  ->  Seq Scan on x"
+        ),
+        "policy tenant_isolation USING admits every row with only subject set: Result",
+    ),
+    (
+        lambda s: _p(s)["partial_context"].pop(),
+        "tenant_isolation WITH CHECK was not planned with only issuer and organization_id and",
+    ),
+    (
+        lambda s: s["altered_builtins"].append("current_setting(text,boolean) is no longer STABLE"),
+        "built-in current_setting(text,boolean) is no longer STABLE (a migration altered it)",
+    ),
+    # a function, operator or cast a migration made decides nothing the planner can vouch for
+    (
+        lambda s: _p(s)["depends_on"].append("function is_app"),
+        "policy tenant_isolation depends on function is_app, which a migration created",
+    ),
+    (
+        lambda s: s["system_grants"].append("EXECUTE on pg_read_binary_file(text)"),
+        "the application role sovra_app holds EXECUTE on pg_read_binary_file(text)",
+    ),
+    (
+        lambda s: _p(s)["absent_context"].pop(2),
+        "policy tenant_isolation WITH CHECK was not planned with the context absent",
+    ),
+    (
+        lambda s: _p(s).update(absent_context=[]),
+        "policy tenant_isolation USING was not planned with the context absent",
+    ),
+    (
+        lambda s: s["plans"].update(datasets="Seq Scan on datasets\n  Filter: (name <> 'x')"),
+        "datasets: readable by the application role with no row filter in its plan",
+    ),
+    (
+        lambda s: s["plans"].update(datasets="Seq Scan on datasets\n  Filter: (gone = false)"),
+        "datasets: readable by the application role with no row filter in its plan",
+    ),
+    (lambda s: s["rules"].append("datasets: rule leak"), "datasets: rule leak (a rewrite rule"),
+    (lambda s: s["foreign_servers"].append("loop"), "foreign server loop"),
+    (lambda s: s["leakproof_functions"].append("fast"), "fast: LEAKPROOF function"),
+    (lambda s: s["create_grants"].append("schema public"), "may CREATE in schema public"),
+    (
+        lambda s: s["default_privileges"].append("sovra_migrate in public: {sovra_app=arwd/x}"),
+        "default privileges are defined: sovra_migrate in public",
+    ),
+    # other objects
+    (lambda s: s["views"].append("all_datasets"), "all_datasets: a view"),
+    (lambda s: s["definer_functions"].append("read_all"), "read_all: SECURITY DEFINER"),
+    (
+        lambda s: s["exempt_grants"].append(("alembic_version", "UPDATE")),
+        "alembic_version: exempt table, but sovra_app holds UPDATE",
+    ),
+]
+
+
+@pytest.mark.parametrize("mutate,expected", CASES, ids=[c[1][:60] for c in CASES])
+def test_each_opened_surface_is_named(mutate, expected):
+    state = copy.deepcopy(_clean())
+    mutate(state)
+    found = es.violations(state)
+    assert any(expected in f for f in found), found
+    # one fault, and nothing unrelated is reported with it
+    assert all("memberships:" not in f for f in found), found
+
+
+NARROWING = [
+    # a restrictive policy can only narrow: none of the permissive rules apply to it
+    lambda s: _extra(s, permissive=False, command="d", using="false", with_check=None),
+    lambda s: _extra(s, permissive=False, command="r", using="(status <> 'deleted'::text)"),
+    lambda s: _extra(s, permissive=False, command="r", using="true", references_column=False),
+    # a restrictive policy is not probed at all, and may call what it likes
+    lambda s: _extra(s, permissive=False, command="r", using="true", absent_context=[]),
+    lambda s: _extra(s, permissive=False, command="r", depends_on=["function archived"]),
+    # with only some settings set, a per-row condition may remain (an identity-scoped policy)
+    lambda s: _p(s)["partial_context"][4].update(
+        plan="Seq Scan on end_state_probe datasets\n"
+        f"  Filter: ((subject)::text = {es.PRESENT_VALUES['app.current_subject']})"
+    ),
+    lambda s: _p(s)["partial_context"][1].update(
+        plan="Index Scan using x on end_state_probe datasets\n  Index Cond: (organization_id = "
+        f"({es.PRESENT_VALUES['app.current_organization_id']})::uuid)"
+    ),
+    # trailing whitespace around the planner's no-rows result is still that result
+    lambda s: _p(s)["absent_context"][0].update(plan="Result\n  One-Time Filter: false\n"),
+    # a second sound permissive policy
+    lambda s: _extra(s, command="r", with_check=None),
+    # the application role may lack SELECT: then there is no plan to judge
+    lambda s: s["plans"].pop("datasets"),
+    # nothing can be read at all
+    lambda s: s["plans"].update(datasets="Result\n  One-Time Filter: false"),
+    # an ordinary extra role without rights of its own
+    lambda s: s["roles"].append(_role("reader", createrole=True, createdb=True)),
+    # the reviewed login role is the application role itself
+    lambda s: s["roles"][0].update(login=False),
+]
+
+
+@pytest.mark.parametrize("mutate", NARROWING)
+def test_what_only_narrows_access_is_not_reported(mutate):
+    state = copy.deepcopy(_clean())
+    mutate(state)
+    assert es.violations(state) == []
+
+
+def test_a_table_with_only_restrictive_policies_denies_everyone_and_passes():
+    state = _clean()
+    _p(state).update(permissive=False, using="false", absent_context=[])
+    state["plans"]["datasets"] = "Result\n  One-Time Filter: false"
+    assert es.violations(state) == []
+
+
+def test_an_exempt_table_is_exempt_only_by_its_exact_name():
+    state = _clean()
+    _t(state, "alembic_version").update(name="other.alembic_version")
+    found = es.violations(state)
+    assert "other.alembic_version: row-level security is not enabled" in found
+    assert "other.alembic_version: has no policy" in found
+
+
+def test_nothing_read_is_a_finding_not_a_pass():
+    state = _clean()
+    state["tables"] = [t for t in state["tables"] if t["name"] in es.EXEMPT_TABLES]
+    assert es.violations(state) == ["no table was read from the catalog: nothing was judged"]
+
+
+def test_the_sets_that_widen_the_rule_are_as_reviewed():
+    # Adding to any of them is an ask-first change (CLAUDE.md); this pin makes it a visible diff.
+    assert es.EXEMPT_TABLES == frozenset({"alembic_version"})
+    assert es.REVIEWED_DEFINER_FUNCTIONS == frozenset()
+    assert es.REVIEWED_SETTINGS == frozenset(
+        {"app.current_organization_id", "app.current_subject", "app.current_issuer"}
+    )
+    assert es.APP_ROLE == "sovra_app"
+    assert es.REVIEWED_LOGIN_ROLES == frozenset({"sovra_app"})
+    assert es.ABSENT_CONTEXT == (("absent", "NULL::text"), ("empty", "''::text"))
+    assert set(es.PRESENT_VALUES) == es.REVIEWED_SETTINGS
+    # every combination with at least one setting set and at least one absent, once each
+    combos = es.partial_contexts()
+    assert len(combos) == 2 ** len(es.REVIEWED_SETTINGS) - 1
+    assert len({frozenset(v) for _, v in combos}) == len(combos)
+    assert all(0 < len(v) for _, v in combos)
+    assert any(len(v) == len(es.REVIEWED_SETTINGS) for _, v in combos)  # all of them set
+
+
+def test_each_setting_is_replaced_by_its_own_value():
+    expression = (
+        "((a = current_setting('app.current_subject'::text, true)) AND "
+        "(b = current_setting('app.current_issuer'::text, true)))"
+    )
+    assert es.with_context(expression, {"app.current_subject": "'s'::text"}, "NULL::text") == (
+        "((a = 's'::text) AND (b = NULL::text))"
+    )
+
+
+@pytest.mark.parametrize(
+    "expression,expected",
+    [
+        ("(id = (current_setting('app.x'::text, true))::uuid)", "(id = (NULL::text)::uuid)"),
+        ("(a = current_setting('app.x'))", "(a = NULL::text)"),
+        ("(a = current_setting( 'app.x'::text , false ))", "(a = NULL::text)"),
+        ("(a = pg_catalog.current_setting('app.x'::text, true))", "(a = NULL::text)"),
+        (
+            "((a = current_setting('p'::text, true)) OR (b = current_setting('q'::text, true)))",
+            "((a = NULL::text) OR (b = NULL::text))",
+        ),
+        # forms that cannot be replaced: nothing is proven, so nothing is returned
+        ("(a = current_setting(name_column))", None),
+        ("(a = current_setting('app.' || 'x'))", None),
+        ("(a = current_setting('app.x', missing_ok))", None),
+    ],
+)
+def test_the_context_is_replaced_in_every_call_or_not_at_all(expression, expected):
+    assert es.without_context(expression, "NULL::text") == expected
+
+
+def test_the_catalog_queries_find_objects_by_oid_not_by_schema_name():
+    # A table, view or function hidden in a system schema is still created after initdb.
+    for sql in (es.TABLES_SQL, es.VIEWS_SQL, es.DEFINER_SQL, es.ROLES_SQL, es.LEAKPROOF_SQL):
+        assert "oid >= 16384" in sql, sql
+        assert "nspname NOT" not in sql and "information_schema" not in sql, sql
+    assert "'r', 'p', 'f'" in es.TABLES_SQL
+    assert "polpermissive" in es.POLICIES_SQL and "polwithcheck" in es.POLICIES_SQL
+    # every role's membership and every scope of stored setting, not only the application role's
+    assert "to_regrole" not in es.MEMBERSHIPS_SQL
+    assert "WHERE" not in es.SETTINGS_SQL
+    # the probe table cannot be replaced through a search path, and the no-rows result is exact
+    source = inspect.getsource(es._probe_absent_context)
+    assert source.count("pg_temp.end_state_probe") == 2 and " end_state_probe" not in source
+    assert es._NO_ROWS_PLAN == "Result\n  One-Time Filter: false"
+    for kind in ("pg_proc", "pg_operator", "pg_cast"):
+        assert f"'{kind}'::regclass" in es.POLICIES_SQL
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "apps/api/alembic/versions/0099_new.py",
+        "apps/api/alembic/versions/0099_raw.sql",
+        "apps/api/alembic/env.py",
+        "apps/api/alembic.ini",
+        "packages/security/boundary_database.py",
+        "tests/security/rls_end_state.py",
+        "tests/integration/test_rls_end_state.py",
+    ],
+)
+def test_ci_selects_the_end_state_job_for_every_file_that_can_move_it(changed):
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    jobs = [j for j in cp.workflow_jobs(workflow) if j.endswith("-integration")]
+    selected, _ = cp.select_jobs([changed], workflow, workflow, "", jobs, root=ROOT)
+    assert "rls-end-state-integration" in selected
+    untouched, _ = cp.select_jobs(
+        ["apps/web/app/page.tsx"], workflow, workflow, "", jobs, root=ROOT
+    )
+    assert "rls-end-state-integration" not in untouched

@@ -79,11 +79,12 @@ rather than silently ignored.
 from __future__ import annotations
 
 import sys
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -273,6 +274,20 @@ def _serialize_probe_result(probe_type: str, result: _ProbeResult) -> dict[str, 
     return body
 
 
+class _LockedCatalog:
+    """`probe`'s view of a connection's catalog: `require_model_access` reads it with
+    `is_call_authorized` after its own database checks; that one in-memory read takes the
+    connection's lock (only for the read: never across the database checks)."""
+
+    def __init__(self, catalog: LastKnownGoodCatalog, lock: threading.Lock) -> None:
+        self._catalog = catalog
+        self._lock = lock
+
+    def is_call_authorized(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._catalog.is_call_authorized(*args, **kwargs)
+
+
 def build_model_catalog_router(
     session_factory: Callable[[], Session],
     *,
@@ -304,18 +319,32 @@ def build_model_catalog_router(
     # pair per connection, scoped to this router instance's own process
     # lifetime (this module's own docstring, "In-process catalog state").
     _registry: dict[uuid.UUID, tuple[LastKnownGoodCatalog, CatalogAnomalyDetector]] = {}
+    # FTF-LOOP1A: `catalog` runs on FastAPI's threadpool, so two requests can touch this state at
+    # once. One lock guards the registry (get-or-create of a pair); one lock per connection guards
+    # every in-memory read and write of that connection's pair. Neither is ever held across a
+    # network or database call, and two connections never share a lock.
+    _registry_lock = threading.Lock()
+    _pair_locks: dict[uuid.UUID, threading.Lock] = {}
 
     def _catalog_for(
         connection_id: uuid.UUID,
     ) -> tuple[LastKnownGoodCatalog, CatalogAnomalyDetector]:
-        pair = _registry.get(connection_id)
-        if pair is None:
-            pair = (LastKnownGoodCatalog(), CatalogAnomalyDetector())
-            _registry[connection_id] = pair
-        return pair
+        with _registry_lock:
+            pair = _registry.get(connection_id)
+            if pair is None:
+                pair = (LastKnownGoodCatalog(), CatalogAnomalyDetector())
+                _registry[connection_id] = pair
+                _pair_locks[connection_id] = threading.Lock()
+            return pair
+
+    def _lock_for(connection_id: uuid.UUID) -> threading.Lock:
+        with _registry_lock:
+            return _pair_locks.setdefault(connection_id, threading.Lock())
 
     @router.get(_CATALOG_PATH)
-    async def catalog(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def catalog(
         organization_id: uuid.UUID,
         connection_id: uuid.UUID,
         request: Request,
@@ -365,6 +394,7 @@ def build_model_catalog_router(
             raise HTTPException(status_code=404, detail="not_found") from exc
 
         catalog_obj, detector = _catalog_for(connection_id)
+        pair_lock = _lock_for(connection_id)
 
         if connection_status == "revoked":
             # Factory-level revocation is a stronger, independent signal
@@ -375,7 +405,9 @@ def build_model_catalog_router(
             # own 409-on-revoked precedent, just surfaced here as a
             # historical, still-readable snapshot rather than a hard error
             # so a revoked connection's catalog stays auditable.
-            snapshot = _revoked_snapshot(catalog_obj.snapshot())
+            with pair_lock:
+                held = catalog_obj.snapshot()
+            snapshot = _revoked_snapshot(held)
             reconciliation = None
         else:
             result: ModelDiscoveryResult = discover_models(
@@ -384,7 +416,8 @@ def build_model_catalog_router(
                 secret_config=secret_manager_config_factory(),
                 policy=validation_policy_factory(),
             )
-            snapshot, _ = detector.record(catalog_obj, result)
+            with pair_lock:
+                snapshot, _ = detector.record(catalog_obj, result)
 
             reconciliation = None
             if result.state is DiscoveryState.DISCOVERED:
@@ -422,6 +455,8 @@ def build_model_catalog_router(
                 "entries": {entry.id: dict(entry.fields) for entry in group_result.entries},
             }
 
+        with pair_lock:
+            anomaly = _serialize_anomaly(detector.current)
         body: dict[str, object] = {
             "connection_status": connection_status,
             "access_state": view.access_state.value,
@@ -430,7 +465,7 @@ def build_model_catalog_router(
             ),
             "last_checked_at": (view.last_checked_at.isoformat() if view.last_checked_at else None),
             "alert": view.alert,
-            "anomaly": _serialize_anomaly(detector.current),
+            "anomaly": anomaly,
             "model_groups": groups,
             "entries": [_serialize_entry(e) for e in entries],
         }
@@ -468,6 +503,8 @@ def build_model_catalog_router(
 
         tenant_context = TenantContext.from_authorized_context(ctx)
         catalog_obj, _detector = _catalog_for(connection_id)
+        # FTF-LOOP1A: `catalog` may be updating this connection's pair on a worker thread.
+        guarded = cast(LastKnownGoodCatalog, _LockedCatalog(catalog_obj, _lock_for(connection_id)))
 
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
@@ -489,7 +526,7 @@ def build_model_catalog_router(
                         LiteLLMConnection.__table__.c.organization_id,
                         LiteLLMConnection.__table__.c.status,
                         connection_id,
-                        catalog_obj,
+                        guarded,
                         model_id,
                     )
                 except ModelAccessDeniedError as exc:

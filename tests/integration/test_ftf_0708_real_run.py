@@ -2,15 +2,20 @@
 # ci-extra: axolotl
 """FTF-0708-P1 -- the per-step metrics series and the frozen-base check on a REAL training run.
 
-A real run of the pinned Axolotl 0.21.1 on the FTF-R003 fixture (a tiny real Llama, CPU, the
-explicit `cpu_proof` profile) through `run_training_job`. Asserts:
+A real run of the pinned Axolotl 0.21.1 on the FTF-R003 fixture (a tiny real Llama, CPU) through
+the live commands: `training-job prepare --device cpu` then `training-job run --device cpu`, driven
+through `workers.training.__main__.main` (tests/tasks/ftf_r003_live.py). `training-job run` prints
+hashes and counters of the supervisor's receipt only, so the series is read from the
+`EngineRunReceipt` the supervisor handed the command (observed, unchanged: `engine_receipts`), and
+that receipt is tied to the printed one by the publication hash. Asserts:
 
 1. the receipt's series has one point per optimizer step 1..global_step, every value finite, the
    supervised-token count rising on every step, and each point equal to the trainer's own record
    in the last checkpoint's `trainer_state.json` (read here independently of the supervisor);
 2. the evaluation points are the trainer's own eval records;
-3. the base manifest on the receipt and in the publication is the manifest of the verified base
-   directory after the run (the run did not change the frozen base on disk);
+3. the base manifest on the receipt, in the publication and in the compile's manifest (the one
+   `run` requires before it starts) is the manifest of the verified base directory after the run
+   (the run did not change the frozen base on disk);
 4. the LoRA adapter's real gradient norms logged per step are positive (the adapter trained).
 
 Run: uv sync --all-packages --extra axolotl && uv run --no-sync python3 \
@@ -19,23 +24,22 @@ tests/integration/test_ftf_0708_real_run.py
 
 from __future__ import annotations
 
-import importlib.util
+import contextlib
+import hashlib
 import json
 import logging
 import math
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-_spec = importlib.util.spec_from_file_location(
-    "ftf_r003_p2_task", ROOT / "tests" / "tasks" / "test_ftf_r003_p2.py"
-)
-assert _spec is not None and _spec.loader is not None
-t2: Any = importlib.util.module_from_spec(_spec)
-sys.modules["ftf_r003_p2_task"] = t2
-_spec.loader.exec_module(t2)  # helpers only; its suites do not run
-
+sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+import ftf_r003_fixture as fix  # noqa: E402
+import ftf_r003_live as live  # noqa: E402
+from workers.training import training_job  # noqa: E402
+from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 
 FAILURES: list[str] = []
@@ -47,11 +51,51 @@ def check(description: str, condition: bool) -> None:
         FAILURES.append(f"FAIL [{CID}] {description}")
 
 
+@contextlib.contextmanager
+def engine_receipts() -> Iterator[list[sv.EngineRunReceipt]]:
+    """The `EngineRunReceipt`s the supervisor hands `training-job run` while this is open.
+    `training_job.supervise_axolotl_run` is called exactly as the command calls it and its result
+    is recorded and returned unchanged; nothing is replaced. The command prints only hashes and
+    counters of that receipt, so this is where the rest of what the supervisor carried is read."""
+    seen: list[sv.EngineRunReceipt] = []
+    inner = training_job.supervise_axolotl_run
+
+    def observed(*args: Any, **kwargs: Any) -> sv.EngineRunReceipt:
+        receipt = inner(*args, **kwargs)
+        seen.append(receipt)
+        return receipt
+
+    training_job.supervise_axolotl_run = observed
+    try:
+        yield seen
+    finally:
+        training_job.supervise_axolotl_run = inner
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
-    case = t2.fix.build()
-    result = t2.run(case)
-    receipt = result.receipt
+    case = fix.build()
+    with engine_receipts() as seen:
+        trained = live.train(case)
+    printed = trained.receipt
+    job = trained.job_directory
+    if len(seen) != 1:
+        print(f"FAIL [{CID}] `training-job run` ran the supervisor {len(seen)} time(s), not once")
+        sys.exit(1)
+    receipt = seen[0]
+    publication = job / "publication.json"
+    check(
+        f"`training-job run` completed on cpu and its printed receipt is the supervisor's: same "
+        f"step count, the publication by hash ({trained.result})",
+        trained.result.get("status") == "COMPLETED"
+        and printed.get("status") == "completed"
+        and printed.get("device") == "cpu"
+        and printed.get("global_step") == receipt.global_step
+        and receipt.publication_path == publication
+        and printed.get("publication_sha256")
+        == receipt.publication_sha256
+        == hashlib.sha256(publication.read_bytes()).hexdigest(),
+    )
     points = receipt.metrics
     check(
         f"one point per step 1..{receipt.global_step}",
@@ -93,9 +137,15 @@ def main() -> None:
     base = case.root / case.config.config_sha256 / "base"
     after = sv.base_manifest_sha256(base)
     document = json.loads(receipt.publication_path.read_text())
+    compiled = cc.load_compiled_inputs(job, trained.inputs_sha256)
     check(
-        "the base manifest on the receipt and the publication is the base after the run",
-        receipt.base_manifest_sha256 == after == document["base_manifest_sha256"],
+        "the base manifest on the receipt, the publication and the compile's manifest is the "
+        "base after the run",
+        compiled.inputs.config["base_model"] == str(base)
+        and receipt.base_manifest_sha256
+        == after
+        == document["base_manifest_sha256"]
+        == compiled.base_manifest_sha256,
     )
     if FAILURES:
         print("\n".join(FAILURES))
