@@ -22,7 +22,7 @@ Proven here without a database or a network gateway, each on the real code:
 The real LiteLLM proxy and Postgres proof is tests/integration/test_ftf_1006_p3a_real_litellm.py.
 """
 
-# mypy: disable-error-code="no-untyped-call,no-any-return,attr-defined,arg-type,union-attr,index,var-annotated"
+# mypy: disable-error-code="no-untyped-call,no-any-return,attr-defined,arg-type,union-attr,index,var-annotated,func-returns-value,exit-return,return-value,assignment,no-redef"
 # ruff: noqa: E501
 from __future__ import annotations
 
@@ -169,6 +169,54 @@ def test_register_confirmed() -> None:
         and all(ENGINE_KEY not in c["url"] and MGMT_KEY not in c["url"] for c in gateway.calls)
         and json.loads(new["body"]) == gmr.registration_body(engine_key=ENGINE_KEY, **REG),
     )
+
+
+def test_register_read_back_is_exact() -> None:
+    """The read-back compares the id and api base exactly as given (no case folding)."""
+    reg = {**REG, "gateway_model_id": "Sovra-ABC", "api_base": "http://Engine.Internal:8000/v1"}
+    entry = {
+        "model_name": reg["alias"],
+        "litellm_params": {"model": "openai/served-base", "api_base": reg["api_base"]},
+        "model_info": {"id": reg["gateway_model_id"]},
+    }
+    gateway = Gateway((200, {}), (200, {"data": [entry]}))
+    with scripted(gateway):
+        answer = gmr.register_model(
+            base_url="https://gw.example",
+            management_key=MGMT_KEY,
+            policy=POLICY,
+            engine_key=ENGINE_KEY,
+            **reg,
+        )
+    check(
+        "a mixed-case id and api base read back exactly are registered",
+        answer == gmr.GatewayAnswer("registered"),
+    )
+    for label, change in (
+        ("the id in another case", {"model_info": {"id": "sovra-abc"}}),
+        (
+            "the api base in another case",
+            {
+                "litellm_params": {
+                    "model": "openai/served-base",
+                    "api_base": "http://engine.internal:8000/v1",
+                }
+            },
+        ),
+    ):
+        gateway = Gateway((200, {}), (200, {"data": [{**entry, **change}]}), (200, {}))
+        with scripted(gateway):
+            answer = gmr.register_model(
+                base_url="https://gw.example",
+                management_key=MGMT_KEY,
+                policy=POLICY,
+                engine_key=ENGINE_KEY,
+                **reg,
+            )
+        check(
+            f"a read-back with {label} is unverified",
+            answer == gmr.GatewayAnswer("failed", "gateway_registration_unverified"),
+        )
 
 
 def test_register_refusals() -> None:
@@ -1010,6 +1058,761 @@ def test_record_names_its_own_key() -> None:
         ("a reference that is not text", 5, "invalid_request"),
     ):
         check(f"the record with {label}: {expected}", outcome(ref) == expected)
+
+
+# -- the management binding on the connection (model, edits, route) ---------------------------
+
+
+def test_management_reference_edit() -> None:
+    from app.litellm.connection_crud import apply_edits
+    from app.litellm.connection_schema import LiteLLMConnection, LiteLLMConnectionValidationError
+
+    connection = LiteLLMConnection(
+        name="gw",
+        base_url="https://gw.example",
+        secret_ref="openbao://kv/litellm/inf/key",
+        status="active",
+    )
+    check("a new connection has no management binding", connection.management_secret_ref is None)
+    changed = apply_edits(
+        connection,
+        name=None,
+        base_url=None,
+        secret_ref=None,
+        management_secret_ref="openbao://kv/litellm/mgmt/key",
+    )
+    check(
+        "a management reference alone is an edit, set as given; the inference reference is untouched",
+        changed is True
+        and connection.management_secret_ref == "openbao://kv/litellm/mgmt/key"
+        and connection.secret_ref == "openbao://kv/litellm/inf/key",
+    )
+    for bad in ("sk-live-0123456789abcdef", "", "https://vault/x"):
+        try:
+            apply_edits(
+                connection, name=None, base_url=None, secret_ref=None, management_secret_ref=bad
+            )
+            refused = False
+        except LiteLLMConnectionValidationError:
+            refused = True
+        check(f"a management reference {bad!r} that is not a secret reference is refused", refused)
+    check(
+        "a refused reference leaves the stored one",
+        connection.management_secret_ref == "openbao://kv/litellm/mgmt/key",
+    )
+    try:
+        LiteLLMConnection(
+            name="gw2",
+            base_url="https://gw.example",
+            secret_ref="openbao://kv/a/key",
+            management_secret_ref="sk-live-0123456789abcdef",
+        )
+        built = True
+    except LiteLLMConnectionValidationError:
+        built = False
+    check("a connection cannot be built with a raw key as its management reference", not built)
+    ok = LiteLLMConnection(
+        name="gw3",
+        base_url="https://gw.example",
+        secret_ref="openbao://kv/a/key",
+        management_secret_ref="openbao://kv/litellm/mgmt/key",
+    )
+    check(
+        "a connection is built with a valid management reference",
+        ok.management_secret_ref == "openbao://kv/litellm/mgmt/key",
+    )
+
+
+def test_management_reference_route() -> None:
+    import contextlib as _contextlib
+    import datetime as _dt
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+    from app.litellm import connection_routes as routes
+    from app.litellm.connection_schema import LiteLLMConnectionValidationError
+
+    org = uuid.uuid4()
+    admin = AuthenticatedPrincipal(issuer="https://issuer", subject="admin")
+    viewer = AuthenticatedPrincipal(issuer="https://issuer", subject="viewer")
+
+    def principal(request: Any) -> Any:
+        return {"admin": admin, "viewer": viewer}.get(request.headers.get("x-p", ""))
+
+    def role(issuer: str, subject: str, organization_id: uuid.UUID) -> Any:
+        if organization_id != org:
+            return None
+        return Role.ORGANIZATION_ADMIN if subject == "admin" else Role.VIEWER
+
+    calls: list[dict[str, Any]] = []
+    now = _dt.datetime.now(_dt.UTC)
+
+    class Row:
+        id, organization_id, name, base_url, status = (
+            uuid.uuid4(),
+            org,
+            "gw",
+            "https://gw.example",
+            "active",
+        )
+        created_at = updated_at = now
+        revoked_at = None
+        secret_ref = "openbao://kv/litellm/inf/key"
+        management_secret_ref = "openbao://kv/litellm/mgmt/key"
+
+    def update_connection(session: Any, context: Any, connection_id: Any, **fields: Any) -> Any:
+        calls.append(fields)
+        if fields.get("management_secret_ref") == "bad":
+            raise LiteLLMConnectionValidationError("management_secret_ref must be a reference")
+        return Row()
+
+    @_contextlib.contextmanager
+    def session_for(factory: Any, context: Any) -> Any:
+        yield object()
+
+    saved = (routes.update_connection, routes.tenant_scoped_session_for)
+    routes.update_connection, routes.tenant_scoped_session_for = update_connection, session_for
+    try:
+        app = FastAPI()
+        app.include_router(
+            routes.build_litellm_connection_router(
+                lambda: None, principal_resolver=principal, role_lookup=role
+            )
+        )
+        client = TestClient(app)
+        path = f"/api/v1/organizations/{org}/connections/litellm/{uuid.uuid4()}"
+        r = client.patch(
+            path,
+            json={"management_secret_ref": "openbao://kv/litellm/mgmt/key"},
+            headers={"x-p": "admin"},
+        )
+        check(
+            f"PATCH management_secret_ref as organization_admin: 200, passed to the audited update, never echoed ({r.status_code})",
+            r.status_code == 200
+            and calls[-1].get("management_secret_ref") == "openbao://kv/litellm/mgmt/key"
+            and "management_secret_ref" not in r.text
+            and "mgmt" not in r.text,
+        )
+        r = client.patch(path, json={"management_secret_ref": "bad"}, headers={"x-p": "admin"})
+        check(f"an invalid management reference is 400 ({r.status_code})", r.status_code == 400)
+        r = client.patch(path, json={"management_secret_ref": 5}, headers={"x-p": "admin"})
+        check(
+            f"a management reference that is not a string is 400 ({r.status_code})",
+            r.status_code == 400,
+        )
+        count = len(calls)
+        r = client.patch(
+            path, json={"management_secret_ref": "openbao://kv/x/key"}, headers={"x-p": "viewer"}
+        )
+        check(
+            f"a viewer cannot set it (403), and nothing is updated ({r.status_code})",
+            r.status_code == 403 and len(calls) == count,
+        )
+    finally:
+        routes.update_connection, routes.tenant_scoped_session_for = saved
+
+
+# -- the binding store over a scripted session -----------------------------------------------
+
+
+class _Nested:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+class _Session:
+    def __init__(self, flush_error: Exception | None = None) -> None:
+        self.added: list[Any] = []
+        self.flush_error = flush_error
+
+    def begin_nested(self) -> _Nested:
+        return _Nested()
+
+    def add(self, row: Any) -> None:
+        self.added.append(row)
+
+    def flush(self) -> None:
+        if self.flush_error is not None:
+            raise self.flush_error
+
+
+def _binding_store() -> Any:
+    from app.serving import gateway_alias_binding_store as bs
+
+    return bs
+
+
+@contextlib.contextmanager
+def _scripted_store(result: Any = None, error: Exception | None = None):
+    bs = _binding_store()
+    seen: dict[str, Any] = {"audits": [], "statements": []}
+
+    def execute(session: Any, org: uuid.UUID, statement: Any) -> Any:
+        seen["statements"].append((org, statement))
+        if error is not None:
+            raise error
+        return result
+
+    def audit(session: Any, **fields: Any) -> None:
+        seen["audits"].append(fields)
+
+    saved = (bs.execute_tenant_scoped, bs.write_audit_event)
+    bs.execute_tenant_scoped, bs.write_audit_event = execute, audit
+    try:
+        yield bs, seen
+    finally:
+        bs.execute_tenant_scoped, bs.write_audit_event = saved
+
+
+def test_binding_store() -> None:
+    from sqlalchemy.exc import DBAPIError, IntegrityError
+
+    from app.db.tenant_context import TenantContext
+    from app.serving.serving_deployment_store import ServingDeploymentActor
+
+    org = uuid.uuid4()
+    context = TenantContext(organization_id=org)
+    actor = ServingDeploymentActor(
+        actor_type="worker", actor_id="gateway-registration", request_id="r-1"
+    )
+    fields = {
+        "project_id": PROJECT,
+        "deployment_id": DEPLOYMENT,
+        "connection_id": CONNECTION,
+        "engine_endpoint": "10.0.0.5:8000",
+    }
+
+    def error_of(fn: Any) -> str | None:
+        try:
+            fn()
+        except _binding_store().GatewayAliasBindingError as exc:
+            return exc.code
+        return None
+
+    with _scripted_store() as (bs, seen):
+        session = _Session()
+        binding = bs.begin_binding(session, context, actor, alias="acme/candidate-1", **fields)
+        row = session.added[0] if session.added else None
+        check(
+            "begin: one registering row for this organization, deployment, connection, alias and RECORDED endpoint, by this actor",
+            row is not None
+            and row.state == "registering"
+            and row.organization_id == org
+            and (row.project_id, row.deployment_id, row.connection_id)
+            == (PROJECT, DEPLOYMENT, CONNECTION)
+            and row.alias == "acme/candidate-1"
+            and row.engine_endpoint == "10.0.0.5:8000"
+            and row.created_by == "worker:gateway-registration"
+            and row.gateway_model_id is None
+            and binding is row,
+        )
+        check(
+            "begin is audited content-free",
+            seen["audits"]
+            == [
+                {
+                    "organization_id": org,
+                    "actor_type": "worker",
+                    "actor_id": "gateway-registration",
+                    "action": "gateway_alias_binding.begin",
+                    "resource_type": "gateway_alias_binding",
+                    "resource_id": str(row.id),
+                    "request_id": "r-1",
+                }
+            ],
+        )
+        for alias in ("Acme/x", "-x", "", "a" * 129, "a b", 5):
+            session = _Session()
+            code = error_of(
+                lambda a=alias, s=session: bs.begin_binding(s, context, actor, alias=a, **fields)
+            )
+            check(
+                f"begin refuses alias {alias!r} before any row (invalid_alias)",
+                code == "invalid_alias" and session.added == [],
+            )
+        check(
+            "an alias of 128 characters is accepted",
+            error_of(
+                lambda: bs.begin_binding(_Session(), context, actor, alias="a" * 128, **fields)
+            )
+            is None,
+        )
+
+        class Orig(Exception):
+            pass
+
+        for index in (
+            "uq_gateway_alias_bindings_live_deployment",
+            "uq_gateway_alias_bindings_live_alias",
+        ):
+            clash = IntegrityError(
+                "insert", {}, Orig(f'duplicate key value violates unique constraint "{index}"')
+            )
+            check(
+                f"a live-binding clash on {index} is binding_in_use",
+                error_of(
+                    lambda c=clash: bs.begin_binding(
+                        _Session(c), context, actor, alias="a", **fields
+                    )
+                )
+                == "binding_in_use",
+            )
+        other = IntegrityError(
+            "insert",
+            {},
+            Orig('violates foreign key constraint "fk_gateway_alias_bindings_connection"'),
+        )
+        try:
+            bs.begin_binding(_Session(other), context, actor, alias="a", **fields)
+            passed = "no error"
+        except IntegrityError:
+            passed = "itself"
+        except Exception as exc:  # noqa: BLE001 -- reported
+            passed = type(exc).__name__
+        check(f"any other integrity error propagates as itself ({passed})", passed == "itself")
+
+    class Result:
+        def __init__(self, rowcount: int) -> None:
+            self.rowcount = rowcount
+
+    binding = uuid.uuid4()
+    for observed, state, code, ok in (
+        ("registering", "registered", None, True),
+        ("registering", "failed", "gateway_registration_failed", True),
+        ("registering", "blocked", "management_key_not_capable", True),
+        ("registered", "unregistered", None, True),
+        ("registered", "unregister_failed", "gateway_unregister_failed", True),
+        ("unregister_failed", "unregistered", None, True),
+        ("unregister_failed", "unregister_failed", "gateway_unregister_failed", True),
+        ("registering", "registered", "x_code", False),
+        ("registering", "blocked", None, False),
+        ("registering", "unregistered", None, False),
+        ("registered", "blocked", "x", False),
+        ("unregistered", "registered", None, False),
+        ("failed", "registered", None, False),
+        ("registering", "blocked", "Bad-Code", False),
+        ("registering", "blocked", "a" * 65, False),
+    ):
+        with _scripted_store(Result(1)) as (bs, seen):
+            got = error_of(
+                lambda o=observed, st=state, c=code: bs.finish_binding(
+                    _Session(),
+                    context,
+                    actor,
+                    binding_id=binding,
+                    observed=o,
+                    state=st,
+                    failure_code=c,
+                    gateway_model_id="sovra-1" if st == "registered" else None,
+                )
+            )
+            expected = None if ok else "invalid_request"
+            check(
+                f"finish {observed} -> {state} with code {code!r}: {expected or 'done'}",
+                got == expected and (len(seen["statements"]) == 1) is ok,
+            )
+            if ok:
+                org_used, statement = seen["statements"][0]
+                params = statement.compile().params
+                check(
+                    f"finish {observed} -> {state}: one conditional UPDATE in this organization from the observed state, audited",
+                    org_used == org
+                    and params.get("organization_id_1") == org
+                    and params.get("id_1") == binding
+                    and params.get("state_1") == observed
+                    and params.get("state") == state
+                    and params.get("failure_code") == code
+                    and (state != "registered" or params.get("gateway_model_id") == "sovra-1")
+                    and seen["audits"][0]["action"] == f"gateway_alias_binding.{state}",
+                )
+    with _scripted_store(Result(0)) as (bs, seen):
+        check(
+            "a lost race (no row in the observed state) is state_changed",
+            error_of(
+                lambda: bs.finish_binding(
+                    _Session(),
+                    context,
+                    actor,
+                    binding_id=binding,
+                    observed="registering",
+                    state="registered",
+                    gateway_model_id="m",
+                )
+            )
+            == "state_changed"
+            and seen["audits"] == [],
+        )
+
+    class Orig(Exception):
+        pass
+
+    with _scripted_store(
+        error=DBAPIError("update", {}, Orig("gateway_alias_binding_transition_refused"))
+    ) as (bs, seen):
+        check(
+            "the trigger's refusal is transition_refused",
+            error_of(
+                lambda: bs.finish_binding(
+                    _Session(),
+                    context,
+                    actor,
+                    binding_id=binding,
+                    observed="registering",
+                    state="registered",
+                    gateway_model_id="m",
+                )
+            )
+            == "transition_refused",
+        )
+    with _scripted_store(error=DBAPIError("update", {}, Orig("deadlock detected"))) as (bs, seen):
+        try:
+            bs.finish_binding(
+                _Session(),
+                context,
+                actor,
+                binding_id=binding,
+                observed="registering",
+                state="registered",
+                gateway_model_id="m",
+            )
+            passed = "no error"
+        except DBAPIError:
+            passed = "itself"
+        check("any other database error propagates as itself", passed == "itself")
+
+    class Scalars:
+        def scalars(self) -> list[str]:
+            return ["b1", "b2"]
+
+    with _scripted_store(Scalars()) as (bs, seen):
+        rows = bs.live_bindings(_Session(), context, DEPLOYMENT)
+        org_used, statement = seen["statements"][0]
+        params = statement.compile().params
+        check(
+            "live bindings: this organization's registered / unregister_failed bindings of this deployment",
+            rows == ["b1", "b2"]
+            and org_used == org
+            and params.get("organization_id_1") == org
+            and params.get("deployment_id_1") == DEPLOYMENT
+            and sorted(params.get("state_1") or []) == ["registered", "unregister_failed"],
+        )
+
+
+def test_sql_registration_store() -> None:
+    from sqlalchemy.exc import OperationalError
+    from workers.deploy import gateway_registration_binding as gb
+    from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import StoreUnavailable
+
+    org = uuid.uuid4()
+    opened: list[Any] = []
+    log: list[tuple[str, Any]] = []
+
+    @contextlib.contextmanager
+    def session_for(factory: Any, context: Any) -> Any:
+        opened.append((factory, context.organization_id))
+        yield "session"
+
+    class Conn:
+        id, base_url, status, management_secret_ref = (
+            CONNECTION,
+            "https://gw.example",
+            "active",
+            "openbao://kv/m/key",
+        )
+        secret_ref = "openbao://kv/i/key"
+
+    class Binding:
+        def __init__(self, i: int) -> None:
+            self.id, self.connection_id, self.gateway_model_id, self.state = (
+                uuid.UUID(int=i),
+                CONNECTION,
+                f"sovra-{i}",
+                "registered",
+            )
+
+    names = (
+        "tenant_scoped_session_for",
+        "get_deployment",
+        "get_connection",
+        "begin_binding",
+        "finish_binding",
+        "live_bindings",
+        "_row",
+    )
+    saved = {n: getattr(gb, n) for n in names}
+    gb.tenant_scoped_session_for = session_for
+    gb.get_deployment = (
+        lambda s, c, p, d: log.append(("deployment", (s, c.organization_id, p, d))) or "row"
+    )
+    gb._row = lambda row: f"value-of-{row}"
+    gb.get_connection = (
+        lambda s, c, i: log.append(("connection", (s, c.organization_id, i))) or Conn()
+    )
+    gb.begin_binding = lambda s, c, a, **f: log.append(("begin", (s, a.actor_id, f))) or Binding(7)
+    gb.finish_binding = lambda s, c, a, **f: log.append(("finish", (s, a.actor_id, f)))
+    gb.live_bindings = lambda s, c, d: [Binding(1), Binding(2)]
+    try:
+        store = gb.SqlRegistrationStore("factory", org, request_id="r-9")
+        check(
+            "a deployment is read in its own tenant session as a plain value",
+            store.deployment(PROJECT, DEPLOYMENT) == "value-of-row"
+            and log[-1] == ("deployment", ("session", org, PROJECT, DEPLOYMENT)),
+        )
+        value = store.connection(CONNECTION)
+        check(
+            "a connection leaves the session as references only (never the inference reference)",
+            value
+            == gb.ConnectionValue(
+                str(CONNECTION), "https://gw.example", "active", "openbao://kv/m/key"
+            )
+            and "secret_ref"
+            not in [
+                f for f in gb.ConnectionValue.__dataclass_fields__ if f != "management_secret_ref"
+            ],
+        )
+        check(
+            "begin returns the new binding's id, as the gateway-registration actor",
+            store.begin(alias="a") == uuid.UUID(int=7)
+            and log[-1] == ("begin", ("session", "gateway-registration", {"alias": "a"})),
+        )
+        store.finish(uuid.UUID(int=7), observed="registering", state="registered")
+        check(
+            "finish passes the binding id and fields through",
+            log[-1]
+            == (
+                "finish",
+                (
+                    "session",
+                    "gateway-registration",
+                    {
+                        "binding_id": uuid.UUID(int=7),
+                        "observed": "registering",
+                        "state": "registered",
+                    },
+                ),
+            ),
+        )
+        check(
+            "live bindings leave the session as plain values",
+            store.live(DEPLOYMENT)
+            == [
+                gb.LiveBinding(uuid.UUID(int=1), CONNECTION, "sovra-1", "registered"),
+                gb.LiveBinding(uuid.UUID(int=2), CONNECTION, "sovra-2", "registered"),
+            ],
+        )
+        check(
+            "every call opens one session for this organization",
+            opened and all(o == ("factory", org) for o in opened) and len(opened) == 5,
+        )
+
+        @contextlib.contextmanager
+        def down(factory: Any, context: Any) -> Any:
+            raise OperationalError("connect", {}, Exception("refused"))
+            yield
+
+        gb.tenant_scoped_session_for = down
+        try:
+            store.deployment(PROJECT, DEPLOYMENT)
+            got = "no error"
+        except StoreUnavailable:
+            got = "StoreUnavailable"
+        check("a database that cannot be reached is StoreUnavailable", got == "StoreUnavailable")
+    finally:
+        for n, v in saved.items():
+            setattr(gb, n, v)
+    try:
+        gb.SqlRegistrationStore.from_environment({}, org, request_id="r")
+        refused = False
+    except ValueError:
+        refused = True
+    check("no database URL: the store refuses to build", refused)
+
+
+# -- the per-deployment key in the secret source and controller --------------------------------
+
+
+def test_openbao_deployment_key() -> None:
+    from packages.litellm_client import secret_manager_integration as smi
+
+    env = {"SOVRA_OPENBAO_ADDR": "https://bao.example", "SOVRA_OPENBAO_TOKEN": "t"}
+    log: list[tuple[str, Any]] = []
+    stored: dict[str, str] = {}
+
+    def resolve(ref: str, *, config: Any) -> str:
+        log.append(("resolve", ref))
+        if "missing" in ref:
+            raise smi.SecretNotFoundError("no such field")
+        return "host-key"
+
+    def store_ref(*, config: Any, mount: str, path: str, field: str, value: str) -> str:
+        log.append(("store", (mount, path, field)))
+        ref = f"openbao://{mount}/{path}/{field}"
+        stored[ref] = value
+        return ref
+
+    def delete_ref(ref: str, *, config: Any) -> None:
+        log.append(("delete", ref))
+
+    saved = (smi.resolve_secret_ref, smi.store_secret_ref, smi.delete_secret_ref)
+    smi.resolve_secret_ref, smi.store_secret_ref, smi.delete_secret_ref = (
+        resolve,
+        store_ref,
+        delete_ref,
+    )
+    try:
+        source = cli.OpenBaoSecretSource(env)
+        deployment = str(uuid.uuid4())
+        ref, key = source.deployment_key("openbao://secret/sovra/serving/api-key", deployment)
+        ref2, key2 = source.deployment_key(
+            "openbao://secret/sovra/serving/api-key", str(uuid.uuid4())
+        )
+        check(
+            "the host reference is read first, then a fresh key is stored at <host path>/deployments/<id> (same mount and field)",
+            log[:2]
+            == [
+                ("resolve", "openbao://secret/sovra/serving/api-key"),
+                ("store", ("secret", f"sovra/serving/deployments/{deployment}", "api-key")),
+            ]
+            and ref == f"openbao://secret/sovra/serving/deployments/{deployment}/api-key",
+        )
+        check(
+            "the key is the one stored, never the host key, and fresh for each deployment",
+            stored[ref] == key
+            and key != "host-key"
+            and len(key) >= 40
+            and key != key2
+            and ref != ref2,
+        )
+        log.clear()
+        try:
+            source.deployment_key("openbao://secret/sovra/serving/missing", deployment)
+            got = "minted"
+        except smi.SecretNotFoundError:
+            got = "refused"
+        check(
+            "a host reference OpenBao does not hold: nothing is minted or stored",
+            got == "refused" and [k for k, _ in log] == ["resolve"],
+        )
+        try:
+            source.deployment_key("openbao://secret/sovra/serving/api-key", "not-a-uuid")
+            got = "minted"
+        except ValueError:
+            got = "refused"
+        check("a deployment id that is not a UUID is refused", got == "refused")
+        source.delete(ref)
+        check("delete removes exactly that reference", log[-1] == ("delete", ref))
+    finally:
+        smi.resolve_secret_ref, smi.store_secret_ref, smi.delete_secret_ref = saved
+
+
+def test_delete_secret_ref() -> None:
+    from packages.litellm_client import secret_manager_integration as smi
+
+    config = smi.OpenBaoConfig(address="https://bao.example", token="t")
+    calls: list[tuple[str, str]] = []
+
+    def request(cfg: Any, method: str, path: str, **kw: Any) -> Any:
+        calls.append((method, path))
+        if "gone" in path:
+            raise smi.SecretNotFoundError("gone")
+        if "denied" in path:
+            raise smi.SecretManagerError("permission denied")
+        return {}
+
+    saved = smi._request
+    smi._request = request
+    try:
+        smi.delete_secret_ref("openbao://secret/sovra/serving/deployments/x/api-key", config=config)
+        check(
+            "delete removes the path's metadata (every version)",
+            calls == [("DELETE", "/v1/secret/metadata/sovra/serving/deployments/x")],
+        )
+        smi.delete_secret_ref("openbao://secret/gone/api-key", config=config)
+        check(
+            "a path that is already gone is not an error",
+            calls[-1] == ("DELETE", "/v1/secret/metadata/gone"),
+        )
+        try:
+            smi.delete_secret_ref("openbao://secret/denied/api-key", config=config)
+            got = "swallowed"
+        except smi.SecretManagerError:
+            got = "raised"
+        check("any other secret-store failure is raised (the caller records it)", got == "raised")
+    finally:
+        smi._request = saved
+
+
+def test_controller_key_deletion() -> None:
+    from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import ServingController
+
+    class Fake:
+        def __init__(self, fail: bool = False) -> None:
+            self.deleted: list[str] = []
+            self.logs: list[tuple[str, str, Any]] = []
+            self.fail = fail
+            self._secrets = self
+
+        def delete(self, reference: str) -> None:
+            if reference is None:
+                raise AssertionError("delete(None)")
+            if self.fail:
+                raise RuntimeError("bao down")
+            self.deleted.append(reference)
+
+        def _log(self, level: str, event: str, deployment: Any) -> None:
+            self.logs.append((level, event, deployment))
+
+    fake = Fake()
+    ServingController._delete_engine_key(fake, None, "d1")
+    check(
+        "no key reference: nothing to delete, nothing logged",
+        fake.deleted == [] and fake.logs == [],
+    )
+    ServingController._delete_engine_key(fake, "openbao://s/p/deployments/d/k", "d1")
+    check(
+        "a key reference is deleted and logged by code only",
+        fake.deleted == ["openbao://s/p/deployments/d/k"]
+        and fake.logs == [("info", "engine_key_deleted", "d1")],
+    )
+    failing = Fake(fail=True)
+    ServingController._delete_engine_key(failing, "openbao://s/p/deployments/d/k", "d1")
+    check(
+        "a failed delete is best effort: logged, never raised",
+        failing.logs == [("warning", "engine_key_delete_failed", "d1")],
+    )
+
+
+def test_stop_closes_bindings_only_when_terminated() -> None:
+    from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import ServingOutcome
+
+    @dataclass
+    class Row:
+        state: str
+
+    for label, result, expected in (
+        ("a clean stop (TERMINATED)", ServingOutcome("TERMINATED", None, Row("terminated")), True),
+        (
+            "a lost controller's stop (FAILED controller_lost, record terminated)",
+            ServingOutcome("FAILED", "controller_lost", Row("terminated")),
+            True,
+        ),
+        (
+            "a stop that could not confirm (record still ready)",
+            ServingOutcome("BLOCKED", "stop_unconfirmed", Row("ready")),
+            False,
+        ),
+        ("a stop with no record", ServingOutcome("BLOCKED", "deployment_not_found", None), False),
+        ("not a stop outcome", object(), False),
+    ):
+        check(
+            f"{label}: gateway bindings unregistered = {expected}",
+            cli._closed_by_stop(result) is expected,
+        )
 
 
 def main() -> None:

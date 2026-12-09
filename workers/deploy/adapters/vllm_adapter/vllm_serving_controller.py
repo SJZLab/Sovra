@@ -239,15 +239,13 @@ class ServingStore(Protocol):
 class SecretSource(Protocol):
     def resolve(self, reference: str) -> str: ...
 
-    def deployment_key(self, reference: str, deployment_id: str) -> tuple[str, str]:
-        """FTF-1006-P3a: mint a fresh engine key for ONE deployment, store it under the host
-        reference's path (`.../deployments/<deployment id>`) and return (its reference, the
-        key). The key is never stored by the Factory anywhere else."""
-        ...
+    # FTF-1006-P3a: mint a fresh engine key for ONE deployment, store it under the host
+    # reference's path (`.../deployments/<deployment id>`) and return (its reference, the key).
+    # The key is never stored by the Factory anywhere else.
+    def deployment_key(self, reference: str, deployment_id: str) -> tuple[str, str]: ...
 
-    def delete(self, reference: str) -> None:
-        """Remove a stored per-deployment key (every version of it)."""
-        ...
+    # remove a stored per-deployment key (every version of it)
+    def delete(self, reference: str) -> None: ...
 
 
 class LeaseProvider(Protocol):

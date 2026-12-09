@@ -457,6 +457,16 @@ def _gateway_command(
     return EXIT_OK if all(o.ok for o in outcomes) else EXIT_BLOCKED
 
 
+def _closed_by_stop(result: Any) -> bool:
+    """A stop that left the deployment terminated -- whatever closed it (a clean stop, or a
+    controller found gone): it serves nothing now, so its gateway bindings go."""
+    return (
+        isinstance(result, ServingOutcome)
+        and result.deployment is not None
+        and result.deployment.state == "terminated"
+    )
+
+
 def _unregister_after_stop(
     environ: Mapping[str, str],
     organization_id: uuid.UUID,
@@ -628,13 +638,7 @@ def _main(
     else:
         result = args.act(controller, project_id, deployment_id)
     answer = _answer(result, store, project_id)
-    if (
-        args.command == "stop"
-        and isinstance(result, ServingOutcome)
-        and result.deployment is not None
-        and result.deployment.state == "terminated"
-    ):
-        # whatever closed it (a clean stop, or a controller found gone): it serves nothing now
+    if args.command == "stop" and _closed_by_stop(result):
         answer["gateway"] = _unregister_after_stop(
             environ, organization_id, deployment_id, gateway_options
         )
