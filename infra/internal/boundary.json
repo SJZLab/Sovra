@@ -21,7 +21,8 @@
     "preview": [],
     "data": [
       {"name": "postgres", "scheme": "tcp", "host": "postgres", "port": 5432, "network": "10.231.0.0/24"},
-      {"name": "object-store", "scheme": "http", "host": "seaweedfs-factory", "port": 8333, "network": "10.231.0.0/24"}
+      {"name": "object-store", "scheme": "http", "host": "seaweedfs-factory", "port": 8333, "network": "10.231.0.0/24"},
+      {"name": "upload-store", "scheme": "https", "host": "seaweedfs-upload", "port": 8333, "network": "10.231.5.0/24"}
     ],
     "embedding": [],
     "training": [
