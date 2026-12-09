@@ -798,6 +798,62 @@ def count_only_negative(world: World, n: int, *, lines: bytes) -> list[str]:
     return validate_import(want_real, got)
 
 
+def training_chain(n_train: int) -> dict[str, Any]:
+    """Part B: the training mount's own consumer, `training-job prepare` (its entry,
+    `workers.training.__main__.main`), over a locked split manifest whose training dataset holds
+    `n_train` records -- the certified FTF-R003-P5b chain (real upload store, mapping proposed and
+    approved, split manifest proposed and locked through the store, the live SeaweedFS bucket, a
+    CPU lease, the tiny base model) with only the training / validation sizes raised. The largest
+    N that fits is bounded by the split leakage scan (FTF-0513-F1), not by the mount."""
+    p5b = _load(
+        "ftf_r003_p5b_for_1402", ROOT / "tests" / "integration" / "test_ftf_r003_p5b_prepare_run.py"
+    )
+    p5a, split_proof = p5b.p5a, p5b.split_proof
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    real_upload = p5a.Proof.upload
+    sizes = {"p5a-train": n_train, "p5a-val": max(20, n_train // 10)}
+
+    def upload(self: Any, name: str, purpose: str, count: int, **kw: Any) -> Any:
+        return real_upload(self, name, purpose, sizes.get(name, count), **kw)
+
+    p5a.Proof.upload = upload
+    migration_url = split_proof._required_env("SOVRA_DATABASE_URL")
+    app_password = split_proof._required_env("SOVRA_APP_DB_PASSWORD")
+    done = split_proof._alembic(["upgrade", "head"], migration_url)
+    if done.returncode != 0:
+        raise RuntimeError(f"alembic upgrade head failed: {done.stderr[-600:]}")
+    env = split_proof.Env()
+    env.owner = create_engine(migration_url)
+    app_url = split_proof._app_role_url(migration_url, app_password)
+    env.factory = sessionmaker(bind=create_engine(app_url), expire_on_commit=False)
+    split_proof.seed(env)
+    started = time.monotonic()
+    live = p5b.Live(env, app_url, "seaweedfs")
+    seed_seconds = time.monotonic() - started
+    lease, holder = live.lease()
+    started = time.monotonic()
+    code, prepared = live.prepare(lease, holder, str(uuid.uuid4()))
+    prepare_seconds = time.monotonic() - started
+    directory = live.work / live.experiment.config_sha256
+    train_file = directory / "data" / "train.jsonl"
+    mounted = sum(1 for _ in train_file.open("rb")) if train_file.exists() else 0
+    return {
+        "training_records_requested": n_train,
+        "status": prepared.get("status"),
+        "exit_code": code,
+        "role_counts": dict(live.proof.role_count),
+        "train_records_mounted": mounted,
+        "seed_and_split_seconds": round(seed_seconds, 2),
+        "prepare_seconds": round(prepare_seconds, 2),
+        "process_peak_rss_bytes": own_peak_rss(),
+        "prepared": code == 0
+        and prepared.get("status") == "PREPARED"
+        and mounted == live.proof.role_count.get("train"),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", nargs="?", default="run", choices=("run", "serve", "import"))
@@ -805,11 +861,22 @@ def main() -> None:
     parser.add_argument("--records", type=int, default=ENVELOPE["records"])
     parser.add_argument("--compare", type=int, default=100_000)
     parser.add_argument("--json", dest="json_out")
+    parser.add_argument(
+        "--chain", type=int, default=0, help="also run part B, training-job prepare at N records"
+    )
     options = parser.parse_args()
     if options.mode == "serve":
         return serve(json.loads(options.config))
     if options.mode == "import":
         return import_worker(json.loads(options.config))
+    if options.records == 0 and options.chain:
+        chain = training_chain(options.chain)
+        print(json.dumps(chain), flush=True)
+        if options.json_out:
+            Path(options.json_out).write_text(
+                json.dumps({"task": CID, "training_chain": chain}, indent=2)
+            )
+        sys.exit(0 if chain["prepared"] else 1)
 
     failures: list[str] = []
     world, _owner = seed_world()
