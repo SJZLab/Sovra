@@ -967,13 +967,13 @@ def config_decoder_suite() -> None:
             "trainer_tokenizer_remaps_a_token",
         ),
         (
-            "declares an id that is not a decimal number",
-            lambda j: _decoder(j, **{"0x1": entry(added[0]["content"])}),
+            "declares an id with a sign",
+            lambda j: _decoder(j, **{"+" + str(vocabulary_id): entry(vocabulary_token)}),
             "tokenizer_vocabulary_unreadable",
         ),
         (
             "declares an id with a leading zero",
-            lambda j: _decoder(j, **{"0" + str(added[0]["id"]): entry(added[0]["content"])}),
+            lambda j: _decoder(j, **{"0" + str(vocabulary_id): entry(vocabulary_token)}),
             "tokenizer_vocabulary_unreadable",
         ),
         (

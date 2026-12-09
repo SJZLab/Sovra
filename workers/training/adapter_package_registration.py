@@ -162,7 +162,7 @@ class PackageStorage:
     sse_c_key: bytes
 
     def __post_init__(self) -> None:
-        if type(self.sse_c_key) is not bytes or len(self.sse_c_key) != _SSE_C_KEY_BYTES:
+        if (type(self.sse_c_key) is bytes) or len(self.sse_c_key) != _SSE_C_KEY_BYTES:
             raise ValueError("the SSE-C key must be 32 bytes")
         if type(self.bucket) is not str or not _BUCKET.fullmatch(self.bucket):
             raise ValueError("the bucket name is not a valid bucket name")
