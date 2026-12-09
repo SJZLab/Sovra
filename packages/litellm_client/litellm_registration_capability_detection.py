@@ -68,6 +68,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from http.client import HTTPException
 from typing import Final
 from urllib.parse import urlencode
 
@@ -238,7 +239,12 @@ def _get_json(
 ) -> tuple[int, object]:
     """(status, parsed JSON body or None). A connection failure or a policy refusal raises
     exactly as `gateway_fetch` does."""
-    response = gateway_fetch(url, policy, headers=headers, timeout=timeout)
+    try:
+        response = gateway_fetch(url, policy, headers=headers, timeout=timeout)
+    except HTTPException as exc:
+        # FTF-1201-F1b: the guard passes a broken HTTP exchange through as itself (a gateway that
+        # drops the connection mid-answer): here it is a connection failure like any other
+        raise OutboundGuardError("gateway connection failed") from exc
     try:
         return response.status, json.loads(response.body)
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -458,7 +464,7 @@ def detect_registration_capability(
         response = gateway_fetch(
             f"{base_url.rstrip('/')}{_USER_INFO_PATH}", policy, headers=headers, timeout=timeout
         )
-    except OutboundGuardError:
+    except (OutboundGuardError, HTTPException):
         # Unlike `connection_validation.py`, this module does not need the
         # fine-grained DNS/TLS/timeout/refused distinction -- FTF-0203
         # already owns that classification for the same connection, and

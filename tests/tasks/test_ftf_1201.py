@@ -939,6 +939,68 @@ def test_key_route_restrictions() -> None:
         )
 
 
+def test_restriction_lookup_fails_closed() -> None:
+    """FTF-1201-F1b: when the role lookups succeed but the key's own restriction cannot be read
+    (the connection drops, or the policy refuses the destination on that request), the answer is
+    the typed failure, never capable."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    import socket as _socket
+
+    from packages.litellm_client.litellm_registration_capability_detection import (
+        _key_reaches_registration,
+    )
+
+    served = [0]
+
+    class _DropSecondKeyLookup(_real_gateway()):  # type: ignore[misc]
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/key/info":
+                served[0] += 1
+                if served[0] == 2:
+                    # the restriction lookup: the gateway drops the connection, no answer
+                    self.connection.shutdown(_socket.SHUT_RDWR)
+                    self.close_connection = True
+                    return
+            super().do_GET()
+
+    class _DropSelfLookup(_real_gateway()):  # type: ignore[misc]
+        def do_GET(self) -> None:  # noqa: N802
+            self.connection.shutdown(_socket.SHUT_RDWR)
+            self.close_connection = True
+
+    dropped = _detect_against(_DropSelfLookup)
+    check(
+        "FTF-1201-F1b",
+        f"a gateway that drops the connection on the first lookup: unavailable, never an exception (got {getattr(dropped, 'state', None)})",
+        getattr(dropped, "state", None) == RegistrationCapabilityState.UNAVAILABLE,
+    )
+    result = _detect_against(_DropSecondKeyLookup)
+    check(
+        "FTF-1201-F1b",
+        f"a connection lost on the restriction lookup: unavailable, never capable (got {getattr(result, 'state', None)}, {served[0]} key lookups)",
+        getattr(result, "state", None) == RegistrationCapabilityState.UNAVAILABLE
+        and served[0] == 2,
+    )
+    from datetime import UTC, datetime
+
+    refused = _key_reaches_registration(
+        "https://127.0.0.1:9",
+        _policy_for(10),
+        headers={"Authorization": "Bearer x"},
+        timeout=5.0,
+        checked_at=datetime.now(UTC),
+        observed_role="proxy_admin",
+    )
+    check(
+        "FTF-1201-F1b",
+        "a restriction lookup the policy refuses: the typed refusal edge, never capable",
+        refused is not None
+        and refused.state == RegistrationCapabilityState.UNAVAILABLE
+        and refused.detail == REFUSED_BY_POLICY_DETAIL,
+    )
+
+
 def test_route_matching_is_the_proxys() -> None:
     """FTF-1201-F1b: one allowed_routes entry matched as LiteLLM's RouteChecks matches it --
     case- and space-sensitive, a prefix only at a `/`, a trailing `*` wildcard, a known group."""
