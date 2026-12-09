@@ -5214,8 +5214,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     time.sleep(70)
     health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
     sealed = describe("sealed")
-    if unseal_key:
-        unseal(unseal_key)
+    unsealed = unseal(unseal_key) if unseal_key else "no unseal key"
     # Past one refresh after the unseal.
     time.sleep(70)
     after = describe("after")
@@ -5239,7 +5238,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         "L15",
         "unsealed again, past one key refresh: the same token is accepted",
         bool(unseal_key) and "after=1" in after,
-        after,
+        {"unseal": unsealed[-300:], "probe": after},
     )
 
 
