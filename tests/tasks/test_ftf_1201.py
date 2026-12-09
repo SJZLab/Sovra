@@ -30,6 +30,7 @@ non-capable state -- never a silent `management_capable` default.
 Run directly: python3 tests/tasks/test_ftf_1201.py
 """
 
+# ruff: noqa: E501
 from __future__ import annotations
 
 import atexit
@@ -873,7 +874,7 @@ def test_key_route_restrictions() -> None:
     capable = RegistrationCapabilityState.MANAGEMENT_CAPABLE
     inference = RegistrationCapabilityState.INFERENCE_ONLY
     malformed = RegistrationCapabilityState.MALFORMED_RESPONSE
-    cases = (
+    cases: tuple[tuple[str, object, RegistrationCapabilityState], ...] = (
         ("a key limited to info_routes", ["info_routes"], inference),
         (
             "a key limited to an explicit route list",
