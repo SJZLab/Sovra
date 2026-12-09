@@ -36,7 +36,7 @@ function JourneyForm({ journey: j, locale }: { journey: Journey; locale: Locale 
   const title = locale === "ar" && bilingual ? j.titleAr : j.title;
   const titleLang = locale === "ar" && bilingual ? "ar" : "en";
   return (
-    <section key={j.slug}>
+    <section>
       <h2 lang={titleLang} dir={dirFor(titleLang)}>
         {title}
       </h2>
@@ -58,7 +58,10 @@ function JourneyForm({ journey: j, locale }: { journey: Journey; locale: Locale 
             and says so. */}
         {bilingual ? (
           <label>
-            {phrase("shellLanguage", "en")} ·{" "}
+            <span lang="en" dir="ltr">
+              {phrase("shellLanguage", "en")}
+            </span>{" "}
+            ·{" "}
             <span lang="ar" dir="rtl">
               {phrase("shellLanguage", "ar")}
             </span>
@@ -73,7 +76,10 @@ function JourneyForm({ journey: j, locale }: { journey: Journey; locale: Locale 
           </label>
         ) : (
           <p data-testid={`english-only-${j.slug}`}>
-            {phrase("shellEnglishOnly", "en")} ·{" "}
+            <span lang="en" dir="ltr">
+              {phrase("shellEnglishOnly", "en")}
+            </span>{" "}
+            ·{" "}
             <span lang="ar" dir="rtl">
               {phrase("shellEnglishOnly", "ar")}
             </span>
@@ -111,7 +117,7 @@ export default function Home(): ReactElement {
           href={`/?${LANG_PARAM}=en`}
           lang="en"
           dir="ltr"
-          aria-current={locale === "en" ? "true" : undefined}
+          aria-current={locale === "en" ? "page" : undefined}
         >
           English
         </a>{" "}
@@ -119,7 +125,7 @@ export default function Home(): ReactElement {
           href={`/?${LANG_PARAM}=ar`}
           lang="ar"
           dir="rtl"
-          aria-current={locale === "ar" ? "true" : undefined}
+          aria-current={locale === "ar" ? "page" : undefined}
         >
           العربية
         </a>

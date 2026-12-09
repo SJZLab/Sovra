@@ -149,14 +149,11 @@ test("[LOCALE-DOOR] other values of lang keep the door English (only ar selects 
   }
 });
 
-test("[LOCALE-DOOR] before the router is ready the door is English and requests nothing", () => {
+test("[LOCALE-DOOR] before the router is ready the door is English", () => {
   router.isReady = false;
   router.query = { [LANG_PARAM]: "ar" };
-  const spy = vi.fn(() => new Promise(() => undefined));
-  vi.stubGlobal("fetch", spy);
   const { container } = render(createElement(Home));
   expect(container.querySelector("main")!.getAttribute("lang")).toBe("en");
-  expect(spy).not.toHaveBeenCalled();
 });
 
 // The round trip: the Arabic door, filled and submitted the way a browser does, then the real
@@ -217,4 +214,20 @@ test('[LOCALE-ROUNDTRIP] "Start again" returns to the door in the same language'
     expect(link.getAttribute("href"), lang).toBe(`/?${LANG_PARAM}=${lang}`);
     cleanup();
   }
+});
+
+test("[LOCALE-DOOR-AR] the English halves of bilingual strings are marked lang=en inside the Arabic form (WCAG 3.1.2)", () => {
+  router.query = { [LANG_PARAM]: "ar" };
+  const { container } = render(createElement(Home));
+  const label = container.querySelector(`select[name=${LANG_PARAM}]`)!.closest("label")!;
+  const en = label.querySelector('span[lang="en"][dir="ltr"]')!;
+  expect(en.textContent).toBe(PHRASES.shellLanguage.en);
+});
+
+test('[LOCALE-ROUNDTRIP] "Start again" keeps the language that was asked for', async () => {
+  router.query = { organizationId: VALUE, [LANG_PARAM]: "ar" };
+  const { container } = await openPage("dataset-issues");
+  expect(container.querySelector('[role="alert"] a')!.getAttribute("href")).toBe(
+    `/?${LANG_PARAM}=ar`,
+  );
 });

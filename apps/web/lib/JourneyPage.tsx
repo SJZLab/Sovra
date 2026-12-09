@@ -69,7 +69,7 @@ export function JourneyPage({
           {phrase("shellMissing", locale, {
             fields: missing.join(locale === "ar" ? "، " : ", "),
           })}{" "}
-          <a href={`/?${LANG_PARAM}=${locale}`}>{phrase("shellStartAgain", locale)}</a>.
+          <a href={`/?${LANG_PARAM}=${asked}`}>{phrase("shellStartAgain", locale)}</a>.
         </p>
       ) : (
         render(value, apiBaseUrl, locale)

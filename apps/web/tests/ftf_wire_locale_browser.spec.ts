@@ -115,6 +115,14 @@ describe.concurrent("[WEB-LOCALE-BROWSER] real-Chromium §72.5 evidence for the 
         await p.locator("body").click({ position: { x: 1, y: 1 } });
         for (let i = 0; i < 4; i++) {
           await p.keyboard.press("Tab");
+          if (i === 0) {
+            const outline = await p.evaluate(() => {
+              const cs = getComputedStyle(document.activeElement!);
+              return { style: cs.outlineStyle, width: parseFloat(cs.outlineWidth) };
+            });
+            expect(outline.style).not.toBe("none");
+            expect(outline.width).toBeGreaterThanOrEqual(2);
+          }
           names.push(
             await p.evaluate(() => {
               const el = document.activeElement as HTMLElement;
@@ -127,11 +135,7 @@ describe.concurrent("[WEB-LOCALE-BROWSER] real-Chromium §72.5 evidence for the 
           "A:العربية",
           "A:تسجيل الدخول",
         ]);
-        const outline = await p.evaluate(() => {
-          const cs = getComputedStyle(document.activeElement!);
-          return { style: cs.outlineStyle, width: parseFloat(cs.outlineWidth) };
-        });
-        expect(outline.style).not.toBe("none");
+
         // a required field is announced, a value can be typed and the form's own submit is reachable
         const input = p.locator('form[action="/dataset-report"] input[name="organizationId"]');
         await input.focus();

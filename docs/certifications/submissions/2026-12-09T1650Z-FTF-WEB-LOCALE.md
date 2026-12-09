@@ -95,4 +95,14 @@ clean. `validate_spec --strict` clean; `product_truth_check --fail-on-unwired` 8
    `--target-min`), 3.3.2 labels. Not covered by this slice: screen-reader pass (needs a human).
 
 ## Independent pre-review
-(see below)
+One fresh reviewer (strongest model, WORKING.md), round 1: not CERTIFY, six findings. Fixed:
+1. WCAG 3.1.2: English halves of "Language" and the English-only notice sit in `lang="en"` spans inside the Arabic form (new test; fault -> 1 failed).
+3. Focus visibility is now asserted on the first language link (Tab 1), not the later field.
+4. Dropped the vacuous "requests nothing" assertion (the door never fetches).
+5. "Start again" keeps the *asked* language (new test).
+6. `aria-current="page"`; redundant key removed.
+Disclosed, not changed: (2) the unset-API alerts (door and shell) stay a plain `role="alert"` paragraph because
+`AlertMessage` always appends a user-recovery sentence and a missing API URL is an operator
+configuration fault with no user step; the Missing-values alert keeps its "Start again" link. Reviewer
+confirmed the two changed assertions in ftf_wire_pages.spec.ts are not weakened and found no RTL problem.
+Final run: whole vitest 6252 passed; eslint, tsc clean.
