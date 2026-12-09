@@ -10,8 +10,8 @@ internal-placement-integration) asks the resolver from inside every Factory serv
 names resolve, a public name does not, and the same probe without the option is answered.
 
 This proof is static: it reads the compose file, the live test and the runbook. Criterion ids
-FTF-H027P3C3A-COMPOSE, -LIVE, -DOCS, -CHART, -EVIDENCE. Every fault (FAULTS) is applied to a copy of the text
-in memory and must be reported; nothing on disk is changed.
+FTF-H027P3C3A-COMPOSE, -LIVE, -DOCS, -CHART, -EVIDENCE. Every fault (FAULTS) is applied to a
+copy of the text in memory and must be reported; nothing on disk is changed.
 
 Run directly: uv run python3 tests/tasks/test_ftf_h027p3c3a.py
 """

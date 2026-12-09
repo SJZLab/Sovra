@@ -3988,7 +3988,7 @@ for name in NAMES:
 
 
 def dns_live() -> None:
-    """L20 (FTF-H027-P3c-3a): a pod of the release resolves the cluster's own names and gets no
+    """L21 (FTF-H027-P3c-3a): a pod of the release resolves the cluster's own names and gets no
     answer for a public name; a pod outside the release, on the cluster's default resolver, is
     answered (the fault: the same probe can fail)."""
     own = ["postgres", "mlflow", "openbao", f"temporal.{NAMESPACE}.svc.cluster.local"]
@@ -3997,7 +3997,7 @@ def dns_live() -> None:
     out = exec_py("factory-api", code)
     got = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
     live_check(
-        "L20",
+        "L21",
         f"factory-api: the cluster's own names resolve and {DNS_PUBLIC_NAME} gets no answer",
         got == {**dict.fromkeys(own, "answered"), DNS_PUBLIC_NAME: "no_answer"},
         out[-600:],
@@ -4005,14 +4005,14 @@ def dns_live() -> None:
     resolv = kube("exec", "deploy/factory-web", "--", "cat", "/etc/resolv.conf").stdout
     servers = [ln.split()[1] for ln in resolv.splitlines() if ln.startswith("nameserver ")]
     live_check(
-        "L20",
+        "L21",
         "factory-web: the pod's resolver configuration names the provided resolver only",
         servers == [DNS_SERVER],
         resolv[-400:],
     )
     outside = probe_pod("dns-outside-probe", f"NAMES = {[DNS_PUBLIC_NAME]!r}\n" + _DNS_PROBE)
     live_check(
-        "L20",
+        "L21",
         "a pod outside the release, on the cluster's default resolver, is answered (fault)",
         f"{DNS_PUBLIC_NAME}=answered" in outside,
         outside[-400:],
