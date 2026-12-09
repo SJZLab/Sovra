@@ -511,7 +511,7 @@ entry_points:
   - {module: app.datasets.upload_sweeper, commands: [], flows: [F23, F26]}
   - {module: app.services.environment_preflight, commands: [], flows: [F24, F35, F36]}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
-  - {module: workers.deploy.__main__, commands: [serving, start], flows: [F27, F28, F37]}
+  - {module: workers.deploy.__main__, commands: [pod, serving, start], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
@@ -584,13 +584,17 @@ call_sites:
   - {module: packages.security.outbound_guard, symbol: _refuse_if_deadline_expired, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.outbound_guard, symbol: resolve_and_validate, transports: [getaddrinfo], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: BoundaryStream, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _KeptHTTPConnection, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _KeptHTTPSConnection, transports: [HTTPSConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _Watchdog, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: _open_for_caller, transports: [open_boundary_stream], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _plain_urlopen, transports: [HTTPConnection, build_opener], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: _refuse_if_plain_deadline_fired, transports: [HTTPConnection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: connect_in_boundary, transports: [create_connection], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_fetch_in_boundary, transports: [guarded_fetch], route: transport, surface: null, flow: null, wiring: live}
   - {module: packages.security.privacy_boundary, symbol: guarded_stream_fetch_in_boundary, transports: [guarded_stream_fetch], route: transport, surface: null, flow: null, wiring: live}
-  - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream, urlopen], route: transport, surface: null, flow: null, wiring: live}
+  - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream], route: transport, surface: null, flow: null, wiring: live}
   - {module: workers.deploy.adapters.vllm_adapter.serving_front, symbol: ServingFront, transports: [create_connection], route: raw, surface: null, flow: F37, wiring: live, loopback_proof: proven}
   - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}

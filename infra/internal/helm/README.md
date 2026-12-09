@@ -210,3 +210,12 @@ FTF-R008-P2c-QW. Every pod of the release runs in one of four classes, each a Pr
 - **L12 exercises the product's secret resolution in the API pod, not its HTTP route.** The live check imports the function the LiteLLM connection routes call (`_resolve_inference_key` with `_default_secret_manager_config`) inside an API pod, with that pod's environment, network and boundary. The HTTP route is not called in the cluster because the CI identity provider is a TCP stand-in that cannot issue a login; the route itself is proven by the connection-validation proofs.
 - **The API's trust bundle includes the placement CA for every HTTPS call.** The API's single trust bundle is the image's system CAs, the provided stores' CA and the chart's placement CA. So the placement CA is also trusted for the organisation's own endpoints (identity provider, gateway); a certificate it issued for any name would be accepted there. Its key exists only while Helm renders and is never stored (or use `tls.existingSecrets`).
 - **No replication claim for the stores.** The replicated PostgreSQL and object store are the organisation's: they are provided dependencies (HA owner: organisation). This chart deploys no database or object-store cluster. On kind, single instances labelled `provided-stand-in` prove the per-component role, limit, RLS and bucket-identity contract. Replication and failover evidence is owed on real organisation infrastructure.
+
+## The web UI's Content-Security-Policy (FTF-H027-P3c-1b)
+
+The web image carries its `Content-Security-Policy` from its build (see `infra/internal/README.md`,
+"The web UI's Content-Security-Policy"). Build it with `--build-arg NEXT_PUBLIC_API_BASE_URL=` set to
+`settings.publicApiUrl` and, when dataset upload is configured, `--build-arg NEXT_PUBLIC_UPLOAD_ORIGIN=`
+set to exactly the origin of the API's `SOVRA_UPLOAD_S3_ENDPOINT` (one bare origin, no wildcard). The
+chart has no default for it: without it the browser refuses a direct upload to the object store and
+reports a `connect-src` violation.
