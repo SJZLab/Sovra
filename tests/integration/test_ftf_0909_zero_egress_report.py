@@ -38,6 +38,18 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 FAILURES: list[str] = []
 
+# What this proof exercises, for CI job selection (scripts/ci_policy.py select_jobs). It runs
+# `python -m app.services.zero_egress_qualification` as a subprocess, which the selector cannot
+# read as an import: name the CLI and everything it imports (tests/unit/test_ci_policy.py
+# checks this).
+EXERCISES = (
+    "apps.api.app.services.zero_egress_qualification",
+    "apps.api.app.services.project_security_profile",
+    "apps.api.app.auth.audit_event_writer",
+    "apps.api.app.auth.organization_workspace_schema",
+    "packages.security",
+)
+
 
 def check(criterion: str, description: str, condition: bool) -> None:
     print(f"{'ok  ' if condition else 'FAIL'} [{criterion}] {description}")

@@ -122,7 +122,7 @@ from app.datasets.source_s3 import (
     source_policy,
 )
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
-from app.services.storage_semantics_client import S3Error
+from app.services.storage_semantics_client import S3Error, S3ObjectChanged
 
 __all__ = [
     "PRIVATE_NETWORKS_ENV",
@@ -543,11 +543,17 @@ def _stored_digest(
     size = 0
     client = runtime.storage.client()
     try:
-        for chunk in client.stream_object(runtime.storage.bucket, key, chunk_size=_HASH_CHUNK):
+        # FTF-0501-F4: Range windows, never one long GET the server ends (~10 s on SeaweedFS)
+        for chunk in client.stream_object_windows(
+            runtime.storage.bucket, key, chunk_size=_HASH_CHUNK
+        ):
             digest.update(chunk)
             size += len(chunk)
             if verifier is not None:
                 verifier.update(chunk)
+    except S3ObjectChanged:
+        # the stored extract changed while it was hashed: it is not what was written
+        raise SourceIngestionError("extract_mismatch") from None
     except S3Error as exc:
         if exc.status_code == 404:
             raise SourceIngestionError("extract_lost") from None

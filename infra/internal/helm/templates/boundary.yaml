@@ -66,6 +66,13 @@ data:
         - {name: temporal, scheme: tcp, host: temporal, port: 7233, network: {{ $svcnet }}}
       {{- $origin := .Values.provided.browserOrigin }}
       {{- if $origin.host }}
+      {{- /* FTF-H027-P3c-2 (E2): the declared browser origin is the one the API admits, written as a
+      browser sends it (a default port left out); a mismatch fails the render, not the pod's start. */}}
+      {{- $default := or (and (eq $origin.scheme "https") (eq (int $origin.port) 443)) (and (eq $origin.scheme "http") (eq (int $origin.port) 80)) }}
+      {{- $written := ternary (printf "%s://%s" $origin.scheme $origin.host) (printf "%s://%s:%d" $origin.scheme $origin.host (int $origin.port)) $default }}
+      {{- if ne $written (.Values.settings.publicWebOrigin | toString) }}
+      {{- fail (printf "provided.browserOrigin must be settings.publicWebOrigin (the origin browsers call the API from): it gives %s" $written) }}
+      {{- end }}
       browser:
         - {name: web-ui, scheme: {{ $origin.scheme }}, host: {{ $origin.host }}, port: {{ $origin.port }}, network: {{ include "sovra.network" (dict "cidr" $origin.network "what" "provided.browserOrigin.network") }}}
       {{- else }}

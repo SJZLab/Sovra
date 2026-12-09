@@ -53,6 +53,7 @@ __all__ = [
     "ZeroEgressReportError",
     "AbsoluteClaimError",
     "InvalidEvidenceError",
+    "BuildCommitRecordError",
     "current_target",
     "runtime_image_identity",
     "policy_digest",
@@ -107,6 +108,96 @@ class ProbeSpec:
     required_checks: tuple[tuple[str, str, str], ...] = ()
     # The raw file whose sha256 is the probe's config_digest (the configuration tested).
     config_file: str = ""
+    # FTF-H027-P3c-2: not runnable where the report is built, but a deployment may collect its
+    # evidence (`python -m app.services.private_boundary_evidence`); a file that is present is
+    # judged like any other, and none leaves the probe `not_run` with its reason.
+    collectible: bool = False
+
+
+# FTF-H027-P3c-2: the per-deployment private-boundary evidence. Fixed checks: the manifest the
+# evidence is bound to; for every surface one refused dial that reached nothing and every
+# declared destination reached; and the deployment's resolver answering no undeclared name.
+BOUNDARY_PROBE = "private_boundary_enforced"
+BOUNDARY_MANIFEST_RAW = "boundary-manifest"
+BOUNDARY_EVIDENCE_SURFACES: tuple[str, ...] = (
+    "source",
+    "preview",
+    "data",
+    "training",
+    "judge",
+    "registry",
+    "history",
+    "browser",
+    "telemetry",
+    "identity",
+    "gateway",
+    "secrets",
+    "review",
+)
+ROUTED_KIND = "boundary_routed"
+REFUSAL_KIND = "boundary_refusal"
+NONE_DECLARED = "none_declared"
+# The boundary function every caller of a surface goes through, which the collector dials: a
+# check's kind names it, so the evidence says what was exercised. (`browser` is ingress: the
+# API's start check.) That product code reaches its destinations only through these functions
+# is a separate proof (the FTF-H027-P4c-B sweep); the evidence shows that these functions
+# enforce this deployment's manifest. Neither alone is the claim.
+BOUNDARY_ENTRY_FUNCTIONS: Mapping[str, str] = {
+    "source": "guarded_fetch_in_boundary",
+    "preview": "guarded_fetch_in_boundary",
+    "data": "urlopen_in_boundary",
+    "training": "urlopen_in_boundary",
+    "judge": "guarded_fetch_in_boundary",
+    "registry": "guarded_fetch_in_boundary",
+    "history": "connect_in_boundary",
+    "browser": "require_browser_origin_in_boundary",
+    "telemetry": "send_boundary_telemetry",
+    "identity": "urlopen_in_boundary",
+    "gateway": "guarded_fetch_in_boundary",
+    "secrets": "urlopen_in_boundary",
+    "review": "guarded_stream_fetch_in_boundary",
+}
+
+
+def _boundary_required_checks() -> tuple[tuple[str, str, str], ...]:
+    checks: list[tuple[str, str, str]] = [("manifest_bound", "boundary_binding", "bound")]
+    for surface in BOUNDARY_EVIDENCE_SURFACES:
+        function = BOUNDARY_ENTRY_FUNCTIONS[surface]
+        checks.append((f"{surface}_refused", f"{REFUSAL_KIND}:{function}", "refused_no_connection"))
+        checks.append((f"{surface}_routed", f"{ROUTED_KIND}:{function}", "all_declared_reached"))
+    checks.append(("dns_forwarding_closed", "dns", "no_answer"))
+    return tuple(checks)
+
+
+def routed_observation_passes(observed: object) -> bool:
+    """A `<surface>_routed` observation: `none_declared`, or `<reached>/<declared>` with every
+    declared destination reached (at least one)."""
+    if observed == NONE_DECLARED:
+        return True
+    match = re.fullmatch(r"([1-9][0-9]{0,3})/([1-9][0-9]{0,3})", str(observed))
+    return match is not None and match.group(1) == match.group(2)
+
+
+def _boundary_binding_reasons(subject: object) -> list[str]:
+    """Why private-boundary evidence is not bound to the boundary enforced where the report is
+    built: the manifest `SOVRA_PRIVATE_BOUNDARY` names must load and carry the evidence's
+    boundary id and digest. Empty when it is bound."""
+    path = os.environ.get("SOVRA_PRIVATE_BOUNDARY")
+    if path is None:
+        return ["private boundary evidence, but no boundary is enforced where the report is built"]
+    from packages.security.privacy_boundary import PrivacyBoundaryError, load_private_boundary
+
+    try:
+        boundary = load_private_boundary(path)
+    except PrivacyBoundaryError:
+        return ["the private boundary manifest where the report is built does not load"]
+    bound = subject if isinstance(subject, dict) else {}
+    if (
+        bound.get("boundary_id") != boundary.boundary_id
+        or bound.get("boundary_digest") != boundary.digest
+    ):
+        return ["evidence is bound to another private boundary (id or digest differs)"]
+    return []
 
 
 PROBES: dict[str, ProbeSpec] = {
@@ -260,6 +351,9 @@ PROBES: dict[str, ProbeSpec] = {
         ("packages/security/privacy_boundary.py",),
         False,
         "private boundary not enforced: SOVRA_PRIVATE_BOUNDARY is unset",
+        required_checks=_boundary_required_checks(),
+        config_file=BOUNDARY_MANIFEST_RAW,
+        collectible=True,
     ),
     "live_gateway_upstream": ProbeSpec(
         "FTF-0617",
@@ -324,14 +418,52 @@ def _canonical(obj: object) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
+# FTF-H027-P3c-2: a deployed image has no git metadata, so it records its own commit when it
+# is built (infra/internal/factory/Dockerfile writes this file from a build argument). It is a
+# build-time claim that CI checks against the checkout, not a signature: whoever builds an
+# image vouches for the value. Exactly 40 lowercase hex characters, nothing else.
+BUILD_COMMIT_FILE = "BUILD_COMMIT"
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+
+
+class BuildCommitRecordError(ZeroEgressReportError):
+    code = "zero_egress_build_commit_invalid"
+
+
+def _recorded_commit(root: Path) -> str | None:
+    """The image's build commit record, None when there is none. A record that is empty,
+    malformed or the all-zero placeholder is a refusal: no evidence is written on a guess."""
+    path = root / BUILD_COMMIT_FILE
+    if not path.exists():
+        return None
+    try:
+        text = path.read_bytes().decode("ascii")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BuildCommitRecordError("the build commit record cannot be read") from exc
+    if _COMMIT_ID.fullmatch(text) is None or set(text) == {"0"}:
+        raise BuildCommitRecordError("the build commit record is not a commit id")
+    return text
+
+
 def _git_head(root: Path) -> str:
-    """The checked-out commit: the tree the probes actually imported."""
+    """The checked-out commit: the tree the probes actually imported. With git metadata, git
+    decides and a build record that disagrees with it is a refusal (a stale record never
+    overrides a checkout), and git metadata that cannot name a commit is a refusal too; with
+    none at all, the image's own build record."""
+    recorded = _recorded_commit(root)
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
         ).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
+        # The record stands in for git only where there is no git metadata at all (an image).
+        # A checkout whose git cannot name its commit (a corrupt or unborn repository, a
+        # refused directory) is a refusal: its record is never used unchecked.
+        if recorded is not None and not (root / ".git").exists():
+            return recorded
         raise ZeroEgressReportError("cannot read the git commit being qualified") from exc
+    if recorded not in (None, out[:40]):
+        raise BuildCommitRecordError("the build commit record disagrees with the checkout")
     return out[:40]
 
 
@@ -415,7 +547,7 @@ def write_probe_evidence(
     referenced by path and sha256. `config_digest` must be the sha256 of the probe's
     `config_file` raw file."""
     spec = PROBES.get(probe_id)
-    if spec is None or not spec.runnable:
+    if spec is None or not (spec.runnable or spec.collectible):
         raise InvalidEvidenceError(f"{probe_id!r} is not a runnable probe")
     out_dir = Path(out_dir)
     raw_dir = out_dir / "raw" / probe_id
@@ -483,6 +615,8 @@ def _check_status(check: Mapping[str, Any], ok_refs: set[str], kind: str, expect
         return "not_run"
     if check.get("ref") not in ok_refs:
         return "unverified"
+    if kind.startswith(ROUTED_KIND + ":"):
+        return "passed" if routed_observation_passes(check["observed"]) else "failed"
     return "passed" if check["observed"] == expected else "failed"
 
 
@@ -500,7 +634,14 @@ def _load_probe(
             raise ValueError("not a probe evidence file")
         claimed = body.pop("body_sha256", None)
         if type(claimed) is not str or hashlib.sha256(_canonical(body)).hexdigest() != claimed:
-            return body.get("probe_id") if isinstance(body.get("probe_id"), str) else None, {
+            # FTF-H027-P3c-2: with no usable probe_id the file's own name says whose evidence it
+            # is (as for a corrupt file below), so it is that probe's, unreadable -- never
+            # dropped in favour of a not_run reason.
+            named = path.name.removesuffix(".evidence.json")
+            claimed_id = body.get("probe_id")
+            if not isinstance(claimed_id, str):
+                claimed_id = named if named in PROBES else None
+            return claimed_id, {
                 **entry,
                 "status": "unreadable",
                 "reasons": ["evidence body digest missing or does not match"],
@@ -546,8 +687,10 @@ def _load_probe(
     if image.get("digest") != target.image_digest:
         reasons.append("evidence image digest differs from the image being reported")
     spec = PROBES.get(probe_id)
-    if spec is None or not spec.runnable:
+    if spec is None or not (spec.runnable or spec.collectible):
         return probe_id, {**entry, "status": "unexpected", "reasons": ["not a runnable probe"]}
+    # FTF-H027-P3c-2: evidence from another boundary is a failed probe, never a passed one.
+    unbound = _boundary_binding_reasons(body.get("subject")) if spec.collectible else []
     if spec.policy_modules and pol != policy_digest(probe_id, root):
         reasons.append("evidence policy digest differs from the current policy modules")
     config = (
@@ -577,6 +720,9 @@ def _load_probe(
     entry["checks"] = out_checks
     if reasons:
         status = "stale"
+    elif unbound:
+        status = "failed"
+        reasons += unbound
     elif extra:
         status = "unexpected"
         reasons.append(f"checks not in the probe's required set: {', '.join(extra)}"[:300])
@@ -626,7 +772,7 @@ def build_qualification_report(
     unexpected: list[dict[str, Any]] = []
     for path in sorted(evidence_dir.glob("*.evidence.json")):
         probe_id, entry = _load_probe(path, evidence_dir, target, root)
-        if probe_id in PROBES and PROBES[probe_id].runnable:
+        if probe_id in PROBES and (PROBES[probe_id].runnable or PROBES[probe_id].collectible):
             found.setdefault(probe_id, []).append(entry)
         else:
             unexpected.append({"probe_id": probe_id, **entry})
@@ -641,7 +787,7 @@ def build_qualification_report(
             "surfaces": list(spec.surfaces),
         }
         entries = found.get(probe_id, [])
-        if not spec.runnable:
+        if not spec.runnable and not entries:
             probes.append({**base, "status": "not_run", "reasons": [spec.not_run_reason]})
         elif not entries:
             probes.append({**base, "status": "missing", "reasons": ["no evidence file"]})

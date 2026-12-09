@@ -121,6 +121,7 @@ the turns refused at its step limit; its stored termination counts `model_turn` 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import sys
 import threading
@@ -143,6 +144,8 @@ from app.evaluation.evaluation_run_store import (
     CaseTermination,
     EvaluationRunActor,
     EvaluationRunError,
+    ReplayableRun,
+    find_replayable_run,
 )
 from app.evaluation.evaluation_suite_crud import EvaluationSuiteNotFoundError
 from app.target_connectors.isolated_real_tool_backend_adapter_contract_tests import (
@@ -1193,6 +1196,67 @@ def _stray_threads(
     return stray
 
 
+# FTF-0615 F2-C: the limits the run ran under and its tenant namespace, stored with it (its
+# compatibility tuple), so a retry under the same bridge run id is the same run only under the
+# same limits in the same namespace
+# (as the SHA-256 of their canonical document: bounded whatever the number of allowed tools)
+RUN_LIMITS_KEY: Final = "run_settings_sha256"
+
+
+def _limits_text(limits: RunLimits, tenant_namespace: str) -> str:
+    document = {"limits": limits.document(), "tenant_namespace": tenant_namespace}
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _find_replay(
+    request: JobRequest,
+    open_session: SessionOpener,
+    context: TenantContext,
+    route: GatewayRoute | None,
+) -> ReplayableRun | None:
+    """FTF-0615 F2-C: the run already recorded under the request's bridge run id, if it is this
+    same run (see `find_replayable_run`); None when there is none."""
+    with open_session() as session:
+        return find_replayable_run(
+            session,
+            context,
+            actor=request.actor,
+            project_id=request.project_id,
+            bridge_run_id=request.bridge_run_id,
+            suite_id=request.suite_id,
+            purpose="development",
+            model_version_id=request.model_version_id,
+            baseline_catalog_entry_id=request.baseline_catalog_entry_id,
+            identity={
+                "source_fingerprint": request.expected_source_fingerprint,
+                "model_route": None if route is None else route.alias,
+                "model_route_connection_id": None if route is None else str(route.connection_id),
+                RUN_LIMITS_KEY: _limits_text(request.limits, request.tenant_namespace),
+            },
+        )
+
+
+def _replayed(replay: ReplayableRun, case_set: SuiteCaseSet) -> JobResult:
+    """The stored run as this attempt's result: its stored status and each case's stored outcome
+    (its termination reason, or its status for a run recorded without one), never recomputed."""
+    keys = {case.case_id: case.case_key for case in case_set.cases}
+    outcomes = tuple(
+        sorted(
+            (keys.get(str(case.case_id), str(case.case_id)), case.termination_reason or case.status)
+            for case in replay.cases
+        )
+    )
+    return JobResult(
+        status="recorded",
+        code=None,
+        evaluation_run_id=replay.run.id,
+        run_status=replay.run.status,
+        replayed=True,
+        case_outcomes=outcomes,
+    )
+
+
 def _load_suite(
     request: JobRequest, open_session: SessionOpener, context: TenantContext
 ) -> SuiteCaseSet:
@@ -1282,6 +1346,19 @@ def run_development_suite(
     adapter = registered.build()
     if adapter.attest().source_fingerprint != request.expected_source_fingerprint:
         return _blocked("target_identity_mismatch")
+    # FTF-0615 F2-C: a retry of a run already recorded under this bridge run id (its record's
+    # acknowledgement was lost: `evaluation_store_unavailable` after the commit) reports that run,
+    # with its STORED status and outcomes, and runs nothing. Asked only now, after every check a
+    # fresh run passes (target, adapter, storage, component lock, the suite read under the
+    # caller's role, the route, the adapter's identity).
+    try:
+        replay = _find_replay(request, open_session, context, route)
+    except EvaluationRunError as exc:
+        return _blocked(exc.code)
+    except _STORE_DOWN:
+        return _blocked(CODE_STORE_UNAVAILABLE)
+    if replay is not None:
+        return _replayed(replay, case_set)
 
     limited = LimitedRuntimeAdapter(adapter, request.limits)
     hook = BridgeHook(
@@ -1381,7 +1458,10 @@ def run_development_suite(
             baseline_catalog_entry_id=request.baseline_catalog_entry_id,
             case_artifacts=artifacts,
             artifact_bucket=storage.bucket,
-            model_evidence=_model_evidence(route, hook),
+            model_evidence={
+                **_model_evidence(route, hook),
+                RUN_LIMITS_KEY: _limits_text(request.limits, request.tenant_namespace),
+            },
             case_terminations=_case_terminations(case_set, limited),
         )
     except (ResultReaderError, BridgeError, EvaluationRunError) as exc:
