@@ -56,6 +56,7 @@ from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
     EngineProbe,
     engine_environment,
     process_start_time,
+    readiness_probe,
     readiness_window_s,
     stop_process_group,
 )
@@ -84,6 +85,8 @@ _PLAN_KEYS: Final = frozenset(
         "deployment_id",
     }
 )
+# present only when the deployment has them: adapters (FTF-1004-P3), a recorded parser (FTF-1006-P2)
+_OPTIONAL_PLAN_KEYS: Final = frozenset({"adapters", "tool_call_parser"})
 
 Launcher = Callable[[Sequence[str], Mapping[str, str], Path], "subprocess.Popen[bytes]"]
 
@@ -122,6 +125,13 @@ class PodPlan:
                     if self.adapters
                     else {}
                 ),
+                # FTF-1006-P2: the recorded parser, only when there is one (a plan without it
+                # keeps its text)
+                **(
+                    {"tool_call_parser": self.artifact.tool_call_parser}
+                    if self.artifact.tool_call_parser is not None
+                    else {}
+                ),
                 "request": dict(self.request),
                 "organization_id": self.artifact.organization_id,
                 "project_id": self.artifact.project_id,
@@ -156,7 +166,7 @@ def plan_arguments(plan: PodPlan) -> list[str]:
 def parse_plan(text: str) -> PodPlan:
     """The plan from its JSON, strictly: a closed key set and a shape for every value."""
     document = json.loads(text)
-    if type(document) is not dict or set(document) - {"adapters"} != _PLAN_KEYS:
+    if type(document) is not dict or set(document) - _OPTIONAL_PLAN_KEYS != _PLAN_KEYS:
         raise ValueError("the pod plan has missing or unknown keys")
     request = document["request"]
     if type(request) is not dict:
@@ -177,6 +187,9 @@ def parse_plan(text: str) -> PodPlan:
     mount = Path(document["weights_mount"])
     if not mount.is_absolute():
         raise ValueError("the weights mount must be absolute")
+    parser = document.get("tool_call_parser", None)
+    if "tool_call_parser" in document and (type(parser) is not str or not parser):
+        raise ValueError("the pod plan's tool_call_parser must be a parser name when present")
     listed = document.get("adapters", None)
     if "adapters" in document and (type(listed) is not list or not listed):
         raise ValueError("the pod plan's adapters must be a non-empty list when present")
@@ -209,6 +222,7 @@ def parse_plan(text: str) -> PodPlan:
             approved_root=mount,
             source_uri=document["source_uri"],
             registry_weights_digest=document["weights_digest"],
+            tool_call_parser=parser,
         ),
         declaration=pod_declaration(document["api_key_secret_ref"], document["engine_port"], mount),
         serving_config_sha256=document["serving_config_sha256"],
@@ -336,11 +350,7 @@ def run_pod(
     if not api_key:
         return end("REFUSED", "authentication_required", EXIT_REFUSED)
     # imported here: lora_loading imports the controller module this one also imports
-    from workers.deploy.adapters.vllm_adapter.lora_loading import (
-        LoraEngineProbe,
-        LoraLoadingPlan,
-        verify_lora_loading,
-    )
+    from workers.deploy.adapters.vllm_adapter.lora_loading import verify_lora_loading
 
     def verified() -> CompiledServingInputs:
         """The base and every planned adapter, hashed and read from the mount as they are now."""
@@ -397,11 +407,7 @@ def run_pod(
             verified()
         except VllmServingConfigError as exc:
             return end("REFUSED", exc.code, EXIT_REFUSED)
-        probe = (
-            adapter_probe(served, names)
-            if adapter_probe is not None
-            else LoraEngineProbe(LoraLoadingPlan(served, names))
-        )
+    probe = readiness_probe(served, compiled, probe, adapter_probe)
     limits = compiled.front_limits
     front = ServingFront(
         bind_host="0.0.0.0",  # noqa: S104 -- the pod IP; ClusterIP + NetworkPolicy bound who calls
