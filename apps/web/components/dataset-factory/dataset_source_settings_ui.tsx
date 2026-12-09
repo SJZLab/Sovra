@@ -192,8 +192,11 @@ export function DatasetSourceSettings({
         </Control>
       );
     }
+    // FTF-H012-P5 (control-plane ruling): every credential field is a password input with
+    // autocomplete off; its value is never rendered back, stored in the URL or browser storage,
+    // or logged, and the form clears it after a successful create.
     const inputType =
-      f.kind === "secret"
+      f.secret || f.kind === "secret"
         ? "password"
         : f.kind === "url"
           ? "url"

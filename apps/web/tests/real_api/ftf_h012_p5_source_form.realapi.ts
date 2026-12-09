@@ -177,6 +177,15 @@ async function confirmAndCreate(page: Page) {
   await page.getByTestId("dataset-source-confirm-button").click();
 }
 
+function credentialValues(type: string, v: Vector): string[] {
+  const keys: Record<string, string[]> = {
+    s3: ["s3_access_key_id", "s3_secret_access_key"],
+    minio: ["s3_access_key_id", "s3_secret_access_key"],
+    database: ["db_username", "db_password"],
+  };
+  return (keys[type] ?? ["rest_auth_value"]).map((k) => v.values[k]!);
+}
+
 const sourcesPath = (org = IDS.org1, project = IDS.p1) =>
   `${API}/api/v1/organizations/${org}/projects/${project}/dataset-sources`;
 
@@ -193,15 +202,35 @@ describe("F: a source of every type created through the form", () => {
       const page = await context.newPage();
       await openSourceForm(page);
       const name = `p5-${type}`;
+      const logged: string[] = [];
+      page.on("console", (m) => logged.push(m.text()));
+      const created = page.waitForResponse(
+        (r) => r.url() === sourcesPath() && r.request().method() === "POST",
+      );
       await fillBase(page, type, name);
-      if (type !== "upload") {
-        await fillVector(
-          page,
-          VECTORS.find((v) => v.valid && v.type === type)!,
-        );
-      }
+      const vector = VECTORS.find((v) => v.valid && v.type === type);
+      if (type !== "upload") await fillVector(page, vector!);
       await confirmAndCreate(page);
       await page.getByTestId("dataset-source-authorization-section").waitFor();
+      // FTF-H012-P5 (control-plane ruling): the credential never comes back from the API and never
+      // lands in the page, the URL, browser storage or the console.
+      const response = await (await created).text();
+      const secrets = type === "upload" ? [] : credentialValues(type, vector!);
+      const listedText = JSON.stringify(await listed(context));
+      const stored = await page.evaluate(() =>
+        JSON.stringify({ ...window.localStorage, ...window.sessionStorage }),
+      );
+      const html = await page.content();
+      for (const secret of secrets) {
+        expect(response, "the create response echoes no credential").not.toContain(secret);
+        expect(listedText, "the stored source read back carries no credential").not.toContain(
+          secret,
+        );
+        expect(page.url()).not.toContain(encodeURIComponent(secret));
+        expect(stored).not.toContain(secret);
+        expect(html).not.toContain(secret);
+        expect(logged.join("\n")).not.toContain(secret);
+      }
       const row = (await listed(context)).find((c) => c.display_name === name)!;
       expect(row.source_type).toBe(type);
       expect(row.has_connection_config).toBe(type !== "upload");

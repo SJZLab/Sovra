@@ -265,6 +265,38 @@ describe("U: the rendered form", () => {
     });
   }
 
+  test("credentials: password inputs, autocomplete off, never rendered back, cleared after a create", async () => {
+    const { posts } = mount();
+    await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
+    for (const type of INGESTION_TYPES) {
+      fireEvent.change(byTestId("dataset-source-type-select"), { target: { value: type } });
+      for (const f of fieldsFor(type).secrets) {
+        expect(setting(f.key).type, `${type} ${f.key}`).toBe("password");
+        expect(setting(f.key).getAttribute("autocomplete"), `${type} ${f.key}`).toBe("off");
+      }
+    }
+    const v = VECTORS.find((x) => x.valid && x.type === "database")!;
+    fillBase("database");
+    fillVector(v);
+    const secrets = fieldsFor("database").secrets.map((f) => v.values[f.key]!);
+    fireEvent.click(byTestId("dataset-source-review-button"));
+    await waitFor(() => expect(screen.getByTestId("dataset-source-preview")).toBeTruthy());
+    for (const secret of secrets) expect(document.body.innerHTML).not.toContain(secret);
+    fireEvent.click(byTestId("dataset-source-confirm-button"));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
+    fireEvent.change(byTestId("dataset-source-type-select"), { target: { value: "database" } });
+    // Cleared from the form's state: the same type shows its credential fields empty again.
+    for (const f of fieldsFor("database").secrets) expect(setting(f.key).value).toBe("");
+    for (const secret of secrets) {
+      expect(document.body.innerHTML).not.toContain(secret);
+      expect(window.location.href).not.toContain(encodeURIComponent(secret));
+      expect(JSON.stringify({ ...window.localStorage, ...window.sessionStorage })).not.toContain(
+        secret,
+      );
+    }
+  });
+
   test("direct upload: a note, no settings, and a body with neither settings nor credential", async () => {
     const { posts } = mount();
     await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
