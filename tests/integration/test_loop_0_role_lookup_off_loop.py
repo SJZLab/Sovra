@@ -398,25 +398,40 @@ def _holds(
         _until(lambda: _waiting(owner) >= 15, 15)
         time.sleep(1.0)
         in_postgres = _waiting(owner)
+        with owner.connect() as conn:
+            app_connections = int(
+                conn.execute(
+                    text("SELECT count(*) FROM pg_stat_activity WHERE usename = 'sovra_app'")
+                ).scalar_one()
+            )
         refusal = request("GET", projects.format(org_a))
         needs_thread = request("GET", "/auth/session", session=a_session, timeout=3)
+        # Measured: the waiters in pg_locks and the API's connections in pg_stat_activity.
+        # Inferred, not measured: the remaining requests hold a worker thread while waiting for a
+        # pool connection (SQLAlchemy QueuePool 5 + 10 overflow; after pool_timeout, 30 s, they
+        # would fail -- not exercised here: the lock is released sooner).
         print(
-            f"     [{CID}] H3 measured: {POOL_LIMIT} guarded requests held; {in_postgres} wait "
-            f"inside "
-            f"PostgreSQL (the SQLAlchemy pool: 5 + 10 overflow), {POOL_LIMIT - in_postgres} on a "
-            f"worker thread waiting for a pool connection (pool_timeout 30 s); a 401 settled on "
-            f"the loop: {refusal[0]} in {refusal[2]:.2f} s; /auth/session (plain def, needs a "
-            f"worker thread): {needs_thread[0]} after {needs_thread[2]:.2f} s",
+            f"     [{CID}] H3 measured: {POOL_LIMIT} guarded requests held; {in_postgres} lookups "
+            f"wait on the lock inside PostgreSQL, the API holds {app_connections} connections "
+            f"(pool 5 + 10 overflow); inferred: {POOL_LIMIT - in_postgres} hold a worker thread "
+            f"waiting for a pool connection. A 401 settled on the loop: {refusal[0]} in "
+            f"{refusal[2]:.2f} s; /auth/session (plain def, needs a worker thread): "
+            f"{needs_thread[0]} after {needs_thread[2]:.2f} s",
             flush=True,
         )
         check(
             f"H3 at {POOL_LIMIT} held lookups a refusal settled on the loop is still answered "
-            f"({refusal[0]} in {refusal[2]:.2f} s); {in_postgres} lookups wait in PostgreSQL",
-            refusal[0] == 401 and refusal[2] < IN_FLIGHT_S and in_postgres >= 1,
+            f"({refusal[0]} in {refusal[2]:.2f} s); {in_postgres} lookups wait in PostgreSQL on "
+            f"the pool's {app_connections} connections",
+            refusal[0] == 401
+            and refusal[2] < IN_FLIGHT_S
+            and in_postgres == 15
+            and app_connections == 15,
         )
         check(
-            f"H3 (reported) a request that needs a worker thread waits while all {POOL_LIMIT} are "
-            f"held: /auth/session {needs_thread[0]} after {needs_thread[2]:.2f} s",
+            f"H3 (reported; expected to flip when LOOP-5 sizes the pool and limiter) a request "
+            f"that needs a worker thread waits while all {POOL_LIMIT} are held: /auth/session "
+            f"{needs_thread[0]} after {needs_thread[2]:.2f} s",
             needs_thread[0] == "timeout",
         )
     finally:

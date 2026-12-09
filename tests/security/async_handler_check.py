@@ -44,6 +44,7 @@ Run directly: python3 tests/security/async_handler_check.py
 from __future__ import annotations
 
 import ast
+import functools
 import inspect
 import sys
 import textwrap
@@ -225,6 +226,20 @@ DEPENDENCY_CLASSES = frozenset({_OK, _INERT})
 # The calls an `inert` body may make: reading a header and refusing. Anything else is classified
 # as usual (a new call is `unknown` until a rule names it).
 INERT_CALLS = frozenset({"request.headers.get", "declared.isdigit", "int", "HTTPException"})
+# The calls a dependency body may make without awaiting them, besides INERT_CALLS: the guards'
+# CPU-only steps (the session principal resolver -- a signature check and an in-memory revocation
+# set -- reading the organization from the path, the body-tenant comparison, building the result).
+# Any OTHER unawaited call in an async dependency is `unknown` (an aliased lookup, a new helper):
+# a dependency's body is held to an allowlist, never to a list of known blocking names.
+DEPENDENCY_CALLS = INERT_CALLS | frozenset(
+    {
+        "principal_resolver",
+        "resolve_organization_id",
+        "str",
+        "_extract_body_tenant_id",
+        "AuthorizedContext",
+    }
+)
 ASYNC_DEPENDENCIES: dict[tuple[str, str], str] = {
     # Awaits the request body, then the role lookup in the threadpool (LOOP-0).
     ("app/auth/rbac_middleware.py", "require_role.<locals>._dependency"): _OK,
@@ -333,15 +348,41 @@ def violations(
     return routes, problems
 
 
-def classify_dependency(fn: Callable[..., Any]) -> str | None:
-    """`classify`, except that a body which awaits nothing and calls only `INERT_CALLS` is
-    `inert` (harmless on the loop) rather than `unknown`."""
-    cls = classify(fn)
-    if cls != "unknown":
-        return cls
-    body = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
-    called = {ast.unparse(n.func) for n in _own(body) if isinstance(n, ast.Call)}
-    return _INERT if called <= INERT_CALLS else "unknown"
+def _dependency_target(call: Any) -> Any:
+    """The function whose body runs for a dependency: a `functools.partial`'s function, a callable
+    instance's class `__call__`, else the callable itself."""
+    while isinstance(call, functools.partial):
+        call = call.func
+    if not (inspect.isfunction(call) or inspect.ismethod(call)) and callable(call):
+        return type(call).__call__
+    return call
+
+
+def classify_dependency(call: Callable[..., Any]) -> str | None:
+    """The class of an async dependency (an `async def`, an async generator, a callable instance
+    with an async `__call__` or a partial of one); None when it is synchronous. Stricter than
+    `classify`: an unawaited call outside DB_CALLS, NET_CALLS and DEPENDENCY_CALLS is `unknown`,
+    and a body that awaits nothing and calls only INERT_CALLS is `inert`."""
+    fn = _dependency_target(call)
+    if not (inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)):
+        return None
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+    assert isinstance(tree, ast.FunctionDef | ast.AsyncFunctionDef)
+    # The statements only: argument defaults (`Depends(...)`) and decorators run at definition.
+    nodes = [n for stmt in tree.body for n in (stmt, *_own(stmt))]
+    awaited = {id(n.value) for n in nodes if isinstance(n, ast.Await)}
+    awaits = any(isinstance(n, ast.Await | ast.AsyncFor | ast.AsyncWith) for n in nodes)
+    called = {
+        ast.unparse(n.func) for n in nodes if isinstance(n, ast.Call) and id(n) not in awaited
+    }
+    net, db = bool(called & NET_CALLS), bool(called & DB_CALLS)
+    if called - NET_CALLS - DB_CALLS - DEPENDENCY_CALLS:
+        return "unknown"
+    if not awaits:
+        if net or db:
+            return _NET if net else _DB
+        return _INERT if called <= INERT_CALLS else "unknown"
+    return _AWB if (net or db) else _OK
 
 
 def dependencies_of(app: Any) -> dict[tuple[str, str], Callable[..., Any]]:
@@ -352,7 +393,8 @@ def dependencies_of(app: Any) -> dict[tuple[str, str], Callable[..., Any]]:
         for sub in dependant.dependencies:
             call = sub.call
             if call is not None:
-                found[(_module_of(call), getattr(call, "__qualname__", repr(call)))] = call
+                target = _dependency_target(call)
+                found[(_module_of(target), getattr(target, "__qualname__", repr(target)))] = call
             walk(sub)
 
     for route in routes_of(app):

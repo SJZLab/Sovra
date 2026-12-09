@@ -28,6 +28,7 @@ tests/integration/test_loop_0_role_lookup_off_loop.py.
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
 import threading
@@ -122,6 +123,23 @@ def part_d() -> None:
     async def outer(inner: None = Depends(blocking_dep)) -> None:
         return None
 
+    async def aliased(request: Request) -> None:
+        # The lookup under another name, after an await: no known blocking name is called.
+        lookup = role_lookup
+        await request.body()
+        lookup("i", "s", ORG_A)
+
+    async def generator_dep(request: Request) -> Any:
+        role_lookup("i", "s", ORG_A)
+        yield None
+
+    class InstanceDep:
+        async def __call__(self, request: Request) -> None:
+            role_lookup("i", "s", ORG_A)
+
+    async def partial_base(request: Request, scope: str) -> None:
+        role_lookup("i", scope, ORG_A)
+
     demo = FastAPI()
 
     @demo.get("/a", dependencies=[Depends(outer)])
@@ -136,6 +154,18 @@ def part_d() -> None:
     def c() -> None:
         return None
 
+    @demo.get(
+        "/d",
+        dependencies=[
+            Depends(aliased),
+            Depends(generator_dep),
+            Depends(InstanceDep()),
+            Depends(functools.partial(partial_base, scope="x")),
+        ],
+    )
+    def d() -> None:
+        return None
+
     here = ahc._module_of(part_d)
     found = {
         name: ahc.classify_dependency(fn) for (_, name), fn in ahc.dependencies_of(demo).items()
@@ -143,15 +173,21 @@ def part_d() -> None:
     q = "part_d.<locals>."
     check(
         "D",
-        f"dependencies classified, a sub-dependency walked, a def not async ({found})",
+        f"dependencies classified -- a sub-dependency walked, a def not async, an aliased "
+        f"lookup unknown, an async generator, a callable instance and a partial classified "
+        f"({found})",
         found
         == {
-            q + "outer": "unknown",
+            q + "outer": "inert",
             q + "blocking_dep": "no_await_db",
             q + "awaits_then_blocks_dep": "awaits_then_blocks",
             q + "inert_dep": "inert",
             q + "plain_dep": None,
             q + "calls_unknown": "unknown",
+            q + "aliased": "unknown",
+            q + "generator_dep": "no_await_db",
+            q + "InstanceDep.__call__": "no_await_db",
+            q + "partial_base": "no_await_db",
         },
     )
     listed = {(here, q + "inert_dep"): "inert"}
@@ -159,7 +195,7 @@ def part_d() -> None:
     check(
         "D",
         f"every unlisted async dependency is refused ({len(unlisted)})",
-        len(unlisted) == 4 and all("is not listed" in p for p in unlisted),
+        len(unlisted) == 8 and all("is not listed" in p for p in unlisted),
     )
     _, blocking = ahc.dependency_violations(
         demo, {**listed, (here, q + "blocking_dep"): "no_await_db"}, None
@@ -187,7 +223,7 @@ def part_d() -> None:
     check(
         "D",
         "the pinned dependency count is enforced",
-        any("walked 6 distinct dependencies, expected 99" in p for p in miscount),
+        any("walked 10 distinct dependencies, expected 99" in p for p in miscount),
     )
 
 
@@ -318,11 +354,12 @@ def serve(app: FastAPI) -> tuple[Any, threading.Thread, Callable[..., tuple[Any,
     return server, thread, request
 
 
-def while_a_is_held(*, on_loop: bool) -> dict[str, tuple[Any, Any, float]]:
-    """Holds organization A's lookup and sends the other requests; returns their answers."""
+def while_a_is_held(*, on_loop: bool, a_route: str = "things") -> dict[str, tuple[Any, Any, float]]:
+    """Holds organization A's lookup -- through `require_role` (`things`) or the my-role guard
+    (`me`) -- and sends the other requests; returns their answers."""
     lookup = HeldLookup()
     server, thread, request = serve(build_app(lookup, on_loop=on_loop))
-    a_path = f"/organizations/{ORG_A}/things"
+    a_path = f"/organizations/{ORG_A}/{a_route}"
     b = f"/organizations/{ORG_B}"
     results: dict[str, tuple[Any, Any, float]] = {}
     try:
@@ -397,7 +434,25 @@ def part_b() -> None:
         got["A after release"][0] == 200
         and got["A after release"][1] == {"org": str(ORG_A), "role": "organization_admin"},
     )
-    # Required RED: the lookup on the loop (before LOOP-0) stalls organization B.
+    # The my-role guard held: A's lookup through `_member_of_path_organization` itself.
+    me = while_a_is_held(on_loop=False, a_route="me")
+    for name in ("unguarded", "B guarded GET", "B my-role"):
+        answer, _, took = me[name]
+        check(
+            "B",
+            f"while A's my-role lookup is held, {name} is answered {answer} in {took:.2f} s",
+            answer == 200 and took < IN_FLIGHT_S,
+        )
+    check(
+        "B",
+        f"A's my-role completes with its role once released ({me['A after release'][:2]})",
+        me["A held"][0] == "entered"
+        and me["A after release"][0] == 200
+        and me["A after release"][1] == {"org": str(ORG_A), "role": "organization_admin"},
+    )
+    # Required RED: the lookup on the loop (before LOOP-0) stalls organization B. A reduced copy of
+    # the old guard (no capped body read, no body-tenant check): enough to show the stall; the real
+    # revert is shown RED as a fault on rbac_middleware.py itself.
     before = while_a_is_held(on_loop=True)
     stalled = [
         n for n in ("B guarded GET", "B guarded POST", "unguarded") if before[n][0] == "timeout"

@@ -50,8 +50,10 @@ signature check and an in-memory revocation set.
 Thread pool after LOOP-0 (measured in tests/integration/test_loop_0_role_lookup_off_loop.py, H3):
 a held role lookup occupies one worker thread for as long as PostgreSQL holds it (no statement or
 lock timeout yet: LOOP-2). With 40 held at once (anyio's default limiter), 15 wait inside
-PostgreSQL (the SQLAlchemy pool: 5 + 10 overflow) and 25 wait on a worker thread for a pool
-connection (pool_timeout 30 s, after which they fail). A request the guard settles on the loop
+PostgreSQL on the API's 15 connections (measured: pg_locks and pg_stat_activity; the SQLAlchemy
+pool is 5 + 10 overflow). Inferred, not measured: the other 25 hold a worker thread while waiting
+for a pool connection, and would fail after pool_timeout (30 s); the proof releases the lock
+sooner, so that failure is not exercised. A request the guard settles on the loop
 (401, 400, 403 tenant_mismatch) is still answered at once; any request that needs a worker thread
 (another role lookup, a plain `def` handler such as `/auth/session`) waits until one frees. The
 pool and limiter sizing is LOOP-5.
