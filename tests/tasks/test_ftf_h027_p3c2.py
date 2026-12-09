@@ -803,6 +803,23 @@ def test_bound(tmp: Path) -> None:
         and [e["probe_id"] for e in stray_report["unexpected_evidence"]] == [None]
         and stray_report["verdict"] == "not_qualified",
     )
+    shouted = tmp / "shouted"
+    shouted.mkdir()
+    (shouted / f"{PROBE.upper()}.evidence.json").write_text(
+        json.dumps(stray_body), encoding="utf-8"
+    )
+    with _enforced(doc, tmp):
+        shouted_report = zeq.build_qualification_report(
+            shouted, zeq.current_target(ROOT), root=ROOT
+        )
+    shouted_row = next(p for p in shouted_report["probes"] if p["probe_id"] == PROBE)
+    check(
+        cid,
+        "an unreadable file named for the probe in another case is not its evidence "
+        f"({shouted_row['status']}, {shouted_report['unexpected_evidence']})",
+        shouted_row["status"] == "not_run"
+        and [e["probe_id"] for e in shouted_report["unexpected_evidence"]] == [None],
+    )
     (tmp / "garbage").mkdir()
     (tmp / "garbage" / path.name).write_text("{not json", encoding="utf-8")
     with _enforced(doc, tmp):
@@ -1347,6 +1364,59 @@ def test_exact_values(tmp: Path) -> None:
         check(
             cid, f"an entry function spelled {bad!r} is no entry ({out!r})", type(out) is KeyError
         )
+    for function in sorted(set(pbe.BOUNDARY_ENTRY_FUNCTIONS.values())):
+        for bad in (f" {function} ", function.upper()):
+            with _patched(pbe, "BOUNDARY_ENTRY_FUNCTIONS", {"x": bad}):
+                out = _outcome(lambda: pbe._entry("x"))
+                types_for = pbe._refusal_types("x")
+            check(
+                cid,
+                f"an entry function spelled {bad!r} is no entry and has only the boundary's "
+                f"own refusals ({out!r})",
+                type(out) is KeyError and types_for == pb.BOUNDARY_REFUSALS,
+            )
+    check(
+        cid,
+        "each kind of boundary function has exactly its own typed refusal",
+        pbe._refusal_types("browser") == (pbe.BrowserOriginNotPermittedError,)
+        and pbe._refusal_types("gateway") == (pbe.OutboundPolicyError,)
+        and pbe._refusal_types("review") == (pbe.OutboundPolicyError,)
+        and pbe._refusal_types("data") == pb.BOUNDARY_REFUSALS,
+    )
+    quiet: Any = types.SimpleNamespace(count=0, port=9, settle=lambda *_a: 0)
+    for spelled in (" refused ", "REFUSED"):
+        with (
+            _patched(pbe, "_dial", lambda *_a, s=spelled: s),
+            _patched(pbe, "_control", lambda _l: True),
+        ):
+            dialled_result = pbe._refused_check("gateway", quiet)[0]
+            ingress_result = pbe._browser_refused_check(quiet)[0]
+        check(
+            cid,
+            f"an outcome spelled {spelled!r} is not a refusal ({dialled_result}, {ingress_result})",
+            dialled_result == "not_refused" and ingress_result == "not_refused",
+        )
+    shut = pbe._Listener(set())
+    shut.close()
+    check(
+        cid,
+        "a closed listener has stopped its thread and released its socket",
+        shut._stop.is_set() and not shut._thread.is_alive() and shut._sock.fileno() == -1,
+    )
+    with _enforced(_document(), tmp) as manifest:
+        loaded = pb.load_private_boundary(manifest)
+        with _patched(pb, "runtime_private_boundary", lambda: None):
+            env_only = _outcome(lambda: pbe.collect(tmp / "half-a"))
+        os.environ.pop(pb.BOUNDARY_ENV_VAR)
+        with _patched(pb, "runtime_private_boundary", lambda: loaded):
+            boundary_only = _outcome(lambda: pbe.collect(tmp / "half-b"))
+    check(
+        cid,
+        f"a manifest path without a boundary, or a boundary without its path, is no enforced "
+        f"boundary ({env_only!r}, {boundary_only!r})",
+        type(env_only) is pb.InvalidBoundaryRequestError
+        and type(boundary_only) is pb.InvalidBoundaryRequestError,
+    )
     with _enforced(None, tmp):
         pb._RUNTIME["boundary"] = None
         out = _outcome(pbe._runtime)
