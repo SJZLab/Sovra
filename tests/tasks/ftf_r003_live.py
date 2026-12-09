@@ -38,6 +38,8 @@ PROJECT = "bbbbbbbb-2222-4222-8222-222222222222"
 JOB = "33333333-3333-4333-8333-333333333333"
 LEASE = "44444444-4444-4444-8444-444444444444"
 EXPERIMENT = "66666666-6666-4666-8666-666666666666"
+# `source=NO_JOB_STORE`: the entry point's job-store seam answers None (no database configured).
+NO_JOB_STORE: Any = object()
 HOLDER = "holder-1"
 WORKER = "worker-1"
 DEVICE_UUID = "GPU-leased"
@@ -236,7 +238,7 @@ def prepare_command(
     argv = ["training-job", "prepare"] + [x for pair in flags.items() for x in pair]
     patches = _seams(store, key, profiles, device_uuid)
     reader = Source(case) if source is None else source
-    patches["JOB_SOURCE"] = lambda environ, org: reader
+    patches["JOB_SOURCE"] = lambda environ, org: None if reader is NO_JOB_STORE else reader
     patches["ARTIFACT_FETCH"] = case.store.fetch if fetch is None else fetch
     return _command(argv, patches, storage_environment())
 
@@ -350,6 +352,7 @@ __all__ = [
     "JOB",
     "KEY",
     "LEASE",
+    "NO_JOB_STORE",
     "ORG",
     "PROJECT",
     "WORKER",
