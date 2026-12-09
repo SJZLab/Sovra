@@ -332,6 +332,30 @@ describe("drive", () => {
     expect(calls.some((c) => c.url === `${BASE}/${ING}` && c.method === "GET")).toBe(true);
   });
 
+  for (const [status, detail, en] of [
+    [404, "not_found", "The source or import could not be found."],
+    [503, "storage_not_configured", "Dataset storage is not configured for this deployment."],
+    [
+      403,
+      "role_not_authorized",
+      "You do not have permission for this action. Ask an administrator for access.",
+    ],
+  ] as const) {
+    test(`a step refused ${status} ${detail} is said in words and the panel stops`, async () => {
+      const { calls } = server({
+        list: () => ({ status: 200, body: { items: [] } }),
+        create: () => ({ status: 201, body: view() }),
+        run: () => ({ status, body: { detail } }),
+      });
+      mount();
+      await startImport();
+      await waitFor(() => expect(screen.getByTestId("ingestion-message").textContent).toBe(en));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(runs(calls)).toHaveLength(1);
+      expect(screen.getByTestId("ingestion-continue")).toBeTruthy();
+    });
+  }
+
   test("a failed run shows the typed reason and stops", async () => {
     const { calls } = server({
       list: () => ({ status: 200, body: { items: [] } }),
