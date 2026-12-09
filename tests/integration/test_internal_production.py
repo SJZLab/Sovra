@@ -5159,31 +5159,86 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             "worker_errors": worker_errors[:3],
         },
     )
-    # Sealing OpenBao does not revoke keys Temporal has already fetched (README, "Limits"):
-    # sealed, a write token issued before is still accepted; then the operator unseals again.
-    bao("operator", "seal", token=root)
-    sealed = secret_probe_as_api(
-        "temporal-sealed-probe",
-        values["images"]["temporalAdminTools"],
-        [
-            "sh",
-            "-c",
-            'printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/sovra-write)" > /tmp/e; '
-            'echo "sealed_describe=$(temporal operator namespace describe sovra --address temporal:7233'
-            " --tls-server-name temporal --tls-ca-path /f/ca.crt --tls-cert-path /f/tls.crt"
-            ' --tls-key-path /f/tls.key --env-file /tmp/e 2>&1 | grep -c NamespaceInfo.Name)"',
-        ],
-        {f"{RELEASE}-temporal-tls-factory-api": "/f", "temporal-proof-tokens": "/t"},
+    # A seal and Temporal's keys (README, "Limits"). Temporal refetches the issuer's keys every
+    # minute (start.sh) and, as pinned (1.24.2, common/authorization/default_token_key_provider.go),
+    # does not check the HTTP status: a sealed OpenBao's 503 error body decodes as an empty key
+    # set and replaces the keys it held. So once one refresh has run against the seal, every
+    # token is refused, one issued before the seal included (fail closed, Law 17); after the
+    # unseal and one refresh the same token is accepted again. The proof waits past a refresh on
+    # each side, so it does not depend on where the seal falls in Temporal's refresh cycle, and
+    # it uses a token minted just before, so the token's own 10m lifetime never decides it.
+    fresh = bao(
+        "read",
+        "-field=token",
+        "identity/oidc/token/temporal-sovra-write",
+        token=login.stdout.strip(),
     )
+    kube(
+        "apply",
+        "-f",
+        "-",
+        inp=json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "temporal-seal-token"},
+                "type": "Opaque",
+                "stringData": {"sovra-write": fresh.stdout.strip()},
+            }
+        ),
+    )
+
+    def describe(tag: str) -> str:
+        # The token reaches the CLI in an environment file, never on its command line; the
+        # count of answers and the CLI's last line (its refusal, when refused) are printed.
+        return secret_probe_as_api(
+            f"temporal-seal-{tag}",
+            values["images"]["temporalAdminTools"],
+            [
+                "sh",
+                "-c",
+                'printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/sovra-write)" > /tmp/e; '
+                "temporal operator namespace describe sovra --address temporal:7233"
+                " --tls-server-name temporal --tls-ca-path /f/ca.crt --tls-cert-path /f/tls.crt"
+                " --tls-key-path /f/tls.key --env-file /tmp/e > /tmp/o 2>&1; rm -f /tmp/e; "
+                f'echo "{tag}=$(grep -c NamespaceInfo.Name /tmp/o)"; '
+                f'echo "{tag}_last=$(tail -n 1 /tmp/o)"',
+            ],
+            {f"{RELEASE}-temporal-tls-factory-api": "/f", "temporal-seal-token": "/t"},
+        )
+
+    # Precondition: the fresh token is accepted while OpenBao is unsealed (Temporal holds the key).
+    before = describe("before")
+    bao("operator", "seal", token=root)
+    # Past one refresh (1m) against the seal.
+    time.sleep(70)
     health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
-    if unseal_key:
-        unseal(unseal_key)
-    kube("delete", "secret", "temporal-proof-tokens", "--ignore-not-found")
+    sealed = describe("sealed")
+    unsealed = unseal(unseal_key) if unseal_key else "no unseal key"
+    # Past one refresh after the unseal.
+    time.sleep(70)
+    after = describe("after")
+    kube("delete", "secret", "temporal-proof-tokens", "temporal-seal-token", "--ignore-not-found")
     live_check(
         "L15",
-        "with OpenBao sealed (sys/health 503), a token issued before is still accepted: Temporal keeps the keys it fetched",
-        "health=503" in health and "sealed_describe=1" in sealed,
+        "precondition: a write token minted just before the seal is accepted while OpenBao is unsealed",
+        "before=1" in before,
+        before,
+    )
+    sealed_last = next(
+        (ln.split("=", 1)[1] for ln in sealed.splitlines() if ln.startswith("sealed_last=")), ""
+    )
+    live_check(
+        "L15",
+        "OpenBao sealed (sys/health 503) past one key refresh: Temporal refuses that token, issued before the seal (fail closed: the sealed issuer's error body empties its keys)",
+        "health=503" in health and "sealed=0" in sealed and "unauthorized" in sealed_last.lower(),
         health + sealed,
+    )
+    live_check(
+        "L15",
+        "unsealed again, past one key refresh: the same token is accepted",
+        bool(unseal_key) and "after=1" in after,
+        {"unseal": unsealed[-300:], "probe": after},
     )
 
 
