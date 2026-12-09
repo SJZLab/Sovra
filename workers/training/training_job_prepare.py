@@ -50,7 +50,9 @@ works; it is removed when the command ends, prepared or not. A later prepare fin
   - this lease's own marker and no complete directory (a killed prepare): the unfinished
     directory is removed and the job prepared again -- a prepare only ever removes its own
     unfinished work;
-  - a marker that is locked: `prepare_in_progress`;
+  - a marker that is locked, or one that was removed between being opened and being locked
+    (its prepare just finished): `prepare_in_progress`; the directory is looked at again under
+    the lock, so a prepare that completed in between is ALREADY_PREPARED, never redone;
   - anything else (a directory with no marker, another organization's, project's or lease's
     marker, a complete directory of another owner): `job_directory_exists`, nothing touched.
     An operator removes a dead lease's directory and marker.
@@ -122,6 +124,8 @@ MARKER_SUFFIX: Final = ".preparing"
 # How long a cancelled prepare may take to stop after its lease is lost.
 CANCEL_GRACE_SECONDS: Final = 30.0
 _ON_GPU: Final = {"cpu": False, "cuda": True}
+# The methods whose eligibility is judged on the leased GPU before the compile (FTF-0709).
+_GATED_ON_THE_LEASED_PROFILE: Final = frozenset({"qlora"})
 # The split store's refusals that are about the version as a whole: one answer for a version this
 # caller may not see, one for a version that is not approved (locked).
 # The experiment store's refusals: a broken stored document keeps its code, anything else is one
@@ -332,12 +336,27 @@ def _take_marker(path: Path, owner: Mapping[str, str]) -> tuple[_Marker, bool] |
     except OSError:
         os.close(descriptor)
         return _blocked("prepare_in_progress")
+    if not _still_at(descriptor, path):
+        # The marker was removed (its prepare finished) between the open and the lock: what is
+        # locked is no longer the marker on disk, so it proves nothing about the directory.
+        os.close(descriptor)
+        return _blocked("prepare_in_progress", "marker_changed_while_it_was_taken")
     if created:
         os.write(descriptor, text.encode("ascii"))
     elif os.read(descriptor, 4096) != text.encode("ascii"):
         os.close(descriptor)
         return _blocked("job_directory_exists", "marker_of_another_owner_or_lease")
     return _Marker(path, descriptor), not created
+
+
+def _still_at(descriptor: int, path: Path) -> bool:
+    """Whether the open file is still the one at `path` (same device and inode)."""
+    held = os.fstat(descriptor)
+    try:
+        on_disk = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    return (held.st_dev, held.st_ino) == (on_disk.st_dev, on_disk.st_ino)
 
 
 def _complete(request: PrepareRequest, job_directory: Path) -> str | None:
@@ -482,6 +501,14 @@ def prepare_job(
     if isinstance(taken, PrepareOutcome):
         return taken
     marker, found = taken
+    # Under the lock, look again: a prepare that held the marker until a moment ago may have
+    # completed the directory since the first look. A complete directory is never redone.
+    done = _complete(request, job_directory)
+    if done is not None:
+        marker.remove()
+        return PrepareOutcome(
+            status="ALREADY_PREPARED", job_directory=str(job_directory), inputs_sha256=done
+        )
     if found:
         # This lease's own marker was already there: the directory is its unfinished work (a
         # complete one returned above), so it goes and the job is prepared again.
@@ -502,10 +529,10 @@ def prepare_job(
             return inputs.mount(data_dir)
 
         def training_conversations(mounted: Any) -> Sequence[TrainingConversation]:
+            by_role: dict[str, Sequence[TrainingConversation]] = {}
             for split in inputs.splits_of(mounted):
-                if split.role == "train":
-                    return list(split.conversations)
-            return []
+                by_role.setdefault(split.role, list(split.conversations))
+            return by_role.get("train", [])
 
         prepared = prepare_training_job(
             config,
@@ -533,7 +560,7 @@ def prepare_job(
                             reason="base_model_too_large_for_cpu_proof",
                         )
                     )
-            elif config.method == "qlora":
+            elif config.method in _GATED_ON_THE_LEASED_PROFILE:
                 # Judged on the leased device before anything is compiled; `run` judges the
                 # recorded gate again on the device it is given.
                 qlora_eligibility_of(config.doc, prepared.base, profile)
@@ -570,7 +597,8 @@ def prepare_job(
                 )
             if work.error is None:
                 # It finished (or was compiling) while the lease was lost: nothing is handed to
-                # `run`, and what it wrote goes.
+                # `run`, and the directory it made goes.
+                shutil.rmtree(job_directory, ignore_errors=True)
                 work.error = lost
     work.done()
     error = work.error
@@ -579,7 +607,8 @@ def prepare_job(
         return PrepareOutcome(
             status="PREPARED", job_directory=str(job_directory), inputs_sha256=work.digest
         )
-    shutil.rmtree(job_directory, ignore_errors=True)
+    # The work removed the directory it made (`prepare_training_job` and `body` each remove
+    # their own on failure); a directory this prepare did not make is never removed here.
     marker.remove()
     if isinstance(error, _Stop):
         return error.outcome

@@ -21,7 +21,7 @@ and nothing written:
 Then each source is read in full (the reader verifies its size and sha256 when it is exhausted) and
 every row's record is picked by its batch position: a position the version does not hold is
 `record_missing`, a record whose FTF-0506 normalized hash is not the row's is
-`record_content_changed` (the per-record content binding `training_run.py` disclosed as owed). A
+`record_content_changed` (the per-record content binding the old stage disclosed as owed). A
 source that cannot be read is `source_unreadable`.
 
 All-or-none: the split files are written to a scratch directory beside `data/` and renamed into

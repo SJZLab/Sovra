@@ -71,7 +71,7 @@ The run is local: `device="cuda"` launches with exactly the GPUs the worker vali
 and only after a probe child in the trainer's own environment observed those GPUs
 (`device_probe.py`; a CPU fallback or another card is `gpu_unavailable`, blocked); it is
 BLOCKED_EXTERNAL until a GPU worker exists; `device="cpu"` is the explicit tiny CPU proof profile
-(`workers/training/training_run.py` decides which a job may use).
+(`workers/training/training_job_prepare.py` decides which a job may use).
 """
 
 from __future__ import annotations

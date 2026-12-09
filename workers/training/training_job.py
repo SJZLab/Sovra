@@ -11,7 +11,7 @@ code and nothing launched:
      the organization and project the compile recorded, when it recorded them, must be the
      request's (`inputs_not_this_project`); `--device cpu` only for a job compiled for one --
      fp32 LoRA, else `cpu_proof_not_eligible` (the base-model size cap stays with the stage that
-     compiles a `cpu_proof` job, `run_training_job`);
+     compiles a cpu job, `training-job prepare`);
   2. the lease, read only: the job identity key is resolved by reference through the secret
      manager (FTF-0202, never a plain value) and the heartbeat store opened as the app role; the
      lease must be this organization's (row-level security), `local_nvidia`, ACTIVE and held by
@@ -39,8 +39,8 @@ publication, a finished or failed run), so the lease stops beating and expires b
 where `reap-expired` takes it through verified termination.
 
 It acquires, releases and reserves nothing: the caller owns the lease's life. Disclosed remainder
-(FTF-0801): the signed job-spec receive, admission, the prepare and compile that produce the job
-directory (`run_training_job`, not yet called from production), the Temporal activity that invokes
+(FTF-0801): the signed job-spec receive, admission, the Temporal activity that invokes
+`training-job prepare` (`training_job_prepare.py`, which produces the job directory) and then
 this command, retries and cancellation, the training-run state transitions; and a project column on
 the lease itself -- until then the project binding is the heartbeat row's, made by the first beat.
 The BYOC Job that would invoke this command is FTF-0804 / FTF-0801.

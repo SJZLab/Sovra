@@ -1462,13 +1462,15 @@ def direct_suite() -> None:
             workspace_root=over.pop("workspace_root", case.root),
             device=over.pop("device", "cpu"),
         )
-        store = live.Store()
+        store = over.pop("store", None) or live.Store()
+        source = over.pop("source", None) or live.Source(case)
+        connection = over.pop("connection", lambda: fix.fx.CONNECTION)
         return tp.prepare_job(
             request,
             server_key=live.KEY,
             store=store,
-            source=lambda: live.Source(case),
-            connection=lambda: fix.fx.CONNECTION,
+            source=lambda: source,
+            connection=connection,
             leased_device_uuid=lambda: live.DEVICE_UUID,
             profiles=lambda: None,
             fetch=case.store.fetch,
@@ -1494,6 +1496,88 @@ def direct_suite() -> None:
     check(
         f"I3 called directly with good inputs it prepares the job ({outcome.status})",
         outcome.status == "PREPARED" and outcome.ok,
+    )
+
+    # The pre-review's race (round 1): prepare B of the same lease opened A's marker while A was
+    # still working; A then finished and removed its marker before B locked the file it had
+    # opened. B must not take the unlinked file for a killed prepare's marker.
+    def racing(unlink_marker: bool) -> tuple[tp.PrepareOutcome, fix.Case, Mount, dict[str, Any]]:
+        case = fix.build()
+        first_store = live.Store()
+        live.prepare(case, store=first_store)  # A: the job is PREPARED, its marker removed
+        (job_dir(case) / "sentinel").write_text("written after A returned PREPARED")
+        marker_of(case).write_text(owner_text(case))  # as B found it while A still held it
+        before = snapshot(job_dir(case))
+        store = live.Store()
+        mount = Mount(case, store)
+        real_complete, real_flock = tp._complete, fcntl.flock
+        looks: list[int] = []
+
+        def complete_once_unfinished(request: Any, directory: Path) -> str | None:
+            looks.append(1)
+            return None if len(looks) == 1 else real_complete(request, directory)
+
+        def flock_after_a_finished(descriptor: int, operation: int) -> None:
+            if unlink_marker:
+                marker_of(case).unlink(missing_ok=True)  # A removes its marker right now
+            real_flock(descriptor, operation)
+
+        tp._complete = complete_once_unfinished  # type: ignore[assignment]
+        fcntl.flock = flock_after_a_finished  # type: ignore[assignment]
+        try:
+            outcome = direct(case, store=store, source=live.Source(case, mount=mount))
+        finally:
+            tp._complete = real_complete
+            fcntl.flock = real_flock
+        after = snapshot(job_dir(case))
+        return outcome, case, mount, {"same": before == after, "beats": len(store.beats)}
+
+    outcome, case, mount, seen = racing(unlink_marker=True)
+    check(
+        f"I4 the marker was removed between B's open and B's lock: BLOCKED prepare_in_progress "
+        f"({outcome})",
+        (outcome.status, outcome.code, outcome.reason)
+        == ("BLOCKED", "prepare_in_progress", "marker_changed_while_it_was_taken"),
+    )
+    check(
+        f"I5 ...the PREPARED directory is untouched (its sentinel included), never a second mount, "
+        f"no beat ({seen} {mount.calls})",
+        seen == {"same": True, "beats": 0} and mount.calls == [],
+    )
+    outcome, case, mount, seen = racing(unlink_marker=False)
+    check(
+        f"I6 the directory was completed between B's first look and B's lock: ALREADY_PREPARED "
+        f"under the lock, never redone ({outcome.status})",
+        outcome.status == "ALREADY_PREPARED"
+        and outcome.inputs_sha256
+        == hashlib.sha256((job_dir(case) / "axolotl" / "compiled.json").read_bytes()).hexdigest(),
+    )
+    check(
+        f"I7 ...untouched, never a second mount, no beat, and the marker it took is gone "
+        f"({seen} {mount.calls})",
+        seen == {"same": True, "beats": 0} and mount.calls == [] and not marker_of(case).exists(),
+    )
+
+    # A directory that appears after this prepare took its marker is not this prepare's: it is
+    # refused by FTF-0706's exclusive mkdir and must be left exactly as it is.
+    case = fix.build()
+
+    def connection_then_foreign_directory() -> Any:
+        job_dir(case).mkdir()
+        (job_dir(case) / "theirs.txt").write_text("not this prepare's")
+        return fix.fx.CONNECTION
+
+    outcome = direct(case, connection=connection_then_foreign_directory)
+    check(
+        f"I8 a directory that appeared after the marker was taken: BLOCKED workspace_unavailable "
+        f"({outcome})",
+        (outcome.status, outcome.code) == ("BLOCKED", "workspace_unavailable"),
+    )
+    check(
+        f"I9 ...and it is left exactly as it was; only this prepare's marker is gone "
+        f"({listing(case.root)})",
+        listing(case.root) == [case.config.config_sha256, case.config.config_sha256 + "/theirs.txt"]
+        and (job_dir(case) / "theirs.txt").read_text() == "not this prepare's",
     )
 
 
