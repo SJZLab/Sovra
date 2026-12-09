@@ -48,7 +48,7 @@ entries:
     placement: isolated
     compose_services: [mlflow]
     listens: {mlflow: [5000]}
-    envelope: {mlflow: {cpu_percent: 200, memory_mib: 4096, connections: 60}}
+    envelope: {mlflow: {cpu_percent: 50, memory_mib: 4096, connections: 35}}
     image: build:infra/internal/mlflow
     auth: {method: http_basic, principals: [sovra-admin, sovra-factory], tls: false}
     factory_reachable: true
@@ -96,7 +96,7 @@ entries:
     placement: isolated
     compose_services: [temporal]
     listens: {temporal: [6933, 6934, 6935, 6939, 7233, 7234, 7235, 7243]}
-    envelope: {temporal: {cpu_percent: 300, memory_mib: 1024, connections: 400}}
+    envelope: {temporal: {cpu_percent: 25, memory_mib: 192, connections: 175}}
     image: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9
     auth: {method: mutual_tls, principals: [sovra-factory], tls: true}
     database: {databases: [temporal, temporal_visibility], roles: {temporal: 100}}
@@ -124,7 +124,7 @@ entries:
     placement: isolated
     compose_services: [argilla-server, argilla-worker]
     listens: {argilla-server: [6900], argilla-worker: []}
-    envelope: {argilla-server: {cpu_percent: 200, memory_mib: 1024, connections: 60}, argilla-worker: {cpu_percent: 200, memory_mib: 768, connections: 40}}
+    envelope: {argilla-server: {cpu_percent: 150, memory_mib: 384, connections: 10}, argilla-worker: {cpu_percent: 25, memory_mib: 320, connections: 10}}
     image: argilla/argilla-server@sha256:f1adc9cad9db5b01aa4e0cf413dca68e8b611565d51aead267fd165b4d01f3d0
     auth: {method: api_key, principals: [sovra-owner], tls: false}
     database: {databases: [argilla], roles: {argilla: 20}}
@@ -139,7 +139,7 @@ entries:
     placement: isolated
     compose_services: [factory-api]
     listens: {factory-api: [8080]}
-    envelope: {factory-api: {cpu_percent: 300, memory_mib: 1024, connections: 150}}
+    envelope: {factory-api: {cpu_percent: 425, memory_mib: 192, connections: 15}}
     image: build:infra/internal/factory
     front_door:
       port: 8080
@@ -167,7 +167,7 @@ entries:
     placement: isolated
     compose_services: [factory-web]
     listens: {factory-web: [3000]}
-    envelope: {factory-web: {cpu_percent: 300, memory_mib: 1024, connections: 150}}
+    envelope: {factory-web: {cpu_percent: 150, memory_mib: 256, connections: 15}}
     image: build:infra/internal/web
     front_door:
       port: 3000
@@ -210,7 +210,7 @@ entries:
     placement: isolated
     compose_services: [orphan-sweeper]
     listens: {orphan-sweeper: []}
-    envelope: {orphan-sweeper: {cpu_percent: 100, memory_mib: 512, connections: 20}}
+    envelope: {orphan-sweeper: {cpu_percent: 150, memory_mib: 128, connections: 20}}
     image: build:infra/internal/factory
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres)
@@ -229,7 +229,7 @@ entries:
     placement: shared
     compose_services: [postgres]
     listens: {postgres: [5432]}
-    envelope: {postgres: {cpu_percent: 200, memory_mib: 1024, connections: 200}}
+    envelope: {postgres: {cpu_percent: 25, memory_mib: 320, connections: 125}}
     image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
     auth: {method: scram_password, principals: [factory_migrate, factory_app, temporal, mlflow, argilla], tls: false}
     backup: scripts/postgres_backup.py (FTF-1601) per database
@@ -248,7 +248,7 @@ entries:
     placement: isolated
     compose_services: [seaweedfs-mlflow]
     listens: {seaweedfs-mlflow: [8333, 18333]}
-    envelope: {seaweedfs-mlflow: {cpu_percent: 100, memory_mib: 512, connections: 60}}
+    envelope: {seaweedfs-mlflow: {cpu_percent: 25, memory_mib: 64, connections: 40}}
     image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
     auth: {method: s3_signature, principals: [mlflow], tls: false}
     backup: scripts/object_storage_backup.py (FTF-1601) for the mlflow-artifacts bucket
@@ -265,7 +265,7 @@ entries:
     placement: isolated
     compose_services: [seaweedfs-factory]
     listens: {seaweedfs-factory: [8333, 18333]}
-    envelope: {seaweedfs-factory: {cpu_percent: 100, memory_mib: 512, connections: 60}}
+    envelope: {seaweedfs-factory: {cpu_percent: 25, memory_mib: 64, connections: 35}}
     image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
     auth: {method: s3_signature, principals: [factory], tls: false}
     backup: scripts/object_storage_backup.py (FTF-1601) per sovra-* bucket
@@ -281,7 +281,7 @@ entries:
     placement: isolated
     compose_services: [seaweedfs-upload]
     listens: {seaweedfs-upload: [8333, 18333]}
-    envelope: {seaweedfs-upload: {cpu_percent: 100, memory_mib: 512, connections: 60}}
+    envelope: {seaweedfs-upload: {cpu_percent: 25, memory_mib: 64, connections: 35}}
     image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
     front_door:
       port: 8333
@@ -368,7 +368,7 @@ entries:
     placement: isolated
     compose_services: [opensearch]
     listens: {opensearch: [9200, 9300, 9600]}
-    envelope: {opensearch: {cpu_percent: 400, memory_mib: 1536, connections: 60}}
+    envelope: {opensearch: {cpu_percent: 50, memory_mib: 1536, connections: 10}}
     image: opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4
     auth: {method: http_basic, principals: [admin, argilla], tls: true}
     backup: none (Argilla rebuilds its indices from Postgres with `search-engine reindex`)
@@ -391,7 +391,7 @@ entries:
     placement: isolated
     compose_services: [redis]
     listens: {redis: [6379]}
-    envelope: {redis: {cpu_percent: 50, memory_mib: 128, connections: 30}}
+    envelope: {redis: {cpu_percent: 25, memory_mib: 64, connections: 10}}
     image: redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38
     auth: {method: acl_password, principals: [argilla], tls: false}
     backup: none (Argilla's transient job queue)
@@ -404,7 +404,7 @@ entries:
     placement: shared
     compose_services: [openbao]
     listens: {openbao: [8200, 8201]}
-    envelope: {openbao: {cpu_percent: 100, memory_mib: 512, connections: 30}}
+    envelope: {openbao: {cpu_percent: 125, memory_mib: 192, connections: 10}}
     image: build:infra/internal/openbao
     auth: {method: vault_token, tls: false}
     backup: raft snapshot (`bao operator raft snapshot save`) kept with the unseal keys, outside the deployment
