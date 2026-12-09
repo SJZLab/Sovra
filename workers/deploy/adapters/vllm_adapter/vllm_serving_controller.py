@@ -127,6 +127,7 @@ __all__ = [
     "ServingSettings",
     "ServingStatus",
     "engine_environment",
+    "readiness_probe",
     "resolve_adapter_versions",
 ]
 
@@ -176,6 +177,8 @@ class ApprovedVersion:
     model_version_id: str
     weights_digest: str
     source_uri: str
+    # FTF-1006-P2: the tool-call parser recorded on the version (None: no tool calls served)
+    tool_call_parser: str | None = None
 
 
 @dataclass(frozen=True)
@@ -262,6 +265,38 @@ class EngineProbe(Protocol):
     def probe(
         self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
     ) -> ProbeResult: ...
+
+
+def readiness_probe(
+    served: str,
+    compiled: CompiledServingInputs,
+    base_probe: EngineProbe,
+    adapter_probe: Callable[[str, Sequence[str]], EngineProbe] | None = None,
+) -> EngineProbe:
+    """The one readiness probe of a compiled deployment, in every placement: the base probe, or
+    with adapters the probe that also needs every adapter route listed and answering as itself
+    (FTF-1004); and, when a tool-call parser is compiled in, a tool-call round trip on top
+    (FTF-1006-P2)."""
+    # imported here: both modules import this one
+    from workers.deploy.adapters.vllm_adapter.lora_loading import (
+        LoraEngineProbe,
+        LoraLoadingPlan,
+    )
+    from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+        ToolCallReadinessProbe,
+    )
+
+    names = tuple(compiled.adapter_digests)
+    probe = base_probe
+    if names:
+        probe = (
+            adapter_probe(served, names)
+            if adapter_probe is not None
+            else LoraEngineProbe(LoraLoadingPlan(served, names))
+        )
+    if compiled.tool_call_parser is not None:
+        probe = ToolCallReadinessProbe(probe, compiled.front_limits["max_output_tokens"])
+    return probe
 
 
 # -- settings ------------------------------------------------------------------------------------
@@ -1027,6 +1062,7 @@ class ServingController:
             approved_root=roots[0],
             source_uri=approved.source_uri,
             registry_weights_digest=approved.weights_digest,
+            tool_call_parser=approved.tool_call_parser,
         )
         declaration = self._settings.declaration()
 
@@ -1209,18 +1245,7 @@ class ServingController:
     def _probe_for(self, served: str, compiled: CompiledServingInputs) -> EngineProbe:
         """The base-only probe, or -- when adapters are served -- the probe that also requires
         every adapter route to be listed under the base and to answer as itself (FTF-1004)."""
-        names = tuple(compiled.adapter_digests)
-        if not names:
-            return self._probe
-        if self._adapter_probe is not None:
-            return self._adapter_probe(served, names)
-        # imported here: lora_loading imports this module
-        from workers.deploy.adapters.vllm_adapter.lora_loading import (
-            LoraEngineProbe,
-            LoraLoadingPlan,
-        )
-
-        return LoraEngineProbe(LoraLoadingPlan(served, names))
+        return readiness_probe(served, compiled, self._probe, self._adapter_probe)
 
     def _terminate_and_close(self, failure_code: str | None) -> ServingOutcome:
         supervision = self._supervision

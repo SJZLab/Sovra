@@ -686,6 +686,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006.py
       - name: FTF-1006-P2a negative-test proof (the engine tool-call parser as a recorded fact of a model version -- inferred from the verified chat template by import weights validation and written with chat_template_sha256; unknown or ambiguous markup and adapters record NULL; ORM CHECK and migration 0062 name exactly the pinned parsers; no DB or network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p2a.py
+      - name: FTF-1006-P2b negative-test proof (tool-call compatibility validation in live serving, both placements -- the version's recorded parser compiled in only when the verified template derives it; a wrong record refused before any launch (local controller) or by the pod (BYOC); the tool-call round trip in the readiness probe, six failing engines never ready; a caller cannot supply a parser; the compiled parser must be in the pinned engine's registry; no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p2b.py
       - name: FTF-1206 negative-test proof (Organization gateway policy control -- no widening, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1206.py
       - name: FTF-1206A negative-test proof (Organization gateway policy persistence -- RLS/GRANT migration shape + fault injection, no DB required)
@@ -2405,6 +2407,60 @@ jobs:
           kubectl version --client
       - name: Prove LoRA adapters on the BYOC serving pod on a real cluster (FTF-1004-P3)
         run: uv run python3 tests/integration/test_ftf_1004_p3_byoc_lora.py
+
+  byoc-tool-serving-integration:
+    # FTF-1006-P2b: tool-call compatibility validation on the BYOC serving pod, on a real kind +
+    # Calico cluster, started by the real `python -m workers.deploy serving start` on real Postgres
+    # (only the pod's command is the stand-in entry: the test image holds no pinned engine). The
+    # version's recorded parser travels in the Job's plan; the pod confirms it against the template
+    # on the read-only claim, launches the engine with it and is Ready only after the tool-call
+    # round trip; a record the claim's files do not derive ends with the pod's typed code; a
+    # caller-supplied parser or another organization's version creates no Job. Same pinned
+    # kind/kubectl/OpenBao/Postgres as byoc-serving-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' byoc-tool-serving-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Start Postgres for the serving record and the job lease (same pinned digest as the other integration jobs)
+        run: |
+          docker run -d --name ftf1003-postgres -p 5432:5432 \
+            -e POSTGRES_USER=sovra_migrate -e POSTGRES_PASSWORD=sovra_migrate_ci_only -e POSTGRES_DB=sovra_ftf1003 \
+            postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+          for _ in $(seq 1 30); do
+            docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003 && break
+            sleep 2
+          done
+          docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003
+          echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1003" >> "$GITHUB_ENV"
+          echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Prove tool-call compatibility validation on the BYOC serving pod on a real cluster (FTF-1006-P2b)
+        run: uv run python3 tests/integration/test_ftf_1006_p2b_byoc_tools.py
 
   cost-binding-integration:
     # FTF-0807-P2: the actual-cost binding and the compute-cost worker entry on real Postgres 16 as
@@ -4204,6 +4260,8 @@ jobs:
           echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
       - name: Prove LoRA adapter serving on live Postgres through the real controller entry (FTF-1004-P2)
         run: uv run --no-sync python3 tests/integration/test_ftf_1004_p2_lora_serving.py
+      - name: Prove tool-call compatibility validation in the real serving command on live Postgres; every Factory parser name against the pinned engine's own registry and serve parser (FTF-1006-P2b)
+        run: uv run --no-sync python3 tests/integration/test_ftf_1006_p2b_tool_serving.py
 
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live
@@ -6878,6 +6936,7 @@ jobs:
       - docker-local-stack-integration
       - byoc-serving-integration
       - byoc-lora-serving-integration
+      - byoc-tool-serving-integration
       - organization-workspace-schema-integration
       - rls-end-state-integration
       - audit-event-writer-integration
