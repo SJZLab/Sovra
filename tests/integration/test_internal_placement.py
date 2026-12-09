@@ -121,6 +121,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+# The sibling module resolves from this file's own directory, whether this file runs as a
+# script or is loaded by path from another proof (tests/tasks/test_ftf_r008_p2c_s.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boundary_evidence_probe  # noqa: E402
 import jsonschema
 import yaml
 
@@ -209,6 +213,26 @@ OPERATOR_SERVICES_ADDRESS = "10.231.1.250"
 IDP_REFUSAL_TEXT = "identity provider host is not permitted by the private boundary"
 GATEWAY_REFUSAL_TEXT = "the LiteLLM gateway host is not permitted by the private boundary"
 BROWSER_REFUSAL_TEXT = "the browser origin is not permitted by the private boundary"
+# FTF-H027-P3c-2: what this placement's own resolver gives for an undeclared public name, as the
+# collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open, the
+# check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
+# Observed in CI on this placement (PR #1345, first run): the embedded resolver forwards the name.
+EVIDENCE_DNS_FORWARDING = "answered"
+# A declared destination no Factory process is wired to reach here (manifest versus wiring): the
+# committed manifest declares OpenBao on the `secrets` network, but only OpenBao itself joins
+# that network and the compose file gives the API no OpenBao address, so the name does not
+# resolve from the API. The collector records the cause class; the check fails and the probe
+# reads failed. Pinned as observed in CI (PR #1345), never softened.
+# The collector runs with the trust the API process runs with. The API's start script
+# (infra/internal/factory/api.sh) adds the upload store's CA to the system bundle and exports it
+# as SSL_CERT_FILE; a one-off container started with another entrypoint skips that script, so the
+# same bundle is built here before the collector starts ($1 is the script).
+EVIDENCE_WITH_API_TRUST = (
+    'cat "$(python -c "import ssl; print(ssl.get_default_verify_paths().openssl_cafile)")" '
+    '"$SOVRA_UPLOAD_CA_FILE" > /tmp/sovra-ca-bundle.crt && '
+    'SSL_CERT_FILE=/tmp/sovra-ca-bundle.crt exec python -c "$1"'
+)
+EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:name_not_resolved"}}
 UPLOAD_REFUSAL_TEXT = "the upload endpoint is not permitted by the private boundary"
 # FTF-R008-P2c-U: the front doors and each one's publishing network (its only members).
 FRONT_DOORS = ("factory-api", "factory-web", "seaweedfs-upload")
@@ -4910,6 +4934,79 @@ def boundary_live_checks(env: dict[str, str]) -> None:
                 code not in (None, 0) and reason in text,
                 (code, text[-800:]),
             )
+    # PB9 (FTF-H027-P3c-2) per-deployment evidence: the collector, in a one-off container of the
+    # API image with the committed manifest, on the placement's own networks and resolver. Every
+    # surface refuses an undeclared destination with no connection, every declared destination
+    # is reached, and the resolver's answer for an undeclared public name is pinned as observed.
+    run = compose(
+        {**env, "SOVRA_BOUNDARY_MANIFEST": str(BOUNDARY_MANIFEST)},
+        "run",
+        "--rm",
+        "--no-deps",
+        "--entrypoint",
+        "sh",
+        "factory-api",
+        "-c",
+        EVIDENCE_WITH_API_TRUST,
+        "sh",
+        boundary_evidence_probe.EVIDENCE_SCRIPT,
+        timeout=600,
+    )
+    evidence = boundary_evidence_probe.parse(run.stdout)
+    print(boundary_evidence_probe.why(run.stdout), flush=True)
+    found = boundary_evidence_probe.problems(
+        evidence,
+        EVIDENCE_DNS_FORWARDING,
+        boundary_evidence_probe.head_commit(ROOT),
+        EVIDENCE_UNREACHED,
+    )
+    live_check(
+        "PB9",
+        "factory-api image, committed manifest: the collected private-boundary evidence is as "
+        f"pinned (dns_forwarding_closed observed {EVIDENCE_DNS_FORWARDING!r}; unreached "
+        f"{EVIDENCE_UNREACHED})",
+        not found,
+        (found, run.returncode, run.stdout[-1500:], run.stderr[-800:]),
+    )
+    # The same judge is RED for an image built with another commit (a cached rebuild of the
+    # last layers under its own tag; removed afterwards).
+    fault_tag = f"{PROJECT}-factory-api:commit-fault"
+    built = sh(
+        [
+            "docker",
+            "build",
+            "-q",
+            "--build-arg",
+            f"SOVRA_BUILD_COMMIT={boundary_evidence_probe.OTHER_COMMIT}",
+            "-f",
+            "infra/internal/factory/Dockerfile",
+            "-t",
+            fault_tag,
+            str(ROOT),
+        ],
+        timeout=2400,
+    )
+    record = sh(
+        ["docker", "run", "--rm", "--entrypoint", "cat", fault_tag, "/srv/sovra/BUILD_COMMIT"]
+    )
+    sh(["docker", "rmi", "-f", fault_tag])
+    wrong = {**evidence, "record": record.stdout}
+    live_check(
+        "PB9",
+        "an image built with another commit is caught: its record is not the checkout's (fault)",
+        built.returncode == 0
+        and record.stdout == boundary_evidence_probe.OTHER_COMMIT
+        and bool(
+            boundary_evidence_probe.problems(
+                wrong,
+                EVIDENCE_DNS_FORWARDING,
+                boundary_evidence_probe.head_commit(ROOT),
+                EVIDENCE_UNREACHED,
+            )
+        )
+        and not found,
+        (built.returncode, built.stderr[-400:], record.stdout[:80], found),
+    )
 
 
 def health_live_checks(env: dict[str, str]) -> None:
@@ -5008,7 +5105,12 @@ def run_live() -> int:
                 return 1
         sh(["docker", "tag", f"{PROJECT}-mlflow", f"{PROJECT}-mlflow-bucket"])
         for name, dockerfile, extra in (
-            ("factory-api", "infra/internal/factory/Dockerfile", []),
+            (
+                "factory-api",
+                "infra/internal/factory/Dockerfile",
+                # FTF-H027-P3c-2: the image records the commit it is built from.
+                ["--build-arg", f"SOVRA_BUILD_COMMIT={boundary_evidence_probe.head_commit(ROOT)}"],
+            ),
             (
                 "factory-web",
                 "infra/internal/web/Dockerfile",

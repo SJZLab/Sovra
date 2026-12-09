@@ -230,6 +230,20 @@ from the web UI's own origin, so the shipped header applies, uploads a file stra
 store and finalizes it with no CSP violation; a PUT from the same page to an origin outside
 `connect-src` is blocked (a `securitypolicyviolation` event and the console's refusal).
 
+## Evidence that the boundary holds in this deployment (FTF-H027-P3c-2)
+
+Build the Factory image with `--build-arg SOVRA_BUILD_COMMIT="$(git rev-parse HEAD)"` (the image
+records its commit; a build-time claim, not a signature). Then collect inside the API pod, with the
+cluster's own resolver, and build the report in the same pod:
+
+```sh
+kubectl exec deploy/factory-api -- python -m app.services.private_boundary_evidence --out /tmp/evidence
+```
+
+See `infra/internal/README.md`, "Evidence that the boundary holds in this deployment", for what the
+28 checks are and how the report reads them. A resolver that answers for an undeclared public name
+fails `dns_forwarding_closed`; the chart does not close it for you.
+
 ## The dataset upload store (FTF-R008-P2c-U)
 
 Browsers PUT dataset parts straight to object storage with presigned URLs; the API never proxies
