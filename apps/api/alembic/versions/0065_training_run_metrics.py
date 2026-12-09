@@ -7,14 +7,16 @@ step, device):
 
 - kind 1 `train`: one optimizer step as the trainer logged it -- step, epoch, loss, learning rate,
   gradient norm and the supervised tokens trained on so far (FTF-0708-P1's strict series);
-- kind 2 `eval`: one evaluation -- step and validation loss;
+- kind 2 `eval`: one evaluation -- step and validation loss (step 0: the trainer's baseline
+  evaluation before the first optimizer step);
 - kind 3 `preflight_memory`: the preflight step's peak memory for one device (FTF-0710-P1) --
   `device_index` is the qualified GPU's index, or -1 for the CPU child's peak resident set.
 
 Content-free by construction: every metric column is a numeric type (no text column can carry a
 prompt, an example or a message), and a CHECK per kind requires exactly that kind's columns,
-bounded and finite (PostgreSQL orders NaN above every number and infinity above every bound, so
-both fail the upper bounds). Identity columns are ids, the holder reference and integers.
+present (IS NOT NULL: a CHECK passes when its comparison with NULL is unknown), bounded and finite
+(PostgreSQL orders NaN above every number and infinity above every bound, so both fail the upper
+bounds). Identity columns are ids, the holder reference and integers.
 
 The current worker generation: the BEFORE INSERT guard accepts a row only for a lease of the row's
 organization that is ACTIVE and not claimed for reaping, at the row's holder and fencing epoch,
@@ -69,26 +71,29 @@ def _raise(code: str) -> str:
 
 
 def _bounded(column: str, high: int | float) -> str:
-    return f"{column} >= 0 AND {column} < {high}"
+    # IS NOT NULL first: a comparison with NULL is unknown, and a CHECK passes on unknown.
+    return f"{column} IS NOT NULL AND {column} >= 0 AND {column} < {high}"
 
 
 _TRAIN = (
     f"kind = {KIND_TRAIN} AND step BETWEEN 1 AND {MAX_STEP} AND device_index = 0 "
     f"AND {_bounded('epoch', MAX_VALUE)} AND {_bounded('loss', MAX_VALUE)} "
-    "AND learning_rate >= 0 AND learning_rate <= 1 "
+    "AND learning_rate IS NOT NULL AND learning_rate >= 0 AND learning_rate <= 1 "
     f"AND {_bounded('grad_norm', MAX_VALUE)} "
+    "AND trainable_tokens IS NOT NULL "
     f"AND trainable_tokens >= 0 AND trainable_tokens < {MAX_TOKENS} "
     "AND eval_loss IS NULL AND peak_memory_bytes IS NULL"
 )
 _EVAL = (
-    f"kind = {KIND_EVAL} AND step BETWEEN 1 AND {MAX_STEP} AND device_index = 0 "
+    f"kind = {KIND_EVAL} AND step BETWEEN 0 AND {MAX_STEP} AND device_index = 0 "
     f"AND {_bounded('eval_loss', MAX_VALUE)} "
     "AND epoch IS NULL AND loss IS NULL AND learning_rate IS NULL AND grad_norm IS NULL "
     "AND trainable_tokens IS NULL AND peak_memory_bytes IS NULL"
 )
 _MEMORY = (
     f"kind = {KIND_PREFLIGHT_MEMORY} AND step = 0 AND device_index BETWEEN -1 AND 63 "
-    f"AND peak_memory_bytes > 0 AND peak_memory_bytes < {MAX_MEMORY_BYTES} "
+    f"AND peak_memory_bytes IS NOT NULL AND peak_memory_bytes > 0 "
+    f"AND peak_memory_bytes < {MAX_MEMORY_BYTES} "
     "AND epoch IS NULL AND loss IS NULL AND learning_rate IS NULL AND grad_norm IS NULL "
     "AND trainable_tokens IS NULL AND eval_loss IS NULL"
 )

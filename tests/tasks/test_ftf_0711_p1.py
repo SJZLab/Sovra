@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # ci-extra: axolotl
 # ruff: noqa: E501
+# mypy: disable-error-code="arg-type,assignment"
 """FTF-0711-P1: a training run's numeric metrics, bound to the worker generation that measured
 them (`apps/api/app/training/run_metrics_store.py`, migration 0065 `training_run_metrics`, the
 write in `workers/training/training_job.py`). No database: the real PostgreSQL half -- the guard,
@@ -248,7 +249,7 @@ def part_a_validation() -> None:
     for label, point in {
         "a NaN eval loss": rm.EvalMetric(step=1, eval_loss=math.nan),
         "a string eval loss": rm.EvalMetric(step=1, eval_loss="0.5"),
-        "eval step 0": rm.EvalMetric(step=0, eval_loss=0.5),
+        "eval step -1": rm.EvalMetric(step=-1, eval_loss=0.5),
     }.items():
         refused("A8", label, "invalid_request", Session(), evals=[point])
     for label, point in {
@@ -279,7 +280,7 @@ def part_a_validation() -> None:
         refused("A10", label, "invalid_request", Session(), **over)
     check(
         "A11",
-        "the bounds that hold: a loss just below the bound, learning rate exactly 1 and 0, "
+        "the bounds that hold: a loss just below the bound, learning rate exactly 1, a baseline eval at step 0, "
         "zero gradient norm, zero tokens, the largest step and generation",
         record(
             Session(),
@@ -293,7 +294,7 @@ def part_a_validation() -> None:
                     trainable_tokens=0,
                 )
             ],
-            evals=[rm.EvalMetric(step=2, eval_loss=0.0)],
+            evals=[rm.EvalMetric(step=0, eval_loss=0.0)],
             memory=[rm.MemoryMetric(device_index=63, peak_memory_bytes=rm.MAX_MEMORY_BYTES - 1)],
             publication_generation=rm.MAX_GENERATION,
         )
@@ -457,9 +458,14 @@ def part_c_migration() -> None:
         "the per-kind CHECK binds each kind to its own columns, bounded (NaN and infinity fail the upper bounds)",
         "ck_training_run_metrics_values" in up
         and "kind = 1 AND step BETWEEN 1 AND 10000000 AND device_index = 0" in up
-        and "loss >= 0 AND loss < 1000000" in up
-        and "learning_rate >= 0 AND learning_rate <= 1" in up
-        and "kind = 2 AND step BETWEEN 1 AND 10000000" in up
+        and "loss IS NOT NULL AND loss >= 0 AND loss < 1000000" in up
+        and "grad_norm IS NOT NULL AND grad_norm >= 0" in up
+        and "epoch IS NOT NULL AND epoch >= 0" in up
+        and "learning_rate IS NOT NULL AND learning_rate >= 0 AND learning_rate <= 1" in up
+        and "trainable_tokens IS NOT NULL AND trainable_tokens >= 0" in up
+        and "eval_loss IS NOT NULL AND eval_loss >= 0" in up
+        and "peak_memory_bytes IS NOT NULL AND peak_memory_bytes > 0" in up
+        and "kind = 2 AND step BETWEEN 0 AND 10000000" in up
         and "kind = 3 AND step = 0 AND device_index BETWEEN -1 AND 63" in up
         and "eval_loss IS NULL AND peak_memory_bytes IS NULL" in up,
     )

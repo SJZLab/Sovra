@@ -182,7 +182,8 @@ def _train_ok(point: object) -> bool:
 def _eval_ok(point: object) -> bool:
     return (
         type(point) is EvalMetric
-        and _int(point.step, 1, MAX_STEP)
+        # step 0 is the trainer's baseline evaluation, before the first optimizer step
+        and _int(point.step, 0, MAX_STEP)
         and _number(point.eval_loss, 0.0, MAX_VALUE)
     )
 
