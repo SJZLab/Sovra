@@ -150,7 +150,11 @@ def run_journey(params: dict[str, Any]) -> dict[str, Any]:
     target = url.path + "?" + url.query
     key_path = url.path
     # (2) CORS: the store answers the web origin's preflight and no other origin's.
-    preflight = {"Access-Control-Request-Method": "PUT"}
+    # As the web client sends it: it PUTs a Blob, so the browser also asks for content-type.
+    preflight = {
+        "Access-Control-Request-Method": "PUT",
+        "Access-Control-Request-Headers": "content-type",
+    }
     s, h, _ = _call(store, "OPTIONS", target, {"Origin": origin, **preflight})
     step(
         "preflight from the web origin: answered for exactly that origin",

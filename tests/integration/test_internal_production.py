@@ -96,6 +96,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -3207,7 +3208,7 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
 
 
 def run_static() -> int:
-    selftest_missed = sampler_wait_selftest()
+    selftest_missed = sampler_wait_selftest() + csp_selftest()
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
         return 0 if "--allow-missing-helm" in sys.argv and not selftest_missed else 1
@@ -3436,17 +3437,69 @@ def create_cluster() -> None:
     )
 
 
+def _origin_of(url: str) -> str:
+    """The origin a browser serialises for `url`: scheme, host, and the port unless default."""
+    parts = urlsplit(url)
+    default = {"https": 443, "http": 80}[parts.scheme]
+    port = parts.port or default
+    return f"{parts.scheme}://{parts.hostname}" + ("" if port == default else f":{port}")
+
+
+def chart_upload_origin(values: dict[str, Any]) -> str:
+    """FTF-R008-P2c-U: the upload store's origin, the one the API signs part URLs for."""
+    up = values["provided"]["objectStore"]["upload"]
+    return _origin_of(f"https://{up['host']}:{int(up['port'])}")
+
+
+def web_build_args(values: dict[str, Any]) -> list[str]:
+    """The web image's build arguments (both build-time, csp.mjs): the API base and the upload
+    origin, so the deployed UI's connect-src admits the upload store (README: the web image is
+    built with NEXT_PUBLIC_UPLOAD_ORIGIN=https://<host>:<port>)."""
+    return [
+        "--build-arg",
+        f"NEXT_PUBLIC_API_BASE_URL={values['settings']['publicApiUrl']}",
+        "--build-arg",
+        f"NEXT_PUBLIC_UPLOAD_ORIGIN={chart_upload_origin(values)}",
+    ]
+
+
+def chart_connect_src(values: dict[str, Any]) -> str:
+    """The web UI's expected connect-src: itself, the API origin and the upload origin, exactly."""
+    api = _origin_of(values["settings"]["publicApiUrl"])
+    return f"connect-src 'self' {api} {chart_upload_origin(values)}"
+
+
+def connect_src_of(csp: str) -> str:
+    return next((d for d in csp.split("; ") if d.startswith("connect-src ")), "")
+
+
+def csp_selftest() -> int:
+    """Static (FTF-R008-P2c-U, L19's CSP check): the web image is built with the upload origin
+    (dropping that build argument is RED here, without a rebuild), and the live comparison is RED
+    for the policy a web image built without it sends."""
+    values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
+    missed = 0
+    origin = chart_upload_origin(values)
+    built = f"NEXT_PUBLIC_UPLOAD_ORIGIN={origin}" in web_build_args(values)
+    print(f"{'ok  ' if built else 'FAIL'} L19 CSP: the web image is built with the upload origin")
+    missed += 0 if built else 1
+    expected = chart_connect_src(values)
+    without = expected.removesuffix(f" {origin}")
+    red = without != expected and connect_src_of(f"default-src 'self'; {without}") != expected
+    print(
+        f"{'ok  ' if red else 'FAIL'} fault 'the web image built without its upload origin' -> RED (L19)"
+    )
+    missed += 0 if red else 1
+    return missed
+
+
 def build_and_load(tag: str) -> None:
     ca = os.environ.get("SOVRA_BUILD_CA")
     secret = ["--secret", f"id=build_ca,src={ca}"] if ca else []
     values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
     for key, dockerfile, extra in (
         ("factory", "infra/internal/factory/Dockerfile", []),
-        (
-            "web",
-            "infra/internal/web/Dockerfile",
-            ["--build-arg", f"NEXT_PUBLIC_API_BASE_URL={values['settings']['publicApiUrl']}"],
-        ),
+        ("web", "infra/internal/web/Dockerfile", web_build_args(values)),
         ("mlflow", "infra/internal/mlflow/Dockerfile", []),
         ("openbao", "infra/internal/openbao/Dockerfile", []),
     ):
@@ -4185,6 +4238,11 @@ def get(url, ctx=None):
         return 'refused:' + type(e).__name__ + ':' + str(getattr(e, 'reason', e))[:120]
 print('web_plain=' + get('http://factory-web:3443/'))
 print('web_tls=' + get('https://factory-web:3443/', ssl.create_default_context(cafile='/tmp/ca.crt')))
+try:
+    with urllib.request.urlopen('https://factory-web:3443/', timeout=5, context=ssl.create_default_context(cafile='/tmp/ca.crt')) as r:
+        print('web_csp=' + (r.headers.get('Content-Security-Policy') or ''))
+except Exception as e:
+    print('web_csp=error ' + type(e).__name__)
 """,
     )
     web_lines = dict(ln.split("=", 1) for ln in web.splitlines() if "=" in ln)
@@ -4194,6 +4252,15 @@ print('web_tls=' + get('https://factory-web:3443/', ssl.create_default_context(c
         web_lines.get("web_plain", "").startswith("refused")
         and web_lines.get("web_tls", "").startswith("answered:"),
         web,
+    )
+    # L19 (FTF-R008-P2c-U): the deployed web UI lets the browser connect to exactly itself, the API
+    # and the upload store's origin, the one the API signs part URLs for (the chart's P15).
+    chart_values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
+    live_check(
+        "L19",
+        "the web UI's connect-src is exactly itself, the API and the upload store's origin",
+        connect_src_of(web_lines.get("web_csp", "")) == chart_connect_src(chart_values),
+        web_lines.get("web_csp", ""),
     )
 
     # L03 PostgreSQL contract

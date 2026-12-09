@@ -1090,6 +1090,23 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
         and "cp /tmp/ca.pem /tls/upload-ca/ca.pem" in t["script:seaweedfs/tls.sh"],
         "the upload store's certificate or its clients' CA copy is not issued",
     )
+    # The clients' CA volume (mounted into the API and the CORS job) holds the CA certificate and
+    # nothing else: tls.sh's only statements that name it are the guard, the copy and the mode.
+    upload_ca_lines = [
+        ln.strip()
+        for ln in t["script:seaweedfs/tls.sh"].splitlines()
+        if "upload-ca" in ln and not ln.lstrip().startswith("#")
+    ]
+    check(
+        "S19",
+        upload_ca_lines
+        == [
+            "[ -s /tls/upload-ca/ca.pem ]; then",
+            "cp /tmp/ca.pem /tls/upload-ca/ca.pem",
+            "chmod 644 /tls/upload-ca/ca.pem",
+        ],
+        f"tls.sh writes more than the CA certificate into the clients' CA volume: {upload_ca_lines}",
+    )
     check(
         "S19",
         "infra/internal/factory/upload_bucket.py" in t.get("dockerfile:factory", "")
@@ -1989,6 +2006,15 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     (
         "the upload store serves plain HTTP",
         _sub("seaweedfs", '\t\t-s3.cert.file="$cert" -s3.key.file="$pkey" \\\n', ""),
+        "S19",
+    ),
+    (
+        "the CA's private key copied into the clients' CA volume",
+        _sub(
+            "script:seaweedfs/tls.sh",
+            "cp /tmp/ca.pem /tls/upload-ca/ca.pem\n",
+            "cp /tmp/ca.pem /tls/upload-ca/ca.pem\ncp /tmp/ca.key /tls/upload-ca/ca.key\n",
+        ),
         "S19",
     ),
     (
@@ -3819,6 +3845,29 @@ def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None
         connect == f"connect-src 'self' {SETTINGS['SOVRA_PUBLIC_API_URL']} {UPLOAD_ORIGIN}",
         csp,
     )
+    # P15 the clients' CA volume (mounted into the API and the CORS job) holds only the CA
+    # certificate: no key reaches them.
+    listing = sh(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{PROJECT}_seaweedfs_upload_ca:/ca:ro",
+            PY,
+            "ls",
+            "-A",
+            "/ca",
+        ],
+        env=env,
+        timeout=120,
+    )
+    live_check(
+        "P15",
+        "the upload CA volume holds exactly ca.pem (no key)",
+        listing.returncode == 0 and listing.stdout.split() == ["ca.pem"],
+        listing.stdout + listing.stderr[-300:],
+    )
     # P15 the CORS job ran with the API's identity and exited 0 (the API depends on it).
     job = compose(env, "ps", "-a", "--format", "json", "upload-bucket")
     live_check(
@@ -3980,6 +4029,15 @@ ARGV_STEPS = (
     ("opensearch", _still_running("sh /etc/sovra/start.sh", 40), ()),
     ("argilla-server", _still_running("bash /etc/sovra/start.sh server", 90), ()),
     ("mlflow", _still_running("sh /opt/mlflow/entrypoint.sh", 60), ()),
+    # FTF-R008-P2c-U: the upload store fills both identities' keys into its identity file; on a
+    # data directory of its own, never the running store's volume.
+    (
+        "seaweedfs-upload",
+        _still_running("sh /etc/sovra/start.sh upload", 40),
+        ("-v", "/tmp/sovra-argv-upload-data:/data"),
+    ),
+    # FTF-R008-P2c-U: the API reads its upload identity's keys (api.sh) as it starts.
+    ("factory-api", _still_running("sh /srv/sovra/infra/internal/factory/run.sh", 40), ()),
     (
         "postgres",
         _still_running("docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf", 60),
@@ -4009,7 +4067,8 @@ def argv_sample(env: dict[str, str], service: str, step: str, opts: tuple[str, .
 
 def argv_live_checks(env: dict[str, str]) -> None:
     """P13: during each changed start step (PostgreSQL's role init, the Temporal schema tool,
-    OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding) no process's
+    OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding, the upload
+    store's identity fill and the API's upload keys, FTF-R008-P2c-U) no process's
     command line holds a mounted secret's value; a step that does put one there is caught."""
     control = argv_sample(
         env,
