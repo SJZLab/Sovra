@@ -258,6 +258,23 @@ def plan_suite(fx: Any) -> None:
         "adapter_not_approved",
         twice,
     )
+    refused(
+        "plan: one location spelled two ways under two route names",
+        plan(
+            (
+                both[0],
+                dataclasses.replace(
+                    both[0],
+                    name="tone2",
+                    model_version_id=str(uuid.uuid4()),
+                    source_uri=both[0].source_uri.replace("/", "/./", 1),
+                ),
+            ),
+            two,
+        ),
+        "adapter_not_approved",
+        twice,
+    )
     for uri in ("../adapters/p3-tone", "/etc", "adapters//x", "adapters/./x", ""):
         refused(
             f"plan: an adapter location {uri!r}",
