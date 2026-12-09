@@ -357,15 +357,16 @@ def part_envelope_checks() -> None:
         "a run that scales has no scale finding",
         perf.scale_findings(small, _measured(import_seconds=700.0)) == [],
     )
-    for label, over in (
+    scale_cases: tuple[tuple[str, dict[str, Any]], ...] = (
         ("an API peak that grows with N", {"api_peak_rss_bytes": (110 << 20) + (129 << 20)}),
         ("a worker peak that grows with N", {"worker_peak_rss_bytes": (280 << 20) + (129 << 20)}),
         ("a time worse than 12x for 10x the records", {"import_seconds": 60.0 * 12 + 1}),
-    ):
+    )
+    for label, scaled in scale_cases:
         check(
             "CHECKS",
             f"{label} is a scale finding",
-            perf.scale_findings(small, _measured(**over)) != [],
+            perf.scale_findings(small, _measured(**scaled)) != [],
         )
 
 
