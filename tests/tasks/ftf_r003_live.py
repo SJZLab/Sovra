@@ -40,6 +40,9 @@ LEASE = "44444444-4444-4444-8444-444444444444"
 EXPERIMENT = "66666666-6666-4666-8666-666666666666"
 # `source=NO_JOB_STORE`: the entry point's job-store seam answers None (no database configured).
 NO_JOB_STORE: Any = object()
+# `fetch=PRODUCTION_FETCH`: the entry point's fetch seam is left at None, as in production, so the
+# base artifact goes through prepare_job's own default (the boundary-routed fetch).
+PRODUCTION_FETCH: Any = object()
 HOLDER = "holder-1"
 WORKER = "worker-1"
 DEVICE_UUID = "GPU-leased"
@@ -214,6 +217,7 @@ def prepare_command(
     device_uuid: str | None = DEVICE_UUID,
     source: Any = None,
     fetch: Callable[..., Any] | None = None,
+    environ: dict[str, str] | None = None,
     **over: str,
 ) -> tuple[int, dict[str, Any]]:
     """`training-job prepare` for the case. `fetch=None` is the fixture's object store; pass
@@ -237,8 +241,10 @@ def prepare_command(
     patches = _seams(store, key, profiles, device_uuid)
     reader = Source(case) if source is None else source
     patches["JOB_SOURCE"] = lambda environ, org: None if reader is NO_JOB_STORE else reader
-    patches["ARTIFACT_FETCH"] = case.store.fetch if fetch is None else fetch
-    return _command(argv, patches, storage_environment())
+    patches["ARTIFACT_FETCH"] = (
+        None if fetch is PRODUCTION_FETCH else case.store.fetch if fetch is None else fetch
+    )
+    return _command(argv, patches, storage_environment() if environ is None else environ)
 
 
 def run_command(
@@ -351,6 +357,7 @@ __all__ = [
     "KEY",
     "LEASE",
     "NO_JOB_STORE",
+    "PRODUCTION_FETCH",
     "ORG",
     "PROJECT",
     "WORKER",
