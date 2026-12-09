@@ -1474,12 +1474,13 @@ def view_expected(w: World, run_id: uuid.UUID) -> dict[str, Any]:
                     "input_tokens": None,
                     "output_tokens": None,
                     "inference_cost": None,
-                    # FTF-0615 S3: why the case ended (none recorded by these runs)
-                    "termination_reason": c["termination_reason"],
-                    "tool_loop_detection": c["tool_loop_detection"],
-                    "steps_used": c["steps_used"],
-                    "step_unit": c["step_unit"],
-                    "retries": c["retries"],
+                    # FTF-0615 S3: why the case ended -- these runs record none, so each field is
+                    # None (asserted, never copied from the stored row)
+                    "termination_reason": None,
+                    "tool_loop_detection": None,
+                    "steps_used": None,
+                    "step_unit": None,
+                    "retries": None,
                 }
                 for c in cases
             ),

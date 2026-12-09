@@ -259,14 +259,59 @@ export function splitList(v: string): string[] {
   return v.trim() === "" ? [] : v.split(",").map((s) => s.trim());
 }
 
-function hostLiteral(v: string): boolean {
-  if (HOST.test(v)) return true;
-  if (!v.includes(":")) return false;
-  try {
-    return new URL(`http://[${v}]/`).hostname.length > 2;
-  } catch {
+// FTF-H012-P5-F2: an IP literal host, checked as the API checks it
+// (packages/security/url_policy.py `normalize_host_literal`: brackets removed, then
+// Python's `ipaddress.ip_address`). Every IPv4 form matches HOST already; an IPv6 literal is
+// parsed here by Python's own rules (`ipaddress.IPv6Address._ip_int_from_string`), with no URL
+// parser (and so no URL literal in the built page).
+const HEX = /^[0-9A-Fa-f]{1,4}$/;
+const OCTET = /^(?:0|[1-9][0-9]{0,2})$/;
+
+function ipv4Octets(v: string): boolean {
+  const octets = v.split(".");
+  return octets.length === 4 && octets.every((o) => OCTET.test(o) && Number(o) <= 255);
+}
+
+export function ipv6Literal(raw: string): boolean {
+  const v = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  const percent = v.indexOf("%");
+  const address = percent === -1 ? v : v.slice(0, percent);
+  if (percent !== -1) {
+    const scope = v.slice(percent + 1);
+    if (scope === "" || scope.includes("%")) return false;
+  }
+  const parts = address.split(":");
+  if (parts.length < 3) return false;
+  if (parts[parts.length - 1]!.includes(".")) {
+    if (!ipv4Octets(parts.pop()!)) return false;
+    parts.push("0", "0"); // the IPv4 tail stands for two hextets
+  }
+  if (parts.length > 9) return false;
+  let skip = -1;
+  for (let i = 1; i < parts.length - 1; i++) {
+    if (parts[i] === "") {
+      if (skip !== -1) return false; // more than one "::"
+      skip = i;
+    }
+  }
+  let hi = parts.length;
+  let lo = 0;
+  if (skip !== -1) {
+    hi = skip;
+    lo = parts.length - skip - 1;
+    if (parts[0] === "" && --hi !== 0) return false; // a leading ":" only as "::"
+    if (parts[parts.length - 1] === "" && --lo !== 0) return false; // a trailing ":" likewise
+    if (8 - (hi + lo) < 1) return false;
+  } else if (parts.length !== 8) {
     return false;
   }
+  // The hextets before and after the "::" (all of them without one), each 1-4 hex digits.
+  return [...parts.slice(0, hi), ...parts.slice(parts.length - lo)].every((p) => HEX.test(p));
+}
+
+function hostLiteral(v: string): boolean {
+  if (HOST.test(v)) return true;
+  return v.includes(":") && ipv6Literal(v);
 }
 
 function s3Endpoint(v: string): boolean {
