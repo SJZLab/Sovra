@@ -391,7 +391,7 @@ def build_litellm_connection_router(
             secret_config=secret_manager_config_factory(),
             policy=validation_policy_factory(),
         )
-        return JSONResponse(_serialize_validation(result), status_code=200)
+        return JSONResponse(_serialize_validation(result))
 
     @router.get(_MODELS_PATH)
     # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
@@ -425,7 +425,7 @@ def build_litellm_connection_router(
             secret_config=secret_manager_config_factory(),
             policy=validation_policy_factory(),
         )
-        return JSONResponse(_serialize_discovery(result), status_code=200)
+        return JSONResponse(_serialize_discovery(result))
 
     @router.get(_REGISTRATION_CAPABILITY_PATH)
     # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
@@ -464,7 +464,7 @@ def build_litellm_connection_router(
             secret_config=secret_manager_config_factory(),
             policy=capability_policy_factory(),
         )
-        return JSONResponse(_serialize_capability(result), status_code=200)
+        return JSONResponse(_serialize_capability(result))
 
     @router.patch(_ITEM_PATH)
     async def update(
