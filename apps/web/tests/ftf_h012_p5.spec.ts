@@ -265,14 +265,16 @@ describe("U: the rendered form", () => {
     });
   }
 
-  test("credentials: password inputs, autocomplete off, never rendered back, cleared after a create", async () => {
+  test("credentials: password inputs, never autofilled (autocomplete new-password), never rendered back, cleared after a create", async () => {
     const { posts } = mount();
     await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
     for (const type of INGESTION_TYPES) {
       fireEvent.change(byTestId("dataset-source-type-select"), { target: { value: type } });
       for (const f of fieldsFor(type).secrets) {
         expect(setting(f.key).type, `${type} ${f.key}`).toBe("password");
-        expect(setting(f.key).getAttribute("autocomplete"), `${type} ${f.key}`).toBe("off");
+        expect(setting(f.key).getAttribute("autocomplete"), `${type} ${f.key}`).toBe(
+          "new-password",
+        );
       }
     }
     const v = VECTORS.find((x) => x.valid && x.type === "database")!;

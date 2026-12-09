@@ -192,9 +192,10 @@ export function DatasetSourceSettings({
         </Control>
       );
     }
-    // FTF-H012-P5 (control-plane ruling): every credential field is a password input with
-    // autocomplete off; its value is never rendered back, stored in the URL or browser storage,
-    // or logged, and the form clears it after a successful create.
+    // FTF-H012-P5 (control-plane rulings): every credential field is a password input with
+    // autocomplete="new-password" (Chrome ignores "off" on a password field and would offer the
+    // user's own saved password; ruling A4). Its value is never rendered back, stored in the URL
+    // or browser storage, or logged, and the form clears it after a successful create.
     const inputType =
       f.secret || f.kind === "secret"
         ? "password"
@@ -214,7 +215,7 @@ export function DatasetSourceSettings({
         locale={locale}
         type={inputType}
         dir="ltr"
-        autoComplete={f.secret ? "off" : undefined}
+        autoComplete={f.secret ? "new-password" : undefined}
         spellCheck={false}
         value={value}
         onChange={(e) => setValue(f.key, e.target.value)}
