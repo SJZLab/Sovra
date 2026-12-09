@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -734,6 +735,16 @@ def test_mutation_gate_runs_on_every_pull_request_not_by_title():
     assert gate["run"].endswith(_GATE_COMMAND), gate["run"][-400:]
     assert "|| true" not in gate["run"] and "--dry-run" not in gate["run"]
     assert by_name["Set up pnpm (a selected test calls it)"]["with"] == {"version": "9.0.0"}
+    # Everything above names what matters; this pins the rest. ANY change to the job (a line
+    # inside a step, an action's inputs, the select script) changes the fingerprint, so it cannot
+    # land without this line changing in the same, owner-reviewed governance pull request.
+    fingerprint = hashlib.sha256(
+        json.dumps(job, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    assert fingerprint == "4254ac69854b47e72d66ec006c78cfe23e424dc125ad70cffbc60dff413325c1", (
+        "the mutation-gate job changed; review the change, then update this fingerprint: "
+        + fingerprint
+    )
     assert by_name["Install JS/TS dev dependencies (a selected test calls pnpm)"]["run"] == (
         "pnpm install --frozen-lockfile"
     )
@@ -834,6 +845,9 @@ def test_mutation_select_exempts_only_a_gate_script_with_its_own_unit_test(tmp_p
     assert "only gate scripts changed" in out and "scripts/some_gate.py" in out
     # no unit test file of its own: judged
     code, out, _ = _run_mutation_select(tmp_path / "bare", title, script)
+    assert code == 1 and "scripts/some_gate.py" in out, out
+    # a unit test file the same pull request adds does not count: it must be on the base branch
+    code, out, _ = _run_mutation_select(tmp_path / "added", title, {**script, **unit})
     assert code == 1 and "scripts/some_gate.py" in out, out
     # a relay title is judged as before
     code, out, _ = _run_mutation_select(

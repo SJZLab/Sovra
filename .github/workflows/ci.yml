@@ -904,10 +904,13 @@ jobs:
     # test to judge it fails, whatever the title. One class is exempt and named in the log: a
     # `scripts/<name>.py` that has its own `tests/unit/test_<name>.py`, changed under a non-relay
     # title with no task test (a governance change to a gate script; this gate cannot run
-    # pytest files). The exemption is decided before nothing else: a title or branch that names
-    # an FTF id selects that id's task tests instead, and they then judge every mutant.
+    # pytest files). That unit test file must already be on the base branch: one added by the
+    # same pull request does not count. The task-id lookup runs first and the exemption applies
+    # only when it finds no task test: a title or branch that names an FTF id selects that id's
+    # task tests, and they then judge every mutant.
     # A selected test that calls pnpm gets the web toolchain (2026-12-09: without it such a
-    # proof was red on the unmutated tree and the job failed before any mutant ran).
+    # proof was red on the unmutated tree and the job failed before any mutant ran). No browser
+    # is installed here: a task test that runs the real-Chromium specs is still red at baseline.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     continue-on-error: false
@@ -982,8 +985,10 @@ jobs:
               # Production code is judged whatever the title. The one exemption: a gate script
               # scripts/<name>.py whose proofs are tests/unit/test_<name>.py (pytest files this
               # gate cannot run), under a non-relay title: skipped, and said here, never silently.
+              def on_base(path):
+                  return subprocess.run(["git", "cat-file", "-e", f"{base}:{path}"], capture_output=True).returncode == 0
               exempt = [f for f in prod if f.startswith("scripts/") and "/" not in f[len("scripts/"):]
-                        and pathlib.Path("tests/unit/test_" + pathlib.Path(f).name).is_file()]
+                        and on_base("tests/unit/test_" + pathlib.Path(f).name)]
               judged = [f for f in prod if f not in exempt]
               relay = os.environ.get("PR_TITLE", "").strip().lower().startswith("[relay]")
               if judged or (prod and relay):
@@ -993,7 +998,7 @@ jobs:
                   raise SystemExit(1)
               if prod:
                   print("mutation-gate: SKIPPED -- only gate scripts changed, under a non-relay title, with no task test: "
-                        + ", ".join(prod) + ". Each has its own tests/unit/test_<name>.py; judged there and by review, not by mutants.")
+                        + ", ".join(prod) + ". Each has its own tests/unit/test_<name>.py on the base branch; judged there and by review, not by mutants.")
               else:
                   print("mutation-gate: SKIPPED -- no production Python changed and no task tests; nothing to mutate.")
               with out.open("a") as fh:
