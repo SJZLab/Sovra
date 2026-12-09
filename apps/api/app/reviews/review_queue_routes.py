@@ -517,7 +517,9 @@ def build_review_queue_router(
     # -- items ------------------------------------------------------------------------------
 
     @router.get(_QUEUE + "/items")
-    async def list_items(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def list_items(
         request: Request,
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
@@ -708,7 +710,9 @@ def build_review_queue_router(
     # -- reconcile and reviewer sync (admin) --------------------------------------------------
 
     @router.post(_QUEUE + "/reconcile")
-    async def reconcile(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def reconcile(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         queue_id: uuid.UUID,
@@ -752,7 +756,9 @@ def build_review_queue_router(
         )
 
     @router.post(_BASE + "/reviewers/sync")
-    async def sync_reviewers(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def sync_reviewers(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         ctx: AuthorizedContext = admin_dependency,
