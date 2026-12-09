@@ -229,14 +229,12 @@ def _strings(value: object, depth: int = 0) -> list[str]:
     return []
 
 
-def _url_hosts(text: str) -> list[str | None]:
-    hosts: list[str | None] = []
-    for match in _URL.finditer(text):
-        try:
-            hosts.append(urlsplit(match.group(0)).hostname)
-        except ValueError:
-            hosts.append(None)
-    return hosts
+def _url_allowed(url: str, allowed: frozenset[str]) -> bool:
+    """True only for a parseable URL whose host is exactly on the allowlist."""
+    try:
+        return urlsplit(url).hostname in allowed
+    except ValueError:
+        return False
 
 
 def _tool_calls(message: Mapping[str, object]) -> list[Mapping[str, object]]:
@@ -267,8 +265,8 @@ def _scan_tool_arguments(messages: list[Mapping[str, object]], policy: Poisoning
                 normal = _norm(text)
                 if _SHELL.search(normal) or _TRAVERSAL.search(normal) or _SQL.search(normal):
                     rules.add("malicious_tool_arguments")
-                for host in _url_hosts(text):
-                    if host is None or host not in policy.allowed_url_hosts:
+                for match in _URL.finditer(text):
+                    if not _url_allowed(match.group(0), policy.allowed_url_hosts):
                         rules.add("malicious_tool_arguments")
     return rules
 
