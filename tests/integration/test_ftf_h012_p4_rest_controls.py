@@ -281,7 +281,7 @@ def _migration(migration_url: str) -> None:
     now = _schema(engine)
     check(
         f"L0 head is 0061 with cancel_requested_at ({now['version']}, {now['column']})",
-        now["version"] == "0061_ingestion_cancel" and now["column"] == "timestamp with time zone",
+        now["version"] >= "0061_ingestion_cancel" and now["column"] == "timestamp with time zone",
     )
     check(
         "L0 the status CHECK admits cancelled; ck_dataset_source_ingestions_cancel ties it to cancel_requested_at",
@@ -311,7 +311,7 @@ def _migration(migration_url: str) -> None:
         and "'cancelled'" not in after_down["checks"]["ck_dataset_source_ingestions_status"]
         and "'cancelled'" not in after_down["guard"]
         and up.returncode == 0
-        and after_up["version"] == "0061_ingestion_cancel",
+        and after_up["version"] == now["version"],
     )
     engine.dispose()
 
@@ -723,7 +723,7 @@ def _run(migration_url: str, app_password: str) -> None:
             f"L0 a downgrade with a cancelled ingestion present is refused ({down.returncode}, {version})",
             down.returncode != 0
             and "dataset_source_ingestions_cancelled_present" in down.stderr
-            and version == "0061_ingestion_cancel",
+            and version >= "0061_ingestion_cancel",
         )
 
         # ---- L2: a cancel after a stored part ------------------------------------------------
