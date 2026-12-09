@@ -10069,15 +10069,29 @@ FTF-0712:
   proving_symbol: ''
   proving_test: ''
 FTF-0713:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Checkpoint hash manifest
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-09, AF-18; scenarios=Q10, Q13; deps=FTF-0701, FTF-0712
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 5faefb516b2305876a66ddeb4506a11a62ebce08
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-09, AF-18; scenarios=Q10, Q13; deps=FTF-0701, FTF-0712.
+    Every published checkpoint carries a hash manifest with the model (base manifest, component
+    lock, dependency tuple), data (train and validation roles only, role and file hashes, counts),
+    config (training and engine config hashes) and state (every published file and the dataloader
+    position) identities, and its own sha256; resume_eligibility decides full resume per checkpoint,
+    and an adapter-only artifact or a checkpoint missing optimizer, RNG, scheduler or dataloader
+    state can never claim exact resume. P1 built and proved it at the supervisor on real CPU runs;
+    P2 (PR #1375) carries the manifest hash and the base manifest hash on the printed receipt and
+    proves resume through `training-job run` on PostgreSQL 16 as the application role and SeaweedFS
+    (37 of 37 at 5faefb51: a kill at checkpoint 4 resumes to generation 2 with later losses within
+    1e-6; four refusals leave no trainer row and the job tree byte-identical). Certified whole task
+    2026-12-09 by session_01TEaAUyQHo9Tw6XNHxkAU36 on 5faefb51 clause by clause (every own fault red
+    in at least one proof). No real-GPU clause of its own: the owed FTF-0709 QLoRA resume row cannot
+    start unless the checkpoint's manifest entry is eligible.
+  proof_state: L2-CERTIFIED
+  proving_symbol: resume_eligibility
+  proving_test: tests/tasks/test_ftf_0713_p1.py, tests/tasks/test_ftf_0713_p2.py, tests/integration/test_ftf_0713_p2_run.py
 FTF-0714:
   certification_state: NONE
   criticality: MUST

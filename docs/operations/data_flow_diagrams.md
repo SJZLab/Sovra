@@ -260,6 +260,17 @@ are the call sites that do not go through the boundary. They fall into two group
   The serving controller's engine probe uses no proxy, but follows redirects, and its host is
   `SOVRA_SERVING_BIND_HOST`, so it stays a blocker with follow-up FTF-1804-F1.
 
+**Boundary measurements (FTF-H027-P3c-2).** One command deliberately asks about an outside name:
+`python -m app.services.private_boundary_evidence`, run by an operator inside the deployment, never
+by the API process. It sends one resolver query for the fixed public name `example.com` (no
+content) to learn whether the deployment's resolver forwards queries outside; an answer is recorded
+as a failed check, `dns_forwarding_closed`. That query, and only that one (`_lookup` in that
+module), is not counted as a strict-privacy blocker; the same call anywhere else is. Its other
+sites are listed under `boundary_measurements` in section 6. The evidence rests on two proofs, and
+neither alone is the claim: the certified FTF-H027-P4c-B sweep shows that every raw outbound
+transport in product code goes through the boundary's functions or is a named exclusion, and the
+collector shows that those functions enforce this deployment's manifest.
+
 The local-stack readiness check is no longer a blocker: FTF-H027-P3b connects through the boundary
 on the endpoint's surface (`connect_in_boundary`; `data` for Postgres and the object store,
 `history` for Temporal, `gateway` for the environment preflight's LiteLLM probe) whenever
@@ -483,6 +494,16 @@ flows:
   F34: {category: control, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Health check of a Temporal component binding over HTTP, through the boundary on history"}
   F37: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: content, summary: "Client inference requests the serving controller's bounded front relays to the engine on loopback (FTF-1003-P3)"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
+# FTF-H027-P3c-2: boundary measurements. The evidence collector is an operator-run command, never
+# part of the API process. It dials every surface on purpose, so its sites are listed here (what
+# each sends, when, by whom) instead of as call_sites rows. Checked against the code exactly (M17).
+boundary_measurements:
+  module: app.services.private_boundary_evidence
+  sites:
+    - {symbol: _control, transports: [create_connection], sends: "nothing: one TCP connection to the collector's own loopback listener, closed at once", when: "once after each refused dial, to show the listener was reachable", by: "the operator running the collector command"}
+    - {symbol: _dial, transports: [connect_in_boundary], sends: "nothing: a TCP connection to a declared TCP endpoint (or a refused one to the collector's listener), closed at once", when: "once per declared TCP endpoint and once per refused check on history", by: "the operator running the collector command"}
+    - {symbol: _entry, transports: [guarded_fetch_in_boundary, guarded_stream_fetch_in_boundary, send_boundary_telemetry, urlopen_in_boundary], sends: "one bodiless GET to `/` of each declared HTTP endpoint, and one content-free `log` event to a declared telemetry collector; a dial to the collector's listener is refused before any socket opens", when: "once per declared HTTP endpoint and once per refused check", by: "the operator running the collector command"}
+    - {symbol: _lookup, transports: [getaddrinfo], sends: "one resolver query for the fixed public name example.com (a module constant), with no content", when: "once per run, to see whether the deployment's resolver forwards queries outside", by: "the operator running the collector command"}
 # BEGIN GENERATED ftf-1804 -- rows are written by `python3 tests/documentation/test_ftf_1804.py --write` (re-run it to resolve a merge conflict here); edit only the hand fields: category, flows, local, flow, surface, follow_up, note
 route_groups:
   - {builder: build_agent_manifest_router, module: app.target_connectors.agent_manifest_routes, category: source, flows: [F01, F03]}
@@ -529,6 +550,7 @@ entry_points:
   - {module: app.config.docker_local_stack, commands: [], flows: [F24, F35]}
   - {module: app.datasets.upload_sweeper, commands: [], flows: [F23, F26]}
   - {module: app.services.environment_preflight, commands: [], flows: [F24, F35, F36]}
+  - {module: app.services.private_boundary_evidence, commands: [], local: "a boundary measurement command, not a product flow: its dials are listed under boundary_measurements, with what each sends"}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
   - {module: workers.deploy.__main__, commands: [pod, serving, start], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}

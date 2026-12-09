@@ -43,6 +43,14 @@ code and nothing launched:
      audit event) -- never COMPLETED without a version. Packaging the same publication again is
      the same version, nothing new written.
 
+  7. FTF-0711-P1: a COMPLETED run's numeric metrics -- the trainer's per-step series and
+     evaluations as FTF-0708-P1's strict parser accepted them, and the preflight step's peak
+     memory per device -- are written as `sovra_app` (`training_run_metrics`, migration 0065)
+     under the lease the run held, at its holder and fencing epoch, for the run's publication
+     generation; the database refuses a stale epoch, a lease no longer active or reaped, another
+     job and an older generation. The outcome is printed as `metrics` (RECORDED / REFUSED /
+     FAILED, typed and content-free) and never changes the run's status or receipt.
+
 Every refusal is BLOCKED with nothing launched. A refusal before step 5 sends no beat: the lease is
 left exactly as it was. After step 5 the command sends no further beat once it returns (a complete
 publication, a finished or failed run), so the lease stops beating and expires by FTF-0802's rules,
@@ -60,7 +68,7 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -129,6 +137,10 @@ class JobOutcome:
     reason: str | None = None
     receipt: Mapping[str, Any] | None = None
     version: Mapping[str, Any] | None = None
+    # FTF-0711-P1: what became of the run's numeric metrics (a COMPLETED run only): RECORDED with
+    # the number of points and the generation, or REFUSED / FAILED with a code. It never changes
+    # `status`, `code` or `receipt`.
+    metrics: Mapping[str, Any] | None = None
 
     @property
     def ok(self) -> bool:
@@ -187,6 +199,20 @@ class LeaseFactsPort(Protocol):
     ) -> Callable[[Any], None]: ...
 
     def beat(self, token: str) -> Any: ...
+
+    def record_run_metrics(
+        self,
+        lease_id: uuid.UUID,
+        *,
+        project_id: uuid.UUID,
+        job_id: uuid.UUID,
+        holder_ref: str,
+        fencing_epoch: int,
+        publication_generation: int,
+        train: Sequence[tuple[int, float, float, float, float, int]],
+        evals: Sequence[tuple[int, float]],
+        memory: Sequence[tuple[int, int]],
+    ) -> int: ...
 
 
 class HardwareProfiles(Protocol):
@@ -443,13 +469,22 @@ def run_compiled_job(
     except (AxolotlRunError, AxolotlConfigError) as failed:
         status = "BLOCKED" if failed.state == "blocked" else "FAILED"
         return JobOutcome(status=status, code=failed.code, reason=failed.reason)
-    return _packaged(
-        JobOutcome(status="COMPLETED", receipt=_receipt(receipt)), beater, packager, job, request
+    # FTF-0711-P1 then FTF-0715-P3: the metrics write first (it never changes the status), then
+    # the adapter package; a refused package is FAILED and still reports the metrics written.
+    completed = JobOutcome(
+        status="COMPLETED",
+        receipt=_receipt(receipt),
+        metrics=_record_metrics(request, store, facts, receipt),
     )
+    return _packaged(completed, beater, packager, job, request)
 
 
-def _validation_failed(refused: PackagingRefused) -> JobOutcome:
-    return JobOutcome(status="FAILED", code=ARTIFACT_VALIDATION_FAILED, reason=refused.code)
+def _validation_failed(
+    refused: PackagingRefused, metrics: Mapping[str, Any] | None = None
+) -> JobOutcome:
+    return JobOutcome(
+        status="FAILED", code=ARTIFACT_VALIDATION_FAILED, reason=refused.code, metrics=metrics
+    )
 
 
 def _packaged(
@@ -468,13 +503,79 @@ def _packaged(
         accepted = False
     if not accepted:
         return JobOutcome(
-            status="FAILED", code="lease_lost", reason="lease_unconfirmed_before_packaging"
+            status="FAILED",
+            code="lease_lost",
+            reason="lease_unconfirmed_before_packaging",
+            metrics=published.metrics,
         )
     try:
         version = packager.package(job, request)
     except PackagingRefused as refused:
-        return _validation_failed(refused)
+        return _validation_failed(refused, published.metrics)
     return dataclasses.replace(published, version=dict(version))
+
+
+# Device index of the CPU child's peak resident set (`run_metrics_store.CPU_DEVICE_INDEX`).
+CPU_DEVICE_INDEX: Final = -1
+
+
+def _metric_points(
+    receipt: EngineRunReceipt,
+) -> tuple[
+    list[tuple[int, float, float, float, float, int]],
+    list[tuple[int, float]],
+    list[tuple[int, int]],
+]:
+    """The receipt's numbers only, as the trainer logged them and FTF-0708-P1's strict parser
+    accepted them (`training_metrics`): every value is an int or a float, never text."""
+    train = [
+        (p.step, p.epoch, p.loss, p.learning_rate, p.grad_norm, p.trainable_tokens)
+        for p in receipt.metrics
+    ]
+    evals = [(p.step, p.eval_loss) for p in receipt.eval_metrics]
+    peaks = receipt.preflight_memory.peak_bytes
+    device = receipt.preflight_memory.device
+    if device == "cuda":
+        # per qualified GPU, in the order of the receipt's GPU indices
+        memory = [(index, peak) for index, peak in zip(receipt.gpu_indices, peaks, strict=True)]
+    elif device == "cpu":
+        memory = [(CPU_DEVICE_INDEX, peak) for peak in peaks]
+    else:
+        # exactly "cuda" or "cpu": any other spelling is never guessed into a device index
+        raise ValueError("preflight_memory_device_unknown")
+    return train, evals, memory
+
+
+def _record_metrics(
+    request: JobRequest, store: LeaseFactsPort, facts: Any, receipt: EngineRunReceipt
+) -> dict[str, Any]:
+    """FTF-0711-P1: the completed run's numeric metrics, written under the lease it held, at the
+    lease's holder and fencing epoch, for its publication generation. A refusal (a stale epoch, a
+    lease no longer active, a later generation already recorded, a malformed value) or a store
+    fault is reported here, typed and content-free; the run's status and receipt stay as they
+    are."""
+    try:
+        train, evals, memory = _metric_points(receipt)
+        points = store.record_run_metrics(
+            uuid.UUID(request.lease_id),
+            project_id=uuid.UUID(request.project_id),
+            job_id=uuid.UUID(request.job_id),
+            holder_ref=facts.holder_ref,
+            fencing_epoch=facts.fencing_epoch,
+            publication_generation=receipt.publication_generation,
+            train=train,
+            evals=evals,
+            memory=memory,
+        )
+    except wh.HeartbeatRefused as refused:
+        return {"status": "REFUSED", "code": f"metrics_{refused.code}"}
+    except Exception:  # noqa: BLE001 -- a store fault is reported, never a changed run status
+        return {"status": "FAILED", "code": "metrics_store_unavailable"}
+    return {
+        "status": "RECORDED",
+        "points": points,
+        "publication_generation": receipt.publication_generation,
+    }
 
 
 # -- the stored FTF-0705 hardware profile (app role, row-level security) -----------------------
