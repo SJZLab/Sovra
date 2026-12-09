@@ -48,8 +48,9 @@ code=...)`, never a run and never a partial record:
      - a call after the case's deadline (a hung worker) -> refused (`case_deadline`);
      - a call no live case's worker made (a thread the adapter started, a case already judged)
        -> refused (`unattributed`) and the run is refused (`unattributed_tool_call`). A model
-       request made on a thread that runs no case while a case is live is refused the same way
-       before it is screened or sent (FTF-0615 S4; the run is `unattributed_model_turn`).
+       request made on a thread that runs no case -- while a case is live, or from the first
+       case on by any thread but the one driving the bridge -- is refused the same way before
+       it is screened or sent (FTF-0615 S4; the run is `unattributed_model_turn`).
      The effective (let-through, non-failing) calls must then be exactly the reported ones ->
      otherwise `unreported_tool_call` / `reported_call_not_observed` (`cancelled`). An adapter
      without an observable backend has `observed_tool_calls: null` in its trace (disclosed);
@@ -594,8 +595,12 @@ class LimitedRuntimeAdapter:
         self._case_lock = threading.Lock()
         self._case_by_thread: dict[int, _CaseTrace] = {}
         self.model_failures_outside_cases: list[str] = []
-        # FTF-0615 S4: model requests refused because no case's worker made them while a case ran
+        # FTF-0615 S4: model requests refused because no case's worker made them once the run's
+        # cases had begun; the thread that drives the bridge (it built this wrapper) is the one
+        # thread that may still ask with no case live (describe, attest)
         self.unattributed_model_turns = 0
+        self._driving_thread = threading.get_ident()
+        self._cases_started = False
         # FTF-0615 S3: tool loop detection for the run's backend, set when the run observes it
         self._backend_observation = TOOL_DETECTION_CALLS_UNOBSERVED
 
@@ -743,14 +748,19 @@ class LimitedRuntimeAdapter:
         """FTF-0615 S4: the hook's question before every model request, on the thread that makes
         it. A step is one iteration of the runtime loop, so a case is charged one step per model
         turn; False once its `max_steps` turns are spent (the turn is never begun). A request on
-        a thread that runs no case is no case's turn: while a case of the run is live it is
-        refused (`unattributed_model_turn`) and the run is refused with that code, as for a real
-        tool call no case made -- a case must not spend turns on a thread nothing charges; with
-        no case live it is let through, charged to none."""
+        a thread that runs no case is no case's turn: while a case of the run is live, or once
+        the first case has started (until the run returns) on any thread but the one that
+        drives the bridge, it is refused (`unattributed_model_turn`) and the run is refused
+        with that code, as for a real tool call no case made -- a case must not spend turns on
+        a thread nothing charges, in a gap between cases or after the last one either. The
+        driving thread's own requests with no case live (describe, attest) are let through,
+        charged to none."""
         with self._case_lock:
-            trace = self._case_by_thread.get(threading.get_ident())
+            ident = threading.get_ident()
+            trace = self._case_by_thread.get(ident)
             if trace is None:
-                if self._case_by_thread:
+                stray = self._cases_started and ident != self._driving_thread
+                if self._case_by_thread or stray:
                     self.unattributed_model_turns += 1
                     return CODE_UNATTRIBUTED_MODEL_TURN
                 return True
@@ -854,6 +864,7 @@ class LimitedRuntimeAdapter:
                     self._case_by_thread.pop(ident, None)
 
         trace.started = self._clock()
+        self._cases_started = True  # FTF-0615 S4: from here on only cases and the driver ask
         worker = threading.Thread(target=work, name=f"sovra-case-{request.case_id}", daemon=True)
         worker.start()
         worker.join(budget)

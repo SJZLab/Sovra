@@ -20,8 +20,9 @@ in every other case -- never a mix.
   own budget, the call bound on a model-driven case (failing retries bounded by max steps), the
   unit stored for each ending, a backend whose calls the runner cannot see (the turn bound only),
   a request on a thread that runs no case, the step trace.
-  A model request no case's worker makes while a case is live is refused before it is sent and
-  the run is refused (`unattributed_model_turn`); a runaway that also overran the bridge's own
+  A model request no case's worker makes while a case is live -- or, once the cases have begun,
+  on any thread but the one driving the bridge (a gap between cases, after the last one) -- is
+  refused before it is sent and the run is refused (`unattributed_model_turn`); a runaway that also overran the bridge's own
   deadline stays `model_fail` (the runner's verdict wins) and the run records.
 * STORE: `record_evaluation_run` accepts what the runner now writes (more retries than turns; a
   turn count where no call is seen) and still refuses a turn row with no count.
@@ -231,6 +232,76 @@ class AsksOnAHelperThread(support.ModelTurnAdapter):
         helper.start()
         helper.join()
         return support.IsolatedToolBackendAdapter.invoke(self, request)
+
+
+class AsksInAGap(support.IsolatedToolBackendAdapter):
+    """A helper thread started inside the case `starts_in` makes one model request when no case
+    is live: released on the driving thread by `preflight` of the next case (the gap between
+    two cases) or, with `starts_in` the last case, by the `attest` the bridge makes after it."""
+
+    starts_in = "c-01"
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.hook: Any = None
+        self.codes: list[str | None] = []
+        self.helper: threading.Thread | None = None
+        self.go = threading.Event()
+
+    def bind_bridge_hook(self, hook: Any) -> None:
+        self.hook = hook
+
+    def _release(self) -> None:
+        if self.helper is not None and not self.go.is_set():
+            self.go.set()
+            self.helper.join()
+
+    def invoke(self, request: Any) -> Any:
+        if request.case_id == self.starts_in:
+
+            def ask() -> None:
+                self.go.wait()
+                self.codes.append(
+                    _code(
+                        lambda: self.hook.model_request(
+                            {"messages": [{"role": "user", "content": "gap"}]}
+                        )
+                    )
+                )
+
+            self.helper = threading.Thread(target=ask)
+            self.helper.start()
+        return super().invoke(request)
+
+    def preflight(self, request: Any) -> bool:
+        if self.starts_in != "c-03":
+            self._release()
+        return super().preflight(request)
+
+    def attest(self) -> Any:
+        if self.starts_in == "c-03":
+            self._release()
+        return super().attest()
+
+
+class DriverAsks(support.ModelTurnAdapter):
+    """The thread that drives the bridge makes a model request in every `attest` once the hook
+    is bound (no case is live then), besides each case's own turn."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.driver_codes: list[str | None] = []
+
+    def attest(self) -> Any:
+        if self.hook is not None:
+            self.driver_codes.append(
+                _code(
+                    lambda: self.hook.model_request(
+                        {"messages": [{"role": "user", "content": "attest"}]}
+                    )
+                )
+            )
+        return super().attest()
 
 
 @contextlib.contextmanager
@@ -590,6 +661,35 @@ def part_runner() -> None:
         and h.sink == [],
     )
 
+    # ... and so is one made with no case live once the cases have begun, on any thread but the
+    # driving one: in the gap between two cases, and just after the last case
+    for label, starts_in in (
+        ("in the gap between two cases", "c-01"),
+        ("just after the last case", "c-03"),
+    ):
+        result, h, adapter, sent = t15._assistant_run(
+            True, type("Gap", (AsksInAGap,), {"starts_in": starts_in}), max_steps=2
+        )
+        check(
+            "RUNNER",
+            f"a helper thread asking {label}: nothing is sent, the run is refused unattributed_model_turn, nothing recorded ({len(sent)} sent, {adapter.codes}, {result.status}/{result.code}, {len(h.sink)} recorded)",
+            sent == []
+            and adapter.codes == [jr.CODE_UNATTRIBUTED_MODEL_TURN]
+            and result.status == "blocked"
+            and result.code == jr.CODE_UNATTRIBUTED_MODEL_TURN
+            and h.sink == [],
+        )
+    result, h, adapter, sent = t15._assistant_run(True, DriverAsks, max_steps=2)
+    check(
+        "RUNNER",
+        f"the driving thread's own requests with no case live (attest) still go through, before, between and after the cases, and the run records ({adapter.driver_codes}, {len(sent)} sent, {result.status}/{result.code}, {h.categories()})",
+        len(adapter.driver_codes) >= 4
+        and all(code is None for code in adapter.driver_codes)
+        and len(sent) == len(adapter.driver_codes) + 3
+        and result.status == "recorded"
+        and h.categories() == dict.fromkeys(("c-01", "c-02", "c-03"), "pass"),
+    )
+
     # a runaway that also overran the bridge's own deadline stays the agent's failure
     with _bridge_overrun("c-01"):
         result, h = t15._run(t15._build(t15.Loops))
@@ -637,10 +737,18 @@ def part_runner() -> None:
         jr.build_isolated_tool_backend_adapter(), p2.limits(max_steps=1)
     )
     answers = [limited.charge_model_turn() for _ in range(3)]
+    # ... on any thread, while no case of the run has started yet
+    early: list[Any] = []
+    helper = threading.Thread(target=lambda: early.append(limited.charge_model_turn()))
+    helper.start()
+    helper.join()
     check(
         "RUNNER",
         f"a request on a thread that runs no case is never refused and charged to none ({answers})",
-        answers == [True, True, True] and limited.case_termination("c-01") is None,
+        answers == [True, True, True]
+        and early == [True]
+        and limited.unattributed_model_turns == 0
+        and limited.case_termination("c-01") is None,
     )
 
     # the charge is made on the case's own worker thread: one case's turns never spend another's
