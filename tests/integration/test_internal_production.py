@@ -264,15 +264,29 @@ FRONT_DOORS = {"factory-api": 8443, "factory-web": 3443}
 # as the collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open,
 # the check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
 EVIDENCE_DNS_FORWARDING = "answered"
-# Declared destinations the collector did not reach from the API pod, as observed in CI on this
-# placement (PR #1345, first run). Each fails its check and the probe reads failed. Pinned as
-# observed, never softened.
+# Declared destinations the collector does not reach from the API pod at L05, with the cause
+# class it records, as observed in CI on this placement (PR #1345). Each fails its check and the
+# probe reads failed. Pinned as observed, never softened; each is explained:
+# - preview `api` (timed_out): the manifest declares the API's own Service, and the chart's
+#   NetworkPolicy gives the API pod no egress to itself (default deny drops it).
+# - identity `identity-provider`, gateway `litellm` (tls_other): provided hosts; CI deploys a TCP
+#   stub for each (L09) that accepts the connection and speaks no TLS, so the handshake ends.
+# - secrets `openbao` (timed_out): at L05 OpenBao is uninitialised and NotReady by design, and
+#   its Service publishes no NotReady pod. L12 shows the same check reach it once unsealed.
 EVIDENCE_UNREACHED = {
-    "preview_routed": {"api": "unreachable:to-be-observed"},
-    "identity_routed": {"identity-provider": "unreachable:to-be-observed"},
-    "gateway_routed": {"litellm": "unreachable:to-be-observed"},
-    "secrets_routed": {"openbao": "unreachable:to-be-observed"},
+    "preview_routed": {"api": "unreachable:timed_out"},
+    "identity_routed": {"identity-provider": "unreachable:tls_other"},
+    "gateway_routed": {"litellm": "unreachable:tls_other"},
+    "secrets_routed": {"openbao": "unreachable:timed_out"},
 }
+# The collector's own routed check for `secrets`, run inside the API pod.
+SECRETS_ROUTED = """
+import json
+from app.services import private_boundary_evidence as pbe
+from packages.security import privacy_boundary as pb
+observed, detail = pbe._routed_check("secrets", pb.runtime_private_boundary())
+print("SECRETS_ROUTED=" + json.dumps([observed, detail.get("results")]))
+"""
 BOUNDARY_PROCESSES = {"factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"}
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")
 
@@ -4295,6 +4309,15 @@ except urllib.error.HTTPError as e:
         "unsealed again: the call resolves the secret",
         "state=ok" in again and "match=True" in again,
         again,
+    )
+    # FTF-H027-P3c-2: with OpenBao serving, the collector's `secrets` check reaches it (at L05 it
+    # is pinned unreached: uninitialised, no endpoint behind the Service).
+    routed = exec_py("factory-api", SECRETS_ROUTED)
+    live_check(
+        "L12",
+        "unsealed: the evidence collector's secrets_routed check reaches OpenBao from the API pod",
+        'SECRETS_ROUTED=["1/1", {"openbao": "reached"}]' in routed,
+        routed[-600:],
     )
     outside = probe_pod(
         "openbao-outside-probe",

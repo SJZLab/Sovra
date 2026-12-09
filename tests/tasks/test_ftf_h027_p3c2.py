@@ -1088,6 +1088,7 @@ def test_cli(tmp: Path) -> None:
         "record": "a" * 40,
         "commit": "a" * 40,
         "probe": {"status": "failed", "reasons": ["dns_forwarding_closed: failed"]},
+        "raw": {"data_routed": json.dumps({"results": {"db": "reached", "store": "reached"}})},
     }
     head = "a" * 40
     for s in SURFACES:
@@ -1150,6 +1151,63 @@ def test_cli(tmp: Path) -> None:
         bad = copy.deepcopy(good)
         edit(bad)
         check(cid, f"the live judge reports {label}", probe.problems(bad, dns, head) != [])
+    # A declared destination not reached is pinned by destination and cause class, exactly.
+    lost = copy.deepcopy(good)
+    lost["observed"]["data_routed"] = "1/2"
+    lost["raw"]["data_routed"] = json.dumps(
+        {"results": {"db": "reached", "store": "unreachable:tls_untrusted"}}
+    )
+    lost["probe"] = {
+        "status": "failed",
+        "reasons": ["data_routed: failed", "dns_forwarding_closed: failed"],
+    }
+    pin = {"data_routed": {"store": "unreachable:tls_untrusted"}}
+    check(
+        cid,
+        "the live judge accepts an unreached destination pinned with its cause "
+        f"({probe.problems(lost, 'answered', head, pin)})",
+        probe.problems(lost, "answered", head, pin) == [],
+    )
+    for label, got_evidence, pinned in (
+        ("an unreached destination that is not pinned", lost, None),
+        ("another cause than pinned", lost, {"data_routed": {"store": "unreachable:timed_out"}}),
+        ("another destination than pinned", lost, {"data_routed": {"db": "unreachable:x"}}),
+        ("a pin without a cause class", lost, {"data_routed": {"store": "unreachable:"}}),
+        ("a pin that is not an unreached outcome", lost, {"data_routed": {"store": "reached"}}),
+        ("a pinned destination that was reached", good, pin),
+        ("a pin on a check that is not a routed check", lost, {"data_refused": {"store": "x"}}),
+        ("an empty pin", lost, {"data_routed": {}}),
+        (
+            "more pins than declared destinations",
+            lost,
+            {"data_routed": dict.fromkeys("abc", "unreachable:x")},
+        ),
+        (
+            "a pin on a surface that declares nothing",
+            lost,
+            {**pin, "judge_routed": {"j": "unreachable:x"}},
+        ),
+    ):
+        check(
+            cid,
+            f"the live judge reports {label}",
+            probe.problems(got_evidence, "answered", head, pinned) != [],
+        )
+    for label, raw_value in (
+        ("no per-destination results", None),
+        ("results that are not the declared count", json.dumps({"results": {"db": "reached"}})),
+        ("unreadable results", "{"),
+    ):
+        bare = copy.deepcopy(good)
+        if raw_value is None:
+            bare["raw"].pop("data_routed")
+        else:
+            bare["raw"]["data_routed"] = raw_value
+        check(
+            cid,
+            f"the live judge reports {label}",
+            probe.problems(bare, "answered", head) != [],
+        )
     closed = copy.deepcopy(good)
     closed["observed"]["dns_forwarding_closed"] = "no_answer"
     closed["probe"] = {"status": "passed", "reasons": []}

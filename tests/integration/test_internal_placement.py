@@ -206,10 +206,12 @@ BROWSER_REFUSAL_TEXT = "the browser origin is not permitted by the private bound
 # check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
 # Observed in CI on this placement (PR #1345, first run): the embedded resolver forwards the name.
 EVIDENCE_DNS_FORWARDING = "answered"
-# Declared destinations the API process cannot reach here, as the collector observes them: the
-# manifest declares OpenBao on the `secrets` network, which only OpenBao itself joins. The
-# check fails and the probe reads failed. Pinned as observed, never softened.
-EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:to-be-observed"}}
+# A declared destination no Factory process is wired to reach here (manifest versus wiring): the
+# committed manifest declares OpenBao on the `secrets` network, but only OpenBao itself joins
+# that network and the compose file gives the API no OpenBao address, so the name does not
+# resolve from the API. The collector records the cause class; the check fails and the probe
+# reads failed. Pinned as observed in CI (PR #1345), never softened.
+EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:name_not_resolved"}}
 
 Texts = dict[str, str]
 
