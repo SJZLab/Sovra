@@ -43,6 +43,8 @@ import {
   datasetSourceConnectionsUrl,
 } from "../components/dataset-factory/dataset_source_selector_purpose_authorization_ui";
 
+import { phrase } from "../components/ui/phrases";
+
 interface Vector {
   name: string;
   type: string;
@@ -138,12 +140,20 @@ const ORG = "11111111-1111-1111-1111-111111111111";
 const PROJ = "22222222-2222-2222-2222-222222222222";
 const URL_ = datasetSourceConnectionsUrl(API, ORG, PROJ);
 
-function mount(locale: "en" | "ar" = "en") {
+/** What a test makes the API answer instead of the real shape: a body, or a body that is not JSON. */
+type Answer = { body: unknown } | "not json";
+const answered = (a: Answer) => async () => {
+  if (a === "not json") throw new SyntaxError("Unexpected token < in JSON");
+  return a.body;
+};
+
+function mount(locale: "en" | "ar" = "en", replies: { create?: Answer; list?: Answer } = {}) {
   const posts: unknown[] = [];
   const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === URL_ && init?.method === "POST") {
       const body = JSON.parse(init.body as string);
       posts.push(body);
+      if (replies.create) return { ok: true, status: 201, json: answered(replies.create) };
       return {
         ok: true,
         status: 201,
@@ -166,7 +176,8 @@ function mount(locale: "en" | "ar" = "en") {
         }),
       };
     }
-    if (url === URL_) return { ok: true, json: async () => [] };
+    if (url === URL_)
+      return { ok: true, json: replies.list ? answered(replies.list) : async () => [] };
     throw new Error(`unexpected fetch ${url}`);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -212,7 +223,30 @@ function fillVector(v: Vector) {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
+
+/** Every console call made while `run` runs, each argument serialized (objects included). */
+async function consoleDuring(run: () => Promise<void>): Promise<string[]> {
+  const seen: string[] = [];
+  for (const method of ["log", "info", "warn", "error", "debug", "trace"] as const) {
+    vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+      seen.push(
+        args
+          .map((a) => {
+            try {
+              return typeof a === "string" ? a : JSON.stringify(a);
+            } catch {
+              return String(a);
+            }
+          })
+          .join(" "),
+      );
+    });
+  }
+  await run();
+  return seen;
+}
 
 describe("U: the rendered form", () => {
   test("the type select offers exactly the API's types, grouped, under both languages", async () => {
@@ -298,6 +332,72 @@ describe("U: the rendered form", () => {
       );
     }
   });
+
+  for (const type of INGESTION_TYPES) {
+    test(`${type}: no console call carries a credential or the request body`, async () => {
+      const v = VECTORS.find((x) => x.valid && x.type === type)!;
+      const secrets = fieldsFor(type).secrets.map((f) => v.values[f.key]!);
+      let sent = "";
+      const logged = await consoleDuring(async () => {
+        const { posts } = mount();
+        await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
+        fillBase(type);
+        fillVector(v);
+        fireEvent.click(byTestId("dataset-source-review-button"));
+        await waitFor(() => expect(screen.getByTestId("dataset-source-preview")).toBeTruthy());
+        fireEvent.click(byTestId("dataset-source-confirm-button"));
+        await waitFor(() => expect(posts).toHaveLength(1));
+        sent = JSON.stringify(posts[0]);
+        await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
+      });
+      const all = logged.join("\n");
+      for (const secret of secrets) expect(all).not.toContain(secret);
+      expect(all).not.toContain(sent);
+      expect(all).not.toContain(JSON.stringify(v.body.credential));
+    });
+  }
+
+  for (const [label, answer] of [
+    ["{}", { body: {} }],
+    ["a source with no id", { body: { source_type: "s3", display_name: "x" } }],
+    ["not JSON", "not json"],
+  ] as [string, Answer][]) {
+    test(`a create answered 201 with ${label} is said, nothing is added and the draft is kept`, async () => {
+      const v = VECTORS.find((x) => x.valid && x.type === "s3")!;
+      const { posts } = mount("en", { create: answer });
+      await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
+      fillBase("s3");
+      fillVector(v);
+      fireEvent.click(byTestId("dataset-source-review-button"));
+      await waitFor(() => expect(screen.getByTestId("dataset-source-preview")).toBeTruthy());
+      fireEvent.click(byTestId("dataset-source-confirm-button"));
+      await waitFor(() => expect(posts).toHaveLength(1));
+      await waitFor(() =>
+        expect(screen.getByTestId("dataset-source-create-error").textContent).toBe(
+          phrase("responseMalformedRetryable", "en"),
+        ),
+      );
+      // Nothing was taken as a source, and the user's entries are still there to try again.
+      expect(screen.queryByTestId("dataset-source-authorization-section")).toBeNull();
+      expect(screen.queryByTestId("ingestion-panel")).toBeNull();
+      expect(screen.getByTestId("dataset-source-preview")).toBeTruthy();
+    });
+  }
+
+  for (const [label, answer] of [
+    ["a null item", { body: [null] }],
+    ["an item with no id", { body: [{ source_type: "s3", display_name: "x" }] }],
+    ["not JSON", "not json"],
+  ] as [string, Answer][]) {
+    test(`a source list answered 200 with ${label} is said as a retryable error`, async () => {
+      mount("en", { list: answer });
+      await waitFor(() =>
+        expect(screen.getByTestId("dataset-source-list-error").textContent).toBe(
+          phrase("responseMalformedRetryable", "en"),
+        ),
+      );
+    });
+  }
 
   test("direct upload: a note, no settings, and a body with neither settings nor credential", async () => {
     const { posts } = mount();

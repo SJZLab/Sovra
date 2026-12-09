@@ -66,7 +66,7 @@ interface Call {
   at: number;
 }
 
-type Reply = { status: number; body: unknown } | "reject";
+type Reply = { status: number; body: unknown } | { status: number; notJson: true } | "reject";
 
 function server(routes: {
   list?: () => Reply;
@@ -95,8 +95,16 @@ function server(routes: {
     else if (url === `${BASE}/${ING}/cancel` && method === "POST") reply = routes.cancel?.();
     if (!reply) reply = { status: 200, body: { items: [] } };
     if (reply === "reject") throw new TypeError("Failed to fetch");
-    const { status, body: payload } = reply;
-    return { ok: status >= 200 && status < 300, status, json: async () => payload };
+    const answer = reply;
+    const { status } = answer;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => {
+        if ("notJson" in answer) throw new SyntaxError("Unexpected token < in JSON");
+        return answer.body;
+      },
+    };
   });
   vi.stubGlobal("fetch", fetchMock);
   return { calls };
@@ -123,7 +131,14 @@ const runs = (calls: Call[]) => calls.filter((c) => c.url.endsWith("/run"));
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
+
+const MALFORMED: [string, Reply][] = [
+  ["{}", { status: 200, body: {} }],
+  ["an unknown status", { status: 200, body: { ...view(), status: "x" } }],
+  ["not JSON", { status: 200, notJson: true }],
+];
 
 async function startImport(name = "tickets") {
   await waitFor(() => expect(screen.getByTestId("ingestion-list-empty")).toBeTruthy());
@@ -406,6 +421,90 @@ describe("drive", () => {
     await new Promise((r) => setTimeout(r, 40));
     expect(runs(calls)).toHaveLength(1);
     expect(screen.queryByTestId("ingestion-cancel")).toBeNull();
+  });
+
+  for (const [label, reply] of MALFORMED) {
+    test(`a step answered 200 with ${label} is said, the steps stop, no further run is sent`, async () => {
+      const { calls } = server({
+        list: () => ({ status: 200, body: { items: [] } }),
+        create: () => ({ status: 201, body: view() }),
+        run: () => reply,
+      });
+      mount();
+      await startImport();
+      await waitFor(() =>
+        expect(screen.getByTestId("ingestion-message").textContent).toBe(
+          phrase("responseMalformedRetryable", "en"),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 100)); // twenty step gaps
+      expect(runs(calls)).toHaveLength(1);
+      expect(screen.getByTestId("ingestion-continue")).toBeTruthy();
+      expect(screen.getByTestId("ingestion-state").textContent).toBe("In progress");
+    });
+
+    test(`a start answered 201 with ${label} is said; no import is shown and no step is sent`, async () => {
+      const { calls } = server({
+        list: () => ({ status: 200, body: { items: [] } }),
+        create: () => ({ ...(reply as object), status: 201 }) as Reply,
+      });
+      mount();
+      await startImport();
+      await waitFor(() =>
+        expect(screen.getByTestId("ingestion-message").textContent).toBe(
+          phrase("responseMalformedRetryable", "en"),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 100));
+      expect(runs(calls)).toHaveLength(0);
+      expect(screen.queryByTestId("ingestion-detail")).toBeNull();
+    });
+
+    test(`a list answered 200 with ${label} items is said as a retryable error`, async () => {
+      server({
+        list: () =>
+          typeof reply === "object" && "notJson" in reply
+            ? reply
+            : { status: 200, body: { items: [(reply as { body: unknown }).body] } },
+      });
+      mount();
+      await waitFor(() =>
+        expect(screen.getByTestId("ingestion-list-error").textContent).toBe(
+          phrase("responseMalformedRetryable", "en"),
+        ),
+      );
+    });
+  }
+
+  test("no console call carries the request body or the import's name", async () => {
+    const seen: string[] = [];
+    for (const method of ["log", "info", "warn", "error", "debug", "trace"] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        seen.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+      });
+    }
+    const { calls } = server({
+      list: () => ({ status: 200, body: { items: [] } }),
+      create: () => ({ status: 201, body: view({ dataset_name: "secret-tickets-77" }) }),
+      run: () => ({
+        status: 200,
+        body: view({
+          dataset_name: "secret-tickets-77",
+          status: "completed",
+          dataset_id: "d",
+          dataset_version: 1,
+        }),
+      }),
+    });
+    mount();
+    await startImport("secret-tickets-77");
+    await waitFor(() =>
+      expect(screen.getByTestId("ingestion-state").textContent).toBe("Completed"),
+    );
+    const sent = JSON.stringify(calls.find((c) => c.method === "POST" && c.url === BASE)!.body);
+    const all = seen.join("\n");
+    expect(all).not.toContain(sent);
+    expect(all).not.toContain("secret-tickets-77");
   });
 
   test("a transient block with no time from the source is retried only by Continue, never on a timer", async () => {
