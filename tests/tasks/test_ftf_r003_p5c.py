@@ -290,6 +290,16 @@ def policy_suite() -> None:
             connection(host="127.0.0.2"),
         ),
         (
+            "P11b declared as `store.internal`, asked as `STORE.INTERNAL` (no case folding)",
+            boundary(training=[endpoint(host="store.internal")]),
+            connection(host="STORE.INTERNAL"),
+        ),
+        (
+            "P11c declared as 127.0.0.1, asked as `127.0.0.1.` (no trailing-dot stripping)",
+            boundary(training=[endpoint()]),
+            connection(host="127.0.0.1."),
+        ),
+        (
             "P12 a tcp declaration (no HTTP read) for the same host and port",
             boundary(training=[endpoint(scheme="tcp")]),
             connection(scheme="tcp"),
