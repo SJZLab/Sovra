@@ -342,7 +342,7 @@ entries:
     kind: dns
     owner: platform
     provision: provided
-    declared_by: [clusterDns.namespace, clusterDns.podLabels]
+    declared_by: [clusterDns.namespace, clusterDns.podLabels, clusterDns.nameservers]
     placement: shared
     auth: {method: organization_managed}
     backup: organisation

@@ -291,7 +291,10 @@ FRONT_DOORS = {"factory-api": 8443, "factory-web": 3443}
 # FTF-H027-P3c-2: what the cluster's own resolver gives the API pod for an undeclared public name,
 # as the collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open,
 # the check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
-EVIDENCE_DNS_FORWARDING = "answered"
+# Observed in CI on PR #1345: the cluster resolver forwarded it. Since FTF-H027-P3c-3a every pod
+# of the release uses only the provided resolver (`clusterDns.nameservers`; in CI the
+# non-forwarding stand-in), so the name gets no answer and the check passes.
+EVIDENCE_DNS_FORWARDING = "no_answer"
 # Declared destinations the collector does not reach from the API pod at L05, with the cause
 # class it records, as observed in CI on this placement (PR #1345). Each fails its check and the
 # probe reads failed. Pinned as observed, never softened; each is explained:
@@ -321,6 +324,14 @@ print("SECRETS_ROUTED=" + json.dumps([observed, detail.get("results")]))
 """
 BOUNDARY_PROCESSES = {"factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"}
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")
+# FTF-H027-P3c-3a: the resolver the release's pods use (the values this proof installs with): a
+# non-forwarding stand-in outside the release, at a fixed Service address.
+# The stand-in's pods carry the chart's default resolver label in their OWN namespace (Helm merges
+# a values map into the default, so another label would be added to the default, not replace it).
+DNS_NAMESPACE = "sovra-dns"
+DNS_LABELS = {"k8s-app": "kube-dns"}
+DNS_SERVER = "10.96.0.53"
+DNS_PUBLIC_NAME = "example.com"
 
 Docs = list[dict[str, Any]]
 
@@ -466,6 +477,23 @@ def check_rendered(docs: Docs) -> list[str]:
     # R03 exact-value pod rules
     for name, tmpl in pods:
         spec = tmpl["spec"]
+        # R15 (FTF-H027-P3c-3a): the pod resolves through the provided resolver only.
+        check(
+            "R15",
+            spec.get("dnsPolicy") == "None"
+            and spec.get("dnsConfig")
+            == {
+                "nameservers": [DNS_SERVER],
+                "searches": [
+                    f"{NAMESPACE}.svc.cluster.local",
+                    "svc.cluster.local",
+                    "cluster.local",
+                ],
+                "options": [{"name": "ndots", "value": "5"}],
+            },
+            f"{name}: does not resolve through the provided resolver only "
+            f"({spec.get('dnsPolicy')!r}, {spec.get('dnsConfig')!r})",
+        )
         for key in FORBIDDEN_POD_KEYS:
             check("R03", not spec.get(key), f"{name}: {key}")
         check(
@@ -1296,11 +1324,11 @@ def check_network_policies(
                             f"R08: {p['metadata']['name']} ipBlock {cidr} is not one network"
                         )
                     target = "cidr:" + cidr
-                if (peer.get("podSelector") or {}).get("matchLabels") == {"k8s-app": "kube-dns"}:
+                if (peer.get("podSelector") or {}).get("matchLabels") == DNS_LABELS:
                     ns = (peer.get("namespaceSelector") or {}).get("matchLabels") or {}
-                    if ns != {"kubernetes.io/metadata.name": "kube-system"}:
+                    if ns != {"kubernetes.io/metadata.name": DNS_NAMESPACE}:
                         errors.append(
-                            "R08: DNS rule reaches the resolver label outside kube-system"
+                            "R08: DNS rule reaches the resolver label outside its namespace"
                         )
                     if ports != {53} or name is not None:
                         errors.append("R08: DNS rule is wider than the cluster resolver")
@@ -1314,7 +1342,7 @@ def check_network_policies(
                 errors.append(f"R08: {p['metadata']['name']} has a rule open on every port")
             for peer in (rule.get("to") or []) + (rule.get("from") or []):
                 selector = peer.get("podSelector") or {}
-                is_dns = selector.get("matchLabels") == {"k8s-app": "kube-dns"}
+                is_dns = selector.get("matchLabels") == DNS_LABELS
                 if "namespaceSelector" in peer and not is_dns:
                     errors.append(f"R08: {p['metadata']['name']} reaches pods in another namespace")
         for rule in p["spec"].get("ingress") or []:
@@ -1836,6 +1864,16 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         "a prefix of 8 to 32 bits",
     ),
     (
+        "no resolver address for the release's pods",
+        ["--set", "clusterDns.nameservers=null"],
+        "clusterDns.nameservers is required",
+    ),
+    (
+        "a resolver named by host name",
+        ["--set", "clusterDns.nameservers={dns.corp.internal}"],
+        "clusterDns.nameservers must be IP addresses",
+    ),
+    (
         "no DNS pod selector",
         ["--set", "clusterDns.podLabels=null"],
         "clusterDns.podLabels must name the cluster resolver's pods",
@@ -2335,6 +2373,32 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         "R02",
         "the web without its PodDisruptionBudget",
         lambda d: d.remove(_first(d, "PodDisruptionBudget", "factory-web")),
+    ),
+    (
+        "R15",
+        "the API pod on the cluster's default resolver",
+        lambda d: _first(d, "Deployment", "factory-api")["spec"]["template"]["spec"].update(
+            dnsPolicy="ClusterFirst"
+        ),
+    ),
+    (
+        "R15",
+        "a second resolver on the web pod",
+        lambda d: _first(d, "Deployment", "factory-web")["spec"]["template"]["spec"]["dnsConfig"][
+            "nameservers"
+        ].append("10.96.0.10"),
+    ),
+    (
+        "R15",
+        "a worker template with no resolver configuration",
+        lambda d: next(x for x in d if x.get("kind") == "PodTemplate")["template"]["spec"].pop(
+            "dnsConfig"
+        ),
+    ),
+    (
+        "R15",
+        "an engine pod left on the default resolver",
+        lambda d: _first(d, "StatefulSet", "openbao")["spec"]["template"]["spec"].pop("dnsPolicy"),
     ),
     (
         "R02",
@@ -3811,6 +3875,148 @@ spec:
   selector: {{app: {STUB}}}
   ports: [{{name: gateway, port: 4000}}]
 """
+
+
+# FTF-H027-P3c-3a: the stand-in for the resolver the organisation provides. It is the cluster's
+# own CoreDNS image and pod settings (copied from kube-system at run time, so no new image), with
+# a configuration that answers the cluster's names and has no `forward`: a public name gets no
+# answer. It runs outside the release, in its own namespace, at the fixed Service address the
+# chart is installed with.
+DNS_COREFILE = """.:53 {
+    errors
+    health
+    ready
+    kubernetes cluster.local in-addr.arpa ip6.arpa {
+        pods insecure
+        fallthrough in-addr.arpa ip6.arpa
+    }
+    cache 30
+}
+"""
+
+
+def start_dns_stand_in() -> None:
+    ctx = ["kubectl", "--context", f"kind-{CLUSTER}"]
+    got = run([*ctx, "-n", "kube-system", "get", "deployment", "coredns", "-o", "json"])
+    if got.returncode != 0:
+        raise SystemExit(f"cannot read the cluster's CoreDNS deployment: {got.stderr[-600:]}")
+    source = json.loads(got.stdout)
+    template = source["spec"]["template"]
+    template["metadata"] = {"labels": dict(DNS_LABELS)}
+    template["spec"]["serviceAccountName"] = "sovra-dns"
+    template["spec"].pop("serviceAccount", None)
+    # The cluster-critical class belongs to kube-system's own pods.
+    template["spec"].pop("priorityClassName", None)
+    template["spec"].pop("priority", None)
+    objects: list[dict[str, Any]] = [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": DNS_NAMESPACE}},
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {"name": "sovra-dns", "namespace": DNS_NAMESPACE},
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "sovra-dns"},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "system:coredns",
+            },
+            "subjects": [
+                {"kind": "ServiceAccount", "name": "sovra-dns", "namespace": DNS_NAMESPACE}
+            ],
+        },
+        {
+            # The copied pod mounts the ConfigMap named `coredns` (key Corefile).
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "coredns", "namespace": DNS_NAMESPACE},
+            "data": {"Corefile": DNS_COREFILE},
+        },
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "sovra-dns", "namespace": DNS_NAMESPACE},
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": dict(DNS_LABELS)},
+                "template": template,
+            },
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "sovra-dns", "namespace": DNS_NAMESPACE},
+            "spec": {
+                "clusterIP": DNS_SERVER,
+                "selector": dict(DNS_LABELS),
+                "ports": [
+                    {"name": "dns", "port": 53, "protocol": "UDP"},
+                    {"name": "dns-tcp", "port": 53, "protocol": "TCP"},
+                ],
+            },
+        },
+    ]
+    out = run(
+        [*ctx, "apply", "-f", "-"],
+        inp=json.dumps({"kind": "List", "apiVersion": "v1", "items": objects}),
+        timeout=120,
+    )
+    if out.returncode != 0:
+        raise SystemExit(f"resolver stand-in apply failed: {out.stderr[-1000:]}")
+    ready = run(
+        [*ctx, "-n", DNS_NAMESPACE, "rollout", "status", "deployment/sovra-dns", "--timeout=300s"],
+        timeout=330,
+    )
+    if ready.returncode != 0:
+        raise SystemExit(
+            f"resolver stand-in not ready: {ready.stdout[-600:]} {ready.stderr[-600:]}"
+        )
+
+
+_DNS_PROBE = """
+import socket
+for name in NAMES:
+    try:
+        socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+        print(name + "=answered")
+    except socket.gaierror:
+        print(name + "=no_answer")
+"""
+
+
+def dns_live() -> None:
+    """L21 (FTF-H027-P3c-3a): a pod of the release resolves the cluster's own names and gets no
+    answer for a public name; a pod outside the release, on the cluster's default resolver, is
+    answered (the fault: the same probe can fail)."""
+    own = ["postgres", "mlflow", "openbao", f"temporal.{NAMESPACE}.svc.cluster.local"]
+    names = [*own, DNS_PUBLIC_NAME]
+    code = f"NAMES = {names!r}\n" + _DNS_PROBE
+    out = exec_py("factory-api", code)
+    got = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    live_check(
+        "L21",
+        f"factory-api: the cluster's own names resolve and {DNS_PUBLIC_NAME} gets no answer",
+        got == {**dict.fromkeys(own, "answered"), DNS_PUBLIC_NAME: "no_answer"},
+        out[-600:],
+    )
+    resolv = kube("exec", "deploy/factory-web", "--", "cat", "/etc/resolv.conf").stdout
+    servers = [ln.split()[1] for ln in resolv.splitlines() if ln.startswith("nameserver ")]
+    live_check(
+        "L21",
+        "factory-web: the pod's resolver configuration names the provided resolver only",
+        servers == [DNS_SERVER],
+        resolv[-400:],
+    )
+    outside = probe_pod("dns-outside-probe", f"NAMES = {[DNS_PUBLIC_NAME]!r}\n" + _DNS_PROBE)
+    live_check(
+        "L21",
+        "a pod outside the release, on the cluster's default resolver, is answered (fault)",
+        f"{DNS_PUBLIC_NAME}=answered" in outside,
+        outside[-400:],
+    )
 
 
 def start_stub() -> str:
@@ -5815,6 +6021,18 @@ def secret_probe_as_api(name: str, image: str, command: list[str], mounts: dict[
             }
         },
         "spec": {
+            # FTF-H027-P3c-3a: like every pod of the release, it resolves through the provided
+            # resolver only (the release's DNS egress reaches nothing else).
+            "dnsPolicy": "None",
+            "dnsConfig": {
+                "nameservers": [DNS_SERVER],
+                "searches": [
+                    f"{NAMESPACE}.svc.cluster.local",
+                    "svc.cluster.local",
+                    "cluster.local",
+                ],
+                "options": [{"name": "ndots", "value": "5"}],
+            },
             "securityContext": {
                 "runAsNonRoot": True,
                 "runAsUser": 1000,
@@ -7526,11 +7744,13 @@ def run_live() -> int:
         create_cluster()
         build_and_load(tag)
         creds = create_secrets()
+        start_dns_stand_in()
         extra = stub_values(start_stub(), start_upload_store())
         install(tag, extra)
         live(creds)
         upload_live(creds, tag)
         provided_links()
+        dns_live()
         mlflow_live(creds)
         classes_live()
         argilla_live(creds)

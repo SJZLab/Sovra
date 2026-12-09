@@ -210,8 +210,10 @@ BROWSER_REFUSAL_TEXT = "the browser origin is not permitted by the private bound
 # FTF-H027-P3c-2: what this placement's own resolver gives for an undeclared public name, as the
 # collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open, the
 # check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
-# Observed in CI on this placement (PR #1345, first run): the embedded resolver forwards the name.
-EVIDENCE_DNS_FORWARDING = "answered"
+# Observed in CI on this placement (PR #1345): the embedded resolver forwarded the name. Since
+# FTF-H027-P3c-3a every Factory service (factory-api included, so this one-off container too) sets
+# `dns: ["127.0.0.1"]`: the name gets no answer and the check passes.
+EVIDENCE_DNS_FORWARDING = "no_answer"
 # A declared destination no Factory process is wired to reach here (manifest versus wiring): the
 # committed manifest declares OpenBao on the `secrets` network, but only OpenBao itself joins
 # that network and the compose file gives the API no OpenBao address, so the name does not
@@ -3723,6 +3725,7 @@ EOF""",
 
     # PB1-PB5 (FTF-H027-P3b) the placement runs with its private boundary enforced.
     boundary_live_checks(env)
+    dns_live_checks(env)
     # PB6-PB8 (FTF-H027-P4c-B3) component health for stored bindings; it stops MLflow and
     # Argilla, so it runs last.
     health_live_checks(env)
@@ -4589,6 +4592,108 @@ def boundary_live_checks(env: dict[str, str]) -> None:
         )
         and not found,
         (built.returncode, built.stderr[-400:], record.stdout[:80], found),
+    )
+
+
+# FTF-H027-P3c-3a: a public name no deployment declares, and what each Factory service must
+# still resolve (the placement's own names on the networks that service joins).
+DNS_PUBLIC_NAME = "example.com"
+DNS_OWN_NAMES = {
+    "factory-api": ("postgres", "seaweedfs-factory", "mlflow", "temporal", "argilla-server"),
+    "factory-web": ("factory-api",),
+    "factory-migrate": ("postgres",),
+    "factory-buckets": ("seaweedfs-factory",),
+    "upload-bucket": ("seaweedfs-upload",),
+    "training-worker": ("postgres", "seaweedfs-factory"),
+    "evaluation-worker": ("postgres", "seaweedfs-factory"),
+    "orphan-sweeper": ("postgres",),
+}
+_DNS_PROBE_PY = """
+import socket, sys
+for name in sys.argv[1:]:
+    try:
+        socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+        print(name + "=answered")
+    except socket.gaierror:
+        print(name + "=no_answer")
+"""
+_DNS_PROBE_NODE = """
+const dns = require("dns");
+(async () => {
+  for (const name of process.argv.slice(1)) {
+    await new Promise((done) => dns.lookup(name, (err) => {
+      console.log(name + (err ? "=no_answer" : "=answered"));
+      done();
+    }));
+  }
+})();
+"""
+
+
+def _dns_answers(stdout: str) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in stdout.splitlines() if "=" in line)
+
+
+def dns_live_checks(env: dict[str, str]) -> None:
+    """FTF-H027-P3c-3a: inside every Factory service the placement's own names resolve and a
+    public name gets no answer."""
+    for service, own in DNS_OWN_NAMES.items():
+        names = [*own, DNS_PUBLIC_NAME]
+        probe = (
+            ["node", "-e", _DNS_PROBE_NODE]
+            if service == "factory-web"
+            else ["python", "-c", _DNS_PROBE_PY]
+        )
+        # One-off container of the service as the compose file defines it (its networks, its
+        # resolver options); `--no-deps`: the stores are already up.
+        run = compose(
+            env,
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "--entrypoint",
+            probe[0],
+            service,
+            *probe[1:],
+            *names,
+            timeout=300,
+        )
+        got = _dns_answers(run.stdout)
+        live_check(
+            "PB10",
+            f"{service}: its own names resolve ({', '.join(own)}) and {DNS_PUBLIC_NAME} gets no "
+            "answer",
+            got == {**dict.fromkeys(own, "answered"), DNS_PUBLIC_NAME: "no_answer"},
+            (got, run.returncode, run.stderr[-600:]),
+        )
+    # The same probe is RED without the resolver option: the API image on the API's own
+    # networks, with the engine's default resolver, gets an answer for the public name.
+    create = sh(
+        [
+            "docker",
+            "create",
+            "--network",
+            f"{PROJECT}_edge",
+            "--entrypoint",
+            "python",
+            f"{PROJECT}-factory-api",
+            "-c",
+            _DNS_PROBE_PY,
+            "postgres",
+            DNS_PUBLIC_NAME,
+        ]
+    )
+    cid = create.stdout.strip()
+    sh(["docker", "network", "connect", f"{PROJECT}_data", cid])
+    opened = sh(["docker", "start", "-a", cid], timeout=300)
+    sh(["docker", "rm", "-f", cid])
+    got = _dns_answers(opened.stdout)
+    live_check(
+        "PB10",
+        "without the resolver option the same probe gets an answer for the public name (fault)",
+        got == {"postgres": "answered", DNS_PUBLIC_NAME: "answered"},
+        (got, create.returncode, opened.returncode, opened.stderr[-600:]),
     )
 
 
