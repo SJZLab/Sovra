@@ -147,6 +147,62 @@ def part_migration() -> None:
         check("MIGRATION", f"... so {pair} is refused", pair not in admitted)
     engine.dispose()
 
+    # the operations alembic runs (the real ones are proven on PostgreSQL 16 by the integration
+    # proof): upgrade creates exactly this check, downgrade drops exactly it, nothing else
+    calls: list[tuple[Any, ...]] = []
+
+    class Ops:
+        def create_check_constraint(self, *args: Any, **kwargs: Any) -> None:
+            calls.append(("create", args, kwargs))
+
+        def drop_constraint(self, *args: Any, **kwargs: Any) -> None:
+            calls.append(("drop", args, kwargs))
+
+        def __getattr__(self, name: str) -> Any:
+            def other(*args: Any, **kwargs: Any) -> None:
+                calls.append((name, args, kwargs))
+
+            return other
+
+    saved = m63.op
+    m63.op = Ops()
+    try:
+        m63.upgrade()
+        up = list(calls)
+        calls.clear()
+        m63.downgrade()
+        down = list(calls)
+    finally:
+        m63.op = saved
+    check(
+        "MIGRATION",
+        f"upgrade creates exactly the status/reason check on evaluation_case_results ({up})",
+        up
+        == [
+            (
+                "create",
+                (
+                    "ck_evaluation_case_results_status_reason",
+                    "evaluation_case_results",
+                    m63.condition(),
+                ),
+                {},
+            )
+        ],
+    )
+    check(
+        "MIGRATION",
+        f"downgrade drops exactly that check, nothing else ({down})",
+        down
+        == [
+            (
+                "drop",
+                ("ck_evaluation_case_results_status_reason", "evaluation_case_results"),
+                {"type_": "check"},
+            )
+        ],
+    )
+
 
 # ------------------------------------------------------------------------------------------ READ
 
@@ -237,6 +293,9 @@ def part_read() -> None:
         ("timeout", "loop_detected", "a loop stored as a timeout"),
         ("model_fail", "completed", "a model_fail that completed"),
         ("unknown", "error", "a status outside the table"),
+        ("pass", "COMPLETED", "an upper-case completed"),
+        ("pass", " completed", "a completed with a leading space"),
+        ("model_fail", "Error", "a re-cased error"),
     ):
         with r5.sqlite_world() as w:
             got = r5.record(w, s3._with_terms(w, tuple(terms)))
@@ -331,6 +390,124 @@ def part_runner() -> None:
         "an equal, non-identical active observation still turns state_unobservable",
         limited._detection(trace) == jr.TOOL_DETECTION_STATE_UNOBSERVABLE,
     )
+    part_runner_exact()
+
+
+_LOOSE = (" max_steps_exceeded", "MAX_STEPS_EXCEEDED", "Loop_Detected", "loop_detected\n")
+
+
+def part_runner_exact() -> None:
+    """By value, and exactly: no trimmed or re-cased form on either side of a comparison. The
+    trace side gets a loose value that must NOT match; the constant side is set to a mixed-case
+    value (restored afterwards) that must still match itself exactly."""
+    limited = _limited()
+    for outcome in _LOOSE:
+        limited._traces["c-x"] = jr._CaseTrace("c-x", None, None, outcome=outcome)
+        check(
+            "EXACT",
+            f"a loose outcome {outcome!r} is not a runaway bound",
+            limited.ended_by_runaway_bound("c-x") is False,
+        )
+    saved = (
+        jr._LOOP_VERDICT,
+        jr._STEPS_VERDICT,
+        jr.TOOL_DETECTION_ACTIVE,
+        jr.TOOL_DETECTION_CALLS_UNOBSERVED,
+        jr._BOUND_DISPATCH,
+    )
+    try:
+        for name, value in (("_LOOP_VERDICT", " Loop "), ("_STEPS_VERDICT", " Steps ")):
+            original = getattr(jr, name)
+            setattr(jr, name, jr._Verdict(value, original.status, original.why))
+            limited._traces["c-x"] = jr._CaseTrace("c-x", None, None, outcome=value)
+            check(
+                "EXACT",
+                f"{name}'s own outcome, whatever its form ({value!r}), is matched exactly",
+                limited.ended_by_runaway_bound("c-x") is True,
+            )
+            setattr(jr, name, original)
+
+        # case_termination: a loose detection is not calls_unobserved; a mixed-case constant is
+        limited._backend_observation = " CALLS_UNOBSERVED"
+        limited._traces["c-y"] = jr._CaseTrace("c-y", None, None, outcome="completed", dispatched=1)
+        got = limited.case_termination("c-y")
+        check(
+            "EXACT",
+            f"a loose calls_unobserved detection is not the unobserved backend ({got})",
+            got is not None and got.step_unit == "tool_dispatch",
+        )
+        jr.TOOL_DETECTION_CALLS_UNOBSERVED = " Unseen "
+        limited._backend_observation = " Unseen "
+        got = limited.case_termination("c-y")
+        check(
+            "EXACT",
+            f"the calls_unobserved constant, whatever its form, is matched exactly ({got})",
+            got is not None and got.step_unit == "reported_tool_call",
+        )
+        jr.TOOL_DETECTION_CALLS_UNOBSERVED = saved[3]
+
+        # the dispatch bound: a loose outcome does not end by the dispatch bound
+        limited._backend_observation = jr.TOOL_DETECTION_ACTIVE
+        for outcome in (" max_steps_exceeded", "MAX_STEPS_EXCEEDED"):
+            limited._traces["c-z"] = jr._CaseTrace(
+                "c-z",
+                None,
+                None,
+                outcome=outcome,
+                model_turns=1,
+                dispatched=2,
+                step_bound="tool_dispatch",
+            )
+            got = limited.case_termination("c-z")
+            check(
+                "EXACT",
+                f"a loose step-limit outcome {outcome!r} reports the turns, not the calls ({got})",
+                got is not None and got.step_unit == "model_turn",
+            )
+        jr._STEPS_VERDICT = jr._Verdict(" Steps ", saved[1].status, saved[1].why)
+        jr._BOUND_DISPATCH = " Dispatch "
+        limited._traces["c-z"] = jr._CaseTrace(
+            "c-z",
+            None,
+            None,
+            outcome=" Steps ",
+            model_turns=1,
+            dispatched=2,
+            step_bound=" Dispatch ",
+        )
+        got = limited.case_termination("c-z")
+        check(
+            "EXACT",
+            f"the step-limit constant, whatever its form, is matched exactly ({got})",
+            got is not None and got.step_unit == "tool_dispatch",
+        )
+        jr._STEPS_VERDICT, jr._BOUND_DISPATCH = saved[1], saved[4]
+
+        # _detection: a loose active observation is not turned state_unobservable; a mixed-case
+        # constant still is
+        trace = jr._CaseTrace("c-w", None, None, outcome="completed")
+        trace.loops.unobservable = True
+        limited._backend_observation = " ACTIVE"
+        check(
+            "EXACT",
+            "a loose active observation is never turned state_unobservable",
+            limited._detection(trace) == " ACTIVE",
+        )
+        jr.TOOL_DETECTION_ACTIVE = " Active "
+        limited._backend_observation = " Active "
+        check(
+            "EXACT",
+            "the active constant, whatever its form, is matched exactly",
+            limited._detection(trace) == jr.TOOL_DETECTION_STATE_UNOBSERVABLE,
+        )
+    finally:
+        (
+            jr._LOOP_VERDICT,
+            jr._STEPS_VERDICT,
+            jr.TOOL_DETECTION_ACTIVE,
+            jr.TOOL_DETECTION_CALLS_UNOBSERVED,
+            jr._BOUND_DISPATCH,
+        ) = saved
 
 
 # ----------------------------------------------------------------------------------------- ORDER
