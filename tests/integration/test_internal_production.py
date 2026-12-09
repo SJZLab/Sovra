@@ -91,6 +91,14 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       own read keeps answering); the product's secret resolution for OpenBao (secret_backend_error),
       which comes back sealed until the operator's unseal, its recovery path. L21's verdict is
       self-tested statically, each fault shown RED.
+  L22 (FTF-R008-P2c-MA) a real browser under the shipped CSP: headless Chromium on the host
+      (tests/integration/browser_upload.py; the port-forwarded web, API and upload store at their
+      deployed origins by host-resolver rules) loads the real upload page (/dataset-upload) from
+      the web origin with a session for a fresh tenant, uploads a file straight to the upload origin
+      and finalizes it (201, verified sha256 and size the file's) with no CSP violation or CSP
+      console message; a PUT from the page to an origin outside connect-src is blocked (a
+      connect-src securitypolicyviolation, the console's refusal, no answer). Its verdict is pure
+      and self-tested statically.
 Static R14 (FTF-R008-P2c-QW, P2c-S): the workload classes (training never preempting, serving
 preempting lower classes), their quotas and the two refusing quotas, no Node or simulated GPU,
 every pod in its class, the worker templates on sovra-worker passing FTF-0805's pod check with
@@ -4245,6 +4253,141 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
     )
 
 
+# -- L22 (FTF-R008-P2c-MA): a real browser's upload under the shipped CSP ---------------------------
+
+L22_OUTSIDE = "https://sovra-outside.invalid:8333"
+
+
+def _port_forward(target: str, port: int) -> subprocess.Popen[bytes]:
+    """`kubectl port-forward` of `target`'s `port` to the same port on the host's loopback, so the
+    browser's origin for it is exactly the deployed one."""
+    proc = subprocess.Popen(
+        [
+            "kubectl",
+            "--context",
+            f"kind-{CLUSTER}",
+            "-n",
+            NAMESPACE,
+            "port-forward",
+            "--address",
+            "127.0.0.1",
+            target,
+            f"{port}:{port}",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    import socket
+
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+            break
+        except OSError:
+            time.sleep(1)
+    return proc
+
+
+def browser_params(
+    web: str, api: str, upload: str, cookie: str, tenant: dict[str, str], body: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The driver's parameters and the verdict's expectations for the placement's three origins:
+    every name the page meets (and the outside origin) resolves to the host's loopback."""
+    hosts = [urlsplit(u).hostname for u in (web, api, upload, L22_OUTSIDE)]
+    name, _, value = cookie.partition("=")
+    params = {
+        "page_url": f"{web}/dataset-upload?organizationId={tenant['org']}&projectId={tenant['project']}"
+        f"&datasetSourceConnectionId={tenant['connection']}",
+        "resolver": ", ".join(f"MAP {h} 127.0.0.1" for h in hosts),
+        "cookie": {
+            "name": name,
+            "value": value,
+            "domain": urlsplit(api).hostname,
+            "secure": urlsplit(api).scheme == "https",
+        },
+        "body": body,
+        "dataset_name": "browser-upload",
+        "outside_url": L22_OUTSIDE + "/outside",
+    }
+    raw = body.encode("utf-8")
+    expect = {
+        "web_origin": _origin_of(web),
+        "api_origin": _origin_of(api),
+        "upload_origin": upload,
+        "outside_origin": L22_OUTSIDE,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": len(raw),
+    }
+    return params, expect
+
+
+def browser_upload_live(creds: dict[str, dict[str, str]]) -> None:
+    """L22 (FTF-R008-P2c-MA): headless Chromium on the host loads the real upload page from the web
+    front door's own origin (the shipped CSP applies), uploads a file straight to the upload store
+    through the API's presigned URLs and finalizes it (verified); no CSP violation on the way. A PUT
+    from the same page to an origin outside connect-src is blocked by the CSP. tests/integration/
+    browser_upload.py drives the browser; its verdict is pure and self-tested statically."""
+    import uuid
+
+    import browser_upload
+    import upload_journey
+
+    tenant = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
+    subject = "browser-upload-" + tenant["org"][:8]
+    issuer = CI_VALUES["settings"]["oidc"]["issuer"]
+    seeded = kube(
+        "exec",
+        "-i",
+        "statefulset/postgres",
+        "--",
+        "psql",
+        "-U",
+        "postgres",
+        "-d",
+        "factory",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-At",
+        inp=upload_journey.seed_sql(
+            issuer=issuer, subject=subject, **{k: tenant[k] for k in tenant}
+        ),
+        timeout=120,
+    )
+    live_check(
+        "L22", "the browser's tenant is seeded", seeded.returncode == 0, seeded.stderr[-600:]
+    )
+    web = CI_VALUES["settings"]["publicWebOrigin"]
+    api = CI_VALUES["settings"]["publicApiUrl"]
+    upload = chart_upload_origin(CI_VALUES)
+    cookie = upload_journey.session_cookie(
+        str(ROOT),
+        creds["sovra-api"]["session_signing_key"].encode("utf-8"),
+        issuer=issuer,
+        subject=subject,
+    )
+    params, expect = browser_params(
+        web, api, upload, cookie, tenant, '{"text": "from the browser", "n": 1}\n'
+    )
+    forwards = []
+    try:
+        for target, url in (
+            ("svc/factory-web", web),
+            ("svc/factory-api", api),
+            (f"pod/{UPLOAD_STORE}", upload),
+        ):
+            forwards.append(_port_forward(target, int(urlsplit(url).port or 443)))
+        observed = browser_upload.run_driver(params)
+    finally:
+        for proc in forwards:
+            stop_proc(proc)
+    steps = browser_upload.browser_verdict(observed, expect)
+    print(f"info L22 the browser's observations: {json.dumps(observed, default=str)[:3000]}")
+    live_check("L22", "the browser check ran every step", len(steps) >= 7, sorted(steps))
+    for name, (ok, detail) in steps.items():
+        live_check("L22", name, ok, detail)
+
+
 def helm(action: str, tag: str, extra: list[str]) -> None:
     out = run(
         [
@@ -8042,6 +8185,7 @@ def run_live() -> int:
         install(tag, extra)
         live(creds)
         upload_live(creds, tag)
+        browser_upload_live(creds)
         provided_links()
         mlflow_live(creds)
         classes_live()

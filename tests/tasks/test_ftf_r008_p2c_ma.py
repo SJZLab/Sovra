@@ -29,6 +29,16 @@ MA4 U-F2 in the upload journey (tests/integration/upload_journey.py, run live by
     403 that is not the store's own refusal, B's bytes not B's, no second organisation at all.
     Both placements seed B with its own member and session and pass it to the journey, which runs
     U-F2 before A finalizes.
+MA5 L22, the real-browser upload under the shipped CSP (tests/integration/browser_upload.py): the
+    verdict holds on a browser's good observations and each fault is RED (the CSP header without
+    the upload origin, a violation or CSP console message while uploading, a part PUT elsewhere or
+    refused, a finalize that is not 201 with the file's sha256 and size, the outside PUT sent or
+    answered or blocked without a connect-src violation, no browser at all). The driver loads the
+    real upload page and uses the component's own test ids; the parameters map exactly the
+    placement's origins and the outside origin to the loopback, the session cookie is for the API's
+    host; run_live runs L22 after L19; the production job installs the web workspace and Playwright's
+    Chromium before it runs the proof.
+
 Under MUTATION_GATE_MUTANT=1 the first failed check ends the run (tests/tasks/ftf_1003_mutant_exit.py).
 """
 
@@ -40,6 +50,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -103,6 +114,7 @@ placement = _load(
 CI = ROOT / ".github/workflows/ci.yml"
 UPLOAD_ACTION = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 
+import browser_upload  # noqa: E402
 import upload_journey as journey  # noqa: E402
 
 # -- MA1 -----------------------------------------------------------------------------------------
@@ -451,11 +463,170 @@ def ma4_second_organisation() -> None:
         )
 
 
+# -- MA5 -----------------------------------------------------------------------------------------
+
+WEB = "https://factory-web.sovra.svc.cluster.local:3443"
+API = "https://factory-api.sovra.svc.cluster.local:8443"
+UPLOAD = "https://sovra-upload-store:8333"
+COMPONENT = ROOT / "apps/web/components/dataset-factory/resumable_dataset_upload_ui.tsx"
+
+
+def _observed(expect: dict[str, Any]) -> dict[str, Any]:
+    outside = expect["outside_origin"]
+    return {
+        "status": 200,
+        "origin": WEB,
+        "csp": f"default-src 'self'; connect-src 'self' {API} {UPLOAD}; img-src 'self'",
+        "puts": [{"origin": UPLOAD, "status": 200}],
+        "finalize": {
+            "status": 201,
+            "body": {"verified_sha256": expect["sha256"], "verified_size_bytes": expect["size"]},
+        },
+        "accepted": "Dataset created.",
+        "violations": [],
+        "console": [
+            "log: ready",
+            f"error: Refused to connect to '{outside}/outside' because it violates the following Content Security Policy directive: \"connect-src 'self'\".",
+        ],
+        "console_during": 1,
+        "negative": {
+            "error": "TypeError",
+            "violations": [{"directive": "connect-src", "blocked": f"{outside}/outside"}],
+        },
+        "outside": {"requests": 0, "responses": 0},
+    }
+
+
+def ma5_browser() -> None:
+    tenant = {"org": ORG_A, "project": PROJECT_A, "connection": "c-a"}
+    params, expect = production.browser_params(WEB, API, UPLOAD, "sovra_session=tok", tenant, "x\n")
+    good = browser_upload.browser_verdict(_observed(expect), expect)
+    check(
+        "MA5",
+        f"L22's verdict holds on a browser's good observations ({len(good)} steps)",
+        len(good) >= 7 and all(ok for ok, _ in good.values()),
+        {k: v for k, v in good.items() if not v[0]},
+    )
+    outside = expect["outside_origin"]
+    for label, mutate in (
+        (
+            "the CSP header without the upload origin",
+            lambda o: o.update(csp=f"connect-src 'self' {API}"),
+        ),
+        (
+            "the page served from another origin",
+            lambda o: o.update(origin="https://127.0.0.1:3443"),
+        ),
+        (
+            "a CSP violation while uploading",
+            lambda o: o["violations"].append({"directive": "connect-src", "blocked": UPLOAD}),
+        ),
+        (
+            "a CSP console message while uploading",
+            lambda o: o["console"].insert(0, "error: Refused to connect to x")
+            or o.update(console_during=2),
+        ),
+        (
+            "a part PUT through the API's origin, not the upload origin",
+            lambda o: o["puts"].append({"origin": API, "status": 200}),
+        ),
+        (
+            "a part PUT refused by the store",
+            lambda o: o["puts"].append({"origin": UPLOAD, "status": 403}),
+        ),
+        ("no part PUT at all", lambda o: o.update(puts=[])),
+        (
+            "a finalize whose verified sha256 is not the file's",
+            lambda o: o["finalize"]["body"].update(verified_sha256="0" * 64),
+        ),
+        ("a finalize that is not 201", lambda o: o["finalize"].update(status=409)),
+        (
+            "the page not showing the dataset created",
+            lambda o: o.update(accepted="", error="Timeout"),
+        ),
+        ("the outside PUT sent (not blocked)", lambda o: o["negative"].update(error="sent")),
+        (
+            "the outside PUT blocked with no connect-src violation",
+            lambda o: o["negative"].update(violations=[]),
+        ),
+        ("the console not reporting the refusal", lambda o: o.update(console=o["console"][:1])),
+        ("the outside origin answering", lambda o: o["outside"].update(responses=1)),
+        ("no browser ran", lambda o: o.clear() or o.update(driver_error="node: not found")),
+    ):
+        observed = _observed(expect)
+        mutate(observed)
+        steps = browser_upload.browser_verdict(observed, expect)
+        check(
+            "MA5", f"fault '{label}' -> RED (L22)", any(not ok for ok, _ in steps.values()), steps
+        )
+    hosts = {r.split()[1] for r in params["resolver"].split(", ")}
+    check(
+        "MA5",
+        "the browser maps exactly the web, API, upload-store and outside names to the loopback",
+        hosts
+        == {
+            "factory-web.sovra.svc.cluster.local",
+            "factory-api.sovra.svc.cluster.local",
+            "sovra-upload-store",
+            "sovra-outside.invalid",
+        }
+        and all(r.endswith(" 127.0.0.1") for r in params["resolver"].split(", ")),
+        params["resolver"],
+    )
+    check(
+        "MA5",
+        "the page is the real upload page on the web origin, the session cookie the API host's (Secure, the API's own cookie name)",
+        params["page_url"].startswith(WEB + "/dataset-upload?organizationId=" + ORG_A)
+        and params["cookie"]
+        == {
+            "name": "sovra_session",
+            "value": "tok",
+            "domain": "factory-api.sovra.svc.cluster.local",
+            "secure": True,
+        }
+        and outside not in (WEB, API, UPLOAD),
+        params,
+    )
+    component = COMPONENT.read_text(encoding="utf-8")
+    ids = sorted(set(re.findall(r'getByTestId\("([a-z-]+)"\)', browser_upload.DRIVER)))
+    check(
+        "MA5",
+        f"the driver uses the upload component's own test ids ({len(ids)})",
+        len(ids) >= 6 and all(f'data-testid="{i}"' in component for i in ids),
+        [i for i in ids if f'data-testid="{i}"' not in component],
+    )
+    check(
+        "MA5",
+        "the driver runs Chromium from the web workspace's Playwright, never a new dependency",
+        'from "@playwright/test"' in browser_upload.DRIVER
+        and '"@playwright/test"' in (ROOT / "apps/web/package.json").read_text(encoding="utf-8"),
+    )
+    source = Path(production.__file__).read_text(encoding="utf-8")
+    run_live = source[source.index("def run_live() -> int:") :]
+    check(
+        "MA5",
+        "run_live runs L22 right after L19",
+        run_live.index("upload_live(creds, tag)")
+        < run_live.index("browser_upload_live(creds)")
+        < run_live.index("provided_links()"),
+    )
+    ci = CI.read_text(encoding="utf-8")
+    job = ci[ci.index("  internal-production-integration:") : ci.index("  ci-verdict:")]
+    check(
+        "MA5",
+        "internal-production-integration installs the web workspace and Playwright's Chromium before the proof",
+        job.index("pnpm install --frozen-lockfile")
+        < job.index("pnpm exec playwright install --with-deps chromium")
+        < job.index("run: uv run python3 tests/integration/test_internal_production.py"),
+    )
+
+
 def main() -> int:
     ma1_inventory()
     ma2_l21_verdict()
     ma3_envelope()
     ma4_second_organisation()
+    ma5_browser()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{CID}: {len(FAILURES)} check(s) failed")

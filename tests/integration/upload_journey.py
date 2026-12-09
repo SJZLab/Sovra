@@ -474,7 +474,7 @@ def seed_sql(
 def session_cookie(repo: str, signing_key: bytes, *, issuer: str, subject: str) -> str:
     """A session the API accepts, minted with its own signing key the way its login does."""
     sys.path[:0] = [repo, f"{repo}/apps/api"]
-    from app.auth import oidc_login
+    import app.auth.oidc_login as oidc_login
 
     token, _csrf, _jti = oidc_login._issue_session_cookie(
         signing_key, subject=subject, issuer=issuer, email=None

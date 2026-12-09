@@ -225,6 +225,11 @@ The web image carries its `Content-Security-Policy` from its build (see `infra/i
 origin, a default port left out, no wildcard). The chart cannot set a build argument: without it the
 browser refuses a direct upload to the store and reports a `connect-src` violation.
 
+Live check L22 (FTF-R008-P2c-MA) shows it in a real browser: headless Chromium loads the upload page
+from the web UI's own origin, so the shipped header applies, uploads a file straight to the upload
+store and finalizes it with no CSP violation; a PUT from the same page to an origin outside
+`connect-src` is blocked (a `securitypolicyviolation` event and the console's refusal).
+
 ## The dataset upload store (FTF-R008-P2c-U)
 
 Browsers PUT dataset parts straight to object storage with presigned URLs; the API never proxies
