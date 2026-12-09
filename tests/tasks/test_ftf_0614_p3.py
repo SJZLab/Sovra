@@ -1214,6 +1214,8 @@ def part_e() -> None:
         jr.target_model_route = fake_target
         jr._load_suite = lambda *a, **k: h.cs
         jr.record_bridge_run = lambda *a, **k: saved[1](*a, recorder=h.recorder, **k)
+        saved_replay = jr._find_replay
+        jr._find_replay = lambda *_a, **_k: None  # FTF-0615 F2-C: no run recorded yet
         p2.CaseArtifactStorage.client = lambda _self: h.s3
         try:
             with connections(**({str(CONN): conn} if conn is not None else {})):
@@ -1228,6 +1230,7 @@ def part_e() -> None:
         finally:
             jr._load_suite, jr.record_bridge_run, p2.CaseArtifactStorage.client = saved
             jr.target_model_route = saved_target
+            jr._find_replay = saved_replay
         return result, h, built
 
     routed = {"model_route": "eval-route", "gateway_connection_id": CONN}

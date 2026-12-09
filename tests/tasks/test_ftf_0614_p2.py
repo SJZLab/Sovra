@@ -219,6 +219,9 @@ class Harness:
         self.s3 = FakeS3()
         self.refuse: str | None = None
         self.last_id: uuid.UUID | None = None
+        # FTF-0615 F2-C: what the runner's replay lookup returns (None: no run recorded yet), or
+        # a callable that answers it
+        self.replay: Any = None
 
     def run(
         self,
@@ -229,6 +232,7 @@ class Harness:
         adapters: Any = None,
     ) -> jr.JobResult:
         saved = (jr._load_suite, jr.record_bridge_run, CaseArtifactStorage.client)
+        saved_replay = jr._find_replay
 
         def load(request_: Any, open_session: Any, context: Any) -> Any:
             self.events.append("load")
@@ -241,6 +245,10 @@ class Harness:
             return saved[1](*args, recorder=self.recorder, **kwargs)
 
         jr._load_suite, jr.record_bridge_run = load, record
+        # a callable `replay` is called with the lookup's arguments (it may raise)
+        jr._find_replay = (
+            lambda *a, **k: self.replay(*a, **k) if callable(self.replay) else self.replay
+        )
         CaseArtifactStorage.client = lambda _self: self.s3
         registry = adapters or {
             "reference_tool_backend": jr.RegisteredAdapter(
@@ -258,6 +266,7 @@ class Harness:
             )
         finally:
             jr._load_suite, jr.record_bridge_run, CaseArtifactStorage.client = saved
+            jr._find_replay = saved_replay
 
     @contextlib.contextmanager
     def open_session(self) -> Any:

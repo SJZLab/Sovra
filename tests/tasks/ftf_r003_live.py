@@ -106,6 +106,17 @@ class Store:
         self.asked.append(lease_id)
         return self.bound
 
+    def record_run_metrics(self, lease_id: uuid.UUID, **written: Any) -> int:
+        """FTF-0711-P1: the run's metrics as the real store would receive them; `refuse_metrics`
+        answers with that store code instead (nothing kept)."""
+        refusal = getattr(self, "refuse_metrics", None)
+        if refusal is not None:
+            raise wh.HeartbeatRefused(refusal)
+        if not hasattr(self, "metrics_written"):
+            self.metrics_written: list[tuple[uuid.UUID, dict[str, Any]]] = []
+        self.metrics_written.append((lease_id, written))
+        return len(written["train"]) + len(written["evals"]) + len(written["memory"])
+
     def beat(self, token: str) -> Any:
         message = verify_heartbeat(token, KEY)
         if self.refuse is not None:
