@@ -47,7 +47,12 @@ from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import _http, _json
+from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
+    EngineProbe,
+    ProbeResult,
+    _http,
+    _json,
+)
 
 __all__ = [
     "AUTO_STEP",
@@ -57,6 +62,7 @@ __all__ = [
     "TOOL_NAME",
     "TargetReport",
     "ToolCallCompatibility",
+    "ToolCallReadinessProbe",
     "ToolCallReport",
 ]
 
@@ -336,9 +342,7 @@ class ToolCallCompatibility:
         }
         if auto:
             chosen = {**first, "tool_choice": "auto"}
-            message, finish = _message(
-                self._chat(AUTO_STEP, base, api_key, chosen, steps), model
-            )
+            message, finish = _message(self._chat(AUTO_STEP, base, api_key, chosen, steps), model)
             _issued_call(message, finish, nonce)
         message, finish = _message(self._chat("tool_call", base, api_key, first, steps), model)
         call = _issued_call(message, finish, nonce)
@@ -367,3 +371,40 @@ class ToolCallCompatibility:
             or finish != "stop"
         ):
             raise _Refused("tool_result_not_consumed")
+
+
+class ToolCallReadinessProbe:
+    """FTF-1006-P2: the `EngineProbe` of a deployment whose compiled configuration carries a
+    tool-call parser. The deployment's own probe (base, or base and adapters) comes first; once
+    it reads ready, one tool-call round trip through the same serving address must pass before
+    this probe ever reads ready. The configuration is immutable for the process, so a passed
+    round trip is not repeated on later rounds; a failed one is retried and the deployment is
+    never ready while it fails (its code is the probe's code)."""
+
+    def __init__(
+        self,
+        inner: EngineProbe,
+        max_output_tokens: int,
+        check: ToolCallCompatibility | None = None,
+    ) -> None:
+        self._inner = inner
+        self._max_tokens = max_output_tokens
+        self._check = check if check is not None else ToolCallCompatibility()
+        self._passed = False
+
+    def probe(
+        self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
+    ) -> ProbeResult:
+        result = self._inner.probe(endpoint, served_model_name, api_key, engine=engine)
+        if not result.ready or self._passed:
+            return result
+        report = self._check.check_serving(
+            serving_endpoint=endpoint,
+            served_model_name=served_model_name,
+            serving_api_key=api_key,
+            max_tokens=self._max_tokens,
+        )
+        if not report.ok:
+            return ProbeResult(False, report.code)
+        self._passed = True
+        return result

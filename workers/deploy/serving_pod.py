@@ -56,6 +56,7 @@ from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
     EngineProbe,
     engine_environment,
     process_start_time,
+    readiness_probe,
     readiness_window_s,
     stop_process_group,
 )
@@ -336,11 +337,7 @@ def run_pod(
     if not api_key:
         return end("REFUSED", "authentication_required", EXIT_REFUSED)
     # imported here: lora_loading imports the controller module this one also imports
-    from workers.deploy.adapters.vllm_adapter.lora_loading import (
-        LoraEngineProbe,
-        LoraLoadingPlan,
-        verify_lora_loading,
-    )
+    from workers.deploy.adapters.vllm_adapter.lora_loading import verify_lora_loading
 
     def verified() -> CompiledServingInputs:
         """The base and every planned adapter, hashed and read from the mount as they are now."""
@@ -397,11 +394,7 @@ def run_pod(
             verified()
         except VllmServingConfigError as exc:
             return end("REFUSED", exc.code, EXIT_REFUSED)
-        probe = (
-            adapter_probe(served, names)
-            if adapter_probe is not None
-            else LoraEngineProbe(LoraLoadingPlan(served, names))
-        )
+    probe = readiness_probe(served, compiled, probe, adapter_probe)
     limits = compiled.front_limits
     front = ServingFront(
         bind_host="0.0.0.0",  # noqa: S104 -- the pod IP; ClusterIP + NetworkPolicy bound who calls

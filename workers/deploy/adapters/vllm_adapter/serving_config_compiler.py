@@ -710,9 +710,7 @@ def compile_serving_inputs(
     model_path = _verified_directory(artifact, declaration)
     _check_model_directory(model_path)
     resolved_adapters = _check_adapters(config, artifact, adapters, declaration)
-    return _assemble(
-        config, declaration, artifact, model_path, resolved_adapters, tool_call_parser
-    )
+    return _assemble(config, declaration, artifact, model_path, resolved_adapters, tool_call_parser)
 
 
 def plan_serving_inputs(

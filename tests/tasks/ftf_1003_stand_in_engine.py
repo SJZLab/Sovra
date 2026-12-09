@@ -101,7 +101,9 @@ def tool_answer(mode: str, body: dict[str, Any]) -> tuple[dict[str, Any], str]:
     if mode == "tool_bad_args":
         arguments["include_history"] = "yes"
     text = json.dumps({"name": name, "arguments": arguments})
-    as_text = mode == "tool_text" or (mode == "tool_text_auto" and body.get("tool_choice") == "auto")
+    as_text = mode == "tool_text" or (
+        mode == "tool_text_auto" and body.get("tool_choice") == "auto"
+    )
     if as_text:
         return {"role": "assistant", "content": f"<tool_call>{text}</tool_call>"}, "stop"
     call = {
