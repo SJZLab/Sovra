@@ -39,17 +39,27 @@ code=...)`, never a run and never a partial record:
        (`halted_after_policy_violation`) and the run is refused (`tool_policy_violation`);
      - call `max_steps + 1` of a case -> refused (`max_steps`); the case is
        `max_steps_exceeded` (`error` / refusal -> `model_fail`, FTF-0615: a runaway is a
-       scored failure, never cancelled), never a pass;
+       scored failure, never cancelled), never a pass. A step is one iteration of the runtime
+       loop (Section 25): a case that makes a model request is ALSO charged one step per model
+       turn (FTF-0615 S4) -- turn `max_steps + 1` is refused by the hook before it is screened
+       or sent, with the same verdict. Such a case has both bounds (one turn may ask for any
+       number of calls); whichever it hits first ends it, and its stored termination reports
+       that counter (`tool_dispatch` when the call bound ended it, else `model_turn`);
      - a call after the case's deadline (a hung worker) -> refused (`case_deadline`);
      - a call no live case's worker made (a thread the adapter started, a case already judged)
-       -> refused (`unattributed`) and the run is refused (`unattributed_tool_call`).
+       -> refused (`unattributed`) and the run is refused (`unattributed_tool_call`). A model
+       request made on a thread that runs no case -- while a case is live, or from the first
+       case on by any thread but the one driving the bridge -- is refused the same way before
+       it is screened or sent (FTF-0615 S4; the run is `unattributed_model_turn`).
      The effective (let-through, non-failing) calls must then be exactly the reported ones ->
      otherwise `unreported_tool_call` / `reported_call_not_observed` (`cancelled`). An adapter
      without an observable backend has `observed_tool_calls: null` in its trace (disclosed);
-     its limits are judged on what it REPORTS: more than `max_steps` tool calls ->
-     `max_steps_exceeded`, a tool outside the policy -> `tool_policy_violation` and no later
-     case runs. After the run the instance attribute stays closed: every later call through it
-     is refused (a thread that existed before the run, a pool worker, a raw `_thread` thread).
+     its limits are judged on what it REPORTS: more than `max_steps` tool calls (of a case
+     that made no model request; one that did has only the turn bound there) ->
+     `max_steps_exceeded`, a tool outside the policy ->
+     `tool_policy_violation` and no later case runs. After the run the instance attribute
+     stays closed: every later call through it is refused (a thread that existed before the
+     run, a pool worker, a raw `_thread` thread).
      A call that raised still uses one of the case's `max_steps` (the backend ran). Disclosed
      in-process containment limit: a dispatch that bypasses the instance attribute
      (`type(env).dispatch(env, ...)`, a bound method captured before the observation, the
@@ -102,8 +112,10 @@ FTF-0614-P3-F1 (Control-plane rulings on the P3 certification):
   even when the adapter caught the error.
 
 Model turns and token counts: the registered adapter reports neither (the FTF-04A26 backend runs
-one declared tool call and calls no model). Each trace records `model_turns` as
-`blocked_dependency` on the reference agent runtime (FTF-1702..1715); no turn is invented.
+one declared tool call and calls no model). The trace of a case that made no model request
+records `model_turns` as `blocked_dependency` on the reference agent runtime (FTF-1702..1715);
+no turn is invented. A case that did (FTF-0615 S4) records the turns the hook charged to it and
+the turns refused at its step limit; its stored termination counts `model_turn` steps.
 """
 
 from __future__ import annotations
@@ -122,6 +134,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from packages.security.url_policy import ConnectionPolicy
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.auth.rbac_middleware import Role
 from app.db.tenant_context import TenantContext
@@ -357,6 +370,15 @@ def _backend_state(backend: object) -> str | None:
 CODE_ROUTE_TARGET_MISMATCH: Final = "model_route_target_mismatch"
 # P3-F1: a model request of the run failed or was refused (Law 17): no case and no run passes
 CODE_MODEL_REQUEST_FAILED: Final = "model_request_failed"
+# FTF-0615 F2 (Law 17): PostgreSQL could not be reached or could not serve the operation
+# (`OperationalError` / `InterfaceError`: refused, dropped or gone mid-run, and also what psycopg
+# maps there -- a serialization failure, a deadlock, a cancelled statement, a full disk) while the
+# suite was read, the route resolved or the run recorded: typed, blocked, never reported recorded.
+# A lost commit acknowledgement is blocked too (the run may be stored; a replay under the same
+# bridge run id is the store's idempotent path). Any other database error (an integrity error,
+# a programming error) is not hidden behind this code: it propagates.
+CODE_STORE_UNAVAILABLE: Final = "evaluation_store_unavailable"
+_STORE_DOWN: Final = (OperationalError, InterfaceError)
 
 
 def _blocked(code: str) -> JobResult:
@@ -476,6 +498,12 @@ class _CaseTrace:
     # FTF-0615: how often each assistant answer (its identity) came back, and the loops it made
     responses: Counter[str] = field(default_factory=Counter)
     assistant_loops: int = 0
+    # FTF-0615 S4: the model turns charged to the case (its steps once it made one), and the
+    # turns refused because the step limit was spent
+    model_turns: int = 0
+    turns_refused: int = 0
+    # ... and which of its two step bounds it hit first ("model_turn" or "tool_dispatch")
+    step_bound: str | None = None
 
 
 @dataclass
@@ -531,6 +559,11 @@ _LOOP_VERDICT: Final = _Verdict(
 _STEPS_VERDICT: Final = _Verdict(
     "max_steps_exceeded", "error", ("max_steps", _RUNAWAY_CLASSIFICATION)
 )
+# FTF-0615 S4: a model request no case's worker made while a case of the run was live
+CODE_UNATTRIBUTED_MODEL_TURN: Final = "unattributed_model_turn"
+# FTF-0615 S4: the two step bounds of a case (both at `max_steps`); compared by value
+_BOUND_TURN: Final = "model_turn"
+_BOUND_DISPATCH: Final = "tool_dispatch"
 
 
 class LimitedRuntimeAdapter:
@@ -571,6 +604,12 @@ class LimitedRuntimeAdapter:
         self._case_lock = threading.Lock()
         self._case_by_thread: dict[int, _CaseTrace] = {}
         self.model_failures_outside_cases: list[str] = []
+        # FTF-0615 S4: model requests refused because no case's worker made them once the run's
+        # cases had begun; the thread that drives the bridge (it built this wrapper) is the one
+        # thread that may still ask with no case live (describe, attest)
+        self.unattributed_model_turns = 0
+        self._driving_thread = threading.get_ident()
+        self._cases_started = False
         # FTF-0615 S3: tool loop detection for the run's backend, set when the run observes it
         self._backend_observation = TOOL_DETECTION_CALLS_UNOBSERVED
 
@@ -639,7 +678,11 @@ class LimitedRuntimeAdapter:
                     elif tool_name not in limits.allowed_tools:
                         refused = "tool_policy"
                     elif trace.dispatched >= limits.max_steps:
+                        # the bound on real calls holds for every case, model-driven or not
+                        # (FTF-0615 S4: one model turn may ask for any number of calls)
                         refused = "max_steps"
+                        if trace.step_bound is None:
+                            trace.step_bound = _BOUND_DISPATCH
                     elif trace.loops.is_loop(key, state_before):
                         refused = CODE_LOOP_DETECTED
                     else:
@@ -709,6 +752,34 @@ class LimitedRuntimeAdapter:
             if loop:
                 trace.assistant_loops += 1
             return loop
+
+    def charge_model_turn(self) -> bool | str:
+        """FTF-0615 S4: the hook's question before every model request, on the thread that makes
+        it. A step is one iteration of the runtime loop, so a case is charged one step per model
+        turn; False once its `max_steps` turns are spent (the turn is never begun). A request on
+        a thread that runs no case is no case's turn: while a case of the run is live, or once
+        the first case has started (until the run returns) on any thread but the one that
+        drives the bridge, it is refused (`unattributed_model_turn`) and the run is refused
+        with that code, as for a real tool call no case made -- a case must not spend turns on
+        a thread nothing charges, in a gap between cases or after the last one either. The
+        driving thread's own requests with no case live (describe, attest) are let through,
+        charged to none."""
+        with self._case_lock:
+            ident = threading.get_ident()
+            trace = self._case_by_thread.get(ident)
+            if trace is None:
+                stray = self._cases_started and ident != self._driving_thread
+                if self._case_by_thread or stray:
+                    self.unattributed_model_turns += 1
+                    return CODE_UNATTRIBUTED_MODEL_TURN
+                return True
+            if trace.model_turns >= self._limits.max_steps:
+                trace.turns_refused += 1
+                if trace.step_bound is None:
+                    trace.step_bound = _BOUND_TURN
+                return False
+            trace.model_turns += 1
+            return True
 
     # -- the protocol, limited ------------------------------------------------------------------
 
@@ -802,6 +873,7 @@ class LimitedRuntimeAdapter:
                     self._case_by_thread.pop(ident, None)
 
         trace.started = self._clock()
+        self._cases_started = True  # FTF-0615 S4: from here on only cases and the driver ask
         worker = threading.Thread(target=work, name=f"sovra-case-{request.case_id}", daemon=True)
         worker.start()
         worker.join(budget)
@@ -823,6 +895,9 @@ class LimitedRuntimeAdapter:
                 # FTF-0615: the adapter let the assistant-loop refusal propagate -- still the
                 # agent's own loop (a scored failure), never an infrastructure error (Section 69.2)
                 verdict = _LOOP_VERDICT
+            elif verdict is None and trace.turns_refused:
+                # FTF-0615 S4: the adapter let the step-limit refusal of a model turn propagate
+                verdict = _STEPS_VERDICT
             if verdict is not None:
                 # the refused call is what ended the case: its limit wins over the exception
                 trace.outcome = verdict.outcome
@@ -851,6 +926,12 @@ class LimitedRuntimeAdapter:
             # FTF-0615: the agent gave the identical answer REPEAT_LIMIT times (Section 25)
             trace.outcome = CODE_LOOP_DETECTED
             result = self._synthesized(request, "error", result.side_effects, *_LOOP_VERDICT.why)
+        elif trace.turns_refused:
+            # FTF-0615 S4: the case asked for a model turn beyond its step limit (never begun)
+            trace.outcome = _STEPS_VERDICT.outcome
+            result = self._synthesized(
+                request, _STEPS_VERDICT.status, result.side_effects, *_STEPS_VERDICT.why
+            )
         elif trace.model_failures:
             # P3-F1: a model request of this case failed or was refused; whatever the adapter
             # made of it, the case cannot pass (Law 17)
@@ -862,8 +943,12 @@ class LimitedRuntimeAdapter:
                 CODE_MODEL_REQUEST_FAILED,
                 ErrorClassification.FATAL,
             )
-        elif len(trace.reported_tools) > self._limits.max_steps:
-            trace.outcome = "max_steps_exceeded"
+        elif len(trace.reported_tools) > self._limits.max_steps and not (
+            trace.model_turns and trace.observed is None
+        ):
+            # FTF-0615 S4: a model-driven case whose calls the runner cannot see has only the
+            # turn bound (its stored row says so: calls_unobserved, model_turn)
+            trace.outcome = _STEPS_VERDICT.outcome
             result = self._synthesized(request, "error", result.side_effects, *_STEPS_VERDICT.why)
         elif any(tool not in self._limits.allowed_tools for tool in trace.reported_tools):
             if trace.observed is None:
@@ -997,10 +1082,28 @@ class LimitedRuntimeAdapter:
                 "tool_loops": trace.loops.loops,
                 "assistant_loops": trace.assistant_loops,
             },
-            "model_turns": dict(_MODEL_TURNS_BLOCKED),
+            # FTF-0615 S4: the turns the hook charged to the case (its steps); a case that made
+            # no model request keeps the blocked-dependency note -- no turn is invented
+            "model_turns": {
+                "status": "counted",
+                "charged": trace.model_turns,
+                "refused_at_step_limit": trace.turns_refused,
+            }
+            if trace.model_turns
+            else dict(_MODEL_TURNS_BLOCKED),
             "token_usage": None,
         }
         return raw, step_trace
+
+    def ended_by_runaway_bound(self, case_key: str) -> bool:
+        """FTF-0615 S4: whether the runner ended the case at a runaway bound (a loop, the step
+        limit). The bridge asks before it relabels an overrun: the runaway verdict wins."""
+        trace = self._traces.get(case_key)
+        if trace is None:
+            return False
+        # the runner's own constants, compared by value (FTF-0615 F1: identity held only while
+        # every runaway outcome was assigned from the same objects)
+        return trace.outcome == _LOOP_VERDICT.outcome or trace.outcome == _STEPS_VERDICT.outcome
 
     def case_termination(self, case_key: str) -> CaseTermination | None:
         """FTF-0615 S3: why the case ended, as stored with its result; None for a case the
@@ -1009,8 +1112,25 @@ class LimitedRuntimeAdapter:
         if trace is None:
             return None
         detection = self._detection(trace)
-        # the runner's own constants: identity, never a string comparison that could be loosened
-        if detection is TOOL_DETECTION_CALLS_UNOBSERVED:
+        # the runner's own constants, compared by value and exactly (never trimmed or re-cased)
+        unobserved = detection == TOOL_DETECTION_CALLS_UNOBSERVED
+        ended_by_dispatch_bound = (
+            trace.outcome == _STEPS_VERDICT.outcome and trace.step_bound == _BOUND_DISPATCH
+        )
+        if trace.model_turns and not ended_by_dispatch_bound:
+            # FTF-0615 S4: a case that made a model request has two step bounds, its model turns
+            # and (where the runner sees them) its real tool calls. The row reports the counter
+            # that ended it: its real calls when their bound did (below), its model turns in
+            # every other case (the hook saw every turn, so the count exists). Retries count
+            # real tool calls -- unknown where none is seen, and not bounded by the turns
+            return CaseTermination(
+                reason=trace.outcome,
+                tool_loop_detection=detection,
+                steps_used=trace.model_turns,
+                step_unit="model_turn",
+                retries=None if unobserved else trace.loops.retries,
+            )
+        if unobserved:
             # the runner sees no call: the adapter's own reported calls (what its step-limit verdict
             # was judged on), labelled as reported; retries are unknown, never a fabricated 0. A
             # case invoked that returned no AdapterInvokeResult (it raised, hung, broke the
@@ -1028,7 +1148,8 @@ class LimitedRuntimeAdapter:
             reason=trace.outcome,
             tool_loop_detection=detection,
             steps_used=trace.dispatched,
-            # FTF-0615 S4 starts charging model turns; until then every case counts dispatches
+            # one step is one real tool call the runner saw: a model-less case, or a
+            # model-driven one that its call bound ended
             step_unit="tool_dispatch",
             retries=trace.loops.retries,
         )
@@ -1037,7 +1158,7 @@ class LimitedRuntimeAdapter:
         """Tool loop detection for a case: the run's backend observation, never whether this case
         started; a state that became unreadable during the case makes it state_unobservable."""
         observation = self._backend_observation
-        if observation is TOOL_DETECTION_ACTIVE and trace.loops.unobservable:
+        if observation == TOOL_DETECTION_ACTIVE and trace.loops.unobservable:
             return TOOL_DETECTION_STATE_UNOBSERVABLE
         return observation
 
@@ -1150,7 +1271,12 @@ def run_development_suite(
         return _blocked(exc.code)
     except EvaluationSuiteNotFoundError:
         return _blocked("not_found")
-    route = _resolve_route(request, open_session, context, credential_resolver, route_policy)
+    except _STORE_DOWN:
+        return _blocked(CODE_STORE_UNAVAILABLE)
+    try:
+        route = _resolve_route(request, open_session, context, credential_resolver, route_policy)
+    except _STORE_DOWN:
+        return _blocked(CODE_STORE_UNAVAILABLE)
     if isinstance(route, JobResult):
         return route
     adapter = registered.build()
@@ -1167,6 +1293,7 @@ def run_development_suite(
         transport=None if route is None else chat_transport(route),
         on_model_failure=limited.record_model_failure,
         on_model_response=limited.record_model_response,
+        on_model_turn=limited.charge_model_turn,
     )
     # a run with a route names its model; the bridge refuses one an adapter cannot receive
     # (`bridge_hook_unbindable`: the registered reference backend runs no model)
@@ -1216,6 +1343,12 @@ def run_development_suite(
         # a real call on the backend that no case's worker made (a thread the adapter started,
         # anything else in the process): its effect cannot be bound to a case -> nothing recorded
         return JobResult(status="blocked", code="unattributed_tool_call", case_outcomes=outcomes)
+    if limited.unattributed_model_turns:
+        # FTF-0615 S4: a model request no case's worker made while a case ran (refused before it
+        # was screened or sent): its turn cannot be charged to a case -> nothing recorded
+        return JobResult(
+            status="blocked", code=CODE_UNATTRIBUTED_MODEL_TURN, case_outcomes=outcomes
+        )
     if stray_threads:
         return JobResult(
             status="blocked", code="adapter_thread_still_running", case_outcomes=outcomes
@@ -1253,6 +1386,10 @@ def run_development_suite(
         )
     except (ResultReaderError, BridgeError, EvaluationRunError) as exc:
         return JobResult(status="blocked", code=exc.code, case_outcomes=outcomes)
+    except _STORE_DOWN:
+        # the database went away after the run: nothing was recorded (the transaction never
+        # committed), and the run is never reported as recorded
+        return JobResult(status="blocked", code=CODE_STORE_UNAVAILABLE, case_outcomes=outcomes)
     return JobResult(
         status="recorded",
         code=None,

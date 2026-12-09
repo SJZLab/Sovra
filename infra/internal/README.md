@@ -83,7 +83,7 @@ No Factory process resolves a public name. Every service built from the Factory'
 
 The `browser` surface lists the origins a browser may call the API from: exactly what `SOVRA_PUBLIC_WEB_ORIGIN` sets (the API reads it as `SOVRA_OIDC_ALLOWED_ORIGIN`, the one origin it grants CORS to and accepts at login). It is ingress, not a destination: nothing is ever dialled on it. The committed file declares the compose file's own default front door, `http://127.0.0.1:3000` (the web UI's published port on the default `SOVRA_FRONT_DOOR_ADDRESS`), so set `SOVRA_PUBLIC_WEB_ORIGIN=http://127.0.0.1:3000` for the stack as shipped.
 
-**If you change the origin, change `browser` too.** It matches exactly on scheme, host and port, with no wildcard. An origin is written the way a browser sends it, so a default port may be left out (`https://factory.corp.internal` is port 443). An origin that is not declared stops the API at start with `the browser origin is not permitted by the private boundary`. Each entry also names the private network its host resolves in, for example:
+**If you change the origin, change `browser` too.** It matches exactly on scheme, host and port, with no wildcard. An origin is written exactly the way a browser sends it: lower-case scheme, a default port left out, any other port in decimal; another spelling (`https://factory.corp.internal:443`, `HTTPS://...`) is refused at start, because the login check compares it with the browser's `Origin` as text (`https://factory.corp.internal` is port 443). An origin that is not declared stops the API at start with `the browser origin is not permitted by the private boundary`. Each entry also names the private network its host resolves in, for example:
 
 ```json
 "browser": [{"name": "web-ui", "scheme": "https", "host": "factory.corp.internal", "port": 443, "network": "10.20.50.0/24"}]
@@ -94,6 +94,30 @@ The `browser` surface lists the origins a browser may call the API from: exactly
 Every response of the web UI carries a `Content-Security-Policy` header, fixed when its image is built. The browser loads scripts, styles, images and fonts only from the web UI's own origin, and connects only to that origin, to the API origin (`SOVRA_PUBLIC_API_URL`) and, when declared, to one upload origin. Scripts get no `'unsafe-inline'` and no `'unsafe-eval'`. Styles keep `'unsafe-inline'` because the pages carry server-rendered `style` attributes and Next.js's built-in 404 and 500 pages carry an inline `<style>`.
 
 **Dataset upload sends each part straight from the browser to the upload store** (see "The dataset upload store" below), at the endpoint the API signs part URLs for (`SOVRA_UPLOAD_S3_ENDPOINT`, see `docs/operations/direct-upload-storage.md`). That origin is in the policy: compose builds the web image with `NEXT_PUBLIC_UPLOAD_ORIGIN=https://seaweedfs-upload:8333`, the API's own endpoint, as a fixed value (FTF-R008-P2c-U; before it, the default was empty and dataset upload answered 503). No variable can make the two differ: the earlier setting `SOVRA_PUBLIC_UPLOAD_ORIGIN` is no longer read. A web image built without that origin (for example by hand, without the build argument) fails the upload at its first part: the browser refuses the request and reports a violation of `connect-src` in its console. A different value stops the build unless it is one bare origin as a browser writes it (scheme, host and port, lower case, a default port left out, no path, no trailing slash, no wildcard).
+
+### Evidence that the boundary holds in this deployment (FTF-H027-P3c-2)
+
+The zero-egress qualification report (FTF-0909) lists the probe `private_boundary_enforced`. It stays `not_run` until this deployment's own evidence is collected. Collect it inside the deployment, with the API image, its manifest and its resolver:
+
+```sh
+docker compose exec -e SSL_CERT_FILE=/tmp/sovra-ca-bundle.crt factory-api python -m app.services.private_boundary_evidence --out /tmp/evidence
+```
+
+**Run it with the API's own trust.** The API's start script adds the upload store's CA to the system bundle (`/tmp/sovra-ca-bundle.crt`) and uses it as `SSL_CERT_FILE`. A process started beside it does not inherit that, so the command names the bundle. Without it the collector does not trust the upload store's certificate and records `unreachable:tls_untrusted` for it, which says nothing about the deployment.
+
+**Build the Factory image with its commit.** The image has no git metadata, so it records the commit it was built from, and the evidence is tied to that code version:
+
+```sh
+docker compose build --build-arg SOVRA_BUILD_COMMIT="$(git rev-parse HEAD)"
+```
+
+The record is exactly 40 lowercase hex characters at `/srv/sovra/BUILD_COMMIT`. Built without the argument, the image holds a placeholder and the collector refuses to write anything (`BuildCommitRecordError`, exit 1). The record is a build-time claim that this repository's CI checks against the checkout; it is not a signature. If you build your own image, you vouch for the value.
+
+It writes `private_boundary_enforced.evidence.json` and its raw files into the directory. Exit 0 means the file was written, whatever it shows; 2 means no boundary is enforced (nothing is written); 1 means the manifest did not load. The file records, for each of the 13 surfaces, one dial to an undeclared address through the product's own entry point (passed only when it was refused and reached nothing) and a dial to every declared destination (all must be reached), and whether the deployment's resolver answers for a public name the manifest does not declare. **An answer fails the check**: a resolver that forwards queries outside is a path the boundary does not govern. The collector never closes it for you.
+
+Build the report in the same image (`python -m app.services.zero_egress_qualification --evidence-dir DIR --out report.json`), where `SOVRA_PRIVATE_BOUNDARY` names the same manifest: evidence bound to another boundary (another id or digest) reads `failed`, a missing check `incomplete`, evidence from another commit or image `stale`. None of those is ever `passed`. The report applies no age limit to any probe's evidence.
+
+A manifest that does not load stops every process that reads it, and each refused operation records one content-free event, `boundary_manifest_invalid` (the code only: no path, no manifest text).
 
 ## The dataset upload store (FTF-R008-P2c-U)
 

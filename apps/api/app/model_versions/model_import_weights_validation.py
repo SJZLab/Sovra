@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import stat
 import uuid
@@ -133,6 +134,7 @@ from app.model_versions.model_import_validation import (
 )
 from app.model_versions.model_version_crud import _next_version_number
 from app.model_versions.model_version_schema import ModelVersion
+from app.model_versions.tool_call_parser import infer_tool_call_parser
 
 __all__ = [
     "validate_adapter_import",
@@ -205,6 +207,8 @@ class _Facts:
     weights_digest: str
     base_model_revision: str
     chat_template_sha256: str | None
+    # FTF-1006-P2: the engine tool-call parser of the verified template (None: no tool calls)
+    tool_call_parser: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -454,6 +458,19 @@ def _validate_names(manifest: LocalArtifactManifest, kind: str) -> None:
     _parse(lambda: check_file_names([e.relative_path for e in manifest.entries], kind=kind))
 
 
+def _tool_call_parser(tokenizer_bytes: bytes, template_sha256: str | None) -> str | None:
+    """FTF-1006-P2: the engine tool-call parser inferred from the chat template of the validated
+    `tokenizer_config.json` -- the very text `template_sha256` is the digest of, or nothing."""
+    if template_sha256 is None:
+        return None
+    template = json.loads(tokenizer_bytes).get("chat_template")
+    if type(template) is not str or not hmac.compare_digest(
+        hashlib.sha256(template.encode("utf-8")).hexdigest(), template_sha256
+    ):
+        return None
+    return infer_tool_call_parser(template)
+
+
 def _weights_pipeline(artifact: TrainableArtifact, approved_root: Path) -> _Facts:
     _check_artifact(artifact, base=False)
     manifest = _resolve_manifest(artifact, approved_root)
@@ -473,6 +490,10 @@ def _weights_pipeline(artifact: TrainableArtifact, approved_root: Path) -> _Fact
         weights_digest=artifact.weights_digest,
         base_model_revision=artifact.base_model_revision,
         chat_template_sha256=tokenizer.chat_template_sha256,  # type: ignore[attr-defined]
+        tool_call_parser=_tool_call_parser(
+            tokenizer_bytes,
+            tokenizer.chat_template_sha256,  # type: ignore[attr-defined]
+        ),
     )
 
 
@@ -657,6 +678,7 @@ def _finish(
                         base_model_revision=facts.base_model_revision,
                         tokenizer_revision=facts.base_model_revision,
                         chat_template_sha256=facts.chat_template_sha256,
+                        tool_call_parser=facts.tool_call_parser,
                         serving_config_sha256=None,
                         adapter_only=adapter,
                         parent_model_version_id=inputs.parent_model_version_id,

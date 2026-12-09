@@ -10,7 +10,7 @@ internal-placement-integration) asks the resolver from inside every Factory serv
 names resolve, a public name does not, and the same probe without the option is answered.
 
 This proof is static: it reads the compose file, the live test and the runbook. Criterion ids
-FTF-H027P3C3A-COMPOSE, -LIVE, -DOCS, -CHART. Every fault (FAULTS) is applied to a copy of the text
+FTF-H027P3C3A-COMPOSE, -LIVE, -DOCS, -CHART, -EVIDENCE. Every fault (FAULTS) is applied to a copy of the text
 in memory and must be reported; nothing on disk is changed.
 
 Run directly: uv run python3 tests/tasks/test_ftf_h027p3c3a.py
@@ -354,11 +354,34 @@ FAULTS: list[tuple[str, str, str, str]] = [
     ),
     ("helm_readme", "the README silent on the requirement", r"forwards no public name", "x"),
     ("runbook", "the runbook silent on the resolver option", r'`dns: \["127\.0\.0\.1"\]`', "x"),
+    (
+        "placement",
+        "the compact evidence pinned as answered again",
+        r'(?m)^EVIDENCE_DNS_FORWARDING = "no_answer"$',
+        'EVIDENCE_DNS_FORWARDING = "answered"',
+    ),
+    (
+        "production",
+        "the chart evidence pinned as answered again",
+        r'(?m)^EVIDENCE_DNS_FORWARDING = "no_answer"$',
+        'EVIDENCE_DNS_FORWARDING = "answered"',
+    ),
 ]
+
+
+def evidence_problems(texts: dict[str, Any]) -> list[str]:
+    """Both placements pin the per-deployment evidence's `dns_forwarding_closed` (FTF-H027-P3c-2)
+    as `no_answer`: with this slice the check passes, and an answered name is a failure."""
+    return [
+        f"{which}: EVIDENCE_DNS_FORWARDING is {_literal(texts[which], 'EVIDENCE_DNS_FORWARDING')!r}"
+        for which in ("placement", "production")
+        if _literal(texts[which], "EVIDENCE_DNS_FORWARDING") != "no_answer"
+    ]
 
 
 def problems(texts: dict[str, Any]) -> list[str]:
     return [
+        *evidence_problems(texts),
         *compose_problems(texts["compose"]),
         *live_problems(texts["placement"], texts["compose"]),
         *docs_problems(texts["runbook"]),
@@ -395,6 +418,12 @@ def main() -> int:
     check(
         "FTF-H027P3C3A-LIVE",
         f"the live proof asks the resolver inside every Factory service ({found})",
+        not found,
+    )
+    found = evidence_problems(texts)
+    check(
+        "FTF-H027P3C3A-EVIDENCE",
+        f"both placements pin dns_forwarding_closed as no_answer ({found})",
         not found,
     )
     found = docs_problems(texts["runbook"])

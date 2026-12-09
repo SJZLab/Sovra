@@ -12,7 +12,7 @@
 #     issuer (SOVRA_TEMPORAL_JWKS_URL); a call without a valid token naming its namespace and role
 #     in `permissions` is refused. Until the keys are first fetched (OpenBao initialised,
 #     unsealed, and the operator's OIDC key created) every call is refused; the keys are then
-#     cached and refreshed each minute;
+#     cached and refreshed each minute (a refresh against a sealed OpenBao empties them: README);
 #   * the history shard count from the chart (temporal.numHistoryShards), fixed at first start.
 # Usage: start.sh | start.sh config | start.sh health
 #   config -- the init container: copy the image's config directory (the template the entrypoint
@@ -49,7 +49,9 @@ export TEMPORAL_TLS_CLIENT1_CA_CERT=$T/client-ca.crt TEMPORAL_TLS_CLIENT2_CA_CER
 export USE_INTERNAL_FRONTEND=true SERVICES=frontend:internal-frontend:history:matching:worker
 export TEMPORAL_AUTH_AUTHORIZER=default TEMPORAL_AUTH_CLAIM_MAPPER=default
 export TEMPORAL_JWT_KEY_SOURCE1="$SOVRA_TEMPORAL_JWKS_URL" TEMPORAL_JWT_PERMISSIONS_CLAIM=permissions
-# The issuer's keys are refetched every minute; the keys already fetched stay in use meanwhile.
+# The issuer's keys are refetched every minute. A refresh against a sealed OpenBao replaces them
+# with an empty set (its 503 error body reads as no keys), so every call is refused until the
+# next refresh after the unseal (README, "Limits"; L15).
 export TEMPORAL_JWT_KEY_REFRESH=1m
 export TEMPORAL_TLS_INTERNODE_SERVER_NAME=temporal TEMPORAL_TLS_FRONTEND_SERVER_NAME=temporal
 export TEMPORAL_CLI_TLS_CA=$T/ca.crt TEMPORAL_CLI_TLS_CERT=$T/tls.crt TEMPORAL_CLI_TLS_KEY=$T/tls.key

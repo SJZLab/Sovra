@@ -9729,15 +9729,32 @@ FTF-0614:
   proving_symbol: ''
   proving_test: ''
 FTF-0615:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Loop detector
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-11; scenarios=Q16, Q17, Q18; deps=FTF-0601, FTF-0614
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: dcb09b36e9e910a5592296fa3fc68c3e889ad233
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-11; scenarios=Q16, Q17, Q18; deps=FTF-0601, FTF-0614.
+    Built in five slices on the evaluation job runner (workers/evaluation/loop_detector.py
+    ToolLoopDetector and the bounds in workers/evaluation/job_runner.py): S1+S2 the detector and the
+    step limit for tool calls, S3 the stored reason every case ended (migration 0060, the
+    runaway_is_failure CHECK), S4 the model-turn bound and the assistant loop behind the real hook
+    (PR #1336), S5 (PR #1365) the whole set through the worker entry into PostgreSQL 16 and
+    SeaweedFS, each stored row read back through the engine-evidence view: a tool loop and an
+    assistant loop stored as model_fail / loop_detected, the step limit for tool calls and for model
+    turns as max_steps_exceeded, legitimate retries allowed up to the bound and recorded, reads and
+    polls around writes never blocked, a deadline overrun as timeout with later cases halted, and a
+    provider or object-store failure blocked with nothing recorded (Law 17). Certified whole task
+    2026-12-09 by session_01TEaAUzAZZkqwMRVbDkxue3 on dcb09b36 (8 of 9 own faults red on the
+    PostgreSQL proof, the ninth red in the task proof). Owed before release under the real-cloud
+    rule (docs/certifications/gpu-owed.md): an assistant loop and the model-turn bound over real
+    model turns through the organisation's LiteLLM gateway (owner key). Follow-ups: FTF-0615-F1 (the
+    status/reason pair as a database CHECK and on read, migration 0063), FTF-0615-F2 (the gateway
+    proof and a subprocess smoke run of the entry).
+  proof_state: L2-CERTIFIED
+  proving_symbol: ToolLoopDetector
+  proving_test: tests/tasks/test_ftf_0615.py, tests/tasks/test_ftf_0615_s3.py, tests/tasks/test_ftf_0615_s4.py, tests/integration/test_ftf_0615_s3_termination.py, tests/integration/test_ftf_0615_s5_runaway_bounds.py
 FTF-0616:
   certification_state: CERTIFIED
   criticality: MUST
@@ -9946,22 +9963,25 @@ FTF-0707:
   proving_symbol: validate_chat_template
   proving_test: tests/tasks/test_ftf_0707.py
 FTF-0708:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: LoRA integration through Axolotl
-  evidence_hash: ''
+  evidence_hash: 8175d50cc8f269b2ec5c2f1eb28cf9d087c46419
   implementation_state: IMPLEMENTED
   notes: >-
-    CERTIFICATION WITHDRAWN 2026-12-09 by its certifier (session_01TEaAUyQHo9Tw6XNHxkAU36, tree
-    7c783efc): the live command `training-job run` cannot launch a trainer on the real store (it
-    calls `recorder` on a store class that does not have it; on main since PR #1291), so this task's
-    CPU clause is not met on the live path (Law 8). The supervisor-level proofs are correct, but the
-    real launch they used ran with a double of the store. Restored when the fix (in FTF-R003-P5b) is
-    on main with a launch proven on the real store and the certifier says so. Was certified
-    2026-12-08 on tree 2e910111 (slices FTF-0708-P1 PR #1293, FTF-0708-P2 PR #1305, and FTF-R003-P4
-    with F1 and F2). Follow-up FTF-0708-F1. kind=retained_feature; requirements=AF-17;
-    scenarios=Q10, Q13; deps=FTF-0701, FTF-0707, FTF-R003
-  proof_state: L1-PROVEN
+    RECERTIFIED 2026-12-09 by session_01TEaAUyQHo9Tw6XNHxkAU36 on 8175d50c (PR #1343, FTF-R003-P5b):
+    the live `training-job prepare` then `training-job run` launch on the real store, which had
+    withdrawn LoRA training through Axolotl on 2026-12-09, is fixed and proven on PostgreSQL 16 and
+    SeaweedFS. Certification withdrawn earlier on 2026-12-09 by its certifier
+    (session_01TEaAUyQHo9Tw6XNHxkAU36, tree 7c783efc): the live command `training-job run` cannot
+    launch a trainer on the real store (it calls `recorder` on a store class that does not have it;
+    on main since PR #1291), so this task's CPU clause is not met on the live path (Law 8). The
+    supervisor-level proofs are correct, but the real launch they used ran with a double of the
+    store. Restored when the fix (in FTF-R003-P5b) is on main with a launch proven on the real store
+    and the certifier says so. Was certified 2026-12-08 on tree 2e910111 (slices FTF-0708-P1 PR
+    #1293, FTF-0708-P2 PR #1305, and FTF-R003-P4 with F1 and F2). Follow-up FTF-0708-F1.
+    kind=retained_feature; requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0707, FTF-R003
+  proof_state: L2-CERTIFIED
   proving_symbol: training_metrics
   proving_test: tests/tasks/test_ftf_0708_p1.py
 FTF-0708A:
@@ -10006,22 +10026,26 @@ FTF-0709:
   proving_symbol: judge_qlora_eligibility
   proving_test: tests/tasks/test_ftf_0709_p1.py
 FTF-0710:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Preflight train step
-  evidence_hash: ''
+  evidence_hash: 8175d50cc8f269b2ec5c2f1eb28cf9d087c46419
   implementation_state: IMPLEMENTED
   notes: >-
-    CERTIFICATION WITHDRAWN 2026-12-09 by its certifier (session_01TEaAUyQHo9Tw6XNHxkAU36, tree
-    7c783efc): the live command `training-job run` cannot launch a trainer on the real store (it
-    calls `recorder` on a store class that does not have it; on main since PR #1291), so this task's
-    CPU clause is not met on the live path (Law 8). The supervisor-level proofs are correct, but the
-    real launch they used ran with a double of the store. Restored when the fix (in FTF-R003-P5b) is
-    on main with a launch proven on the real store and the certifier says so. Was certified
-    2026-12-08 on tree 20144a04 (slice FTF-0710-P1, PR #1327). Two real-GPU rows stay owed in
-    docs/certifications/gpu-owed.md. Follow-ups FTF-0710-F1 to F4. kind=retained_feature;
-    requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705, FTF-0708, FTF-0709
-  proof_state: L1-PROVEN
+    RECERTIFIED 2026-12-09 by session_01TEaAUyQHo9Tw6XNHxkAU36 on 8175d50c (PR #1343, FTF-R003-P5b):
+    the live `training-job prepare` then `training-job run` launch on the real store, which had
+    withdrawn the preflight train step on 2026-12-09, is fixed and proven on PostgreSQL 16 and
+    SeaweedFS. Certification withdrawn earlier on 2026-12-09 by its certifier
+    (session_01TEaAUyQHo9Tw6XNHxkAU36, tree 7c783efc): the live command `training-job run` cannot
+    launch a trainer on the real store (it calls `recorder` on a store class that does not have it;
+    on main since PR #1291), so this task's CPU clause is not met on the live path (Law 8). The
+    supervisor-level proofs are correct, but the real launch they used ran with a double of the
+    store. Restored when the fix (in FTF-R003-P5b) is on main with a launch proven on the real store
+    and the certifier says so. Was certified 2026-12-08 on tree 20144a04 (slice FTF-0710-P1, PR
+    #1327). Two real-GPU rows stay owed in docs/certifications/gpu-owed.md. Follow-ups FTF-0710-F1
+    to F4. kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705,
+    FTF-0708, FTF-0709
+  proof_state: L2-CERTIFIED
   proving_symbol: check_preflight_memory
   proving_test: tests/tasks/test_ftf_0710_p1.py
 FTF-0711:
@@ -10045,15 +10069,29 @@ FTF-0712:
   proving_symbol: ''
   proving_test: ''
 FTF-0713:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Checkpoint hash manifest
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-09, AF-18; scenarios=Q10, Q13; deps=FTF-0701, FTF-0712
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 5faefb516b2305876a66ddeb4506a11a62ebce08
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-09, AF-18; scenarios=Q10, Q13; deps=FTF-0701, FTF-0712.
+    Every published checkpoint carries a hash manifest with the model (base manifest, component
+    lock, dependency tuple), data (train and validation roles only, role and file hashes, counts),
+    config (training and engine config hashes) and state (every published file and the dataloader
+    position) identities, and its own sha256; resume_eligibility decides full resume per checkpoint,
+    and an adapter-only artifact or a checkpoint missing optimizer, RNG, scheduler or dataloader
+    state can never claim exact resume. P1 built and proved it at the supervisor on real CPU runs;
+    P2 (PR #1375) carries the manifest hash and the base manifest hash on the printed receipt and
+    proves resume through `training-job run` on PostgreSQL 16 as the application role and SeaweedFS
+    (37 of 37 at 5faefb51: a kill at checkpoint 4 resumes to generation 2 with later losses within
+    1e-6; four refusals leave no trainer row and the job tree byte-identical). Certified whole task
+    2026-12-09 by session_01TEaAUyQHo9Tw6XNHxkAU36 on 5faefb51 clause by clause (every own fault red
+    in at least one proof). No real-GPU clause of its own: the owed FTF-0709 QLoRA resume row cannot
+    start unless the checkpoint's manifest entry is eligible.
+  proof_state: L2-CERTIFIED
+  proving_symbol: resume_eligibility
+  proving_test: tests/tasks/test_ftf_0713_p1.py, tests/tasks/test_ftf_0713_p2.py, tests/integration/test_ftf_0713_p2_run.py
 FTF-0714:
   certification_state: NONE
   criticality: MUST
@@ -11611,10 +11649,15 @@ FTF-1006:
     markup in content, a truncated call, a wrong name, arguments that are not a schema-exact JSON
     string carrying the per-check nonce, and an unconsumed tool result all fail); capable only when both
     targets pass; the alias is not bound to the engine here (FTF-1008 binds it) and the second turn
-    proves the template renders a tool result, not comprehension. UNWIRED, disclosed: the ModelVersion capability record (FTF-1001) and the staging
-    deployment (FTF-1008) do not call it yet, so there is no proving_symbol. Real parser and template
-    output on a GPU is proven against a simulated engine and owed on real hardware (gpu-owed row in the
-    PR description).
+    proves the template renders a tool result, not comprehension. FTF-1006-P2a/P2b: the SERVING half
+    is wired: import validation records the engine tool-call parser of the verified template on the
+    model version (model_versions.tool_call_parser), `serving start` in both placements compiles it
+    in only when the verified template still derives it, and readiness (ToolCallReadinessProbe via
+    readiness_probe) needs one auto call, one forced call and a consumed tool result through the
+    serving address. The LITELLM half is still UNWIRED, disclosed: nothing calls the two-target
+    check on a live route yet, so there is no proving_symbol for the task. Real parser and template
+    output on a GPU is proven against a simulated engine and owed on real hardware (gpu-owed rows in
+    the PR descriptions).
   proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1006.py
@@ -11731,69 +11774,73 @@ FTF-1108:
   proving_symbol: ''
   proving_test: ''
 FTF-1201:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: LiteLLM registration capability detection
-  evidence_hash: 3dcee5d602494fa5a15ff8069fb16313305c52fa
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
-    kind=retained_feature; requirements=CAP-02; scenarios=Q21, Q22; deps=FTF-0203, FTF-0202,
-    FTF-0103 (all CERTIFIED, confirmed before relying on them). Path refined from the task
-    packet's own hyphenated packages/litellm-client/... to the real, already-established
-    packages/litellm_client/ package directory (same disclosed refinement FTF-0202 already
-    established -- hyphens are not a valid Python package segment). Freezes the shared phase-12
-    contract pair (packages/contracts/openapi/12-interface.yaml,
+    CERTIFICATION WITHDRAWN 2026-12-09 by the Control plane (finding 2026-12-09 15:55Z, measured
+    against a real pinned LiteLLM 1.81.12 proxy): detect_registration_capability reads GET
+    /user/info without a user_id, and a real proxy_admin management key gets no role in that answer,
+    so every real management key reads malformed_response. Fail-closed, but the task's live clause
+    (report a key that can register routes as capable) was never met against a real gateway: its
+    proofs used a hand-written gateway. Restored only by FTF-1201-F1 (the pinned real proxy in CI
+    and a live proof), judged by an independent certifier. Earlier notes: kind=retained_feature;
+    requirements=CAP-02; scenarios=Q21, Q22; deps=FTF-0203, FTF-0202, FTF-0103 (all CERTIFIED,
+    confirmed before relying on them). Path refined from the task packet's own hyphenated
+    packages/litellm-client/... to the real, already-established packages/litellm_client/ package
+    directory (same disclosed refinement FTF-0202 already established -- hyphens are not a valid
+    Python package segment). Freezes the shared phase-12 contract pair
+    (packages/contracts/openapi/12-interface.yaml,
     packages/contracts/jsonschema/12-domain.schema.json, contract_owner FTF-1201, sole claim on
-    contracts:12 -- no other task in docs/TASK_INDEX.md references phase 12) declaring only the
-    one real route this task actually wires in, per Law 11.
+    contracts:12 -- no other task in docs/TASK_INDEX.md references phase 12) declaring only the one
+    real route this task actually wires in, per Law 11.
     packages/litellm_client/litellm_registration_capability_detection.py::
-    detect_registration_capability is the real detection: calls the gateway's real
-    GET /user/info self-lookup (Section 3/38) through FTF-H006's already-CERTIFIED
-    guarded_fetch, using FTF-0202's already-CERTIFIED resolve_secret_ref to obtain the
-    credential -- exactly the same secret-resolution/outbound-guard composition
-    connection_validation.py (FTF-0203) already established, never duplicated or
-    reimplemented. Only a genuinely observed proxy_admin role is reported
-    management_capable; every other real, documented LiteLLM proxy role (including the
-    read-only proxy_admin_viewer) is inference_only, and every denied/malformed/unreachable
-    probe is its own distinct non-capable state -- this task's own negative_acceptance ("No
-    assumption every virtual key can register routes; lack of bootstrap permission is explicit
-    blocker") is met by construction: the only path that can ever report management_capable is
-    a real proxy_admin value actually present on a real response. Disclosed, version-pinned
-    assumption: this sandbox's outbound network policy blocks docs.litellm.ai
-    (EGRESS_BLOCKED, confirmed via a direct fetch attempt this shift), so the /user/info +
-    user_role signal could not be freshly re-verified against the live docs site this shift;
-    it is cited from LiteLLM's long-stable, versioned public proxy RBAC surface, same
-    evidentiary posture this repository's own already-CERTIFIED FTF-0210/FTF-H005 submissions
-    already established for citing real LiteLLM API surface without a live fetch in-shift.
-    apps/api/app/litellm/connection_routes.py adds the real GET .../connections/litellm/
-    {connection_id}/registration-capability route (organization_admin only, same tenant-scoped
-    session and IDOR-denial pattern as its siblings; refuses a revoked connection, 409). No
-    independent schema change (this task's own database_changes clause): capability is
-    computed fresh per call, never persisted onto LiteLLMConnection.
-    tests/tasks/test_ftf_1201.py (34 no-DB, no-external-egress checks) -- real local HTTPS
-    gateways with a real, freshly generated CA installed into the sandbox's own system trust
-    store; every real, documented non-admin LiteLLM role (proxy_admin_viewer, internal_user,
-    internal_user_viewer, team, customer) individually proven inference_only, never capable;
-    a real 401 reports forbidden; a real malformed/role-less body reports malformed_response;
-    real secret-backend failure states. Own fault injection (Law 1): a regex-based mutation of
-    the real on-disk module widens _MANAGEMENT_CAPABLE_ROLES to include proxy_admin_viewer,
-    run in a fresh subprocess against a real gateway returning that exact role, genuinely
-    reports management_capable -- proving the role check is load-bearing, not decorative --
-    then the file is restored byte-identical (confirmed by a direct bytes comparison).
+    detect_registration_capability is the real detection: calls the gateway's real GET /user/info
+    self-lookup (Section 3/38) through FTF-H006's already-CERTIFIED guarded_fetch, using FTF-0202's
+    already-CERTIFIED resolve_secret_ref to obtain the credential -- exactly the same
+    secret-resolution/outbound-guard composition connection_validation.py (FTF-0203) already
+    established, never duplicated or reimplemented. Only a genuinely observed proxy_admin role is
+    reported management_capable; every other real, documented LiteLLM proxy role (including the
+    read-only proxy_admin_viewer) is inference_only, and every denied/malformed/unreachable probe is
+    its own distinct non-capable state -- this task's own negative_acceptance ("No assumption every
+    virtual key can register routes; lack of bootstrap permission is explicit blocker") is met by
+    construction: the only path that can ever report management_capable is a real proxy_admin value
+    actually present on a real response. Disclosed, version-pinned assumption: this sandbox's
+    outbound network policy blocks docs.litellm.ai (EGRESS_BLOCKED, confirmed via a direct fetch
+    attempt this shift), so the /user/info + user_role signal could not be freshly re-verified
+    against the live docs site this shift; it is cited from LiteLLM's long-stable, versioned public
+    proxy RBAC surface, same evidentiary posture this repository's own already-CERTIFIED
+    FTF-0210/FTF-H005 submissions already established for citing real LiteLLM API surface without a
+    live fetch in-shift. apps/api/app/litellm/connection_routes.py adds the real GET
+    .../connections/litellm/ {connection_id}/registration-capability route (organization_admin only,
+    same tenant-scoped session and IDOR-denial pattern as its siblings; refuses a revoked
+    connection, 409). No independent schema change (this task's own database_changes clause):
+    capability is computed fresh per call, never persisted onto LiteLLMConnection.
+    tests/tasks/test_ftf_1201.py (34 no-DB, no-external-egress checks) -- real local HTTPS gateways
+    with a real, freshly generated CA installed into the sandbox's own system trust store; every
+    real, documented non-admin LiteLLM role (proxy_admin_viewer, internal_user,
+    internal_user_viewer, team, customer) individually proven inference_only, never capable; a real
+    401 reports forbidden; a real malformed/role-less body reports malformed_response; real
+    secret-backend failure states. Own fault injection (Law 1): a regex-based mutation of the real
+    on-disk module widens _MANAGEMENT_CAPABLE_ROLES to include proxy_admin_viewer, run in a fresh
+    subprocess against a real gateway returning that exact role, genuinely reports
+    management_capable -- proving the role check is load-bearing, not decorative -- then the file is
+    restored byte-identical (confirmed by a direct bytes comparison).
     tests/integration/test_ftf_1201_registration_capability.py (real live-Postgres + real local
     gateway proof, 13 checks) -- two real organizations, a real uvicorn server, real
     create/detect/revoke through the actual FastAPI route (never a direct call to
-    detect_registration_capability bypassing the HTTP layer); a real proxy_admin gateway
-    reports management_capable; a real proxy_admin_viewer gateway reports inference_only at
-    the same 200 HTTP status (negative_acceptance lives in the response body, matching
-    FTF-0203's own established convention); the cross-organization IDOR case denied
-    identically to missing (404); a real revoke followed by a real capability-detection
-    attempt refused (409). .github/workflows/ci.yml wires the no-DB suite into the gate job
-    and adds litellm-registration-capability-integration (real Postgres service, same pinned
-    image digest every other integration job in this file already uses).
-    Not self-certified (Law 4) -- independent Control-plane L2 review and a real CI run on the
-    opened PR are required before certification.
-  proof_state: L2-CERTIFIED
+    detect_registration_capability bypassing the HTTP layer); a real proxy_admin gateway reports
+    management_capable; a real proxy_admin_viewer gateway reports inference_only at the same 200
+    HTTP status (negative_acceptance lives in the response body, matching FTF-0203's own established
+    convention); the cross-organization IDOR case denied identically to missing (404); a real revoke
+    followed by a real capability-detection attempt refused (409). .github/workflows/ci.yml wires
+    the no-DB suite into the gate job and adds litellm-registration-capability-integration (real
+    Postgres service, same pinned image digest every other integration job in this file already
+    uses). Not self-certified (Law 4) -- independent Control-plane L2 review and a real CI run on
+    the opened PR are required before certification.
+  proof_state: L1-PROVEN
   proving_symbol: detect_registration_capability
   proving_test: tests/tasks/test_ftf_1201.py
 FTF-1202:
@@ -14714,7 +14761,7 @@ FTF-H012:
   certification_state: CERTIFIED
   criticality: MUST
   description: Concrete S3, PostgreSQL and REST/trace source ingestion
-  evidence_hash: 07cf3b2ab1fb27168d875d44978ac6fdb1d426d0
+  evidence_hash: f0841c81be85b70e16af00df44ed777bcaffbf40
   implementation_state: IMPLEMENTED
   notes: >-
     kind=audit_hardening; requirements=AF-02, AF-15; scenarios=Q09; deps=FTF-0500B, FTF-0500C,
@@ -15111,21 +15158,32 @@ FTF-R002:
   proving_symbol: build_component_binding_router
   proving_test: tests/tasks/test_ftf_r002.py
 FTF-R003:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Integrate Axolotl behind the real training worker
-  evidence_hash: ''
-  implementation_state: ABSENT
+  evidence_hash: 4ed2651ab48e74f266069ec521aece24e1ac2d14
+  implementation_state: IMPLEMENTED
   notes: >-
     kind=reuse_architecture; requirements=CAP-09, CAP-19; scenarios=Q10, Q13, Q35; deps=FTF-R002,
-    FTF-0701, FTF-0707. Slice P1 (PR #1141, merge 69afddc9) CERTIFIED 2026-12-02: compile_axolotl_inputs
-    compiles an approved configuration into inputs the pinned Axolotl 0.21.1 release validates, and
-    refuses plugins, custom code, remote references, telemetry and held-out data. Library-only until
-    slice P2 (supervisor, component lock, run_training_job wiring); P3 is the real CPU training proof;
-    QLoRA and GPU clauses are BLOCKED_EXTERNAL. The parent entry stays as it is until P2 wires it.
-  proof_state: UNPROVEN
+    FTF-0701, FTF-0707. Axolotl 0.21.1 runs behind the real training worker: P1 compiles an approved
+    configuration into inputs the pinned release validates and refuses plugins, custom code, remote
+    references, telemetry and held-out data; P2 the supervisor, component lock and a child
+    environment built from nothing; P3 the real CPU run (finite loss and adapter gradients,
+    content-checked checkpoints, kill and resume); P4 the lease (read, first beat, beating, lost
+    lease) and the compiled wall-clock budget; P5a the dataset mount; P5b `training-job prepare` on
+    the approved locked dataset version and `training-job run` on it, live as the application role
+    on PostgreSQL 16 and SeaweedFS; P5c (PR #1368) the worker's base-artifact fetch policy derived
+    only from the enforced boundary's training surface, so a worker command loads the base from the
+    Factory's private-address store and an undeclared store is refused with no request. Certified
+    whole task 2026-12-09 by session_01TEaAUyQHo9Tw6XNHxkAU36 on 4ed2651a clause by clause (6 of 8
+    own faults red on the policy function, the other two fail closed downstream; the boundary
+    certifier's three faults red with torch). QLoRA artifact and resume, the cuda run under a lease,
+    prepare on cuda and real gradients on a qualified model family are owed on a real GPU before
+    release (docs/certifications/gpu-owed.md, FTF-R003 and FTF-0709 rows). What invokes prepare then
+    run in production (the Temporal activity) is FTF-0801.
+  proof_state: L2-CERTIFIED
   proving_symbol: run_compiled_job
-  proving_test: tests/tasks/test_ftf_r003_p4.py
+  proving_test: tests/tasks/test_ftf_r003_p4.py, tests/tasks/test_ftf_r003_p5b.py, tests/tasks/test_ftf_r003_p5c.py, tests/integration/test_ftf_r003_p3_real_run.py, tests/integration/test_ftf_r003_p5b_prepare_run.py
 FTF-R004:
   certification_state: PROVISIONAL
   criticality: MUST

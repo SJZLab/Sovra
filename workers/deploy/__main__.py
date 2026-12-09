@@ -99,7 +99,9 @@ SERVING_START_HELP = (
     "(SOVRA_SERVING_BYOC_KEY_SECRET, SOVRA_SERVING_BYOC_KEY_SECRET_KEY). Job admission "
     "admits exactly those two on the serving pod, the claim mounted read-only, and refuses any "
     "other volume or Secret reference; weights on the claim that differ from the approved "
-    "artifact's digest are refused before the engine starts."
+    "artifact's digest are refused before the engine starts. "
+    "SOVRA_SERVING_BYOC_PRIORITY_CLASS names the PriorityClass the serving pod runs in, so a "
+    "cluster that ranks serving above training keeps it in place; unset, the pod names none."
 )
 
 
@@ -129,6 +131,21 @@ def _parser() -> argparse.ArgumentParser:
     pod.set_defaults(starting=False, act=None)
     pod.add_argument("--plan-part", action="append", required=True)
     return parser
+
+
+def _answer(result: Any, store: Any, project_id: uuid.UUID) -> dict[str, object]:
+    """The command's JSON answer. FTF-1006-P2: a `status` also says whether the deployment's
+    model version serves tool calls (`served` | `not_served` | `unknown`), read from the parser
+    recorded on that version -- a version with no recorded parser is served without them."""
+    body: dict[str, object] = result.to_dict()
+    if isinstance(result, ServingStatus):
+        lookup = getattr(store, "tool_calls", None)
+        body["tool_calls"] = (
+            lookup(project_id, uuid.UUID(result.deployment.model_version_id))
+            if callable(lookup)
+            else "unknown"
+        )
+    return body
 
 
 def _print(document: Mapping[str, object]) -> None:
@@ -284,7 +301,7 @@ def _byoc(
     else:
         action = {"status": controller.status, "stop": controller.stop}[args.command]
         result = action(project_id, _uuid(args.deployment_id))
-    _print(result.to_dict())
+    _print(_answer(result, store, project_id))
     ok = not isinstance(result, ServingOutcome) or result.ok
     return EXIT_OK if ok else EXIT_BLOCKED
 
@@ -426,7 +443,7 @@ def _main(
                 signal.signal(sig, handler)
     else:
         result = args.act(controller, project_id, deployment_id)
-    _print(result.to_dict())
+    _print(_answer(result, store, project_id))
     ok = not isinstance(result, ServingOutcome) or result.ok
     return EXIT_OK if ok else EXIT_BLOCKED
 

@@ -352,7 +352,11 @@ def test_resolvers() -> None:
                     and str(out) == acquisition_egress.ACQUISITION_REFUSAL_MESSAGE
                     and getattr(out, "code", None) == "acquisition_destination_refused"
                     and reached == 0
-                    and events == (("source", "acquisition_destination_refused"),),
+                    # FTF-H027-P3c-2: a manifest that does not load is first recorded where
+                    # it is loaded (`boundary_manifest_invalid`), then the module's refusal.
+                    and events
+                    == (("unknown", "boundary_manifest_invalid"),) * (boundary == "broken")
+                    + (("source", "acquisition_destination_refused"),),
                 )
             else:
                 check(

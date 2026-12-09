@@ -20,6 +20,11 @@ servers and the real boundary transport, one routed-against-refused pair per sur
             then pinned to the declared endpoint's validated address (`hostaddr`).
   data      the platform database engine (`create_platform_engine`): refused at start with
             a content-free error naming the surface, pinned when declared.
+  training  the base-artifact fetch of `training-job prepare`
+            (`workers.training.training_job_prepare.prepare_job`, whose `fetch` default is the
+            boundary-routed one and which `workers.training.__main__` calls with no fetch of
+            its own): routed against refused through `prepare_job` itself, and refused through
+            the live command (`workers.training.__main__.main`) with its fetch not substituted.
 
 For each: routed -- the call reaches the stand-in through the boundary on that surface only;
 refused -- nothing declared: the module's typed refusal, no request, exactly one boundary
@@ -719,14 +724,21 @@ def test_platform_database() -> None:
     }
     import inspect
 
-    from workers.training import base_artifact_loading, training_run
+    from workers.training import __main__ as training_cli
+    from workers.training import base_artifact_loading, training_job_prepare
 
     check(
         "FTF-H027-P4C-B-TRAINING",
-        "a training run fetches its base artifact through the boundary-routed default, never "
-        "a raw override of prepare_training_job's",
-        inspect.signature(training_run.run_training_job).parameters["fetch"].default
+        "`training-job prepare` fetches its base artifact through the boundary-routed default, "
+        "never a raw override of prepare_training_job's",
+        inspect.signature(training_job_prepare.prepare_job).parameters["fetch"].default
         is base_artifact_loading._fetch_in_boundary,
+    )
+    check(
+        "FTF-H027-P4C-B-TRAINING",
+        "the `training-job prepare` entry point passes no fetch of its own in production "
+        f"(ARTIFACT_FETCH={training_cli.ARTIFACT_FETCH!r}): prepare_job's default is the fetch",
+        training_cli.ARTIFACT_FETCH is None,
     )
     for path, call in sites.items():
         check(
@@ -800,21 +812,38 @@ def test_deadline_through_boundary() -> None:
 # -- a training run's base-artifact fetch on `training` --------------------------------------
 
 
-def test_training_run() -> None:
-    """Control-plane ruling: routed against refused through `run_training_job` itself (its
-    default fetch), not only through `prepare_training_job`."""
+def test_training_job_prepare() -> None:
+    """Control-plane ruling: routed against refused through the stage that receives the fetch
+    default itself, not only through `prepare_training_job`. That stage is `training-job
+    prepare` (`training_job_prepare.prepare_job`, reached from `workers.training.__main__`).
+
+    Two halves, neither substituting the fetch:
+
+      - `prepare_job` with its own default fetch and a connection policy that admits the
+        stand-in store: routed on `training` only when declared, refused when not. (Since
+        FTF-R003-P5c the command derives that policy itself from the declared endpoint;
+        routed through the command with no policy given is tests/tasks/test_ftf_r003_p5c.py.)
+      - the live command (`workers.training.__main__.main`, `ARTIFACT_FETCH` left at None)
+        against a store its default policy accepts by shape (https, port 443): with the
+        store outside the boundary it ends BLOCKED `artifact_location_denied`, refused by the
+        boundary on `training` before any socket.
+    """
+    import io
     import tempfile
+    import uuid
 
     sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+    import ftf_r003_live as live
     import test_ftf_0706 as t6
-    from workers.training import training_run
-    from workers.training.nvidia_environment_validation import EnvironmentRequirements
+    from workers.training import __main__ as cli
+    from workers.training import training_job_prepare as tp
+    from workers.training.object_store_probe import ENV_VARS
 
     from app.artifacts.private_s3_artifact_resolver import PrivateS3ConnectionConfig
 
     cid = "FTF-H027-P4C-B-TRAINING"
     case = t6.build_case()
-    # A CPU-proof run takes fp32 LoRA only; the fetch happens before anything needs a GPU.
+    # `--device cpu` takes fp32 LoRA only; the fetch happens before anything needs a GPU.
     config = t6.rehash(
         case.config, lambda doc: doc["precision"].__setitem__("compute_dtype", "fp32")
     )
@@ -825,27 +854,102 @@ def test_training_run() -> None:
         tenant_key_prefix=t6.TENANT,
     )
 
-    def run() -> Any:
-        root = Path(tempfile.mkdtemp(prefix="p4cb-train-"))
-        return _outcome(
-            lambda: training_run.run_training_job(
-                config,
-                case.artifact,
-                profile="cpu_proof",
-                environment=EnvironmentRequirements(
-                    min_gpu_vram_gb=1,
-                    require_bf16=False,
-                    storage_path=str(root),
-                    min_free_storage_bytes=1,
-                    object_store=None,
-                ),
-                connection=connection,
-                workspace_root=root,
-                mount_datasets=lambda data_dir: data_dir.mkdir(mode=0o700),
+    class Source:
+        """The stored job (`JOB_SOURCE`): the fixture's verified config and artifact row."""
+
+        def resolve(self, project_id: uuid.UUID, experiment_id: uuid.UUID) -> Any:
+            return tp.JobInputs(
+                config=config,
+                artifact=case.artifact,
+                mount=lambda data_dir: data_dir.mkdir(mode=0o700),
                 splits_of=lambda _mounted: (),
-                policy=POLICY,
             )
+
+    roots: list[Path] = []
+
+    def workspace() -> Path:
+        roots.append(Path(tempfile.mkdtemp(prefix="p4cb-train-")))
+        return roots[-1]
+
+    def run() -> Any:
+        request = tp.PrepareRequest(
+            organization_id=uuid.UUID(live.ORG),
+            project_id=live.PROJECT,
+            experiment_id=live.EXPERIMENT,
+            job_id=live.JOB,
+            lease_id=live.LEASE,
+            holder_ref=live.HOLDER,
+            worker_id=live.WORKER,
+            workspace_root=workspace(),
+            device="cpu",
         )
+        # No `fetch=`: prepare_job's own default is under test.
+        with live.bounded("prepare_job"):
+            return _outcome(
+                lambda: tp.prepare_job(
+                    request,
+                    server_key=live.KEY,
+                    store=live.Store(),
+                    source=Source,
+                    connection=lambda: connection,
+                    leased_device_uuid=lambda: live.DEVICE_UUID,
+                    profiles=lambda: None,
+                    policy=POLICY,
+                )
+            )
+
+    def command(endpoint: dict[str, Any]) -> tuple[int, dict[str, Any], list[Any]]:
+        """`training-job prepare` through `main`, every seam but the fetch standing in:
+        `ARTIFACT_FETCH` stays None, as in production."""
+        store = live.Store()
+        lease_rows = types.SimpleNamespace(
+            get=lambda _id: types.SimpleNamespace(device_uuid=live.DEVICE_UUID)
+        )
+        patches: dict[str, Any] = {
+            "BYOC_IDENTITY_KEY": lambda environ: live.KEY,
+            "HEARTBEAT_STORE": lambda environ, org, server_key: store,
+            "LEASE_STORE": lambda environ, org: lease_rows,
+            "HARDWARE_PROFILES": lambda environ, org: None,
+            "JOB_SOURCE": lambda environ, org: Source(),
+        }
+        flags = {
+            "--organization-id": live.ORG,
+            "--project-id": live.PROJECT,
+            "--experiment-id": live.EXPERIMENT,
+            "--job-id": live.JOB,
+            "--lease-id": live.LEASE,
+            "--holder-ref": live.HOLDER,
+            "--worker-id": live.WORKER,
+            "--artifact-bucket": t6.BUCKET,
+            "--tenant-key-prefix": t6.TENANT,
+            "--device": "cpu",
+            "--work-dir": str(workspace()),
+        }
+        argv = ["training-job", "prepare"] + [x for pair in flags.items() for x in pair]
+        values = {
+            "scheme": str(endpoint["scheme"]),
+            "host": str(endpoint["host"]),
+            "port": str(endpoint["port"]),
+            "region": "us-east-1",
+            "access_key": "worker",
+            "secret_key": "worker-secret",
+        }
+        env = {ENV_VARS[name]: value for name, value in values.items()}
+        saved = {name: getattr(cli, name) for name in patches}
+        out, err = io.StringIO(), io.StringIO()
+        fetch_seam = cli.ARTIFACT_FETCH
+        try:
+            for name, value in patches.items():
+                setattr(cli, name, value)
+            guard = live.bounded("training-job prepare")
+            with guard, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(argv, env=env)
+        finally:
+            for name, value in saved.items():
+                setattr(cli, name, value)
+        text = out.getvalue().strip()
+        printed = json.loads(text) if text else {"stderr": err.getvalue()}
+        return code, printed, [fetch_seam, store.beats]
 
     seen: list[str] = []
     real_open = pb.open_boundary_stream
@@ -861,11 +965,12 @@ def test_training_run() -> None:
             routed = run()
         check(
             cid,
-            f"declared on training: run_training_job's default fetch reaches the store through "
+            f"declared on training: prepare_job's default fetch reaches the store through "
             f"the boundary on training only ({routed!r})",
             SERVER.requests > before_req
             and set(seen[before_seen:]) == {"training"}
-            and getattr(routed, "code", None) != "artifact_location_denied",
+            and type(routed) is tp.PrepareOutcome
+            and routed.code != "artifact_location_denied",
         )
         for label, boundary in (
             ("nothing declared", _boundary()),
@@ -878,12 +983,68 @@ def test_training_run() -> None:
                 events = pb.refusal_events()[events_before:]
             check(
                 cid,
-                f"{label}: the run fails closed as artifact_location_denied with no request "
-                f"and one refusal event on training ({refused!r}, {events})",
-                getattr(refused, "code", None) == "artifact_location_denied"
+                f"{label}: prepare fails closed as artifact_location_denied with no request, "
+                f"one refusal event on training and no job directory left ({refused!r}, "
+                f"{events})",
+                type(refused) is tp.PrepareOutcome
+                and (refused.status, refused.code, refused.reason)
+                == ("BLOCKED", "artifact_location_denied", "outside_the_connection_policy")
                 and SERVER.requests == before
                 and len(events) == 1
-                and events[0][0] == "training",
+                and events[0][0] == "training"
+                and list(roots[-1].iterdir()) == [],
+            )
+        # The live command, its fetch not substituted. Its default connection policy takes an
+        # https store on 443, so that is the store named; nothing is ever sent to it.
+        remote = {
+            "name": "store",
+            "scheme": "https",
+            "host": "127.0.0.1",
+            "port": 443,
+            "network": "127.0.0.1/32",
+        }
+        connects: list[Any] = []
+        real_connect = socket.socket.connect
+
+        def recording(sock: socket.socket, address: Any) -> Any:
+            connects.append(address)
+            return real_connect(sock, address)
+
+        for label, boundary in (
+            ("nothing declared", _boundary()),
+            ("declared only on data", _boundary(data=[remote])),
+        ):
+            connects.clear()
+            with _ProcessBoundary(boundary):
+                before, before_seen = SERVER.requests, len(seen)
+                events_before = len(pb.refusal_events())
+                socket.socket.connect = recording  # type: ignore[method-assign,assignment]
+                try:
+                    exit_code, printed, (fetch_seam, beats) = command(remote)
+                finally:
+                    socket.socket.connect = real_connect  # type: ignore[method-assign]
+                events = pb.refusal_events()[events_before:]
+            check(
+                cid,
+                f"{label}: the live `training-job prepare` command, its fetch left at the "
+                f"production default, ends BLOCKED artifact_location_denied (exit "
+                f"{exit_code}, {printed}), refused by the boundary on training ({events}, "
+                f"{seen[before_seen:]}) before any socket ({connects}) or beat",
+                fetch_seam is None
+                and exit_code == cli.EXIT_BLOCKED
+                and printed
+                == {
+                    "status": "BLOCKED",
+                    "code": "artifact_location_denied",
+                    "reason": "outside_the_connection_policy",
+                }
+                and set(seen[before_seen:]) == {"training"}
+                and len(events) == 1
+                and events[0][0] == "training"
+                and connects == []
+                and SERVER.requests == before
+                and beats == []
+                and list(roots[-1].iterdir()) == [],
             )
     finally:
         pb.open_boundary_stream = real_open
@@ -891,7 +1052,7 @@ def test_training_run() -> None:
 
 # Raw transports that must never be handed around as a value (a parameter default or a call
 # argument) where a boundary-routed helper exists: passing one silently replaces the routed
-# default of whatever receives it (the run_training_job finding).
+# default of whatever receives it (the finding on the training stage, now `prepare_job`).
 _RAW_VALUES = {"guarded_fetch", "guarded_stream_fetch", "urlopen"}
 
 
@@ -1355,6 +1516,12 @@ _QUALIFIED_ONLY = {"create_connection": "socket", "connect": "psycopg"}
 
 # (path, function name) -> why it is allowed to call a raw transport.
 SWEEP_ALLOWED: dict[tuple[str, str], str] = {
+    # FTF-H027-P3c-2: the evidence collector's control dial -- a plain connection to its own
+    # loopback listener, made WITHOUT the boundary on purpose, to show the listener is
+    # reachable when a refused dial reached nothing. Loopback literal, no content sent.
+    ("apps/api/app/services/private_boundary_evidence.py", "_control"): (
+        "excluded: the collector's control dial to its own loopback listener"
+    ),
     ("packages/litellm_client/gateway_transport.py", "gateway_fetch"): "routed: gateway",
     ("packages/litellm_client/gateway_transport.py", "gateway_stream_fetch"): "routed: gateway",
     ("packages/litellm_client/secret_manager_integration.py", "_open"): "routed: secrets",
@@ -1689,7 +1856,8 @@ TARGETS = {
     / "apps/api/app/datasets/database_api_trace_source_contract_and_fail_closed_validation.py",
     "database": ROOT / "packages" / "security" / "boundary_database.py",
     "alembic": ROOT / "apps" / "api" / "alembic" / "env.py",
-    "training_run": ROOT / "workers" / "training" / "training_run.py",
+    "training_job_prepare": ROOT / "workers" / "training" / "training_job_prepare.py",
+    "training_cli": ROOT / "workers" / "training" / "__main__.py",
     "evidence": ROOT / "packages" / "security" / "zero_egress_qualification_report.py",
 }
 
@@ -1911,11 +2079,25 @@ FAULTS: list[tuple[str, str, str, str]] = [
         '            "source",\n',
     ),
     (
-        "training_run",
-        "a training run overriding the routed fetch with the raw transport",
-        r"    fetch: Callable\[\.\.\., GuardedResponse\] = _fetch_in_boundary,",
-        "    fetch: Callable[..., GuardedResponse] = __import__("
+        "training_job_prepare",
+        "`training-job prepare` overriding the routed fetch with the raw transport",
+        r"    fetch: Callable\[\.\.\., Any\] = _fetch_in_boundary,",
+        "    fetch: Callable[..., Any] = __import__("
         '"packages.security.outbound_guard", fromlist=["x"]).guarded_fetch,',
+    ),
+    (
+        "training_cli",
+        "the `training-job prepare` entry point passing a raw transport of its own",
+        r"ARTIFACT_FETCH: Callable\[\.\.\., Any\] \| None = None\n",
+        "ARTIFACT_FETCH: Callable[..., Any] | None = __import__("
+        '"packages.security.outbound_guard", fromlist=["x"]).guarded_fetch\n',
+    ),
+    (
+        "training_cli",
+        "the `training-job prepare` entry point dropping prepare_job's routed default",
+        r"    fetch = \{\} if ARTIFACT_FETCH is None else \{\"fetch\": ARTIFACT_FETCH\}\n",
+        '    fetch = {"fetch": __import__('
+        '"packages.security.outbound_guard", fromlist=["x"]).guarded_fetch}\n',
     ),
     (
         "trace",
@@ -2379,7 +2561,7 @@ def main() -> int:
     test_platform_database()
     test_deadline_through_boundary()
     test_env_gate()
-    test_training_run()
+    test_training_job_prepare()
     test_raw_transport_not_passed()
     test_evidence_surfaces()
     test_bindings_and_entry_points()

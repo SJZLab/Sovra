@@ -187,6 +187,7 @@ class Gate:
             adapter_only=False,
             trainable_artifact_id=uuid.uuid4(),
             weights_digest=DIGEST,
+            tool_call_parser=None,
         )
         self.artifact = types.SimpleNamespace(source_type="local_filesystem", source_uri="m/x")
         self.missing = False

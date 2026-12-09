@@ -47,7 +47,8 @@ from steps per task, with the denominator stated (FTF-0618). It is the queryable
 of truth for why a case ended (loop rate, retry rate, steps per task, FTF-0618):
 a loop, a step-limit end, a policy refusal and the model's own refusal all classify REFUSAL and
 all score `model_fail`, so no rate of "model refusals" may be computed from the category or the
-classification alone. A loop or a step-limit end is only ever a `model_fail` (Section 69.2: a
+classification alone. Each status admits a closed set of reasons (FTF-0615 S4): `pass` only
+`completed`, and a loop or a step-limit end is only ever a `model_fail` (Section 69.2: a
 runaway is a failed outcome, never cancelled or an infrastructure error). The reason, detection
 and unit are set together or not at all, and steps with them except where no count exists; a run
 recorded before the migration has none, and its result document (and `result_sha256`) is
@@ -216,9 +217,24 @@ _UNOBSERVED: Final = {"active": False, "state_unobservable": False, "calls_unobs
 _REPORTS: Final = {"tool_dispatch": False, "model_turn": False, "reported_tool_call": True}
 _TURNS: Final = {"tool_dispatch": False, "model_turn": True, "reported_tool_call": False}
 _DISPATCHES: Final = {"tool_dispatch": True, "model_turn": False, "reported_tool_call": False}
-# a runaway is a scored failure, never cancelled or an infrastructure error (Section 69.2)
-_RUNAWAY: Final = {"loop_detected": True, "max_steps_exceeded": True}
-_MODEL_FAIL: Final = {"model_fail": True}
+# FTF-0615 S4: the reasons each status admits (one mapping; a status missing here admits none).
+# - `pass` only `completed`: a case the runner ended for any other reason never passed;
+# - `model_fail` the scored failures of the agent itself: its own error result, a call outside
+#   the tool policy, and the two runaways (Section 69.2: a loop or a step-limit end is a failed
+#   outcome, never cancelled or an infrastructure error -- so no other status admits them);
+# - every other status any reason but a runaway: the bridge can end a case as a timeout, a
+#   cancellation or an infrastructure error whatever the runner made of it.
+_RUNAWAYS: Final = frozenset({"loop_detected", "max_steps_exceeded"})
+_NOT_A_RUNAWAY: Final = frozenset(TERMINATION_REASONS) - _RUNAWAYS
+_REASONS_BY_STATUS: Final[Mapping[str, frozenset[str]]] = {
+    "pass": frozenset({"completed"}),
+    "model_fail": frozenset({"error", "tool_policy_violation"}) | _RUNAWAYS,
+    "tool_fail": _NOT_A_RUNAWAY,
+    "infra_error": _NOT_A_RUNAWAY,
+    "timeout": _NOT_A_RUNAWAY,
+    "cancelled": _NOT_A_RUNAWAY,
+    "not_run": _NOT_A_RUNAWAY,
+}
 _MAX_STEPS_STORED: Final = 1_000_000
 # the reasons of a case that was invoked and returned no AdapterInvokeResult
 _NO_RESULT: Final = {
@@ -490,11 +506,19 @@ def canonical_sha256(document: Mapping[str, Any]) -> str:
 
 
 def _verified(run: EvaluationRun, cases: Sequence[EvaluationCaseResult]) -> EvaluationRun:
-    """The row, only if its stored columns and case rows still hash to its `result_sha256`."""
+    """The row, only if its stored columns and case rows still hash to its `result_sha256` and
+    every case's status admits its stored termination reason (FTF-0615 F1: a self-consistent row,
+    its hash rewritten with it, is still refused for a pair outside `_REASONS_BY_STATUS`)."""
     recomputed = canonical_sha256(result_document(run, cases))
     stored = run.result_sha256
     if type(stored) is not str or not hmac.compare_digest(recomputed.encode(), stored.encode()):
         raise _fail("evaluation_run_integrity_failed")
+    for case in cases:
+        reason = case.termination_reason
+        # a run recorded before the termination columns has none; any stored reason is read
+        # against its status's closed set exactly as on write (a status missing admits none)
+        if reason is not None and reason not in _REASONS_BY_STATUS.get(case.status, frozenset()):
+            raise _fail("evaluation_run_integrity_failed")
     return run
 
 
@@ -554,7 +578,12 @@ def _termination(termination: object, category: str) -> dict[str, Any]:
         raise _fail("invalid_evaluation_run")
     reason, detection = termination.reason, termination.tool_loop_detection
     steps, unit, retries = termination.steps_used, termination.step_unit, termination.retries
-    if reason not in TERMINATION_REASONS or detection not in TOOL_LOOP_DETECTION:
+    # the reason is read against its status's closed set once, exactly (no trimmed or re-cased
+    # form): a reason the status does not admit, or no reason at all, is refused here
+    admitted = _REASONS_BY_STATUS.get(category, frozenset())
+    if type(reason) is not str or reason not in admitted:
+        raise _fail("invalid_evaluation_run")  # e.g. a pass that did not complete, a runaway
+    if detection not in TOOL_LOOP_DETECTION:
         raise _fail("invalid_evaluation_run")
     if unit not in STEP_UNITS:
         raise _fail("invalid_evaluation_run")
@@ -580,8 +609,6 @@ def _termination(termination: object, category: str) -> dict[str, Any]:
         raise _fail("invalid_evaluation_run")
     if _DISPATCHES[unit] and retries is not None and steps is not None and retries > steps:
         raise _fail("invalid_evaluation_run")  # a retry is a tool dispatch
-    if _RUNAWAY.get(reason, False) and not _MODEL_FAIL.get(category, False):
-        raise _fail("invalid_evaluation_run")  # a runaway is never cancelled or an infra error
     return dict(zip(TERMINATION_COLUMNS, (reason, detection, steps, unit, retries), strict=True))
 
 

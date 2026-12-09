@@ -556,6 +556,13 @@ export const PHRASES = {
   },
   shellMissing: { en: "Missing {fields}.", ar: "قيم ناقصة: {fields}." },
   shellStartAgain: { en: "Start again", ar: "ابدأ من جديد" },
+  // FTF-WEB-LOCALE: the front door "/" in both languages.
+  shellSignIn: { en: "Sign in", ar: "تسجيل الدخول" },
+  shellOpen: { en: "Open", ar: "فتح" },
+  shellDoorApiUnset: {
+    en: "{name} is not set, so sign-in cannot reach the API.",
+    ar: "لم يُضبط {name}، لذا لا يمكن لتسجيل الدخول الوصول إلى الواجهة البرمجية.",
+  },
   shellLanguage: { en: "Language", ar: "اللغة" },
   shellEnglishOnly: {
     en: "This page is available in English only.",

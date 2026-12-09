@@ -31,9 +31,12 @@ without a further call (not that it understood the result); `capable` means the 
 answers correctly, and binding the alias to this engine is the staging deployment's (FTF-1008)
 job.
 
-Not wired into a running caller yet (the ModelVersion capability record of FTF-1001 and the staging
-deployment of FTF-1008 are its consumers); disclosed in docs/spec-matrix.yaml. Real parser and
-template output on a GPU is proven against a simulated engine and owed on real hardware.
+FTF-1006-P2b wires the SERVING half into live serving: `ToolCallReadinessProbe` (chosen by the
+controller's `readiness_probe` in both placements whenever a tool-call parser is compiled in)
+runs `check_serving` -- an AUTO call first, then the forced call and the tool result -- and the
+deployment never reads ready while it fails. The two-target `check` (serving and LiteLLM) has no
+running caller yet; disclosed in docs/spec-matrix.yaml. Real parser and template output on a GPU
+is proven against a simulated engine and owed on real hardware.
 """
 
 from __future__ import annotations
@@ -47,15 +50,22 @@ from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import _http, _json
+from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
+    EngineProbe,
+    ProbeResult,
+    _http,
+    _json,
+)
 
 __all__ = [
+    "AUTO_STEP",
     "MAX_TOKENS",
     "PROBE_STEPS",
     "TOOL_ARGUMENTS_SCHEMA",
     "TOOL_NAME",
     "TargetReport",
     "ToolCallCompatibility",
+    "ToolCallReadinessProbe",
     "ToolCallReport",
 ]
 
@@ -73,6 +83,7 @@ TOOL_ARGUMENTS_SCHEMA: Final[Mapping[str, object]] = {
 }
 MAX_TOKENS: Final = 256
 PROBE_STEPS: Final = ("tool_call", "tool_result")
+AUTO_STEP: Final = "tool_call_auto"
 
 # the Python type each property of TOOL_ARGUMENTS_SCHEMA must have (a bool is not an int here)
 _PROPERTY_TYPES: Final[Mapping[str, type]] = {"order_id": str, "include_history": bool}
@@ -245,10 +256,40 @@ class ToolCallCompatibility:
                 return ToolCallReport(False, f"{report.target}:{report.code}", serving, litellm)
         return ToolCallReport(True, "compatible", serving, litellm)
 
-    def _target(self, target: str, base: str, model: str, api_key: str) -> TargetReport:
+    def check_serving(
+        self,
+        *,
+        serving_endpoint: str,
+        served_model_name: str,
+        serving_api_key: str,
+        max_tokens: int = MAX_TOKENS,
+    ) -> TargetReport:
+        """The serving half alone, for the readiness of a deployment (FTF-1006-P2). It adds one
+        step before the forced call: the same request with `tool_choice` "auto". A forced call
+        can be built by the engine itself; only an auto call has to come out of the engine's
+        configured tool-call parser, so only this step sees a wrong one."""
+        return self._target(
+            "serving",
+            f"http://{serving_endpoint}",
+            served_model_name,
+            serving_api_key,
+            auto=True,
+            max_tokens=min(MAX_TOKENS, max_tokens),
+        )
+
+    def _target(
+        self,
+        target: str,
+        base: str,
+        model: str,
+        api_key: str,
+        *,
+        auto: bool = False,
+        max_tokens: int = MAX_TOKENS,
+    ) -> TargetReport:
         steps: list[tuple[str, int]] = []
         try:
-            self._run(base, model, api_key, steps)
+            self._run(base, model, api_key, steps, auto=auto, max_tokens=max_tokens)
         except _Refused as refused:
             return TargetReport(target, False, refused.code, tuple(steps))
         return TargetReport(target, True, "compatible", tuple(steps))
@@ -268,7 +309,16 @@ class ToolCallCompatibility:
             raise _Refused("tool_call_request_failed")
         return _json(raw)
 
-    def _run(self, base: str, model: str, api_key: str, steps: list[tuple[str, int]]) -> None:
+    def _run(
+        self,
+        base: str,
+        model: str,
+        api_key: str,
+        steps: list[tuple[str, int]],
+        *,
+        auto: bool = False,
+        max_tokens: int = MAX_TOKENS,
+    ) -> None:
         parts = urlsplit(base)
         if (
             not base.startswith(("http://", "https://"))
@@ -290,9 +340,13 @@ class ToolCallCompatibility:
             "messages": [question],
             "tools": _tools(),
             "tool_choice": {"type": "function", "function": {"name": TOOL_NAME}},
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": max_tokens,
             "temperature": 0,
         }
+        if auto:
+            chosen = {**first, "tool_choice": "auto"}
+            message, finish = _message(self._chat(AUTO_STEP, base, api_key, chosen, steps), model)
+            _issued_call(message, finish, nonce)
         message, finish = _message(self._chat("tool_call", base, api_key, first, steps), model)
         call = _issued_call(message, finish, nonce)
         second = {
@@ -307,7 +361,7 @@ class ToolCallCompatibility:
                 },
             ],
             "tools": _tools(),
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": max_tokens,
             "temperature": 0,
         }
         message, finish = _message(self._chat("tool_result", base, api_key, second, steps), model)
@@ -320,3 +374,40 @@ class ToolCallCompatibility:
             or finish != "stop"
         ):
             raise _Refused("tool_result_not_consumed")
+
+
+class ToolCallReadinessProbe:
+    """FTF-1006-P2: the `EngineProbe` of a deployment whose compiled configuration carries a
+    tool-call parser. The deployment's own probe (base, or base and adapters) comes first; once
+    it reads ready, one tool-call round trip through the same serving address must pass before
+    this probe ever reads ready. The configuration is immutable for the process, so a passed
+    round trip is not repeated on later rounds; a failed one is retried and the deployment is
+    never ready while it fails (its code is the probe's code)."""
+
+    def __init__(
+        self,
+        inner: EngineProbe,
+        max_output_tokens: int,
+        check: ToolCallCompatibility | None = None,
+    ) -> None:
+        self._inner = inner
+        self._max_tokens = max_output_tokens
+        self._check = check if check is not None else ToolCallCompatibility()
+        self._passed = False
+
+    def probe(
+        self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
+    ) -> ProbeResult:
+        result = self._inner.probe(endpoint, served_model_name, api_key, engine=engine)
+        if not result.ready or self._passed:
+            return result
+        report = self._check.check_serving(
+            serving_endpoint=endpoint,
+            served_model_name=served_model_name,
+            serving_api_key=api_key,
+            max_tokens=self._max_tokens,
+        )
+        if not report.ok:
+            return ProbeResult(False, report.code)
+        self._passed = True
+        return result

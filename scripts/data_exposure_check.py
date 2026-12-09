@@ -23,6 +23,12 @@ Backends are those Sovra actually uses (CLAUDE.md DATASTORE_BACKENDS):
   s3_identity   -- SeaweedFS/S3 identity files must not define an `anonymous`
                    identity (unauthenticated access).
 
+What this static read cannot see: a LATER migration that changes a table it already passed
+(`DROP POLICY` plus `CREATE POLICY ... USING (true)`, `NO FORCE ROW LEVEL SECURITY`, a table made
+by raw SQL in another schema, a role given BYPASSRLS). Those are judged on the migrated database
+itself by tests/integration/test_rls_end_state.py (CI job rls-end-state-integration, selected
+for every pull request that changes a migration).
+
 Escape hatch: a line containing `DATA-EXPOSURE-REVIEWED: <table or file> --
 <reason>` in the same file skips that surface. It is explicit and reviewable,
 never silent; the watchdog flags every new one.

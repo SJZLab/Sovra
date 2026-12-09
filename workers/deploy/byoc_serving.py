@@ -144,11 +144,29 @@ class ServingKubernetesProvider(BYOCKubernetesProvider):
         container["terminationMessagePath"] = additions["terminationMessagePath"]
         container["terminationMessagePolicy"] = additions["terminationMessagePolicy"]
         spec["volumes"] = [*spec["volumes"], additions["volume"]]
+        if self._serving.priority_class is not None:
+            # FTF-R008-P2c-S: the declared class, from configuration only (never a request).
+            spec["priorityClassName"] = self._serving.priority_class
         findings = pod_exposure(pod, self._serving)
         if findings:
             # The builder never hands the API server a pod it would itself refuse.
             raise ServingPodRefused(findings)
         return target, pod
+
+    def _template_drift(
+        self, job: Mapping[str, object], admitted: Mapping[str, object], sent: Mapping[str, object]
+    ) -> list[str]:
+        """FTF-0804's drift check plus, when a class is declared, the PriorityClass: the live
+        Job's template keeps the class that was sent (the API server's Priority plugin resolves
+        it on the pod, never on the template, so it is compared with what was sent, as
+        tolerations are). Undeclared, the template's class is the cluster's business, as before."""
+        drift = super()._template_drift(job, admitted, sent)
+        if self._serving.priority_class is not None:
+            template = _dict(_dict(_dict(job).get("spec")).get("template"))
+            live = _dict(template.get("spec")).get("priorityClassName")
+            if live != self._serving.priority_class:
+                drift.append("priorityClassName")
+        return drift
 
     # -- before anything exists ----------------------------------------------------------------
 
@@ -456,6 +474,8 @@ class ByocServingSettings:
                     labels("SOVRA_SERVING_BYOC_CLIENT_NAMESPACE_LABELS"),
                     labels("SOVRA_SERVING_BYOC_CLIENT_POD_LABELS"),
                 ),
+                # FTF-R008-P2c-S: unset, no class; set (even empty), it must be a valid class.
+                priority_class=env.get("SOVRA_SERVING_BYOC_PRIORITY_CLASS"),
             ),
             cpu_millicores=int(env.get("SOVRA_SERVING_BYOC_CPU_MILLICORES", "4000")),
             memory_mib=int(env.get("SOVRA_SERVING_BYOC_MEMORY_MIB", "32768")),
@@ -529,6 +549,7 @@ class ByocServingController:
             approved_root=mount,
             source_uri=approved.source_uri,
             registry_weights_digest=approved.weights_digest,
+            tool_call_parser=approved.tool_call_parser,
         )
         declaration = pod_declaration(
             self._settings.key_reference, self._settings.engine_port, mount
