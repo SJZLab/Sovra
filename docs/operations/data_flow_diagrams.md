@@ -530,7 +530,7 @@ entry_points:
   - {module: app.datasets.upload_sweeper, commands: [], flows: [F23, F26]}
   - {module: app.services.environment_preflight, commands: [], flows: [F24, F35, F36]}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
-  - {module: workers.deploy.__main__, commands: [pod, serving, start], flows: [F27, F28, F37]}
+  - {module: workers.deploy.__main__, commands: [pod, register, serving, start, unregister], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, prepare, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
@@ -575,6 +575,7 @@ call_sites:
   - {module: packages.integrations.mlflow.client, symbol: _registry_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: registry, flow: F14, wiring: library-only}
   - {module: packages.litellm_client.connection_validation, symbol: _check_management, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.connection_validation, symbol: validate_connection, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.gateway_model_registration, symbol: _call, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.gateway_transport, symbol: gateway_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.gateway_transport, symbol: gateway_stream_fetch, transports: [guarded_stream_fetch, guarded_stream_fetch_in_boundary], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.litellm_registration_capability_detection, symbol: _get_json, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
@@ -617,6 +618,7 @@ call_sites:
   - {module: packages.security.privacy_boundary, symbol: urlopen_in_boundary, transports: [open_boundary_stream], route: transport, surface: null, flow: null, wiring: live}
   - {module: workers.deploy.adapters.vllm_adapter.serving_front, symbol: ServingFront, transports: [create_connection], route: raw, surface: null, flow: F37, wiring: live, loopback_proof: proven}
   - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)}
+  - {module: workers.deploy.gateway_registration_binding, symbol: SqlRegistrationStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_platform_engine], route: database, surface: null, flow: F19, wiring: live}
   - {module: workers.evaluation.gateway_route, symbol: chat_transport, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F29, wiring: live}

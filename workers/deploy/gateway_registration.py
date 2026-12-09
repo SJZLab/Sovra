@@ -33,9 +33,6 @@ packages/litellm_client/README.md).
 from __future__ import annotations
 
 import ipaddress
-import json
-import urllib.error
-import urllib.request
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -44,7 +41,6 @@ from typing import Any, Final, Protocol
 __all__ = ["RegistrationOutcome", "register", "served_model_name", "unregister"]
 
 LOCAL_PROVIDER: Final = "local_nvidia"
-_ENGINE_TIMEOUT_S: Final = 10.0
 _CAPABILITY_CODES: Final = {
     "inference_only": "management_key_not_capable",
     "malformed_response": "management_key_not_capable",
@@ -98,15 +94,14 @@ def _routable(endpoint: str) -> bool:
 
 def served_model_name(endpoint: str, engine_key: str) -> str | None:
     """The base model the engine serves (`GET /v1/models` with the deployment's key, on its
-    recorded endpoint; the engine's own answer, never configuration text)."""
-    request = urllib.request.Request(  # noqa: S310 -- the recorded http endpoint only
-        f"http://{endpoint}/v1/models", headers={"Authorization": f"Bearer {engine_key}"}
+    recorded endpoint; the engine's own answer, never configuration text). Uses the serving
+    controller's own engine transport (the readiness probe's)."""
+    from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import _http, _json
+
+    status, body = _http(
+        "GET", f"http://{endpoint}/v1/models", headers={"Authorization": f"Bearer {engine_key}"}
     )
-    try:
-        with urllib.request.urlopen(request, timeout=_ENGINE_TIMEOUT_S) as response:  # noqa: S310
-            document = json.loads(response.read(1 << 20))
-    except (OSError, ValueError, urllib.error.URLError):
-        return None
+    document = _json(body) if status == 200 else None
     data = document.get("data") if isinstance(document, dict) else None
     if not isinstance(data, list):
         return None

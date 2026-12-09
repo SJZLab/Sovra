@@ -26,3 +26,50 @@ for it, which never counts as capable.
 Proven against a real LiteLLM proxy (the published image pinned by digest, as a CI test
 service): `tests/integration/test_ftf_1201_f1_real_litellm.py`, CI job
 `litellm-real-proxy-integration`.
+
+## Model registration (FTF-1006-P3a)
+
+`python -m workers.deploy serving register --organization-id O --project-id P --deployment-id D
+--connection-id C --alias A` makes a READY local deployment a candidate alias in the gateway
+(`gateway_model_registration`, `workers/deploy/gateway_registration.py`). It is a separate step
+after `serving start` reports ready. The rollout flow will call it (follow-up FTF-1006-F3).
+
+- **Management binding.** Set the connection's `management_secret_ref` (a proxy_admin user's
+  key, above) with `PATCH /api/v1/organizations/{org}/connections/litellm/{id}`
+  (organization_admin, audited, never echoed). Without it registration is
+  `management_binding_missing`. The capability check runs before any write: an inference-only
+  key is `management_key_not_capable` and nothing is registered.
+- **Per-deployment engine key.** `serving start` mints a fresh key for each local deployment
+  and stores it in OpenBao at `<SOVRA_SERVING_API_KEY_REF path>/deployments/<deployment id>`,
+  same mount and field. The deployment records only that reference. If minting fails, start
+  ends BLOCKED `secret_unavailable` before launch, with no fallback to the host key. The key is
+  deleted when the deployment ends. Registration resolves it from OpenBao and hands it to the
+  gateway (`litellm_params.api_key`) and to nothing else: it is never printed, logged, stored on
+  a Factory row or returned.
+- **OpenBao policy change.** The serving controller's token now also needs `create`, `update`,
+  `read` and `delete` on `<mount>/data/<host path>/deployments/*` and `delete` on
+  `<mount>/metadata/<host path>/deployments/*`, besides `read` on the host reference. The
+  registration command's token needs `read` on those paths and on each connection's management
+  reference.
+- **BYOC.** A BYOC deployment's key lives in the operator's cluster Secret, which the
+  controller cannot read: `engine_key_not_readable_by_controller` (follow-up FTF-1006-F2).
+- **Outcomes.** Each attempt is a `gateway_alias_bindings` row (migration 0064). It is
+  `registered` only after `GET /model/info` reads back this alias, id, model and api base;
+  otherwise `blocked` or `failed` with a typed code, never success. A gateway outage never
+  affects serving. `serving unregister`, and `serving stop` best effort, delete the gateway's
+  model and record `unregistered` or `unregister_failed`.
+
+**Threat notes (gateway to engine).** The gateway reaches the engine over plain http at the
+deployment's RECORDED endpoint (`http://<endpoint>/v1`; no other endpoint is ever registered,
+and an unspecified bind address such as `0.0.0.0` is refused, `engine_endpoint_not_routable`).
+On that hop the engine key and the prompts travel unencrypted, so:
+
+- keep the gateway and the serving host on one private network segment, and restrict ingress
+  to the serving address to the gateway (a network policy or firewall rule);
+- the key is per deployment, so a key read off the wire opens only that deployment, and it
+  dies with it;
+- the gateway stores the key encrypted at rest under its own salt key; rotate by stopping the
+  deployment (the key is deleted) and starting a new one.
+
+Proven against the real proxy: `tests/integration/test_ftf_1006_p3a_real_litellm.py` (CI job
+`litellm-real-proxy-integration`).

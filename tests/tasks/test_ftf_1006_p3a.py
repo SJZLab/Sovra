@@ -22,7 +22,7 @@ Proven here without a database or a network gateway, each on the real code:
 The real LiteLLM proxy and Postgres proof is tests/integration/test_ftf_1006_p3a_real_litellm.py.
 """
 
-# mypy: disable-error-code="no-untyped-call,no-any-return,attr-defined,arg-type,union-attr"
+# mypy: disable-error-code="no-untyped-call,no-any-return,attr-defined,arg-type,union-attr,index,var-annotated"
 # ruff: noqa: E501
 from __future__ import annotations
 
