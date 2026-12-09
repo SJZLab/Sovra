@@ -1639,6 +1639,10 @@ def _as_path(module: str) -> str:
 
 
 def test_a_proof_that_runs_an_api_entry_point_names_what_it_imports():
+    """Limit: only `-m app.…` entry points are walked, the ones whose package the selector
+    cannot see at all. A proof that starts `-m workers.…` is selected by that package, but not
+    by a change to what the worker imports (the same gap an in-process test has); naming those
+    imports would select heavy jobs on most API changes (follow-up GOV-F1)."""
     _, blocks = cp._job_blocks((ROOT / ".github/workflows/ci.yml").read_text())
     proofs = {t for b in blocks.values() for t in cp.TEST_PATH.findall(b) if t.endswith(".py")}
     checked = 0

@@ -47,10 +47,15 @@ policy grants access, so each of its expressions must:
   `m.organization_id = <table>.organization_id` lets every member see every tenant). Write the
   subquery correlated, or as `organization_id IN (SELECT m.organization_id ...)`. When the
   plan reads another relation, a value named on that relation counts only if the relation is
-  tied to the table's rows: a condition naming `<table>.` (a join or a correlated subquery) or a
-  `hashed SubPlan` tested on the table's rows. A correlation written wrong
-  (`<table>.organization_id = <table>.organization_id`, or `<table>.id IS NOT NULL`, inside the
-  subquery) ties nothing and is reported. This refuses an arm that opens on an identity alone,
+  tied to the table's rows: by an equality between a column of the table and a column of the
+  relation (`=` or `IS NOT DISTINCT FROM`, at most cast), as a top-level AND term of a plan
+  condition, or by a `hashed SubPlan` that is a bare AND/OR term of the table's own filter and
+  whose test, read from the planner's tree (`debug_print_plan`: the text plan does not show
+  it), compares a column of the row. Text in string literals is never read as a name. A
+  correlation written wrong (`<table>.c = <table>.c`, `<table>.id IS NOT NULL`, an inequality,
+  `COALESCE(<table>.c, m.c)`, an equality inside an OR, `('admin' || left(id::text, 0)) IN
+  (SELECT m.role ...)`, `NOT IN`, `(... IN (...)) IS NOT NULL`) ties nothing and is reported.
+  This refuses an arm that opens on an identity alone,
   such as `... OR subject IS NOT NULL`, `(subject IS NOT NULL AND issuer IS NULL)` or
   `(id IS NOT NULL AND length(subject) > 0)`;
 * depend on no function, operator or cast a migration created: the planner folds a function
@@ -134,10 +139,19 @@ _ROW_CONDITION = re.compile(
 # The empty copy a policy expression is planned against (_probe_absent_context names it), and
 # what a plan prints about the nodes around it.
 _PROBE_TABLE = "end_state_probe"
-_SCAN_NODE = re.compile(r"\bScan(?: Backward)?(?: using \S+)? on (\S+)(?: (\S+))?")
+_NAME_IN_PLAN = r'(?:"(?:[^"]|"")*"|[^\s"]+)'
+_SCAN_NODE = re.compile(
+    rf"\bScan(?: Backward)?(?: using {_NAME_IN_PLAN})? on ({_NAME_IN_PLAN})(?: ({_NAME_IN_PLAN}))?"
+)
 _SUBPLAN_BLOCK = re.compile(r"SubPlan \d+")
-_HASHED_SUBPLAN = re.compile(r"\bhashed SubPlan (\d+)\b")
+_HASHED_SUBPLAN = re.compile(r"hashed (SubPlan \d+)")
 _QUALIFIER = re.compile(r"([a-z_][a-z0-9_]*)\.")
+_LITERAL = re.compile(r"'[^']*'")  # a doubled quote inside one reads as two literals
+# A column, qualified or not, in parentheses or cast: `m.organization_id`,
+# `(workspaces.organization_id)::text`, `organization_id`.
+_IDENTIFIER = r'(?:"(?:[^"]|"")*"|[a-z_][a-z0-9_]*)'
+_COLUMN = rf"\(?(?:({_IDENTIFIER})\.)?{_IDENTIFIER}\)?(?:::[a-z][a-z0-9_ ]*)?"
+_EQUALITY = re.compile(rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_COLUMN}")
 
 
 def partial_contexts() -> list[tuple[str, dict[str, str]]]:
@@ -338,6 +352,7 @@ def collect(connection: Any) -> dict[str, Any]:
             "with_check": w,
             "references_column": bool(col),
             "depends_on": list(depends),
+            "alias": alias,
             "absent_context": [],
             "partial_context": [],
         }
@@ -398,30 +413,47 @@ def without_context(expression: str, value: str) -> str | None:
 
 def _probe_absent_context(
     connection: Any, quoted_table: str, alias: str, using: str | None, with_check: str | None
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Plan each expression of a permissive policy as it reads when the request carries no
     context, or an empty one (first list), and with only some reviewed settings set (second
     list). The plan is made by the migration role against an empty copy of the table's columns,
     so only the expression decides it. The copy is named in `pg_temp` (no search path can put
     another table in its place) and aliased as the table itself, so a subquery that names the
     outer table still resolves."""
-    absent: list[dict[str, str]] = []
-    partial: list[dict[str, str]] = []
+    absent: list[dict[str, Any]] = []
+    partial: list[dict[str, Any]] = []
 
-    def plan(probe: str | None) -> str:
+    trees: list[str] = []
+    driver = getattr(getattr(connection, "connection", None), "driver_connection", None)
+
+    def keep_tree(notice: Any) -> None:
+        if notice.message_primary == "plan:":
+            trees.append(notice.message_detail or "")
+
+    def plan(probe: str | None) -> tuple[str, list[str]]:
+        """The text plan, and the hashed SubPlans whose test compares a column of the probed
+        row (read from the planner's own tree: the text plan does not show that test)."""
         if probe is None:
-            return "PROBE-ERROR a current_setting call in a form that cannot be replaced"
+            return "PROBE-ERROR a current_setting call in a form that cannot be replaced", []
         inner = connection.begin_nested()
+        trees.clear()
         try:
+            connection.exec_driver_sql("SET LOCAL client_min_messages = log")
+            connection.exec_driver_sql("SET LOCAL debug_pretty_print = off")
+            connection.exec_driver_sql("SET LOCAL debug_print_plan = on")
             result = connection.exec_driver_sql(
                 "EXPLAIN (COSTS OFF) SELECT 1 FROM pg_temp.end_state_probe "
                 f"AS {alias} WHERE {probe}"
             )
-            return "\n".join(r[0] for r in result)
+            text_plan = "\n".join(r[0] for r in result)
+            return text_plan, sorted({t for tree in trees for t in hashed_ties(tree)})
         except Exception as exc:  # noqa: BLE001 - reported, never skipped
-            return f"PROBE-ERROR {type(exc).__name__}: {str(exc).splitlines()[0][:120]}"
+            return f"PROBE-ERROR {type(exc).__name__}: {str(exc).splitlines()[0][:120]}", []
         finally:
             inner.rollback()
+
+    if driver is not None:
+        driver.add_notice_handler(keep_tree)
 
     outer = connection.begin_nested()
     try:
@@ -432,16 +464,20 @@ def _probe_absent_context(
             if expression is None:
                 continue
             for context, value in ABSENT_CONTEXT:
-                probe_plan = plan(without_context(expression, value))
+                probe_plan, _ = plan(without_context(expression, value))
                 absent.append({"expression": label, "context": context, "plan": probe_plan})
             for context, values in partial_contexts():
-                probe_plan = plan(with_context(expression, values, "NULL::text"))
-                partial.append({"expression": label, "context": context, "plan": probe_plan})
+                probe_plan, ties = plan(with_context(expression, values, "NULL::text"))
+                partial.append(
+                    {"expression": label, "context": context, "plan": probe_plan, "ties": ties}
+                )
     except Exception as exc:  # noqa: BLE001 - reported, never skipped
         first = str(exc).splitlines()[0][:120]
         absent.append({"expression": "USING", "context": "absent", "plan": f"PROBE-ERROR {first}"})
     finally:
         outer.rollback()
+        if driver is not None:
+            driver.remove_notice_handler(keep_tree)
     return absent, partial
 
 
@@ -469,24 +505,104 @@ def _plan_nodes(plan: str) -> list[dict[str, Any]]:
     return nodes
 
 
-def _plan_alias(table: str) -> str:
-    """How a plan prints the probe's alias: the table name, quoted the way quote_ident does."""
-    if re.fullmatch(r"[a-z_][a-z0-9_$]*", table):
-        return table
-    return '"' + table.replace('"', '""') + '"'
+def _node_after(tree: str, key: str) -> str | None:
+    """The `{...}` node that follows `key` in a planner tree, or None."""
+    at = tree.find(key)
+    if at < 0:
+        return None
+    start = tree.find("{", at)
+    depth = 0
+    for i in range(start, len(tree)):
+        depth += {"{": 1, "}": -1}.get(tree[i], 0)
+        if depth == 0:
+            return tree[start : i + 1]
+    return None
 
 
-def _context_filters_rows(plan: str, alias: str) -> bool:
+def _uncast(node: str) -> str:
+    """`node` without the casts around it (a relabel, an I/O coercion, a cast function)."""
+    while True:
+        if node.startswith(("{RELABELTYPE ", "{COERCEVIAIO ")):
+            inner = _node_after(node, ":arg ")
+        elif re.match(r"\{FUNCEXPR [^{}]*:funcformat [12] ", node):
+            inner = _node_after(node, ":args (")
+        else:
+            return node
+        node = inner or ""
+
+
+def hashed_ties(tree: str) -> list[str]:
+    """The hashed SubPlans in a planner tree (debug_print_plan) whose test is `<column of the
+    probed row> = <subquery output>`. A hash table is only built for an equality, but its left
+    side can be anything (`('admin' || left(id::text, 0)) IN (SELECT m.role ...)` compares a
+    constant): only a column of the outer row, at most cast, ties the subquery to the row."""
+    tree = " ".join(tree.split())
+    tied: list[str] = []
+    for found in re.finditer(r"\{SUBPLAN ", tree):
+        node = _node_after(tree[found.start() :], "{SUBPLAN ") or ""
+        name = re.search(r":plan_name SubPlan\\ (\d+)", node)
+        test = _node_after(node, ":testexpr ") or ""
+        if not name or ":useHashTable true" not in node or not test.startswith("{OPEXPR "):
+            continue
+        args = test[test.find(":args (") + len(":args (") :]
+        left = _node_after(args, "") or ""
+        right = _node_after(args[len(left) :], "") or ""
+        if _uncast(right).startswith("{PARAM ") and re.match(
+            r"\{VAR :varno 1 :varattno [1-9]\d* [^{}]*:varlevelsup 0 ", _uncast(left)
+        ):
+            tied.append(f"SubPlan {name.group(1)}")
+    return tied
+
+
+def _split(expression: str, word: str) -> list[str]:
+    """`expression` without its outer parentheses, split at `word` outside any parentheses."""
+    while expression.startswith("(") and _closing(expression, 0) == len(expression) - 1:
+        expression = expression[1:-1].strip()
+    parts, depth, start = [], 0, 0
+    for i, c in enumerate(expression):
+        depth += {"(": 1, ")": -1}.get(c, 0)
+        if depth == 0 and expression.startswith(f" {word} ", i):
+            parts.append(expression[start:i].strip())
+            start = i + len(word) + 2
+    return parts + [expression[start:].strip()]
+
+
+def _closing(expression: str, start: int) -> int:
+    depth = 0
+    for i in range(start, len(expression)):
+        depth += {"(": 1, ")": -1}.get(expression[i], 0)
+        if depth == 0:
+            return i
+    return -1
+
+
+def _conjuncts(condition: str) -> list[str]:
+    """The top-level AND terms of a plan condition, each without its outer parentheses."""
+    body = condition.split(":", 1)[1].strip()
+    return [_split(term, "AND")[0] for term in _split(body, "AND")]
+
+
+def _positive_atoms(expression: str) -> list[str]:
+    """The terms reached from the top through AND and OR only (not under NOT, IS NULL, ...)."""
+    for word in ("AND", "OR"):
+        parts = _split(expression, word)
+        if len(parts) > 1:
+            return [a for part in parts for a in _positive_atoms(part)]
+    return [_split(expression, "AND")[0]]
+
+
+def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozenset()) -> bool:
     """A plan made with some settings set whose rows still depend on what was set: a per-row
     condition that names one of the fixed values, either on the probed table itself or on a
-    relation the probed table's rows are joined to (a condition naming `<alias>.` correlates
-    them; a `hashed SubPlan` tested on the probed rows is one). A value named only on a relation
-    nothing ties to the probed rows (`EXISTS (... WHERE t.c = t.c AND m.subject = ...)`) gates
-    nothing per row."""
+    relation tied to the probed rows. A relation is tied by an equality between a column of the
+    table and one of the relation's columns, as a top-level AND term of a condition
+    (`datasets.organization_id = m.organization_id`), or as the rows of a hashed SubPlan the
+    table's rows are tested against (a bare AND or OR term, and only when the planner's tree
+    shows the test compares a column of the row: `ties`). Text inside string literals is never
+    read as a name."""
     if plan.startswith("PROBE-ERROR") or re.search(r"^\s*InitPlan\b", plan, re.M):
         return False
     values = [v.split("'")[1] for v in PRESENT_VALUES.values()]
-    outer = re.compile(rf"(?<![\w$]){re.escape(alias)}\.")
 
     def names_value(condition: str) -> bool:
         return any(value in condition for value in values)
@@ -499,16 +615,29 @@ def _context_filters_rows(plan: str, alias: str) -> bool:
     hashed: set[str] = set()
     for node in nodes:
         for condition in node["conditions"]:
-            if outer.search(condition):
-                correlated.update(_QUALIFIER.findall(condition))
-                if node["alias"]:
-                    correlated.add(node["alias"])
+            bare = _LITERAL.sub("''", condition)
+            for term in _conjuncts(bare):
+                equality = _EQUALITY.fullmatch(term)
+                if not equality:
+                    continue
+                left, right = equality.group(1), equality.group(2)
+                if alias in (left, right):
+                    other = (right if left == alias else left) or node["alias"]
+                    if other:
+                        correlated.add(other)
             if node["relation"] == _PROBE_TABLE:
-                hashed.update(f"SubPlan {n}" for n in _HASHED_SUBPLAN.findall(condition))
+                body = bare.split(":", 1)[1].strip()
+                for atom in _positive_atoms(body):
+                    subplan = _HASHED_SUBPLAN.fullmatch(atom)
+                    if subplan and subplan.group(1) in ties:
+                        hashed.add(subplan.group(1))
     for node in nodes:
         tied = node["alias"] in correlated or bool(node["blocks"] & hashed)
         for condition in node["conditions"]:
-            if names_value(condition) and (tied or outer.search(condition)):
+            if not names_value(condition):
+                continue
+            names = set(_QUALIFIER.findall(_LITERAL.sub("''", condition)))
+            if tied or (node["alias"] is None and names and names <= correlated | {alias}):
                 return True
     return False
 
@@ -582,10 +711,11 @@ def _policy_problems(policy: dict[str, Any]) -> list[str]:
         expected_partial - {(p["expression"], p["context"]) for p in partial}
     ):
         found.append(f"{where} {label} was not planned with {context}")
-    alias = _plan_alias(policy["table"])
+    alias = policy["alias"]
     for probe in partial:
         plan = probe["plan"]
-        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan, alias):
+        ties = frozenset(probe.get("ties", ()))
+        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan, alias, ties):
             continue
         first = plan.splitlines()[0][:100] if plan else ""
         found.append(

@@ -297,6 +297,55 @@ FAULTS = [
         f"WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
         "{t}: policy {p} USING " + _EVERY_ROW + " issuer and subject set",
     ),
+    # a tie that is not an equality between a column of the table and one of the subquery's
+    (
+        _EXTRA + "USING (EXISTS (SELECT 1 FROM memberships m WHERE {t}.{c} IS NOT NULL "
+        f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS} AND m.role <> 'x {{t}}.y'))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + "USING (EXISTS (SELECT 1 FROM memberships m WHERE "
+        "m.organization_id::text > {t}.{c}::text "
+        f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS}))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + "USING (EXISTS (SELECT 1 FROM memberships m WHERE "
+        "COALESCE({t}.{c}::text, m.subject) IS NOT NULL "
+        f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS}))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + "USING (EXISTS (SELECT 1 FROM memberships m WHERE "
+        "(m.organization_id::text = {t}.{c}::text OR m.role = 'organization_admin') "
+        f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS}))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + "USING (('organization_admin' || left({c}::text, 0)) IN (SELECT m.role "
+        f"FROM memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS}))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    # a hashed SubPlan that ties nothing: its test compares a constant, or it sits under a NOT
+    # or an IS NOT NULL (the planner's text shows `(hashed SubPlan 1)` alike for all of them)
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND "
+        "('organization_admin' || left({c}::text, 0)) IN (SELECT m.role FROM memberships m "
+        f"WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND "
+        "{c}::text NOT IN (SELECT m.organization_id::text FROM memberships m "
+        f"WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND "
+        "({c}::text IN (SELECT m.organization_id::text FROM memberships m "
+        f"WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})) IS NOT NULL))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
     # -- built-in objects --
     (
         "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",
@@ -486,6 +535,15 @@ ALLOWED = [
     "CREATE POLICY end_state_tenant_member ON {t} FOR SELECT USING (({u}) AND EXISTS (SELECT 1 "
     "FROM memberships m WHERE m.organization_id::text = {t}.{c}::text "
     f"AND m.subject = {_SUBJ}))",
+    # a correlated membership policy on a table in another schema, with a quoted name (the
+    # plan names it by its alias, not by its schema-qualified name)
+    'CREATE SCHEMA end_state_s2; CREATE TABLE end_state_s2."Docs" (organization_id uuid); '
+    'ALTER TABLE end_state_s2."Docs" ENABLE ROW LEVEL SECURITY; '
+    'ALTER TABLE end_state_s2."Docs" FORCE ROW LEVEL SECURITY; '
+    'CREATE POLICY docs ON end_state_s2."Docs" USING (EXISTS (SELECT 1 FROM memberships m '
+    'WHERE m.organization_id = "Docs".organization_id '
+    f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS})) WITH CHECK (organization_id = "
+    f"NULLIF({_CTX}, '')::uuid)",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",

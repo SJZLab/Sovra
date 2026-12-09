@@ -24,7 +24,8 @@ concurrency:
   # The nightly run is never cancelled: each scheduled run has a group of its own, and only a
   # pull request's run cancels an older one (2026-12-09: three red nightlies in a row went
   # unread; a nightly another run can cancel hides a red main the same way). A run started on
-  # demand on main waits for the one before it instead of cancelling it.
+  # demand on main does not cancel the one in progress; GitHub still cancels an already
+  # pending run in the same group when a newer one queues behind it.
   group: ci-${{ github.event.pull_request.number || (github.event_name == 'schedule' && format('schedule-{0}', github.run_id)) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
