@@ -112,7 +112,17 @@ lease, `--device cpu` included (the lease is the job's authority and fence, not 
 resumes from the job's latest intact published checkpoint when later published files are gone,
 and does nothing for a complete publication (`ALREADY_PUBLISHED`). It acquires and releases
 nothing. Exit 0 for COMPLETED / ALREADY_PUBLISHED, 3 for BLOCKED (nothing launched) or FAILED.
-Admission, the prepare and compile, and the activity that invokes it are FTF-0801's.
+Admission and the activity that invokes it are FTF-0801's.
+
+`training-job prepare` (FTF-R003-P5b, `workers/training/training_job_prepare.py`) is the step
+before it: for one stored experiment (`--experiment-id`) under the same lease, it resolves the
+experiment's base artifact and its approved dataset version (the locked split manifest the
+experiment was created against) as the application role (`SOVRA_DATABASE_URL`), prepares the job
+directory under `--work-dir` (or `SOVRA_TRAINING_WORK_DIR`) with the dataset mounted from the
+upload store (`SOVRA_UPLOAD_S3_*`) by `TrainingDataMount`, compiles it and prints the job directory
+and inputs digest `run` takes. Every refusal that needs no work sends no beat; from the mount on it
+beats like `run`. Exit 0 for PREPARED / ALREADY_PREPARED, 3 for BLOCKED or FAILED (nothing left
+behind), 2 for a usage error.
 """
 
 from __future__ import annotations
@@ -390,6 +400,27 @@ def _parser() -> argparse.ArgumentParser:
         job_run.add_argument(flag, required=True)
     job_run.add_argument("--device", required=True, choices=("cpu", "cuda"))
     job_run.set_defaults(handler=_training_job_run)
+    prepare_help = (
+        "prepare and compile one stored experiment's job on its approved dataset version, under "
+        "the same lease `run` needs (FTF-R003-P5b); prints the --job-directory and "
+        "--inputs-sha256 that `run` takes. A second prepare of a prepared job changes nothing."
+    )
+    job_prepare = job_ops.add_parser("prepare", description=prepare_help, help=prepare_help)
+    for flag in (
+        "--organization-id",
+        "--project-id",
+        "--experiment-id",
+        "--job-id",
+        "--lease-id",
+        "--holder-ref",
+        "--worker-id",
+        "--artifact-bucket",
+        "--tenant-key-prefix",
+    ):
+        job_prepare.add_argument(flag, required=True)
+    job_prepare.add_argument("--device", required=True, choices=("cpu", "cuda"))
+    job_prepare.add_argument("--work-dir", default=None)
+    job_prepare.set_defaults(handler=_training_job_prepare)
 
     security = commands.add_parser(
         "provisioning-security", help="prove a Kubernetes namespace's live security controls"
@@ -2109,6 +2140,93 @@ def _training_job_run(
         leased_device_uuid=leased_device_uuid,
         profiles=lambda: HARDWARE_PROFILES(environ, org),
         interpreter=TRAINING_INTERPRETER(),
+    )
+    print(json.dumps(outcome.to_dict(), sort_keys=True))
+    return EXIT_SUPPORTED if outcome.ok else EXIT_BLOCKED
+
+
+def _sql_job_source(environ: Mapping[str, str], organization_id: uuid.UUID) -> Any:
+    """The stored experiments, artifacts and dataset versions (app role), or None without a
+    database. The dataset bytes come from the upload store's bucket (`SOVRA_UPLOAD_S3_*`)."""
+    if not environ.get("SOVRA_DATABASE_URL"):
+        return None
+    _api_on_path()
+    from workers.training import auto_input_recording as recording
+    from workers.training.training_job_prepare import SqlJobSource
+
+    def storage() -> Any:
+        from app.datasets.dataset_object_source import DatasetObjectStorage
+        from app.datasets.direct_object_storage_upload import UploadStorageSettings
+
+        try:
+            settings = UploadStorageSettings.from_env(environ)
+        except ValueError:
+            return None
+        if settings is None:
+            return None
+        return DatasetObjectStorage(client=settings.client(), bucket=settings.bucket)
+
+    return SqlJobSource(
+        recording.session_factory_from_environment(environ), organization_id, storage=storage
+    )
+
+
+# The stored-job reader and the base-artifact fetch; the task tests swap them. None is the
+# worker's own default fetch (through the declared private boundary when one is configured).
+JOB_SOURCE: Callable[[Mapping[str, str], uuid.UUID], Any] = _sql_job_source
+ARTIFACT_FETCH: Callable[..., Any] | None = None
+
+
+def _training_job_prepare(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """`training-job prepare`: see `workers/training/training_job_prepare.py`."""
+    del host
+    _api_on_path()
+    from workers.training import training_job_prepare as tp
+
+    try:
+        org = _canonical_uuid(args.organization_id)
+        for value in (args.project_id, args.experiment_id, args.job_id, args.lease_id):
+            _canonical_uuid(value)
+        work_dir = args.work_dir or environ.get("SOVRA_TRAINING_WORK_DIR", "")
+        if not work_dir or not Path(work_dir).is_absolute() or not Path(work_dir).is_dir():
+            raise ValueError("the work directory must be an existing absolute directory")
+        connection = _artifact_connection(environ, args.artifact_bucket, args.tenant_key_prefix)
+        request = tp.PrepareRequest(
+            organization_id=org,
+            project_id=args.project_id,
+            experiment_id=args.experiment_id,
+            job_id=args.job_id,
+            lease_id=args.lease_id,
+            holder_ref=args.holder_ref,
+            worker_id=args.worker_id,
+            workspace_root=Path(work_dir),
+            device=args.device,
+        )
+        server_key = BYOC_IDENTITY_KEY(environ)
+        store = None if server_key is None else HEARTBEAT_STORE(environ, org, server_key)
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+
+    def leased_device_uuid() -> str | None:
+        try:
+            row = LEASE_STORE(environ, org).get(uuid.UUID(args.lease_id))
+        except Exception:  # noqa: BLE001 -- an unreadable lease has no device: profile_missing
+            return None
+        return row.device_uuid or None
+
+    fetch = {} if ARTIFACT_FETCH is None else {"fetch": ARTIFACT_FETCH}
+    outcome = tp.prepare_job(
+        request,
+        server_key=server_key,
+        store=store,
+        source=lambda: JOB_SOURCE(environ, org),
+        connection=lambda: connection,
+        leased_device_uuid=leased_device_uuid,
+        profiles=lambda: HARDWARE_PROFILES(environ, org),
+        **fetch,
     )
     print(json.dumps(outcome.to_dict(), sort_keys=True))
     return EXIT_SUPPORTED if outcome.ok else EXIT_BLOCKED

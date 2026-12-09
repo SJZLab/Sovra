@@ -11,7 +11,7 @@ code and nothing launched:
      the organization and project the compile recorded, when it recorded them, must be the
      request's (`inputs_not_this_project`); `--device cpu` only for a job compiled for one --
      fp32 LoRA, else `cpu_proof_not_eligible` (the base-model size cap stays with the stage that
-     compiles a `cpu_proof` job, `run_training_job`);
+     compiles a cpu job, `training-job prepare`);
   2. the lease, read only: the job identity key is resolved by reference through the secret
      manager (FTF-0202, never a plain value) and the heartbeat store opened as the app role; the
      lease must be this organization's (row-level security), `local_nvidia`, ACTIVE and held by
@@ -39,8 +39,8 @@ publication, a finished or failed run), so the lease stops beating and expires b
 where `reap-expired` takes it through verified termination.
 
 It acquires, releases and reserves nothing: the caller owns the lease's life. Disclosed remainder
-(FTF-0801): the signed job-spec receive, admission, the prepare and compile that produce the job
-directory (`run_training_job`, not yet called from production), the Temporal activity that invokes
+(FTF-0801): the signed job-spec receive, admission, the Temporal activity that invokes
+`training-job prepare` (`training_job_prepare.py`, which produces the job directory) and then
 this command, retries and cancellation, the training-run state transitions; and a project column on
 the lease itself -- until then the project binding is the heartbeat row's, made by the first beat.
 The BYOC Job that would invoke this command is FTF-0804 / FTF-0801.
@@ -174,7 +174,24 @@ def _cpu_eligible(config: Mapping[str, Any]) -> bool:
     )
 
 
-def _lease_facts(request: JobRequest, store: LeaseFactsPort) -> Any:
+class LeaseClaim(Protocol):
+    """Whose lease a command claims: `training-job run`'s request, or `prepare`'s."""
+
+    @property
+    def organization_id(self) -> uuid.UUID: ...
+    @property
+    def project_id(self) -> str: ...
+    @property
+    def job_id(self) -> str: ...
+    @property
+    def lease_id(self) -> str: ...
+    @property
+    def holder_ref(self) -> str: ...
+    @property
+    def worker_id(self) -> str: ...
+
+
+def _lease_facts(request: LeaseClaim, store: LeaseFactsPort) -> Any:
     """The stored lease, read only (no beat): this caller's ACTIVE local_nvidia lease at its
     holder, or a refusal. Anything not this caller's reads `lease_not_found`."""
     try:
@@ -201,7 +218,7 @@ def _lease_facts(request: JobRequest, store: LeaseFactsPort) -> Any:
 
 
 def _first_beat(
-    request: JobRequest, store: LeaseFactsPort, server_key: bytes, facts: Any
+    request: LeaseClaim, store: LeaseFactsPort, server_key: bytes, facts: Any
 ) -> wh.Heartbeater | JobOutcome:
     """The run's first real beat (`starting`), sent only once every read-only check passed and
     the run is about to start: it binds the lease to this project, job and worker (FTF-0802's

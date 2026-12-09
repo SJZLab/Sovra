@@ -4393,6 +4393,45 @@ jobs:
       - name: Prove evaluation runs and the engine-evidence view against real Postgres
         run: uv run python3 tests/integration/test_ftf_r004_p5_evaluation_runs.py
 
+  evaluation-runaway-bounds-integration:
+    # FTF-0615 S5: the runaway bounds through the real worker entry into PostgreSQL -- every run
+    # goes through `python -m workers.evaluation run-development-suite` with the real store and
+    # the real artifact writer (PostgreSQL 16 as the app role, the SeaweedFS S3 API booted by the
+    # test; no recording sink, no fake object store), and each case's stored row is read back
+    # through the engine-evidence view: a tool loop and an assistant loop -> loop_detected /
+    # model_fail; reads and polls around writes -> pass; failing retries up to the step limit;
+    # the model-turn bound; a case that overruns its deadline -> timeout; a provider or
+    # object-store failure mid-run -> blocked, nothing recorded --
+    # tests/integration/test_ftf_0615_s5_runaway_bounds.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' evaluation-runaway-bounds-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0615s5
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0615s5"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0615s5
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members, incl. the pinned inspect_ai)
+        run: uv sync --all-packages
+      - name: Prove the runaway bounds through the real worker entry against PostgreSQL 16 and SeaweedFS
+        run: uv run python3 tests/integration/test_ftf_0615_s5_runaway_bounds.py
+
   evaluation-suite-integration:
     # FTF-0601: real Postgres EvaluationSuite evidence (Section 23-30/69/
     # 45/65-67/77/81) -- two real organizations (org1 with two real
@@ -6001,6 +6040,49 @@ jobs:
       - name: Prove the recorded preflight calibrations against the live database and route
         run: uv run python3 tests/integration/test_ftf_0703_p2_calibrations.py
 
+  training-prepare-integration:
+    # FTF-R003-P5b: `training-job prepare` then `training-job run` through the worker's own entry
+    # point on real PostgreSQL 16 as sovra_app, with the dataset bytes read from the live
+    # SeaweedFS S3 API (the compose `s3` service, booted by the proof) and the real pinned
+    # Axolotl on CPU (the `axolotl` extra): the locked manifest's records are what is mounted and
+    # trained on; Law 12 and scope refusals before anything is mounted; a fault after the first
+    # beat leaves nothing -- tests/integration/test_ftf_r003_p5b_prepare_run.py. The fast half
+    # (tests/tasks/test_ftf_r003_p5b.py) runs here too: the compile needs the extra.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' training-prepare-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftfr003p5b
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftfr003p5b"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftfr003p5b
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies with the axolotl extra
+        run: uv sync --all-packages --frozen --extra axolotl
+      - name: Prove training-job prepare (refusals, job directory, beats, the mount reached) (FTF-R003-P5b)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p5b.py
+      - name: Prove prepare then run on PostgreSQL, the object store and the real Axolotl (FTF-R003-P5b)
+        run: uv run --no-sync python3 tests/integration/test_ftf_r003_p5b_prepare_run.py --object-store seaweedfs
+
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity
     # (migration 0031): upgrade/downgrade/upgrade over a legacy P1 row, the 5x5 transition matrix,
@@ -6846,6 +6928,7 @@ jobs:
       - database-api-trace-source-integration
       - evaluation-case-artifact-integration
       - evaluation-run-integration
+      - evaluation-runaway-bounds-integration
       - evaluation-suite-integration
       - organization-gateway-policy-integration
       - external-provider-denial-integration
@@ -6900,6 +6983,7 @@ jobs:
       - training-experiment-store-integration
       - training-experiment-routes-integration
       - training-preflight-calibration-integration
+      - training-prepare-integration
       - worker-heartbeat-integration
     runs-on: ubuntu-24.04
     timeout-minutes: 5
