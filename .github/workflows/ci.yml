@@ -3731,6 +3731,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0710_p1.py
       - name: Prove the owed GPU resume command's judge on real CPU runs (FTF-0709-P1-F2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0709_resume_judge.py
+      - name: Prove the checkpoint hash manifest and the full-resume eligibility judge (FTF-0713-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0713_p1.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
