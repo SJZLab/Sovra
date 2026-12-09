@@ -900,7 +900,11 @@ jobs:
     if: github.event_name == 'pull_request' && startsWith(github.event.pull_request.title, '[relay]')
     runs-on: ubuntu-24.04
     continue-on-error: false
-    timeout-minutes: 90
+    # 120 since 2026-12-09 (was 90): a run of the full 200-mutant selection with 198 killed and none
+    # surviving was cut off at 90 minutes; the same selection had finished in 76 minutes on an
+    # earlier runner. The limit is headroom for runner variance, not a budget: a proof that hangs
+    # on a mutant still has to carry its own bound (docs/operations/WORKING.md).
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
