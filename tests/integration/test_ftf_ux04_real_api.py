@@ -68,6 +68,14 @@ from app.tools.tool_definition_crud import ActorInfo as ToolActor  # noqa: E402
 from app.tools.tool_definition_crud import create_tool_definition  # noqa: E402
 
 CID = "FTF-UX04-F"
+
+# CI-SELECT-1: what this job's UI run exercises, in the dotted form scripts/ci_policy.py
+# `select_jobs` reads, so that a change to a shared web module (components/ui, a strings table, a
+# sibling the components import) selects this job, not only a change to project_schema_api_ui
+# and requirements_ui themselves. The run renders the real components (jsdom, not the Next
+# pages), so pages and lib are not named. The selector's module regex stops at a hyphen, so a
+# component under a hyphenated package cannot be named more narrowly than apps.web.components.
+EXERCISES = ("apps.web.components",)
 FAILURES: list[str] = []
 HERE = Path(__file__).resolve().parent
 ISSUER = "https://issuer.example"
