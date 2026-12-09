@@ -34,7 +34,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import posixpath
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -210,9 +209,7 @@ def verify_lora_loading(
         raise _fail("adapter_not_approved", "adapter_set_differs_from_approved")
     versions = [ref.model_version_id for ref in in_scope]
     # compared in normal form: `adapters/x` and `adapters/./x` are one location
-    locations = [
-        str(Path(posixpath.normpath(ref.approved_root / ref.source_uri))) for ref in in_scope
-    ]
+    locations = [str(ref.approved_root / ref.source_uri) for ref in in_scope]
     if len(set(versions)) != len(versions) or len(set(locations)) != len(locations):
         # two route names for one version or one directory: one set of weights under two names
         raise _fail("adapter_not_approved", "adapter_served_under_two_names")

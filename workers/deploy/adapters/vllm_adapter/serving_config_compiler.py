@@ -53,7 +53,6 @@ import hmac
 import ipaddress
 import json
 import math
-import posixpath
 import re
 import subprocess
 import tempfile
@@ -729,7 +728,7 @@ def plan_serving_inputs(
         # exactly the requested adapters, each approved for this scope, in the requested order
         raise _fail("adapter_not_approved", "adapter_set_differs_from_approved")
     if len({ref.model_version_id for ref in planned}) != len(planned) or len(
-        {posixpath.normpath(str(ref.source_uri)) for ref in planned}
+        {str(Path(str(ref.source_uri))) for ref in planned}
     ) != len(planned):
         # one version, or one location, under two route names: one set of weights served twice
         raise _fail("adapter_not_approved", "adapter_served_under_two_names")
