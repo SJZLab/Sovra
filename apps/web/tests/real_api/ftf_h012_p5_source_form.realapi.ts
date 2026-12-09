@@ -456,8 +456,8 @@ describe("J: one composed journey on the real object store", () => {
     );
     await mapping.getByRole("radio", { name: /JSON Lines/ }).check();
     await mapping.getByTestId("probe-button").click();
-    await mapping.getByTestId("probe-table").waitFor({ timeout: 60_000 });
-    expect(await mapping.getByTestId("probe-table").textContent()).toContain("CANARY-P5");
+    await mapping.getByTestId("probe-records").waitFor({ timeout: 60_000 });
+    expect(await mapping.getByTestId("probe-records").textContent()).toContain("CANARY-P5");
     await context.close();
   });
 });
