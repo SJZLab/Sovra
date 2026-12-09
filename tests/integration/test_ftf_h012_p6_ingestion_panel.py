@@ -86,6 +86,17 @@ from app.projects.project_schema import Project  # noqa: E402
 from app.services.storage_semantics_client import S3Client  # noqa: E402
 
 CID = "FTF-H012-P6"
+
+# FTF-H012-P6-F1: what the browser journeys exercise, in the dotted form scripts/ci_policy.py
+# `select_jobs` reads, so that a change to the web front end alone selects this job (the harness
+# drives a browser and imports no web module). The selector's module regex stops at a hyphen, so
+# `dataset-factory/...` cannot be named more narrowly than its parent package.
+EXERCISES = (
+    "apps.web.components",  # the source form, the ingestion panel, the shared ui
+    "apps.web.pages",  # "/", the source screen, the mapping page
+    "apps.web.lib.JourneyPage",
+    "apps.web.lib.journeys",
+)
 FAILURES: list[str] = []
 HERE = Path(__file__).resolve().parent
 ISSUER = "https://issuer.example"
