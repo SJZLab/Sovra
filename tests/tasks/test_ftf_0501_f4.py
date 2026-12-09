@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mypy: disable-error-code="arg-type,attr-defined,index,misc,union-attr,method-assign,assignment"
+# mypy: disable-error-code="arg-type,attr-defined,index,misc,union-attr,method-assign,assignment,name-defined"
 # ruff: noqa: E501
 """FTF-0501-F4 -- whole-object reads in Range windows: upload finalize and the source-ingestion
 finalize hash (findings on certified FTF-0501 and FTF-H012).

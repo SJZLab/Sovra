@@ -3235,9 +3235,7 @@ def _client_with(fake: FakeS3, **overrides: Any) -> s3.S3Client:
         if name == "stream_object":
             # FTF-0501-F4: finalize reads through `stream_object_windows`; a fault injected on
             # the object read stays on the read finalize makes
-            setattr(
-                client, "stream_object_windows", lambda bucket, key, _fn=fn, **_kw: _fn(bucket, key)
-            )
+            client.stream_object_windows = lambda bucket, key, _fn=fn, **_kw: _fn(bucket, key)  # type: ignore[method-assign]
     return client
 
 
