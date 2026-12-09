@@ -48,10 +48,12 @@ p1: Any = p2.p1
 
 sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 import ftf_r003_live as live  # noqa: E402
+from packages.litellm_client.alias_reconciliation import AliasReconciliationResult  # noqa: E402
 
 # Imported by name so the mutation gate runs this file against mutants of the modules it proves.
 from workers.training import __main__ as cli  # noqa: E402
 from workers.training import adapter_package_registration as apr  # noqa: E402
+from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training import final_adapter_packaging as fp  # noqa: E402
 from workers.training import job_packaging as jp  # noqa: E402
 from workers.training import training_job as tj  # noqa: E402
@@ -59,6 +61,9 @@ from workers.training.adapters.axolotl_adapter import config_compiler as cc  # n
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.training_job_preparation import prepare_training_job  # noqa: E402
 
+import app.training.training_experiment_store as tes  # noqa: E402
+from app.artifacts import adapter_package_identity as api  # noqa: E402
+from app.artifacts import training_capability_classifier as tcc  # noqa: E402
 from app.artifacts.artifact_schema import TrainableArtifact  # noqa: E402
 from app.model_versions.model_version_schema import ModelVersion  # noqa: E402
 
@@ -761,6 +766,115 @@ def _refusal_cases(world: World, base_id: uuid.UUID) -> None:
         )
 
 
+# -- A: an adapter package is never a trainable base ----------------------------------------------
+
+
+def _artifact(source_uri: str, *, source_type: str = "private_s3") -> TrainableArtifact:
+    """A row as FTF-0715-P2 registers one for a package (or, with another URI, a real base)."""
+    return TrainableArtifact(
+        id=uuid.uuid4(),
+        organization_id=ORG,
+        display_name="adapter-" + "a" * 64,
+        source_type=source_type,
+        source_uri=source_uri,
+        model_family="llama",
+        base_model_revision=p2.REVISION,
+        weights_digest=p2.BASE_DIGEST,
+        license_id="apache-2.0",
+        license_accepted_by=ACCEPTED_BY,
+        license_accepted_at=datetime.now(UTC),
+        trust_remote_code_allowed=False,
+        required_python_packages_json=[],
+        minimum_gpu_profile_json={},
+        status="ready",
+    )
+
+
+PACKAGE_URI = (
+    f"s3://sovra-training/organizations/{ORG}/adapter-packages/{uuid.uuid4()}/manifest.json"
+)
+BASE_URI = f"s3://sovra-artifacts/organizations/{ORG}/artifacts/{uuid.uuid4()}/manifest.json"
+
+
+def adapter_base_suite() -> None:
+    """A: the package's artifact row is refused as a base by the classifier, so by experiment
+    creation (`artifact_not_trainable`), and by the worker's base load
+    (`base_is_adapter_package`)."""
+    for label, source_type, uri, expected in (
+        ("the URI the package writer stores", "private_s3", PACKAGE_URI, True),
+        ("a base artifact's manifest", "private_s3", BASE_URI, False),
+        ("another source type at a package URI", "huggingface", PACKAGE_URI, False),
+        (
+            "a segment that only starts with the resource",
+            "private_s3",
+            PACKAGE_URI.replace("adapter-packages", "adapter-packages-old"),
+            False,
+        ),
+        (
+            "the resource as the bucket name only",
+            "private_s3",
+            "s3://adapter-packages/organizations/x/artifacts/y/m.json",
+            False,
+        ),
+        ("no s3 scheme", "private_s3", PACKAGE_URI.removeprefix("s3://"), False),
+        ("not text", "private_s3", None, False),
+    ):
+        check(
+            f"A1 is_adapter_package for {label}: {expected}",
+            api.is_adapter_package(source_type, uri) is expected,
+        )
+    check(
+        "A1 the package writer stores under the resource the predicate names",
+        apr.RESOURCE_TYPE == api.ADAPTER_PACKAGE_RESOURCE == "adapter-packages",
+    )
+    reconciliation = AliasReconciliationResult(
+        models=(), model_count=0, reconciled_at=datetime.now(UTC)
+    )
+    for label, artifact, capability in (
+        ("an adapter package", _artifact(PACKAGE_URI), "unknown"),
+        ("a ready licensed base (control)", _artifact(BASE_URI), "trainable_open_weight"),
+    ):
+        got = tcc.classify_training_capability(
+            model_id=str(artifact.id),
+            organization_id=ORG,
+            reconciliation=reconciliation,
+            artifact=artifact,
+        )
+        check(
+            f"A2 the classifier: {label} is {capability} (got {got.capability.value})",
+            got.capability.value == capability,
+        )
+    for label, artifact, capability in (
+        ("an adapter package", _artifact(PACKAGE_URI), "unknown"),
+        ("a ready licensed base (control)", _artifact(BASE_URI), "trainable_open_weight"),
+    ):
+        saved = tes.get_artifact
+        tes_any: Any = tes
+        tes_any.get_artifact = lambda _s, _c, _i, a=artifact: a
+        try:
+            facts = tes._artifact_facts(None, tes.TenantContext(organization_id=ORG), artifact.id)
+        finally:
+            tes_any.get_artifact = saved
+        check(
+            f"A3 experiment creation's artifact facts: {label} is {capability} "
+            f"(got {facts.capability})",
+            facts.capability == capability,
+        )
+    expect(
+        "A4 the worker's base load refuses an adapter package",
+        lambda: bal._check_job_against_record(None, _artifact(PACKAGE_URI)),
+        "base_is_adapter_package",
+        "adapter_package_is_not_base_weights",
+    )
+    try:
+        bal._check_job_against_record(None, _artifact(BASE_URI))
+        passed: object = True
+    except bal.BaseArtifactLoadError as exc:
+        passed = exc.code
+    check(f"A4 ...and loads a real base's record (control: {passed})", passed is True)
+    check("A5 the refusal is a declared code", "base_is_adapter_package" in bal.ERROR_CODES)
+
+
 # -- E: the worker's package configuration ------------------------------------------------------
 
 ENV = {
@@ -857,6 +971,7 @@ def main() -> None:
     facts_suite()
     record_suite()
     environment_suite()
+    adapter_base_suite()
     run_path_suite()
     if FAILURES:
         print("\n".join(FAILURES))

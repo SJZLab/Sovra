@@ -79,6 +79,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.artifacts.adapter_package_identity import ADAPTER_PACKAGE_RESOURCE
 from app.artifacts.artifact_crud import ActorInfo
 from app.artifacts.artifact_schema import TrainableArtifact
 from app.artifacts.license_acceptance_workflow import evaluate_license_gate
@@ -116,7 +117,7 @@ __all__ = [
     "store_adapter_package",
 ]
 
-RESOURCE_TYPE: Final = "adapter-packages"
+RESOURCE_TYPE: Final = ADAPTER_PACKAGE_RESOURCE
 MANIFEST_FILE: Final = "manifest.json"
 MAX_OBJECT_BYTES: Final = 1 << 30
 AUDIT_REGISTERED: Final = "adapter_package.register"
