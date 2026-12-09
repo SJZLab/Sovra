@@ -32,6 +32,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import text
@@ -58,6 +59,7 @@ from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training import final_adapter_packaging as fp  # noqa: E402
 from workers.training import job_packaging as jp  # noqa: E402
 from workers.training import training_job as tj  # noqa: E402
+from workers.training import training_job_prepare as tp  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.training_job_preparation import prepare_training_job  # noqa: E402
@@ -423,6 +425,93 @@ def record_suite() -> None:
         "R7 ...and leaves no compiled directory",
         not (prepared.job_directory / "axolotl").exists(),
     )
+    # The comparison is exact: a base manifest digest the compile computes is recorded only by
+    # facts holding exactly it (stood in here as capitals, which no other digest equals).
+    computed = cc._compiled_base_manifest
+    cc_any: Any = cc
+    cc_any._compiled_base_manifest = lambda _directory: "F" * 64
+    try:
+        compiled = cc.compile_axolotl_inputs(
+            other.config,
+            job_directory=prepared.job_directory,
+            base_directory=prepared.base.directory,
+            renderer=prepared.chat_renderer,
+            splits=other.splits(),
+            base_facts={**facts, "base_manifest_sha256": "F" * 64},
+        )
+        recorded: object = json.loads((compiled.directory / "compiled.json").read_text())[
+            "base_facts"
+        ]["base_manifest_sha256"]
+    except cc.AxolotlConfigError as refused:
+        recorded = refused.code
+    finally:
+        cc_any._compiled_base_manifest = computed
+    check(
+        f"R8 facts that record exactly the computed base manifest are recorded ({recorded})",
+        recorded == "F" * 64,
+    )
+
+
+# -- P: prepare's own record of the base -----------------------------------------------------------
+
+
+def _config(revision: str) -> Any:
+    return SimpleNamespace(doc={"tokenizer": {"revision": revision}})
+
+
+def prepare_facts_suite() -> None:
+    """P: `training_job_prepare._base_facts` records exactly the base's two tokenizer files, and a
+    base it cannot record whole stops the prepare FAILED with the typed refusal."""
+    directory = p1.scratch("base")
+    (directory / "config.json").write_text("{}")
+    tokenizer_sha, config_sha = "d" * 64, "e" * 64
+
+    def base(revision: str) -> Any:
+        return SimpleNamespace(
+            artifact_id=str(uuid.uuid4()),
+            base_revision=revision,
+            weights_digest=p2.BASE_DIGEST,
+            directory=directory,
+            tokenizer_config=SimpleNamespace(chat_template_sha256="c" * 64),
+            files=(
+                SimpleNamespace(path="tokenizer_config.json", sha256=config_sha),
+                SimpleNamespace(path="vocab.json", sha256="1" * 64),
+                SimpleNamespace(path=" Tokenizer.JSON", sha256="2" * 64),
+                SimpleNamespace(path="tokenizer.json", sha256=tokenizer_sha),
+            ),
+        )
+
+    artifact = SimpleNamespace(
+        license_id="apache-2.0",
+        license_accepted_by=ACCEPTED_BY,
+        license_accepted_at=datetime(2026, 12, 9, 12, tzinfo=UTC),
+    )
+    try:
+        facts: object = tp._base_facts(
+            _config(p2.REVISION),
+            artifact,
+            base(p2.REVISION),
+        )
+    except tp._Stop as stopped:
+        facts = (stopped.outcome.code, stopped.outcome.reason)
+    check(
+        f"P1 prepare records the base's own two tokenizer files, nothing that only resembles one "
+        f"({facts})",
+        isinstance(facts, dict)
+        and facts["tokenizer_files"]
+        == [["tokenizer.json", tokenizer_sha], ["tokenizer_config.json", config_sha]]
+        and facts["license_acceptance"]
+        == {"accepted_by": ACCEPTED_BY, "accepted_at": "2026-12-09T12:00:00+00:00"},
+    )
+    try:
+        tp._base_facts(_config("main"), artifact, base("main"))
+        stopped_with: object = None
+    except tp._Stop as stopped:
+        stopped_with = (stopped.outcome.status, stopped.outcome.code, stopped.outcome.reason)
+    check(
+        f"P2 a base it cannot record whole stops the prepare, typed ({stopped_with})",
+        stopped_with == ("FAILED", "base_unresolved", "base_revision_not_pinned"),
+    )
 
 
 # -- W: the run path, with the real packager on the P2 stand-ins ----------------------------------
@@ -611,8 +700,10 @@ def _run_path_cases(world: World) -> None:
             TrainableArtifact, uuid.UUID(version.get("trainable_artifact_id", str(uuid.uuid4())))
         )
     check(
-        "W2 the version row is the factory-trained adapter, created by the training worker",
+        "W2 the version row is the factory-trained adapter, created by the training worker, "
+        "its parent the version the run reports",
         row is not None
+        and str(row.parent_model_version_id) == version.get("parent_model_version_id")
         and row.origin == "factory_trained"
         and row.adapter_only is True
         and row.created_by == jp.WORKER_ACTOR_ID
@@ -750,7 +841,8 @@ def _refusal_cases(world: World, base_id: uuid.UUID) -> None:
     check(
         f"W12 the lease lost before the package: FAILED lease_lost, nothing registered ({result})",
         code == cli.EXIT_BLOCKED
-        and (result.get("status"), result.get("code")) == ("FAILED", "lease_lost")
+        and (result.get("status"), result.get("code"), result.get("reason"))
+        == ("FAILED", "lease_lost", "lease_unconfirmed_before_packaging")
         and world.rows() == rows,
     )
     _outage_cases(world, base_id)
@@ -865,6 +957,8 @@ def adapter_base_suite() -> None:
             False,
         ),
         ("no s3 scheme", "private_s3", PACKAGE_URI.removeprefix("s3://"), False),
+        ("the source type in capitals", "PRIVATE_S3", PACKAGE_URI, False),
+        ("the source type padded", " private_s3 ", PACKAGE_URI, False),
         ("not text", "private_s3", None, False),
     ):
         check(
@@ -941,6 +1035,13 @@ ENV = {
 }
 
 
+def _bound_url(packager: jp.StoragePackager) -> bool:
+    """The database the packager's sessions bind to is the configured URL exactly."""
+    factory: Any = packager.session_factory
+    bound: str = factory.kw["bind"].url.render_as_string(hide_password=False)
+    return bound == ENV["SOVRA_DATABASE_URL"]
+
+
 def environment_suite() -> None:
     """E: `packager_from_environment`: everything it needs, or why it has none."""
     packager = jp.packager_from_environment(ENV, request_id="req-e")
@@ -1015,6 +1116,34 @@ def environment_suite() -> None:
         ),
     )
     check("E5 the key's variable name", jp.SSE_C_KEY_ENV == "SOVRA_ADAPTER_PACKAGE_SSE_C_KEY")
+    padded = jp.packager_from_environment(
+        {name: f"  {value}  " for name, value in ENV.items()}, request_id="req-e"
+    )
+    check(
+        "E6 every setting padded with spaces on both sides reads as the setting itself",
+        isinstance(padded, jp.StoragePackager)
+        and padded.storage.endpoint.port == 8333
+        and padded.storage.endpoint.host == "localhost"
+        and padded.storage.bucket == "sovra-training"
+        and padded.storage.sse_c_key == b"p" * 32
+        and _bound_url(padded),
+    )
+    first, second = cli._adapter_packager(ENV), cli._adapter_packager(ENV)
+    check(
+        "E7 the worker's own packager seam: the real packager, a new request id per run",
+        isinstance(first, jp.StoragePackager)
+        and isinstance(second, jp.StoragePackager)
+        and first.request_id.startswith("training-job-run-")
+        and str(uuid.UUID(first.request_id.removeprefix("training-job-run-")))
+        == first.request_id.removeprefix("training-job-run-")
+        and first.request_id != second.request_id
+        and first.storage.bucket == "sovra-training",
+    )
+    unconfigured = cli._adapter_packager({})
+    check(
+        f"E8 ...and with nothing configured, why it has none ({unconfigured!r})",
+        unconfigured == tj.PackagerUnconfigured("database_not_configured"),
+    )
 
 
 def main() -> None:
@@ -1022,6 +1151,7 @@ def main() -> None:
     facts_suite()
     record_suite()
     environment_suite()
+    prepare_facts_suite()
     adapter_base_suite()
     run_path_suite()
     if FAILURES:

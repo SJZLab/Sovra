@@ -211,6 +211,11 @@ def section_end_to_end(live: Any, storage: apr.PackageStorage) -> None:
         and version.get("version_number") == 2
         and str(version.get("manifest_uri", "")).startswith(f"s3://{storage.bucket}/"),
     )
+    check(
+        f"E2 ...and the run's metrics were written first, unchanged by the package "
+        f"(FTF-0711-P1: {result.get('metrics')})",
+        (result.get("metrics") or {}).get("status") == "RECORDED",
+    )
     if p5b.FAILURES:
         p5b.finish()
     stored_row = live.env.rows(
