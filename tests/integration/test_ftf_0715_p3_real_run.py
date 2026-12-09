@@ -25,7 +25,15 @@ the adapter version records), as a project does before it trains.
     without the key the object is refused;
   - E5 run again: ALREADY_PUBLISHED with the same version, no new row, no new object;
   - E6 the worker with no package key: BLOCKED adapter_package_storage_unconfigured, nothing
-    beaten, no row.
+    beaten, no row;
+  - X (another organization, with the deployment's own S3 credentials and package key -- the
+    worker's, shared by every organization): the object store is NOT the tenant boundary (X1: a
+    raw read of organization 1's manifest with that credential and key succeeds). The boundary
+    that holds is the application's tenant key policy and PostgreSQL row-level security: X2
+    organization 2 cannot read organization 1's package through the reader; X3 it cannot
+    register organization 1's package into organization 1's project, X4 nor into its own project
+    on organization 1's base (neither is visible to it), each refused before any object is
+    written; X5 it sees none of organization 1's rows.
 
 Requires SOVRA_DATABASE_URL (migration-owner role), SOVRA_APP_DB_PASSWORD, Docker (SeaweedFS).
 Run as CI does: uv run --no-sync python3 tests/integration/test_ftf_0715_p3_real_run.py
@@ -193,6 +201,7 @@ def section_end_to_end(live: Any, storage: apr.PackageStorage) -> None:
     before = counts(live)
     code, result = live.run(lease, holder, job, str(directory), digest)
     version = result.get("version") or {}
+    live.registered = (version, directory, digest)
     check(
         f"E2 run: COMPLETED on cpu by the real pinned Axolotl, with the registered candidate version ({code} {result})",
         code == cli.EXIT_SUPPORTED
@@ -295,6 +304,97 @@ def section_end_to_end(live: Any, storage: apr.PackageStorage) -> None:
     )
 
 
+def section_cross_org(
+    live: Any, storage: apr.PackageStorage, version: dict[str, Any], job: Path, digest: str
+) -> None:
+    from sqlalchemy import text
+
+    from app.artifacts.artifact_crud import ActorInfo
+    from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+
+    org1, org2 = live.org, live.env.org2
+    uri = str(version["manifest_uri"])
+    key = uri[len(f"s3://{storage.bucket}/") :]
+    body, _headers = storage.client().get_object(
+        storage.bucket, key, sse_c_headers=storage.sse_c_headers()
+    )
+    check(
+        "X1 the store is not the tenant boundary: with the deployment's credential and package key "
+        "a raw read of organization 1's manifest succeeds",
+        json.loads(body)["base"]["trainable_artifact_id"] == str(live.artifact.id),
+    )
+    try:
+        apr.read_package_manifest(storage, uri, organization_id=org2)
+        refused: object = None
+    except apr.AdapterRegistrationError as exc:
+        refused = (exc.code, exc.reason)
+    check(
+        f"X2 organization 2 cannot read organization 1's package through the reader ({refused})",
+        refused == ("package_invalid", "manifest_uri_is_not_this_organizations_package"),
+    )
+    facts = cc.load_compiled_inputs(job, digest).base_facts
+    config = cc.load_compiled_inputs(job, digest).inputs.training_config_sha256
+    own_project = live.env.world("x-org2", org=2).project_id
+    actor = ActorInfo(actor_type="worker", actor_id="training-worker", request_id="req-x")
+    for label, project, expected in (
+        ("into organization 1's project", live.project, "project_not_found"),
+        ("into its own project, on organization 1's base", own_project, "base_unresolved"),
+    ):
+        stored, rows = objects(storage), counts(live)
+        try:
+            apr.package_and_register(
+                job_directory=job,
+                base=fp.base_refs_from_facts(facts),
+                training_config_sha256=config,
+                organization_id=org2,
+                project_id=uuid.UUID(str(project)),
+                storage=storage,
+                session_factory=live.env.factory,
+                actor=actor,
+            )
+            got: object = None
+        except apr.AdapterRegistrationError as exc:
+            got = exc.code
+        check(
+            f"X3/X4 organization 2 packaging organization 1's job {label}: {expected}, nothing "
+            f"written to the store, no row for organization 1 ({got})",
+            got == expected and objects(storage) == stored and counts(live) == rows,
+        )
+    with tenant_scoped_session_for(
+        live.env.factory, TenantContext(organization_id=org2)
+    ) as session:
+        seen = [
+            int(session.execute(text(sql), {"i": value}).scalar() or 0)
+            for sql, value in (
+                (
+                    "SELECT count(*) FROM model_versions WHERE id = CAST(:i AS uuid)",
+                    version["model_version_id"],
+                ),
+                (
+                    "SELECT count(*) FROM trainable_artifacts WHERE id = CAST(:i AS uuid)",
+                    version["trainable_artifact_id"],
+                ),
+                ("SELECT count(*) FROM trainable_artifacts WHERE source_uri = :i", uri),
+                (
+                    "SELECT count(*) FROM model_versions WHERE organization_id = CAST(:i AS uuid)",
+                    str(org1),
+                ),
+            )
+        ]
+    check(
+        f"X5 under row-level security organization 2 sees none of organization 1's rows ({seen})",
+        seen == [0, 0, 0, 0],
+    )
+    audits = live.env.scalar(
+        "SELECT count(*) FROM audit_events WHERE organization_id = CAST(:o AS uuid) "
+        "AND action = 'adapter_package.failed'",
+        o=str(org2),
+    )
+    check(
+        f"X3/X4 each refusal is organization 2's own audit event ({audits})", int(audits or 0) == 2
+    )
+
+
 def main() -> None:
     migration_url = p5b.split_proof._required_env("SOVRA_DATABASE_URL")
     app_password = p5b.split_proof._required_env("SOVRA_APP_DB_PASSWORD")
@@ -312,7 +412,12 @@ def main() -> None:
     live = p5b.Live(env, app_url, "seaweedfs")
     try:
         storage = configure_packages(live)
+        live.registered = None
         section_end_to_end(live, storage)
+        if live.registered is not None and live.registered[0]:
+            section_cross_org(live, storage, *live.registered)
+        else:
+            check("X the cross-organization section ran on a registered package", False)
     finally:
         shutil.rmtree(live.work, ignore_errors=True)
     if p5b.FAILURES:
