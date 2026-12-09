@@ -107,6 +107,12 @@ def main() -> int:
         f"the panel words exactly the statuses ({sorted(found)} vs {sorted(worded_statuses)})",
         found == worded_statuses,
     )
+    accepted = re.search(r"const STATUSES = new Set\(\[([^\]]*)\]\)", panel)
+    accepted_set = set(re.findall(r"\"([a-z_]+)\"", accepted.group(1))) if accepted else set()
+    check(
+        f"the panel accepts exactly those statuses as an import ({sorted(accepted_set)})",
+        found == accepted_set,
+    )
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

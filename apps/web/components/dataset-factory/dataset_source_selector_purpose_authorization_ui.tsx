@@ -240,6 +240,22 @@ function translateServerDetailToArabic(detail: string): string {
   return phrase("detailUnexpectedRetryable", "ar");
 }
 
+/** FTF-H012-P6-F1: a source as the API describes it -- the fields this screen reads. A 200 that is not
+ * one (a list item or a create answer) is never taken as success (Law 17). */
+export function isConnectionSummary(value: unknown): value is DatasetSourceConnectionSummary {
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.id === "string" &&
+    v.id !== "" &&
+    typeof v.source_type === "string" &&
+    typeof v.display_name === "string" &&
+    typeof v.connection_status === "string" &&
+    Array.isArray(v.allowed_purposes) &&
+    v.allowed_purposes.every((p) => typeof p === "string")
+  );
+}
+
 async function readErrorDetail(response: Response, locale: Locale): Promise<string> {
   try {
     const body = await response.json();
@@ -411,7 +427,7 @@ function DatasetSourceSelectorInner({
       // an array (an object like `{items: []}`, `null`, a string, ...) used to crash the component
       // outright (`connections?.find is not a function`) or spin the loading state forever -- a
       // malformed 2xx is never success (Law 17), so it becomes a typed, retryable, announced error.
-      if (!Array.isArray(body)) {
+      if (!Array.isArray(body) || !body.every(isConnectionSummary)) {
         failed(phrase("responseMalformedRetryable", locale));
         return;
       }
@@ -525,8 +541,13 @@ function DatasetSourceSelectorInner({
         setCreateError(await readErrorDetail(response, locale));
         return;
       }
-      const created: DatasetSourceConnectionSummary = await response.json();
+      const created: unknown = await response.json().catch(() => null);
       if (!aliveRef.current) return;
+      if (!isConnectionSummary(created)) {
+        // FTF-H012-P6-F1: an answer that is not a source is said, and the draft is kept (Law 17).
+        setCreateError(phrase("responseMalformedRetryable", locale));
+        return;
+      }
       setConnections((previous) => (previous ? [...previous, created] : [created]));
       setSelectedConnectionId(created.id);
       setAuthorizeState("idle");
