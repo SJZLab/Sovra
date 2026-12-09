@@ -67,16 +67,16 @@ NET_CALLS = frozenset(
         "discovery_function",
         "probe_lookup",
         "probe_functions[probe_type]",
-        "verify_cost_profile",
         "_storage",
         "review_probe",
         "verify_and_complete",
         "validate_component_binding",
-        "select_discovered_agent_candidate",
-        "create_target_source_snapshot",
         "capture_and_create_github_source_snapshot",
-        "create_discovered_agent_candidate",
         "storage_factory",
+        "scope_endpoint",
+        "reconcile_review_queue",
+        "_converge_reviewer",
+        "_owner_client",
         "run_ingestion_step",
         "start_ingestion",
     }
@@ -106,7 +106,7 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "update": _AWB, "validate": _NET,
         },
         "app/costs/cost_profile_routes.py": {
-            "create": _AWB, "get_one": _DB, "list_one": _DB, "search": _DB, "verify": _NET,
+            "create": _AWB, "get_one": _DB, "list_one": _DB, "search": _DB, "verify": _DB,
         },
         "app/datasets/dataset_mapping_routes.py": {
             "approve": _AWB, "list_mappings": _DB, "preview": _AWB, "probe": _AWB,
@@ -163,8 +163,8 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "create_export": _AWB, "get_export": _DB, "list_exports": _DB,
         },
         "app/reviews/review_queue_routes.py": {
-            "create_queue": _AWB, "get_queue": _DB, "list_items": _DB, "list_queues": _DB,
-            "reconcile": _DB, "respond": _AWB, "sync_reviewers": _DB,
+            "create_queue": _AWB, "get_queue": _DB, "list_items": _NET, "list_queues": _DB,
+            "reconcile": _NET, "respond": _AWB, "sync_reviewers": _NET,
         },
         "app/target_connectors/agent_manifest_routes.py": {
             "create": _AWB, "get_one": _DB, "list_all": _DB, "lock_endpoint": _AWB,
@@ -173,7 +173,7 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
         "app/target_connectors/discovered_agent_candidate_routes.py": {
             "create": _AWB, "get_one": _DB, "list_all": _DB,
         },
-        "app/target_connectors/discovered_agent_candidate_selection_routes.py": {"select": _NET},
+        "app/target_connectors/discovered_agent_candidate_selection_routes.py": {"select": _DB},
         "app/target_connectors/github_branch_ref_routes.py": {
             "list_branches_endpoint": _AWB, "resolve_ref_endpoint": _AWB,
         },

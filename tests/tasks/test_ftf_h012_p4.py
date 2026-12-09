@@ -1700,8 +1700,8 @@ def part_f() -> None:
 
     from app.db.tenant_context import tenant_scoped_session_for
 
-    def secret_manager_config_factory() -> None:
-        return None
+    def secret_manager_config_factory() -> str:
+        return "a stand-in named like a NET_CALLS entry"
 
     # F1: the security-suite check, on the real app and on a demo app.
     sys.path.insert(0, str(ROOT / "tests" / "security"))
@@ -1745,7 +1745,7 @@ def part_f() -> None:
 
     @demo.get("/a")
     async def awaitless() -> dict[str, Any]:
-        with tenant_scoped_session_for(None, None):  # type: ignore[arg-type]
+        with tenant_scoped_session_for(None, None):
             return {}
 
     @demo.get("/b")
@@ -1755,7 +1755,7 @@ def part_f() -> None:
     @demo.get("/c")
     async def awaiting(request: Request) -> dict[str, Any]:
         await request.body()
-        await run_in_threadpool(lambda: tenant_scoped_session_for(None, None))  # type: ignore[arg-type]
+        await run_in_threadpool(lambda: tenant_scoped_session_for(None, None))
         return {}
 
     @demo.get("/d")
@@ -1770,7 +1770,7 @@ def part_f() -> None:
     async def then_blocks(request: Request) -> dict[str, Any]:
         async for _ in request.stream():
             break
-        tenant_scoped_session_for(None, None)  # type: ignore[arg-type]
+        tenant_scoped_session_for(None, None)
         return {}
 
     sub = APIRouter()
