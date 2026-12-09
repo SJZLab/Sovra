@@ -2216,7 +2216,7 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         "the boundary does not declare the upload store",
         lambda d: _boundary_line(
             d,
-            "        - {name: upload-store, scheme: https, host: sovra-upload-store, port: 8333, network: 10.244.0.0/16}\n",
+            "    - {name: upload-store, scheme: https, host: sovra-upload-store, port: 8333, network: 10.244.0.0/16}\n",
             "",
         ),
     ),
@@ -2225,8 +2225,8 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         "the boundary declares the upload store on training too",
         lambda d: _boundary_line(
             d,
-            "      training:\n",
-            "      training:\n        - {name: upload-store, scheme: https, host: sovra-upload-store, port: 8333, network: 10.244.0.0/16}\n",
+            "  training:\n",
+            "  training:\n    - {name: upload-store, scheme: https, host: sovra-upload-store, port: 8333, network: 10.244.0.0/16}\n",
         ),
     ),
     ("R15", "the web UI mounts the upload identity's key", _upload_holder),
