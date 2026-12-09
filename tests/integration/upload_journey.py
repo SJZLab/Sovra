@@ -243,13 +243,15 @@ def run_journey(params: dict[str, Any]) -> dict[str, Any]:
     return {"steps": steps}
 
 
-def program(params: dict[str, Any]) -> str:
-    """This module's source plus one call, for `python -` on stdin in a probe pod."""
+def program(params: dict[str, Any], prelude: str = "") -> str:
+    """This module's source, then `prelude` (setup statements run before the journey), then one
+    call, for a probe pod. The prelude follows the source: its `from __future__` import must stay
+    the file's first statement."""
     with open(__file__, encoding="utf-8") as fh:
         source = fh.read()
     literal = json.dumps(json.dumps(params))
     return (
-        f"{source}\nPARAMS = json.loads({literal})\n"
+        f"{source}\n{prelude}PARAMS = json.loads({literal})\n"
         "print('JOURNEY=' + json.dumps(run_journey(PARAMS)))\n"
     )
 

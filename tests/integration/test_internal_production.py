@@ -3915,7 +3915,7 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
         "kind": "Secret",
         "metadata": {"name": journey},
         "type": "Opaque",
-        "stringData": {"journey.py": prelude + upload_journey.program(params)},
+        "stringData": {"journey.py": upload_journey.program(params, prelude)},
     }
     kube("apply", "-f", "-", inp=json.dumps(secret))
     overrides = {
