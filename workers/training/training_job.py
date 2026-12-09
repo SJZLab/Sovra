@@ -174,7 +174,24 @@ def _cpu_eligible(config: Mapping[str, Any]) -> bool:
     )
 
 
-def _lease_facts(request: JobRequest, store: LeaseFactsPort) -> Any:
+class LeaseClaim(Protocol):
+    """Whose lease a command claims: `training-job run`'s request, or `prepare`'s."""
+
+    @property
+    def organization_id(self) -> uuid.UUID: ...
+    @property
+    def project_id(self) -> str: ...
+    @property
+    def job_id(self) -> str: ...
+    @property
+    def lease_id(self) -> str: ...
+    @property
+    def holder_ref(self) -> str: ...
+    @property
+    def worker_id(self) -> str: ...
+
+
+def _lease_facts(request: LeaseClaim, store: LeaseFactsPort) -> Any:
     """The stored lease, read only (no beat): this caller's ACTIVE local_nvidia lease at its
     holder, or a refusal. Anything not this caller's reads `lease_not_found`."""
     try:
@@ -201,7 +218,7 @@ def _lease_facts(request: JobRequest, store: LeaseFactsPort) -> Any:
 
 
 def _first_beat(
-    request: JobRequest, store: LeaseFactsPort, server_key: bytes, facts: Any
+    request: LeaseClaim, store: LeaseFactsPort, server_key: bytes, facts: Any
 ) -> wh.Heartbeater | JobOutcome:
     """The run's first real beat (`starting`), sent only once every read-only check passed and
     the run is about to start: it binds the lease to this project, job and worker (FTF-0802's

@@ -29,6 +29,15 @@ place only when every record was found and bound; on any refusal nothing is left
 write that fails part-way (a split file, or the rename) is `mount_write_failed`. The files
 hold each role's conversations in the manifest's row order, as canonical JSON lines, and
 `splits_of` reads them back (it may be called more than once, as FTF-0706 does).
+
+`data/` is never replaced (FTF-R003-P5b): right before the rename the mount creates `data/` itself,
+exclusively, so a directory that appeared after the first check (an empty one included, which a
+plain rename would silently replace) is `mount_directory_exists` and is left untouched; the rename
+then replaces only the mount's own empty directory.
+
+`check_sources` is the same role and source check on its own (no record read, nothing written):
+`training-job prepare` (`training_job_prepare.py`) calls it before any work starts, and `mount`
+makes the same checks again when it mounts.
 """
 
 from __future__ import annotations
@@ -118,13 +127,10 @@ class TrainingDataMount:
 
     def mount(self, data_dir: Path) -> MountedSplits:
         """Reads, binds and writes every training row's conversation; see the module docstring."""
-        if any(role not in TRAINING_ROLES for role in self._by_role):
-            raise TrainingDataMountError("heldout_split_refused")
+        self._check_roles()
         if data_dir.exists() or data_dir.is_symlink():
             raise TrainingDataMountError("mount_directory_exists")
-        by_source: dict[str, list[AssignmentRow]] = {}
-        for row in self._rows:
-            by_source.setdefault(row.source_dataset_id, []).append(row)
+        by_source = self._by_source()
         mappings = {source: self._check_source(source) for source in sorted(by_source)}
         conversations: dict[str, dict[str, Any]] = {}
         for source in sorted(by_source):
@@ -139,7 +145,7 @@ class TrainingDataMount:
                     _canonical(conversations[row.record_id]) + "\n" for row in self._by_role[role]
                 ]
                 (scratch / f"{role}.jsonl").write_text("".join(lines), "ascii")
-            scratch.rename(data_dir)
+            self._place(scratch, data_dir)
         except OSError:
             # A partial mount (a split file or the final rename failed) is a typed refusal too.
             shutil.rmtree(scratch, ignore_errors=True)
@@ -148,6 +154,42 @@ class TrainingDataMount:
             shutil.rmtree(scratch, ignore_errors=True)
             raise
         return MountedSplits(directory=data_dir, roles=roles)
+
+    def check_sources(self) -> dict[str, Any]:
+        """Every row's role and every source's dataset and approved mapping, checked with no
+        record read and nothing written (Law 12); returns each source's mapping."""
+        self._check_roles()
+        return {source: self._check_source(source) for source in sorted(self._by_source())}
+
+    def _check_roles(self) -> None:
+        if any(role not in TRAINING_ROLES for role in self._by_role):
+            raise TrainingDataMountError("heldout_split_refused")
+
+    def _by_source(self) -> dict[str, list[AssignmentRow]]:
+        by_source: dict[str, list[AssignmentRow]] = {}
+        for row in self._rows:
+            by_source.setdefault(row.source_dataset_id, []).append(row)
+        return by_source
+
+    @staticmethod
+    def _place(scratch: Path, data_dir: Path) -> None:
+        """Renames the finished scratch directory onto `data/` without replacing anything: the
+        mount first creates `data/` itself (exclusively), so one that appeared since the first
+        check is refused and left as it is."""
+        try:
+            data_dir.mkdir(mode=0o700)
+        except FileExistsError:
+            shutil.rmtree(scratch, ignore_errors=True)
+            raise TrainingDataMountError("mount_directory_exists") from None
+        try:
+            scratch.rename(data_dir)
+        except OSError:
+            # Whatever is in `data/` now is not the mount's: only its own empty directory goes.
+            try:
+                data_dir.rmdir()
+            except OSError:
+                pass
+            raise
 
     def splits_of(self, mounted: MountedSplits) -> list[DatasetSplit]:
         """The mounted splits, re-read from their files (callable more than once)."""

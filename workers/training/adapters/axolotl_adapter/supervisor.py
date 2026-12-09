@@ -95,7 +95,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 from workers.training.adapters.axolotl_adapter.component_lock import (
     ComponentLockError,
@@ -137,6 +137,8 @@ __all__ = [
     "supervise_axolotl_run",
     "trusted_resume_checkpoint",
     "verify_run_outputs",
+    "wait_beating",
+    "Waitable",
     "training_metrics",
     "base_manifest_sha256",
     "MetricPoint",
@@ -367,7 +369,13 @@ def _beat_until(beat: Callable[[], bool], lease_deadline: float) -> bool:
     return outcome == [True]
 
 
-def _wait(process: subprocess.Popen[bytes], seconds: float, started: float) -> int:
+class Waitable(Protocol):
+    """What `wait_beating` waits on: a trainer child, or `training-job prepare`'s work."""
+
+    def wait(self, timeout: float | None = None) -> int: ...
+
+
+def _wait(process: Waitable, seconds: float, started: float) -> int:
     """The trainer's exit code. With FTF-0802's heartbeat set (`worker_heartbeat.beating`), the
     wait wakes every beat period to beat, and never sleeps past the worker's lease deadline; a
     lost lease (refused, unconfirmed, or a beat still running at the deadline) ends the run
@@ -401,6 +409,10 @@ def _wait(process: subprocess.Popen[bytes], seconds: float, started: float) -> i
             last_beat = time.monotonic()
             if not _beat_until(beat, lease_deadline()):
                 raise _lease_lost() from None
+
+
+# The one beat schedule, for whoever holds a lease while it works (`training-job prepare`).
+wait_beating = _wait
 
 
 def _guard_ready(status: int) -> bool:
