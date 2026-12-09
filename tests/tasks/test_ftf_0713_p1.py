@@ -302,6 +302,18 @@ def reader_suite() -> None:
         "R5 a publication whose files differ from the manifest's is not eligible",
         cm.resume_eligibility(swapped, 4) == (False, ("manifest_differs_from_publication",)),
     )
+    for label, flag, reasons in (
+        ("false with no reasons", False, []),
+        ("true with a reason", True, ["optimizer_state_missing"]),
+    ):
+        rehashed = copy.deepcopy(good)
+        rehashed["manifest"]["checkpoints"][0]["full_resume_eligible"] = flag
+        rehashed["manifest"]["checkpoints"][0]["not_eligible_reasons"] = reasons
+        rehashed["manifest"]["manifest_sha256"] = cm.manifest_sha256(rehashed["manifest"])
+        check(
+            f"R7 a consistently hashed entry whose flag is {label} is not eligible",
+            cm.resume_eligibility(rehashed, 4)[0] is False,
+        )
     check(
         "R6 a step the manifest does not list",
         cm.resume_eligibility(good, 8) == (False, ("checkpoint_not_in_manifest",)),

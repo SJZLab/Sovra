@@ -90,7 +90,8 @@ def _canonical(value: object) -> bytes:
 
 def manifest_sha256(document: Mapping[str, Any]) -> str:
     """The sha256 of a manifest's canonical JSON, without its own `manifest_sha256` field."""
-    body = {k: v for k, v in document.items() if k != "manifest_sha256"}
+    body = dict(document)
+    body.pop("manifest_sha256", None)
     return hashlib.sha256(_canonical(body)).hexdigest()
 
 
@@ -106,8 +107,8 @@ def _checkpoint_entry(
     step: int, files: Iterable[tuple[str, int, str]], config: Mapping[str, Any]
 ) -> dict[str, Any]:
     listed = sorted([name, size, sha] for name, size, sha in files)
-    names = {name for name, _size, _sha in listed}
-    reasons = sorted({reason for name, reason in _RESUME_FILES.items() if name not in names})
+    missing = _RESUME_FILES.keys() - {name for name, _size, _sha in listed}
+    reasons = sorted({_RESUME_FILES[name] for name in missing})
     if not _order_reproducible(config):
         reasons.append("dataloader_order_not_reproducible")
     return {
