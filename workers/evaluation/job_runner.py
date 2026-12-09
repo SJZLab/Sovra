@@ -134,6 +134,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from packages.security.url_policy import ConnectionPolicy
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.auth.rbac_middleware import Role
 from app.db.tenant_context import TenantContext
@@ -369,6 +370,15 @@ def _backend_state(backend: object) -> str | None:
 CODE_ROUTE_TARGET_MISMATCH: Final = "model_route_target_mismatch"
 # P3-F1: a model request of the run failed or was refused (Law 17): no case and no run passes
 CODE_MODEL_REQUEST_FAILED: Final = "model_request_failed"
+# FTF-0615 F2 (Law 17): PostgreSQL could not be reached or could not serve the operation
+# (`OperationalError` / `InterfaceError`: refused, dropped or gone mid-run, and also what psycopg
+# maps there -- a serialization failure, a deadlock, a cancelled statement, a full disk) while the
+# suite was read, the route resolved or the run recorded: typed, blocked, never reported recorded.
+# A lost commit acknowledgement is blocked too (the run may be stored; a replay under the same
+# bridge run id is the store's idempotent path). Any other database error (an integrity error,
+# a programming error) is not hidden behind this code: it propagates.
+CODE_STORE_UNAVAILABLE: Final = "evaluation_store_unavailable"
+_STORE_DOWN: Final = (OperationalError, InterfaceError)
 
 
 def _blocked(code: str) -> JobResult:
@@ -1261,7 +1271,12 @@ def run_development_suite(
         return _blocked(exc.code)
     except EvaluationSuiteNotFoundError:
         return _blocked("not_found")
-    route = _resolve_route(request, open_session, context, credential_resolver, route_policy)
+    except _STORE_DOWN:
+        return _blocked(CODE_STORE_UNAVAILABLE)
+    try:
+        route = _resolve_route(request, open_session, context, credential_resolver, route_policy)
+    except _STORE_DOWN:
+        return _blocked(CODE_STORE_UNAVAILABLE)
     if isinstance(route, JobResult):
         return route
     adapter = registered.build()
@@ -1371,6 +1386,10 @@ def run_development_suite(
         )
     except (ResultReaderError, BridgeError, EvaluationRunError) as exc:
         return JobResult(status="blocked", code=exc.code, case_outcomes=outcomes)
+    except _STORE_DOWN:
+        # the database went away after the run: nothing was recorded (the transaction never
+        # committed), and the run is never reported as recorded
+        return JobResult(status="blocked", code=CODE_STORE_UNAVAILABLE, case_outcomes=outcomes)
     return JobResult(
         status="recorded",
         code=None,

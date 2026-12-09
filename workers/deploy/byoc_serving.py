@@ -549,6 +549,7 @@ class ByocServingController:
             approved_root=mount,
             source_uri=approved.source_uri,
             registry_weights_digest=approved.weights_digest,
+            tool_call_parser=approved.tool_call_parser,
         )
         declaration = pod_declaration(
             self._settings.key_reference, self._settings.engine_port, mount
