@@ -74,7 +74,6 @@ from typing import Any, Final
 from packages.storage.tenant_policy import (
     ObjectKeyPolicyError,
     build_tenant_scoped_object_key,
-    validate_object_key_belongs_to_tenant,
 )
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -306,13 +305,11 @@ def _manifest_key(bucket: str, manifest_uri: object, organization_id: uuid.UUID)
     if type(manifest_uri) is not str or not manifest_uri.startswith(prefix):
         return None
     key = manifest_uri[len(prefix) :]
-    if not validate_object_key_belongs_to_tenant(key, organization_id):
-        return None
     try:
         canonical = build_tenant_scoped_object_key(
             organization_id, RESOURCE_TYPE, uuid.UUID(key.split("/")[3]), MANIFEST_FILE
         )
-    except (ObjectKeyPolicyError, ValueError):
+    except (ObjectKeyPolicyError, ValueError, IndexError):
         return None
     return key if key == canonical else None
 
