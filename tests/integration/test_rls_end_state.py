@@ -4,9 +4,12 @@
 Runs the migrations on a real Postgres, reads its catalog and applies the rules of
 tests/security/rls_end_state.py. It then opens each surface on that same database, inside a
 transaction that is rolled back, and requires the rules to name it: the check is shown able to
-fail on the real catalog in every run, not only on hand-built rows.
+fail on the real catalog in every run, not only on hand-built rows. Constructs that only narrow
+access (a RESTRICTIVE policy, a `security_invoker` view) are applied the same way and must NOT
+be reported.
 
-Selected for any pull request that changes a migration (the constant below names the package).
+Selected for any pull request that changes a migration (the constant below names the package)
+or apps/api/alembic.ini (named in the CI job block).
 
 Run directly:
     SOVRA_DATABASE_URL=postgresql+psycopg://<migration-role>@host/db \\
@@ -32,6 +35,7 @@ from sqlalchemy import create_engine, text  # noqa: E402
 EXERCISES = ("apps.api.alembic",)
 
 FAILURES: list[str] = []
+APP = es.APP_ROLE
 
 
 def check(description: str, condition: bool) -> None:
@@ -48,48 +52,158 @@ def _required_env(name: str) -> str:
 
 
 # Each fault is SQL run on the migrated database and rolled back, with the text the rules must
-# then report. `{t}` is a real tenant table, `{p}` one of its policies.
+# then report. {t} is a real tenant table the application role may read, {p} its policy, {u}
+# that policy's own USING expression, {c} a column of the table.
+_SWAP = "DROP POLICY {p} ON {t}; CREATE POLICY {p} ON {t} "
+_EXTRA = "CREATE POLICY end_state_extra ON {t} FOR SELECT "
+_CTX = "current_setting('app.current_organization_id', true)"
 FAULTS = [
+    # -- the table itself --
     ("ALTER TABLE {t} NO FORCE ROW LEVEL SECURITY", "{t}: row-level security is not forced"),
     ("ALTER TABLE {t} DISABLE ROW LEVEL SECURITY", "{t}: row-level security is not enabled"),
-    (
-        "DROP POLICY {p} ON {t}; CREATE POLICY {p} ON {t} USING (true) WITH CHECK (true)",
-        "{t}: policy {p} USING is a bare `true`",
-    ),
-    (
-        "CREATE POLICY end_state_extra ON {t} FOR SELECT USING (true)",
-        "{t}: policy end_state_extra USING is a bare `true`",
-    ),
-    (
-        "CREATE POLICY end_state_open ON {t} FOR SELECT",
-        "{t}: policy end_state_open has no USING expression",
-    ),
-    (
-        "CREATE POLICY end_state_wide ON {t} FOR SELECT USING (1 = 1)",
-        "{t}: policy end_state_wide USING does not depend on the request's context",
-    ),
     ("DROP POLICY {p} ON {t}", "{t}: has no policy"),
+    ("CREATE TABLE end_state_bare (id int)", "end_state_bare: row-level security is not enabled"),
     (
-        "CREATE TABLE end_state_bare (id int)",
-        "end_state_bare: row-level security is not enabled",
+        "CREATE TABLE end_state_part (id int) PARTITION BY RANGE (id)",
+        "end_state_part: row-level security is not enabled",
     ),
     (
         "CREATE SCHEMA end_state_side; CREATE TABLE end_state_side.rows (id int)",
         "end_state_side.rows: has no policy",
     ),
-    (f"ALTER ROLE {es.APP_ROLE} BYPASSRLS", "has BYPASSRLS"),
-    (f"ALTER TABLE {{t}} OWNER TO {es.APP_ROLE}", "{t}: owned by the application role"),
+    (
+        "CREATE TABLE information_schema.end_state_copy (id int)",
+        "information_schema.end_state_copy: row-level security is not enabled",
+    ),
+    (
+        "CREATE EXTENSION IF NOT EXISTS file_fdw; "
+        "CREATE SERVER end_state_files FOREIGN DATA WRAPPER file_fdw; "
+        "CREATE FOREIGN TABLE end_state_foreign (line text) SERVER end_state_files "
+        "OPTIONS (filename '/dev/null')",
+        "end_state_foreign: a foreign table cannot carry row-level security",
+    ),
+    # -- policies --
+    (_SWAP + "USING (true) WITH CHECK (true)", "{t}: policy {p} USING is a bare `true`"),
+    (_SWAP + "USING ({u}) WITH CHECK (true)", "{t}: policy {p} WITH CHECK is a bare `true`"),
+    (_EXTRA + "USING (true)", "{t}: policy end_state_extra USING is a bare `true`"),
+    ("CREATE POLICY end_state_extra ON {t} FOR SELECT", "end_state_extra has no USING expression"),
+    (
+        "CREATE POLICY end_state_extra ON {t} FOR INSERT",
+        "end_state_extra has no WITH CHECK expression",
+    ),
+    (_EXTRA + "USING (1 = 1)", "end_state_extra USING does not depend on the request's context"),
+    (
+        _EXTRA + "USING (current_setting('x', true) IS NULL OR true)",
+        "end_state_extra USING reads a setting outside the reviewed set: x",
+    ),
+    (
+        _EXTRA + "USING (current_setting('server_version') IS NOT NULL)",
+        "end_state_extra USING reads a setting outside the reviewed set: server_version",
+    ),
+    (
+        _SWAP + "USING (current_setting('app.system', true) = 'on' OR ({u}))",
+        "{t}: policy {p} USING reads a setting outside the reviewed set: app.system",
+    ),
+    (
+        _EXTRA + f"USING ({_CTX} IS NOT DISTINCT FROM {_CTX})",
+        "{t}: policy end_state_extra does not reference a column of its table",
+    ),
+    (
+        _SWAP + "USING (true OR ({u}))",
+        "{t}: readable by the application role with no row filter in its plan",
+    ),
+    # -- roles --
+    (f"ALTER ROLE {APP} BYPASSRLS", f"the application role {APP} has BYPASSRLS"),
+    (f"ALTER ROLE {APP} SUPERUSER", f"the application role {APP} is a superuser"),
+    (f"ALTER ROLE {APP} REPLICATION", f"the application role {APP} has REPLICATION"),
+    (f"ALTER ROLE {APP} CREATEROLE", f"the application role {APP} has CREATEROLE"),
+    (f"ALTER ROLE {APP} CREATEDB", f"the application role {APP} has CREATEDB"),
+    (f"ALTER ROLE {APP} RENAME TO end_state_renamed", f"the application role {APP} does not exist"),
+    (
+        f"ALTER ROLE {APP} SET app.current_organization_id = '0'",
+        f"the application role {APP} has a stored setting: app.current_organization_id=0",
+    ),
+    (f"ALTER TABLE {{t}} OWNER TO {APP}", f"{{t}}: owned by {APP}, not the migration role"),
+    (
+        "CREATE ROLE end_state_owner NOLOGIN; ALTER TABLE {t} OWNER TO end_state_owner",
+        "{t}: owned by end_state_owner, not the migration role",
+    ),
+    (
+        "CREATE ROLE end_state_owner NOLOGIN; ALTER TABLE {t} OWNER TO end_state_owner; "
+        f"GRANT end_state_owner TO {APP}",
+        f"the application role {APP} is a member of end_state_owner",
+    ),
+    (
+        f"GRANT pg_read_server_files TO {APP}",
+        f"the application role {APP} is a member of pg_read_server_files",
+    ),
+    (
+        "CREATE ROLE end_state_worker LOGIN BYPASSRLS",
+        "role end_state_worker has BYPASSRLS",
+    ),
+    ("CREATE ROLE end_state_super SUPERUSER", "role end_state_super is a superuser"),
+    (f"GRANT ALL ON {{t}} TO {APP}", f"{{t}}: the application role {APP} holds TRUNCATE"),
+    (f"GRANT CREATE ON SCHEMA public TO {APP}", f"{APP} may CREATE in schema public"),
+    (
+        f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO {APP}",
+        "default privileges are defined",
+    ),
+    # -- other objects --
     ("CREATE VIEW end_state_view AS SELECT * FROM {t}", "end_state_view: a view"),
+    (
+        "CREATE VIEW end_state_barrier WITH (security_barrier = true) AS SELECT * FROM {t}",
+        "end_state_barrier: a view",
+    ),
+    ("CREATE MATERIALIZED VIEW end_state_mat AS SELECT * FROM {t}", "end_state_mat: a view"),
     (
         "CREATE FUNCTION end_state_definer() RETURNS bigint LANGUAGE sql SECURITY DEFINER "
         "AS 'SELECT count(*) FROM {t}'",
         "end_state_definer: SECURITY DEFINER function",
     ),
     (
-        f"GRANT SELECT, UPDATE ON alembic_version TO {es.APP_ROLE}",
-        f"alembic_version: exempt table, but {es.APP_ROLE} holds UPDATE",
+        "CREATE SCHEMA end_state_side; CREATE FUNCTION end_state_side.definer() RETURNS int "
+        "LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+        "end_state_side.definer: SECURITY DEFINER function",
+    ),
+    # -- the exempt table --
+    (
+        f"GRANT SELECT ON alembic_version TO {APP}",
+        f"alembic_version: exempt table, but {APP} holds SELECT",
+    ),
+    (
+        f"GRANT DELETE ON alembic_version TO {APP}",
+        f"alembic_version: exempt table, but {APP} holds DELETE",
+    ),
+    (
+        f"GRANT UPDATE (version_num) ON alembic_version TO {APP}",
+        f"alembic_version: exempt table, but {APP} holds UPDATE",
+    ),
+    (
+        "GRANT TRIGGER ON alembic_version TO PUBLIC",
+        f"alembic_version: exempt table, but {APP} holds TRIGGER",
     ),
 ]
+
+# Constructs that only narrow access, or read with the caller's rights: never reported.
+ALLOWED = [
+    "CREATE POLICY end_state_no_delete ON {t} AS RESTRICTIVE FOR DELETE USING (false)",
+    "CREATE POLICY end_state_narrow ON {t} AS RESTRICTIVE FOR SELECT USING ({c} IS NOT NULL)",
+    "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
+    "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
+    "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    "CREATE ROLE end_state_reader NOLOGIN",
+]
+
+
+def _apply(engine, sql: str) -> list[str]:
+    """Run `sql` on the migrated database, judge the result, roll everything back."""
+    with engine.connect() as connection:
+        try:
+            for statement in sql.split("; "):
+                connection.execute(text(statement))
+            return es.violations(es.collect(connection))
+        finally:
+            connection.rollback()
 
 
 def main() -> None:
@@ -110,18 +224,8 @@ def main() -> None:
     engine = create_engine(url)
     with engine.connect() as connection:
         state = es.collect(connection)
-        connection.rollback()
-
-    migrations = len(list((API_ROOT / "alembic" / "versions").glob("[0-9]*.py")))
-    tenant_tables = [t["name"] for t in state["tables"] if t["name"] not in es.EXEMPT_TABLES]
-    print(
-        f"end state after {migrations} migrations: {len(tenant_tables)} tables, "
-        f"{len(state['policies'])} policies"
-    )
-    found = es.violations(state)
-    check("the migrated database has no Law 18 violation:\n  " + "\n  ".join(found), not found)
-    # The walk itself: a catalog query that loses tables would pass everything it no longer sees.
-    with engine.connect() as connection:
+        # The walk itself, from a second source: a query that loses tables would pass
+        # everything it no longer sees.
         plain = connection.execute(
             text(
                 "SELECT count(*) FROM information_schema.tables WHERE table_type = 'BASE TABLE' "
@@ -129,38 +233,83 @@ def main() -> None:
             )
         ).scalar_one()
         connection.rollback()
+
+    migrations = len(list((API_ROOT / "alembic" / "versions").glob("[0-9]*.py")))
+    judged = [t["name"] for t in state["tables"] if t["name"] not in es.EXEMPT_TABLES]
+    print(
+        f"end state after {migrations} migrations: {len(judged)} tables, "
+        f"{len(state['policies'])} policies, {len(state['plans'])} plans read as {APP}"
+    )
+    found = es.violations(state)
+    check("the migrated database has no Law 18 violation:\n  " + "\n  ".join(found), not found)
     check(
         f"every base table is judged ({len(state['tables'])} read, {plain} exist)",
-        len(state["tables"]) == plain and len(tenant_tables) >= 1,
+        len(state["tables"]) == plain and len(judged) >= 1,
     )
-    check("the application role was read", [r["name"] for r in state["roles"]] == [es.APP_ROLE])
+    check(
+        f"the application role was read ({[r['name'] for r in state['roles']]})",
+        APP in [r["name"] for r in state["roles"]],
+    )
+    check(
+        f"the application role's plan was read for the tables it may read ({len(state['plans'])})",
+        len(state["plans"]) >= 1
+        and not any(p.startswith("PLAN-ERROR") for p in state["plans"].values()),
+    )
+    settings_seen = {
+        s
+        for p in state["policies"]
+        for e in (p["using"], p["with_check"])
+        if e
+        for s in es._SETTING.findall(e)
+    }
+    check(
+        f"the reviewed settings are exactly the ones the policies read ({sorted(settings_seen)})",
+        settings_seen == es.REVIEWED_SETTINGS,
+    )
 
     # Shown able to fail on the real catalog: open each surface, require it named, roll back.
-    if not found and tenant_tables:
-        table = tenant_tables[0]
-        policy = next(p["name"] for p in state["policies"] if p["table"] == table)
+    if not found and state["plans"]:
+        table = sorted(state["plans"])[0]
+        policy = next(p for p in state["policies"] if p["table"] == table and p["command"] == "*")
+        with engine.connect() as connection:
+            column = connection.execute(
+                text(
+                    "SELECT quote_ident(column_name) FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = :t ORDER BY ordinal_position"
+                ),
+                {"t": table},
+            ).scalar()
+            connection.rollback()
+        fill = {"t": table, "p": policy["name"], "u": policy["using"], "c": column}
         for sql, expected in FAULTS:
-            sql, expected = sql.format(t=table, p=policy), expected.format(t=table, p=policy)
-            with engine.connect() as connection:
-                for statement in sql.split("; "):
-                    connection.execute(text(statement))
-                faulted = es.violations(es.collect(connection))
-                connection.rollback()
+            sql, expected = sql.format(**fill), expected.format(**fill)
+            try:
+                faulted = _apply(engine, sql)
+            except Exception as exc:  # noqa: BLE001 - a fault that cannot be applied proves nothing
+                faulted = [f"could not apply: {type(exc).__name__}: {str(exc)[:200]}"]
             check(
                 f"fault `{sql}` is reported as `{expected}`; got {faulted}",
                 any(expected in f for f in faulted),
             )
-        with engine.connect() as connection:
-            after = es.violations(es.collect(connection))
-            connection.rollback()
-        check(f"the database is clean again after the faults were rolled back: {after}", not after)
+        for sql in ALLOWED:
+            sql = sql.format(**fill)
+            try:
+                reported = _apply(engine, sql)
+            except Exception as exc:  # noqa: BLE001
+                reported = [f"could not apply: {type(exc).__name__}: {str(exc)[:200]}"]
+            check(f"`{sql}` only narrows access and is not reported; got {reported}", not reported)
+        after = _apply(engine, "SELECT 1")
+        check(f"the database is clean again after every rollback: {after}", not after)
 
     if FAILURES:
         print(f"Law 18 end state: {len(FAILURES)} failed")
         for failure in FAILURES:
             print(f"  {failure}")
         sys.exit(1)
-    print(f"Law 18 end state: all checks passed ({len(FAULTS)} faults each reported)")
+    print(
+        f"Law 18 end state: all checks passed ({len(FAULTS)} faults each reported, "
+        f"{len(ALLOWED)} narrowing constructs not reported)"
+    )
 
 
 if __name__ == "__main__":

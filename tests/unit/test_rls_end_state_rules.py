@@ -12,43 +12,77 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "security"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
+import ci_policy as cp  # noqa: E402
 import rls_end_state as es  # noqa: E402
 
-TENANT = "(organization_id = (NULLIF(current_setting('app.current_org'::text, true), ''))::uuid)"
+TENANT = (
+    "(organization_id = (NULLIF(current_setting('app.current_organization_id'::text, true), "
+    "''::text))::uuid)"
+)
+SELF = "((subject)::text = NULLIF(current_setting('app.current_subject'::text, true), ''::text))"
+PLAN = f"Seq Scan on x\n  Filter: {TENANT}"
+
+
+def _table(name, **over):
+    row = {
+        "name": name,
+        "kind": "r",
+        "rls": True,
+        "force": True,
+        "owner": "sovra_migrate",
+        "app_privileges": [],
+    }
+    return {**row, **over}
+
+
+def _policy(table, name="tenant_isolation", **over):
+    row = {
+        "table": table,
+        "name": name,
+        "command": "*",
+        "permissive": True,
+        "using": TENANT,
+        "with_check": TENANT,
+        "references_column": True,
+    }
+    return {**row, **over}
+
+
+def _role(name, **over):
+    row = {
+        "name": name,
+        "superuser": False,
+        "bypassrls": False,
+        "replication": False,
+        "createrole": False,
+        "createdb": False,
+    }
+    return {**row, **over}
 
 
 def _clean() -> dict:
     return {
+        "migration_role": "sovra_migrate",
         "tables": [
-            {"name": "alembic_version", "rls": False, "force": False, "owner": "sovra_migrate"},
-            {"name": "datasets", "rls": True, "force": True, "owner": "sovra_migrate"},
-            {"name": "memberships", "rls": True, "force": True, "owner": "sovra_migrate"},
+            _table("alembic_version", rls=False, force=False),
+            _table("datasets"),
+            _table("memberships"),
         ],
         "policies": [
-            {
-                "table": "datasets",
-                "name": "tenant_isolation",
-                "command": "*",
-                "using": TENANT,
-                "with_check": TENANT,
-            },
-            {
-                "table": "memberships",
-                "name": "tenant_isolation",
-                "command": "*",
-                "using": TENANT,
-                "with_check": TENANT,
-            },
-            {
-                "table": "memberships",
-                "name": "identity_self_lookup",
-                "command": "r",
-                "using": "((issuer)::text = current_setting('app.current_issuer'::text, true))",
-                "with_check": None,
-            },
+            _policy("datasets"),
+            _policy("memberships"),
+            _policy(
+                "memberships", "identity_self_lookup", command="r", using=SELF, with_check=None
+            ),
         ],
-        "roles": [{"name": "sovra_app", "superuser": False, "bypassrls": False}],
+        "roles": [_role("sovra_app")],
+        "memberships": [],
+        "settings": [],
+        "create_grants": [],
+        "default_privileges": [],
+        "plans": {"datasets": PLAN, "memberships": PLAN},
         "views": [],
         "definer_functions": [],
         "exempt_grants": [],
@@ -59,49 +93,30 @@ def test_a_clean_end_state_has_no_violation():
     assert es.violations(_clean()) == []
 
 
-def _policy(state, table, name):
+def _p(state, table="datasets", name="tenant_isolation"):
     return next(p for p in state["policies"] if p["table"] == table and p["name"] == name)
 
 
-def _table(state, name):
+def _t(state, name="datasets"):
     return next(t for t in state["tables"] if t["name"] == name)
+
+
+def _extra(state, **over):
+    state["policies"].append(_policy("datasets", "extra", **over))
 
 
 CASES = [
     # the two shapes the static gate missed on 2026-12-09
-    (lambda s: _policy(s, "datasets", "tenant_isolation").update(using="true"), "bare `true`"),
-    (lambda s: _table(s, "datasets").update(force=False), "datasets: row-level security is not f"),
-    # and the rest of the end state
-    (lambda s: _table(s, "datasets").update(rls=False), "datasets: row-level security is not e"),
+    (lambda s: _p(s).update(using="true"), "policy tenant_isolation USING is a bare `true`"),
+    (lambda s: _t(s).update(force=False), "datasets: row-level security is not forced"),
+    # the table
+    (lambda s: _t(s).update(rls=False), "datasets: row-level security is not enabled"),
+    (lambda s: _t(s).update(owner="sovra_app"), "owned by sovra_app, not the migration role"),
+    (lambda s: _t(s).update(owner="group_owner"), "owned by group_owner, not the migration role"),
+    (lambda s: _t(s).update(kind="f"), "datasets: a foreign table cannot carry row-level security"),
     (
-        lambda s: _policy(s, "datasets", "tenant_isolation").update(with_check="(true)"),
-        "WITH CHECK is a bare `true`",
-    ),
-    (
-        lambda s: _policy(s, "datasets", "tenant_isolation").update(using="( TRUE )"),
-        "USING is a bare `true`",
-    ),
-    (
-        lambda s: _policy(s, "datasets", "tenant_isolation").update(using=None),
-        "has no USING expression",
-    ),
-    (
-        lambda s: s["policies"].append(
-            {"table": "datasets", "name": "ins", "command": "a", "using": None, "with_check": None}
-        ),
-        "has no WITH CHECK expression",
-    ),
-    (
-        lambda s: s["policies"].append(
-            {
-                "table": "datasets",
-                "name": "extra",
-                "command": "r",
-                "using": "(deleted_at IS NULL)",
-                "with_check": None,
-            }
-        ),
-        "policy extra USING does not depend on the request's context",
+        lambda s: _t(s).update(app_privileges=["TRUNCATE"]),
+        "datasets: the application role sovra_app holds TRUNCATE",
     ),
     (
         lambda s: s["policies"].__setitem__(
@@ -110,40 +125,131 @@ CASES = [
         "datasets: has no policy",
     ),
     (
-        lambda s: s["tables"].append(
-            {"name": "raw.new_table", "rls": False, "force": False, "owner": "sovra_migrate"}
-        ),
+        lambda s: s["tables"].append(_table("raw.new_table", rls=False, force=False)),
         "raw.new_table: row-level security is not enabled",
     ),
-    (lambda s: _table(s, "datasets").update(owner="sovra_app"), "owned by the application role"),
-    (lambda s: s["roles"][0].update(bypassrls=True), "has BYPASSRLS"),
-    (lambda s: s["roles"][0].update(superuser=True), "is a superuser"),
-    (lambda s: s["roles"].clear(), "does not exist"),
+    (
+        lambda s: s["plans"].update(datasets="Seq Scan on datasets"),
+        "datasets: readable by the application role with no row filter in its plan",
+    ),
+    (
+        lambda s: s["plans"].update(datasets="PLAN-ERROR ProgrammingError: role missing"),
+        "datasets: readable by the application role with no row filter in its plan: PLAN-ERROR",
+    ),
+    # permissive policies
+    (lambda s: _p(s).update(with_check="(true)"), "WITH CHECK is a bare `true`"),
+    (lambda s: _p(s).update(using="( TRUE )"), "USING is a bare `true`"),
+    (lambda s: _p(s).update(using=None), "has no USING expression"),
+    (
+        lambda s: _extra(s, command="a", using=None, with_check=None),
+        "policy extra has no WITH CHECK expression",
+    ),
+    (
+        lambda s: _extra(s, command="r", using="(deleted_at IS NULL)", with_check=None),
+        "policy extra USING does not depend on the request's context",
+    ),
+    (
+        lambda s: _extra(
+            s, command="r", using="((current_setting('x'::text, true) IS NULL) OR true)"
+        ),
+        "policy extra USING reads a setting outside the reviewed set: x",
+    ),
+    (
+        lambda s: _p(s).update(
+            with_check="((current_setting('app.system'::text, true) = 'on'::text) OR "
+            + TENANT
+            + ")"
+        ),
+        "WITH CHECK reads a setting outside the reviewed set: app.system",
+    ),
+    (
+        lambda s: _p(s).update(using="(organization_id = (current_setting(name_column))::uuid)"),
+        "USING does not depend on the request's context",
+    ),
+    (
+        lambda s: _p(s).update(references_column=False),
+        "policy tenant_isolation does not reference a column of its table",
+    ),
+    # roles
+    (
+        lambda s: s["roles"][0].update(bypassrls=True),
+        "the application role sovra_app has BYPASSRLS",
+    ),
+    (
+        lambda s: s["roles"][0].update(superuser=True),
+        "the application role sovra_app is a superuser",
+    ),
+    (lambda s: s["roles"][0].update(replication=True), "sovra_app has REPLICATION"),
+    (lambda s: s["roles"][0].update(createrole=True), "sovra_app has CREATEROLE"),
+    (lambda s: s["roles"][0].update(createdb=True), "sovra_app has CREATEDB"),
+    (lambda s: s["roles"].clear(), "the application role sovra_app does not exist"),
+    (lambda s: s["roles"].append(_role("worker", bypassrls=True)), "role worker has BYPASSRLS"),
+    (lambda s: s["roles"].append(_role("root2", superuser=True)), "role root2 is a superuser"),
+    (lambda s: s["roles"].append(_role("repl", replication=True)), "role repl has REPLICATION"),
+    (lambda s: s["memberships"].append("group_owner"), "sovra_app is a member of group_owner"),
+    (
+        lambda s: s["settings"].append("app.current_organization_id=0"),
+        "has a stored setting: app.current_organization_id=0",
+    ),
+    (lambda s: s["create_grants"].append("schema public"), "may CREATE in schema public"),
+    (
+        lambda s: s["default_privileges"].append("sovra_migrate in public: {sovra_app=arwd/x}"),
+        "default privileges are defined: sovra_migrate in public",
+    ),
+    # other objects
     (lambda s: s["views"].append("all_datasets"), "all_datasets: a view"),
     (lambda s: s["definer_functions"].append("read_all"), "read_all: SECURITY DEFINER"),
     (
         lambda s: s["exempt_grants"].append(("alembic_version", "UPDATE")),
-        "sovra_app holds UPDATE",
+        "alembic_version: exempt table, but sovra_app holds UPDATE",
     ),
 ]
 
 
-@pytest.mark.parametrize("mutate,expected", CASES, ids=[c[1] for c in CASES])
+@pytest.mark.parametrize("mutate,expected", CASES, ids=[c[1][:60] for c in CASES])
 def test_each_opened_surface_is_named(mutate, expected):
     state = copy.deepcopy(_clean())
     mutate(state)
     found = es.violations(state)
     assert any(expected in f for f in found), found
     # one fault, and nothing unrelated is reported with it
-    assert all("memberships" not in f for f in found), found
+    assert all("memberships:" not in f for f in found), found
 
 
-def test_an_exempt_table_is_exempt_only_by_name():
+NARROWING = [
+    # a restrictive policy can only narrow: none of the permissive rules apply to it
+    lambda s: _extra(s, permissive=False, command="d", using="false", with_check=None),
+    lambda s: _extra(s, permissive=False, command="r", using="(status <> 'deleted'::text)"),
+    lambda s: _extra(s, permissive=False, command="r", using="true", references_column=False),
+    # the application role may lack SELECT: then there is no plan to judge
+    lambda s: s["plans"].pop("datasets"),
+    # nothing can be read at all
+    lambda s: s["plans"].update(datasets="Result\n  One-Time Filter: false"),
+    # an ordinary extra role without rights of its own
+    lambda s: s["roles"].append(_role("reader", createrole=True, createdb=True)),
+]
+
+
+@pytest.mark.parametrize("mutate", NARROWING)
+def test_what_only_narrows_access_is_not_reported(mutate):
+    state = copy.deepcopy(_clean())
+    mutate(state)
+    assert es.violations(state) == []
+
+
+def test_a_table_with_only_restrictive_policies_denies_everyone_and_passes():
     state = _clean()
-    _table(state, "alembic_version").update(name="alembic_version_copy")
+    _p(state).update(permissive=False, using="false")
+    state["plans"]["datasets"] = "Result\n  One-Time Filter: false"
+    assert es.violations(state) == []
+
+
+def test_an_exempt_table_is_exempt_only_by_its_exact_name():
+    state = _clean()
+    _t(state, "alembic_version").update(name="other.alembic_version")
     found = es.violations(state)
-    assert "alembic_version_copy: row-level security is not enabled" in found
-    assert "alembic_version_copy: has no policy" in found
+    assert "other.alembic_version: row-level security is not enabled" in found
+    assert "other.alembic_version: has no policy" in found
 
 
 def test_nothing_read_is_a_finding_not_a_pass():
@@ -152,8 +258,42 @@ def test_nothing_read_is_a_finding_not_a_pass():
     assert es.violations(state) == ["no table was read from the catalog: nothing was judged"]
 
 
-def test_the_lists_that_widen_the_rule_are_as_reviewed():
-    # Adding to either is an ask-first change (CLAUDE.md); this pin makes it a visible diff.
+def test_the_sets_that_widen_the_rule_are_as_reviewed():
+    # Adding to any of them is an ask-first change (CLAUDE.md); this pin makes it a visible diff.
     assert es.EXEMPT_TABLES == frozenset({"alembic_version"})
     assert es.REVIEWED_DEFINER_FUNCTIONS == frozenset()
+    assert es.REVIEWED_SETTINGS == frozenset(
+        {"app.current_organization_id", "app.current_subject", "app.current_issuer"}
+    )
     assert es.APP_ROLE == "sovra_app"
+
+
+def test_the_catalog_queries_find_objects_by_oid_not_by_schema_name():
+    # A table, view or function hidden in a system schema is still created after initdb.
+    for sql in (es.TABLES_SQL, es.VIEWS_SQL, es.DEFINER_SQL, es.ROLES_SQL):
+        assert "oid >= 16384" in sql, sql
+        assert "nspname NOT" not in sql and "information_schema" not in sql, sql
+    assert "'r', 'p', 'f'" in es.TABLES_SQL
+    assert "polpermissive" in es.POLICIES_SQL and "polwithcheck" in es.POLICIES_SQL
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "apps/api/alembic/versions/0099_new.py",
+        "apps/api/alembic/versions/0099_raw.sql",
+        "apps/api/alembic/env.py",
+        "apps/api/alembic.ini",
+        "tests/security/rls_end_state.py",
+        "tests/integration/test_rls_end_state.py",
+    ],
+)
+def test_ci_selects_the_end_state_job_for_every_file_that_can_move_it(changed):
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    jobs = [j for j in cp.workflow_jobs(workflow) if j.endswith("-integration")]
+    selected, _ = cp.select_jobs([changed], workflow, workflow, "", jobs, root=ROOT)
+    assert "rls-end-state-integration" in selected
+    untouched, _ = cp.select_jobs(
+        ["apps/web/app/page.tsx"], workflow, workflow, "", jobs, root=ROOT
+    )
+    assert "rls-end-state-integration" not in untouched
