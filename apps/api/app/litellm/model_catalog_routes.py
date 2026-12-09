@@ -274,6 +274,20 @@ def _serialize_probe_result(probe_type: str, result: _ProbeResult) -> dict[str, 
     return body
 
 
+class _LockedCatalog:
+    """`probe`'s view of a connection's catalog: `require_model_access` reads it with
+    `is_call_authorized` after its own database checks; that one in-memory read takes the
+    connection's lock (only for the read: never across the database checks)."""
+
+    def __init__(self, catalog: LastKnownGoodCatalog, lock: threading.Lock) -> None:
+        self._catalog = catalog
+        self._lock = lock
+
+    def is_call_authorized(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._catalog.is_call_authorized(*args, **kwargs)
+
+
 def build_model_catalog_router(
     session_factory: Callable[[], Session],
     *,
@@ -326,19 +340,6 @@ def build_model_catalog_router(
     def _lock_for(connection_id: uuid.UUID) -> threading.Lock:
         with _registry_lock:
             return _pair_locks.setdefault(connection_id, threading.Lock())
-
-    class _LockedCatalog:
-        """`probe`'s view of a connection's catalog: `require_model_access` reads it with
-        `is_call_authorized` after its own database checks; that one in-memory read takes the
-        connection's lock (only for the read: never across the database checks)."""
-
-        def __init__(self, catalog: LastKnownGoodCatalog, lock: threading.Lock) -> None:
-            self._catalog = catalog
-            self._lock = lock
-
-        def is_call_authorized(self, *args: Any, **kwargs: Any) -> Any:
-            with self._lock:
-                return self._catalog.is_call_authorized(*args, **kwargs)
 
     @router.get(_CATALOG_PATH)
     # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls

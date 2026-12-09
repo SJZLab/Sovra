@@ -17,6 +17,8 @@ R  the three LiteLLM connection handlers made `def` (`validate`, `models`,
    connection read and the network call replaced: an unknown connection is 404, a revoked one
    409 (only the exact status `revoked`), an active one 200 with the network result serialized;
    the network call never runs for a refused connection.
+W  `probe`'s locked view of a catalog (`_LockedCatalog`) answers exactly what the catalog
+   answers, passing the arguments through, and holds the connection's lock during that read.
 L  the model catalog's locks (the one shared mutable state a converted handler reaches): no
    lock in apps/api/app/litellm/model_catalog_routes.py is held across a database or network
    call -- every `with <lock>:` body is read, and a call there to a database, secret-manager,
@@ -273,9 +275,35 @@ def part_r() -> None:
             setattr(cr, name, value)
 
 
+def part_w() -> None:
+    import threading
+
+    from app.litellm.model_catalog_routes import _LockedCatalog
+
+    lock = threading.Lock()
+    seen: list[tuple[Any, Any, bool]] = []
+
+    class Catalog:
+        def is_call_authorized(self, model_id: Any, **kwargs: Any) -> str:
+            seen.append((model_id, kwargs, lock.locked()))
+            return f"decision for {model_id}"
+
+    view = _LockedCatalog(Catalog(), lock)  # type: ignore[arg-type]
+    answer = view.is_call_authorized("model-a", now="t", freshness_ttl="ttl")
+    check(
+        "W",
+        f"the locked view answers the catalog's decision, with the lock held during the read "
+        f"and released after ({answer!r}, {seen}, released {not lock.locked()})",
+        answer == "decision for model-a"
+        and seen == [("model-a", {"now": "t", "freshness_ttl": "ttl"}, True)]
+        and not lock.locked(),
+    )
+
+
 def main() -> int:
     part_s()
     part_r()
+    part_w()
     part_l()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
