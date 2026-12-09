@@ -685,7 +685,12 @@ def client_tool_call(port: int, key: str) -> tuple[int, Any]:
 
 FAILING_ENGINES = (
     ("tool_text", "the call comes back as text (wrong parser)"),
-    ("tool_text_auto", "only the auto call comes back as text (wrong parser behind a forced call)"),
+    # the decided fault: a recorded parser the engine cannot parse tool calls with never reads
+    # ready (a forced call hides it: the engine builds that one itself; the auto call cannot)
+    (
+        "tool_text_auto",
+        "a recorded parser the engine cannot parse tool calls with: only the auto call comes back as text",
+    ),
     ("tool_truncated", "the call is cut short"),
     ("tool_wrong_name", "the call names another function"),
     ("tool_bad_args", "the arguments break the advertised schema"),
