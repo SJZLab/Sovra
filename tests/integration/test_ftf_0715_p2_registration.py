@@ -185,6 +185,46 @@ def scene(owner: Any, *, versions: int = 1, status: str = "ready", servable: boo
     return made
 
 
+def sibling_project(owner: Any, where: Scene, *, with_version: bool) -> uuid.UUID:
+    """Another project of the same organization, optionally with its own version on the base."""
+    with Session(owner) as session:
+        workspace = session.execute(
+            text("SELECT id FROM workspaces WHERE organization_id = :o"),
+            {"o": where.organization_id},
+        ).scalar_one()
+        project = Project(
+            organization_id=where.organization_id,
+            workspace_id=workspace,
+            name=f"sibling-{uuid.uuid4().hex[:8]}",
+            project_type="agentic_product",
+            status="active",
+            security_profile="standard",
+            row_version=1,
+            created_by="seed",
+        )
+        session.add(project)
+        session.flush()
+        if with_version:
+            session.add(
+                ModelVersion(
+                    organization_id=where.organization_id,
+                    project_id=project.id,
+                    version_number=1,
+                    import_kind="full_weight",
+                    origin="imported_weights",
+                    trainable_artifact_id=where.base_id,
+                    weights_digest=BASE_DIGEST,
+                    base_model_revision=REVISION,
+                    adapter_only=False,
+                    lineage_completeness="partial",
+                    created_by="seed",
+                )
+            )
+        made = project.id
+        session.commit()
+    return uuid.UUID(str(made))
+
+
 def main() -> None:
     migration_url = _required_env("SOVRA_DATABASE_URL")
     app_password = _required_env("SOVRA_APP_DB_PASSWORD")
@@ -603,6 +643,66 @@ def main() -> None:
         "package_storage_unavailable",
         "object_store_refused_the_write",
         s3=failing,
+    )
+
+    # The parent is the PROJECT's: a sibling project's version on the same base is not one.
+    seven = scene(owner)
+    lonely = sibling_project(owner, seven, with_version=False)
+    refused(
+        "N12 a project with no version of its own, while a sibling project has one on that base",
+        dataclasses.replace(seven, project_id=lonely),
+        "base_unresolved",
+        "no_model_version_for_the_base",
+    )
+    first = run(seven, p2.FakeS3())
+    other = sibling_project(owner, seven, with_version=True)
+    refused(
+        "N13 the same package offered for another project of the organization",
+        dataclasses.replace(seven, project_id=other),
+        "package_registered_elsewhere",
+        "package_belongs_to_another_project",
+        uploads=6,
+    )
+    check(
+        "N13b ...and the project that registered it still gets its own version back",
+        run(seven, p2.FakeS3()) == dataclasses.replace(first, created=False),
+    )
+    # A row the database's own constraint refuses (here: the artifact name already taken, as a
+    # concurrent registration of the same package from another project would leave it).
+    eight = scene(owner)
+    name = (
+        "adapter-"
+        + fp.build_adapter_package(
+            job,
+            job / "output",
+            p1.base_refs(job, trainable_artifact_id=str(eight.base_id), weights_digest=BASE_DIGEST),
+            training_config_sha256=config,
+        ).manifest_sha256
+    )
+    with Session(owner) as session:
+        session.add(
+            TrainableArtifact(
+                organization_id=eight.organization_id,
+                display_name=name,
+                source_type="huggingface",
+                source_uri="acme-org/another",
+                model_family="llama",
+                base_model_revision=REVISION,
+                license_id="apache-2.0",
+                trust_remote_code_allowed=False,
+                required_python_packages_json=[],
+                minimum_gpu_profile_json={},
+                status="registered",
+            )
+        )
+        session.commit()
+    refused(
+        "N14 rows the database refuses (unique artifact name) are a typed "
+        "refusal, never a raw error",
+        eight,
+        "package_conflict",
+        "database_refused_the_rows",
+        uploads=6,
     )
 
     # The license: revoked before packaging, and revoked between the upload and the transaction.

@@ -36,15 +36,19 @@ Registration (one transaction, a per-project advisory lock, the restricted `sovr
 - the base artifact is the organization's, `ready`, with the digest and revision the package
   records (`base_unresolved`); its license is accepted now (`license_not_accepted`: an unaccepted
   or revoked license blocks) and is the license the package records;
-- the parent is the ONE model version of the project on that base artifact with the same digest
-  and revision: none is `base_unresolved`, more than one is `base_ambiguous`; it is never created;
+- the parent is the ONE weights (`full_weight`) model version of the project on that base
+  artifact with the same digest and revision: none is `base_unresolved`, more than one is
+  `base_ambiguous`; it is never created;
 - the artifact row: `private_s3`, the manifest's URI, `weights_digest` = the package's FTF-0304
   digest, the base's `license_id` as inherited lineage, and the organization's existing acceptance
   of that license for the base carried with its original actor and timestamp (no new acceptance
   is created and no license text is written);
 - the version row: `adapter`, `factory_trained`, `adapter_only`, the parent, the tokenizer
   revision and chat template digest, lineage `complete`;
-- idempotent on the package digest: registering the same package again returns the same rows.
+- idempotent on the package digest: registering the same package again returns the same rows,
+  after checking they are this package's (`package_conflict` otherwise); the same package offered
+  for another project is `package_registered_elsewhere`; rows the database refuses (a concurrent
+  registration) are `package_conflict`, never an untyped error.
 
 Outcome record (no table of its own; the run state machine is FTF-0801): success is the object
 set plus those two rows and the audit event `adapter_package.register`; failure is no row, the
@@ -59,6 +63,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import re
 import uuid
 from collections.abc import Callable, Mapping
@@ -72,6 +77,7 @@ from packages.storage.tenant_policy import (
     validate_object_key_belongs_to_tenant,
 )
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.artifacts.artifact_crud import ActorInfo
@@ -238,6 +244,22 @@ def _write_once(s3: S3Client, storage: PackageStorage, key: str, body: bytes) ->
     return True
 
 
+def _check_built(package: AdapterPackage) -> None:
+    """`package` is as `build_adapter_package` returns it: hash, bytes, digest and files agree."""
+    document = dict(package.document)
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+    listed = [[f.name, f.size, f.sha256] for f in package.files]
+    if (
+        manifest_sha256(document) != package.manifest_sha256
+        or document.get("manifest_sha256") != package.manifest_sha256
+        or canonical != package.manifest_bytes
+        or document.get("weights_digest") != package.weights_digest
+        or document.get("files") != listed
+        or [f.name for f in package.files] != list(PACKAGED_FILES)
+    ):
+        raise _fail("package_invalid", "package_is_not_a_built_package")
+
+
 def store_adapter_package(
     storage: PackageStorage,
     package: AdapterPackage,
@@ -247,10 +269,7 @@ def store_adapter_package(
 ) -> StoredPackage:
     """Writes the package's files, then its manifest, under the organization's package prefix (see
     the module docstring). The bytes uploaded are the ones the package hashed."""
-    if not hmac.compare_digest(manifest_sha256(package.document), package.manifest_sha256) or [
-        f.name for f in package.files
-    ] != list(PACKAGED_FILES):
-        raise _fail("package_invalid", "package_is_not_a_built_package")
+    _check_built(package)
     package_id = _package_id(package)
     bodies: list[tuple[str, bytes]] = []
     for item in package.files:
@@ -280,6 +299,24 @@ def store_adapter_package(
     )
 
 
+def _manifest_key(bucket: str, manifest_uri: object, organization_id: uuid.UUID) -> str | None:
+    """The object key `manifest_uri` names, when it is exactly the canonical URI of one of this
+    organization's package manifests in `bucket`; None for anything else."""
+    prefix = f"s3://{bucket}/"
+    if type(manifest_uri) is not str or not manifest_uri.startswith(prefix):
+        return None
+    key = manifest_uri[len(prefix) :]
+    if not validate_object_key_belongs_to_tenant(key, organization_id):
+        return None
+    try:
+        canonical = build_tenant_scoped_object_key(
+            organization_id, RESOURCE_TYPE, uuid.UUID(key.split("/")[3]), MANIFEST_FILE
+        )
+    except (ObjectKeyPolicyError, ValueError):
+        return None
+    return key if key == canonical else None
+
+
 def read_package_manifest(
     storage: PackageStorage,
     manifest_uri: str,
@@ -289,15 +326,8 @@ def read_package_manifest(
 ) -> bytes:
     """The stored manifest of one of THIS organization's packages. A URI outside the bucket or
     outside the organization's package prefix is refused before any storage call."""
-    prefix = f"s3://{storage.bucket}/"
-    key = manifest_uri[len(prefix) :] if type(manifest_uri) is str else ""
-    if (
-        type(manifest_uri) is not str
-        or not manifest_uri.startswith(prefix)
-        or not validate_object_key_belongs_to_tenant(key, organization_id)
-        or key.split("/")[2] != RESOURCE_TYPE
-        or key.split("/")[4] != MANIFEST_FILE
-    ):
+    key = _manifest_key(storage.bucket, manifest_uri, organization_id)
+    if key is None:
         raise _fail("package_invalid", "manifest_uri_is_not_this_organizations_package")
     s3 = client if client is not None else storage.client()
     try:
@@ -338,6 +368,7 @@ def _resolve(
                 ModelVersion.trainable_artifact_id == base.id,
                 ModelVersion.weights_digest == base.weights_digest,
                 ModelVersion.base_model_revision == base.base_model_revision,
+                ModelVersion.import_kind == "full_weight",
             )
         )
         .scalars()
@@ -364,15 +395,18 @@ def check_registrable(
 
 
 def _registered(
-    version: ModelVersion, artifact: TrainableArtifact, created: bool
+    version: ModelVersion,
+    artifact: TrainableArtifact,
+    parent_id: uuid.UUID,
+    weights_digest: str,
+    created: bool,
 ) -> RegisteredAdapter:
-    assert version.parent_model_version_id is not None and version.weights_digest is not None
     return RegisteredAdapter(
         model_version_id=version.id,
         trainable_artifact_id=artifact.id,
-        parent_model_version_id=version.parent_model_version_id,
+        parent_model_version_id=parent_id,
         version_number=version.version_number,
-        weights_digest=version.weights_digest,
+        weights_digest=weights_digest,
         manifest_uri=artifact.source_uri,
         created=created,
     )
@@ -389,8 +423,32 @@ def register_adapter_version(
 ) -> RegisteredAdapter:
     """One transaction: the adapter's artifact row and its candidate version row (see the module
     docstring). Idempotent on the package digest."""
-    if stored.manifest_sha256 != package.manifest_sha256:
+    _check_built(package)
+    if not isinstance(organization_id, uuid.UUID) or not isinstance(project_id, uuid.UUID):
+        raise _fail("package_invalid", "organization_or_project_is_not_a_uuid")
+    expected = (
+        f"organizations/{organization_id}/{RESOURCE_TYPE}/{_package_id(package)}/{MANIFEST_FILE}"
+    )
+    if stored.manifest_sha256 != package.manifest_sha256 or not stored.manifest_uri.endswith(
+        f"/{expected}"
+    ):
         raise _fail("package_invalid", "stored_package_is_not_this_package")
+    try:
+        return _register(session_factory, organization_id, project_id, package, stored, actor)
+    except IntegrityError:
+        # a concurrent registration of the same package, or rows the database refuses: no row of
+        # this call is left (one transaction), and the caller gets a typed refusal
+        raise _fail("package_conflict", "database_refused_the_rows") from None
+
+
+def _register(
+    session_factory: Callable[[], Session],
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    package: AdapterPackage,
+    stored: StoredPackage,
+    actor: ActorInfo,
+) -> RegisteredAdapter:
     document = package.document
     context = TenantContext(organization_id=organization_id)
     with tenant_scoped_session_for(session_factory, context) as session:
@@ -412,7 +470,20 @@ def register_adapter_version(
             ).scalar_one_or_none()
             if version is None:
                 raise _fail("package_registered_elsewhere", "package_belongs_to_another_project")
-            return _registered(version, existing, False)
+            recorded = (
+                existing.source_type,
+                existing.weights_digest,
+                version.weights_digest,
+                version.import_kind,
+                version.origin,
+                version.adapter_only,
+                version.parent_model_version_id,
+            )
+            digest = package.weights_digest
+            mine = ("private_s3", digest, digest, "adapter", "factory_trained", True, parent.id)
+            if recorded != mine:
+                raise _fail("package_conflict", "rows_at_this_manifest_are_not_this_package")
+            return _registered(version, existing, parent.id, digest, False)
         artifact = TrainableArtifact(
             id=uuid.uuid4(),
             organization_id=organization_id,
@@ -473,7 +544,7 @@ def register_adapter_version(
                 "checkpoint_manifest_sha256": document["publication"]["checkpoint_manifest_sha256"],
             },
         )
-        return _registered(version, artifact, True)
+        return _registered(version, artifact, parent.id, package.weights_digest, True)
 
 
 def _record_failure(

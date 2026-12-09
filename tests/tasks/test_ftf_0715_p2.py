@@ -60,6 +60,7 @@ from sqlalchemy import (  # noqa: E402
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB  # noqa: E402
+from sqlalchemy.exc import IntegrityError  # noqa: E402
 from sqlalchemy.ext.compiler import compiles  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from workers.training import adapter_package_registration as apr  # noqa: E402
@@ -80,7 +81,9 @@ from app.services.storage_semantics_client import S3Credentials, S3Endpoint, S3E
 FAILURES: list[str] = []
 CID = "FTF-0715-P2"
 # typed loosely: the proofs pass the in-memory store and deliberately wrong arguments
+apr_any: Any = apr
 store_package: Any = apr.store_adapter_package
+register_version: Any = apr.register_adapter_version
 read_manifest: Any = apr.read_package_manifest
 
 ORG = uuid.UUID("11111111-1111-4111-8111-111111111111")
@@ -340,13 +343,6 @@ def storage_suite() -> None:
         weights.write_bytes(content)
     forged = dataclasses.replace(package, manifest_sha256="0" * 64)
     hand_made = dataclasses.replace(package, files=package.files[:-1])
-    huge = dataclasses.replace(
-        package,
-        files=(
-            dataclasses.replace(package.files[0], size=apr.MAX_OBJECT_BYTES + 1),
-            *package.files[1:],
-        ),
-    )
     for label, bad, code, reason in (
         (
             "U3 a package whose manifest hash is not its document's",
@@ -360,12 +356,6 @@ def storage_suite() -> None:
             "package_invalid",
             "package_is_not_a_built_package",
         ),
-        (
-            "U5 a file over the single-object limit",
-            huge,
-            "package_too_large",
-            "file_exceeds_the_single_object_limit",
-        ),
     ):
         fake = fresh()
         expect(
@@ -375,9 +365,42 @@ def storage_suite() -> None:
             reason,
         )
         check(f"{label}: nothing was written at all", fake.calls == [])
+    bytes_bad = dataclasses.replace(package, manifest_bytes=package.manifest_bytes + b" ")
+    digest_bad = dataclasses.replace(package, weights_digest="sha256:" + "0" * 64)
+    resized = dataclasses.replace(
+        package, files=(dataclasses.replace(package.files[0], size=1), *package.files[1:])
+    )
+    for label, bad in (
+        ("U5 a package whose manifest bytes are not its document's", bytes_bad),
+        ("U5b a package whose weights digest is not its document's", digest_bad),
+        ("U5c a package whose file list is not its document's", resized),
+    ):
+        fake = fresh()
+        expect(
+            label,
+            functools.partial(store_package, store, bad, organization_id=ORG, client=fake),
+            "package_invalid",
+            "package_is_not_a_built_package",
+        )
+        check(f"{label}: nothing was written at all", fake.calls == [])
+    check("U6 the single-object limit is one gibibyte", apr.MAX_OBJECT_BYTES == 1 << 30)
+    largest = max(f.size for f in package.files)
+    try:
+        apr_any.MAX_OBJECT_BYTES = largest
+        at_limit = store_package(store, package, organization_id=ORG, client=fresh())
+        apr_any.MAX_OBJECT_BYTES = largest - 1
+        fake = fresh()
+        expect(
+            "U7 a file one byte over the single-object limit",
+            functools.partial(store_package, store, package, organization_id=ORG, client=fake),
+            "package_too_large",
+            "file_exceeds_the_single_object_limit",
+        )
+    finally:
+        apr_any.MAX_OBJECT_BYTES = 1 << 30
     check(
-        "U6 the limit is one gibibyte, and a file exactly at it is not refused for size",
-        apr.MAX_OBJECT_BYTES == 1 << 30,
+        "U7b ...nothing was written; a file exactly at the limit is stored",
+        fake.calls == [] and at_limit.written == 6,
     )
 
     # Tenant scope.
@@ -407,6 +430,26 @@ def storage_suite() -> None:
             ORG,
         ),
         ("a URI that is not text", None, ORG),
+        (
+            "the organization's id spelled without hyphens",
+            stored.manifest_uri.replace(str(ORG), ORG.hex),
+            ORG,
+        ),
+        (
+            "the package id spelled in upper case",
+            stored.manifest_uri.replace(str(stored.package_id), str(stored.package_id).upper()),
+            ORG,
+        ),
+        (
+            "the same key in a bucket whose name only starts the same",
+            stored.manifest_uri.replace(BUCKET, BUCKET + "x"),
+            ORG,
+        ),
+        (
+            "the same key in another bucket of the same length",
+            stored.manifest_uri.replace(BUCKET, "sovra-trainers"),
+            ORG,
+        ),
         ("a URI with no key", f"s3://{BUCKET}/", ORG),
     ):
         expect(
@@ -614,13 +657,12 @@ class World:
 def registration_suite() -> None:
     world = World()
     saved = (apr.tenant_scoped_session_for, apr._next_version_number)
-    module: Any = apr
-    module.tenant_scoped_session_for = world.tenant_session
-    module._next_version_number = world.next_version
+    apr_any.tenant_scoped_session_for = world.tenant_session
+    apr_any._next_version_number = world.next_version
     try:
         _registration_cases(world)
     finally:
-        module.tenant_scoped_session_for, module._next_version_number = saved
+        apr_any.tenant_scoped_session_for, apr_any._next_version_number = saved
 
 
 def _registration_cases(world: World) -> None:
@@ -880,25 +922,44 @@ def _registration_cases(world: World) -> None:
                 (three.base, BASE_DIGEST, REVISION, uuid.uuid4()),
             )
         ):
+            kind = {
+                "import_kind": "full_weight",
+                "origin": "imported_weights",
+                "adapter_only": False,
+            }
             session.add(
                 ModelVersion(
                     id=uuid.uuid4(),
                     organization_id=three.org,
                     project_id=project,
                     version_number=10 + n,
-                    import_kind="full_weight",
-                    origin="imported_weights",
                     trainable_artifact_id=artifact_id,
                     weights_digest=digest,
                     base_model_revision=revision,
-                    adapter_only=False,
                     created_by="seed",
+                    **kind,
                 )
             )
+        # an adapter version recorded on the base artifact itself is not a weights version
+        session.add(
+            ModelVersion(
+                id=uuid.uuid4(),
+                organization_id=three.org,
+                project_id=three.project,
+                version_number=20,
+                import_kind="adapter",
+                origin="imported_adapter",
+                adapter_only=True,
+                trainable_artifact_id=three.base,
+                weights_digest=BASE_DIGEST,
+                base_model_revision=REVISION,
+                created_by="seed",
+            )
+        )
         session.commit()
     third = run(three, FakeS3())
     check(
-        "D21 versions on another artifact, digest, revision or project are not parents: still one",
+        "D21 versions on another artifact, digest, revision, project or kind are not parents",
         third.created and third.parent_model_version_id == three.parents[0],
     )
 
@@ -992,6 +1053,152 @@ def _registration_cases(world: World) -> None:
         "project_not_found",
         "project_is_not_this_organizations",
     )
+    for label, uri in (
+        (
+            "under another organization's prefix",
+            stored.manifest_uri.replace(str(six.org), str(OTHER)),
+        ),
+        (
+            "of another package",
+            stored.manifest_uri.replace(str(stored.package_id), str(uuid.uuid4())),
+        ),
+        (
+            "that is not the manifest",
+            stored.manifest_uri.replace("manifest.json", "tokenizer.json"),
+        ),
+    ):
+        expect(
+            f"D28 a stored package whose URI is {label}",
+            functools.partial(
+                apr.register_adapter_version,
+                world.factory,
+                organization_id=six.org,
+                project_id=six.project,
+                package=built,
+                stored=dataclasses.replace(stored, manifest_uri=uri),
+                actor=ACTOR,
+            ),
+            "package_invalid",
+            "stored_package_is_not_this_package",
+        )
+    for label, kwargs in (
+        (
+            "an organization id that is not a UUID",
+            {"organization_id": str(six.org), "project_id": six.project},
+        ),
+        (
+            "a project id that is not a UUID",
+            {"organization_id": six.org, "project_id": str(six.project)},
+        ),
+    ):
+        expect(
+            f"D29 {label}",
+            functools.partial(
+                register_version, world.factory, package=built, stored=stored, actor=ACTOR, **kwargs
+            ),
+            "package_invalid",
+            "organization_or_project_is_not_a_uuid",
+        )
+    expect(
+        "D30 a hand-made package offered for registration",
+        functools.partial(
+            apr.register_adapter_version,
+            world.factory,
+            organization_id=six.org,
+            project_id=six.project,
+            package=dataclasses.replace(built, weights_digest="sha256:" + "0" * 64),
+            stored=stored,
+            actor=ACTOR,
+        ),
+        "package_invalid",
+        "package_is_not_a_built_package",
+    )
+    check("D30b none of those registered anything", world.count(ModelVersion, six.org) == 1)
+
+    # Rows already at this package's manifest URI that are not this package's.
+    for label, squat in (
+        ("an adapter version with another digest", {"weights_digest": "sha256:" + "c" * 64}),
+        ("a version that is not factory_trained", {"origin": "imported_adapter"}),
+        ("a version on another parent", {"parent_model_version_id": uuid.uuid4()}),
+        ("an artifact row that is not private_s3", {"source_type": "huggingface"}),
+        ("an artifact row with another digest", {"artifact_digest": "sha256:" + "d" * 64}),
+    ):
+        seven = world.scene()
+        mine = fp.build_adapter_package(
+            job, job / "output", refs(seven), training_config_sha256=config
+        )
+        there = store_package(store, mine, organization_id=seven.org, client=FakeS3())
+        squatter = uuid.uuid4()
+        with world.factory() as session:
+            session.add(
+                TrainableArtifact(
+                    id=squatter,
+                    organization_id=seven.org,
+                    display_name="squatter",
+                    source_type=squat.get("source_type", "private_s3"),
+                    source_uri=there.manifest_uri if "source_type" not in squat else "acme/x",
+                    model_family="llama",
+                    base_model_revision=REVISION,
+                    weights_digest=squat.get("artifact_digest", mine.weights_digest),
+                    license_id="apache-2.0",
+                    license_accepted_by="x",
+                    license_accepted_at=seven.at,
+                    trust_remote_code_allowed=False,
+                    required_python_packages_json=[],
+                    minimum_gpu_profile_json={},
+                    status="ready",
+                )
+            )
+            if "source_type" in squat:  # the URI column is validated per source type: set it raw
+                session.flush()
+                session.execute(
+                    text("UPDATE trainable_artifacts SET source_uri = :u WHERE id = :i"),
+                    {"u": there.manifest_uri, "i": squatter.hex},
+                )
+            session.add(
+                ModelVersion(
+                    id=uuid.uuid4(),
+                    organization_id=seven.org,
+                    project_id=seven.project,
+                    version_number=7,
+                    import_kind="adapter",
+                    origin=squat.get("origin", "factory_trained"),
+                    adapter_only=True,
+                    trainable_artifact_id=squatter,
+                    weights_digest=squat.get("weights_digest", mine.weights_digest),
+                    base_model_revision=REVISION,
+                    parent_model_version_id=squat.get("parent_model_version_id", seven.parents[0]),
+                    created_by="seed",
+                )
+            )
+            session.commit()
+        refused(
+            f"D31 rows at the manifest URI that are {label}",
+            seven,
+            "package_conflict",
+            "rows_at_this_manifest_are_not_this_package",
+            uploads=6,
+        )
+
+    # Rows the database refuses (a concurrent registration) are a typed refusal with its record.
+    eight = world.scene()
+    saved = apr_any._register
+
+    def refusing(*_args: Any, **_kwargs: Any) -> Any:
+        raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+
+    apr_any._register = refusing
+    try:
+        refused(
+            "D32 rows the database refuses",
+            eight,
+            "package_conflict",
+            "database_refused_the_rows",
+            uploads=6,
+        )
+    finally:
+        apr_any._register = saved
+
     check(
         "D27 every declared refusal code is one the module can give",
         set(apr.REGISTRATION_ERROR_CODES)
