@@ -3,8 +3,10 @@
 """FTF-R003-P3 -- the in-trainer preflight, full-state resume and the GPU clauses (fast task test;
 needs the extra).
 
-The mutation gate re-runs this file per mutant. It drives the real stage (FTF-0705/0706/0707), the
-P1 compiler, the real installed Axolotl's config validation and the P2 supervisor; the children
+The mutation gate re-runs this file per mutant. It drives FTF-0706/0707, the P1 compiler, the
+real installed Axolotl's config validation and the P2 supervisor, and -- for the GPU clauses --
+the live commands `training-job prepare` then `training-job run` (tests/tasks/ftf_r003_live.py,
+through `workers.training.__main__.main`) on the worker's stored FTF-0705 profile; the children
 the supervisor launches are small executable stand-ins (Section 75.1 test doubles): the preflight
 child answers with a report built from the compiled rows (tests/tasks/ftf_r003_preflight_stub.py),
 optionally corrupted; the trainer copies a finished output tree. They never replace the real-run
@@ -20,8 +22,10 @@ a resume from anything but a trusted published checkpoint is `resume_incompatibl
 GPU clauses (owner decision 2026-12-02): QLoRA (4-bit), bf16 and the GPU worker run are proven on
 a SIMULATED GPU -- FTF-0705's scripted host facts and the pinned release's own `validate_config`
 on the compiled config -- and reported as owed on real hardware (BLOCKED_EXTERNAL lines below,
-with the commands in tests/integration/test_ftf_r003_p3_real_run.py). Without a qualified GPU a
-QLoRA/bf16 job is the typed blocked `gpu_unavailable`, never a run.
+with the commands in tests/integration/test_ftf_r003_p3_real_run.py). Without a stored SUPPORTED
+profile for the leased GPU a QLoRA/bf16 job is the typed BLOCKED `profile_missing` of
+`training-job prepare`; with one whose GPU the trainer's environment does not expose it is the
+typed blocked `gpu_unavailable` of `training-job run`. Never a run.
 
 Run: uv sync --all-packages --frozen --extra axolotl && uv run --no-sync python3 \
 tests/tasks/test_ftf_r003_p3.py
@@ -29,6 +33,7 @@ tests/tasks/test_ftf_r003_p3.py
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import importlib.util
@@ -56,9 +61,10 @@ _spec.loader.exec_module(t2)  # helpers only; its suites do not run
 import ftf_r003_checkpoint_stub as cstub  # noqa: E402  # t2 put tests/tasks on sys.path
 import ftf_r003_preflight_stub as stub  # noqa: E402
 
-fix, tr = t2.fix, t2.tr
+fix, tr, live = t2.fix, t2.tr, t2.live
 # Imported by name (not only through `t2`) so the mutation gate runs this file against mutants of
 # every module it proves.
+from workers.training import training_job as tj  # noqa: E402
 from workers.training.adapters.axolotl_adapter import (  # noqa: E402
     checkpoint_check,
     preflight_step,
@@ -68,7 +74,6 @@ from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: 
 from workers.training.nvidia_environment_validation import (  # noqa: E402
     EnvironmentRequirements,
     SupportedNvidiaProfile,
-    validate_nvidia_environment,
 )
 
 FAILURES: list[str] = []
@@ -1266,10 +1271,52 @@ def without_bf16(host: Any) -> Any:
     return host
 
 
+@contextlib.contextmanager
+def receipts() -> Any:
+    """The `EngineRunReceipt`s the supervisor hands `training-job run` while this is open:
+    `training_job.supervise_axolotl_run` is called exactly as the command calls it and its result
+    is recorded and returned unchanged; nothing is replaced. The command's printed receipt has no
+    preflight fields, so this is where what the supervisor carried can be read."""
+    seen: list[Any] = []
+    inner = tj.supervise_axolotl_run
+
+    def observed(*args: Any, **kwargs: Any) -> Any:
+        receipt = inner(*args, **kwargs)
+        seen.append(receipt)
+        return receipt
+
+    tj.supervise_axolotl_run = observed
+    try:
+        yield seen
+    finally:
+        tj.supervise_axolotl_run = inner
+
+
+def blocked_by(label: str, exc: Exception | None, stage: str, case: Any) -> None:
+    """The refusal is the command's own typed BLOCKED (exit 3) from `stage`; a refused prepare
+    leaves no job directory and no marker, a refused run publishes nothing."""
+    job = case.root / case.config.config_sha256
+    check(
+        f"{label}: BLOCKED by `training-job {stage}`, exit 3 (got {exc!r})",
+        isinstance(exc, live.Refused)
+        and (exc.stage, exc.status, exc.state, exc.exit_code)
+        == (stage, "BLOCKED", "blocked", live.cli.EXIT_BLOCKED),
+    )
+    if stage == "prepare":
+        check(f"{label}: no job directory and no marker left", t2.nothing_left(case))
+    else:
+        check(
+            f"{label}: nothing published, no output",
+            not (job / "publication.json").exists() and not (job / "output").exists(),
+        )
+
+
 def gpu_suite() -> None:
-    """QLoRA (4-bit), bf16 and the GPU dispatch on a SIMULATED GPU: FTF-0705's scripted host facts
-    qualify the devices, FTF-R003-P2-F1's device probe (a stand-in verdict in the trainer's own
-    environment) observes them, and the compiled config is validated by the pinned release."""
+    """QLoRA (4-bit), bf16 and the GPU dispatch on a SIMULATED GPU, through `training-job
+    prepare` then `training-job run` on `--device cuda`: FTF-0705's scripted host facts qualify
+    the devices (the worker's stored profile, read narrowed to the leased GPU: `t2.HostProfiles`),
+    FTF-R003-P2-F1's device probe (a stand-in verdict in the trainer's own environment) observes
+    the leased one, and the compiled config is validated by the pinned release."""
     source = t2.synthetic_output(scratch("syn") / "output")
     a10g = ("NVIDIA A10G", 16)
     for method, dtype in (("qlora", "bf16"), ("lora", "bf16"), ("qlora", "fp16")):
@@ -1278,24 +1325,53 @@ def gpu_suite() -> None:
         job = case.root / case.config.config_sha256
         record = scratch("rec")
         # GPU 0 is 16 GiB, GPU 1 an 80 GiB A100; the job needs 24 GiB: FTF-0705 qualifies (1,).
-        host = t2.scripted_gpu_host(case.root, gpus=(a10g, t2.A100))
-        probed = validate_nvidia_environment(
-            gpu_requirements(case.root, bf16=dtype == "bf16"), host
+        profiles = t2.HostProfiles(
+            gpu_requirements(case.root, bf16=dtype == "bf16"),
+            t2.scripted_gpu_host(case.root, gpus=(a10g, t2.A100)),
         )
-        qualified = getattr(probed, "qualified_device_indices", None)
+        qualified = getattr(profiles.probed, "qualified_device_indices", None)
         check(f"{label}: the simulated host qualifies only GPU 1", qualified == (1,))
-        done = t2.run(
-            case,
-            "gpu",
-            environment=gpu_requirements(case.root, bf16=dtype == "bf16"),
-            host=t2.scripted_gpu_host(case.root, gpus=(a10g, t2.A100)),
-            interpreter=t2.gpu_host_interpreter(
-                record,
-                job / "output",
-                {"0": t2.probe_verdict(a10g), "1": t2.probe_verdict(t2.A100)},
-                source,
+        # A lease on GPU 0, which FTF-0705 did not qualify: no profile, never a run.
+        other = fix.build(method=method, dtype=dtype)
+        other_record = scratch("rec")
+        exc = expect(
+            f"{label}: a lease on the unqualified GPU 0",
+            functools.partial(
+                t2.run,
+                other,
+                "gpu",
+                profiles=t2.HostProfiles(
+                    gpu_requirements(other.root, bf16=dtype == "bf16"),
+                    t2.scripted_gpu_host(other.root, gpus=(a10g, t2.A100)),
+                ),
+                device_uuid=t2.gpu_uuid(0),
+                interpreter=t2.gpu_host_interpreter(
+                    other_record,
+                    scratch("o") / "out",
+                    {"0": t2.probe_verdict(a10g), "1": t2.probe_verdict(t2.A100)},
+                    source,
+                ),
             ),
+            "profile_missing",
         )
+        blocked_by(f"{label}: a lease on the unqualified GPU 0", exc, "prepare", other)
+        check(
+            f"{label}: the unqualified GPU 0 never launched",
+            not (other_record / "launched").exists(),
+        )
+        with receipts() as seen:
+            done = t2.run(
+                case,
+                "gpu",
+                profiles=profiles,
+                device_uuid=t2.gpu_uuid(1),
+                interpreter=t2.gpu_host_interpreter(
+                    record,
+                    job / "output",
+                    {"0": t2.probe_verdict(a10g), "1": t2.probe_verdict(t2.A100)},
+                    source,
+                ),
+            )
         config_path = job / "axolotl" / cc.CONFIG_NAME
         config = json.loads(config_path.read_text())
         validated = cc.validate_with_installed_axolotl(config_path, t2.sha(config_path))
@@ -1315,17 +1391,25 @@ def gpu_suite() -> None:
         )
         trainer_env = t2.env_of(record / "trainer-env")
         check(
-            f"{label}: on the simulated GPU it runs on cuda, on the qualified GPU only",
-            done.profile == "gpu"
-            and done.environment_status == "SUPPORTED"
-            and done.receipt.status == "completed"
-            and done.receipt.device == "cuda"
-            and done.receipt.gpu_indices == qualified
+            f"{label}: on the simulated GPU it runs on cuda, on the leased, qualified GPU only",
+            done.prepared.get("status") == "PREPARED"
+            and done.result.get("status") == "COMPLETED"
+            and isinstance(profiles.probed, SupportedNvidiaProfile)
+            and profiles.asked == [(live.WORKER, t2.gpu_uuid(1))] * 2
+            and done.receipt.get("status") == "completed"
+            and done.receipt.get("device") == "cuda"
+            and done.receipt.get("gpu_indices") == list(qualified or ())
+            and done.receipt.get("config_sha256") == t2.sha(config_path)
             and trainer_env.get("CUDA_VISIBLE_DEVICES") == "1",
         )
         check(
-            f"{label}: after a passing preflight",
-            done.receipt.preflight_loss == 4.25 and bool(done.receipt.adapter_gradient_norms),
+            f"{label}: after a passing preflight (the supervisor's own receipt of this run)",
+            len(seen) == 1
+            and seen[0].publication_sha256 == done.receipt.get("publication_sha256")
+            and seen[0].publication_sha256 == t2.sha(job / "publication.json")
+            and seen[0].gpu_indices == qualified
+            and seen[0].preflight_loss == 4.25
+            and bool(seen[0].adapter_gradient_norms),
         )
         # The probe sees a CPU fallback: blocked before any preflight or launch.
         fallback = fix.build(method=method, dtype=dtype)
@@ -1336,69 +1420,96 @@ def gpu_suite() -> None:
                 t2.run,
                 fallback,
                 "gpu",
-                environment=gpu_requirements(fallback.root, bf16=dtype == "bf16"),
-                host=t2.scripted_gpu_host(fallback.root),
+                profiles=t2.HostProfiles(
+                    gpu_requirements(fallback.root, bf16=dtype == "bf16"),
+                    t2.scripted_gpu_host(fallback.root),
+                ),
+                device_uuid=t2.gpu_uuid(0),
                 interpreter=t2.gpu_host_interpreter(fb_record, scratch("o") / "out", {}, source),
             ),
             "gpu_unavailable",
             "trainer_environment_has_no_cuda_device",
         )
         check(f"{label}: CPU fallback is blocked", getattr(exc, "state", None) == "blocked")
+        blocked_by(f"{label}: CPU fallback", exc, "run", fallback)
         check(f"{label}: CPU fallback never launched", not (fb_record / "launched").exists())
-        # Without a qualified GPU: blocked, never a run.
-        hosts: tuple[tuple[str, Any, bool], ...] = (
-            ("this host", None, dtype == "bf16"),
+        check(
+            f"{label}: CPU fallback ran no preflight",
+            not (fallback.root / fallback.config.config_sha256 / "run" / "preflight.log").exists(),
+        )
+        # Without a qualified GPU the worker holds no SUPPORTED profile for the lease: blocked,
+        # never a run. "This host" is the real FTF-0705 probe of this machine, asked for a GPU
+        # it does not have.
+        hosts: tuple[tuple[str, Any, bool, str, bool], ...] = (
+            ("this host", None, dtype == "bf16", live.DEVICE_UUID, False),
             (
                 "a GPU below the memory requirement",
                 t2.scripted_gpu_host(case.root, total_gib=16),
                 False,
+                t2.gpu_uuid(0),
+                True,
             ),
         )
-        for host_label, other, bf16 in hosts:
+        for host_label, other_host, bf16, leased, never_supported in hosts:
             again = fix.build(method=method, dtype=dtype)
             launched = scratch("l")
+            stored = t2.HostProfiles(gpu_requirements(again.root, bf16=bf16), other_host)
+            if never_supported:
+                check(
+                    f"{label} on {host_label}: FTF-0705 does not qualify it",
+                    not isinstance(stored.probed, SupportedNvidiaProfile),
+                )
             exc = expect(
                 f"{label} on {host_label}",
                 functools.partial(
                     t2.run,
                     again,
                     "gpu",
-                    environment=gpu_requirements(again.root, bf16=bf16),
-                    host=other,
+                    profiles=stored,
+                    device_uuid=leased,
                     interpreter=t2.interpreter(f"touch {launched}/x\nexit 0\n"),
                 ),
-                "gpu_unavailable",
+                "profile_missing",
             )
             check(f"{label} on {host_label}: blocked", getattr(exc, "state", None) == "blocked")
+            blocked_by(f"{label} on {host_label}", exc, "prepare", again)
+            check(
+                f"{label} on {host_label}: the profile was asked for the leased GPU",
+                stored.asked == [(live.WORKER, leased)],
+            )
             check(f"{label} on {host_label}: nothing launched", not (launched / "x").exists())
         cpu = fix.build(method=method, dtype=dtype)
-        expect(
-            f"{label} never runs on the CPU proof profile",
+        exc = expect(
+            f"{label} never runs on `--device cpu`",
             functools.partial(t2.run, cpu, "cpu_proof", interpreter=t2.interpreter("exit 1\n")),
             "cpu_proof_not_eligible",
+            "cpu_runs_fp32_lora_only",
         )
+        blocked_by(f"{label} never runs on `--device cpu`", exc, "prepare", cpu)
     # bf16 required but the simulated GPU lacks it (capability 7.0): not qualified, blocked.
     case = fix.build(method="qlora", dtype="bf16")
-    probed = validate_nvidia_environment(
+    no_bf16 = t2.HostProfiles(
         gpu_requirements(case.root, bf16=True), without_bf16(t2.scripted_gpu_host(case.root))
     )
+    probed = no_bf16.probed
     check(
         "a GPU without bf16 is blocked as bf16_unsupported for a bf16 job",
         not isinstance(probed, SupportedNvidiaProfile)
         and getattr(probed, "code", None) == "bf16_unsupported",
     )
-    expect(
+    exc = expect(
         "qlora/bf16 on a GPU without bf16",
         functools.partial(
             t2.run,
             case,
             "gpu",
-            environment=gpu_requirements(case.root, bf16=True),
-            host=without_bf16(t2.scripted_gpu_host(case.root)),
+            profiles=no_bf16,
+            device_uuid=t2.gpu_uuid(0),
             interpreter=t2.interpreter("exit 1\n"),
         ),
-        "gpu_unavailable",
+        "profile_missing",
     )
+    blocked_by("qlora/bf16 on a GPU without bf16", exc, "prepare", case)
     command = (
         "uv run --no-sync python3 tests/integration/test_ftf_r003_p3_real_run.py --profile gpu"
     )

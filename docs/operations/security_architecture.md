@@ -107,6 +107,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-GPU-03 Signed worker heartbeat and reaping of stopped leases | provisional | operator-cli | `apps/api/app/compute/lease_heartbeat_store.py` :: `record_heartbeat` |
 | C-GPU-04 Orphan-resource sweeper (signed, leased, in-scope cleanup only) | provisional | operator-cli | `workers/training/orphan_resource_sweeper.py` :: `sweep_once` |
 | C-GPU-05 A training job runs only under its own lease, on its recorded inputs | merged-unreviewed | operator-cli | `workers/training/training_job.py` :: `run_compiled_job` |
+| C-GPU-06 A training job is prepared only on its own approved dataset version, with no held-out data | merged-unreviewed | operator-cli | `workers/training/training_job_prepare.py` :: `prepare_job` |
 | C-PROV-01 Provisioning security policies | certified | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
 | C-STO-01 Job object storage identity and private endpoint | provisional | operator-cli | `workers/training/provisioning_security_policies.py` :: `storage_pod_parts` |
 | C-REV-01 Reviewer identity and revocation | certified | live | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
@@ -621,7 +622,28 @@ controls:
     proof: >-
       The training-job run command refuses, before it reads or beats the lease, compiled inputs whose manifest does not hash to the digest the caller recorded or whose files changed (a manifest rewritten with its files is refused), inputs the compile recorded for another organization or project, and a GPU-compiled job asked to run on CPU; on cuda a 4-bit or bf16 job is judged by FTF-0709's launch gate, on the inputs the compile recorded under the manifest digest, against the stored profile of the leased GPU (capability, memory fit, single device, bf16 proven; no recorded inputs is launch_gate_missing) before any beat or child; the base directory's manifest recorded by the compile (FTF-0708-P1's base_manifest_sha256, under the inputs digest) must equal the one on disk, checked before the first beat and again by the supervisor before any child, fresh or resumed (base_modified; none recorded is base_manifest_missing); it then launches nothing until an ACTIVE local_nvidia lease of the caller's organization, held by the given holder, accepts the run's first real beat binding it to this project, job and worker (C-GPU-03's store and key, resolved by reference); an unknown lease and one of another organization, provider, holder, project, job or worker answer the same lease_not_found, the heartbeat binding being read before the lease's state, the cuda profile or the publication can tell it apart; the trainer and every supervised child beat while they run and a lost lease kills them (lease_lost); after the command returns no further beat is sent, so the lease expires and the existing reap-expired releases it through verified termination, while a lease refused before its first beat stays never-beaten for the orphan sweep; a complete publication is never run again and a resume starts only from an intact published checkpoint; real Postgres as sovra_app and a real Axolotl CPU run in CI.
     limits: >-
-      The lease row has no project column (adding one is a migration, FTF-0801): the project binding is the heartbeat row's, made by the first beat, so a lease that never beat is not yet any project's; admission, the prepare and compile, the activity that invokes the command and the BYOC Job form are FTF-0801 / FTF-0804; cuda runs only on a simulated GPU profile here (docs/certifications/gpu-owed.md); see R05.
+      The lease row has no project column (adding one is a migration, FTF-0801): the project binding is the heartbeat row's, made by the first beat, so a lease that never beat is not yet any project's; admission, the activity that invokes the command and the BYOC Job form are FTF-0801 / FTF-0804 (the prepare and compile are C-GPU-06); cuda runs only on a simulated GPU profile here (docs/certifications/gpu-owed.md); see R05.
+  - id: C-GPU-06
+    title: A training job is prepared only on its own approved dataset version, with no held-out data
+    areas: [tenant_isolation_rls, private_data_path]
+    status: merged-unreviewed
+    tasks: [FTF-R003-P5a, FTF-R003-P5b]
+    implementation:
+      - workers/training/training_job_prepare.py::prepare_job
+      - workers/training/training_job_prepare.py::SqlJobSource
+      - workers/training/training_data_mount.py::TrainingDataMount
+      - apps/api/app/datasets/dataset_record_reader.py::read_dataset_records
+    tests:
+      - tests/tasks/test_ftf_r003_p5b.py
+      - tests/integration/test_ftf_r003_p5b_prepare_run.py
+      - tests/tasks/test_ftf_r003_p5a.py
+      - tests/integration/test_ftf_r003_p5a_mount.py
+    wiring: operator-cli
+    entry: [workers/training/__main__.py]
+    proof: >-
+      The training-job prepare command reads the stored experiment, its base artifact and its split manifest as the application role in the organization's tenant-scoped session, under the same lease check training-job run makes; a dataset version of another project or organization is dataset_version_not_found, one that is not locked is dataset_version_not_approved, one whose frozen hash is not the experiment's is dataset_version_changed; every served row's role and every source dataset's purpose, project and approved mapping is checked before any work (a held-out row or source is refused), and again by the mount, which binds each record to the manifest's normalized hash and never replaces an existing data directory; each of these refusals sends no heartbeat and writes nothing; the job directory is prepared under an exclusively created, locked owner marker and a prepare removes only its own lease's unfinished work; the compile records the organization and project that training-job run then requires.
+    limits: >-
+      The base artifact is fetched with the default connection policy (no private-address allowlist), so a worker command cannot yet name a policy for a private object-store endpoint; the first heartbeat is sent when the mount begins, so the base artifact's download counts against the lease's first-beat window; a lost lease whose work does not stop within the grace leaves its directory and marker for an operator, as does a prepare killed under a lease that then ends; the signed job-spec receive and the activity that invokes prepare then run are FTF-0801; cuda is proven on a simulated GPU profile only (docs/certifications/gpu-owed.md).
   - id: C-PROV-01
     title: Provisioning security policies for the training namespace
     areas: [provisioning_policies, network_egress_policy]
