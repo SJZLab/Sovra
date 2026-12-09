@@ -388,6 +388,20 @@ def run_pod(
         # (`readiness_window_s`: the interval plus the probe's own bound).
         return (200 if ok else 503), json.dumps({"status": "ok" if ok else "unavailable"}).encode()
 
+    names = tuple(compiled.adapter_digests)
+    if names:
+        # adapters: re-hashed before anything is bound or launched (the mount is read-only
+        # to this pod; a claim changed from outside meanwhile is refused here), and readiness
+        # needs every adapter route listed under the base and answering as itself
+        try:
+            verified()
+        except VllmServingConfigError as exc:
+            return end("REFUSED", exc.code, EXIT_REFUSED)
+        probe = (
+            adapter_probe(served, names)
+            if adapter_probe is not None
+            else LoraEngineProbe(LoraLoadingPlan(served, names))
+        )
     limits = compiled.front_limits
     front = ServingFront(
         bind_host="0.0.0.0",  # noqa: S104 -- the pod IP; ClusterIP + NetworkPolicy bound who calls
@@ -405,20 +419,6 @@ def run_pod(
     for sub in ("home", "tmp", "cache"):
         (run_dir / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
     environment = engine_environment(compiled, api_key=api_key, device_uuid=None, run_dir=run_dir)
-    names = tuple(compiled.adapter_digests)
-    if names:
-        # adapters: re-hashed immediately before the engine is launched (the mount is read-only
-        # to this pod; a claim changed from outside meanwhile is refused here), and readiness
-        # needs every adapter route listed under the base and answering as itself
-        try:
-            verified()
-        except VllmServingConfigError as exc:
-            return end("REFUSED", exc.code, EXIT_REFUSED)
-        probe = (
-            adapter_probe(served, names)
-            if adapter_probe is not None
-            else LoraEngineProbe(LoraLoadingPlan(served, names))
-        )
     front.start()
     try:
         try:

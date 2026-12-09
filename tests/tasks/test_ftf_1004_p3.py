@@ -680,6 +680,19 @@ def controller_suite(fx: Any) -> None:
                     f"controller: {lookalike!r} is not the controller's key: an unknown serving key, REFUSED, nothing applied ({outcome.status} {outcome.code})",
                     outcome.status == "REFUSED" and nothing_applied(world),
                 )
+            world = pb.World(factory)
+
+            def unreachable(project_id: Any, version_id: Any) -> Any:
+                raise vc.StoreUnavailable
+
+            world.store.approve_adapter = unreachable
+            outcome = world.start(key="store-down", serving=l2.serving({"tone": tone}))
+            check(
+                f"controller: the store unreachable while an adapter is resolved is BLOCKED store_unavailable, never a refusal ({outcome.status} {outcome.code})",
+                (outcome.status, outcome.code) == ("BLOCKED", "store_unavailable")
+                and outcome.to_dict().get("blocked_external") is True
+                and nothing_applied(world),
+            )
             check(
                 "controller: this is the Kubernetes serving controller",
                 isinstance(w.controller, bs.ByocServingController),
