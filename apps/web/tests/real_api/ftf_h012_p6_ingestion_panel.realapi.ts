@@ -200,8 +200,8 @@ describe("J: journeys", () => {
     await page.locator('[data-testid="mapping-versions-empty"]').waitFor({ timeout: 30_000 });
     await page.getByRole("radio", { name: /JSON Lines/ }).check();
     await page.getByTestId("probe-button").click();
-    await page.getByTestId("probe-table").waitFor({ timeout: 60_000 });
-    expect(await page.getByTestId("probe-table").textContent()).toContain("CANARY-P6");
+    await page.getByTestId("probe-records").waitFor({ timeout: 60_000 });
+    expect(await page.getByTestId("probe-records").textContent()).toContain("CANARY-P6");
     await context.close();
   });
 
