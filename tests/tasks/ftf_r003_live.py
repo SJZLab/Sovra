@@ -21,7 +21,7 @@ import os
 import sys
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -185,12 +185,22 @@ def storage_environment() -> dict[str, str]:
 PREPARE_BOUND_SECONDS = 15.0
 
 
-def _hung(argv: list[str], bound: float) -> None:
-    os.write(
-        2,
-        f"FAIL [FTF-R003-P5b] `{' '.join(argv[:2])}` did not return within {bound:.0f}s\n".encode(),
-    )
+def _hung(what: str, bound: float) -> None:
+    os.write(2, f"FAIL [FTF-R003-P5b] `{what}` did not return within {bound:.0f}s\n".encode())
     os._exit(1)
+
+
+@contextlib.contextmanager
+def bounded(what: str, bound: float = PREPARE_BOUND_SECONDS) -> Iterator[None]:
+    """A prepare that never returns fails the proof in `bound` seconds, with a typed line,
+    instead of hanging until whoever runs the proof gives up."""
+    watchdog = threading.Timer(bound, _hung, (what, bound))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.cancel()
 
 
 def _command(
@@ -198,19 +208,13 @@ def _command(
 ) -> tuple[int, dict[str, Any]]:
     saved = {name: getattr(cli, name) for name in patches}
     out, err = io.StringIO(), io.StringIO()
-    watchdog = None
-    if bound is not None:
-        watchdog = threading.Timer(bound, _hung, (argv, bound))
-        watchdog.daemon = True
-        watchdog.start()
+    guard = bounded(" ".join(argv[:2]), bound) if bound is not None else contextlib.nullcontext()
     try:
         for name, value in patches.items():
             setattr(cli, name, value)
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with guard, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(argv, env=env)
     finally:
-        if watchdog is not None:
-            watchdog.cancel()
         for name, value in saved.items():
             setattr(cli, name, value)
     text = out.getvalue().strip()
