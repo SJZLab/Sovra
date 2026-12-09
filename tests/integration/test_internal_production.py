@@ -1776,6 +1776,9 @@ def availability_docs(inv: dict[str, Any]) -> Docs:
         for w in e.get("workloads", []):
             replicas = 2 if w in ("factory-api", "factory-web") else 1
             job = e["kind"] == "one_shot_job" or w in ("mlflow-bucket", "temporal-schema")
+            # As in a real render, a Service of the same name comes first: a fault or check that
+            # picks a document by name alone would hit it, not the workload.
+            docs.append({"kind": "Service", "metadata": {"name": w}, "spec": {}})
             docs.append(
                 {
                     "kind": "Job" if job else kinds.get(w, "Deployment"),
@@ -1787,7 +1790,12 @@ def availability_docs(inv: dict[str, Any]) -> Docs:
 
 
 def _workload_doc(docs: Docs, name: str) -> dict[str, Any]:
-    return next(d for d in docs if d["metadata"]["name"] == name)
+    # The workload itself: a real render also has a Service, ConfigMap, ... of the same name.
+    return next(
+        d
+        for d in docs
+        if d.get("kind") in ("Deployment", "StatefulSet") and d["metadata"]["name"] == name
+    )
 
 
 # R16 faults: (label, inventory mutation, render mutation).
