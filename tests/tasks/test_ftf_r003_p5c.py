@@ -356,7 +356,13 @@ def command_suite() -> None:
             and (job / "axolotl" / "compiled.json").is_file(),
         )
 
-        def refused(label: str, loaded: Any, reason_events: int | None = 1, **env: Any) -> None:
+        def refused(
+            label: str, loaded: Any, events: list[tuple[str, str]], reason: str, **env: Any
+        ) -> None:
+            """Refused with its typed reason and EXACTLY these boundary refusal events. A store
+            the default policy already refuses by shape (plain http) never reaches the boundary,
+            so it records none: that refusal is the worker's own configuration. Past the shape,
+            the boundary refuses and records its event on `training`."""
             case = fix.build()
             STORE.serve(case.store)
             ELSEWHERE.serve(case.store)
@@ -365,12 +371,12 @@ def command_suite() -> None:
             with Enforced(loaded):
                 before = len(pb.refusal_events())
                 code, result = prepare(case, lease, **env)
-                events = pb.refusal_events()[before:]
+                seen = [tuple(e) for e in pb.refusal_events()[before:]]
             check(
-                f"{label}: BLOCKED artifact_location_denied, exit 3 ({code} {result})",
+                f"{label}: BLOCKED artifact_location_denied / {reason}, exit 3 ({code} {result})",
                 code == cli.EXIT_BLOCKED
-                and (result.get("status"), result.get("code"))
-                == ("BLOCKED", "artifact_location_denied"),
+                and (result.get("status"), result.get("code"), result.get("reason"))
+                == ("BLOCKED", "artifact_location_denied", reason),
             )
             check(
                 f"{label}: no request reached any store, no beat, nothing left "
@@ -380,33 +386,61 @@ def command_suite() -> None:
                 and lease.beats == []
                 and sorted(p.name for p in case.root.iterdir()) == [],
             )
-            if reason_events is not None:
-                check(
-                    f"{label}: the boundary recorded its refusal on training ({events})",
-                    len(events) == reason_events and all(e[0] == "training" for e in events),
-                )
+            check(
+                f"{label}: the boundary's refusal events are exactly {events} (got {seen})",
+                seen == events,
+            )
 
-        refused("C4 no boundary at all (the default policy)", None, reason_events=None)
-        refused("C5 a boundary that declares nothing", boundary(), reason_events=None)
-        refused(
-            "C6 the store declared only on data", boundary(data=[endpoint()]), reason_events=None
-        )
+        shape = "outside_the_connection_policy"
+        refused("C4 no boundary at all (the default policy)", None, [], shape)
+        refused("C5 a boundary that declares nothing", boundary(), [], shape)
+        refused("C6 the store declared only on data", boundary(data=[endpoint()]), [], shape)
         refused(
             "C7 declared on training with another port",
             boundary(training=[endpoint(port=PORT + 1)]),
-            reason_events=None,
+            [],
+            shape,
         )
         refused(
             "C8 declared as `localhost`, the worker configured with 127.0.0.1",
             boundary(training=[endpoint(host="localhost")]),
-            reason_events=None,
+            [],
+            shape,
         )
         refused(
             "C9 declared on training, but its host resolves outside its declared network",
             boundary(training=[endpoint(host="localhost", network="10.255.255.0/24")]),
-            reason_events=None,
+            [("training", "resolved_outside_boundary")],
+            shape,
             host="localhost",
         )
+        # A store the default policy admits by shape (https, 443) at a private address: with an
+        # enforced boundary that does not declare it, the boundary itself refuses, with its event.
+        for label, loaded in (
+            ("C9b an https store at a private address, nothing declared", boundary()),
+            (
+                "C9c an https store at a private address, declared only on data",
+                boundary(data=[endpoint(scheme="https", port=443)]),
+            ),
+        ):
+            case = fix.build()
+            STORE.serve(case.store)
+            lease = live.Store()
+            with Enforced(loaded):
+                before = len(pb.refusal_events())
+                code, result = prepare(case, lease, scheme="https", port=443)
+                seen = [tuple(e) for e in pb.refusal_events()[before:]]
+            check(
+                f"{label}: BLOCKED artifact_location_denied by the boundary, one refusal event on "
+                f"training, no request, no beat ({code} {result} {seen})",
+                code == cli.EXIT_BLOCKED
+                and (result.get("status"), result.get("code"))
+                == ("BLOCKED", "artifact_location_denied")
+                and len(seen) == 1
+                and seen[0][0] == "training"
+                and STORE.requests == []
+                and lease.beats == [],
+            )
 
         # FTF-H006 stays in the path: a declared store that answers with a redirect to another
         # origin is not followed.

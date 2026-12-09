@@ -90,6 +90,7 @@ from typing import Any, Final
 
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError
 from packages.security.privacy_boundary import (
+    FETCH_SCHEMES,
     PrivacyBoundaryError,
     classify_destination,
     endpoint_connection_policy,
@@ -240,12 +241,13 @@ def worker_artifact_policy(connection: PrivateS3ConnectionConfig) -> ConnectionP
     endpoint = classify_destination(
         boundary, BOUNDARY_SURFACE, f"{connection.endpoint.base_url}/"
     ).endpoint
-    try:
-        return endpoint_connection_policy(endpoint)  # type: ignore[arg-type]
-    except PrivacyBoundaryError:
-        # Not declared on `training` (no endpoint), or declared with a scheme that carries no
-        # HTTP(S) read: the boundary's own policy builder refuses both, and the default stands.
+    if endpoint is None:
+        # Not declared on `training`: the default stands and a private address is refused.
         return default
+    if endpoint.scheme not in FETCH_SCHEMES:
+        # Declared, but with a scheme that carries no HTTP(S) read (a `tcp` endpoint).
+        return default
+    return endpoint_connection_policy(endpoint)
 
 
 class BaseArtifactLoadError(Exception):
