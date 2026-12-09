@@ -357,8 +357,8 @@ def store_suite() -> None:
             check(f"gate {attr}={value!r} -> {code}", code_of(approve) == code)
             setattr(gate, attr, saved)
         for attr, value, code in (
-            ("import_kind", "adapter", "adapter_serving_not_in_this_slice"),
-            ("adapter_only", True, "adapter_serving_not_in_this_slice"),
+            ("import_kind", "adapter", "not_weight_backed"),
+            ("adapter_only", True, "not_weight_backed"),
             ("import_kind", "endpoint", "not_weight_backed"),
             ("trainable_artifact_id", None, "not_weight_backed"),
             ("import_kind", "Adapter", "not_weight_backed"),
