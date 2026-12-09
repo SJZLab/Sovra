@@ -6739,10 +6739,8 @@
     },
     {
       "required": true,
-      "status": "CERTIFIED",
-      "evidence": [
-        "2e910111f8a54de79f3c47290f066ae80d69916e"
-      ],
+      "status": "NOT_STARTED",
+      "evidence": [],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
       "observability": "Structured content-free state/error/timing/cost events with task/job/request identity; no fabricated counters. Evidence contains actual commands, exit codes and expected test counts.",
@@ -6844,10 +6842,8 @@
     },
     {
       "required": true,
-      "status": "CERTIFIED",
-      "evidence": [
-        "20144a0459e249bb180fb7c44b75b0ce2e733f55"
-      ],
+      "status": "NOT_STARTED",
+      "evidence": [],
       "ready": false,
       "security": "Apply tenant, purpose, privacy, least privilege, secret redaction and signed resource identity; no effect authorized solely by a UI control or model answer.",
       "observability": "Structured content-free state/error/timing/cost events with task/job/request identity; no fabricated counters. Evidence contains actual commands, exit codes and expected test counts.",

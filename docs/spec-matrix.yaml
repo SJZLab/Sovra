@@ -9946,25 +9946,22 @@ FTF-0707:
   proving_symbol: validate_chat_template
   proving_test: tests/tasks/test_ftf_0707.py
 FTF-0708:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: LoRA integration through Axolotl
-  evidence_hash: 2e910111f8a54de79f3c47290f066ae80d69916e
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
-    CERTIFIED (L2) 2026-12-08, whole task, certifier session_01TEaAUyQHo9Tw6XNHxkAU36 on tree
-    2e910111 (slices FTF-0708-P1 PR #1293, FTF-0708-P2 PR #1305, and FTF-R003-P4 with F1 and F2, PRs
-    #1291, #1316, #1320). A real LoRA run through the pinned Axolotl on CPU updates only adapter
-    tensors, persists its state and exposes the trainer's own per-step series (loss, gradient norm,
-    learning rate, supervised tokens). The base directory's manifest hash is bound at compile and
-    checked by `training-job run` before the first beat, on resume and by the supervisor before the
-    first child and after the run: a changed base is `base_modified`, a non-finite loss or gradient
-    is `non_finite_loss`, a step trained on no supervised token is `no_supervised_tokens`; each gets
-    no receipt, a quarantined output and nothing published. Held on 2026-12-08 for one unexercised
-    supervisor check, closed by FTF-R003-P4-F2. No new real-GPU row: bf16 LoRA on CUDA is owed under
-    FTF-R003 in docs/certifications/gpu-owed.md. Follow-up FTF-0708-F1. kind=retained_feature;
-    requirements=AF-17; scenarios=Q10, Q13; deps=FTF-0701, FTF-0707, FTF-R003
-  proof_state: L2-CERTIFIED
+    CERTIFICATION WITHDRAWN 2026-12-09 by its certifier (session_01TEaAUyQHo9Tw6XNHxkAU36, tree
+    7c783efc): the live command `training-job run` cannot launch a trainer on the real store (it
+    calls `recorder` on a store class that does not have it; on main since PR #1291), so this task's
+    CPU clause is not met on the live path (Law 8). The supervisor-level proofs are correct, but the
+    real launch they used ran with a double of the store. Restored when the fix (in FTF-R003-P5b) is
+    on main with a launch proven on the real store and the certifier says so. Was certified
+    2026-12-08 on tree 2e910111 (slices FTF-0708-P1 PR #1293, FTF-0708-P2 PR #1305, and FTF-R003-P4
+    with F1 and F2). Follow-up FTF-0708-F1. kind=retained_feature; requirements=AF-17;
+    scenarios=Q10, Q13; deps=FTF-0701, FTF-0707, FTF-R003
+  proof_state: L1-PROVEN
   proving_symbol: training_metrics
   proving_test: tests/tasks/test_ftf_0708_p1.py
 FTF-0708A:
@@ -10009,26 +10006,22 @@ FTF-0709:
   proving_symbol: judge_qlora_eligibility
   proving_test: tests/tasks/test_ftf_0709_p1.py
 FTF-0710:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Preflight train step
-  evidence_hash: 20144a0459e249bb180fb7c44b75b0ce2e733f55
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
   notes: >-
-    CERTIFIED (L2) 2026-12-08, whole task, certifier session_01TEaAUyQHo9Tw6XNHxkAU36 on tree
-    20144a04 (slice FTF-0710-P1, PR #1327, on top of the FTF-R003-P3 preflight). Before any training
-    child, the real pinned Axolotl child runs one forward and backward pass on the job's own batch;
-    the gradient of the adapter must be finite and non-zero with the base frozen, and the peak
-    memory it measured after the backward pass (CUDA peak per device, resident set on CPU) is judged
-    against the leased device's qualified headroom from its stored profile. A job that does not fit
-    is refused `preflight_memory_exceeded`, a missing or malformed figure is `preflight_failed`;
-    either way no trainer starts, there is no receipt and nothing is published. Proven on a real CPU
-    run through `training-job run` and on a simulated GPU count; counted under the owner's
-    instruction of 2026-12-02, with two real-GPU rows owed in docs/certifications/gpu-owed.md (the
-    measured CUDA peak within headroom; an oversized job refused). Follow-ups FTF-0710-F1 to F4.
-    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705,
-    FTF-0708, FTF-0709
-  proof_state: L2-CERTIFIED
+    CERTIFICATION WITHDRAWN 2026-12-09 by its certifier (session_01TEaAUyQHo9Tw6XNHxkAU36, tree
+    7c783efc): the live command `training-job run` cannot launch a trainer on the real store (it
+    calls `recorder` on a store class that does not have it; on main since PR #1291), so this task's
+    CPU clause is not met on the live path (Law 8). The supervisor-level proofs are correct, but the
+    real launch they used ran with a double of the store. Restored when the fix (in FTF-R003-P5b) is
+    on main with a launch proven on the real store and the certifier says so. Was certified
+    2026-12-08 on tree 20144a04 (slice FTF-0710-P1, PR #1327). Two real-GPU rows stay owed in
+    docs/certifications/gpu-owed.md. Follow-ups FTF-0710-F1 to F4. kind=retained_feature;
+    requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0701, FTF-0705, FTF-0708, FTF-0709
+  proof_state: L1-PROVEN
   proving_symbol: check_preflight_memory
   proving_test: tests/tasks/test_ftf_0710_p1.py
 FTF-0711:
