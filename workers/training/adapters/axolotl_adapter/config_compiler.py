@@ -901,6 +901,7 @@ def compile_axolotl_inputs(
     organization_id: str | None = None,
     project_id: str | None = None,
     launch_gate: Mapping[str, Any] | None = None,
+    base_facts: Mapping[str, Any] | None = None,
 ) -> CompiledAxolotlInputs:
     """Compiles one prepared job (FTF-0706 `PreparedTrainingJob`: its `job_directory`,
     `base.directory` and `chat_renderer`) into Axolotl's local config and dataset files under
@@ -908,7 +909,10 @@ def compile_axolotl_inputs(
     `organization_id` / `project_id`, when the caller knows them, are recorded in the manifest
     (`compiled.json`) so that whoever runs the job can refuse a run claimed for another tenant.
     `launch_gate` (FTF-R003-P4-F1, `qlora_eligibility.gate_inputs_of` of the prepared base) is
-    recorded there too, under the manifest digest, for the run to re-judge on the leased device."""
+    recorded there too, under the manifest digest, for the run to re-judge on the leased device.
+    `base_facts` (FTF-0715-P3, `final_adapter_packaging.base_facts` of the verified base) is
+    recorded the same way, for the package to be built from; its `base_manifest_sha256` must be
+    the manifest of `base_directory` (`base_facts_not_this_base`)."""
     for value in (organization_id, project_id):
         if value is not None and not _canonical_uuid(value):
             raise _fail("config_value_invalid", "owner_id_is_not_a_canonical_uuid")
@@ -955,6 +959,9 @@ def compile_axolotl_inputs(
         validate_with_installed_axolotl(config_path, config_sha256)
         dependencies = installed_dependency_tuple()
         effective = {k: document[k] for k in _EFFECTIVE_KEYS}
+        compiled_base = _compiled_base_manifest(base_directory)
+        if base_facts is not None and base_facts.get("base_manifest_sha256") != compiled_base:
+            raise _fail("base_facts_not_this_base", "base_facts_record_another_base_manifest")
         _write_manifest(
             directory,
             training_config_sha256=config.config_sha256,
@@ -966,7 +973,8 @@ def compile_axolotl_inputs(
             organization_id=organization_id,
             project_id=project_id,
             launch_gate=launch_gate,
-            base_manifest_sha256=_compiled_base_manifest(base_directory),
+            base_manifest_sha256=compiled_base,
+            base_facts=base_facts,
         )
     except BaseException:
         for leftover in sorted(directory.glob("*")):
@@ -997,10 +1005,13 @@ def _manifest_document(
     project_id: str | None,
     launch_gate: Mapping[str, Any] | None = None,
     base_manifest_sha256: str | None = None,
+    base_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     gate: dict[str, Any] = {} if launch_gate is None else {"launch_gate": dict(launch_gate)}
     if base_manifest_sha256 is not None:
         gate["base_manifest_sha256"] = base_manifest_sha256
+    if base_facts is not None:
+        gate["base_facts"] = dict(base_facts)
     owner = {
         key: value
         for key, value in (("organization_id", organization_id), ("project_id", project_id))
@@ -1071,6 +1082,9 @@ class CompiledJob:
     # and the manifest of the base the job was compiled against (None: an older manifest).
     launch_gate: Mapping[str, Any] | None = None
     base_manifest_sha256: str | None = None
+    # FTF-0715-P3: the base facts `prepare` recorded (`ftf.base_facts.v1`; None: none recorded),
+    # under the same digest, read by the package and checked there.
+    base_facts: Mapping[str, Any] | None = None
 
 
 def inputs_sha256(compiled: CompiledAxolotlInputs) -> str:
@@ -1118,8 +1132,10 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         owner = {key: manifest.get(key) for key in ("organization_id", "project_id")}
         gate = manifest.get("launch_gate")
         base = manifest.get("base_manifest_sha256")
+        facts = manifest.get("base_facts")
         if (
             (gate is not None and type(gate) is not dict)
+            or (facts is not None and type(facts) is not dict)
             or (base is not None and (type(base) is not str or not _SHA256_HEX.fullmatch(base)))
             or any(v is not None and not _canonical_uuid(v) for v in owner.values())
             or type(seconds) is not float
@@ -1180,6 +1196,7 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         project_id=owner["project_id"],
         launch_gate=gate,
         base_manifest_sha256=base,
+        base_facts=facts,
     )
 
 

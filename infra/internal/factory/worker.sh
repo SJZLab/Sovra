@@ -35,5 +35,10 @@ if [ "$kind" = evaluation ]; then
 	SOVRA_EVALUATION_S3_SSE_C_KEY=$(secret sovra_evaluation_sse_c_key)
 	export SOVRA_EVALUATION_S3_SSE_C_KEY
 fi
+if [ "$kind" = training ]; then
+	# FTF-0715-P3: the adapter package key, the training worker's own.
+	SOVRA_ADAPTER_PACKAGE_SSE_C_KEY=$(secret sovra_adapter_package_sse_c_key)
+	export SOVRA_ADAPTER_PACKAGE_SSE_C_KEY
+fi
 cd /srv/sovra
 exec python -m "workers.$kind" "$@"

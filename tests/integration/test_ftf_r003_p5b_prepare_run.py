@@ -270,6 +270,11 @@ class Live:
         self.boundary_without_training = self._write_boundary(training=False)
         self.boundary: Path | None = self.boundary_file
         self.seam_seen: list[Any] = []
+        # FTF-0715-P3: `training-job run` packages the adapter it published. This proof is about
+        # prepare and the run, so its runs use a recording packager; the real package store and
+        # registry are tests/integration/test_ftf_0715_p3_real_run.py's (`real_packager = True`).
+        self.real_packager = False
+        self.packaged: list[str] = []
         fx.budget()
         self.experiment = self.create_experiment("p5b-experiment")
         if object_store == "seaweedfs":
@@ -510,6 +515,8 @@ class Live:
         }
         if self.object_store != "seaweedfs":
             patches["JOB_SOURCE"] = self._job_source
+        if not self.real_packager:
+            patches["ADAPTER_PACKAGER"] = lambda environ: _RecordingPackager(self.packaged)
         saved = {name: getattr(cli, name) for name in patches}
         saved_boundary = os.environ.get(pb.BOUNDARY_ENV_VAR)
         out, err = io.StringIO(), io.StringIO()
@@ -602,6 +609,20 @@ class Live:
         check(f"{label}: the lease was not beaten", self.beats(lease.lease_id) == [])
         check(f"{label}: nothing new in the work directory ({self.left()})", self.left() == left)
         check(f"{label}: no row was written", self.counts() == before)
+
+
+class _RecordingPackager:
+    """`training_job.JobPackager` that records the run's calls and registers nothing."""
+
+    def __init__(self, calls: list[str]) -> None:
+        self.calls = calls
+
+    def check(self, job: Any, request: Any) -> None:
+        self.calls.append("check")
+
+    def package(self, job: Any, request: Any) -> dict[str, Any]:
+        self.calls.append("package")
+        return {"model_version_id": "recorded-by-the-packager-double"}
 
 
 # ----------------------------------------------------------------------------------------

@@ -110,6 +110,7 @@ __all__ = [
     "StoredPackage",
     "check_registrable",
     "package_and_register",
+    "record_package_failure",
     "read_package_manifest",
     "register_adapter_version",
     "store_adapter_package",
@@ -551,7 +552,7 @@ def _register(
         return _registered(version, artifact, parent.id, package.weights_digest, True)
 
 
-def _record_failure(
+def record_package_failure(
     session_factory: Callable[[], Session],
     *,
     organization_id: uuid.UUID,
@@ -617,7 +618,7 @@ def package_and_register(
             actor=actor,
         )
     except (PackagingError, AdapterRegistrationError) as exc:
-        _record_failure(
+        record_package_failure(
             session_factory,
             organization_id=organization_id,
             project_id=project_id,
