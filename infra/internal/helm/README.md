@@ -62,7 +62,7 @@ The cluster's resolver belongs to the organisation, so the chart cannot close DN
 - **`clusterDns.namespace`, `clusterDns.podLabels`**: the pods of that resolver. The NetworkPolicy allows DNS (port 53) to them only.
 - **What the organisation must provide:** a resolver at those addresses that answers the cluster's own names (`<service>.<namespace>.svc.<clusterDomain>`) and forwards no public name. A stock cluster DNS that forwards to an upstream does not meet this. The identity provider and the model gateway must be resolvable by it, or named by address.
 - **What the chart cannot check at render time:** that the resolver really forwards nothing. That is measured in the deployment: the per-deployment evidence's `dns_forwarding_closed` check fails when a public name is answered.
-- **In CI** the kind cluster's own CoreDNS image runs as a second, non-forwarding instance outside the release (`tests/integration/test_internal_production.py`, L15): a release pod resolves the cluster's names and gets no answer for `example.com`; a pod outside the release, on the cluster's default resolver, is answered.
+- **In CI** the kind cluster's own CoreDNS image runs as a second, non-forwarding instance outside the release (`tests/integration/test_internal_production.py`, L20): a release pod resolves the cluster's names and gets no answer for `example.com`; a pod outside the release, on the cluster's default resolver, is answered.
 
 ## MLflow
 
