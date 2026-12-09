@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ci-extra: axolotl
 # ruff: noqa: E501
 # mypy: disable-error-code="misc,arg-type,index,assignment,method-assign,unused-ignore,attr-defined"
 """FTF-R003-P5b: `training-job prepare` (fast task test, no database, no trainer).
