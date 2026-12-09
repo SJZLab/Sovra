@@ -107,14 +107,22 @@ class _Engine(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != f"Bearer {ENGINE_KEY}":
             self._send(401, {"error": "unauthorized"})
         elif self.path == "/v1/models":
-            self._send(200, {"object": "list", "data": [{"id": "served-base", "object": "model", "parent": None}]})
+            self._send(
+                200,
+                {
+                    "object": "list",
+                    "data": [{"id": "served-base", "object": "model", "parent": None}],
+                },
+            )
         else:
             self._send(404, {})
 
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         request = json.loads(self.rfile.read(length) or b"{}")
-        ENGINE_SEEN.append(f"{self.path} {self.headers.get('Authorization')} {request.get('model')}")
+        ENGINE_SEEN.append(
+            f"{self.path} {self.headers.get('Authorization')} {request.get('model')}"
+        )
         if self.headers.get("Authorization") != f"Bearer {ENGINE_KEY}":
             self._send(401, {"error": "unauthorized"})
             return
@@ -125,7 +133,13 @@ class _Engine(BaseHTTPRequestHandler):
                 "object": "chat.completion",
                 "created": 1,
                 "model": request.get("model"),
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             },
         )
@@ -180,12 +194,23 @@ def _seed(owner_dsn: str) -> dict[str, Any]:
                 ),
                 {"id": str(version), "o": str(org.id), "p": str(project.id)},
             )
-            ids[label], ids[f"{label}_project"], ids[f"{label}_version"] = org.id, project.id, version
+            ids[label], ids[f"{label}_project"], ids[f"{label}_version"] = (
+                org.id,
+                project.id,
+                version,
+            )
         s.commit()
     return ids
 
 
-def _deployment(owner_dsn: str, ids: dict[str, Any], *, endpoint: str, provider: str = "local_nvidia", with_key: bool = True) -> uuid.UUID:
+def _deployment(
+    owner_dsn: str,
+    ids: dict[str, Any],
+    *,
+    endpoint: str,
+    provider: str = "local_nvidia",
+    with_key: bool = True,
+) -> uuid.UUID:
     from sqlalchemy import create_engine, text
 
     deployment = uuid.uuid4()
@@ -229,7 +254,9 @@ def _tenant_rows(app_dsn: str, org: uuid.UUID, sql: str, params: dict[str, Any])
     from sqlalchemy import create_engine, text
 
     with create_engine(app_dsn).begin() as conn:
-        conn.execute(text("SELECT set_config('app.current_organization_id', :o, true)"), {"o": str(org)})
+        conn.execute(
+            text("SELECT set_config('app.current_organization_id', :o, true)"), {"o": str(org)}
+        )
         return list(conn.execute(text(sql), params))
 
 
@@ -269,9 +296,8 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
     if not owner_dsn or not app_password:
         print("SOVRA_DATABASE_URL and SOVRA_APP_DB_PASSWORD must be set")
         sys.exit(2)
-    from h012_tls_fixture import make_ca
-
     import test_ftf_1201_registration_capability as route_proof
+    from h012_tls_fixture import make_ca
 
     migrated = route_proof._run_migration(owner_dsn)
     check(f"alembic upgrade head (0064) runs ({migrated.returncode})", migrated.returncode == 0)
@@ -287,14 +313,14 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
     ids = _seed(owner_dsn)
     org1, org2 = ids["org1"], ids["org2"]
 
-    from app.auth.rbac_middleware import Role
-    from app.litellm.connection_routes import build_litellm_connection_router
     from fastapi import FastAPI
     from packages.litellm_client.secret_manager_integration import OpenBaoConfig
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
-
     from workers.deploy import __main__ as cli
+
+    from app.auth.rbac_middleware import Role
+    from app.litellm.connection_routes import build_litellm_connection_router
 
     fixture = route_proof._Fixture({"org1": org1, "org2": org2})
     admin1 = fixture.header_for("org1", Role.ORGANIZATION_ADMIN)
@@ -316,11 +342,21 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
     }
     outputs: list[str] = []
 
-    def run(org: uuid.UUID, project: uuid.UUID, *argv: str, policy: Any) -> tuple[int, dict[str, Any]]:
+    def run(
+        org: uuid.UUID, project: uuid.UUID, *argv: str, policy: Any
+    ) -> tuple[int, dict[str, Any]]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(
-                ["serving", *argv[:1], "--organization-id", str(org), "--project-id", str(project), *argv[1:]],
+                [
+                    "serving",
+                    *argv[:1],
+                    "--organization-id",
+                    str(org),
+                    "--project-id",
+                    str(project),
+                    *argv[1:],
+                ],
                 env=env,
                 gateway_options={"policy": policy},
             )
@@ -329,10 +365,16 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
         return code, json.loads(lines[-1]) if lines else {}
 
     def binding_state(binding: str) -> tuple[Any, ...] | None:
-        rows = _tenant_rows(app_dsn, org1, "SELECT state, failure_code, gateway_model_id, engine_endpoint FROM gateway_alias_bindings WHERE id = :b", {"b": binding})
+        rows = _tenant_rows(
+            app_dsn,
+            org1,
+            "SELECT state, failure_code, gateway_model_id, engine_endpoint FROM gateway_alias_bindings WHERE id = :b",
+            {"b": binding},
+        )
         return tuple(rows[0]) if rows else None
 
     with route_proof._running_app(app) as api:
+
         def connection(name: str, management_ref: str | None, gateway: str) -> str:
             KEYS[f"kv/litellm/{name}-inference"] = "unused-inference-key"
             r = route_proof._request(
@@ -340,7 +382,11 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 "POST",
                 f"/api/v1/organizations/{org1}/connections/litellm",
                 principal=admin1,
-                payload={"name": name, "base_url": gateway, "secret_ref": f"openbao://kv/litellm/{name}-inference/key"},
+                payload={
+                    "name": name,
+                    "base_url": gateway,
+                    "secret_ref": f"openbao://kv/litellm/{name}-inference/key",
+                },
             )
             connection_id = r.json()["id"]
             if management_ref is not None:
@@ -353,7 +399,9 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 )
                 check(
                     f"the management binding of {name} is set through the live route (200) and never echoed",
-                    r.status == 200 and "management_secret_ref" not in r.body.decode() and management_ref not in r.body.decode(),
+                    r.status == 200
+                    and "management_secret_ref" not in r.body.decode()
+                    and management_ref not in r.body.decode(),
                 )
             return connection_id
 
@@ -361,7 +409,9 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             with harness.running_proxy(work / "proxy", owner_dsn) as proxy:
                 # this run's two CAs, trusted the product's normal way
                 bundle = work / "bundle.pem"
-                bundle.write_bytes(proxy.ca_bundle.read_bytes() + b"\n" + bao_tls["ca"].read_bytes())
+                bundle.write_bytes(
+                    proxy.ca_bundle.read_bytes() + b"\n" + bao_tls["ca"].read_bytes()
+                )
                 os.environ["SSL_CERT_FILE"] = str(bundle)
                 policy = ConnectionPolicy(
                     name="ftf1006p3a-real-litellm",
@@ -389,21 +439,37 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 )
                 check(f"a viewer cannot set a management binding ({r.status})", r.status == 403)
                 audits = _tenant_rows(
-                    app_dsn, org1,
+                    app_dsn,
+                    org1,
                     "SELECT count(*) FROM audit_events WHERE action = 'litellm_connection.update' AND resource_id = :c",
                     {"c": c_admin},
                 )
-                check(f"setting the management binding is audited ({audits[0][0]})", audits[0][0] == 1)
+                check(
+                    f"setting the management binding is audited ({audits[0][0]})", audits[0][0] == 1
+                )
 
                 endpoint = f"127.0.0.1:{engine_port}"
                 ready = _deployment(owner_dsn, ids, endpoint=endpoint)
                 p1 = ids["org1_project"]
-                register = ("register", "--deployment-id", str(ready), "--connection-id", c_admin, "--alias", "acme/candidate-1")
+                register = (
+                    "register",
+                    "--deployment-id",
+                    str(ready),
+                    "--connection-id",
+                    c_admin,
+                    "--alias",
+                    "acme/candidate-1",
+                )
 
                 code, answer = run(org1, p1, *register, policy=policy)
                 model_id = answer.get("gateway_model_id")
-                check(f"`serving register` with a proxy_admin management key: REGISTERED, exit 0 ({code}, {answer})", code == 0 and answer.get("status") == "REGISTERED")
-                status, listed = harness.call(proxy, "GET", f"/model/info?litellm_model_id={model_id}", proxy.master_key)
+                check(
+                    f"`serving register` with a proxy_admin management key: REGISTERED, exit 0 ({code}, {answer})",
+                    code == 0 and answer.get("status") == "REGISTERED",
+                )
+                status, listed = harness.call(
+                    proxy, "GET", f"/model/info?litellm_model_id={model_id}", proxy.master_key
+                )
                 entry = (listed or {}).get("data", [{}])[0] if isinstance(listed, dict) else {}
                 check(
                     f"the real proxy holds the alias for that id at http://<recorded endpoint>/v1 ({status}, {entry.get('model_name')}, {entry.get('litellm_params', {}).get('api_base')})",
@@ -414,52 +480,155 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 )
                 check(
                     "the binding row is registered with that gateway model id and the recorded endpoint",
-                    binding_state(answer.get("binding_id", "")) == ("registered", None, model_id, endpoint),
+                    binding_state(answer.get("binding_id", ""))
+                    == ("registered", None, model_id, endpoint),
                 )
                 status, _ = harness.call(
-                    proxy, "POST", "/chat/completions", admin_key,
+                    proxy,
+                    "POST",
+                    "/chat/completions",
+                    admin_key,
                     {"model": "acme/candidate-1", "messages": [{"role": "user", "content": "hi"}]},
                 )
                 check(
                     f"a call through the proxy reaches the engine with the deployment's own engine key ({status}, {ENGINE_SEEN[-1:]})",
-                    status == 200 and ENGINE_SEEN[-1:] == [f"/v1/chat/completions Bearer {ENGINE_KEY} served-base"],
+                    status == 200
+                    and ENGINE_SEEN[-1:]
+                    == [f"/v1/chat/completions Bearer {ENGINE_KEY} served-base"],
                 )
                 code, again = run(org1, p1, *register, policy=policy)
-                check(f"a second live binding of the deployment on the connection is BLOCKED binding_in_use ({again})", code == 3 and again == {"status": "BLOCKED", "code": "binding_in_use"})
+                check(
+                    f"a second live binding of the deployment on the connection is BLOCKED binding_in_use ({again})",
+                    code == 3 and again == {"status": "BLOCKED", "code": "binding_in_use"},
+                )
 
                 def refused(label: str, argv: tuple[str, ...], code_expected: str) -> None:
                     code, answer = run(org1, p1, *argv, policy=policy)
-                    row = binding_state(answer.get("binding_id", "")) if answer.get("binding_id") else None
+                    row = (
+                        binding_state(answer.get("binding_id", ""))
+                        if answer.get("binding_id")
+                        else None
+                    )
                     check(
                         f"{label}: BLOCKED {code_expected}, exit 3, recorded ({answer}, {row})",
-                        code == 3 and answer.get("status") == "BLOCKED" and answer.get("code") == code_expected
-                        and row is not None and row[:2] == ("blocked", code_expected) and row[2] is None,
+                        code == 3
+                        and answer.get("status") == "BLOCKED"
+                        and answer.get("code") == code_expected
+                        and row is not None
+                        and row[:2] == ("blocked", code_expected)
+                        and row[2] is None,
                     )
 
                 other = _deployment(owner_dsn, ids, endpoint=f"127.0.0.1:{_spare_port()}")
-                refused("an inference-only management key", ("register", "--deployment-id", str(other), "--connection-id", c_internal, "--alias", "acme/internal"), "management_key_not_capable")
+                refused(
+                    "an inference-only management key",
+                    (
+                        "register",
+                        "--deployment-id",
+                        str(other),
+                        "--connection-id",
+                        c_internal,
+                        "--alias",
+                        "acme/internal",
+                    ),
+                    "management_key_not_capable",
+                )
                 status, models = harness.call(proxy, "GET", "/model/info", proxy.master_key)
-                names = [m.get("model_name") for m in (models or {}).get("data", [])] if isinstance(models, dict) else []
-                check(f"... and the proxy holds no model for it ({names})", "acme/internal" not in names)
-                harness.call(proxy, "POST", "/key/delete", proxy.master_key, {"keys": [revoked_key]})
-                refused("a deleted management key", ("register", "--deployment-id", str(other), "--connection-id", c_revoked, "--alias", "acme/revoked"), "management_key_refused")
-                refused("a connection without a management binding", ("register", "--deployment-id", str(other), "--connection-id", c_none, "--alias", "acme/none"), "management_binding_missing")
-                byoc = _deployment(owner_dsn, ids, endpoint=f"127.0.0.1:{_spare_port()}", provider="byoc_kubernetes", with_key=False)
-                refused("a BYOC deployment", ("register", "--deployment-id", str(byoc), "--connection-id", c_admin, "--alias", "acme/byoc"), "engine_key_not_readable_by_controller")
-                nokey = _deployment(owner_dsn, ids, endpoint=f"127.0.0.1:{_spare_port()}", with_key=False)
-                refused("a deployment without its own engine key", ("register", "--deployment-id", str(nokey), "--connection-id", c_admin, "--alias", "acme/nokey"), "engine_key_not_per_deployment")
+                names = (
+                    [m.get("model_name") for m in (models or {}).get("data", [])]
+                    if isinstance(models, dict)
+                    else []
+                )
+                check(
+                    f"... and the proxy holds no model for it ({names})",
+                    "acme/internal" not in names,
+                )
+                harness.call(
+                    proxy, "POST", "/key/delete", proxy.master_key, {"keys": [revoked_key]}
+                )
+                refused(
+                    "a deleted management key",
+                    (
+                        "register",
+                        "--deployment-id",
+                        str(other),
+                        "--connection-id",
+                        c_revoked,
+                        "--alias",
+                        "acme/revoked",
+                    ),
+                    "management_key_refused",
+                )
+                refused(
+                    "a connection without a management binding",
+                    (
+                        "register",
+                        "--deployment-id",
+                        str(other),
+                        "--connection-id",
+                        c_none,
+                        "--alias",
+                        "acme/none",
+                    ),
+                    "management_binding_missing",
+                )
+                byoc = _deployment(
+                    owner_dsn,
+                    ids,
+                    endpoint=f"127.0.0.1:{_spare_port()}",
+                    provider="byoc_kubernetes",
+                    with_key=False,
+                )
+                refused(
+                    "a BYOC deployment",
+                    (
+                        "register",
+                        "--deployment-id",
+                        str(byoc),
+                        "--connection-id",
+                        c_admin,
+                        "--alias",
+                        "acme/byoc",
+                    ),
+                    "engine_key_not_readable_by_controller",
+                )
+                nokey = _deployment(
+                    owner_dsn, ids, endpoint=f"127.0.0.1:{_spare_port()}", with_key=False
+                )
+                refused(
+                    "a deployment without its own engine key",
+                    (
+                        "register",
+                        "--deployment-id",
+                        str(nokey),
+                        "--connection-id",
+                        c_admin,
+                        "--alias",
+                        "acme/nokey",
+                    ),
+                    "engine_key_not_per_deployment",
+                )
 
                 code, foreign = run(org2, ids["org2_project"], *register, policy=policy)
-                check(f"another organization cannot register the deployment ({foreign})", code == 3 and foreign == {"status": "BLOCKED", "code": "deployment_not_found"})
-                seen = _tenant_rows(app_dsn, org2, "SELECT count(*) FROM gateway_alias_bindings", {})
+                check(
+                    f"another organization cannot register the deployment ({foreign})",
+                    code == 3 and foreign == {"status": "BLOCKED", "code": "deployment_not_found"},
+                )
+                seen = _tenant_rows(
+                    app_dsn, org2, "SELECT count(*) FROM gateway_alias_bindings", {}
+                )
                 own = _tenant_rows(app_dsn, org1, "SELECT count(*) FROM gateway_alias_bindings", {})
                 check(
                     f"as sovra_app, another organization reads none of the bindings its owner reads ({seen[0][0]} vs {own[0][0]})",
                     seen[0][0] == 0 and own[0][0] >= 6,
                 )
 
-                code, gone = run(org1, p1, "unregister", "--deployment-id", str(ready), policy=policy)
-                status, after = harness.call(proxy, "GET", f"/model/info?litellm_model_id={model_id}", proxy.master_key)
+                code, gone = run(
+                    org1, p1, "unregister", "--deployment-id", str(ready), policy=policy
+                )
+                status, after = harness.call(
+                    proxy, "GET", f"/model/info?litellm_model_id={model_id}", proxy.master_key
+                )
                 remaining = (after or {}).get("data", []) if isinstance(after, dict) else []
                 check(
                     f"`serving unregister` deletes the gateway's model and records unregistered ({code}, {gone}, {status}, {len(remaining)})",
@@ -472,18 +641,32 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             # the proxy is stopped: registration is blocked and recorded, serving is untouched
             code, down = run(org1, p1, *register, policy=policy)
             row = binding_state(down.get("binding_id", "")) if down.get("binding_id") else None
-            state = _tenant_rows(app_dsn, org1, "SELECT state FROM serving_deployments WHERE id = :d", {"d": str(ready)})
+            state = _tenant_rows(
+                app_dsn,
+                org1,
+                "SELECT state FROM serving_deployments WHERE id = :d",
+                {"d": str(ready)},
+            )
             check(
                 f"the gateway down: BLOCKED gateway_unavailable, recorded, and the deployment stays ready ({down}, {row}, {state[0][0]})",
-                code == 3 and down.get("code") == "gateway_unavailable" and row is not None and row[:2] == ("blocked", "gateway_unavailable") and state[0][0] == "ready",
+                code == 3
+                and down.get("code") == "gateway_unavailable"
+                and row is not None
+                and row[:2] == ("blocked", "gateway_unavailable")
+                and state[0][0] == "ready",
             )
             text = "\n".join(outputs)
             check(
                 "no command output holds the engine key or a management key",
-                ENGINE_KEY not in text and admin_key not in text and internal_key not in text and revoked_key not in text,
+                ENGINE_KEY not in text
+                and admin_key not in text
+                and internal_key not in text
+                and revoked_key not in text,
             )
             leaks = _leaks(owner_dsn, [org1, org2], [ENGINE_KEY, admin_key, internal_key])
-            check(f"no Factory table holds the engine key or a management key ({leaks})", leaks == [])
+            check(
+                f"no Factory table holds the engine key or a management key ({leaks})", leaks == []
+            )
         except Exception as exc:  # noqa: BLE001 -- the proof reports, with the proxy's log
             check(f"the proof ran to the end ({type(exc).__name__}: {exc})", False)
             print(harness.log_tail(work / "proxy"))
