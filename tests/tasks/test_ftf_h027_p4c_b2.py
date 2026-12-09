@@ -177,6 +177,11 @@ def _health(kind: str | None, **kw: Any) -> Any:
     )
 
 
+# FTF-H027-P3c-2: a manifest that does not load is first recorded where it is loaded
+# (`boundary_manifest_invalid`, once per refused operation), then the caller's own refusal.
+_MANIFEST_INVALID = (("unknown", "boundary_manifest_invalid"),)
+
+
 def _refused(out: Any) -> bool:
     return (
         type(out) is crud.ComponentBindingNotPermittedError
@@ -252,7 +257,9 @@ def test_unmapped() -> None:
                 f"({out!r}, {events})",
                 _refused(out)
                 and SERVER.requests == before
-                and events == (("unknown", "component_not_permitted_by_private_boundary"),),
+                and events
+                == _MANIFEST_INVALID * (boundary == "broken")
+                + (("unknown", "component_not_permitted_by_private_boundary"),),
             )
     for kind in ("vllm", None):
         before = SERVER.requests
@@ -582,7 +589,9 @@ def test_health_range_and_helper() -> None:
             f"the refusing helper, boundary {label}: raises the caller's refusal, recorded, and "
             f"hands back no transport ({out!r}, {events})",
             _refused(out)
-            and events == (("unknown", "component_not_permitted_by_private_boundary"),),
+            and events
+            == _MANIFEST_INVALID * (boundary == "broken")
+            + (("unknown", "component_not_permitted_by_private_boundary"),),
         )
 
 

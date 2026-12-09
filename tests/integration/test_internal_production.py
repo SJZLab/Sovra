@@ -110,6 +110,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+# The sibling module resolves from this file's own directory, whether this file runs as a
+# script or is loaded by path from another proof (tests/tasks/test_ftf_r008_p2c_s.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boundary_evidence_probe  # noqa: E402
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -284,6 +288,37 @@ REQUIRED_KINDS = {
     "mirror",
 }
 FRONT_DOORS = {"factory-api": 8443, "factory-web": 3443}
+# FTF-H027-P3c-2: what the cluster's own resolver gives the API pod for an undeclared public name,
+# as the collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open,
+# the check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
+EVIDENCE_DNS_FORWARDING = "answered"
+# Declared destinations the collector does not reach from the API pod at L05, with the cause
+# class it records, as observed in CI on this placement (PR #1345). Each fails its check and the
+# probe reads failed. Pinned as observed, never softened; each is explained:
+# - preview `api` (timed_out): the manifest declares the API's own Service, and the chart's
+#   NetworkPolicy gives the API pod no egress to itself (default deny drops it).
+# - identity `identity-provider`, gateway `litellm` (tls_other): provided hosts; CI deploys a TCP
+#   stub for each (L09) that accepts the connection, reads the client's first bytes and closes
+#   without answering, so the TLS handshake ends at end-of-stream (a close before the read
+#   would sometimes be a reset instead).
+# - secrets `openbao` (timed_out): at L05 OpenBao is uninitialised and NotReady by design, and
+#   its Service publishes no NotReady pod, so nothing answers behind the Service address (the
+#   timeout is what CI observed; which component drops the dial was not established). L12
+#   shows the same check reach it once unsealed.
+EVIDENCE_UNREACHED = {
+    "preview_routed": {"api": "unreachable:timed_out"},
+    "identity_routed": {"identity-provider": "unreachable:tls_other"},
+    "gateway_routed": {"litellm": "unreachable:tls_other"},
+    "secrets_routed": {"openbao": "unreachable:timed_out"},
+}
+# The collector's own routed check for `secrets`, run inside the API pod.
+SECRETS_ROUTED = """
+import json
+from app.services import private_boundary_evidence as pbe
+from packages.security import privacy_boundary as pb
+observed, detail = pbe._routed_check("secrets", pb.runtime_private_boundary())
+print("SECRETS_ROUTED=" + json.dumps([observed, detail.get("results")]))
+"""
 BOUNDARY_PROCESSES = {"factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"}
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")
 
@@ -1721,6 +1756,27 @@ def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
 
 # R12: values the chart must refuse to render (a substring of the refusal it must give).
 RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
+    # FTF-H027-P3c-2 (E2): the declared browser origin is the public web origin, or no render.
+    (
+        "a browser origin on another port than the public web origin",
+        ["--set", "provided.browserOrigin.port=8443"],
+        "provided.browserOrigin must be settings.publicWebOrigin",
+    ),
+    (
+        "a browser origin on another host than the public web origin",
+        ["--set", "provided.browserOrigin.host=other.sovra.invalid"],
+        "provided.browserOrigin must be settings.publicWebOrigin",
+    ),
+    (
+        "a browser origin on another scheme than the public web origin",
+        ["--set", "provided.browserOrigin.scheme=http"],
+        "provided.browserOrigin must be settings.publicWebOrigin",
+    ),
+    (
+        "a public web origin with its default port written out",
+        ["--set", "settings.publicWebOrigin=https://factory.sovra.invalid:443"],
+        "provided.browserOrigin must be settings.publicWebOrigin",
+    ),
     # FTF-R008-P2c-U: the upload store must be declared (host, network) and inside the boundary.
     (
         "no upload store host",
@@ -3545,7 +3601,12 @@ def build_and_load(tag: str) -> None:
     secret = ["--secret", f"id=build_ca,src={ca}"] if ca else []
     values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
     for key, dockerfile, extra in (
-        ("factory", "infra/internal/factory/Dockerfile", []),
+        (
+            "factory",
+            "infra/internal/factory/Dockerfile",
+            # FTF-H027-P3c-2: the image records the commit it is built from.
+            ["--build-arg", f"SOVRA_BUILD_COMMIT={boundary_evidence_probe.head_commit(ROOT)}"],
+        ),
         ("web", "infra/internal/web/Dockerfile", web_build_args(values)),
         ("mlflow", "infra/internal/mlflow/Dockerfile", []),
         ("openbao", "infra/internal/openbao/Dockerfile", []),
@@ -3722,7 +3783,14 @@ spec:
               s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
               s.bind(("0.0.0.0", port)); s.listen(16)
               while True:
-                  c, _ = s.accept(); c.close()
+                  c, _ = s.accept()
+                  # Read what the client sends first, then close: a TLS client always sees its
+                  # handshake end (never a reset from unread bytes), a plain dial sees a close.
+                  try:
+                      c.settimeout(2); c.recv(65536)
+                  except OSError:
+                      pass
+                  c.close()
           for port in (4000, 9444):
               threading.Thread(target=serve, args=(port,), daemon=True).start()
           serve(9443)
@@ -4413,6 +4481,63 @@ except (pb.PrivacyBoundaryError, SecurityProfileEnforcementError) as e:
         out,
     )
 
+    # L05b (FTF-H027-P3c-2) per-deployment evidence: the collector inside the API pod, with the
+    # chart's rendered manifest and the cluster's own resolver. Every surface refuses an
+    # undeclared destination with no connection, every declared destination is reached, and
+    # the resolver's answer for an undeclared public name is pinned as observed.
+    out = exec_py("factory-api", boundary_evidence_probe.EVIDENCE_SCRIPT, timeout=600)
+    evidence = boundary_evidence_probe.parse(out)
+    print(boundary_evidence_probe.why(out), flush=True)
+    head = boundary_evidence_probe.head_commit(ROOT)
+    found = boundary_evidence_probe.problems(
+        evidence, EVIDENCE_DNS_FORWARDING, head, EVIDENCE_UNREACHED
+    )
+    live_check(
+        "L05",
+        "inside the API pod the collected private-boundary evidence is as pinned "
+        f"(dns_forwarding_closed observed {EVIDENCE_DNS_FORWARDING!r})",
+        not found,
+        (found, out[-1500:]),
+    )
+    # The same judge is RED for an image built with another commit (a cached rebuild of the
+    # last layers under its own tag, never loaded into the cluster; removed afterwards).
+    fault_tag = f"{BUILT['factory']}:commit-fault"
+    built = run(
+        [
+            "docker",
+            "build",
+            "-q",
+            "--build-arg",
+            f"SOVRA_BUILD_COMMIT={boundary_evidence_probe.OTHER_COMMIT}",
+            "-f",
+            "infra/internal/factory/Dockerfile",
+            "-t",
+            fault_tag,
+            str(ROOT),
+        ],
+        timeout=2400,
+    )
+    record = run(
+        ["docker", "run", "--rm", "--entrypoint", "cat", fault_tag, "/srv/sovra/BUILD_COMMIT"]
+    )
+    run(["docker", "rmi", "-f", fault_tag])
+    live_check(
+        "L05",
+        "an image built with another commit is caught: its record is not the checkout's (fault)",
+        built.returncode == 0
+        and record.stdout == boundary_evidence_probe.OTHER_COMMIT
+        and bool(
+            boundary_evidence_probe.problems(
+                {**evidence, "record": record.stdout},
+                EVIDENCE_DNS_FORWARDING,
+                head,
+                EVIDENCE_UNREACHED,
+            )
+        )
+        and not found,
+        (built.returncode, built.stderr[-400:], record.stdout[:80], found),
+    )
+
     # L06 NetworkPolicy enforced: an outside pod cannot reach a store; the API can (L02)
     out = probe_pod(
         "outside-probe",
@@ -4842,6 +4967,15 @@ except urllib.error.HTTPError as e:
         "unsealed again: the call resolves the secret",
         "state=ok" in again and "match=True" in again,
         again,
+    )
+    # FTF-H027-P3c-2: with OpenBao serving, the collector's `secrets` check reaches it (at L05 it
+    # is pinned unreached: uninitialised, no endpoint behind the Service).
+    routed = exec_py("factory-api", SECRETS_ROUTED)
+    live_check(
+        "L12",
+        "unsealed: the evidence collector's secrets_routed check reaches OpenBao from the API pod",
+        'SECRETS_ROUTED=["1/1", {"openbao": "reached"}]' in routed,
+        routed[-600:],
     )
     outside = probe_pod(
         "openbao-outside-probe",
