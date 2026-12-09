@@ -107,7 +107,7 @@ ERROR_CODES: Final[Mapping[str, str]] = {
     "model_version_not_found": "no such model version in this organization and project",
     "model_version_not_approved": "the version is not validated or has no explicitly assigned role",
     "not_weight_backed": "the version has no Factory-held weights to serve",
-    "adapter_not_approved": "no approved adapter version with this id in this organization and project",
+    "adapter_not_approved": "no approved adapter version with this id in this project",
     "artifact_not_usable": "the artifact is not ready or no longer carries the version's digest",
     "license_not_accepted": "the artifact's license is not accepted",
     "artifact_source_not_supported": "only approved local paths are served in this slice",

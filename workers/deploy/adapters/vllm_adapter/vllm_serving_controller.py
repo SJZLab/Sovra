@@ -57,6 +57,7 @@ the engine's state cannot be known and the answer is `engine_state_unknown` (blo
 from __future__ import annotations
 
 import contextlib
+import hmac
 import ipaddress
 import json
 import os
@@ -81,6 +82,7 @@ from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     ENGINE_PYTHON,
     VLLM_PINNED_VERSION,
+    ApprovedAdapterRef,
     CompiledServingInputs,
     ServingDeclaration,
     VerifiedArtifactRef,
@@ -113,6 +115,7 @@ from workers.training.process_identity import (
 __all__ = [
     "ENGINE_MODULE",
     "LAUNCH_VARIABLES",
+    "ApprovedAdapter",
     "ApprovedVersion",
     "DeploymentRow",
     "EngineProbe",
@@ -137,6 +140,10 @@ _KEY: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _CONTROLLER_KEYS: Final = frozenset(
     {"organization_id", "project_id", "model_version_id", "deployment_id", "host", "port"}
 )
+# FTF-1004: the one serving key the controller itself reads -- the approved adapter version id of
+# each requested adapter route name. It never reaches the compiler or the engine.
+ADAPTER_VERSIONS_KEY: Final = "adapter_versions"
+_MAX_ADAPTERS: Final = 8
 _PROBE_TIMEOUT_S: Final = 10.0
 _HEALTH_POLL_S: Final = 0.05
 
@@ -734,6 +741,7 @@ class ServingController:
         secrets_source: SecretSource,
         provider: LeaseProvider,
         probe: EngineProbe | None = None,
+        adapter_probe: Callable[[str, Sequence[str]], EngineProbe] | None = None,
         engine_command: Sequence[str] | None = None,
         validate: Callable[[CompiledServingInputs], object] = validate_with_pinned_vllm,
         clock: Callable[[], float] = time.monotonic,
@@ -755,6 +763,8 @@ class ServingController:
 
             probe = ServingHealthChecks()
         self._probe = probe
+        self._adapter_probe = adapter_probe
+        self._before_launch: Callable[[], str | None] = lambda: None
         self._engine_command = tuple(engine_command or (str(ENGINE_PYTHON), *ENGINE_MODULE))
         self._validate = validate
         self._clock = clock
@@ -829,7 +839,10 @@ class ServingController:
             return ServingOutcome("REFUSED", exc.code)
         except StoreUnavailable:
             return ServingOutcome("BLOCKED", "store_unavailable", blocked_external=True)
-        compiled = self._compile(approved, deployment_key, serving)
+        adapters = self._approve_adapters(project_id, serving)
+        if isinstance(adapters, ServingOutcome):
+            return adapters
+        compiled = self._compile(approved, deployment_key, serving, adapters)
         if isinstance(compiled, ServingOutcome):
             return compiled
         try:
@@ -919,17 +932,80 @@ class ServingController:
             return self._close(row, lease, None, ())
         return self._launch_and_supervise(row, compiled, api_key, lease)
 
+    def _approve_adapters(
+        self, project_id: uuid.UUID, serving: Mapping[str, object]
+    ) -> dict[str, ApprovedAdapter] | ServingOutcome:
+        """FTF-1004: each requested adapter route name resolved to an APPROVED adapter version of
+        this organization and project, by version id only (never a path, never a name alone).
+        Anything that is not such a version is one answer, `adapter_not_approved`, given before
+        any file is looked at."""
+        from app.serving.serving_deployment_store import ServingDeploymentError
+
+        names = serving.get("adapters", [])
+        versions = serving.get(ADAPTER_VERSIONS_KEY, {})
+        if (
+            type(names) is not list
+            or len(names) > _MAX_ADAPTERS
+            or not all(type(name) is str for name in names)
+            or type(versions) is not dict
+            or set(versions) != set(names)
+            or len(set(names)) != len(names)
+        ):
+            # every requested route names its version, and no version is named for another route
+            return ServingOutcome("REFUSED", "adapter_not_approved")
+        resolved: dict[str, ApprovedAdapter] = {}
+        for name in names:
+            try:
+                version_id = uuid.UUID(versions[name]) if type(versions[name]) is str else None
+            except ValueError:
+                version_id = None
+            if version_id is None or str(version_id) != versions[name]:
+                return ServingOutcome("REFUSED", "adapter_not_approved")
+            try:
+                resolved[name] = self._store.approve_adapter(project_id, version_id)
+            except ServingDeploymentError as exc:
+                return ServingOutcome("REFUSED", exc.code)
+            except StoreUnavailable:
+                return ServingOutcome("BLOCKED", "store_unavailable", blocked_external=True)
+        return resolved
+
     def _compile(
-        self, approved: ApprovedVersion, deployment_key: str, serving: Mapping[str, object]
+        self,
+        approved: ApprovedVersion,
+        deployment_key: str,
+        serving: Mapping[str, object],
+        adapters: Mapping[str, ApprovedAdapter],
     ) -> CompiledServingInputs | ServingOutcome:
+        # imported here: lora_loading imports this module
+        from workers.deploy.adapters.vllm_adapter.lora_loading import verify_lora_loading
+
         if set(serving) & _CONTROLLER_KEYS:
             # identity, address and port come from the record and the host declaration only
             return ServingOutcome("REFUSED", "serving_flag_not_allowed")
         roots = [r for r in self._settings.approved_roots if (r / approved.source_uri).exists()]
         if len(roots) != 1:
             return ServingOutcome("REFUSED", "path_not_approved")
+        references: list[ApprovedAdapterRef] = []
+        for name, adapter in adapters.items():
+            # the route's files are the approved version's own, found under exactly one
+            # approved root by the recorded location; the request supplies no path
+            found = [r for r in self._settings.approved_roots if (r / adapter.source_uri).exists()]
+            if len(found) != 1:
+                return ServingOutcome("REFUSED", "path_not_approved")
+            references.append(
+                ApprovedAdapterRef(
+                    name=name,
+                    organization_id=adapter.organization_id,
+                    project_id=adapter.project_id,
+                    model_version_id=adapter.model_version_id,
+                    approved_root=found[0],
+                    source_uri=adapter.source_uri,
+                    registry_weights_digest=adapter.weights_digest,
+                    base_weights_digest=adapter.base_weights_digest,
+                )
+            )
         request = {
-            **dict(serving),
+            **{key: value for key, value in serving.items() if key != ADAPTER_VERSIONS_KEY},
             "organization_id": approved.organization_id,
             "project_id": approved.project_id,
             "model_version_id": approved.model_version_id,
@@ -945,12 +1021,35 @@ class ServingController:
             source_uri=approved.source_uri,
             registry_weights_digest=approved.weights_digest,
         )
-        try:
+        declaration = self._settings.declaration()
+
+        def compiled() -> CompiledServingInputs:
+            if references:
+                verify_lora_loading(
+                    request, artifact=artifact, adapters=references, declaration=declaration
+                )
             return compile_serving_inputs(
-                request, declaration=self._settings.declaration(), artifact=artifact
+                request, declaration=declaration, artifact=artifact, adapters=references
             )
+
+        try:
+            first = compiled()
         except VllmServingConfigError as exc:
             return ServingOutcome("REFUSED", exc.code)
+
+        def before_launch() -> str | None:
+            """Every adapter (and the base under it) re-hashed and re-read immediately before
+            the engine is launched: what is launched is what was compiled, or nothing is."""
+            try:
+                again = compiled()
+            except VllmServingConfigError as exc:
+                return exc.code
+            if not hmac.compare_digest(again.serving_config_sha256, first.serving_config_sha256):
+                return "serving_config_mismatch"
+            return None
+
+        self._before_launch = before_launch if references else (lambda: None)
+        return first
 
     def _run_paths(self, deployment_id: str) -> tuple[Path, Path]:
         base = self._settings.run_dir / deployment_id
@@ -969,6 +1068,9 @@ class ServingController:
         environment = engine_environment(
             compiled, api_key=api_key, device_uuid=lease.device_uuid, run_dir=base
         )
+        changed = self._before_launch()
+        if changed is not None:
+            return self._close(row, lease, changed, ())
         try:
             with open(base / "engine.log", "ab") as log:
                 process = subprocess.Popen(  # noqa: S603 -- fixed engine command, compiled argv
@@ -1071,10 +1173,11 @@ class ServingController:
         assert supervision is not None
         started = self._clock()
         served = str(compiled.expected_namespace["served_model_name"][0])
+        probe = self._probe_for(served, compiled)
         while not self._stop.is_set():
             if supervision.process.poll() is not None:
                 return self._terminate_and_close("engine_exited")
-            result = self._probe.probe(
+            result = probe.probe(
                 supervision.row.endpoint,
                 served,
                 api_key,
@@ -1096,6 +1199,22 @@ class ServingController:
                 return self._terminate_and_close("startup_timeout")
             self._stop.wait(self._settings.probe_interval_s)
         return self._terminate_and_close(None)
+
+    def _probe_for(self, served: str, compiled: CompiledServingInputs) -> EngineProbe:
+        """The base-only probe, or -- when adapters are served -- the probe that also requires
+        every adapter route to be listed under the base and to answer as itself (FTF-1004)."""
+        names = tuple(compiled.adapter_digests)
+        if not names:
+            return self._probe
+        if self._adapter_probe is not None:
+            return self._adapter_probe(served, names)
+        # imported here: lora_loading imports this module
+        from workers.deploy.adapters.vllm_adapter.lora_loading import (
+            LoraEngineProbe,
+            LoraLoadingPlan,
+        )
+
+        return LoraEngineProbe(LoraLoadingPlan(served, names))
 
     def _terminate_and_close(self, failure_code: str | None) -> ServingOutcome:
         supervision = self._supervision
