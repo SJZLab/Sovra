@@ -107,6 +107,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-GPU-03 Signed worker heartbeat and reaping of stopped leases | provisional | operator-cli | `apps/api/app/compute/lease_heartbeat_store.py` :: `record_heartbeat` |
 | C-GPU-04 Orphan-resource sweeper (signed, leased, in-scope cleanup only) | provisional | operator-cli | `workers/training/orphan_resource_sweeper.py` :: `sweep_once` |
 | C-GPU-05 A training job runs only under its own lease, on its recorded inputs | merged-unreviewed | operator-cli | `workers/training/training_job.py` :: `run_compiled_job` |
+| C-GPU-06 A training job is prepared only on its own approved dataset version, with no held-out data | merged-unreviewed | operator-cli | `workers/training/training_job_prepare.py` :: `prepare_job` |
 | C-PROV-01 Provisioning security policies | certified | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
 | C-STO-01 Job object storage identity and private endpoint | provisional | operator-cli | `workers/training/provisioning_security_policies.py` :: `storage_pod_parts` |
 | C-REV-01 Reviewer identity and revocation | certified | live | `apps/api/app/reviews/argilla_identity_store.py` :: `revoke_reviewer_identity` |
@@ -625,7 +626,7 @@ controls:
   - id: C-GPU-06
     title: A training job is prepared only on its own approved dataset version, with no held-out data
     areas: [tenant_isolation_rls, private_data_path]
-    status: provisional
+    status: merged-unreviewed
     tasks: [FTF-R003-P5a, FTF-R003-P5b]
     implementation:
       - workers/training/training_job_prepare.py::prepare_job

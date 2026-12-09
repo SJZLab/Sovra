@@ -194,9 +194,7 @@ def _command(
     return code, (json.loads(text) if text else {"stderr": err.getvalue()})
 
 
-def _seams(
-    store: Any, key: Any, profiles: Any, device_uuid: str | None
-) -> dict[str, Any]:
+def _seams(store: Any, key: Any, profiles: Any, device_uuid: str | None) -> dict[str, Any]:
     lease_rows = SimpleNamespace(get=lambda _id: SimpleNamespace(device_uuid=device_uuid))
     return {
         "BYOC_IDENTITY_KEY": lambda environ: key,

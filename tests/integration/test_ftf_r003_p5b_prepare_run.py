@@ -358,7 +358,9 @@ class Live:
         flags.update({f"--{k.replace('_', '-')}": v for k, v in over.items()})
         return self.command("training-job", "prepare", *[x for p in flags.items() for x in p])
 
-    def run(self, lease: Any, holder: str, job: str, directory: str, digest: str) -> tuple[int, dict[str, Any]]:
+    def run(
+        self, lease: Any, holder: str, job: str, directory: str, digest: str
+    ) -> tuple[int, dict[str, Any]]:
         flags = {
             "--job-directory": directory,
             "--inputs-sha256": digest,
@@ -430,7 +432,9 @@ def section_prepare_and_run(live: Live) -> None:
     check(
         "L1 the digest is the compiled manifest's, and the manifest records this organization and project",
         digest == hashlib.sha256((directory / "axolotl" / "compiled.json").read_bytes()).hexdigest()
-        and (lambda j: (j.organization_id, j.project_id))(cc.load_compiled_inputs(directory, digest))
+        and (lambda j: (j.organization_id, j.project_id))(
+            cc.load_compiled_inputs(directory, digest)
+        )
         == (str(live.org), str(live.project)),
     )
     for role in ("train", "validation"):
@@ -444,7 +448,8 @@ def section_prepare_and_run(live: Live) -> None:
         )
     check(
         f"L1 data/ holds the two training roles only ({sorted(p.name for p in (directory / 'data').iterdir())})",
-        sorted(p.name for p in (directory / "data").iterdir()) == ["train.jsonl", "validation.jsonl"],
+        sorted(p.name for p in (directory / "data").iterdir())
+        == ["train.jsonl", "validation.jsonl"],
     )
     check(
         "L1 the compiled train file holds one tokenized row per mounted record",
@@ -455,7 +460,14 @@ def section_prepare_and_run(live: Live) -> None:
     check(
         f"L1 a real heartbeat row binds the lease to this project, job and worker, `starting` ({beat})",
         len(beat) == 1
-        and (beat[0]["p"], beat[0]["j"], beat[0]["w"], beat[0]["provider"], beat[0]["holder_ref"], beat[0]["last_state"])
+        and (
+            beat[0]["p"],
+            beat[0]["j"],
+            beat[0]["w"],
+            beat[0]["provider"],
+            beat[0]["holder_ref"],
+            beat[0]["last_state"],
+        )
         == (str(live.project), job, WORKER, "local_nvidia", holder, "starting"),
     )
     after = live.counts()
@@ -465,14 +477,18 @@ def section_prepare_and_run(live: Live) -> None:
         f"L1 prepare wrote one heartbeat row and its audit event, nothing else ({grew})",
         grew == {"audit_events": 1, HEARTBEATS: 1},
     )
-    check(f"L1 no marker is left in the work directory ({live.left()})", live.left() == [directory.name])
+    check(
+        f"L1 no marker is left in the work directory ({live.left()})",
+        live.left() == [directory.name],
+    )
     prepare_seq = beat[0]["seq"]
 
     code, again = live.prepare(lease, holder, job)
     check(
         f"L3 a second prepare: ALREADY_PREPARED with the same digest ({code} {again})",
         code == cli.EXIT_SUPPORTED
-        and again == {"status": "ALREADY_PREPARED", "job_directory": str(directory), "inputs_sha256": digest},
+        and again
+        == {"status": "ALREADY_PREPARED", "job_directory": str(directory), "inputs_sha256": digest},
     )
     check(
         "L3 ...and no new beat",
@@ -686,14 +702,17 @@ def section_fault(live: Live) -> None:
         code, result = live.prepare(lease, holder, job)
         check(
             f"L5 the stored bytes changed after the lock: typed refusal from the mount ({code} {result})",
-            code == cli.EXIT_BLOCKED and result.get("code") in ("source_unreadable", "record_content_changed"),
+            code == cli.EXIT_BLOCKED
+            and result.get("code") in ("source_unreadable", "record_content_changed"),
         )
         beat = live.beats(lease.lease_id)
         check(
             f"L5 ...after the first beat (one real row, `starting`) ({beat})",
             len(beat) == 1 and beat[0]["last_state"] == "starting" and beat[0]["j"] == job,
         )
-        check(f"L5 ...and nothing is left in the work directory ({live.left()})", live.left() == left)
+        check(
+            f"L5 ...and nothing is left in the work directory ({live.left()})", live.left() == left
+        )
         live.put(key, original)
         code, result = live.prepare(lease, holder, job)
         check(

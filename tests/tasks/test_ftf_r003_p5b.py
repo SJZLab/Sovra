@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501
+# mypy: disable-error-code="misc,arg-type,index,assignment,method-assign,unused-ignore,attr-defined"
 """FTF-R003-P5b: `training-job prepare` (fast task test, no database, no trainer).
 
 Every check drives the worker's own entry point (`workers.training.__main__.main`,
@@ -652,7 +654,11 @@ def source_suite() -> None:
     stores = refused("C4 an artifact that is not found", "artifact_not_found", no_artifact)
     check(f"C4 ...the split was not read ({stores.names()})", "split" not in stores.names())
     for label, stored, code in (
-        ("C5 a manifest that is missing or another project's or organization's", "manifest_not_found", "dataset_version_not_found"),  # fmt: skip
+        (
+            "C5 a manifest that is missing or another project's or organization's",
+            "manifest_not_found",
+            "dataset_version_not_found",
+        ),  # fmt: skip
         ("C6 a manifest that is not locked", "manifest_not_locked", "dataset_version_not_approved"),
         ("C7 a tampered manifest", "manifest_tampered", "manifest_tampered"),
         ("C8 a leakage report that is not clear", "leakage_not_clear", "leakage_not_clear"),
@@ -981,9 +987,21 @@ def directory_suite() -> None:
 
 def after_beat_suite() -> None:
     for label, store, code in (
-        ("E1 a first beat refused as not active", live.Store(refuse="lease_not_active"), "lease_not_active"),  # fmt: skip
-        ("E2 a first beat refused for another worker", live.Store(refuse="worker_mismatch"), "lease_not_found"),  # fmt: skip
-        ("E3 a first beat refused as unknown", live.Store(refuse="lease_not_found"), "lease_not_found"),  # fmt: skip
+        (
+            "E1 a first beat refused as not active",
+            live.Store(refuse="lease_not_active"),
+            "lease_not_active",
+        ),  # fmt: skip
+        (
+            "E2 a first beat refused for another worker",
+            live.Store(refuse="worker_mismatch"),
+            "lease_not_found",
+        ),  # fmt: skip
+        (
+            "E3 a first beat refused as unknown",
+            live.Store(refuse="lease_not_found"),
+            "lease_not_found",
+        ),  # fmt: skip
     ):
         case = fix.build()
         mount = Mount(case, store)
@@ -1021,7 +1039,9 @@ def after_beat_suite() -> None:
             tool_schemas=conversation.tool_schemas,
         )
         return [
-            cc.DatasetSplit(first.role, first.role_sha256, [changed, *first.conversations[1:]], first.rows),  # fmt: skip
+            cc.DatasetSplit(
+                first.role, first.role_sha256, [changed, *first.conversations[1:]], first.rows
+            ),  # fmt: skip
             *splits[1:],
         ]
 
@@ -1073,7 +1093,9 @@ def after_beat_suite() -> None:
         rows = fix.assignment_rows("final_qualification", 1)
         return [*case.splits(), fix.split("final_qualification", case.validation[:1], rows)]
 
-    outcome = live.prepare_command(case, store=store, source=live.Source(case, splits=with_held_out))
+    outcome = live.prepare_command(
+        case, store=store, source=live.Source(case, splits=with_held_out)
+    )
     exit_code, result = outcome
     check(
         f"E9 a held-out split handed to the compile is refused and nothing is left "
@@ -1143,8 +1165,7 @@ def beat_suite() -> None:
         "F3 the beats' sequence numbers strictly increase and all bind this job and worker",
         seqs == sorted(set(seqs))
         and all(
-            (str(b.project_id), str(b.job_id), b.worker_id)
-            == (live.PROJECT, live.JOB, live.WORKER)
+            (str(b.project_id), str(b.job_id), b.worker_id) == (live.PROJECT, live.JOB, live.WORKER)
             for b in store.beats
         ),
     )
@@ -1197,8 +1218,7 @@ def beat_suite() -> None:
     )
     check(
         f"F7 ...its directory and marker stay for an operator ({left})",
-        left
-        == sorted([case.config.config_sha256, case.config.config_sha256 + tp.MARKER_SUFFIX]),
+        left == sorted([case.config.config_sha256, case.config.config_sha256 + tp.MARKER_SUFFIX]),
     )
     check("F8 the shipped grace is 30 seconds", saved_grace == 30.0)
 
@@ -1285,7 +1305,9 @@ def mount_suite() -> None:
     got, data, _ = mounting(lambda d: None)
     check(
         f"G4 with nothing in the way the mount is placed whole ({got} {listing(data.parent)})",
-        got is None and listing(data.parent) == ["data", "data/train.jsonl", "data/validation.jsonl"],  # fmt: skip
+        got is None
+        and listing(data.parent)
+        == ["data", "data/train.jsonl", "data/validation.jsonl"],  # fmt: skip
     )
     check(
         "G5 the placed directory is private (0700)",
@@ -1377,8 +1399,7 @@ def wiring_suite() -> None:
         recording.session_factory_from_environment = saved
     check(
         "H5 with a database the job store is SqlJobSource for this organization",
-        isinstance(source, tp.SqlJobSource)
-        and (source._factory, source._org) == (FACTORY, ORG),
+        isinstance(source, tp.SqlJobSource) and (source._factory, source._org) == (FACTORY, ORG),
     )
     check(
         "H6 ...and with no SOVRA_STORAGE_* variables it has no dataset storage",
@@ -1396,7 +1417,8 @@ def wiring_suite() -> None:
     check(
         "H8 the lease read and the first beat are `training-job run`'s own",
         "tj._lease_facts(request, store)" in inspect.getsource(tp.prepare_job)
-        and "tj._first_beat(request, store, server_key, facts)" in inspect.getsource(tp.prepare_job),
+        and "tj._first_beat(request, store, server_key, facts)"
+        in inspect.getsource(tp.prepare_job),
     )
     check(
         "H9 the old stage is gone",

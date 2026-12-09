@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 # ci-extra: axolotl
-"""FTF-R003-P2 -- Axolotl supervisor, component lock and training-run stage (needs the extra).
+"""FTF-R003-P2 -- Axolotl supervisor, component lock and the training commands (needs the extra).
 
-This is the fast task test (the mutation gate re-runs it per mutant). It drives the real stage,
-FTF-0705/0706/0707, the P1 compiler and the supervisor, with the real environment probe, real
-base artifact and real installed Axolotl, but no training run. Paths that need a trainer use
+This is the fast task test (the mutation gate re-runs it per mutant). It drives the live path --
+`python -m workers.training training-job prepare` then `training-job run`, through
+`workers.training.__main__.main` (tests/tasks/ftf_r003_live.py; FTF-R003-P5b) -- with FTF-0706 /
+FTF-0707, the P1 compiler and the supervisor, the real base artifact and the real installed
+Axolotl, but no training run. What stands in is at the commands' own seams only: the stored job,
+the object store behind the base-artifact fetch, the heartbeat store, the lease row and the
+worker's stored FTF-0705 hardware profile (`HostProfiles` below: FTF-0705's real
+`validate_nvidia_environment` on scripted host facts, narrowed to the leased GPU exactly as
+`SqlHardwareProfiles` narrows the stored row). Paths that need a trainer use
 small executable stand-ins for the INTERPRETER the supervisor launches: isolated fault tests of
 the supervisor's own handling (a non-zero exit, a kill, a hang, an exit 0 with missing, partial or
 complete output, each load-back verdict). Section 75.1 allows test doubles there, and they never
@@ -17,9 +23,9 @@ callbacks and preserve leases/budgets/hash publication." Negative (P2 part): "Re
 URL injection, remote model download, final data mount, ... partial checkpoint and child-process
 exit reported as completed artifact."
 
-BLOCKED_EXTERNAL (reported loudly, never a pass): the GPU worker profile -- on a host without a
-supported NVIDIA profile, `gpu_unavailable` is asserted and the GPU run itself is reported as
-BLOCKED_EXTERNAL.
+BLOCKED_EXTERNAL (reported loudly, never a pass): the GPU worker run -- with no stored SUPPORTED
+profile for the leased GPU, `--device cuda` is asserted BLOCKED `profile_missing` at
+`training-job prepare`, and the GPU run itself is reported as BLOCKED_EXTERNAL.
 
 Run: uv sync --all-packages --extra axolotl && uv run --no-sync python3 \
 tests/tasks/test_ftf_r003_p2.py
@@ -34,6 +40,7 @@ import email.message
 import functools
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import logging
@@ -53,6 +60,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ftf_r003_fixture as fix  # noqa: E402
+import ftf_r003_live as live  # noqa: E402
 
 ROOT = fix.ROOT
 from scripts.architecture_lock import (  # noqa: E402
@@ -62,7 +70,7 @@ from scripts.architecture_lock import (  # noqa: E402
 )
 from workers.data.immutable_split_manifest import role_sha256  # noqa: E402
 from workers.training import base_artifact_loading as bal  # noqa: E402
-from workers.training import training_run as tr  # noqa: E402
+from workers.training import training_job_prepare as tp  # noqa: E402
 from workers.training.adapters.axolotl_adapter import component_lock as lock  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.adapters.axolotl_adapter import (  # noqa: E402
@@ -75,10 +83,17 @@ from workers.training.nvidia_environment_validation import (  # noqa: E402
     SupportedNvidiaProfile,
     validate_nvidia_environment,
 )
+from workers.training.object_store_probe import ENV_VARS  # noqa: E402
 
 FAILURES: list[str] = []
 BLOCKED: list[str] = []
 CID = "FTF-R003-P2"
+cli = live.cli
+# The module that owns the CPU cap (`CPU_PROOF_MAX_PARAMETERS`): `training-job prepare`. Files
+# that load this one as a helper read it as `tr`.
+tr = tp
+# The old stage's profile names, as the commands' `--device` values.
+DEVICE_OF = {"cpu_proof": "cpu", "gpu": "cuda"}
 
 
 def check(description: str, condition: bool) -> None:
@@ -103,18 +118,43 @@ def requirements(root: Path) -> EnvironmentRequirements:
     )
 
 
-def run(case: fix.Case, profile: str = "cpu_proof", **over: Any) -> tr.TrainingRun:
-    kwargs: dict[str, Any] = {
-        "profile": profile,
-        "environment": requirements(case.root),
-        "connection": fix.fx.CONNECTION,
-        "workspace_root": case.root,
-        "mount_datasets": fix.mount,
-        "splits_of": lambda _m: case.splits(),
-        "fetch": case.store.fetch,
-    }
-    kwargs.update(over)
-    return tr.run_training_job(case.config, case.artifact, **kwargs)
+def run(case: fix.Case, profile: str = "cpu_proof", **over: Any) -> live.Trained:
+    """The live path for the case: `training-job prepare` then `training-job run` under one
+    lease (`live.train`), on `--device cpu` (`cpu_proof` / `cpu`) or `--device cuda` (`gpu` /
+    `cuda`); any other value is passed to the commands as it is. `over` are `live.train`'s
+    keywords (`store`, `profiles`, `device_uuid`, `interpreter`, `source`, `fetch`). Raises
+    `live.Refused` (typed `code`, `reason`, `state`, and the refusing command in `stage`)."""
+    return live.train(case, device=DEVICE_OF.get(profile, profile), **over)
+
+
+def usage_refused(label: str, case: fix.Case, device: str) -> None:
+    """A `--device` that is not `cpu` or `cuda` is a usage error (exit 2) of both commands:
+    nothing is read, written, beaten or run."""
+    store = live.Store()
+    code, printed = live.prepare_command(case, device=device, store=store)
+    check(
+        f"{label}: `training-job prepare --device {device}` is a usage error "
+        f"(got exit {code}, {sorted(printed)})",
+        code == cli.EXIT_USAGE and sorted(printed) == ["stderr"],
+    )
+    code, printed = live.run_command(
+        case.root / case.config.config_sha256, "0" * 64, device=device, store=store
+    )
+    check(
+        f"{label}: `training-job run --device {device}` is a usage error "
+        f"(got exit {code}, {sorted(printed)})",
+        code == cli.EXIT_USAGE and sorted(printed) == ["stderr"],
+    )
+    check(
+        f"{label}: nothing asked of the lease, beaten or written",
+        store.asked == [] and store.beats == [] and list(case.root.iterdir()) == [],
+    )
+
+
+def nothing_left(case: fix.Case) -> bool:
+    """No job directory and no owner marker in the case's workspace."""
+    name = case.config.config_sha256
+    return not (case.root / name).exists() and not (case.root / (name + tp.MARKER_SUFFIX)).exists()
 
 
 def expect(
@@ -176,50 +216,94 @@ def synthetic_output(target: Path, steps: tuple[int, ...] = (4, 8)) -> Path:
     return target
 
 
-# -- preflight order on the real stage -----------------------------------------------------------
+# -- preflight order on the live commands --------------------------------------------------------
+
+
+def refused_at_prepare(
+    label: str,
+    case: fix.Case,
+    code: str,
+    reason: str | None,
+    status: str,
+    **over: Any,
+) -> live.Refused | None:
+    """`training-job prepare` refuses the case with `code` / `reason` and `status`, exits 3,
+    never reaches `training-job run`, and leaves no job directory and no marker behind."""
+    exc = expect(label, lambda: run(case, **over), code, reason)
+    if not isinstance(exc, live.Refused):
+        check(f"{label}: a typed refusal of the command (got {exc!r})", False)
+        return None
+    check(
+        f"{label}: refused by `training-job prepare` as {status}, exit 3 "
+        f"(got {exc.stage}, {exc.status}, exit {exc.exit_code})",
+        (exc.stage, exc.status, exc.exit_code) == ("prepare", status, cli.EXIT_BLOCKED),
+    )
+    check(f"{label}: no job directory and no marker left", nothing_left(case))
+    return exc
 
 
 def preflight_suite() -> None:
+    # `--device cuda` runs only on the worker's stored SUPPORTED profile for the leased GPU. With
+    # none stored (every host, a GPU host included): BLOCKED before any beat or work.
     case = fix.build()
+    store, profiles = live.Store(), live.Profiles()
+    exc = refused_at_prepare(
+        "cuda without a stored profile for the leased GPU",
+        case,
+        "profile_missing",
+        None,
+        "BLOCKED",
+        profile="gpu",
+        store=store,
+        profiles=profiles,
+    )
+    check("profile_missing is state blocked", getattr(exc, "state", None) == "blocked")
+    check(
+        "the stored profile was asked for this worker's leased GPU, and no beat was sent",
+        profiles.asked == [(live.WORKER, live.DEVICE_UUID)] and store.beats == [],
+    )
     probed = validate_nvidia_environment(requirements(case.root))
     if isinstance(probed, SupportedNvidiaProfile):
-        BLOCKED.append("BLOCKED_EXTERNAL: GPU host present; gpu-profile run not covered by P2")
+        BLOCKED.append("BLOCKED_EXTERNAL: GPU host present; a real cuda run is not covered by P2")
     else:
-        exc = expect(
-            "gpu profile without a supported NVIDIA profile",
-            lambda: run(case, "gpu"),
-            "gpu_unavailable",
-        )
-        check("gpu_unavailable is state blocked", getattr(exc, "state", None) == "blocked")
-        check(
-            "nothing prepared or mounted before the GPU refusal",
-            not (case.root / case.config.config_sha256).exists(),
-        )
         BLOCKED.append(
             "BLOCKED_EXTERNAL: isolated GPU worker run -- needs a host with a supported NVIDIA "
             "profile (FTF-0705 SUPPORTED); this host reports "
             f"{getattr(probed, 'code', 'blocked')}"
         )
-    expect("unknown profile", lambda: run(case, "tpu"), "profile_invalid")
-    bf16 = fix.build(dtype="bf16")
-    expect("cpu proof in bf16", lambda: run(bf16), "cpu_proof_not_eligible")
-    check("bf16 refusal before any load", not (bf16.root / bf16.config.config_sha256).exists())
-    qlora = fix.build(method="qlora")
-    expect("cpu proof with qlora", lambda: run(qlora), "cpu_proof_not_eligible")
+    usage_refused("unknown device", fix.build(), "tpu")
+    for label, ineligible in (
+        ("cpu in bf16", fix.build(dtype="bf16")),
+        ("cpu with qlora", fix.build(method="qlora")),
+    ):
+        store = live.Store()
+        refused_at_prepare(
+            label,
+            ineligible,
+            "cpu_proof_not_eligible",
+            "cpu_runs_fp32_lora_only",
+            "BLOCKED",
+            store=store,
+        )
+        check(f"{label}: refused before any load or beat", store.beats == [])
 
     big = fix.build()
-    saved = tr.CPU_PROOF_MAX_PARAMETERS
-    tr.CPU_PROOF_MAX_PARAMETERS = 100  # type: ignore[misc]
+    saved = tp.CPU_PROOF_MAX_PARAMETERS
+    tp.CPU_PROOF_MAX_PARAMETERS = 100  # type: ignore[misc]
     try:
-        expect(
-            "base model larger than the CPU proof bound", lambda: run(big), "cpu_proof_not_eligible"
+        # After the first beat (the cap is judged on the loaded base), so FAILED; the whole job
+        # directory goes, its mounted data included.
+        refused_at_prepare(
+            "base model larger than the CPU bound",
+            big,
+            "cpu_proof_not_eligible",
+            "base_model_too_large_for_cpu_proof",
+            "FAILED",
         )
     finally:
-        tr.CPU_PROOF_MAX_PARAMETERS = saved  # type: ignore[misc]
-    job = big.root / big.config.config_sha256
-    check("too-large refusal leaves no mounted data", not (job / "data").exists())
+        tp.CPU_PROOF_MAX_PARAMETERS = saved  # type: ignore[misc]
 
-    # FTF-0706 refuses remote code before any mount (the stage never reaches the trainer).
+    # FTF-0706 refuses remote code before any mount (the job never reaches the trainer).
     files = fix.model_files()
     config = json.loads(files["config.json"])
     config["auto_map"] = {"AutoModelForCausalLM": "evil.Model"}
@@ -231,14 +315,19 @@ def preflight_suite() -> None:
         mounts.append(path)
         return fix.mount(path)
 
-    exc = expect(
+    store = live.Store()
+    refused_at_prepare(
         "remote code in the base artifact",
-        lambda: run(remote, mount_datasets=counting_mount),
+        remote,
         "remote_code_not_allowed",
+        None,
+        "BLOCKED",
+        store=store,
+        source=live.Source(remote, mount=counting_mount),
     )
     check(
-        "remote code refused before any mount",
-        mounts == [] and isinstance(exc, bal.BaseArtifactLoadError),
+        "remote code refused before any mount and before the first beat",
+        mounts == [] and store.beats == [],
     )
 
     final = fix.build()
@@ -248,14 +337,19 @@ def preflight_suite() -> None:
             "final_qualification", final.validation, fix.assignment_rows("final_qualification", 2)
         ),
     ]
-    expect(
+    launched = Path(tempfile.mkdtemp(prefix="ftfr003-fin-"))
+    # The compile refuses the held-out split (after the mount, so FAILED): the whole job
+    # directory goes -- no mounted data, no `run/` -- and no trainer is launched.
+    refused_at_prepare(
         "final qualification split",
-        lambda: run(final, splits_of=lambda _m: final_splits),
+        final,
         "final_data_refused",
+        None,
+        "FAILED",
+        source=live.Source(final, splits=lambda _case: final_splits),
+        interpreter=interpreter(f"touch {launched}/x\nexit 0\n"),
     )
-    job = final.root / final.config.config_sha256
-    check("final-data refusal: mounted data removed", not (job / "data").exists())
-    check("final-data refusal: no trainer launched", not (job / "run").exists())
+    check("final-data refusal: no trainer launched", not (launched / "x").exists())
 
 
 # -- the supervisor against misbehaving children -------------------------------------------------
@@ -1281,9 +1375,10 @@ def _parameter_count(model: bytes) -> int:
 
 
 def stage_suite() -> None:
-    expect("profile in capitals", lambda: run(fix.build(), "CPU_PROOF"), "profile_invalid")
+    usage_refused("device in capitals", fix.build(), "CPU")
     case = fix.build()
-    out = case.root / case.config.config_sha256 / "output"
+    job = case.root / case.config.config_sha256
+    out = job / "output"
     source = synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-syn-")) / "output")
     report = Path(tempfile.mkdtemp(prefix="ftfr003-rep-")) / "report.json"
     report.write_text(
@@ -1293,30 +1388,57 @@ def stage_suite() -> None:
     stand_in = interpreter(
         f'if [ "$2" = "-m" ]; then cp -r {source} {out}; exit 0; fi\ncat {report}\nexit 0\n'
     )
-    saved = tr.CPU_PROOF_MAX_PARAMETERS
-    # exactly at the bound: still eligible
-    tr.CPU_PROOF_MAX_PARAMETERS = _parameter_count(  # type: ignore[misc]
-        fix.model_files()["model.safetensors"]
-    )
+    parameters = _parameter_count(fix.model_files()["model.safetensors"])
+    saved = tp.CPU_PROOF_MAX_PARAMETERS
+    profiles = live.Profiles()
     try:
-        done = run(case, interpreter=stand_in)
+        # one parameter over the bound: refused, nothing left
+        tp.CPU_PROOF_MAX_PARAMETERS = parameters - 1  # type: ignore[misc]
+        refused_at_prepare(
+            "base model one parameter over the CPU bound",
+            fix.build(),
+            "cpu_proof_not_eligible",
+            "base_model_too_large_for_cpu_proof",
+            "FAILED",
+        )
+        # exactly at the bound: still eligible
+        tp.CPU_PROOF_MAX_PARAMETERS = parameters  # type: ignore[misc]
+        done = run(case, interpreter=stand_in, profiles=profiles)
     finally:
-        tr.CPU_PROOF_MAX_PARAMETERS = saved  # type: ignore[misc]
-    probed = validate_nvidia_environment(requirements(case.root))
-    supported = isinstance(probed, SupportedNvidiaProfile)
+        tp.CPU_PROOF_MAX_PARAMETERS = saved  # type: ignore[misc]
     check(
-        "stage result names profile and environment",
-        done.profile == "cpu_proof"
-        and done.environment_status == ("SUPPORTED" if supported else "BLOCKED")
-        and done.environment_code
-        == ("supported" if supported else str(getattr(probed, "code", "blocked"))),
+        "both commands end well: PREPARED then COMPLETED, for the same job directory",
+        done.prepared.get("status") == "PREPARED"
+        and done.result.get("status") == "COMPLETED"
+        and done.job_directory == job
+        and done.inputs_sha256 == sha(job / "axolotl" / "compiled.json"),
     )
     check(
-        "stage result carries the supervisor's completed receipt",
-        done.receipt.status == "completed"
-        and done.receipt.device == "cpu"
-        and done.receipt.max_logit_delta == 0.25
-        and (case.root / case.config.config_sha256 / "publication.json").is_file(),
+        "the cpu run names its device, no GPU, and consults no hardware profile",
+        done.receipt.get("device") == "cpu"
+        and done.receipt.get("gpu_indices") == []
+        and profiles.asked == [],
+    )
+    publication = job / "publication.json"
+    load_log = (job / "run" / "load_check.log").read_text().splitlines()
+    check(
+        "the run's receipt is the supervisor's completed one, for the publication on disk",
+        done.receipt.get("status") == "completed"
+        and done.receipt.get("global_step") == 8
+        and done.receipt.get("training_config_sha256") == case.config.config_sha256
+        and done.receipt.get("config_sha256") == sha(job / "axolotl" / "config.yml")
+        and publication.is_file()
+        and done.receipt.get("publication_sha256") == sha(publication),
+    )
+    check(
+        "the load-back verdict the run published on is the load-back child's own",
+        bool(load_log) and json.loads(load_log[-1])["max_logit_delta"] == 0.25,
+    )
+    check(
+        "the prepare beat first (`starting`) and the run beat on the same lease",
+        len(done.store.beats) >= 2
+        and done.store.beats[0].last_state == "starting"
+        and done.store.bound == (live.PROJECT, live.JOB, live.WORKER),
     )
 
 
@@ -1353,6 +1475,11 @@ def _rewritten(compiled: cc.CompiledAxolotlInputs, document: dict[str, Any], nam
         config=types.MappingProxyType(document),
         config_sha256=hashlib.sha256(raw).hexdigest(),
     )
+
+
+def _served(splits: list[cc.DatasetSplit], _case: fix.Case) -> list[cc.DatasetSplit]:
+    """A stored job's splits reader that serves exactly `splits`."""
+    return splits
 
 
 def advisory_suite() -> None:
@@ -1693,17 +1820,17 @@ def advisory_suite() -> None:
             case.config.doc["server"]["train_role_sha256"] == server_train,
         )
         served = [make(case.train), fix.split("validation", case.validation, case.validation_rows)]
-        exc = expect(
+        # Through `training-job prepare`: its compile refuses the served split (after the mount,
+        # so FAILED), the job directory goes and `training-job run` is never reached.
+        refused_at_prepare(
             f"stage: {label}",
-            functools.partial(run, case, splits_of=lambda _m, served=served: served),
+            case,
             "dataset_count_mismatch"
             if reason == "rows_differ_from_frozen_manifest_count"
             else "dataset_identity_mismatch",
             reason,
-        )
-        check(
-            f"{label}: no trainer launched",
-            exc is not None and not (case.root / case.config.config_sha256 / "run").exists(),
+            "FAILED",
+            source=live.Source(case, splits=functools.partial(_served, served)),
         )
     _case, as_tuple, _job = compiled_job(
         lambda c: [
@@ -1926,6 +2053,35 @@ def gpu_requirements(root: Path) -> EnvironmentRequirements:
     )
 
 
+def gpu_uuid(index: int) -> str:
+    """The UUID `scripted_gpu_host` gives the GPU at host (PCI) index `index`."""
+    return f"GPU-5f1c2d3e-aaaa-bbbb-cccc-0123456789a{index}"
+
+
+class HostProfiles:
+    """The worker's stored FTF-0705 hardware profile, as `training-job prepare` and `run` read it
+    (`SqlHardwareProfiles.leased_profile`): what FTF-0705's real `validate_nvidia_environment`
+    answered for `host` (scripted facts; None is this host itself), and -- only when that is
+    SUPPORTED and qualifies the leased device -- narrowed to that one GPU. Anything else is no
+    profile. `probed` is FTF-0705's own answer."""
+
+    def __init__(self, environment: EnvironmentRequirements, host: Any = None) -> None:
+        self.probed = validate_nvidia_environment(environment, host)
+        self.asked: list[tuple[str, str]] = []
+
+    def leased_profile(self, worker_id: str, device_uuid: str) -> Any:
+        self.asked.append((worker_id, device_uuid))
+        profile = self.probed
+        if not isinstance(profile, SupportedNvidiaProfile):
+            return None
+        for gpu in profile.gpus:
+            if gpu.uuid == device_uuid and gpu.index in profile.qualified_device_indices:
+                return dataclasses.replace(
+                    profile, gpus=(gpu,), qualified_device_indices=(gpu.index,)
+                )
+        return None
+
+
 def review_suite() -> None:
     record = Path(tempfile.mkdtemp(prefix="ftfr003-rev-"))
     launched = interpreter(f"touch {record}/launched\nexit 1\n")
@@ -2006,18 +2162,24 @@ def review_suite() -> None:
         len(made) == 1 and not Path(made[0]).exists(),
     )
 
-    # (3) the GPU profile on scripted FTF-0705 host facts (SUPPORTED): FTF-R003-P2-F1 below.
+    # (3) `--device cuda` on scripted FTF-0705 host facts: FTF-R003-P2-F1 below. A GPU below the
+    # job's memory requirement is not qualified, so the worker holds no SUPPORTED profile for it.
     small = fix.build()
-    exc = expect(
-        "gpu profile on a GPU below the job's memory requirement",
-        lambda: run(
-            small,
-            "gpu",
-            environment=gpu_requirements(small.root),
-            host=scripted_gpu_host(small.root, total_gib=16),
-            interpreter=launched,
-        ),
-        "gpu_unavailable",
+    below = HostProfiles(gpu_requirements(small.root), scripted_gpu_host(small.root, total_gib=16))
+    check(
+        "FTF-0705 does not qualify a GPU below the job's memory requirement",
+        not isinstance(below.probed, SupportedNvidiaProfile),
+    )
+    exc = refused_at_prepare(
+        "cuda on a GPU below the job's memory requirement",
+        small,
+        "profile_missing",
+        None,
+        "BLOCKED",
+        profile="gpu",
+        profiles=below,
+        device_uuid=gpu_uuid(0),
+        interpreter=launched,
     )
     check("below-requirement GPU is state blocked", getattr(exc, "state", None) == "blocked")
     check("below-requirement GPU: nothing launched", not (record / "launched").exists())
@@ -2074,96 +2236,124 @@ ONE_A100 = (sv.QualifiedGpu(index=0, name=A100[0], memory_total_bytes=80 * t5.GI
 
 
 def gpu_dispatch_suite() -> None:
-    """(1) The GPU profile launches on exactly the GPUs FTF-0705 qualified, and only after a probe
-    child in the trainer's own environment observed them; a CPU fallback or another card is
-    `gpu_unavailable` (blocked), never a receipt."""
+    """(1) `--device cuda` launches on exactly the leased GPU, only when FTF-0705 qualified it
+    (the worker's stored profile), and only after a probe child in the trainer's own environment
+    observed it; a CPU fallback or another card is `gpu_unavailable` (blocked), never a
+    receipt. The supervisor's own multi-GPU launch is proved on the supervisor below."""
     record = Path(tempfile.mkdtemp(prefix="ftfr003-gpu-"))
     source = synthetic_output(Path(tempfile.mkdtemp(prefix="ftfr003-syn-")) / "output")
+    a10g = ("NVIDIA A10G", 16)
+
+    def fresh() -> None:
+        for name in ("trainer-env", "launched", "probe-argv", "probe-env"):
+            (record / name).unlink(missing_ok=True)
+
+    def on_gpu(
+        case: fix.Case, profiles: HostProfiles, leased: int, probes: dict[str, str], **over: Any
+    ) -> live.Trained:
+        """Both commands on `--device cuda`, the lease on the GPU at host index `leased`."""
+        fresh()
+        over.setdefault(
+            "interpreter",
+            gpu_host_interpreter(
+                record, case.root / case.config.config_sha256 / "output", probes, source
+            ),
+        )
+        return run(case, "gpu", profiles=profiles, device_uuid=gpu_uuid(leased), **over)
+
+    def never_launched(label: str, case: fix.Case, exc: Exception | None, stage: str) -> None:
+        job = case.root / case.config.config_sha256
+        check(
+            f"{label}: BLOCKED by `training-job {stage}`, exit 3",
+            isinstance(exc, live.Refused)
+            and (exc.stage, exc.status, exc.state, exc.exit_code)
+            == (stage, "BLOCKED", "blocked", cli.EXIT_BLOCKED),
+        )
+        check(
+            f"{label}: no trainer launched, nothing published",
+            not (record / "launched").exists()
+            and not (job / "output").exists()
+            and not (job / "publication.json").exists(),
+        )
 
     # FTF-0705-F1, the certifier's case with FTF-0705's REAL torch probe: nvidia-smi (PCI)
     # 0 = A10G 16 GiB, 1 = A100 80 GiB; the machine's CUDA enumerates fastest-first (A100 first)
     # unless told PCI_BUS_ID; the job needs 24 GiB. The probe stand-in answers truthfully for PCI
     # numbering (GPU "0" is the A10G), so a run qualified on torch's fastest-first index 0 would
     # pass its own device check on the unqualified A10G. It must run on the A100, GPU 1.
-    for name in ("trainer-env", "launched"):
-        (record / name).unlink(missing_ok=True)
     swapped = fix.build()
-    probed = validate_nvidia_environment(
+    swapped_host = HostProfiles(
         gpu_requirements(swapped.root),
-        scripted_gpu_host(swapped.root, gpus=(("NVIDIA A10G", 16), A100), torch_order=(1, 0)),
+        scripted_gpu_host(swapped.root, gpus=(a10g, A100), torch_order=(1, 0)),
     )
+    probed = swapped_host.probed
     check(
         "FTF-0705-F1: on a fastest-first machine FTF-0705 qualifies the A100 (PCI 1), never the "
         f"A10G (got {getattr(probed, 'qualified_device_indices', getattr(probed, 'code', None))})",
         isinstance(probed, SupportedNvidiaProfile) and probed.qualified_device_indices == (1,),
     )
+    truthful = {"0": probe_verdict(a10g), "1": probe_verdict(A100)}
     done = None
     try:
-        done = run(
-            swapped,
-            "gpu",
-            environment=gpu_requirements(swapped.root),
-            host=scripted_gpu_host(
-                swapped.root, gpus=(("NVIDIA A10G", 16), A100), torch_order=(1, 0)
-            ),
-            interpreter=gpu_host_interpreter(
-                record,
-                swapped.root / swapped.config.config_sha256 / "output",
-                {"0": probe_verdict(("NVIDIA A10G", 16)), "1": probe_verdict(A100)},
-                source,
-            ),
-        )
+        done = on_gpu(swapped, swapped_host, 1, truthful)
     except Exception as raised:  # noqa: BLE001
         check(f"FTF-0705-F1: certifier case ran (got {getattr(raised, "code", raised)!r})", False)
     check(
         "FTF-0705-F1: the certifier case runs on the A100, GPU 1, never the A10G",
         done is not None
-        and done.receipt.gpu_indices == (1,)
+        and done.receipt.get("gpu_indices") == [1]
         and env_of(record / "trainer-env").get("CUDA_VISIBLE_DEVICES") == "1",
     )
-    # A torch probe whose report does not say PCI bus order (a probe that did not pin it) is no
-    # qualification: blocked, nothing launched.
-    for name in ("trainer-env", "launched"):
-        (record / name).unlink(missing_ok=True)
-    unpinned = fix.build()
-    exc = expect(
-        "FTF-0705-F1: a probe report not in PCI bus order",
-        lambda: run(
-            unpinned,
-            "gpu",
-            environment=gpu_requirements(unpinned.root),
-            host=scripted_gpu_host(unpinned.root, recorded_order="FASTEST_FIRST"),
-            interpreter=gpu_host_interpreter(
-                record,
-                unpinned.root / unpinned.config.config_sha256 / "output",
-                {"0": probe_verdict(A100)},
-                source,
-            ),
-        ),
-        "gpu_unavailable",
-        "no_supported_nvidia_profile",
+    # A lease on the A10G, which FTF-0705 did not qualify, has no profile: nothing runs on it.
+    unqualified = fix.build()
+    unqualified_host = HostProfiles(
+        gpu_requirements(unqualified.root),
+        scripted_gpu_host(unqualified.root, gpus=(a10g, A100), torch_order=(1, 0)),
     )
-    check("FTF-0705-F1: unpinned order is state blocked", getattr(exc, "state", None) == "blocked")
-    check("FTF-0705-F1: unpinned order launched nothing", not (record / "launched").exists())
-
-    # One qualified A100 at index 0, observed by the probe: completed on cuda, GPU 0.
-    one = fix.build()
-    one_out = one.root / one.config.config_sha256 / "output"
-    done = run(
-        one,
-        "gpu",
-        environment=gpu_requirements(one.root),
-        host=scripted_gpu_host(one.root),
-        interpreter=gpu_host_interpreter(record, one_out, {"0": probe_verdict(A100)}, source),
+    exc = expect(
+        "FTF-0705-F1: a lease on the unqualified A10G",
+        lambda: on_gpu(unqualified, unqualified_host, 0, truthful),
+        "profile_missing",
+    )
+    never_launched("FTF-0705-F1: a lease on the unqualified A10G", unqualified, exc, "prepare")
+    check(
+        "FTF-0705-F1: the profile was asked for exactly the leased A10G",
+        unqualified_host.asked == [(live.WORKER, gpu_uuid(0))] and nothing_left(unqualified),
+    )
+    # A torch probe whose report does not say PCI bus order (a probe that did not pin it) is no
+    # qualification, so no SUPPORTED profile exists for the GPU: blocked, nothing launched.
+    unpinned = fix.build()
+    unpinned_host = HostProfiles(
+        gpu_requirements(unpinned.root),
+        scripted_gpu_host(unpinned.root, recorded_order="FASTEST_FIRST"),
     )
     check(
-        "gpu profile on a SUPPORTED host whose GPU the probe observed runs on cuda",
-        done.profile == "gpu"
-        and done.environment_status == "SUPPORTED"
-        and done.environment_code == "supported"
-        and done.receipt.device == "cuda"
-        and done.receipt.gpu_indices == (0,)
-        and done.receipt.status == "completed",
+        "FTF-0705-F1: FTF-0705 does not qualify a probe report not in PCI bus order",
+        not isinstance(unpinned_host.probed, SupportedNvidiaProfile),
+    )
+    exc = expect(
+        "FTF-0705-F1: a probe report not in PCI bus order",
+        lambda: on_gpu(unpinned, unpinned_host, 0, {"0": probe_verdict(A100)}),
+        "profile_missing",
+    )
+    never_launched("FTF-0705-F1: unpinned order", unpinned, exc, "prepare")
+    check("FTF-0705-F1: unpinned order left no job directory", nothing_left(unpinned))
+
+    # One qualified A100 at index 0, leased and observed by the probe: completed on cuda, GPU 0.
+    one = fix.build()
+    one_host = HostProfiles(gpu_requirements(one.root), scripted_gpu_host(one.root))
+    done = on_gpu(one, one_host, 0, {"0": probe_verdict(A100)})
+    check(
+        "cuda on a SUPPORTED profile whose leased GPU the probe observed runs on cuda",
+        isinstance(one_host.probed, SupportedNvidiaProfile)
+        and done.result.get("status") == "COMPLETED"
+        and done.receipt.get("device") == "cuda"
+        and done.receipt.get("gpu_indices") == [0]
+        and done.receipt.get("status") == "completed",
+    )
+    check(
+        "prepare and run each read the stored profile for this worker's leased GPU",
+        one_host.asked == [(live.WORKER, gpu_uuid(0))] * 2,
     )
     trainer_env = env_of(record / "trainer-env")
     check("the gpu trainer sees exactly GPU 0", trainer_env.get("CUDA_VISIBLE_DEVICES") == "0")
@@ -2178,58 +2368,64 @@ def gpu_dispatch_suite() -> None:
     )
 
     # (b) GPU 0 is 16 GiB, GPU 1 is 80 GiB, the job needs 24 GiB: FTF-0705 qualifies (1,).
-    two_gpus = (("NVIDIA A10G", 16), A100)
+    two_gpus = (a10g, A100)
     two = fix.build()
-    two_out = two.root / two.config.config_sha256 / "output"
-    probed = validate_nvidia_environment(
-        gpu_requirements(two.root), scripted_gpu_host(two.root, gpus=two_gpus)
-    )
+    two_host = HostProfiles(gpu_requirements(two.root), scripted_gpu_host(two.root, gpus=two_gpus))
+    probed = two_host.probed
     check(
         "the two-GPU host qualifies only GPU 1",
         isinstance(probed, SupportedNvidiaProfile) and probed.qualified_device_indices == (1,),
     )
-    for name in ("trainer-env", "launched"):
-        (record / name).unlink(missing_ok=True)
-    done = run(
-        two,
-        "gpu",
-        environment=gpu_requirements(two.root),
-        host=scripted_gpu_host(two.root, gpus=two_gpus),
-        interpreter=gpu_host_interpreter(
-            record,
-            two_out,
-            {"0": probe_verdict(("NVIDIA A10G", 16)), "1": probe_verdict(A100)},
-            source,
-        ),
-    )
+    done = on_gpu(two, two_host, 1, truthful)
     check(
         "(b) the trainer sees only the qualified GPU 1, never GPU 0",
         env_of(record / "trainer-env").get("CUDA_VISIBLE_DEVICES") == "1",
     )
     check(
         "(b) the receipt names the qualified GPU",
-        done.receipt.device == "cuda" and done.receipt.gpu_indices == (1,),
+        done.receipt.get("device") == "cuda" and done.receipt.get("gpu_indices") == [1],
     )
-    # Two qualified A100s: the trainer sees both, in order, and the receipt names both.
-    pair = fix.build()
-    pair_out = pair.root / pair.config.config_sha256 / "output"
-    for name in ("trainer-env", "launched"):
-        (record / name).unlink(missing_ok=True)
-    probed = validate_nvidia_environment(
-        gpu_requirements(pair.root), scripted_gpu_host(pair.root, gpus=(A100, A100))
-    )
-    check(
-        "the 2xA100 host qualifies both GPUs",
-        isinstance(probed, SupportedNvidiaProfile) and probed.qualified_device_indices == (0, 1),
-    )
-    done = run(
-        pair,
-        "gpu",
-        environment=gpu_requirements(pair.root),
-        host=scripted_gpu_host(pair.root, gpus=(A100, A100)),
-        interpreter=gpu_host_interpreter(
-            record, pair_out, {"0,1": probe_verdict(A100, A100)}, source
+    # Two qualified A100s: a job runs on the ONE GPU its lease names (FTF-R003-P4), whichever of
+    # the two that is; the other is never exposed to it.
+    for leased in (0, 1):
+        pair = fix.build()
+        pair_host = HostProfiles(
+            gpu_requirements(pair.root), scripted_gpu_host(pair.root, gpus=(A100, A100))
+        )
+        probed = pair_host.probed
+        check(
+            "the 2xA100 host qualifies both GPUs",
+            isinstance(probed, SupportedNvidiaProfile)
+            and probed.qualified_device_indices == (0, 1),
+        )
+        done = on_gpu(
+            pair,
+            pair_host,
+            leased,
+            {"0": probe_verdict(A100), "1": probe_verdict(A100), "0,1": probe_verdict(A100, A100)},
+        )
+        pair_env = env_of(record / "trainer-env")
+        check(
+            f"2xA100, lease on GPU {leased}: the trainer sees that GPU only, in PCI bus numbering",
+            pair_env.get("CUDA_VISIBLE_DEVICES") == str(leased)
+            and pair_env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID",
+        )
+        check(
+            f"2xA100, lease on GPU {leased}: the receipt names that GPU only",
+            done.receipt.get("device") == "cuda" and done.receipt.get("gpu_indices") == [leased],
+        )
+    # The supervisor itself, given both qualified A100s: the trainer sees both, in order, and
+    # the receipt names both.
+    fresh()
+    _case, both, both_job = compiled_job()
+    receipt = supervise(
+        both,
+        both_job,
+        gpu_host_interpreter(
+            record, both_job / "output", {"0,1": probe_verdict(A100, A100)}, source
         ),
+        device="cuda",
+        gpus=(ONE_A100[0], dataclasses.replace(ONE_A100[0], index=1)),
     )
     pair_env = env_of(record / "trainer-env")
     check(
@@ -2239,53 +2435,36 @@ def gpu_dispatch_suite() -> None:
     )
     check(
         "2xA100: the receipt names both GPUs",
-        done.receipt.device == "cuda" and done.receipt.gpu_indices == (0, 1),
+        receipt.device == "cuda" and receipt.gpu_indices == (0, 1),
     )
 
-    # (b') the environment exposes the 16 GiB card under the qualified index: blocked.
-    for name in ("trainer-env", "launched"):
-        (record / name).unlink(missing_ok=True)
+    # (b') the environment exposes the 16 GiB card under the leased, qualified index: blocked.
     wrong = fix.build()
+    wrong_host = HostProfiles(
+        gpu_requirements(wrong.root), scripted_gpu_host(wrong.root, gpus=two_gpus)
+    )
     exc = expect(
         "(b) the probe observes an unqualified card",
-        lambda: run(
-            wrong,
-            "gpu",
-            environment=gpu_requirements(wrong.root),
-            host=scripted_gpu_host(wrong.root, gpus=two_gpus),
-            interpreter=gpu_host_interpreter(
-                record,
-                wrong.root / wrong.config.config_sha256 / "output",
-                {"1": probe_verdict(("NVIDIA A10G", 16))},
-                source,
-            ),
-        ),
+        lambda: on_gpu(wrong, wrong_host, 1, {"1": probe_verdict(a10g)}),
         "gpu_unavailable",
         "trainer_environment_sees_other_gpus",
     )
-    check("(b) an unqualified card is state blocked", getattr(exc, "state", None) == "blocked")
-    check("(b) an unqualified card: nothing launched", not (record / "launched").exists())
+    never_launched("(b) an unqualified card", wrong, exc, "run")
 
-    # (a) a scripted SUPPORTED host, the REAL interpreter and the real pinned torch on this
+    # (a) a scripted SUPPORTED profile, the REAL interpreter and the real pinned torch on this
     # CPU-only box: the probe sees no CUDA device, so the run is blocked, never a cuda receipt.
     real = fix.build()
+    real_host = HostProfiles(gpu_requirements(real.root), scripted_gpu_host(real.root))
     exc = expect(
         "(a) real interpreter on a host with no CUDA device behind the scripted facts",
-        lambda: run(
-            real,
-            "gpu",
-            environment=gpu_requirements(real.root),
-            host=scripted_gpu_host(real.root),
-            interpreter=sys.executable,
-        ),
+        lambda: on_gpu(real, real_host, 0, {}, interpreter=sys.executable),
         "gpu_unavailable",
         "trainer_environment_has_no_cuda_device",
     )
-    job = real.root / real.config.config_sha256
-    check("(a) a CPU fallback is state blocked", getattr(exc, "state", None) == "blocked")
+    never_launched("(a) a CPU fallback", real, exc, "run")
     check(
         "(a) a CPU fallback launched no trainer",
-        not (job / "output").exists() and not (job / "run" / "axolotl.log").exists(),
+        not (real.root / real.config.config_sha256 / "run" / "axolotl.log").exists(),
     )
 
     # The supervisor's own device rules.
@@ -2516,9 +2695,18 @@ def group_kill_suite() -> None:
 
 
 def boundary_fetch_suite() -> None:
-    """(3) run_training_job's base-artifact fetch defaults to the boundary-routed transport on
-    `training`: with a private boundary configured, an object store that is not a declared
-    `training` endpoint is refused, and a declared one is reached through the boundary."""
+    """(3) `training-job prepare`'s base-artifact fetch defaults to the boundary-routed transport
+    on `training`: with a private boundary configured, an object store that is not a declared
+    `training` endpoint is refused, and a declared one is reached through the boundary.
+
+    Refused: through the live command, its fetch seam left as the worker ships it. Routed: the
+    boundary manifest declares the training object store on plain http at a private address, and
+    the command takes no connection policy (its default admits neither), so the declared store is
+    reached through `prepare_job` itself -- the function the command calls and the owner of the
+    fetch default -- with the connection policy the old stage was given; `training-job run` then
+    runs on the directory it prepared."""
+    import uuid
+
     import packages.security.privacy_boundary as pb
     from packages.security.url_policy import ConnectionPolicy
 
@@ -2543,45 +2731,113 @@ def boundary_fetch_suite() -> None:
         def close(self) -> None:
             pass
 
-    def job(case: fix.Case, connection: Any) -> tr.TrainingRun:
-        # No `fetch=`: the default transport is what is under test.
-        return tr.run_training_job(
-            case.config,
-            case.artifact,
-            profile="cpu_proof",
-            environment=requirements(case.root),
-            connection=connection,
-            workspace_root=case.root,
-            mount_datasets=fix.mount,
-            splits_of=lambda _m: case.splits(),
+    # The default itself: the command hands `prepare_job` no fetch of its own, and
+    # `prepare_job`'s default is base-artifact loading's boundary-routed transport.
+    check(
+        "boundary: the command's base-artifact fetch is prepare_job's own default, the "
+        "boundary-routed transport",
+        cli.ARTIFACT_FETCH is None
+        and inspect.signature(tp.prepare_job).parameters["fetch"].default is bal._fetch_in_boundary
+        and inspect.signature(bal.load_base_artifact).parameters["fetch"].default
+        is bal._fetch_in_boundary,
+    )
+
+    def command(case: fix.Case, store: live.Store) -> tuple[int, dict[str, Any]]:
+        # `training-job prepare` with `ARTIFACT_FETCH` left at None: the default transport is
+        # what is under test. `live.prepare_command` always swaps the fixture's object store in,
+        # so the command is driven here with the helper's other seams and not that one. The
+        # store is named on https, port 443 -- the shape the command's own connection policy
+        # takes -- so the refusal is the boundary's, not the policy's.
+        environment = live.storage_environment()
+        environment[ENV_VARS["scheme"]] = "https"
+        environment[ENV_VARS["port"]] = "443"
+        flags = {
+            "--organization-id": live.ORG,
+            "--project-id": live.PROJECT,
+            "--experiment-id": live.EXPERIMENT,
+            "--job-id": live.JOB,
+            "--lease-id": live.LEASE,
+            "--holder-ref": live.HOLDER,
+            "--worker-id": live.WORKER,
+            "--artifact-bucket": fix.fx.CONNECTION.expected_bucket,
+            "--tenant-key-prefix": fix.fx.CONNECTION.tenant_key_prefix,
+            "--device": "cpu",
+            "--work-dir": str(case.root),
+        }
+        patches = live._seams(store, live.KEY, None, live.DEVICE_UUID)
+        patches["JOB_SOURCE"] = lambda environ, org: live.Source(case)
+        return live._command(
+            ["training-job", "prepare"] + [x for pair in flags.items() for x in pair],
+            patches,
+            environment,
+        )
+
+    def prepared_through(case: fix.Case, store: live.Store, connection: Any) -> tp.PrepareOutcome:
+        # No `fetch=`: prepare_job's own default is under test.
+        return tp.prepare_job(
+            tp.PrepareRequest(
+                organization_id=uuid.UUID(live.ORG),
+                project_id=live.PROJECT,
+                experiment_id=live.EXPERIMENT,
+                job_id=live.JOB,
+                lease_id=live.LEASE,
+                holder_ref=live.HOLDER,
+                worker_id=live.WORKER,
+                workspace_root=case.root,
+                device="cpu",
+            ),
+            server_key=live.KEY,
+            store=store,
+            source=lambda: live.Source(case),
+            connection=lambda: connection,
+            leased_device_uuid=lambda: live.DEVICE_UUID,
+            profiles=lambda: None,
             # Plain http, as the boundary manifest declares the training object store.
             policy=ConnectionPolicy(
                 name="ftfr003-f1",
                 allowed_schemes=frozenset({"http"}),
                 allowed_ports=frozenset({8333}),
             ),
-            interpreter=interpreter("exit 1\n"),
         )
 
     os.environ["SOVRA_PRIVATE_BOUNDARY"] = str(manifest)
     pb._RUNTIME.clear()
     try:
         outside = fix.build()
-        refused: Any = None
+        store = live.Store()
+        events_before = len(pb.refusal_events())
         with unittest.mock.patch.object(pb, "_open", side_effect=AssertionError("socket")):
-            try:
-                job(outside, fix.fx.CONNECTION)
-            except Exception as exc:  # noqa: BLE001 - the refusal's type and text are checked
-                refused = exc
+            code, printed = command(outside, store)
+        events = pb.refusal_events()[events_before:]
         # FTF-H027-P4c (Control-plane ruling): base-artifact loading reports a boundary
         # refusal as its own coded failure, artifact_location_denied, never a raw transport
         # error; `_open` above still proves no socket was attempted.
         check(
             "boundary: an object store that is not a declared training endpoint is refused "
-            "by the boundary, before any socket",
-            type(refused).__name__ == "BaseArtifactLoadError"
-            and getattr(refused, "code", None) == "artifact_location_denied"
-            and getattr(refused, "reason", None) == "outside_the_connection_policy",
+            f"by the boundary, before any socket or beat (got exit {code}, {printed}, {events})",
+            cli.ARTIFACT_FETCH is None
+            and code == cli.EXIT_BLOCKED
+            and printed
+            == {
+                "status": "BLOCKED",
+                "code": "artifact_location_denied",
+                "reason": "outside_the_connection_policy",
+            }
+            and len(events) == 1
+            and events[0][0] == "training"
+            and store.beats == [],
+        )
+        check("boundary: the refused job left nothing behind", nothing_left(outside))
+        # The same undeclared store through prepare_job's default, under the http policy.
+        undeclared = fix.build()
+        with unittest.mock.patch.object(pb, "_open", side_effect=AssertionError("socket")):
+            refused = prepared_through(undeclared, live.Store(), fix.fx.CONNECTION)
+        check(
+            "boundary: prepare_job's default fetch refuses an undeclared store "
+            f"(got {refused.to_dict()})",
+            (refused.status, refused.code, refused.reason)
+            == ("BLOCKED", "artifact_location_denied", "outside_the_connection_policy")
+            and nothing_left(undeclared),
         )
         inside = fix.build()
 
@@ -2603,16 +2859,31 @@ def boundary_fetch_suite() -> None:
             fix.fx.CONNECTION,
             endpoint=dataclasses.replace(fix.fx.CONNECTION.endpoint, host="127.0.0.1"),
         )
+        store = live.Store()
         with unittest.mock.patch.object(pb, "_open", through_boundary):
-            expect(
-                "boundary: a declared training endpoint is reached and the job runs on",
-                lambda: job(inside, declared),
-                "child_failed",
-            )
+            reached = prepared_through(inside, store, declared)
+        check(
+            "boundary: a declared training endpoint is reached and the job is prepared "
+            f"(got {reached.to_dict()})",
+            reached.status == "PREPARED" and bool(reached.inputs_sha256),
+        )
         check(
             "boundary: every base-artifact request went through the boundary's training "
             "object store",
             bool(routed) and {name for name, _url in routed} == {"object-store"},
+        )
+        # ... and the job runs on: `training-job run` takes the directory it prepared.
+        code, result = live.run_command(
+            str(reached.job_directory),
+            str(reached.inputs_sha256),
+            store=store,
+            interpreter=interpreter("exit 1\n"),
+        )
+        check(
+            "boundary: the job prepared through the boundary runs on to its trainer "
+            f"(got exit {code}, {result})",
+            code == cli.EXIT_BLOCKED
+            and (result.get("status"), result.get("code")) == ("FAILED", "child_failed"),
         )
     finally:
         os.environ.pop("SOVRA_PRIVATE_BOUNDARY", None)
