@@ -685,6 +685,15 @@ def source_suite() -> None:
         f"C12 ...no dataset was read ({stores.names()})",
         "get_dataset" not in stores.names(),
     )
+    for label, served in (
+        ("C12b the experiment's hash in another letter case", "F" * 64),
+        ("C12c the experiment's hash with a trailing space", "f" * 64 + " "),
+    ):
+
+        def variant(stores: Stores, served: str = served) -> None:
+            stores.served_frozen = served
+
+        refused(f"{label} is not the experiment's hash", "dataset_version_changed", variant)
     stores = refused("C13 no dataset storage configured", "storage_not_configured", lambda s: None, storage=None)  # fmt: skip
     check(f"C13 ...no dataset was read ({stores.names()})", "get_dataset" not in stores.names())
 
@@ -1046,8 +1055,23 @@ def after_beat_suite() -> None:
             *splits[1:],
         ]
 
-    outcome = live.prepare_command(case, store=store, source=live.Source(case, splits=broken))
+    compiled: list[str] = []
+    real_compile = tp.compile_axolotl_inputs
+
+    def recording_compile(*args: Any, **kwargs: Any) -> Any:
+        compiled.append("compile")
+        return real_compile(*args, **kwargs)
+
+    tp.compile_axolotl_inputs = recording_compile
+    try:
+        outcome = live.prepare_command(case, store=store, source=live.Source(case, splits=broken))
+    finally:
+        tp.compile_axolotl_inputs = real_compile
     exit_code, result = outcome
+    check(
+        f"E5 the TRAIN conversations are what is validated, before the compile ({compiled})",
+        compiled == [],
+    )
     check(
         f"E5 a refused training conversation: FAILED with the renderer's code, exit 3 "
         f"({exit_code} {result})",
@@ -1104,6 +1128,7 @@ def after_beat_suite() -> None:
         exit_code == cli.EXIT_BLOCKED
         and result.get("status") in ("FAILED", "BLOCKED")
         and result.get("code") == "final_data_refused"
+        and result.get("reason") == "held_out_split_never_mounted_for_training"
         and listing(case.root) == [],
     )
 
@@ -1208,9 +1233,21 @@ def beat_suite() -> None:
             case, store=store, source=live.Source(case, mount=mount)
         )
         left = sorted(p.name for p in case.root.iterdir())
+        descriptor = os.open(marker_of(case), os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock = "free"
+        except OSError:
+            lock = "held"
+        finally:
+            os.close(descriptor)
     finally:
         tp.CANCEL_GRACE_SECONDS = saved_grace  # type: ignore[misc]
         release.set()
+    check(
+        f"F7b ...and the command let go of the marker's lock when it returned ({lock})",
+        lock == "free",
+    )
     check(
         f"F6 work that does not stop in time: FAILED lease_lost, said so ({exit_code} {result})",
         exit_code == cli.EXIT_BLOCKED
@@ -1222,6 +1259,25 @@ def beat_suite() -> None:
         left == sorted([case.config.config_sha256, case.config.config_sha256 + tp.MARKER_SUFFIX]),
     )
     check("F8 the shipped grace is 30 seconds", saved_grace == 30.0)
+
+    # the lease is lost while the job is being compiled: nothing is handed to `run`
+    case = fix.build()
+    store = live.Store(fail_after=2)
+    real_compile = tp.compile_axolotl_inputs
+
+    def slow_compile(*args: Any, **kwargs: Any) -> Any:
+        done = real_compile(*args, **kwargs)
+        time.sleep(4.0)
+        return done
+
+    tp.compile_axolotl_inputs = slow_compile
+    try:
+        outcome = live.prepare_command(case, store=store)
+    finally:
+        tp.compile_axolotl_inputs = real_compile
+    refused_cleanly(
+        "F8b a lease lost while the compile finishes", case, outcome, "lease_lost", status="FAILED"
+    )
 
     # `run` on the lease prepare bound: the same job proceeds, another job's is refused
     case = fix.build()
@@ -1343,6 +1399,33 @@ def mount_suite() -> None:
         got == "mount_write_failed" and listing(data.parent) == [],
     )
 
+    # a data/ that is already there (a dangling symlink included) is refused before any source
+    # is checked or read
+    for label, make in (
+        ("G8 an existing data/ directory", lambda d: d.mkdir()),
+        ("G9 a dangling symlink named data/", lambda d: d.symlink_to(d.parent / "nowhere")),
+    ):
+        case = fix.build()
+        stores = Stores(case)
+        data = case.root / "job" / "data"
+        data.parent.mkdir()
+        with patched(stores):
+            mount = sql_source().resolve(PROJECT, EXPERIMENT).mount
+            stores.calls.clear()
+            make(data)
+            got = None
+            try:
+                mount(data)
+            except tdm.TrainingDataMountError as refused:
+                got = refused.code
+        check(
+            f"{label}: mount_directory_exists before any source is checked or read "
+            f"({got} {stores.names()})",
+            got == "mount_directory_exists"
+            and stores.names() == []
+            and listing(data.parent) == ["data"],
+        )
+
     case = fix.build()
     stores = Stores(case)
     with patched(stores):
@@ -1361,6 +1444,56 @@ def mount_suite() -> None:
         mappings == {fix.SOURCE_DATASET: "MAPPING"}
         and stores.names() == ["get_dataset", "resolve"]
         and listing(case.root) == [],
+    )
+
+
+def direct_suite() -> None:
+    """What the entry point checks first, refused by `prepare_job` itself when called directly."""
+
+    def direct(case: fix.Case, **over: Any) -> tp.PrepareOutcome:
+        request = tp.PrepareRequest(
+            organization_id=ORG,
+            project_id=live.PROJECT,
+            experiment_id=live.EXPERIMENT,
+            job_id=live.JOB,
+            lease_id=live.LEASE,
+            holder_ref=live.HOLDER,
+            worker_id=live.WORKER,
+            workspace_root=over.pop("workspace_root", case.root),
+            device=over.pop("device", "cpu"),
+        )
+        store = live.Store()
+        return tp.prepare_job(
+            request,
+            server_key=live.KEY,
+            store=store,
+            source=lambda: live.Source(case),
+            connection=lambda: fix.fx.CONNECTION,
+            leased_device_uuid=lambda: live.DEVICE_UUID,
+            profiles=lambda: None,
+            fetch=case.store.fetch,
+        )
+
+    case = fix.build()
+    outcome = direct(case, device="mps")
+    check(
+        f"I1 a device that is neither cpu nor cuda: BLOCKED device_invalid, nothing done ({outcome})",
+        (outcome.status, outcome.code) == ("BLOCKED", "device_invalid")
+        and listing(case.root) == [],
+    )
+    case = fix.build()
+    outcome = direct(case, workspace_root=case.root / "missing")
+    check(
+        f"I2 a workspace that does not exist: BLOCKED workspace_unavailable, nothing created ({outcome})",
+        (outcome.status, outcome.code, outcome.reason)
+        == ("BLOCKED", "workspace_unavailable", "marker_not_creatable")
+        and listing(case.root) == [],
+    )
+    case = fix.build()
+    outcome = direct(case)
+    check(
+        f"I3 called directly with good inputs it prepares the job ({outcome.status})",
+        outcome.status == "PREPARED" and outcome.ok,
     )
 
 
@@ -1482,6 +1615,7 @@ def main() -> None:
     after_beat_suite()
     beat_suite()
     mount_suite()
+    direct_suite()
     wiring_suite()
     if FAILURES:
         print("\n".join(FAILURES))

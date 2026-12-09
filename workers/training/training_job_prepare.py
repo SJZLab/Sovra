@@ -124,6 +124,9 @@ CANCEL_GRACE_SECONDS: Final = 30.0
 _ON_GPU: Final = {"cpu": False, "cuda": True}
 # The split store's refusals that are about the version as a whole: one answer for a version this
 # caller may not see, one for a version that is not approved (locked).
+# The experiment store's refusals: a broken stored document keeps its code, anything else is one
+# "not found".
+_EXPERIMENT_CODES: Final = {"config_integrity_failed": "config_integrity_failed"}
 _VERSION_CODES: Final = {
     "manifest_not_found": "dataset_version_not_found",
     "manifest_not_locked": "dataset_version_not_approved",
@@ -226,8 +229,9 @@ class SqlJobSource:
             try:
                 experiment = get_training_experiment(session, context, project_id, experiment_id)
             except TrainingExperimentError as refused:
-                known = refused.code == "config_integrity_failed"
-                raise PrepareRefused(refused.code if known else "experiment_not_found") from None
+                raise PrepareRefused(
+                    _EXPERIMENT_CODES.get(refused.code, "experiment_not_found")
+                ) from None
             config = ResolvedTrainingConfig(
                 doc=experiment.config_json, config_sha256=experiment.config_sha256
             )
@@ -401,7 +405,7 @@ class _Work:
 
     def wait(self, timeout: float | None = None) -> int:
         if not self._done.wait(timeout):
-            raise subprocess.TimeoutExpired("training-job prepare", timeout or 0.0)
+            raise subprocess.TimeoutExpired("training-job prepare", 0.0)
         return 0
 
 
@@ -472,8 +476,6 @@ def prepare_job(
         return PrepareOutcome(
             status="ALREADY_PREPARED", job_directory=str(job_directory), inputs_sha256=done
         )
-    if not workspace.is_dir():
-        return _blocked("workspace_unavailable", "workspace_root_is_not_a_directory")
     taken = _take_marker(
         workspace / (config.config_sha256 + MARKER_SUFFIX), _owner(request, config.config_sha256)
     )
@@ -545,7 +547,6 @@ def prepare_job(
                 project_id=request.project_id,
                 launch_gate=gate_inputs_of(config.doc, prepared.base),
             )
-            work.check()
             return inputs_sha256(compiled)
         except BaseException:
             shutil.rmtree(prepared.job_directory, ignore_errors=True)
@@ -568,7 +569,8 @@ def prepare_job(
                     status="FAILED", code=lost.code, reason="prepare_did_not_stop_in_time"
                 )
             if work.error is None:
-                # It finished while the lease was being lost: nothing is handed to `run`.
+                # It finished (or was compiling) while the lease was lost: nothing is handed to
+                # `run`, and what it wrote goes.
                 work.error = lost
     work.done()
     error = work.error
