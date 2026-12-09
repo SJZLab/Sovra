@@ -887,6 +887,8 @@ def test_key_route_restrictions() -> None:
         ("a key allowed a non-boundary prefix", ["/model/ne"], inference),
         ("a group name in another case", ["Management_Routes"], inference),
         ("a key whose route entries are not strings", [5, None, "/model/new"], inference),
+        ("a key whose routes carry spaces", [" /model/new", "/model/delete "], inference),
+        ("a key whose routes are upper-case", ["/MODEL/NEW", "/MODEL/DELETE"], inference),
         ("a key allowed management_routes", ["management_routes"], capable),
         ("a key allowed self_managed_routes", ["self_managed_routes"], capable),
         ("a key allowed org_admin_allowed_routes", ["org_admin_allowed_routes"], capable),
@@ -934,6 +936,31 @@ def test_key_route_restrictions() -> None:
             "FTF-1201-F1b",
             f"{label} behind an admin role: {expected.value}, never capable (got {getattr(result, 'state', None)})",
             getattr(result, "state", None) == expected,
+        )
+
+
+def test_route_matching_is_the_proxys() -> None:
+    """FTF-1201-F1b: one allowed_routes entry matched as LiteLLM's RouteChecks matches it --
+    case- and space-sensitive, a prefix only at a `/`, a trailing `*` wildcard, a known group."""
+    from packages.litellm_client.litellm_registration_capability_detection import _entry_reaches
+
+    for entry, route, expected in (
+        ("/model/new", "/model/new", True),
+        ("/model", "/model/new", True),
+        ("/model/ne", "/model/new", False),
+        ("/model/*", "/model/new", True),
+        ("management_routes", "/model/new", True),
+        ("info_routes", "/model/new", False),
+        ("/x", "/X", False),
+        ("/x", "/x ", False),
+        ("/x", "/X/y", False),
+        ("", "/model/new", False),
+        (None, "/model/new", False),
+    ):
+        check(
+            "FTF-1201-F1b",
+            f"entry {entry!r} reaches {route!r}: {expected}",
+            _entry_reaches(entry, route) is expected,
         )
 
 
