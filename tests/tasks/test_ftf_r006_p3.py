@@ -574,6 +574,12 @@ class MemoryS3:
             raise S3Error(404, "NoSuchKey", "missing")
         return {"content-length": str(len(self.objects[key]))}
 
+    def stream_object_windows(
+        self, bucket: str, key: str, *, chunk_size: int = 1 << 20, **_kw: Any
+    ) -> Any:
+        # FTF-0501-F4: finalize reads in windows; the same object
+        return self.stream_object(bucket, key, chunk_size=chunk_size)
+
     def stream_object(self, bucket: str, key: str, *, chunk_size: int = 1 << 20) -> Any:
         data = self.objects[key]
         for start in range(0, len(data), chunk_size):
