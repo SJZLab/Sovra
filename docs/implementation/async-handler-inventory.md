@@ -1,0 +1,207 @@
+# Async route handlers: inventory (FTF-H012-P4-F1)
+
+The API serves every request from one uvicorn process with one event loop
+(`infra/internal/factory/api.sh`). An `async def` handler runs on that loop. Any synchronous
+database query, network read or secret fetch inside it stalls every other request in the
+process until it returns, for every tenant. A plain `def` handler runs in FastAPI's threadpool.
+
+`tests/security/async_handler_check.py` keeps this list honest; it runs in the FTF-H012-P4 task
+proof (`tests/tasks/test_ftf_h012_p4.py`, part F). It lists every `async def` handler with a
+class, and `classify` checks that class against the handler's own body. A new async handler is
+RED, and so is a listed handler whose body no longer matches its class, or one that no longer
+exists. The route count it walks is pinned at 150. A handler leaves this list when it is fixed.
+
+Classes:
+- `no_await_net`: awaits nothing; makes a synchronous network, secret-manager or object-store
+  call on the loop.
+- `no_await_db`: awaits nothing; makes synchronous database calls on the loop.
+- `awaits_then_blocks`: awaits (the request body), then makes a blocking call on the loop.
+- `truly_async`: every blocking step is awaited.
+
+The control plane slices the fixes in this order: NET first, then body-then-block, then plain
+database.
+
+Counts on main 707b6f471 after FTF-H012-P4-F1: 150 routes, 141 `async def` handlers:
+- 10 `no_await_net`
+- 60 `awaits_then_blocks` (18 of them reach the network or storage, see their rows)
+- 70 `no_await_db`
+- 1 `truly_async` (ingestion `create`)
+
+FTF-H012-P4-F1 made the four other ingestion handlers plain `def`.
+
+## Bounds used in the worst-case column
+
+Each value was traced in the code (read-only research, FTF-H012-P4-F1).
+
+- **Database:** no `statement_timeout`, `lock_timeout` or `idle_in_transaction_session_timeout`
+  is set on the app's sessions (`app/main.py:238`, `packages/security/boundary_database.py`).
+  The only wait that is bounded is SQLAlchemy's pool checkout, 30 s. So a database-only
+  handler has **no app-level bound**.
+- **OpenBao (S):** `packages/litellm_client/secret_manager_integration.py`:
+  - 3 attempts × (60 s header deadline + 60 s fetch body) = 360 s.
+  - Under a private boundary the body budget is the 300 s stream budget, so 1,080 s.
+  - A 429/5xx `Retry-After` is slept **uncapped** (`:406`), so strictly unbounded.
+- **LiteLLM gateway:** 60 s + 60 s = 120 s per call; a streamed call has a 600 s body budget.
+- **S3 / SeaweedFS:** 30 s per socket operation. Hard cap per request is 60 s + 21,600 s
+  (`STORAGE_BODY`).
+- **Argilla:** 30 s total per call, no retry. `list_records` reads up to 10,001 pages of 10.
+- **GitHub REST:** 120 s per GET.
+- **DNS:** `getaddrinfo` runs before any watchdog, so no app timeout covers it.
+
+## Beyond the handlers (seen while classifying; not fixed here)
+
+- The `require_role` dependency (`app/auth/rbac_middleware.py:217`) is `async def`. It awaits
+  the body on mutating methods, then runs the synchronous `role_lookup` database query on the
+  event loop. This happens for every guarded request, including the now-`def` ingestion
+  handlers. The check above covers handlers, not dependencies.
+- Two other async dependencies await nothing: `my_role_routes._dependency` and
+  `evaluation_case_routes._reject_oversized_body`.
+- `run` and `create` steps (up to 240 s each) now share anyio's default threadpool of 40 with
+  every other `def` handler. About 40 concurrent `/run` calls would starve the rest; a dedicated
+  limiter is worth slicing.
+
+## The list
+
+| file (apps/api/) | handler | class | what it blocks on | worst case it can block the loop |
+|---|---|---|---|---|
+| `app/component_bindings/component_binding_routes.py` | `validate` | `no_await_net` | one component health GET inside the DB transaction | 120 s (60 s headers + 60 s body) |
+| `app/datasets/direct_object_storage_upload_routes.py` | `read_parts` | `no_await_net` | S3 ListMultipartUploads + ListParts pages (no client page cap) | (1 + pages) x one S3 request (30 s per socket op when silent; 21,660 s hard cap each); no overall cap |
+| `app/litellm/connection_routes.py` | `models` | `no_await_net` | OpenBao secret + /v1/models + /model/info (discover_models) | ~600 s (1,320 s with a boundary); unbounded via Retry-After |
+| `app/litellm/connection_routes.py` | `registration_capability` | `no_await_net` | OpenBao secret + GET /user/info | S + 120 s = ~480 s (1,200 s); unbounded via Retry-After |
+| `app/litellm/connection_routes.py` | `validate` | `no_await_net` | OpenBao secret + GET /v1/models + GET /model/info (gateway) | S + 2 x 120 s = ~600 s (1,320 s with a boundary); unbounded via Retry-After |
+| `app/litellm/model_capability_routes.py` | `read_capabilities` | `no_await_net` | discover_models (OpenBao + 2 gateway calls) | ~600 s (1,320 s); unbounded via Retry-After |
+| `app/litellm/model_catalog_routes.py` | `catalog` | `no_await_net` | discover_models + two enrichment calls (3 OpenBao reads, 4 gateway calls) | 3S + 4 x 120 s = ~1,561 s (3,721 s with a boundary); unbounded via Retry-After |
+| `app/reviews/review_queue_routes.py` | `list_items` | `no_await_net` | scope_endpoint (DNS + OpenBao), then one Argilla get_record per item | S + items x 30 s; unbounded via DNS and Retry-After |
+| `app/reviews/review_queue_routes.py` | `reconcile` | `no_await_net` | DNS + OpenBao, then list_records (<= 10,001 Argilla pages) + get_record per candidate | <= (10,001 + candidates) x 30 s + S; unbounded via DNS and Retry-After |
+| `app/reviews/review_queue_routes.py` | `sync_reviewers` | `no_await_net` | DNS + OpenBao, then per reviewer Argilla calls and store_secret_ref | no overall cap; grows with the reviewer count |
+| `app/artifacts/artifact_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/artifacts/artifact_routes.py` | `update` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/budget/budget_policy_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/budget/budget_policy_routes.py` | `release` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/budget/budget_policy_routes.py` | `reserve` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/budget/budget_policy_routes.py` | `revise` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/component_bindings/component_binding_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/component_bindings/component_binding_routes.py` | `update` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/costs/cost_profile_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_mapping_routes.py` | `approve` | `awaits_then_blocks` | body, then a preview read of the stored object (S3, 30 s deadline) inside the DB transaction | 30 s + one in-flight S3 request (~90 s in practice; 21,690 s hard) |
+| `app/datasets/dataset_mapping_routes.py` | `preview` | `awaits_then_blocks` | body, then a preview read of the stored object (S3, 30 s deadline) inside the DB transaction | 30 s + one in-flight S3 request (~90 s in practice; 21,690 s hard) |
+| `app/datasets/dataset_mapping_routes.py` | `probe` | `awaits_then_blocks` | body, then a preview read of the stored object (S3, 30 s deadline) inside the DB transaction | 30 s + one in-flight S3 request (~90 s in practice; 21,690 s hard) |
+| `app/datasets/dataset_mapping_routes.py` | `propose` | `awaits_then_blocks` | body, then a preview read of the stored object (S3, 30 s deadline) inside the DB transaction | 30 s + one in-flight S3 request (~90 s in practice; 21,690 s hard) |
+| `app/datasets/dataset_mapping_routes.py` | `reject` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_mapping_routes.py` | `worksheets` | `awaits_then_blocks` | body, then a preview read of the stored object (S3, 30 s deadline) inside the DB transaction | 30 s + one in-flight S3 request (~90 s in practice; 21,690 s hard) |
+| `app/datasets/dataset_quality_routes.py` | `resolve` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_source_connection_routes.py` | `authorize` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_source_connection_routes.py` | `create` | `awaits_then_blocks` | body, then up to 2 store_secret_ref (4 OpenBao requests) inside the DB transaction | 4S = ~1,441 s (4,321 s with a boundary); unbounded via Retry-After |
+| `app/datasets/dataset_source_connection_routes.py` | `update` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_split_manifest_routes.py` | `approve` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_split_manifest_routes.py` | `reject` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/direct_object_storage_upload_routes.py` | `create` | `awaits_then_blocks` | body, then CreateMultipartUpload inside the DB transaction | one S3 request (21,660 s hard cap); DB unbounded |
+| `app/datasets/direct_object_storage_upload_routes.py` | `finalize` | `awaits_then_blocks` | body, then verify_and_complete: list, ListParts, Complete, HEAD, a full GET of up to 10 GiB | dominated by the full GET: 60 + 21,600 s; no overall cap |
+| `app/datasets/direct_object_storage_upload_routes.py` | `part_urls` | `awaits_then_blocks` | body, then find_upload_id (S3); 3 more S3 requests when expired | 1-4 S3 requests |
+| `app/evaluation/evaluation_case_routes.py` | `import_batch` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/evaluation/evaluation_case_routes.py` | `patch_one` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/evaluation/evaluation_suite_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/evaluation/evaluation_suite_routes.py` | `lock_endpoint` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/evaluation/evaluation_suite_routes.py` | `update` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/litellm/connection_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/litellm/connection_routes.py` | `update` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/litellm/model_catalog_mapping_routes.py` | `write_mapping` | `awaits_then_blocks` | body, then a fresh discover_models before the write | ~600 s (1,320 s); unbounded via Retry-After |
+| `app/litellm/model_catalog_routes.py` | `probe` | `awaits_then_blocks` | body, then OpenBao secret + one POST /v1/chat/completions (streaming: 600 s body budget) | ~480 s; streaming ~1,020 s (1,200 / 1,740 s with a boundary); unbounded via Retry-After |
+| `app/model_versions/model_import_routes.py` | `enqueue` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/model_versions/model_role_routes.py` | `assign` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/model_versions/model_role_routes.py` | `revoke` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/model_versions/model_version_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/projects/project_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/projects/project_routes.py` | `ui_state` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/projects/project_routes.py` | `update` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/reviews/review_export_routes.py` | `create_export` | `awaits_then_blocks` | body, then DNS + OpenBao, two Argilla reads (<= 10,001 pages each), an S3 dataset read (3,600 s) and a put_object | no overall cap; grows with the record count |
+| `app/reviews/review_queue_routes.py` | `create_queue` | `awaits_then_blocks` | body, then DNS + OpenBao + S3 dataset read (3,600 s deadline) + Argilla push (3 attempts; up to 10,001 list pages + create batches) | no overall cap; grows with the record count (each Argilla call <= 30 s) |
+| `app/reviews/review_queue_routes.py` | `respond` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/agent_manifest_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/agent_manifest_routes.py` | `lock_endpoint` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/agent_manifest_routes.py` | `submit_for_review_endpoint` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/agent_manifest_routes.py` | `update_content` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/discovered_agent_candidate_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/github_branch_ref_routes.py` | `list_branches_endpoint` | `awaits_then_blocks` | body, then 1 GitHub GET inside the DB transaction | 120 s |
+| `app/target_connectors/github_branch_ref_routes.py` | `resolve_ref_endpoint` | `awaits_then_blocks` | body, then 1 GitHub GET inside the DB transaction | 120 s |
+| `app/target_connectors/github_repository_listing_routes.py` | `list_repositories` | `awaits_then_blocks` | body, then 1 GitHub GET inside the DB transaction | 120 s |
+| `app/target_connectors/github_source_snapshot_routes.py` | `capture` | `awaits_then_blocks` | body, then up to 4 GitHub REST GETs inside the DB transaction | 4 x 120 s = 480 s |
+| `app/target_connectors/manifest_evidence_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/target_application_connection_routes.py` | `create` | `awaits_then_blocks` | body, then store_secret_ref (2 OpenBao requests) inside the DB transaction | 2S = ~720 s (2,160 s); unbounded via Retry-After |
+| `app/target_connectors/target_application_connection_routes.py` | `update` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/target_source_snapshot_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/tools/tool_definition_routes.py` | `create` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/tools/tool_definition_routes.py` | `edit` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/training/training_estimate_routes.py` | `estimate` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/training/training_experiment_routes.py` | `create_experiment` | `awaits_then_blocks` | body, then synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/artifacts/artifact_routes.py` | `accept` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/artifacts/artifact_routes.py` | `archive` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/artifacts/artifact_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/artifacts/artifact_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/artifacts/artifact_routes.py` | `ready` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/artifacts/artifact_routes.py` | `revoke` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/auth/my_role_routes.py` | `my_role` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/budget/budget_policy_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/budget/budget_policy_routes.py` | `history` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/component_bindings/component_binding_routes.py` | `component_status` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/component_bindings/component_binding_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/component_bindings/component_binding_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/costs/cost_profile_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/costs/cost_profile_routes.py` | `list_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/costs/cost_profile_routes.py` | `search` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/costs/cost_profile_routes.py` | `verify` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_mapping_routes.py` | `list_mappings` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_mapping_routes.py` | `read_mapping` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_quality_routes.py` | `read_issue` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_quality_routes.py` | `read_issues` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_quality_routes.py` | `read_report` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_quality_routes.py` | `read_resolutions` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_source_connection_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_source_connection_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_source_connection_routes.py` | `revoke` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_split_manifest_routes.py` | `list_manifests` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_split_manifest_routes.py` | `read_manifest` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/direct_object_storage_upload_routes.py` | `read_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/evaluation/evaluation_case_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/evaluation/evaluation_case_routes.py` | `list_page` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/evaluation/evaluation_run_routes.py` | `get_engine_evidence` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/evaluation/evaluation_suite_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/evaluation/evaluation_suite_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/litellm/connection_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/litellm/connection_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/litellm/connection_routes.py` | `revoke` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/litellm/model_catalog_mapping_routes.py` | `read_changes` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/litellm/model_catalog_mapping_routes.py` | `read_mapping` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/model_versions/model_import_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/model_versions/model_import_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/model_versions/model_role_routes.py` | `actions` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/model_versions/model_role_routes.py` | `list_assignments` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/model_versions/model_version_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/model_versions/model_version_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/projects/project_routes.py` | `archive` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/projects/project_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/projects/project_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/reviews/review_export_routes.py` | `get_export` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/reviews/review_export_routes.py` | `list_exports` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/reviews/review_queue_routes.py` | `get_queue` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/reviews/review_queue_routes.py` | `list_queues` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/agent_manifest_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/agent_manifest_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/discovered_agent_candidate_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/discovered_agent_candidate_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/discovered_agent_candidate_selection_routes.py` | `select` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/manifest_evidence_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/manifest_evidence_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/target_application_connection_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/target_application_connection_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/target_application_connection_routes.py` | `revoke` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/target_source_snapshot_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/target_connectors/target_source_snapshot_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/tools/critical_behavior_requirement_routes.py` | `list_requirements` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/tools/tool_definition_routes.py` | `get_one` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/tools/tool_definition_routes.py` | `list_all` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/training/training_experiment_routes.py` | `get_experiment` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/training/training_experiment_routes.py` | `list_experiments` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
+| `app/datasets/dataset_source_ingestion_routes.py` | `create` | `truly_async` | body only; the snapshot pin runs in the threadpool | n/a: nothing blocks the loop |

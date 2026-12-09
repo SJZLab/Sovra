@@ -45,6 +45,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from packages.litellm_client.secret_manager_integration import SecretManagerConfigurationError
 from sqlalchemy.orm import Session
@@ -198,6 +199,17 @@ def build_dataset_source_ingestion_router(
         body = await _body(request)
         if body["purpose"] in _HELD_OUT and not _may_see_held_out(ctx):
             raise HTTPException(status_code=403, detail="purpose_forbidden")
+        # Pinning reads the source and the database synchronously: off the event loop, so
+        # one slow source never stalls every other request (FTF-H012-P4-F1).
+        return await run_in_threadpool(_start, key, body, project_id, connection_id, ctx)
+
+    def _start(
+        key: str,
+        body: dict[str, Any],
+        project_id: uuid.UUID,
+        connection_id: uuid.UUID,
+        ctx: AuthorizedContext,
+    ) -> JSONResponse:
         runtime = _runtime(runtime_factory)
         try:
             view, created = start_ingestion(
@@ -224,8 +236,10 @@ def build_dataset_source_ingestion_router(
             raise _source_verdict(exc) from exc
         return JSONResponse(view, status_code=201 if created else 200)
 
+    # The handlers below are plain `def`: FastAPI runs them in its threadpool, so a step's
+    # source and database work (up to 240 s) never blocks the event loop (FTF-H012-P4-F1).
     @router.get(_COLLECTION_PATH)
-    async def list_all(
+    def list_all(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         connection_id: uuid.UUID,
@@ -252,7 +266,7 @@ def build_dataset_source_ingestion_router(
         return JSONResponse({"items": items})
 
     @router.get(_ITEM_PATH)
-    async def read_one(
+    def read_one(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         connection_id: uuid.UUID,
@@ -279,7 +293,7 @@ def build_dataset_source_ingestion_router(
         return JSONResponse(view)
 
     @router.post(_RUN_PATH)
-    async def run(
+    def run(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         connection_id: uuid.UUID,
@@ -306,7 +320,7 @@ def build_dataset_source_ingestion_router(
         return JSONResponse(view)
 
     @router.post(_CANCEL_PATH)
-    async def cancel(
+    def cancel(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         connection_id: uuid.UUID,
