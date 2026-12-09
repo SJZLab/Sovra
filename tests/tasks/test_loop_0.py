@@ -282,13 +282,13 @@ def on_loop_require_role(role_lookup: Callable[..., Role | None]) -> Callable[..
 
 
 def build_app(lookup: HeldLookup, *, on_loop: bool = False) -> FastAPI:
-    guard = (
-        on_loop_require_role(lookup)
-        if on_loop
-        else require_role(
+    guard: Callable[..., Any]
+    if on_loop:
+        guard = on_loop_require_role(lookup)
+    else:
+        guard = require_role(
             frozenset(Role), principal_resolver=principal_from_header, role_lookup=lookup
         )
-    )
     member = my_role_routes._member_of_path_organization(
         principal_resolver=principal_from_header, role_lookup=lookup
     )

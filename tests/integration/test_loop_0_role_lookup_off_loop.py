@@ -391,7 +391,7 @@ def _holds(
     holder.execute(text("LOCK TABLE memberships IN ACCESS EXCLUSIVE MODE"))
     pool = ThreadPoolExecutor(POOL_LIMIT)
     try:
-        held = [
+        held_requests = [
             pool.submit(request, "GET", projects.format(org_a), session=a_session, timeout=90)
             for _ in range(POOL_LIMIT)
         ]
@@ -437,7 +437,7 @@ def _holds(
     finally:
         lock.commit()
         holder.close()
-    answers = [f.result() for f in held]
+    answers = [f.result() for f in held_requests]
     pool.shutdown()
     statuses: dict[Any, int] = {}
     for status, _, _ in answers:
