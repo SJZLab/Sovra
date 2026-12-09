@@ -405,31 +405,157 @@ def test_a_needs_entry_names_once_a_job_the_pr_adds(entries, what):
     assert any(what in p for p in problems), problems
 
 
+def _with_new_job(job_text, base=None):
+    base = GOV_CI if base is None else base
+    head = base.replace("  ci-verdict:\n", job_text + "  ci-verdict:\n", 1)
+    return head.replace("      - db-integration\n", "      - db-integration\n      - extra\n", 1)
+
+
 @pytest.mark.parametrize(
-    "permissions,refused",
+    "lines",
     [
-        ("    permissions:\n      checks: write\n", True),
-        ("    permissions:\n      contents: read\n      statuses: write\n", True),
-        ("    permissions: write-all\n", True),
-        ("    permissions: {checks: write}\n", True),
-        ("    permissions:\n      contents: read\n      pull-requests: read\n", False),
-        ("", False),
+        # a write permission, in every spelling the 2026-12-09 review found, and a read one too:
+        # the workflow token is read-only and a new job does not get its own block at all
+        "    permissions:\n      checks: write\n",
+        '    permissions:\n      checks: "write"\n',
+        "    permissions:\n      checks: 'write'\n",
+        "    permissions:\n      checks: write # needed\n",
+        "    permissions: write-all\n",
+        "    permissions: {checks: write}\n",
+        "    permissions: {\n      checks: write }\n",
+        '    "permissions":\n      "checks": "write"\n',
+        "    permissions :\n      checks: write\n",
+        "    ? permissions\n    : write-all\n",
+        "    permissions:\n      contents: read\n",
+        # a job that takes the verdict's check name
+        "    name: ci-verdict\n",
+        '    "name": ci-verdict\n',
+        # a job whose failure reports success
+        "    continue-on-error: true\n",
+        "    concurrency:\n      group: ci-1\n      cancel-in-progress: true\n",
+        "    environment: production\n",
+        "    uses: ./.github/workflows/other.yml\n",
+        "    secrets: inherit\n",
+        "    <<: *anchor\n",
     ],
 )
-def test_a_new_job_may_not_ask_for_a_write_permission(permissions, refused):
-    # With `checks: write` a job could post a check run named like the verdict.
-    job = NEW_JOB.replace("    steps:\n", permissions + "    steps:\n")
-    head = GOV_CI.replace("  ci-verdict:\n", job + "  ci-verdict:\n", 1)
-    head = head.replace("      - db-integration\n", "      - db-integration\n      - extra\n", 1)
+def test_a_new_job_uses_only_the_reviewed_job_level_keys(lines):
+    job = NEW_JOB.replace("    steps:\n", lines + "    steps:\n")
+    problems = cp.ci_yml_violations(GOV_CI, _with_new_job(job))
+    assert any("new job 'extra' has a job-level line" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        # the whole body as one flow mapping: nothing after `{` is a plain key
+        "  extra:\n    {runs-on: ubuntu-latest, permissions: write-all, steps: [{run: x}]}\n",
+        # keys one level deeper than the reader looks
+        "  extra:\n      runs-on: ubuntu-latest\n      permissions: write-all\n"
+        "      steps:\n        - run: x\n",
+        "  extra:\n",
+    ],
+)
+def test_a_new_job_whose_keys_are_not_at_indent_four_is_refused(job):
+    problems = cp.ci_yml_violations(GOV_CI, _with_new_job(job))
+    assert any("new job 'extra'" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "      - run: x\n        continue-on-error: true\n",
+        "      - {run: x, continue-on-error: true}\n",
+    ],
+)
+def test_a_step_that_cannot_fail_is_refused_in_new_and_existing_jobs(step):
+    job = NEW_JOB.replace("      - run: x\n", step)
+    assert any("continue-on-error" in p for p in cp.ci_yml_violations(GOV_CI, _with_new_job(job)))
+    head = GOV_CI.replace("      - name: proof A\n", step + "      - name: proof A\n", 1)
+    assert any("continue-on-error" in p for p in cp.ci_yml_violations(GOV_CI, head))
+
+
+def test_every_new_job_is_checked_and_an_ordinary_one_passes():
+    ordinary = (
+        "  extra:\n    # what it proves\n    needs: classify\n    if: needs.classify.result == "
+        "'success'\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    services:\n"
+        "      postgres:\n        image: postgres\n    env:\n      MODE: write\n    strategy:\n"
+        "      matrix:\n        n: [1, 2]\n    steps:\n      - name: proof\n        run: x\n"
+    )
+    assert cp.ci_yml_violations(GOV_CI, _with_new_job(ordinary)) == []
+    second = NEW_JOB.replace("extra", "zeta").replace(
+        "    steps:", "    name: ci-verdict\n    steps:"
+    )
+    head = _with_new_job(ordinary + second).replace(
+        "      - extra\n", "      - extra\n      - zeta\n"
+    )
     problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any("new job 'zeta' has a job-level line" in p for p in problems), problems
+    assert not any("'extra'" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "tail,what",
+    [
+        # 2026-12-09 review: a job-level key after an inserted step was read as part of the step
+        ("    permissions:\n      checks: write\n", "not part of a step"),
+        ("    continue-on-error: true\n", "not part of a step"),
+        ("    name: ci-verdict\n", "not part of a step"),
+        ("    container: evil/image:latest\n", "not part of a step"),
+        ("    if: false\n", "not part of a step"),
+        ("      checks: write\n", "not part of a step"),
+        ("       - run: seven\n", "not part of a step"),
+    ],
+)
+def test_a_job_level_key_after_an_added_step_is_refused(tail, what):
+    old = "      - name: proof A\n        run: python3 tests/tasks/test_a.py\n"
+    head = GOV_CI.replace(old, old + "      - run: echo hi\n" + tail, 1)
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any("'gate' was modified" in p and what in p for p in problems), problems
+    # the step alone, with its own indented lines and an empty line, stays additive
+    step = "      - name: proof B\n        run: |\n          echo one\n\n          echo two\n"
+    assert cp.ci_yml_violations(GOV_CI, GOV_CI.replace(old, old + step, 1)) == []
+
+
+@pytest.mark.parametrize("copy", ["Classify", "CI-Verdict", "GATE"])
+def test_a_job_id_that_differs_only_by_case_is_a_duplicate(copy):
+    job = NEW_JOB.replace("extra", copy)
+    head = GOV_CI.replace("  ci-verdict:\n", job + "  ci-verdict:\n", 1)
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert any(f"job {copy.lower()!r} is defined 2 times" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "line,refused",
+    [
+        (" x: 1\n", True),  # indent 1
+        ("   x: 1\n", True),  # indent 3
+        ("  # a comment at job level\n", False),
+        ("# a comment at column 0\n", False),
+    ],
+)
+def test_only_headers_and_comments_sit_at_job_level(line, refused):
+    problems = cp._text_shape(GOV_CI.replace("  ci-verdict:\n", line + "  ci-verdict:\n", 1))
     assert bool(problems) is refused, problems
-    if refused:
-        assert any("new job 'extra' asks for a write permission" in p for p in problems)
 
 
 def test_the_real_workflow_has_the_shape_the_comparison_relies_on():
     real = (ROOT / ".github/workflows/ci.yml").read_text()
     assert cp._text_shape(real) == []
+    # the token every job gets is read-only, and the job-level keys in use are known: a new key
+    # in an existing job is a Control-plane change, a new key in NEW_JOB_KEYS a reviewed one
+    assert "\npermissions: read-all\nconcurrency:\n" in real
+    _, real_jobs = cp._job_blocks(real)
+    used = {
+        m.group(1)
+        for body in real_jobs.values()
+        for ln in body.split("\n")[1:]
+        if (m := cp.PLAIN_JOB_KEY.match(ln))
+    }
+    assert used - cp.NEW_JOB_KEYS == {"permissions", "continue-on-error"}, used
+    assert {"permissions", "name", "continue-on-error", "uses", "concurrency"}.isdisjoint(
+        cp.NEW_JOB_KEYS
+    )
     # and a real, legitimate relay change still passes: a new job in sorted position, its
     # `needs` entry, and a step added to the ordinary gate job
     _, jobs = cp._job_blocks(real)
@@ -437,6 +563,7 @@ def test_the_real_workflow_has_the_shape_the_comparison_relies_on():
     head = head.replace("      - gate\n", "      - gate\n      - extra\n", 1)
     assert cp.ci_yml_violations(real, head) == []
     for path in (
+        "tests/unit/test_ci_policy.py",
         "tests/security/rls_end_state.py",
         "tests/integration/test_rls_end_state.py",
         "tests/unit/test_rls_end_state_rules.py",
