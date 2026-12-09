@@ -266,7 +266,7 @@ def _role_of_calling_user(
     """The `user_role` of the user the calling key belongs to, or None when the gateway names
     none (then MALFORMED_RESPONSE, as before), or a finished typed result. The master key and
     a key the gateway does not know as a user key never become capable here."""
-    base = base_url.rstrip("/")
+    base = base_url.removesuffix("/")
     try:
         status, key_info = _get_json(
             f"{base}{_KEY_INFO_PATH}", policy, headers=headers, timeout=timeout

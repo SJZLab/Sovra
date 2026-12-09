@@ -47,8 +47,11 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 from packages.litellm_client.litellm_registration_capability_detection import (  # noqa: E402
+    REFUSED_BY_POLICY_DETAIL,
+    RegistrationCapabilityResult,
     RegistrationCapabilityState,
     _extract_observed_role,
+    _role_of_calling_user,
     default_capability_detection_policy,
     detect_registration_capability,
 )
@@ -594,6 +597,7 @@ def _real_gateway(
         b'{"user_id":"sovra-mgmt","user_info":{"user_id":"sovra-mgmt","user_role":"proxy_admin"}}',
     ),
     self_lookup: bytes = _REAL_SELF_LOOKUP_NO_USER,
+    self_status: int = 200,
     user_path: str = "/user/info?user_id=sovra-mgmt",
     seen: list[str] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
@@ -613,7 +617,7 @@ def _real_gateway(
             if self.headers.get("Authorization", "") != f"Bearer {_SECRET_VALUE}":
                 self._respond(401, b'{"error":"invalid token"}')
             elif self.path == "/user/info":
-                self._respond(200, self_lookup)
+                self._respond(self_status, self_lookup)
             elif self.path == "/key/info":
                 self._respond(*key_info)
             elif self.path == user_path:
@@ -624,11 +628,11 @@ def _real_gateway(
     return _Real
 
 
-def _detect_against(handler: type[BaseHTTPRequestHandler]) -> object:
+def _detect_against(handler: type[BaseHTTPRequestHandler], suffix: str = "") -> object:
     server = _start_https_server(handler, _TRUSTED_LEAF, _TRUSTED_KEY)
     port = server.server_address[1]
     return detect_registration_capability(
-        base_url=f"https://127.0.0.1:{port}",
+        base_url=f"https://127.0.0.1:{port}{suffix}",
         secret_ref=_secret_ref(),
         secret_config=_SECRET_CONFIG,
         policy=_policy_for(port),
@@ -647,6 +651,30 @@ def test_real_admin_key_is_read_through_its_user() -> None:
         getattr(result, "state", None) == RegistrationCapabilityState.MANAGEMENT_CAPABLE
         and getattr(result, "observed_role", None) == "proxy_admin"
         and seen == ["/user/info", "/key/info", "/user/info?user_id=sovra-mgmt"],
+    )
+    seen = []
+    slashed = _detect_against(_real_gateway(seen=seen), suffix="/")
+    check(
+        "FTF-1201-F1",
+        f"a base URL with a trailing slash reaches the same three paths ({seen})",
+        getattr(slashed, "state", None) == RegistrationCapabilityState.MANAGEMENT_CAPABLE
+        and seen == ["/user/info", "/key/info", "/user/info?user_id=sovra-mgmt"],
+    )
+    from datetime import UTC, datetime
+
+    refused = _role_of_calling_user(
+        "https://127.0.0.1:9",
+        _policy_for(10),
+        headers={"Authorization": "Bearer x"},
+        timeout=5.0,
+        checked_at=datetime.now(UTC),
+    )
+    check(
+        "FTF-1201-F1",
+        "a follow-up lookup the policy refuses is the typed refusal, never a role",
+        isinstance(refused, RegistrationCapabilityResult)
+        and refused.state == RegistrationCapabilityState.UNAVAILABLE
+        and refused.detail == REFUSED_BY_POLICY_DETAIL,
     )
 
 
@@ -721,6 +749,23 @@ def test_real_shapes_never_invent_capability() -> None:
                 )
             },
             malformed,
+        ),
+        (
+            "a self-lookup that fails is unavailable, even with the no-user shape",
+            {"self_status": 500},
+            RegistrationCapabilityState.UNAVAILABLE,
+        ),
+        (
+            "a user id is compared exactly, case included",
+            {
+                "key_info": (200, b'{"key":"h","info":{"user_id":"Sovra-Mgmt"}}'),
+                "user_path": "/user/info?user_id=Sovra-Mgmt",
+                "user_record": (
+                    200,
+                    b'{"user_info":{"user_id":"Sovra-Mgmt","user_role":"proxy_admin"}}',
+                ),
+            },
+            RegistrationCapabilityState.MANAGEMENT_CAPABLE,
         ),
         (
             "a numeric user id",
