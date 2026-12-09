@@ -288,6 +288,14 @@ def rehashed(document: dict[str, Any], edit: Callable[[dict[str, Any]], object])
     return changed
 
 
+def _drop(section: str, manifest: dict[str, Any]) -> object:
+    return manifest.pop(section)
+
+
+def _on_first_entry(edit: Callable[[dict[str, Any]], object], manifest: dict[str, Any]) -> object:
+    return edit(manifest["checkpoints"][0])
+
+
 def reader_suite() -> None:
     good = publication(build(checkpoints=[(4, FULL)]))
     check(
@@ -332,7 +340,7 @@ def reader_suite() -> None:
         cm.resume_eligibility(twice, 4) == (False, ("checkpoint_not_in_manifest",)),
     )
     for section in sorted(cm._SECTIONS - {"schema", "manifest_sha256"}):
-        partial = rehashed(good, lambda m, section=section: m.pop(section))
+        partial = rehashed(good, functools.partial(_drop, section))
         check(
             f"R7 a re-hashed manifest without its {section} section is partial",
             cm.resume_eligibility(partial, 4) == (False, ("manifest_partial",)),
@@ -414,7 +422,7 @@ def reader_suite() -> None:
     ):
         check(
             f"R10b a re-hashed full entry that {label} is inconsistent",
-            cm.resume_eligibility(rehashed(good, lambda m, edit=edit: edit(m["checkpoints"][0])), 4)
+            cm.resume_eligibility(rehashed(good, functools.partial(_on_first_entry, edit)), 4)
             == (False, ("manifest_inconsistent",)),
         )
     unordered = publication(
@@ -641,7 +649,8 @@ def resume_suite() -> None:
     for name in sv.REQUIRED_CHECKPOINT_FILES:
         if name not in sv.REQUIRED_ARTIFACT_FILES:
             shutil.move(checkpoint / name, kept / name)
-    adapter_only = [list(f) for f in sv._publish(checkpoint, 4).files]
+    adapter_files = sv._publish(checkpoint, 4).files
+    adapter_only = [list(f) for f in adapter_files]
     honest = copy.deepcopy(document)
     honest["checkpoints"][0]["files"] = adapter_only
     honest["manifest"] = dict(
@@ -653,7 +662,7 @@ def resume_suite() -> None:
             base_manifest_sha256=document["base_manifest_sha256"],
             datasets=compiled.datasets,
             config=compiled.config,
-            checkpoints=[(4, [tuple(f) for f in adapter_only])],
+            checkpoints=[(4, adapter_files)],
             artifact=[tuple(f) for f in document["artifact"]["files"]],
         ).document
     )
