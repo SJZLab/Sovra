@@ -7,6 +7,13 @@ providedStandIn:
   enabled: true
 clusterServiceNetwork: 10.96.0.0/12
 clusterPodNetwork: 10.244.0.0/16
+# FTF-H027-P3c-3a: the resolver the release's pods use. In CI's kind it is a non-forwarding
+# stand-in outside the release (the proof starts it at this fixed Service address); it answers
+# the cluster's own names only.
+clusterDns:
+  namespace: sovra-dns
+  podLabels: {app.kubernetes.io/name: sovra-dns}
+  nameservers: ["10.96.0.53"]
 provided:
   # The stand-ins are Services, so they resolve in the cluster's Service network.
   network: 10.96.0.0/12

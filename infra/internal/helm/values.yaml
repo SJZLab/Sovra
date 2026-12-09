@@ -231,6 +231,12 @@ clusterDomain: cluster.local
 clusterDns:
   namespace: kube-system
   podLabels: {k8s-app: kube-dns}
+  # FTF-H027-P3c-3a: the resolver every pod of the release uses, by IP address (each pod gets
+  # dnsPolicy None with exactly these servers). The organisation provides it: it must answer the
+  # cluster's own names and forward no public name, and `namespace` / `podLabels` above must name
+  # its pods (the only DNS egress allowed). Required: the chart does not render without it, and
+  # it never falls back to the cluster's default resolver.
+  nameservers: []
 # The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
 # `preview` endpoint (the API itself) is declared on it. Required.
 clusterServiceNetwork: ""

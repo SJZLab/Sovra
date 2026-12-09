@@ -10,8 +10,8 @@ internal-placement-integration) asks the resolver from inside every Factory serv
 names resolve, a public name does not, and the same probe without the option is answered.
 
 This proof is static: it reads the compose file, the live test and the runbook. Criterion ids
-FTF-H027P3C3A-COMPOSE, -LIVE, -DOCS. Every fault (FAULTS) is applied to a copy of the text in
-memory and must be reported; nothing on disk is changed.
+FTF-H027P3C3A-COMPOSE, -LIVE, -DOCS, -CHART. Every fault (FAULTS) is applied to a copy of the text
+in memory and must be reported; nothing on disk is changed.
 
 Run directly: uv run python3 tests/tasks/test_ftf_h027p3c3a.py
 """
@@ -27,6 +27,8 @@ from typing import Any
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+HELM = ROOT / "infra" / "internal" / "helm"
+PRODUCTION = ROOT / "tests" / "integration" / "test_internal_production.py"
 COMPOSE = ROOT / "infra" / "internal" / "compose.yaml"
 PLACEMENT = ROOT / "tests" / "integration" / "test_internal_placement.py"
 RUNBOOK = ROOT / "infra" / "internal" / "README.md"
@@ -138,6 +140,79 @@ def docs_problems(runbook: str) -> list[str]:
     ]
 
 
+def chart_problems(texts: dict[str, Any]) -> list[str]:
+    """The chart half: the resolver is provided and required, and every pod spec uses it."""
+    found: list[str] = []
+    helper = texts["helpers"]
+    for needle, what in (
+        ('{{- define "sovra.podDns" -}}', "the helper"),
+        ('fail "clusterDns.nameservers is required', "no render without a resolver address"),
+        ('fail (printf "clusterDns.nameservers must be IP addresses', "addresses only"),
+        ("dnsPolicy: None\ndnsConfig:\n  nameservers: {{ toJson $servers }}\n", "the pod's policy"),
+    ):
+        if helper.count(needle) != 1:
+            found.append(f"chart helper: {what}")
+    if "ClusterFirst" in helper or "Default" in helper.split('define "sovra.podDns"')[-1][:900]:
+        found.append("chart helper: falls back to a cluster resolver")
+    for name, text in texts["templates"].items():
+        lines = text.split("\n")
+        for index, line in enumerate(lines):
+            if "priorityClassName: {{ include" not in line or name == "classes.yaml":
+                continue
+            indent = len(line) - len(line.lstrip())
+            root = "$root" if '"root" $root' in line else "$"
+            want = f'{" " * indent}{{{{- include "sovra.podDns" {root} | nindent {indent} }}}}'
+            if index + 1 >= len(lines) or lines[index + 1] != want:
+                found.append(f"{name}:{index + 1}: the pod spec does not take the resolver")
+        if text.count("priorityClassName:") != text.count('include "sovra.podDns"') and (
+            name != "classes.yaml"
+        ):
+            found.append(f"{name}: a pod spec without the resolver")
+        for key in ("dnsPolicy", "dnsConfig"):
+            if key in text:
+                found.append(f"{name}: sets {key} itself")
+        # One alias exists: OpenSearch's own name on its own loopback (its certificate's name).
+        aliases = re.findall(r"hostAliases:\n\s+- (.*)\n", text)
+        if aliases != (
+            ["{ip: 127.0.0.1, hostnames: [opensearch]}"] if name == "opensearch.yaml" else []
+        ):
+            found.append(f"{name}: host aliases {aliases}")
+    values = yaml.safe_load(texts["values"])
+    if values["clusterDns"].get("nameservers") != []:
+        found.append("values: clusterDns.nameservers has a default")
+    for name in ("ci_values", "ci_values_provided"):
+        dns = yaml.safe_load(texts[name]).get("clusterDns") or {}
+        if dns != {
+            "namespace": "sovra-dns",
+            "podLabels": {"app.kubernetes.io/name": "sovra-dns"},
+            "nameservers": ["10.96.0.53"],
+        }:
+            found.append(f"{name}: the CI resolver is {dns}")
+    production = texts["production"]
+    for needle, what in (
+        ("        start_dns_stand_in()\n", "the stand-in is started before the install"),
+        ("        dns_live()\n", "the live DNS checks are called"),
+        ('"R15",\n            spec.get("dnsPolicy") == "None"', "the static pod rule"),
+        ('"clusterDns.nameservers is required",', "the render refusal"),
+        ('"clusterDns.nameservers must be IP addresses",', "the address refusal"),
+        (
+            'got == {**dict.fromkeys(own, "answered"), DNS_PUBLIC_NAME: "no_answer"},',
+            "own names answered and the public name not, in the release",
+        ),
+        ('f"{DNS_PUBLIC_NAME}=answered" in outside,', "the fault outside the release"),
+    ):
+        if production.count(needle) != 1:
+            found.append(f"missing in the chart proof: {what}")
+    corefile = _literal(production, "DNS_COREFILE") or ""
+    if "forward" in corefile or "kubernetes cluster.local" not in corefile:
+        found.append("the CI stand-in resolver forwards, or does not serve the cluster's names")
+    flat = " ".join(texts["helm_readme"].split())
+    for needle in ("`clusterDns.nameservers`", "forwards no public name", "`dnsPolicy: None`"):
+        if needle not in flat:
+            found.append(f"the chart README does not say: {needle}")
+    return found
+
+
 FAILURES: list[str] = []
 
 
@@ -217,15 +292,67 @@ FAULTS: list[tuple[str, str, str, str]] = [
         '            "create",\n            "--dns",\n            "127.0.0.1",\n'
         '            "--network",\n',
     ),
+    (
+        "templates/factory.yaml",
+        "the API pod spec without the resolver",
+        r"(  name: factory-api\n(?:.*\n)*?      priorityClassName: [^\n]*\n)"
+        r'      \{\{- include "sovra\.podDns" \$ \| nindent 6 \}\}\n',
+        r"\1",
+    ),
+    (
+        "templates/workers.yaml",
+        "a worker template with its own DNS policy",
+        r"(    restartPolicy: Never\n)",
+        r"\1    dnsPolicy: ClusterFirst\n",
+    ),
+    (
+        "helpers",
+        "the chart rendering without a resolver address",
+        r'\{\{- if not \$servers \}\}\{\{ fail "clusterDns\.nameservers is required[^\n]*\n',
+        "",
+    ),
+    (
+        "helpers",
+        "a pod on the cluster's default policy",
+        r"dnsPolicy: None\n",
+        "dnsPolicy: ClusterFirst\n",
+    ),
+    (
+        "values",
+        "a default resolver address",
+        r"  nameservers: \[\]\n",
+        '  nameservers: ["10.96.0.10"]\n',
+    ),
+    (
+        "ci_values",
+        "CI installing against the cluster's forwarding resolver",
+        r'nameservers: \["10\.96\.0\.53"\]',
+        'nameservers: ["10.96.0.10"]',
+    ),
+    (
+        "production",
+        "the CI stand-in forwarding upstream",
+        r"    cache 30\n",
+        "    forward . /etc/resolv.conf\n    cache 30\n",
+    ),
+    ("production", "the chart's live DNS checks never called", r"        dns_live\(\)\n", ""),
+    (
+        "production",
+        "a public answer tolerated in the release",
+        r'DNS_PUBLIC_NAME: "no_answer"\},\n        out\[-600:\]',
+        "DNS_PUBLIC_NAME: got.get(DNS_PUBLIC_NAME)},\n        out[-600:]",
+    ),
+    ("helm_readme", "the README silent on the requirement", r"forwards no public name", "x"),
     ("runbook", "the runbook silent on the resolver option", r'`dns: \["127\.0\.0\.1"\]`', "x"),
 ]
 
 
-def problems(texts: dict[str, str]) -> list[str]:
+def problems(texts: dict[str, Any]) -> list[str]:
     return [
         *compose_problems(texts["compose"]),
         *live_problems(texts["placement"], texts["compose"]),
         *docs_problems(texts["runbook"]),
+        *chart_problems(texts),
     ]
 
 
@@ -234,6 +361,19 @@ def main() -> int:
         "compose": COMPOSE.read_text(encoding="utf-8"),
         "placement": PLACEMENT.read_text(encoding="utf-8"),
         "runbook": RUNBOOK.read_text(encoding="utf-8"),
+        "helpers": (HELM / "templates" / "_helpers.tpl").read_text(encoding="utf-8"),
+        "values": (HELM / "values.yaml").read_text(encoding="utf-8"),
+        "helm_readme": (HELM / "README.md").read_text(encoding="utf-8"),
+        "production": PRODUCTION.read_text(encoding="utf-8"),
+        "ci_values": PRODUCTION.with_name("internal_production_values.yaml").read_text(
+            encoding="utf-8"
+        ),
+        "ci_values_provided": PRODUCTION.with_name(
+            "internal_production_values_provided.yaml"
+        ).read_text(encoding="utf-8"),
+    }
+    templates = {
+        p.name: p.read_text(encoding="utf-8") for p in sorted((HELM / "templates").glob("*.yaml"))
     }
     found = compose_problems(texts["compose"])
     check(
@@ -249,9 +389,22 @@ def main() -> int:
     )
     found = docs_problems(texts["runbook"])
     check("FTF-H027P3C3A-DOCS", f"the runbook states the rule ({found})", not found)
+    all_texts: dict[str, Any] = {**texts, "templates": templates}
+    found = chart_problems(all_texts)
+    check(
+        "FTF-H027P3C3A-CHART",
+        f"the chart requires the provided resolver and every pod spec uses it ({found})",
+        not found and len(templates) >= 12,
+    )
     for which, description, pattern, replacement in FAULTS:
-        mutated, count = re.subn(pattern, replacement, texts[which])
-        reported = problems({**texts, which: mutated}) if count == 1 else []
+        if which.startswith("templates/"):
+            name = which.split("/", 1)[1]
+            mutated, count = re.subn(pattern, replacement, templates[name])
+            changed: dict[str, Any] = {**all_texts, "templates": {**templates, name: mutated}}
+        else:
+            mutated, count = re.subn(pattern, replacement, texts[which])
+            changed = {**all_texts, which: mutated}
+        reported = problems(changed) if count == 1 else []
         check(
             "FTF-H027P3C3A-FAULT",
             f"fault -> RED: {description} ({count} match; {reported[:1]})",
