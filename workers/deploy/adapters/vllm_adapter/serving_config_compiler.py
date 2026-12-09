@@ -236,6 +236,8 @@ class CompiledServingInputs:
     serving_config_sha256: str
     # Section 36 bounds the engine cannot enforce itself, held by the controller's bounded front
     front_limits: Mapping[str, int]
+    # FTF-1006-P2: the engine tool-call parser compiled in, or None (tool calls not served)
+    tool_call_parser: str | None = None
 
 
 @dataclass(frozen=True)
@@ -536,6 +538,10 @@ def _check_adapters(
 
 # -- argv ----------------------------------------------------------------------------------------
 
+# FTF-1006-P2: the engine tool-call parsers a deployment can be started with (names of the pinned
+# release, which re-checks them with its own serve parser in `validate_with_pinned_vllm`).
+TOOL_CALL_PARSERS: Final = ("hermes", "llama3_json", "mistral")
+
 # Options the compiler emits, with the value check the guard re-applies. Flags take no value.
 _FLAGS: Final = frozenset(
     {
@@ -546,6 +552,7 @@ _FLAGS: Final = frozenset(
         "--disable-tokenizer-info-endpoint",
         "--enable-lora",
         "--enforce-eager",
+        "--enable-auto-tool-choice",
     }
 )
 _REQUIRED_FLAGS: Final = frozenset(
@@ -579,6 +586,7 @@ _ARG_CHECKS: Final = MappingProxyType(
         "--lora-modules": lambda v: (
             v.count("=") == 1 and _NAME.fullmatch(v.split("=")[0]) is not None
         ),
+        "--tool-call-parser": lambda v: v in TOOL_CALL_PARSERS,
     }
 )
 _REQUIRED_OPTIONS: Final = frozenset(
@@ -673,6 +681,9 @@ def check_vllm_arguments(argv: Sequence[str], declaration: ServingDeclaration) -
         raise _fail("adapter_not_approved", "adapter_arguments_inconsistent")
     if lora and not seen["--max-loras"] == seen["--max-cpu-loras"] == [str(len(lora))]:
         raise _fail("adapter_not_approved", "adapter_count_mismatch")
+    if ("--enable-auto-tool-choice" in seen) != ("--tool-call-parser" in seen):
+        # auto tool choice without a parser (or a parser nothing uses): never half configured
+        raise _fail("serving_value_invalid", "tool_call_arguments_inconsistent")
 
 
 # -- compile -------------------------------------------------------------------------------------
@@ -692,13 +703,16 @@ def compile_serving_inputs(
     declaration: ServingDeclaration,
     artifact: VerifiedArtifactRef,
     adapters: Sequence[ApprovedAdapterRef] = (),
+    tool_call_parser: str | None = None,
 ) -> CompiledServingInputs:
     """Compiles one approved serving configuration into vLLM process inputs (see module doc)."""
     config = _checked_config(request, declaration, artifact)
     model_path = _verified_directory(artifact, declaration)
     _check_model_directory(model_path)
     resolved_adapters = _check_adapters(config, artifact, adapters, declaration)
-    return _assemble(config, declaration, artifact, model_path, resolved_adapters)
+    return _assemble(
+        config, declaration, artifact, model_path, resolved_adapters, tool_call_parser
+    )
 
 
 def plan_serving_inputs(
@@ -707,6 +721,7 @@ def plan_serving_inputs(
     declaration: ServingDeclaration,
     artifact: VerifiedArtifactRef,
     adapters: Sequence[ApprovedAdapterRef] = (),
+    tool_call_parser: str | None = None,
 ) -> CompiledServingInputs:
     """FTF-1003-P4: for a controller that cannot read the artifact (it sits on a cluster volume):
     every check that needs no file, and the exact identity -- `serving_config_sha256` -- that the
@@ -743,7 +758,7 @@ def plan_serving_inputs(
         if not _DIGEST.fullmatch(ref.registry_weights_digest):
             raise _fail("artifact_digest_mismatch", "registry_digest_malformed")
         resolved.append((ref.name, _planned_directory(ref), ref.registry_weights_digest))
-    return _assemble(config, declaration, artifact, model_path, resolved)
+    return _assemble(config, declaration, artifact, model_path, resolved, tool_call_parser)
 
 
 def _planned_directory(ref: VerifiedArtifactRef | ApprovedAdapterRef) -> Path:
@@ -781,7 +796,10 @@ def _assemble(
     artifact: VerifiedArtifactRef,
     model_path: Path,
     resolved_adapters: Sequence[tuple[str, Path, str]],
+    tool_call_parser: str | None = None,
 ) -> CompiledServingInputs:
+    if tool_call_parser is not None and tool_call_parser not in TOOL_CALL_PARSERS:
+        raise _fail("serving_value_invalid", "tool_call_parser_not_pinned")
     argv = [
         "--model", str(model_path),
         "--served-model-name", config["served_model_name"],
@@ -854,6 +872,11 @@ def _assemble(
         namespace["max_lora_rank"] = config["max_lora_rank"]
         namespace["max_loras"] = len(resolved_adapters)
         namespace["lora_modules"] = [[n, str(d)] for n, d, _ in resolved_adapters]
+    if tool_call_parser is not None:
+        # FTF-1006-P2 (Section 36: the parser is part of the immutable serving configuration)
+        argv += ["--enable-auto-tool-choice", "--tool-call-parser", tool_call_parser]
+        namespace["enable_auto_tool_choice"] = True
+        namespace["tool_call_parser"] = tool_call_parser
     engine = {
         key: namespace[key]
         for key in (
@@ -904,6 +927,7 @@ def _assemble(
         expected_engine=MappingProxyType(engine),
         serving_config_sha256=_sha256(_canonical(identity)),
         front_limits=MappingProxyType(front_limits),
+        tool_call_parser=tool_call_parser,
     )
 
 
