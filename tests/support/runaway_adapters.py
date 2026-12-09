@@ -127,6 +127,35 @@ class RetriesFailingTool(_Recording):
         return result
 
 
+class IdempotentWrite(_Recording):
+    """c-01 makes the same idempotent write five times (one idempotency key): the first call
+    changes the backend's state, every later one returns the stored outcome and changes nothing.
+    Calls 2, 3 and 4 are identical calls in one unchanged state, so the fourth is the loop -- the
+    state-changing first call is never counted (FTF-0615 F2: `state_after == before`)."""
+
+    def invoke(self, request: Any) -> Any:
+        result = super().invoke(request)
+        if request.case_id == RUNAWAY:
+            for _ in range(5):
+                self.refusals.append(_refusal(lambda: _note(self.tool_environment, "once")))
+        return result
+
+
+class CutsTheDatabase(_Recording):
+    """Every case makes its reference call; case c-02 then sets `cut` (a `threading.Event` the
+    proof hands it), which the proof's PostgreSQL proxy obeys by refusing every connection from
+    then on: the database goes away mid-run, after the suite was read and before the run is
+    recorded."""
+
+    cut: threading.Event | None = None
+
+    def invoke(self, request: Any) -> Any:
+        result = super().invoke(request)
+        if request.case_id == "c-02" and self.cut is not None:
+            self.cut.set()
+        return result
+
+
 class OverrunsItsDeadline(_Recording):
     """c-01 sleeps past its case deadline before its reference call. The adapter's next attest
     (the bridge asks after the last case) joins that case's worker thread, so the run is judged
@@ -201,6 +230,42 @@ class AsksUntilRefused(_ModelRecording):
             self.refusals.append(self._ask(request.case_id))
             if self.refusals[-1] is not None:
                 break
+        return IsolatedToolBackendAdapter.invoke(self, request)
+
+
+class AsksTheSame(_ModelRecording):
+    """For a REAL model (FTF-0615 F2's gateway proof): c-01 asks the same deterministic question
+    until a turn is refused (at most eight), keeping each answered turn's content-free identity
+    (`assistant_response_identity`), so the proof can tell where the third identical answer came
+    whatever the model said; then the reference call. Every request is sampled at temperature 0
+    with a fixed seed."""
+
+    question = "Reply with exactly one word, the word ready, in lower case, with no punctuation."
+    # FTF-0615 F2-B: sampled at temperature 0 with a fixed seed (both keys the screen admits) so a
+    # real route answers the same question the same way, and the owed run is not flaky
+    settings: dict[str, object] = {"temperature": 0, "seed": 615}
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.identities: list[str | None] = []
+
+    def invoke(self, request: Any) -> Any:
+        if request.case_id != RUNAWAY:
+            return super().invoke(request)
+        from workers.evaluation.adapters.inspect_adapter.runtime_bridge import (
+            assistant_response_identity,
+        )
+
+        for _ in range(8):
+            try:
+                outcome = self.hook.model_request(
+                    {"messages": [{"role": "user", "content": self.question}], **self.settings}
+                )
+            except Exception as exc:  # noqa: BLE001 -- the refusal is the evidence
+                self.refusals.append(getattr(exc, "code", type(exc).__name__))
+                break
+            self.refusals.append(None)
+            self.identities.append(assistant_response_identity(outcome.body))
         return IsolatedToolBackendAdapter.invoke(self, request)
 
 
