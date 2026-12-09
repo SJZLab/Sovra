@@ -18,33 +18,49 @@ into real SeaweedFS and PostgreSQL).
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import copy
+import dataclasses
 import functools
 import hashlib
 import importlib.util
 import json
 import os
 import sys
+import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import text
+
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
-    "ftf_0715_p1_task", ROOT / "tests" / "tasks" / "test_ftf_0715_p1.py"
+    "ftf_0715_p2_task", ROOT / "tests" / "tasks" / "test_ftf_0715_p2.py"
 )
 assert _spec is not None and _spec.loader is not None
-p1: Any = importlib.util.module_from_spec(_spec)
-sys.modules["ftf_0715_p1_task"] = p1
-_spec.loader.exec_module(p1)  # helpers only; its suites do not run
+p2: Any = importlib.util.module_from_spec(_spec)
+sys.modules["ftf_0715_p2_task"] = p2
+_spec.loader.exec_module(p2)  # helpers only; its suites do not run
+p1: Any = p2.p1
 
 sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 import ftf_r003_live as live  # noqa: E402
 
 # Imported by name so the mutation gate runs this file against mutants of the modules it proves.
+from workers.training import __main__ as cli  # noqa: E402
+from workers.training import adapter_package_registration as apr  # noqa: E402
 from workers.training import final_adapter_packaging as fp  # noqa: E402
+from workers.training import job_packaging as jp  # noqa: E402
+from workers.training import training_job as tj  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
+from workers.training.training_job_preparation import prepare_training_job  # noqa: E402
+
+from app.artifacts.artifact_schema import TrainableArtifact  # noqa: E402
+from app.model_versions.model_version_schema import ModelVersion  # noqa: E402
 
 CID = "FTF-0715-P3"
 FAILURES: list[str] = []
@@ -403,10 +419,445 @@ def record_suite() -> None:
     )
 
 
+# -- W: the run path, with the real packager on the P2 stand-ins ----------------------------------
+
+
+ORG, PROJECT = uuid.UUID(live.ORG), uuid.UUID(live.PROJECT)
+
+
+def _scene(world: Any, *, revision: str = p2.REVISION) -> uuid.UUID:
+    """The organization's ready, licensed base artifact row and its one version (the parent)."""
+    base_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    with world.factory() as session:
+        session.execute(text("INSERT INTO projects (id) VALUES (:i)"), {"i": PROJECT.hex})
+        session.add(
+            TrainableArtifact(
+                id=base_id,
+                organization_id=ORG,
+                display_name=f"base-{base_id}",
+                source_type="huggingface",
+                source_uri="acme-org/real-base-model",
+                model_family="llama",
+                base_model_revision=revision,
+                weights_digest=p2.BASE_DIGEST,
+                license_id="apache-2.0",
+                license_accepted_by=ACCEPTED_BY,
+                license_accepted_at=now,
+                trust_remote_code_allowed=False,
+                required_python_packages_json=[],
+                minimum_gpu_profile_json={},
+                status="ready",
+            )
+        )
+        session.add(
+            ModelVersion(
+                id=uuid.uuid4(),
+                organization_id=ORG,
+                project_id=PROJECT,
+                version_number=1,
+                import_kind="full_weight",
+                origin="imported_weights",
+                trainable_artifact_id=base_id,
+                weights_digest=p2.BASE_DIGEST,
+                base_model_revision=revision,
+                adapter_only=False,
+                lineage_completeness="partial",
+                created_by="seed",
+            )
+        )
+        session.commit()
+    return base_id
+
+
+@dataclasses.dataclass
+class Job:
+    directory: Path
+    digest: str
+    interpreter: str
+    record: Path
+
+
+def _job(base_id: uuid.UUID, *, facts: bool = True, tokenizer: bool = True) -> Job:
+    """A compiled fixture job whose manifest records base facts for `base_id` (unless `facts` is
+    false: a compile that recorded none), and the stand-in trainer that publishes it."""
+    case = p1.t2.fix.build()
+    prepared = prepare_training_job(
+        case.config,
+        case.artifact,
+        connection=p1.t2.fix.fx.CONNECTION,
+        workspace_root=case.root,
+        mount_datasets=p1.t2.fix.mount,
+        training_conversations=lambda _m: case.train,
+        fetch=case.store.fetch,
+    )
+    job = prepared.job_directory
+    recorded = None
+    if facts:
+        recorded = fp.base_facts(
+            fp.BaseRefs(
+                trainable_artifact_id=str(base_id),
+                base_model_revision=p2.REVISION,
+                weights_digest=p2.BASE_DIGEST,
+                base_manifest_sha256=sv.base_manifest_sha256(job / "base"),
+                tokenizer_revision=p2.REVISION,
+                chat_template_sha256=hashlib.sha256(p1.TEMPLATE).hexdigest(),
+                license_id="apache-2.0",
+                tokenizer_files=tuple(
+                    (name, hashlib.sha256((job / "base" / name).read_bytes()).hexdigest())
+                    for name in fp.TOKENIZER_FILES
+                ),
+            ),
+            license_accepted_by=ACCEPTED_BY,
+            license_accepted_at=ACCEPTED_AT,
+        )
+    compiled = cc.compile_axolotl_inputs(
+        case.config,
+        job_directory=job,
+        base_directory=prepared.base.directory,
+        renderer=prepared.chat_renderer,
+        splits=case.splits(),
+        base_facts=recorded,
+    )
+    source = p1.t2.synthetic_output(p1.scratch("syn") / "output")
+    if tokenizer:
+        for name, content in p1.TRAINER_FILES.items():
+            (source / name).write_bytes(content)
+        saved = p1.trainer_tokenizer(json.loads((job / "base" / "tokenizer.json").read_text()))
+        (source / "tokenizer.json").write_text(json.dumps(saved, indent=1))
+    record = p1.scratch("rec")
+    return Job(
+        job, cc.inputs_sha256(compiled), p1.t3.trainer(source, job / "output", record), record
+    )
+
+
+def _launches(job: Job) -> int:
+    launches = job.record / "launches"
+    return len(launches.read_text().splitlines()) if launches.is_file() else 0
+
+
+class World:
+    """The P2 registry stand-in (SQLite; the tenant session stood in) and the in-memory S3."""
+
+    def __init__(self) -> None:
+        self.db = p2.World()
+        self.s3 = p2.FakeS3()
+
+    def packager(self, request_id: str = "req-0715-p3") -> jp.StoragePackager:
+        return jp.StoragePackager(p2.storage(), self.db.factory, request_id, client=self.s3)
+
+    def rows(self) -> tuple[int, int]:
+        return self.db.count(TrainableArtifact, ORG), self.db.count(ModelVersion, ORG)
+
+    def audits(self, action: str) -> list[Any]:
+        return self.db.audits(ORG, action)
+
+    def puts(self) -> int:
+        """How many objects the store holds (an attempted write that failed stored nothing)."""
+        return len(self.s3.objects)
+
+
+@contextlib.contextmanager
+def _registry(world: World) -> Any:
+    saved = (apr.tenant_scoped_session_for, apr._next_version_number)
+    apr_any: Any = apr
+    apr_any.tenant_scoped_session_for = world.db.tenant_session
+    apr_any._next_version_number = world.db.next_version
+    try:
+        yield
+    finally:
+        apr_any.tenant_scoped_session_for, apr_any._next_version_number = saved
+
+
+def _run(job: Job, packager: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+    kwargs.setdefault("store", live.Store())
+    return live.run_command(
+        job.directory, job.digest, interpreter=job.interpreter, packager=packager, **kwargs
+    )
+
+
+def run_path_suite() -> None:
+    """W: `training-job run` packages, stores and registers the candidate version."""
+    world = World()
+    with _registry(world):
+        _run_path_cases(world)
+
+
+def _run_path_cases(world: World) -> None:
+    base_id = _scene(world.db)
+    job = _job(base_id)
+    store = live.Store()
+    code, result = _run(job, world.packager(), store=store)
+    version = result.get("version") or {}
+    check(
+        f"W1 run: COMPLETED, exit 0, with the registered candidate version ({code} {result})",
+        code == cli.EXIT_SUPPORTED
+        and result.get("status") == "COMPLETED"
+        and version.get("created") is True
+        and version.get("version_number") == 2
+        and version.get("manifest_uri", "").startswith(f"s3://{p2.BUCKET}/"),
+    )
+    with world.db.factory() as session:
+        row = session.get(
+            ModelVersion, uuid.UUID(version.get("model_version_id", str(uuid.uuid4())))
+        )
+        artifact = session.get(
+            TrainableArtifact, uuid.UUID(version.get("trainable_artifact_id", str(uuid.uuid4())))
+        )
+    check(
+        "W2 the version row is the factory-trained adapter, created by the training worker",
+        row is not None
+        and row.origin == "factory_trained"
+        and row.adapter_only is True
+        and row.created_by == jp.WORKER_ACTOR_ID
+        and row.weights_digest == version.get("weights_digest"),
+    )
+    check(
+        "W3 its artifact row names the stored manifest, the license inherited from the base",
+        artifact is not None
+        and artifact.source_uri == version.get("manifest_uri")
+        and artifact.license_id == "apache-2.0",
+    )
+    events = world.audits(apr.AUDIT_REGISTERED)
+    check(
+        f"W4 one register audit event, by the worker, never the submitter ({len(events)})",
+        len(events) == 1
+        and (events[0].actor_type, events[0].actor_id) == ("worker", jp.WORKER_ACTOR_ID)
+        and events[0].request_id == "req-0715-p3",
+    )
+    states = [b.last_state for b in store.beats]
+    check(
+        f"W5 one `finishing` beat after the run, before the package ({states})",
+        states[0] == "starting" and states[-1] == "finishing" and states.count("finishing") == 1,
+    )
+    stored = json.loads(
+        apr.read_package_manifest(
+            p2.storage(), version.get("manifest_uri", ""), organization_id=ORG, client=world.s3
+        )
+    )
+    facts = cc.load_compiled_inputs(job.directory, job.digest).base_facts
+    check(
+        "W6 the stored manifest's base is the base facts prepare recorded",
+        facts is not None
+        and stored["base"]["trainable_artifact_id"] == facts["trainable_artifact_id"]
+        and stored["base"]["base_model_revision"] == facts["base_model_revision"]
+        and stored["tokenizer"]["revision"] == facts["tokenizer_revision"]
+        and stored["chat_template"]["sha256"] == facts["chat_template_sha256"]
+        and stored["license"]["license_id"] == facts["license_id"]
+        and [row[::2] for row in stored["tokenizer"]["files"]] == facts["tokenizer_files"],
+    )
+    rows, puts = world.rows(), world.puts()
+    attempted = sum(1 for call in world.s3.calls if call[0] == "PUT")
+    code, again = _run(job, world.packager())
+    check(
+        f"W7 run again: ALREADY_PUBLISHED with the same version, nothing new ({code} {again})",
+        code == cli.EXIT_SUPPORTED
+        and again.get("status") == "ALREADY_PUBLISHED"
+        and (again.get("version") or {}).get("model_version_id") == version.get("model_version_id")
+        and (again.get("version") or {}).get("created") is False
+        and world.rows() == rows
+        and world.puts() == puts
+        and sum(1 for call in world.s3.calls if call[0] == "PUT") == attempted
+        and len(world.audits(apr.AUDIT_REGISTERED)) == 1
+        and _launches(job) == 1,
+    )
+    _refusal_cases(world, base_id)
+
+
+def _refused(
+    world: World,
+    label: str,
+    job: Job,
+    reason: str,
+    *,
+    launched: int,
+    failure_reason: str | None = None,
+    **kwargs: Any,
+) -> None:
+    rows, puts = world.rows(), world.puts()
+    failed = len(world.audits(apr.AUDIT_FAILED))
+    code, result = _run(job, kwargs.pop("packager", None) or world.packager(), **kwargs)
+    check(
+        f"{label}: FAILED artifact_validation_failed/{reason}, exit 3 ({code} {result})",
+        code == cli.EXIT_BLOCKED
+        and (result.get("status"), result.get("code"), result.get("reason"))
+        == ("FAILED", "artifact_validation_failed", reason)
+        and "version" not in result,
+    )
+    check(f"{label}: no row and nothing stored", world.rows() == rows and world.puts() == puts)
+    events = world.audits(apr.AUDIT_FAILED)
+    check(
+        f"{label}: one adapter_package.failed audit event by the worker with the code",
+        len(events) == failed + 1
+        and events[-1].actor_id == jp.WORKER_ACTOR_ID
+        and events[-1].details_json.get("failure_code") == reason
+        and (
+            failure_reason is None
+            or events[-1].details_json.get("failure_reason") == failure_reason
+        ),
+    )
+    check(f"{label}: launched {launched} trainer(s) ({_launches(job)})", _launches(job) == launched)
+
+
+def _refusal_cases(world: World, base_id: uuid.UUID) -> None:
+    _refused(
+        world,
+        "W8 a job compiled without base facts",
+        _job(base_id, facts=False),
+        "base_unresolved",
+        launched=0,
+        failure_reason="base_facts_missing",
+    )
+    _refused(
+        world,
+        "W9 a published adapter with no tokenizer files",
+        _job(base_id, tokenizer=False),
+        "artifact_file_missing",
+        launched=1,
+    )
+    other = World()
+    with _registry(other):
+        other_base = _scene(other.db, revision="v2-04ef3da6")
+        _refused(
+            other,
+            "W10 a base whose stored revision is not the one recorded",
+            _job(other_base),
+            "base_unresolved",
+            launched=1,
+        )
+    failing = World()
+    failing.s3 = p2.FakeS3()
+    failing.s3.fail = "put"
+    with _registry(failing):
+        failing_base = _scene(failing.db)
+        _refused(
+            failing,
+            "W11 a store that refuses the upload",
+            _job(failing_base),
+            "package_storage_unavailable",
+            launched=1,
+        )
+    job = _job(base_id)
+    rows = world.rows()
+    lost = live.Store(fail_after=1)
+    code, result = _run(job, world.packager(), store=lost)
+    check(
+        f"W12 the lease lost before the package: FAILED lease_lost, nothing registered ({result})",
+        code == cli.EXIT_BLOCKED
+        and (result.get("status"), result.get("code")) == ("FAILED", "lease_lost")
+        and world.rows() == rows,
+    )
+    job = _job(base_id)
+    for reason in ("package_key_missing", "database_not_configured"):
+        store = live.Store()
+        code, result = _run(job, tj.PackagerUnconfigured(reason), store=store)
+        check(
+            f"W13 no package storage ({reason}): BLOCKED before anything, no beat ({result})",
+            code == cli.EXIT_BLOCKED
+            and (result.get("status"), result.get("code"), result.get("reason"))
+            == ("BLOCKED", "adapter_package_storage_unconfigured", reason)
+            and store.beats == []
+            and _launches(job) == 0,
+        )
+
+
+# -- E: the worker's package configuration ------------------------------------------------------
+
+ENV = {
+    "SOVRA_DATABASE_URL": "postgresql+psycopg://sovra_app@localhost:5432/factory",
+    "SOVRA_STORAGE_S3_SCHEME": "http",
+    "SOVRA_STORAGE_S3_HOST": "localhost",
+    "SOVRA_STORAGE_S3_PORT": "8333",
+    "SOVRA_STORAGE_S3_REGION": "us-east-1",
+    "SOVRA_STORAGE_S3_ACCESS_KEY": "access",
+    "SOVRA_STORAGE_S3_SECRET_KEY": "secret-value",
+    "SOVRA_TRAINING_OBJECT_STORE_BUCKET": "sovra-training",
+    "SOVRA_ADAPTER_PACKAGE_SSE_C_KEY": base64.b64encode(b"p" * 32).decode(),
+}
+
+
+def environment_suite() -> None:
+    """E: `packager_from_environment`: everything it needs, or why it has none."""
+    packager = jp.packager_from_environment(ENV, request_id="req-e")
+    check(
+        "E1 a configured worker has the real packager: its bucket, endpoint and 32-byte key",
+        isinstance(packager, jp.StoragePackager)
+        and packager.storage.bucket == "sovra-training"
+        and packager.storage.sse_c_key == b"p" * 32
+        and (packager.storage.endpoint.scheme, packager.storage.endpoint.host)
+        == ("http", "localhost")
+        and packager.storage.endpoint.port == 8333
+        and packager.storage.endpoint.region == "us-east-1"
+        and packager.storage.credentials.access_key == "access"
+        and packager.storage.credentials.secret_key == "secret-value"
+        and packager.request_id == "req-e",
+    )
+    check(
+        "E2 the key is never echoed",
+        isinstance(packager, jp.StoragePackager)
+        and ENV["SOVRA_ADAPTER_PACKAGE_SSE_C_KEY"] not in repr(packager)
+        and "pppp" not in repr(packager),
+    )
+    cases: list[tuple[str, dict[str, str], str]] = [
+        ("no database", {"SOVRA_DATABASE_URL": ""}, "database_not_configured"),
+        ("a blank database", {"SOVRA_DATABASE_URL": "  "}, "database_not_configured"),
+        ("no key", {"SOVRA_ADAPTER_PACKAGE_SSE_C_KEY": ""}, "package_key_missing"),
+        (
+            "a key that is not base64",
+            {"SOVRA_ADAPTER_PACKAGE_SSE_C_KEY": "not base64!!"},
+            "package_key_invalid",
+        ),
+        (
+            "a 16-byte key",
+            {"SOVRA_ADAPTER_PACKAGE_SSE_C_KEY": base64.b64encode(b"p" * 16).decode()},
+            "package_key_invalid",
+        ),
+        (
+            "a 33-byte key",
+            {"SOVRA_ADAPTER_PACKAGE_SSE_C_KEY": base64.b64encode(b"p" * 33).decode()},
+            "package_key_invalid",
+        ),
+        (
+            "an invalid bucket name",
+            {"SOVRA_TRAINING_OBJECT_STORE_BUCKET": "Not_A_Bucket"},
+            "object_store_settings_invalid",
+        ),
+        ("another scheme", {"SOVRA_STORAGE_S3_SCHEME": "ftp"}, "object_store_settings_invalid"),
+        (
+            "a port that is not a number",
+            {"SOVRA_STORAGE_S3_PORT": "x"},
+            "object_store_settings_invalid",
+        ),
+        ("port 0", {"SOVRA_STORAGE_S3_PORT": "0"}, "object_store_settings_invalid"),
+        ("port 65536", {"SOVRA_STORAGE_S3_PORT": "65536"}, "object_store_settings_invalid"),
+    ]
+    cases += [
+        (f"no {var}", {var: ""}, "object_store_settings_missing")
+        for var in sorted(v for v in ENV if v.startswith("SOVRA_STORAGE_S3_"))
+        + ["SOVRA_TRAINING_OBJECT_STORE_BUCKET"]
+    ]
+    for label, change, reason in cases:
+        got = jp.packager_from_environment({**ENV, **change}, request_id="req-e")
+        check(
+            f"E3 {label}: unconfigured, {reason} (got {got!r})",
+            isinstance(got, tj.PackagerUnconfigured) and got.reason == reason,
+        )
+    check(
+        "E4 the highest port is a port",
+        isinstance(
+            jp.packager_from_environment({**ENV, "SOVRA_STORAGE_S3_PORT": "65535"}, request_id="r"),
+            jp.StoragePackager,
+        ),
+    )
+    check("E5 the key's variable name", jp.SSE_C_KEY_ENV == "SOVRA_ADAPTER_PACKAGE_SSE_C_KEY")
+
+
 def main() -> None:
     special_token_suite()
     facts_suite()
     record_suite()
+    environment_suite()
+    run_path_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)
