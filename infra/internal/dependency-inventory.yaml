@@ -48,7 +48,7 @@ entries:
     placement: isolated
     compose_services: [mlflow]
     listens: {mlflow: [5000]}
-    envelope: {mlflow: {cpu_percent: 200, memory_mib: 1536, connections: 60}}
+    envelope: {mlflow: {cpu_percent: 200, memory_mib: 4096, connections: 60}}
     image: build:infra/internal/mlflow
     auth: {method: http_basic, principals: [sovra-admin, sovra-factory], tls: false}
     factory_reachable: true
