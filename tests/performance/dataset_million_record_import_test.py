@@ -819,6 +819,39 @@ def training_chain(n_train: int) -> dict[str, Any]:
         return real_upload(self, name, purpose, sizes.get(name, count), **kw)
 
     p5a.Proof.upload = upload
+
+    def put_multipart(self: Any, client: Any, bucket: str, key: str, data: bytes) -> None:
+        """The P5b harness PUTs each dataset whole; this SeaweedFS (64 MB volumes) refuses a
+        single object that large, so the bytes go up as a multipart upload instead."""
+        from app.datasets.direct_object_storage_upload import plan_parts
+
+        plan = plan_parts(len(data))
+        upload_id = client.create_multipart_upload(bucket, key, content_type="application/jsonl")
+        tags = []
+        for number in range(1, plan.part_count + 1):
+            start = (number - 1) * plan.part_size_bytes
+            tags.append(
+                (
+                    number,
+                    client.upload_part(
+                        bucket, key, upload_id, number, data[start : start + plan.part_size_bytes]
+                    ),
+                )
+            )
+        client.complete_multipart_upload(bucket, key, upload_id, tags)
+
+    def upload_datasets(self: Any) -> None:
+        from app.datasets.dataset_object_source import DatasetObjectStorage
+        from app.datasets.direct_object_storage_upload import UploadStorageSettings
+
+        settings = UploadStorageSettings.from_env(self.environ)
+        client = settings.client()
+        client.create_bucket(settings.bucket)
+        for key, data in self.proof.storage.objects.items():
+            put_multipart(self, client, settings.bucket, key, data)
+        self.live_storage = DatasetObjectStorage(client=client, bucket=settings.bucket)
+
+    p5b.Live._upload_datasets = upload_datasets
     migration_url = split_proof._required_env("SOVRA_DATABASE_URL")
     app_password = split_proof._required_env("SOVRA_APP_DB_PASSWORD")
     done = split_proof._alembic(["upgrade", "head"], migration_url)
@@ -842,6 +875,7 @@ def training_chain(n_train: int) -> dict[str, Any]:
     return {
         "training_records_requested": n_train,
         "status": prepared.get("status"),
+        "code": prepared.get("code"),
         "exit_code": code,
         "role_counts": dict(live.proof.role_count),
         "train_records_mounted": mounted,
