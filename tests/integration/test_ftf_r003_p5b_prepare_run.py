@@ -18,8 +18,9 @@ application role, `SOVRA_UPLOAD_S3_*`, `SOVRA_STORAGE_S3_*`, `SOVRA_TRAINING_WOR
 
 Where the bytes live. `--object-store seaweedfs` (the CI job `training-prepare-integration`): the
 dataset bytes are in the live SeaweedFS bucket and the command reads them with the upload-store
-client it builds itself from `SOVRA_UPLOAD_S3_*` (no seam). Without the flag (a machine with no
-object store): the dataset bytes are in the P5a storage stand-in, handed to the REAL `SqlJobSource`
+client it builds itself from the upload-store settings `SOVRA_UPLOAD_S3_*`, the names the API uses, separate from the artifact store's `SOVRA_STORAGE_S3_*` (no seam). Without the flag (a machine with no
+object store): the dataset bytes are in the P5a storage stand-in behind a read-only client (the
+windowed read only: a prepare that needed a write could not make one), handed to the REAL `SqlJobSource`
 the command would build. In both, the base artifact is fetched from the FTF-0706 store stand-in at
 the entry point's `ARTIFACT_FETCH` seam and the job identity key is the secret manager's, swapped
 (as tests/integration/test_ftf_r003_p4_lease.py does): a worker command has no way yet to name a
@@ -139,6 +140,21 @@ def finish() -> None:
     sys.exit(0)
 
 
+class ReadOnlyClient:
+    """The upload store as a read-only identity sees it: the windowed object read
+    `open_dataset_source` uses, and nothing else. Any other call (a put, a multipart upload, a
+    delete, a listing) is not there to make, so a prepare that needed one would fail. Every key
+    read is recorded."""
+
+    def __init__(self, objects: Any, reads: list[str]) -> None:
+        self._objects = objects
+        self._reads = reads
+
+    def stream_object_windows(self, bucket: str, key: str, **kwargs: Any) -> Any:
+        self._reads.append(key)
+        return self._objects.stream_object_windows(bucket, key, **kwargs)
+
+
 class Live:
     """Everything the sections share."""
 
@@ -156,6 +172,7 @@ class Live:
         self.suffix = uuid.uuid4().hex[:8]
         self.devices = 0
         self.fetched: list[str] = []
+        self.reads: list[str] = []
         self.leases = SqlLeaseStore(env.factory, self.org, request_id="req-r003p5b")
         self.environ = {
             **{k: v for k, v in os.environ.items() if not k.startswith("SOVRA_")},
@@ -319,7 +336,9 @@ class Live:
         return tp.SqlJobSource(
             recording.session_factory_from_environment(environ),
             organization_id,
-            storage=lambda: self.proof.store,
+            storage=lambda: DatasetObjectStorage(
+                client=ReadOnlyClient(self.proof.storage, self.reads), bucket="bucket"
+            ),
         )
 
     def _artifact_fetch(self, url: str, policy: Any, **kwargs: Any) -> Any:
@@ -574,6 +593,24 @@ def section_prepare_and_run(live: Live) -> None:
         f"row(s) in its own session, {visible(env.ctx2)} in another organization's",
         visible(live.w.ctx) == len(recorded) and visible(env.ctx2) == 0,
     )
+    trainable = {proof.keys[proof.train.id], proof.keys[proof.val.id]}
+    if live.object_store != "seaweedfs":
+        check(
+            f"L2 a read-only identity on the upload store is enough: prepare only read, and only "
+            f"the training and validation datasets' objects, never the held-out or development "
+            f"ones ({sorted(set(live.reads))})",
+            len(live.reads) >= 2 and set(live.reads) == trainable,
+        )
+    else:
+        client, bucket = live.live_storage.client, live.live_storage.bucket
+        check(
+            "L2 after prepare and run every dataset object in the live upload store is "
+            "byte-identical to what was uploaded (nothing overwritten or deleted)",
+            all(
+                client.get_object(bucket, key)[0] == data
+                for key, data in proof.storage.objects.items()
+            ),
+        )
     dataset_keys = set(proof.keys.values())
     check(
         f"L2 the fetch seam served the base artifact only ({len(live.fetched)} request(s)): "
