@@ -56,11 +56,23 @@ CID = "FTF-0715-P1"
 TEMPLATE = (
     b"{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
 )
-TOKENIZER_FILES = {
-    "tokenizer.json": b'{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0}}}',
-    "tokenizer_config.json": b'{"eos_token":"<|im_end|>","unk_token":"[UNK]"}',
+# What a trainer saves beside the adapter: its own tokenizer_config.json (a pad token and class
+# the base's does not have) and the chat template. Its tokenizer.json is made per job from the
+# base's (see `trainer_tokenizer`): re-serialised, so its bytes differ, with the same token ids.
+TRAINER_FILES = {
+    "tokenizer_config.json": (
+        b'{"eos_token":"<|im_end|>","pad_token":"<|im_end|>","unk_token":"[UNK]"}'
+    ),
     "chat_template.jinja": TEMPLATE,
 }
+
+
+def trainer_tokenizer(base_document: dict[str, Any]) -> dict[str, Any]:
+    """The base tokenizer as a trainer re-saves it: same tokens and ids, other details."""
+    saved = copy.deepcopy(base_document)
+    saved["post_processor"] = {"type": "TemplateProcessing", "single": [], "pair": []}
+    saved["padding"] = {"pad_id": 0}
+    return saved
 
 
 def check(description: str, condition: bool) -> None:
@@ -85,13 +97,20 @@ def scratch(prefix: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"ftf0715-{prefix}-"))
 
 
-def published_job(*, tokenizer: bool = True) -> tuple[Any, Path]:
-    """A compiled fixture job run by the real supervisor (stand-in trainer), published."""
+def published_job(
+    *, tokenizer: bool = True, edit: Callable[[dict[str, Any]], object] | None = None
+) -> tuple[Any, Path]:
+    """A compiled fixture job run by the real supervisor (stand-in trainer), published. `edit`
+    changes the tokenizer.json the trainer saves."""
     _case, compiled, job = t2.compiled_job()
     source = t2.synthetic_output(scratch("syn") / "output")
     if tokenizer:
-        for name, content in TOKENIZER_FILES.items():
+        for name, content in TRAINER_FILES.items():
             (source / name).write_bytes(content)
+        saved = trainer_tokenizer(json.loads((job / "base" / "tokenizer.json").read_text()))
+        if edit is not None:
+            edit(saved)
+        (source / "tokenizer.json").write_text(json.dumps(saved, indent=1))
     t2.supervise(compiled, job, t3.trainer(source, job / "output", scratch("rec")))
     return compiled, job
 
@@ -106,6 +125,10 @@ def base_refs(job: Path, **over: Any) -> fp.BaseRefs:
         "tokenizer_revision": "v1-04ef3da6",
         "chat_template_sha256": hashlib.sha256(TEMPLATE).hexdigest(),
         "license_id": "apache-2.0",
+        "tokenizer_files": tuple(
+            (name, hashlib.sha256((job / "base" / name).read_bytes()).hexdigest())
+            for name in ("tokenizer.json", "tokenizer_config.json")
+        ),
     }
     refs.update(over)
     return fp.BaseRefs(**refs)
@@ -262,15 +285,27 @@ def package_suite(compiled: Any, job: Path) -> fp.AdapterPackage:
         ]
         == list(fp.PACKAGED_FILES),
     )
+    from_base = {"tokenizer.json", "tokenizer_config.json"}
     check(
-        "P2 every packaged file is the actual output file, with its real size and sha256",
+        "P2 every packaged file is an actual file with its real size and sha256: the adapter and "
+        "the template from the output, the tokenizer from the job's base directory",
         all(
-            f.path == out / f.name
+            f.path == (job / "base" if f.name in from_base else out) / f.name
             and f.size == f.path.stat().st_size
             and f.sha256 == hashlib.sha256(f.path.read_bytes()).hexdigest()
             for f in package.files
         )
         and doc["files"] == [[f.name, f.size, f.sha256] for f in package.files],
+    )
+    check(
+        "P2b the tokenizer packaged is the base's, byte for byte, not the one the trainer saved",
+        all(
+            f.path.read_bytes() == (job / "base" / f.name).read_bytes()
+            and f.path.read_bytes() != (out / f.name).read_bytes()
+            for f in package.files
+            if f.name in from_base
+        )
+        and {f.name for f in package.files if f.name in from_base} == from_base,
     )
     check(
         "P3 nothing else in the output is packaged (README, logs, state)",
@@ -289,7 +324,26 @@ def package_suite(compiled: Any, job: Path) -> fp.AdapterPackage:
     check(
         "P5 the tokenizer revision and files, the chat template digest, the inherited license",
         doc["tokenizer"]
-        == {"revision": "v1-04ef3da6", "files": ["tokenizer.json", "tokenizer_config.json"]}
+        == {
+            "revision": "v1-04ef3da6",
+            "source": "base_artifact",
+            "files": [
+                [
+                    n,
+                    (job / "base" / n).stat().st_size,
+                    hashlib.sha256((job / "base" / n).read_bytes()).hexdigest(),
+                ]
+                for n in ("tokenizer.json", "tokenizer_config.json")
+            ],
+        }
+        and doc["trainer_saved_tokenizer"]
+        == {
+            "files": [
+                [n, (out / n).stat().st_size, hashlib.sha256((out / n).read_bytes()).hexdigest()]
+                for n in ("tokenizer.json", "tokenizer_config.json")
+            ],
+            "token_ids_identical_to_base": True,
+        }
         and doc["chat_template"]
         == {"file": "chat_template.jinja", "sha256": hashlib.sha256(TEMPLATE).hexdigest()}
         and doc["license"]
@@ -715,6 +769,239 @@ def refusal_suite(compiled: Any, job: Path) -> None:
     )
 
 
+def _add_token(document: dict[str, Any]) -> None:
+    highest = max(
+        [*document["model"]["vocab"].values(), *(a["id"] for a in document["added_tokens"])]
+    )
+    document["added_tokens"].append({"id": highest + 1, "content": "<pad>", "special": True})
+
+
+def _add_vocabulary_entry(document: dict[str, Any]) -> None:
+    document["model"]["vocab"]["newword"] = 100000
+
+
+def _remap(document: dict[str, Any]) -> None:
+    vocabulary = document["model"]["vocab"]
+    first, second = sorted(vocabulary)[:2]
+    vocabulary[first], vocabulary[second] = vocabulary[second], vocabulary[first]
+
+
+def _remap_added(document: dict[str, Any]) -> None:
+    document["added_tokens"][0]["id"], document["added_tokens"][1]["id"] = (
+        document["added_tokens"][1]["id"],
+        document["added_tokens"][0]["id"],
+    )
+
+
+def _alias(document: dict[str, Any]) -> None:
+    document["added_tokens"].append({"id": document["added_tokens"][0]["id"], "content": "<alias>"})
+
+
+def _drop_token(document: dict[str, Any]) -> None:
+    document["model"]["vocab"].pop(sorted(document["model"]["vocab"])[0])
+
+
+def _as_unigram_list(document: dict[str, Any]) -> None:
+    ordered = sorted(document["model"]["vocab"].items(), key=lambda item: item[1])
+    document["model"] = {"type": "Unigram", "vocab": [[token, 0.0] for token, _id in ordered]}
+
+
+def _conflicting(document: dict[str, Any]) -> None:
+    token = sorted(document["model"]["vocab"])[0]
+    document["added_tokens"].append({"id": 99999, "content": token})
+
+
+def tokenizer_suite() -> None:
+    """The trainer-saved tokenizer against the base's: every token its base id, no new id."""
+    refusal = "tokenizer_differs_from_base"
+    for label, edit, reason in (
+        (
+            "adds a token (a pad token with a new id)",
+            _add_token,
+            "trainer_tokenizer_adds_a_token_id",
+        ),
+        (
+            "adds a vocabulary entry with a new id",
+            _add_vocabulary_entry,
+            "trainer_tokenizer_adds_a_token_id",
+        ),
+        ("remaps two vocabulary tokens", _remap, "trainer_tokenizer_remaps_a_token"),
+        ("remaps two added tokens", _remap_added, "trainer_tokenizer_remaps_a_token"),
+        ("gives an existing id to another text", _alias, "trainer_tokenizer_remaps_a_token"),
+        ("drops a token", _drop_token, "trainer_tokenizer_remaps_a_token"),
+        ("gives one text two ids", _conflicting, "tokenizer_vocabulary_unreadable"),
+        ("has no vocabulary", lambda d: d["model"].pop("vocab"), "tokenizer_vocabulary_unreadable"),
+        ("has no model", lambda d: d.pop("model"), "tokenizer_vocabulary_unreadable"),
+        (
+            "has an empty vocabulary",
+            lambda d: d.update(model={"vocab": {}}, added_tokens=[]),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "has a text id",
+            lambda d: d["added_tokens"][0].update(id="63"),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "has a true id",
+            lambda d: d["added_tokens"][0].update(id=True),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "has a number for a token",
+            lambda d: d["added_tokens"][0].update(content=7),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "lists added tokens that are not objects",
+            lambda d: d.update(added_tokens=[1]),
+            "tokenizer_vocabulary_unreadable",
+        ),
+    ):
+        compiled, job = published_job(edit=edit)
+        expect(
+            f"V1 a trainer tokenizer that {label}",
+            functools.partial(
+                fp.build_adapter_package,
+                job,
+                job / "output",
+                base_refs(job),
+                training_config_sha256=compiled.training_config_sha256,
+            ),
+            refusal,
+            reason,
+        )
+    for label, edit in (
+        ("re-saved as it is (other bytes, same ids)", None),
+        ("with its vocabulary as a list in id order", _as_unigram_list),
+        ("with no added-token list, the added tokens in the vocabulary", _fold_added),
+        ("with a null added-token list, the added tokens in the vocabulary", _fold_added_null),
+    ):
+        compiled, job = published_job(edit=edit)
+        package = fp.build_adapter_package(
+            job,
+            job / "output",
+            base_refs(job),
+            training_config_sha256=compiled.training_config_sha256,
+        )
+        check(
+            f"V2 a trainer tokenizer {label} is accepted, and the BASE tokenizer is packaged",
+            package.document["trainer_saved_tokenizer"]["token_ids_identical_to_base"] is True
+            and next(f for f in package.files if f.name == "tokenizer.json").path
+            == job / "base" / "tokenizer.json",
+        )
+    compiled, job = published_job()
+    out = job / "output"
+    (out / "tokenizer.json").write_text("{")
+    document = json.loads((job / "publication.json").read_text())
+    relisted = rehashed(
+        document, functools.partial(_relist, [list(f) for f in sv._publish(out, None).files])
+    )
+    relisted["artifact"]["files"] = [list(f) for f in sv._publish(out, None).files]
+    (job / "publication.json").write_text(json.dumps(relisted))
+    expect(
+        "V3 a published trainer tokenizer that is not JSON",
+        functools.partial(
+            fp.build_adapter_package,
+            job,
+            out,
+            base_refs(job),
+            training_config_sha256=compiled.training_config_sha256,
+        ),
+        refusal,
+        "tokenizer_vocabulary_unreadable",
+    )
+
+
+def _fold_added(document: dict[str, Any]) -> None:
+    for added in document.pop("added_tokens"):
+        document["model"]["vocab"][added["content"]] = added["id"]
+
+
+def _fold_added_null(document: dict[str, Any]) -> None:
+    _fold_added(document)
+    document["added_tokens"] = None
+
+
+def _relist(files: list[list[Any]], manifest: dict[str, Any]) -> None:
+    manifest["artifact"]["files"] = sorted(files)
+
+
+def base_suite() -> None:
+    """The base tokenizer is taken from the job's base directory only while that directory is the
+    one the publication recorded, and only when each file is the FTF-0706 verified one."""
+    compiled, job = published_job()
+    out, base = job / "output", job / "base"
+    config = compiled.training_config_sha256
+    good = base_refs(job)
+
+    def build(refs: fp.BaseRefs | None = None) -> fp.AdapterPackage:
+        return fp.build_adapter_package(job, out, refs or good, training_config_sha256=config)
+
+    for label, files in (
+        ("a list, not a tuple", list(good.tokenizer_files)),
+        ("only one file", good.tokenizer_files[:1]),
+        ("the files in another order", tuple(reversed(good.tokenizer_files))),
+        ("a third file", (*good.tokenizer_files, ("vocab.json", "a" * 64))),
+        (
+            "another file name",
+            (("tokenizer.json", "a" * 64), ("special_tokens_map.json", "b" * 64)),
+        ),
+        (
+            "a digest that is not sha256 hex",
+            (("tokenizer.json", "A" * 64), good.tokenizer_files[1]),
+        ),
+        ("rows that are lists", tuple(list(row) for row in good.tokenizer_files)),
+        ("rows of three", tuple((*row, 1) for row in good.tokenizer_files)),
+        ("nothing", None),
+    ):
+        expect(
+            f"B1 base tokenizer digests given as {label}",
+            functools.partial(build, base_refs(job, tokenizer_files=files)),
+            "base_unresolved",
+            "base_tokenizer_digests_invalid",
+        )
+    for index in (0, 1):
+        wrong = list(good.tokenizer_files)
+        wrong[index] = (wrong[index][0], "9" * 64)
+        expect(
+            f"B2 a base {wrong[index][0]} that is not the FTF-0706 verified one",
+            functools.partial(build, base_refs(job, tokenizer_files=tuple(wrong))),
+            "base_unresolved",
+            "base_tokenizer_file_is_not_the_verified_one",
+        )
+    changed = ("base_differs_from_publication", "base_directory_is_not_the_published_one")
+    tokenizer = base / "tokenizer.json"
+    content = tokenizer.read_bytes()
+    tokenizer.write_bytes(content + b" ")
+    expect("B3 a base tokenizer changed after the run", build, *changed)
+    expect(
+        "B3b ...also when the caller's digest is the changed file's",
+        functools.partial(
+            build,
+            base_refs(job),
+        ),
+        *changed,
+    )
+    tokenizer.unlink()
+    expect("B4 a base tokenizer file removed after the run", build, *changed)
+    tokenizer.write_bytes(content)
+    (base / "extra.txt").write_text("x")
+    expect("B5 a file added to the base after the run", build, *changed)
+    (base / "extra.txt").unlink()
+    (base / "link").symlink_to(tokenizer)
+    expect("B6 a symbolic link in the base", build, *changed)
+    (base / "link").unlink()
+    moved = scratch("base") / "base"
+    shutil.move(base, moved)
+    expect("B7 the base directory gone", build, *changed)
+    base.symlink_to(moved, target_is_directory=True)
+    expect("B7b the base directory a symbolic link", build, *changed)
+    base.unlink()
+    shutil.move(moved, base)
+    check("B8 restored, the package builds", build().manifest_sha256 == build().manifest_sha256)
+
+
 def no_tokenizer_suite() -> None:
     compiled, job = published_job(tokenizer=False)
     expect(
@@ -762,6 +1049,7 @@ def surface_suite() -> None:
             "manifest_refused",
             "not_the_published_artifact",
             "publication_unreadable",
+            "tokenizer_differs_from_base",
         },
     )
     check(
@@ -788,6 +1076,8 @@ def main() -> None:
         package_suite(compiled, job)
         refusal_suite(compiled, job)
         no_tokenizer_suite()
+        tokenizer_suite()
+        base_suite()
         surface_suite()
     except BaseException:
         print("\n".join(FAILURES))
