@@ -4134,6 +4134,9 @@ def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None
 
     ids = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
     subject = "upload-journey-" + ids["org"][:8]
+    # U-F2 (FTF-R008-P2c-MA): a second organization, its own member and session.
+    other = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
+    other_subject = "upload-journey-" + other["org"][:8]
     seeded = compose(
         env,
         "exec",
@@ -4147,16 +4150,24 @@ def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None
         "-v",
         "ON_ERROR_STOP=1",
         "-Atc",
-        upload_journey.seed_sql(
-            org=ids["org"],
-            workspace=ids["workspace"],
-            project=ids["project"],
-            connection=ids["connection"],
-            issuer=SETTINGS["SOVRA_OIDC_ISSUER"],
-            subject=subject,
+        " ".join(
+            upload_journey.seed_sql(
+                org=tenant["org"],
+                workspace=tenant["workspace"],
+                project=tenant["project"],
+                connection=tenant["connection"],
+                issuer=SETTINGS["SOVRA_OIDC_ISSUER"],
+                subject=who,
+            )
+            for tenant, who in ((ids, subject), (other, other_subject))
         ),
     )
-    live_check("P14", "the upload tenant is seeded", seeded.returncode == 0, seeded.stderr[-600:])
+    live_check(
+        "P14",
+        "the upload tenant and a second organization are seeded",
+        seeded.returncode == 0,
+        seeded.stderr[-600:],
+    )
     with tempfile.TemporaryDirectory() as tmp:
         params = {
             "repo": str(ROOT),
@@ -4191,6 +4202,17 @@ def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None
                 secrets_env["SOVRA_S3_FACTORY_ACCESS_KEY"],
                 secrets_env["SOVRA_S3_FACTORY_SECRET_KEY"],
             ],
+            "foreign": {
+                "org": other["org"],
+                "project": other["project"],
+                "connection": other["connection"],
+                "cookie": upload_journey.session_cookie(
+                    str(ROOT),
+                    secrets_env["SOVRA_SESSION_SIGNING_KEY"].encode("utf-8"),
+                    issuer=SETTINGS["SOVRA_OIDC_ISSUER"],
+                    subject=other_subject,
+                ),
+            },
         }
         try:
             steps = upload_journey.run_journey(params)["steps"]

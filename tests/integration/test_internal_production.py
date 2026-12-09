@@ -4102,6 +4102,9 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
 
     ids = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
     subject = "upload-journey-" + ids["org"][:8]
+    # U-F2 (FTF-R008-P2c-MA): a second organization, its own member and session.
+    other = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
+    other_subject = "upload-journey-" + other["org"][:8]
     issuer = CI_VALUES["settings"]["oidc"]["issuer"]
     seeded = kube(
         "exec",
@@ -4116,17 +4119,25 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
         "-v",
         "ON_ERROR_STOP=1",
         "-At",
-        inp=upload_journey.seed_sql(
-            org=ids["org"],
-            workspace=ids["workspace"],
-            project=ids["project"],
-            connection=ids["connection"],
-            issuer=issuer,
-            subject=subject,
+        inp=" ".join(
+            upload_journey.seed_sql(
+                org=tenant["org"],
+                workspace=tenant["workspace"],
+                project=tenant["project"],
+                connection=tenant["connection"],
+                issuer=issuer,
+                subject=who,
+            )
+            for tenant, who in ((ids, subject), (other, other_subject))
         ),
         timeout=120,
     )
-    live_check("L19", "the upload tenant is seeded", seeded.returncode == 0, seeded.stderr[-600:])
+    live_check(
+        "L19",
+        "the upload tenant and a second organization are seeded",
+        seeded.returncode == 0,
+        seeded.stderr[-600:],
+    )
     # The API's own trust bundle (public CA certificates only) verifies its front door.
     bundle = kube(
         "exec", "deploy/factory-api", "--", "cat", "/etc/sovra/trust/ca-bundle.crt"
@@ -4166,6 +4177,17 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
             creds["sovra-object-store-factory"]["access_key"],
             creds["sovra-object-store-factory"]["secret_key"],
         ],
+        "foreign": {
+            "org": other["org"],
+            "project": other["project"],
+            "connection": other["connection"],
+            "cookie": upload_journey.session_cookie(
+                str(ROOT),
+                creds["sovra-api"]["session_signing_key"].encode("utf-8"),
+                issuer=issuer,
+                subject=other_subject,
+            ),
+        },
     }
     prelude = (
         f"open('/tmp/api-ca.pem', 'w').write({bundle!r})\n"

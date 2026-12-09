@@ -21,7 +21,14 @@ MA3 the compact placement's envelope (infra/internal/dependency-inventory.yaml):
     `docker stats` units exactly; the live run measures before any check that stops a service, and
     ci.yml's internal-placement-integration job uploads the raw results with the pinned
     upload-artifact action.
-
+MA4 U-F2 in the upload journey (tests/integration/upload_journey.py, run live by P14 and L19): with
+    a second organisation B, `foreign_steps` against an in-process API and store that behave as the
+    product does holds every step; each way a vulnerable API or store could answer is RED: A's
+    part-urls or finalize answered to B (a URL, a 200 or 201, a 404 that still carries a URL), the
+    store accepting A's presigned URL edited to B's key (write or read), A's URL serving a GET, a
+    403 that is not the store's own refusal, B's bytes not B's, no second organisation at all.
+    Both placements seed B with its own member and session and pass it to the journey, which runs
+    U-F2 before A finalizes.
 Under MUTATION_GATE_MUTANT=1 the first failed check ends the run (tests/tasks/ftf_1003_mutant_exit.py).
 """
 
@@ -29,6 +36,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -95,6 +103,7 @@ placement = _load(
 CI = ROOT / ".github/workflows/ci.yml"
 UPLOAD_ACTION = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 
+import upload_journey as journey  # noqa: E402
 
 # -- MA1 -----------------------------------------------------------------------------------------
 
@@ -282,10 +291,171 @@ def ma3_envelope() -> None:
     )
 
 
+# -- MA4 -----------------------------------------------------------------------------------------
+
+ORG_A, PROJECT_A, ORG_B, PROJECT_B = (
+    f"0000000{i}-0000-4000-8000-00000000000{i}" for i in range(1, 5)
+)
+KEY_A = "/sovra-uploads/uploads/a/object"
+KEY_B = "/sovra-uploads/uploads/b/object"
+TARGET_A = KEY_A + "?partNumber=1&uploadId=ua&X-Amz-Expires=300&X-Amz-Signature=" + "a" * 64
+SIGNATURE_REFUSAL = b"<Error><Code>SignatureDoesNotMatch</Code></Error>"
+
+
+def _params(foreign: bool = True) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "api": {"scheme": "http", "host": "api", "port": 8080},
+        "store": {"name": "store", "port": 8333, "cafile": ""},
+        "origin": "http://web:3000",
+        "org": ORG_A,
+        "project": PROJECT_A,
+    }
+    if foreign:
+        params["foreign"] = {
+            "org": ORG_B,
+            "project": PROJECT_B,
+            "connection": "c-b",
+            "cookie": "s=b",
+        }
+    return params
+
+
+def _fake(faults: frozenset[str] = frozenset()) -> Any:
+    """The product's answers (tests/integration/upload_journey.py foreign_steps' view): B's own
+    upload works; A's upload is not found in B's tenant and not B's to call on A's path; the store
+    refuses any request its signature does not cover. `faults` names the vulnerable answers."""
+    base_a = f"/api/v1/organizations/{ORG_A}/projects/{PROJECT_A}/upload-sessions"
+    base_b = f"/api/v1/organizations/{ORG_B}/projects/{PROJECT_B}/upload-sessions"
+    target_b = KEY_B + "?partNumber=1&uploadId=ub&X-Amz-Signature=" + "b" * 64
+    stored: dict[str, bytes] = {}
+
+    def as_json(status: int, body: Any) -> tuple[int, dict[str, str], bytes]:
+        return status, {}, json.dumps(body).encode()
+
+    def call(
+        target: dict[str, Any], method: str, path: str, headers: Any = None, body: Any = None
+    ) -> tuple[int, dict[str, str], bytes]:
+        grant = {
+            "parts": [{"part_number": 1, "url": "https://store:8333" + TARGET_A, "method": "PUT"}]
+        }
+        if target["port"] == 8080:
+            if path == base_b:
+                return as_json(201, {"id": "sb"})
+            if path == f"{base_b}/sb/part-urls":
+                return as_json(200, {"parts": [{"url": "https://store:8333" + target_b}]})
+            if path == f"{base_b}/sb/finalize":
+                sha = (
+                    "0" * 64
+                    if "wrong-bytes" in faults
+                    else hashlib.sha256(stored.get(KEY_B, b"")).hexdigest()
+                )
+                return as_json(201, {"verified_sha256": sha})
+            if path == f"{base_b}/sa/part-urls":
+                if "foreign-grant" in faults:
+                    return as_json(200, grant)
+                if "url-in-404" in faults:
+                    return as_json(404, {"detail": "not_found", **grant})
+                return as_json(404, {"detail": "not_found"})
+            if path == f"{base_b}/sa/finalize":
+                return as_json(404, {"detail": "not_found"})
+            if path == f"{base_a}/sa/finalize" and "foreign-finalize" in faults:
+                return as_json(201, {"verified_sha256": "f" * 64})
+            if path.startswith(base_a + "/sa/"):
+                return as_json(403, {"detail": "role_not_authorized"})
+            return as_json(500, {"detail": "unexpected"})
+        if method == "PUT" and path == target_b:
+            stored[KEY_B] = body
+            return 200, {}, b""
+        if path.startswith(KEY_B + "?") and path != target_b:  # A's query on B's key
+            if method == "PUT" and "edited-write" in faults:
+                stored[KEY_B] = body
+                return 200, {}, b""
+            if method == "GET" and "edited-read" in faults:
+                return 200, {}, stored.get(KEY_B, b"")
+            if "bare-403" in faults:
+                return 403, {}, b"<html>Forbidden</html>"
+            return 403, {}, SIGNATURE_REFUSAL
+        if method == "GET" and path == TARGET_A:
+            return (
+                (200, {}, journey.BODY) if "get-allowed" in faults else (403, {}, SIGNATURE_REFUSAL)
+            )
+        return 500, {}, b""
+
+    return call
+
+
+def _steps(params: dict[str, Any], faults: frozenset[str] = frozenset()) -> dict[str, list[Any]]:
+    steps = journey.foreign_steps(params, "sa", TARGET_A, call=_fake(faults))
+    steps.pop("_key_b", None)
+    return steps
+
+
+def ma4_second_organisation() -> None:
+    good = _steps(_params())
+    check(
+        "MA4",
+        f"U-F2 holds against the product's answers ({len(good)} steps)",
+        len(good) >= 11 and all(ok for ok, _ in good.values()),
+        {k: v for k, v in good.items() if not v[0]},
+    )
+    for fault, label in (
+        ("foreign-grant", "B's session gets A's part URL in B's tenant (200)"),
+        ("url-in-404", "a 404 that still carries A's part URL"),
+        ("foreign-finalize", "B's session finalizes A's upload on A's path (201)"),
+        ("edited-write", "the store accepts A's URL edited to B's key (write)"),
+        ("edited-read", "the store serves B's object to A's edited URL (read)"),
+        ("get-allowed", "A's presigned PUT URL serves a GET"),
+        ("bare-403", "a 403 that is not the store's own signature or access refusal"),
+        ("wrong-bytes", "B's finalized object is not B's bytes"),
+    ):
+        steps = _steps(_params(), frozenset({fault}))
+        check(
+            "MA4",
+            f"fault '{label}' -> RED (U-F2)",
+            any(not ok for ok, _ in steps.values()),
+            steps,
+        )
+    missing = _steps(_params(foreign=False))
+    check(
+        "MA4",
+        "fault 'no second organisation given to the journey' -> RED (U-F2)",
+        list(missing) == ["U-F2: a second organization is seeded for the journey"]
+        and not missing["U-F2: a second organization is seeded for the journey"][0],
+    )
+    check(
+        "MA4",
+        "the edited URL keeps A's signature and names B's key",
+        journey.swap_key(TARGET_A, KEY_B) == KEY_B + "?" + TARGET_A.split("?", 1)[1],
+    )
+    source = Path(journey.__file__).read_text(encoding="utf-8")
+    run = source[source.index("def run_journey(") :]
+    check(
+        "MA4",
+        "the journey runs U-F2 after A's PUT and before A's finalize, and reads B's object back",
+        run.index("the grant bound to its method")
+        < run.index("foreign_steps(params, session, target)")
+        < run.index('f"{base}/{session}/finalize"')
+        and "U-F2: B's object holds B's bytes only" in run,
+    )
+    for name, path in (
+        ("P14", "tests/integration/test_internal_placement.py"),
+        ("L19", "tests/integration/test_internal_production.py"),
+    ):
+        text = (ROOT / path).read_text(encoding="utf-8")
+        check(
+            "MA4",
+            f"{name} seeds the second organisation with its own member and session and gives it to the journey",
+            "for tenant, who in ((ids, subject), (other, other_subject))" in text
+            and '"foreign": {' in text
+            and "subject=other_subject" in text,
+        )
+
+
 def main() -> int:
     ma1_inventory()
     ma2_l21_verdict()
     ma3_envelope()
+    ma4_second_organisation()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{CID}: {len(FAILURES)} check(s) failed")

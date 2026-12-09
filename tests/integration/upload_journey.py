@@ -21,6 +21,9 @@ PARAMS (a dict):
   bucket      the upload bucket
   api_keys, reader_keys, factory_keys  [access, secret] of the store's two identities and of the
               Factory's own store identity (which the upload store must not accept)
+  foreign     (FTF-R008-P2c-MA, U-F2) a second organization: {"org", "project", "connection",
+              "cookie"}, seeded like the first with its own member and session. Without it the
+              journey's U-F2 step is RED.
 
 Returns {"steps": {name: [ok, detail]}}; every step must be ok.
 """
@@ -37,7 +40,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 BODY = b'{"text": "sovra upload journey", "n": 1}\n{"text": "second record", "n": 2}\n'
+FOREIGN_BODY = b'{"text": "the second organization", "n": 1}\n'
 MAX_EXPIRES = 300
+# The upload store's refusal of a request whose signature does not cover it (S3 error codes).
+STORE_REFUSALS = (b"<Code>SignatureDoesNotMatch</Code>", b"<Code>AccessDenied</Code>")
 
 
 def _connection(target: dict[str, Any]) -> http.client.HTTPConnection:
@@ -74,6 +80,154 @@ def _call(
         return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
     finally:
         conn.close()
+
+
+def carries_url(body: Any) -> bool:
+    """Whether an API answer carries a URL or a part grant (U-F2: a refusal never does)."""
+    if isinstance(body, bytes):
+        text = body.decode("utf-8", "replace")
+    elif isinstance(body, str):
+        text = body
+    else:
+        text = json.dumps(body)
+    return any(mark in text for mark in ("http://", "https://", '"parts"', '"url"'))
+
+
+def refused_without_url(status: int, body: Any, expect: int, detail: str) -> bool:
+    """The API refused with exactly `expect` and `detail` and handed out no URL."""
+    return (
+        status == expect
+        and isinstance(body, dict)
+        and body.get("detail") == detail
+        and not carries_url(body)
+    )
+
+
+def store_refused(status: int, body: bytes) -> bool:
+    """The upload store refused the request on its signature or its access, never served it."""
+    return status == 403 and any(code in (body or b"") for code in STORE_REFUSALS)
+
+
+def swap_key(target: str, key_path: str) -> str:
+    """A presigned request target with its object key replaced, its query (signature) kept."""
+    return f"{key_path}?{target.partition('?')[2]}"
+
+
+def _parsed(data: bytes) -> Any:
+    try:
+        return json.loads(data or b"null")
+    except ValueError:
+        return data[:200]
+
+
+def foreign_steps(
+    params: dict[str, Any], session: str, target: str, call: Any = None
+) -> dict[str, list[Any]]:
+    """U-F2 (FTF-R008-P2c-MA): a second organization B, with its own member and session, against
+    organization A's upload `session` and A's presigned part request `target` (path?query), before
+    A finalizes. B's session gets no URL for A's upload (404 in B's own tenant, 403 on A's path);
+    A's presigned URL edited to B's object key neither writes nor reads it, nor GETs A's own key;
+    B's own upload finalizes with B's bytes only. `call` is `_call` (a test passes its own)."""
+    call = call or _call
+    steps: dict[str, list[Any]] = {}
+
+    def step(name: str, ok: object, detail: object = "") -> None:
+        steps["U-F2: " + name] = [bool(ok), str(detail)[:400]]
+
+    foreign = params.get("foreign") or {}
+    if not all(foreign.get(k) for k in ("org", "project", "connection", "cookie")):
+        step("a second organization is seeded for the journey", False, "no foreign tenant given")
+        return steps
+    api, store, origin = params["api"], params["store"], params["origin"]
+    tenant = "/api/v1/organizations/{}/projects/{}/upload-sessions"
+    base_a = tenant.format(params["org"], params["project"])
+    base_b = tenant.format(foreign["org"], foreign["project"])
+    as_b = {"Cookie": foreign["cookie"], "Origin": origin, "Content-Type": "application/json"}
+
+    def b_call(path: str, payload: dict[str, Any]) -> tuple[int, Any]:
+        status, _h, data = call(api, "POST", path, as_b, json.dumps(payload).encode())
+        return status, _parsed(data)
+
+    # B's own upload: a session and a one-part grant in B's organization.
+    digest_b = hashlib.sha256(FOREIGN_BODY).hexdigest()
+    status, created = b_call(
+        base_b,
+        {
+            "dataset_source_connection_id": foreign["connection"],
+            "purpose": "training",
+            "declared_size_bytes": len(FOREIGN_BODY),
+            "declared_sha256": digest_b,
+            "declared_content_type": "application/jsonl",
+        },
+    )
+    step("B creates its own upload session (201)", status == 201, f"{status} {created}")
+    if status != 201 or not isinstance(created, dict):
+        return steps
+    status, granted = b_call(f"{base_b}/{created['id']}/part-urls", {"part_numbers": [1]})
+    parts = granted.get("parts") if isinstance(granted, dict) else None
+    step("B gets its own part grant (200)", status == 200 and bool(parts), status)
+    if not parts:
+        return steps
+    url_b = urlsplit(parts[0]["url"])
+    target_b, key_b = f"{url_b.path}?{url_b.query}", url_b.path
+    step("B's object key is not A's", key_b != target.partition("?")[0], key_b)
+    # (1) A's upload with B's session: no URL, in either tenant's path.
+    for verb, payload in (
+        ("part-urls", {"part_numbers": [1]}),
+        ("finalize", {"dataset_name": "foreign-finalize"}),
+    ):
+        status, body = b_call(f"{base_b}/{session}/{verb}", payload)
+        step(
+            f"{verb} on A's upload with B's session, in B's tenant: 404 not_found, no URL",
+            refused_without_url(status, body, 404, "not_found"),
+            f"{status} {body}",
+        )
+        status, body = b_call(f"{base_a}/{session}/{verb}", payload)
+        step(
+            f"{verb} on A's upload with B's session, on A's path: 403 role_not_authorized, no URL",
+            refused_without_url(status, body, 403, "role_not_authorized"),
+            f"{status} {body}",
+        )
+    # B's part, through B's own grant.
+    status, _h, _ = call(
+        store,
+        "PUT",
+        target_b,
+        {"Origin": origin, "Content-Length": str(len(FOREIGN_BODY))},
+        FOREIGN_BODY,
+    )
+    step("B's part stored through B's own grant (200)", status == 200, status)
+    # (2) A's presigned URL edited so its key is B's: the signature does not cover it.
+    status, _h, data = call(
+        store, "PUT", swap_key(target, key_b), {"Content-Length": str(len(BODY))}, BODY
+    )
+    step(
+        "A's presigned URL edited to B's object key cannot write it (403, the store's refusal)",
+        store_refused(status, data),
+        f"{status} {data[:160]!r}",
+    )
+    status, _h, data = call(store, "GET", swap_key(target, key_b))
+    step(
+        "A's presigned URL edited to B's object key cannot read it (403, the store's refusal)",
+        store_refused(status, data) and FOREIGN_BODY not in data,
+        f"{status} {data[:160]!r}",
+    )
+    status, _h, data = call(store, "GET", target)
+    step(
+        "A's presigned URL cannot GET, even its own key (403, the store's refusal)",
+        store_refused(status, data) and BODY not in data,
+        f"{status} {data[:160]!r}",
+    )
+    status, dataset = b_call(
+        f"{base_b}/{created['id']}/finalize", {"dataset_name": "upload-journey-b"}
+    )
+    step(
+        "B's upload finalizes with B's own bytes (verified sha256)",
+        status == 201 and isinstance(dataset, dict) and dataset.get("verified_sha256") == digest_b,
+        f"{status} {dataset if status != 201 else dataset.get('verified_sha256')}",
+    )
+    steps["_key_b"] = [True, key_b]
+    return steps
 
 
 def run_journey(params: dict[str, Any]) -> dict[str, Any]:
@@ -183,6 +337,10 @@ def run_journey(params: dict[str, Any]) -> dict[str, Any]:
     step("the grant bound to its key: another key refused", s == 403, s)
     s, _h, _ = _call(store, "GET", target)
     step("the grant bound to its method: GET refused", s == 403, s)
+    # U-F2 (FTF-R008-P2c-MA): a second organization, before A finalizes.
+    foreign = foreign_steps(params, session, target)
+    key_b = foreign.pop("_key_b", [False, ""])[1]
+    steps.update(foreign)
     status, dataset = api_call(f"{base}/{session}/finalize", {"dataset_name": "upload-journey"})
     step(
         "finalize: 201, a dataset whose verified sha256 is the bytes' own",
@@ -233,6 +391,22 @@ def run_journey(params: dict[str, Any]) -> dict[str, Any]:
         s == 200 and hashlib.sha256(data).hexdigest() == digest,
         s,
     )
+    if key_b:
+        req = sign_request(
+            method="GET",
+            endpoint=endpoint,
+            credentials=S3Credentials(*params["reader_keys"]),
+            canonical_uri=key_b,
+            query=None,
+            headers=None,
+            body=b"",
+        )
+        s, _h, data = _call(store, "GET", key_b, dict(req.headers))
+        step(
+            "U-F2: B's object holds B's bytes only (A's edited URL wrote nothing)",
+            s == 200 and data == FOREIGN_BODY,
+            s,
+        )
     s = signed(params["reader_keys"], "PUT", f"/{bucket}/reader-write", b"x")
     step("upload-reader refused a write", s == 403, s)
     s = signed(params["reader_keys"], "DELETE", key_path)
