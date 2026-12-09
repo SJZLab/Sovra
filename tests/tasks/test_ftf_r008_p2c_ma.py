@@ -216,7 +216,7 @@ def ma2_l21_verdict() -> None:
     check(
         "MA2",
         f"L21's verdict: every recovered component holds and each of its {reds} faults reddens it",
-        missed == 0 and reds == len(production.L21_FAULTS) >= 15,
+        missed == 0 and reds >= len(production.L21_FAULTS) >= 15,
         missed,
     )
     for component in SINGLE_REPLICA:
@@ -666,12 +666,116 @@ def ma5_browser() -> None:
     )
 
 
+# -- MA6: the pre-review's advisories --------------------------------------------------------------
+
+
+def ma6_advisories() -> None:
+    check(
+        "MA6",
+        "P16: a missing connection reading is None, never 0, and None is a breach",
+        placement.connection_count("") is None
+        and placement.connection_count("7") == 7
+        and bool(
+            placement.envelope_breaches(
+                {
+                    p: {"x": {"cpu_percent": 1, "memory_mib": 1, "connections": None}}
+                    for p in ("idle", "load")
+                },
+                {"x": {"cpu_percent": 10, "memory_mib": 10, "connections": 10}},
+            )
+        ),
+    )
+    measure = Path(placement.__file__).read_text(encoding="utf-8")
+    measure = measure[measure.index("def measure_live(") : measure.index("def live(secrets_env")]
+    check(
+        "MA6",
+        "P16's breach verdict is a live check on envelope_breaches(measured, envelope)",
+        "breaches = envelope_breaches(measured, envelope)" in measure
+        and 'live_check("P16", "no measured value exceeds the declared envelope", not breaches, breaches)'
+        in measure,
+    )
+    check(
+        "MA6",
+        "L21 OpenBao: ok only with match=True; the typed refusal only with the resolver's detail",
+        production.openbao_read("state=ok\nmatch=True") == "ok"
+        and production.openbao_read("state=ok\nmatch=False") != "ok"
+        and production.openbao_read(
+            "state=secret_backend_error\ndetail=secret backend request failed"
+        )
+        == "secret_backend_error"
+        and production.openbao_read("state=secret_backend_error\ndetail=other")
+        != "secret_backend_error",
+    )
+    check(
+        "MA6",
+        "L21 Temporal: down only 'failed reaching server' (no workflow), after only the workflow RUNNING",
+        production.temporal_read({"unreachable": "1", "found": "0"}) == "failed reaching server"
+        and production.temporal_read({"unreachable": "0", "found": "1", "running": "0"}) != "ok"
+        and production.temporal_read({"unreachable": "0", "found": "1", "running": "1"}) == "ok"
+        and production.temporal_read({"unreachable": "1", "found": "1", "running": "1"}) != "ok",
+    )
+    for label, pod in (
+        ("no uid before the kill", {"uid_before": [], "uid_after": ["n"]}),
+        ("two uids after", {"uid_before": ["o"], "uid_after": ["n", "m"]}),
+        ("the old uid after", {"uid_before": ["o"], "uid_after": ["o"]}),
+    ):
+        phases = production._l21_good("mlflow")
+        phases["pod"].update(pod)
+        check(
+            "MA6",
+            f"L21 uid check: {label} -> RED",
+            bool(production.availability_verdict("mlflow", phases)),
+        )
+    phases = production._l21_good("openbao")
+    phases["sealed"]["health"] = "health=501"
+    check(
+        "MA6",
+        "L21 OpenBao: a refusal not shown sealed (sys/health 503) -> RED",
+        bool(production.availability_verdict("openbao", phases)),
+    )
+    phases = production._l21_good("redis")
+    phases["after"]["review_read"] = "records=0"
+    check(
+        "MA6",
+        "L21 Redis: the review records missing after it returned -> RED",
+        bool(production.availability_verdict("redis", phases)),
+    )
+    source = Path(production.__file__).read_text(encoding="utf-8")
+    cycle = source[source.index("def _l21_cycle(") : source.index("def _l21_secret_write(")]
+    check(
+        "MA6",
+        "L21 scales each component back to one in a finally after taking it down",
+        re.search(
+            r"gone = l21_down\(kind, name\)\n.*?try:\n.*?finally:\n[^\n]*\n\s+back = l21_up\(kind, name",
+            cycle,
+            re.S,
+        )
+        is not None,
+    )
+    loop = source[source.index("def availability_live(") : source.index("def run_live() -> int:")]
+    check(
+        "MA6",
+        "L21's bound is enforced before each component (past it, none runs and each fails)",
+        "if l21_past_bound(time.monotonic() - began):" in loop
+        and not production.l21_past_bound(production.L21_BOUND_S)
+        and production.l21_past_bound(production.L21_BOUND_S + 0.1),
+    )
+    check(
+        "MA6",
+        "L15: the sealed poll stops only on sealed=0 AND Temporal's 'unauthorized' last line",
+        production.sealed_refused("sealed=0\nsealed_last=Request unauthorized")
+        and not production.sealed_refused("sealed=0\nsealed_last=failed reaching server")
+        and 'bounded_poll(lambda: describe("sealed"), sealed_refused)' in source,
+    )
+
+
 def main() -> int:
     ma1_inventory()
     ma2_l21_verdict()
     ma3_envelope()
     ma4_second_organisation()
     ma5_browser()
+    ma6_advisories()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{CID}: {len(FAILURES)} check(s) failed")

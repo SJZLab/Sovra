@@ -2813,10 +2813,28 @@ def envelope_selftest() -> int:
         ("a service not measured under load", lambda m: m["load"].pop("postgres")),
         ("a metric not measured", lambda m: m["idle"]["postgres"].pop("connections")),
         ("a metric read as text", lambda m: m["idle"]["postgres"].update(memory_mib="80MiB")),
+        (
+            "a connection reading missing (None)",
+            lambda m: m["load"]["postgres"].update(connections=None),
+        ),
     ):
         faulty = json.loads(json.dumps(good))
         mutate(faulty)
         expect(f"fault '{label}' -> RED (P16)", bool(envelope_breaches(faulty, envelope)))
+    expect(
+        "P16 a probe that printed no count reads None, never 0",
+        connection_count("") is None
+        and connection_count("err") is None
+        and connection_count("7\n") == 7,
+    )
+    merged: dict[str, dict[str, Any]] = {}
+    _merge_max(merged, {"postgres": {"connections": 3}})
+    _merge_max(merged, {"postgres": {"connections": None}})
+    _merge_max(merged, {"postgres": {"connections": 9}})
+    expect(
+        "P16 a missing reading in any sample stays missing (None) after the max",
+        merged["postgres"]["connections"] is None,
+    )
     for label, bad in (("memory", "lots"), ("cpu", "12")):
         try:
             memory_mib(bad) if label == "memory" else cpu_percent(bad)
@@ -2854,7 +2872,7 @@ def stats_sample(targets: dict[str, str]) -> dict[str, dict[str, float]]:
     return found
 
 
-def connection_counts(targets: dict[str, str]) -> dict[str, int]:
+def connection_counts(targets: dict[str, str]) -> dict[str, int | None]:
     """Established TCP connections in each target's network namespace, read from a probe container
     that joins it (no tool is needed in the service's own image)."""
     from concurrent.futures import ThreadPoolExecutor
@@ -2874,18 +2892,26 @@ def connection_counts(targets: dict[str, str]) -> dict[str, int]:
             ],
             timeout=120,
         )
-        return int(out.stdout.strip()) if out.stdout.strip().isdigit() else None
+        return connection_count(out.stdout)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        counts = dict(zip(targets, pool.map(one, targets.values()), strict=True))
-    return {s: n for s, n in counts.items() if n is not None}
+        return dict(zip(targets, pool.map(one, targets.values()), strict=True))
 
 
-def _merge_max(into: dict[str, dict[str, float]], sample: dict[str, dict[str, float]]) -> None:
+def connection_count(stdout: str) -> int | None:
+    """The probe's count, or None when it printed none: a missing reading is never 0."""
+    text = stdout.strip()
+    return int(text) if text.isdigit() else None
+
+
+def _merge_max(into: dict[str, dict[str, Any]], sample: dict[str, dict[str, Any]]) -> None:
+    """The maximum per metric; a missing reading (None) in any sample stays None (a breach)."""
     for service, values in sample.items():
         slot = into.setdefault(service, {})
         for metric, value in values.items():
-            slot[metric] = max(slot.get(metric, value), value)
+            if metric in slot and slot[metric] is None:
+                continue
+            slot[metric] = None if value is None else max(slot.get(metric, value), value)
 
 
 def smoke_load(stop: Any, tally: dict[str, int]) -> None:

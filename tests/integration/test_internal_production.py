@@ -5233,6 +5233,14 @@ def forged_token() -> str:
     return f"{head}.{body}.{b64(sig)}"
 
 
+def sealed_refused(out: str) -> bool:
+    """L15's sealed probe: no answer (sealed=0) AND the CLI's last line is Temporal's refusal."""
+    last = next(
+        (ln.split("=", 1)[1] for ln in out.splitlines() if ln.startswith("sealed_last=")), ""
+    )
+    return "sealed=0" in out.splitlines() and "unauthorized" in last.lower()
+
+
 def bounded_poll(
     probe: Callable[[], str],
     done: Callable[[str], bool],
@@ -5280,6 +5288,22 @@ def bounded_poll_selftest() -> int:
         out = bounded_poll(probe, lambda o: o == "ok", sleep=waited.append)
         ok = len(seen) == want_calls and sum(waited) == want_wait and out == want_out
         print(f"{'ok  ' if ok else 'FAIL'} L15 bounded poll: {label}")
+        missed += 0 if ok else 1
+    for label, out, want in (
+        (
+            "sealed: no answer and Temporal's refusal",
+            "sealed=0\nsealed_last=Error: Request unauthorized.",
+            True,
+        ),
+        (
+            "fault 'sealed=0 from a failed connection, not a refusal' -> RED",
+            "sealed=0\nsealed_last=Error: failed reaching server",
+            False,
+        ),
+        ("fault 'the token still answered' -> RED", "sealed=1\nsealed_last=unauthorized", False),
+    ):
+        ok = sealed_refused(out) is want
+        print(f"{'ok  ' if ok else 'FAIL'} L15 sealed predicate: {label}")
         missed += 0 if ok else 1
     return missed
 
@@ -5600,7 +5624,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     before = describe("before")
     bao("operator", "seal", token=root)
     # Past one refresh (1m) against the seal: probed until refused (bounded).
-    sealed = bounded_poll(lambda: describe("sealed"), lambda out: "sealed=0" in out)
+    sealed = bounded_poll(lambda: describe("sealed"), sealed_refused)
     health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
     unsealed = unseal(unseal_key) if unseal_key else "no unseal key"
     # Past one refresh after the unseal: probed until accepted (bounded).
@@ -5612,13 +5636,10 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         "before=1" in before,
         before,
     )
-    sealed_last = next(
-        (ln.split("=", 1)[1] for ln in sealed.splitlines() if ln.startswith("sealed_last=")), ""
-    )
     live_check(
         "L15",
         "OpenBao sealed (sys/health 503) past one key refresh: Temporal refuses that token, issued before the seal (fail closed: the sealed issuer's error body empties its keys)",
-        "health=503" in health and "sealed=0" in sealed and "unauthorized" in sealed_last.lower(),
+        "health=503" in health and sealed_refused(sealed),
         health + sealed,
     )
     live_check(
@@ -7904,10 +7925,12 @@ def l21_temporal(phase: str, tag: str) -> dict[str, Any]:
             else ""
         )
         + f"out=$(temporal workflow describe -o json --namespace sovra --workflow-id {wid} $C --env-file /tmp/e 2>&1); "
-        'if echo "$out" | grep -q "failed reaching server"; then echo "read=failed reaching server"; '
+        # Raw counts only; temporal_read classifies them.
+        'echo "unreachable=$(echo "$out" | grep -c "failed reaching server")"; '
+        f'echo "found=$(echo "$out" | grep -c \'"workflowId": "{wid}"\')"; '
         # Running: the JSON form names its status (the text form prints none for a running one).
-        f'elif echo "$out" | grep -q \'"workflowId": "{wid}"\' && echo "$out" | grep -q WORKFLOW_EXECUTION_STATUS_RUNNING; then echo "read=ok"; '
-        'else echo "read=other:$(echo "$out" | tail -n 1 | cut -c1-160)"; fi; rm -f /tmp/e'
+        'echo "running=$(echo "$out" | grep -c WORKFLOW_EXECUTION_STATUS_RUNNING)"; '
+        'echo "last=$(echo "$out" | tail -n 1 | cut -c1-160)"; rm -f /tmp/e'
     )
     values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
     out = secret_probe_as_api(
@@ -7917,24 +7940,45 @@ def l21_temporal(phase: str, tag: str) -> dict[str, Any]:
         {f"{RELEASE}-temporal-tls-factory-api": "/f", L21_TOKEN_SECRET: "/t"},
     )
     lines: dict[str, Any] = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    lines["read"] = temporal_read(lines)
     if phase == "write":
         lines["write"] = "ok" if lines.get("write") == "1" else f"not started: {out[-300:]}"
     return lines
 
 
+def temporal_read(lines: dict[str, str]) -> str:
+    """The describe's answer: "failed reaching server" only when the CLI said so and named no
+    workflow; "ok" only for the workflow found RUNNING; anything else is "other:<last line>"."""
+    count = {k: lines.get(k, "") for k in ("unreachable", "found", "running")}
+    if count["unreachable"].isdigit() and int(count["unreachable"]) > 0 and count["found"] == "0":
+        return "failed reaching server"
+    if (
+        count["unreachable"] == "0"
+        and count["found"] not in ("", "0")
+        and count["running"] not in ("", "0")
+    ):
+        return "ok"
+    return "other:" + lines.get("last", "")[:160]
+
+
 def l21_openbao(ref: str, value: str) -> dict[str, Any]:
     """The product's secret resolution in the API pod (L12's): "ok" only for the written value;
     its typed refusal as `secret_backend_error` only with the resolver's own detail."""
-    out = resolve_in_api(ref, value)
+    return {"read": openbao_read(resolve_in_api(ref, value))}
+
+
+def openbao_read(out: str) -> str:
+    """ "ok" only for state=ok AND the written value (match=True); "secret_backend_error" only with
+    the resolver's own detail; anything else is "other"."""
     lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
     if lines.get("state") == "ok" and lines.get("match") == "True":
-        return {"read": "ok"}
+        return "ok"
     if (
         lines.get("state") == "secret_backend_error"
         and lines.get("detail") == "secret backend request failed"
     ):
-        return {"read": "secret_backend_error"}
-    return {"read": "other:" + out[-200:]}
+        return "secret_backend_error"
+    return "other:" + out[-200:]
 
 
 def l21_pods(name: str) -> list[str]:
@@ -7991,6 +8035,10 @@ def l21_up(kind: str, name: str, ready: bool = True) -> bool:
     return False
 
 
+def l21_past_bound(spent: float) -> bool:
+    return spent > L21_BOUND_S
+
+
 def availability_verdict(component: str, phases: dict[str, Any]) -> list[str]:
     """L21's verdict on one component: what fails, empty when it holds. The write and the
     dependent call before the kill succeed; the pod is gone; the call while it is gone ends with
@@ -8008,6 +8056,10 @@ def availability_verdict(component: str, phases: dict[str, Any]) -> list[str]:
         problems.append("the pod did not go away")
     if down.get("read") != typed:
         problems.append(f"while down: {down.get('read')!r}, not the typed {typed!r} (Law 17)")
+    if component == "openbao" and (phases.get("sealed") or {}).get("health") != "health=503":
+        problems.append(
+            f"back but not shown sealed (sys/health {(phases.get('sealed') or {}).get('health')!r})"
+        )
     if component == "openbao" and (phases.get("sealed") or {}).get("read") != typed:
         problems.append(
             f"back but sealed: {(phases.get('sealed') or {}).get('read')!r}, not {typed!r}"
@@ -8028,6 +8080,10 @@ def availability_verdict(component: str, phases: dict[str, Any]) -> list[str]:
             problems.append(
                 f"while Redis is down the review queue's read failed ({down.get('review_read')})"
             )
+        if after.get("review_read") != "records=1":
+            problems.append(
+                f"after Redis returned the review records are not there ({after.get('review_read')})"
+            )
         if phases.get("worker") != "Running":
             problems.append(f"Argilla's worker did not run again ({phases.get('worker')})")
     return problems
@@ -8042,17 +8098,34 @@ def _l21_good(component: str) -> dict[str, Any]:
         "after": {"read": "ok"},
     }
     if component == "openbao":
-        phases["sealed"] = {"read": typed}
+        phases["sealed"] = {"read": typed, "health": "health=503"}
     if component == "opensearch":
         phases["after"]["status"] = "search=opensearch"
     if component == "redis":
         phases["down"]["review_read"] = "records=1"
+        phases["after"]["review_read"] = "records=1"
         phases["worker"] = "Running"
     return phases
 
 
 # L21's own faults: (component, label, mutation of a good result).
 L21_FAULTS: list[tuple[str, str, Callable[[dict[str, Any]], None]]] = [
+    (
+        "openbao",
+        "back but not shown sealed (a pod not listening yet refuses the same way)",
+        lambda p: p["sealed"].update(health="error:ConnectionRefusedError"),
+    ),
+    (
+        "redis",
+        "the review records gone after Redis returned",
+        lambda p: p["after"].update(review_read="records=0"),
+    ),
+    ("mlflow", "no pod uid recorded before the kill", lambda p: p["pod"].update(uid_before=[])),
+    (
+        "opensearch",
+        "two pods serving after the recovery",
+        lambda p: p["pod"].update(uid_after=["uid-new", "uid-other"]),
+    ),
     (
         "mlflow",
         "MLflow's call succeeds while its pod is gone",
@@ -8151,6 +8224,66 @@ def availability_selftest() -> int:
         hit = bool(availability_verdict(component, phases))
         print(f"ok   fault '{label}' -> RED (L21)" if hit else f"FAIL fault '{label}' not detected")
         missed += 0 if hit else 1
+    for label, ok in (
+        (
+            "OpenBao: the written value resolves",
+            openbao_read("state=ok\nmatch=True\ndetail=") == "ok",
+        ),
+        (
+            "fault 'OpenBao resolves another value (match=False)' -> RED (L21)",
+            openbao_read("state=ok\nmatch=False\ndetail=") != "ok",
+        ),
+        (
+            "OpenBao: the resolver's typed refusal",
+            openbao_read(
+                "state=secret_backend_error\nmatch=False\ndetail=secret backend request failed"
+            )
+            == "secret_backend_error",
+        ),
+        (
+            "fault 'OpenBao: the typed state with another detail' -> RED (L21)",
+            openbao_read(
+                "state=secret_backend_error\nmatch=False\ndetail=secret backend is not configured in this environment"
+            )
+            != "secret_backend_error",
+        ),
+        (
+            "Temporal: down is the CLI's failed reaching server, no workflow",
+            temporal_read({"unreachable": "1", "found": "0", "running": "0"})
+            == "failed reaching server",
+        ),
+        (
+            "fault 'Temporal: an error that is not failed reaching server' -> RED (L21)",
+            temporal_read(
+                {
+                    "unreachable": "0",
+                    "found": "0",
+                    "running": "0",
+                    "last": "context deadline exceeded",
+                }
+            )
+            != "failed reaching server",
+        ),
+        (
+            "Temporal: after is the workflow found RUNNING",
+            temporal_read({"unreachable": "0", "found": "2", "running": "1"}) == "ok",
+        ),
+        (
+            "fault 'Temporal: the workflow found but not RUNNING' -> RED (L21)",
+            temporal_read({"unreachable": "0", "found": "2", "running": "0"}) != "ok",
+        ),
+        (
+            "fault 'Temporal: no output at all' -> RED (L21)",
+            temporal_read({}) not in ("ok", "failed reaching server"),
+        ),
+    ):
+        print(f"{'ok  ' if ok else 'FAIL'} L21 {label}")
+        missed += 0 if ok else 1
+    bound = not l21_past_bound(L21_BOUND_S) and l21_past_bound(L21_BOUND_S + 1)
+    print(
+        f"{'ok  ' if bound else 'FAIL'} L21 the bound: at it the next component runs, past it none"
+    )
+    missed += 0 if bound else 1
     covered = {c for c, _, _ in L21_FAULTS}
     if covered != set(AVAILABILITY):
         print(f"FAIL L21 faults cover {sorted(covered)}, not every component")
@@ -8169,10 +8302,17 @@ def _l21_cycle(
     phases: dict[str, Any] = {"write": write()}
     before = l21_pod_uids(name)
     gone = l21_down(kind, name)
-    phases["down"] = read("down")
-    back = l21_up(kind, name, ready=recover is None)
+    back = False
+    try:
+        phases["down"] = read("down")
+    finally:
+        # Never leave the component at zero replicas, whatever the call did.
+        back = l21_up(kind, name, ready=recover is None)
     if recover is not None:
-        phases["sealed"] = read("sealed")
+        # Back but sealed: confirmed sealed (sys/health 503, read as L12/L15 do) before its
+        # refusal is accepted; a pod not listening yet would refuse the same way.
+        health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
+        phases["sealed"] = {**read("sealed"), "health": health.strip()}
         recover()
     phases["pod"] = {
         "down": gone,
@@ -8247,6 +8387,16 @@ def availability_live(
         }
         kube("apply", "-f", "-", inp=json.dumps(manifest))
     for component in AVAILABILITY:
+        # The bound is enforced before each component: past it, nothing more is taken down and
+        # every component not yet run fails.
+        if l21_past_bound(time.monotonic() - began):
+            live_check(
+                "L21",
+                f"{component}: not run, the loop passed its bound ({L21_BOUND_S}s)",
+                False,
+                f"{time.monotonic() - began:.0f}s",
+            )
+            continue
         try:
             if component == "temporal":
                 if token.count(".") != 2:
