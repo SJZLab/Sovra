@@ -510,7 +510,8 @@ def config_suite() -> None:
             ).decode(),
         },
     )
-    client = storage().client()
+    client: Any = storage().client()
+    check("C4b ...with a 60 second request timeout", client._timeout == 60.0)
     check(
         "C4 the client is the FTF-R017 S3 client on the configured endpoint",
         type(client).__name__ == "S3Client",
@@ -588,7 +589,14 @@ class World:
         ).scalar_one()
         return int(highest) + 1
 
-    def scene(self, *, versions: int = 1, status: str = "ready", accepted: bool = True) -> Any:
+    def scene(
+        self,
+        *,
+        versions: int = 1,
+        status: str = "ready",
+        accepted: bool = True,
+        license_id: str = "apache-2.0",
+    ) -> Any:
         now = datetime.now(UTC)
         org, project_id, base_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         parents = [uuid.uuid4() for _ in range(versions)]
@@ -604,7 +612,7 @@ class World:
                     model_family="llama",
                     base_model_revision=REVISION,
                     weights_digest=BASE_DIGEST,
-                    license_id="apache-2.0",
+                    license_id=license_id,
                     license_accepted_by="owner@example.test" if accepted else None,
                     license_accepted_at=now if accepted else None,
                     trust_remote_code_allowed=False,
@@ -880,6 +888,13 @@ def _registration_cases(world: World) -> None:
         "package_license_is_not_the_base_artifacts",
         base=refs(two, license_id="mit"),
     )
+    for spelling in ("Apache-2.0", " apache-2.0 "):
+        refused(
+            f"D16b a base artifact whose license id is {spelling!r}, not the package's exact id",
+            world.scene(license_id=spelling),
+            "license_differs_from_base",
+            "package_license_is_not_the_base_artifacts",
+        )
     refused(
         "D17 a base artifact that does not exist",
         two,

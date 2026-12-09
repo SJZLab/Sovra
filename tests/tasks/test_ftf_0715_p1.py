@@ -871,13 +871,14 @@ def tokenizer_suite() -> None:
             refusal,
             reason,
         )
-    for label, edit in (
+    accepted: tuple[tuple[str, Callable[[dict[str, Any]], object] | None], ...] = (
         ("re-saved as it is (other bytes, same ids)", None),
         ("with its vocabulary as a list in id order", _as_unigram_list),
         ("with no added-token list, the added tokens in the vocabulary", _fold_added),
         ("with a null added-token list, the added tokens in the vocabulary", _fold_added_null),
-    ):
-        compiled, job = published_job(edit=edit)
+    )
+    for label, change in accepted:
+        compiled, job = published_job(edit=change)
         package = fp.build_adapter_package(
             job,
             job / "output",

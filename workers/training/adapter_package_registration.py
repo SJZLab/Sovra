@@ -247,15 +247,23 @@ def _check_built(package: AdapterPackage) -> None:
     """`package` is as `build_adapter_package` returns it: hash, bytes, digest and files agree."""
     document = dict(package.document)
     canonical = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
-    listed = [[f.name, f.size, f.sha256] for f in package.files]
-    if (
-        manifest_sha256(document) != package.manifest_sha256
-        or document.get("manifest_sha256") != package.manifest_sha256
-        or canonical != package.manifest_bytes
-        or document.get("weights_digest") != package.weights_digest
-        or document.get("files") != listed
-        or [f.name for f in package.files] != list(PACKAGED_FILES)
-    ):
+    found = (
+        manifest_sha256(document),
+        document.get("manifest_sha256"),
+        canonical,
+        document.get("weights_digest"),
+        document.get("files"),
+        [f.name for f in package.files],
+    )
+    built = (
+        package.manifest_sha256,
+        package.manifest_sha256,
+        package.manifest_bytes,
+        package.weights_digest,
+        [[f.name, f.size, f.sha256] for f in package.files],
+        list(PACKAGED_FILES),
+    )
+    if found != built:
         raise _fail("package_invalid", "package_is_not_a_built_package")
 
 
@@ -311,7 +319,7 @@ def _manifest_key(bucket: str, manifest_uri: object, organization_id: uuid.UUID)
         )
     except (ObjectKeyPolicyError, ValueError, IndexError):
         return None
-    return key if key == canonical else None
+    return key if (key,) == (canonical,) else None
 
 
 def read_package_manifest(
@@ -363,8 +371,8 @@ def _resolve(
             select(ModelVersion).where(
                 ModelVersion.project_id == project_id,
                 ModelVersion.trainable_artifact_id == base.id,
-                ModelVersion.weights_digest == base.weights_digest,
-                ModelVersion.base_model_revision == base.base_model_revision,
+                ModelVersion.weights_digest == base_facts["weights_digest"],
+                ModelVersion.base_model_revision == base_facts["base_model_revision"],
                 ModelVersion.import_kind == "full_weight",
             )
         )
@@ -424,11 +432,10 @@ def register_adapter_version(
     if not isinstance(organization_id, uuid.UUID) or not isinstance(project_id, uuid.UUID):
         raise _fail("package_invalid", "organization_or_project_is_not_a_uuid")
     expected = (
-        f"organizations/{organization_id}/{RESOURCE_TYPE}/{_package_id(package)}/{MANIFEST_FILE}"
+        package.manifest_sha256,
+        f"organizations/{organization_id}/{RESOURCE_TYPE}/{_package_id(package)}/{MANIFEST_FILE}",
     )
-    if stored.manifest_sha256 != package.manifest_sha256 or not stored.manifest_uri.endswith(
-        f"/{expected}"
-    ):
+    if (stored.manifest_sha256, "/".join(str(stored.manifest_uri).split("/")[-5:])) != expected:
         raise _fail("package_invalid", "stored_package_is_not_this_package")
     try:
         return _register(session_factory, organization_id, project_id, package, stored, actor)
@@ -456,7 +463,7 @@ def _register(
             )
         base, parent = _resolve(session, context, project_id, document)
         existing = session.execute(
-            select(TrainableArtifact).where(TrainableArtifact.source_uri == stored.manifest_uri)
+            select(TrainableArtifact).filter_by(source_uri=stored.manifest_uri)
         ).scalar_one_or_none()
         if existing is not None:
             version = session.execute(
