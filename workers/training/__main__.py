@@ -1606,6 +1606,9 @@ def _sweep_organizations(args: argparse.Namespace, environ: Mapping[str, str]) -
 # times --every ends the process (SIGALRM), so the container's restart policy applies.
 SWEEP_LIVENESS_FILE_ENV = "SOVRA_SWEEP_LIVENESS_FILE"
 PASS_DEADLINE_FACTOR = 5
+# FTF-R008-P2c-QW: the placement says the sweeper has no host process view (`unavailable`: a
+# Kubernetes pod without hostPID). Unset means the host's own view (the local Docker placement).
+SWEEP_GPU_PROCESS_VIEW_ENV = "SOVRA_SWEEP_GPU_PROCESS_VIEW"
 
 
 def _gpu_compute_devices(host: HostAccess) -> frozenset[str]:
@@ -1624,6 +1627,11 @@ def _gpu_compute_devices(host: HostAccess) -> frozenset[str]:
     if devices is None or not all(sweeper.GPU_UUID.fullmatch(d) for d in devices):
         raise RuntimeError("the GPU process list is malformed")
     return frozenset(devices)
+
+
+def _no_process_view() -> frozenset[str]:
+    """FTF-R008-P2c-QW: the placement gives no host process view: said as such, never read."""
+    raise sweeper.HostProcessViewUnavailable()
 
 
 def _overrun_line(request_id: str) -> bytes:
@@ -1672,6 +1680,9 @@ def _device_lease_sweep(
         if isinstance(attempts, bool) or not 1 <= attempts <= vt.DEFAULT_MAX_ATTEMPTS:
             raise ValueError(f"--max-attempts must be 1-{vt.DEFAULT_MAX_ATTEMPTS}")
         organizations = _sweep_organizations(args, environ)
+        process_view = environ.get(SWEEP_GPU_PROCESS_VIEW_ENV, "")
+        if process_view not in ("", "unavailable"):
+            raise ValueError(f"{SWEEP_GPU_PROCESS_VIEW_ENV} must be unset or unavailable")
     except (ValueError, TypeError) as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
@@ -1721,7 +1732,11 @@ def _device_lease_sweep(
                 sleep=VERIFIED_SLEEP,
                 on_event=_sweep_events(_event_to_stderr),
                 max_attempts=attempts,
-                gpu_devices=lambda: _gpu_compute_devices(probe_host),
+                gpu_devices=(
+                    _no_process_view
+                    if process_view == "unavailable"
+                    else lambda: _gpu_compute_devices(probe_host)
+                ),
                 active_devices_for=active_devices_for,
                 leases_for=lambda org: cast(
                     "sweeper.LocalLeases", LEASE_STORE(environ, _canonical_uuid(org))
