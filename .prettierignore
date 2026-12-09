@@ -6,3 +6,4 @@ docs/implementation/task-packets/
 spec/RELEASE_1.md
 FINE_TUNING_FACTORY_RELEASE_1.md
 pnpm-lock.yaml
+apps/web/components/dataset-factory/*.gen.ts

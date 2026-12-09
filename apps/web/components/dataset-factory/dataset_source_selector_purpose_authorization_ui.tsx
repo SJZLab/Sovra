@@ -64,20 +64,38 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import { Button, EmptyState, Field, PendingView, rbacText, useFocusNext } from "../ui";
+import {
+  Button,
+  EmptyState,
+  ErrorSummary,
+  Field,
+  PendingView,
+  rbacText,
+  useFocusNext,
+} from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
+import {
+  DIRECT_UPLOAD_TYPES,
+  INGESTION_TYPES,
+  buildSourceBody,
+  connectorOf,
+  fieldsFor,
+  initialSettings,
+  previewSettings,
+  problemText,
+  validateSettings,
+  type Problem,
+  type SettingsState,
+} from "./dataset_source_config";
+import { SOURCE_TYPES } from "./dataset_source_contract.gen";
+import { DatasetSourceIngestionPanel } from "./dataset_source_ingestion_panel_ui";
+import { DatasetSourceSettings, settingId } from "./dataset_source_settings_ui";
+import { t6 } from "./strings_h012_p6";
+import { t5 } from "./strings_h012_p5";
 
-// Section 6.8F's own literal enumeration -- redeclared to match
-// `dataset_source_connection_schema.py::ALLOWED_SOURCE_TYPES` exactly.
-export const DATASET_SOURCE_TYPES = [
-  "upload",
-  "s3",
-  "minio",
-  "database",
-  "agent_traces",
-  "production_conversations",
-  "api",
-] as const;
+// FTF-H012-P5: the API's own `ALLOWED_SOURCE_TYPES`, generated from
+// `dataset_source_connection_schema.py` (tools/gen_dataset_source_contract.py) -- never redeclared.
+export const DATASET_SOURCE_TYPES = SOURCE_TYPES;
 export type DatasetSourceType = (typeof DATASET_SOURCE_TYPES)[number];
 
 // `dataset_source_connection_schema.py::ALLOWED_PURPOSES`.
@@ -301,7 +319,13 @@ function DatasetSourceSelectorInner({
   const [securityClassification, setSecurityClassification] = useState<
     DatasetSourceSecurityClassification | ""
   >("");
-  const [credential, setCredential] = useState("");
+  // FTF-H012-P5: the selected type's connection settings and credentials, checked with the API's
+  // own rules. A field's problem is shown once the field was left or Review was tried (NN/g:
+  // inline validation on blur, never on every keystroke); Review focuses the error summary.
+  const [settings, setSettings] = useState<SettingsState>(initialSettings);
+  const [left, setLeft] = useState<Set<string>>(new Set());
+  const [reviewTried, setReviewTried] = useState(false);
+  const [reviewAttempts, setReviewAttempts] = useState(0);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -431,9 +455,29 @@ function DatasetSourceSelectorInner({
   const formIsReadyForReview =
     displayName.trim().length > 0 && purposes.size > 0 && securityClassification !== "";
 
+  const settingsProblems = validateSettings(sourceType, settings);
+  const shownProblems: Record<string, Problem> = Object.fromEntries(
+    Object.entries(settingsProblems).filter(
+      // Filter rows and the trace schema have no single field to leave: their problems show
+      // once Review was tried, never while they are being built (no premature alerts).
+      ([key]) => reviewTried || (left.has(key) && !key.startsWith("filter") && key !== "schema"),
+    ),
+  );
+  const summary = reviewTried
+    ? Object.entries(settingsProblems).map(([key, problem]) => ({
+        fieldId: key === "schema" ? "dataset-source-trace-schema" : settingId(key),
+        message: problemText(problem, locale),
+      }))
+    : [];
+
   function handleReview(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!formIsReadyForReview) {
+      return;
+    }
+    if (Object.keys(settingsProblems).length > 0) {
+      setReviewTried(true);
+      setReviewAttempts((n) => n + 1);
       return;
     }
     setCreateError(null);
@@ -449,7 +493,9 @@ function DatasetSourceSelectorInner({
     setDisplayName("");
     setPurposes(new Set());
     setSecurityClassification("");
-    setCredential("");
+    setSettings(initialSettings());
+    setLeft(new Set());
+    setReviewTried(false);
     setFormStep("form");
   }
 
@@ -468,7 +514,7 @@ function DatasetSourceSelectorInner({
             display_name: displayName,
             allowed_purposes: Array.from(purposes),
             security_classification: securityClassification,
-            ...(credential ? { credential } : {}),
+            ...buildSourceBody(sourceType, settings),
           }),
         },
       );
@@ -621,7 +667,8 @@ function DatasetSourceSelectorInner({
         )}
 
         {formStep === "form" && (
-          <form onSubmit={handleReview} data-testid="dataset-source-form">
+          <form onSubmit={handleReview} data-testid="dataset-source-form" noValidate>
+            <ErrorSummary errors={summary} locale={locale} submitCount={reviewAttempts} />
             {/* FTF-UX02 round-2 pre-review round 1 (LABELS-ABOVE-FIELDS): block labels, same fix
                 as `Field` itself -- real layout, not DOM order, is what NN/g forms measures. */}
             <label
@@ -636,11 +683,20 @@ function DatasetSourceSelectorInner({
               value={sourceType}
               onChange={(event) => setSourceType(event.target.value as DatasetSourceType)}
             >
-              {DATASET_SOURCE_TYPES.map((type) => (
-                <option key={type} value={type}>
-                  {vocabLabel(type, locale)}
-                </option>
-              ))}
+              <optgroup label={t5("ingestionGroup", locale)}>
+                {INGESTION_TYPES.map((type) => (
+                  <option key={type} value={type}>
+                    {vocabLabel(type, locale)}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label={t5("uploadGroup", locale)}>
+                {DIRECT_UPLOAD_TYPES.map((type) => (
+                  <option key={type} value={type}>
+                    {vocabLabel(type, locale)}
+                  </option>
+                ))}
+              </optgroup>
             </select>
 
             <Field
@@ -652,17 +708,6 @@ function DatasetSourceSelectorInner({
               value={displayName}
               onChange={(event) => setDisplayName(event.target.value)}
               required
-            />
-
-            <Field
-              id="dataset-source-credential"
-              data-testid="dataset-source-credential-input"
-              label={phrase("credentialLabel", locale)}
-              requirement="optional"
-              locale={locale}
-              type="password"
-              value={credential}
-              onChange={(event) => setCredential(event.target.value)}
             />
 
             <fieldset data-testid="dataset-source-purposes-fieldset">
@@ -704,9 +749,22 @@ function DatasetSourceSelectorInner({
               ))}
             </select>
 
+            <DatasetSourceSettings
+              type={sourceType}
+              state={settings}
+              onChange={setSettings}
+              shown={shownProblems}
+              onLeave={(key) => setLeft((previous) => new Set(previous).add(key))}
+              locale={locale}
+            />
+
             <Button
               type="submit"
               data-testid="dataset-source-review-button"
+              // FTF-H012-P5: a mouse press keeps focus in the field being edited, so its blur
+              // check (which adds an error line above) cannot shift this button away before the
+              // click lands; the click itself then checks every field and shows the summary.
+              onMouseDown={(event) => event.preventDefault()}
               disabled={!formIsReadyForReview}
             >
               {phrase("reviewButton", locale)}
@@ -715,7 +773,10 @@ function DatasetSourceSelectorInner({
         )}
 
         {formStep === "preview" && (
-          <div data-testid="dataset-source-preview">
+          // FTF-H012-P5 (pre-review r1, OVERFLOW-LONG-NAMES): every reviewed value wraps -- the
+          // API's longest valid names (a 63-character bucket, a 200-character display name) never
+          // push the page sideways (WCAG 1.4.10 reflow).
+          <div data-testid="dataset-source-preview" style={{ overflowWrap: "anywhere" }}>
             <p data-testid="dataset-source-preview-notice">{phrase("previewNotice", locale)}</p>
             <dl>
               <dt>{phrase("previewSourceTypeLabel", locale)}</dt>
@@ -728,7 +789,7 @@ function DatasetSourceSelectorInner({
               </dd>
               <dt>{phrase("previewCredentialScopeLabel", locale)}</dt>
               <dd data-testid="dataset-source-preview-credential">
-                {credential
+                {fieldsFor(sourceType).secrets.length > 0
                   ? phrase("credentialProvided", locale)
                   : phrase("credentialNotProvided", locale)}
               </dd>
@@ -742,6 +803,29 @@ function DatasetSourceSelectorInner({
               <dd data-testid="dataset-source-preview-security-classification">
                 {vocabLabel(securityClassification, locale)}
               </dd>
+              {connectorOf(sourceType) !== null ? (
+                <>
+                  <dt>{t5("previewSettingsLabel", locale)}</dt>
+                  <dd data-testid="dataset-source-preview-settings">
+                    <dl>
+                      {previewSettings(sourceType, settings).map(([label, value]) => (
+                        <div key={label}>
+                          <dt>{t5(label, locale)}</dt>
+                          <dd dir="ltr" style={{ overflowWrap: "anywhere" }}>
+                            <bdi>{value}</bdi>
+                          </dd>
+                        </div>
+                      ))}
+                      {settings.filters.length > 0 && connectorOf(sourceType) === "database" ? (
+                        <div>
+                          <dt>{t5("dbFilters", locale)}</dt>
+                          <dd>{t5("previewFilters", locale, { n: settings.filters.length })}</dd>
+                        </div>
+                      ) : null}
+                    </dl>
+                  </dd>
+                </>
+              ) : null}
             </dl>
             <Button
               variant="secondary"
@@ -814,6 +898,20 @@ function DatasetSourceSelectorInner({
             <p role="alert" data-testid="dataset-source-authorization-error">
               {authorizeMessage}
             </p>
+          )}
+          {/* FTF-H012-P6: imports from the selected source (never from a direct upload). */}
+          {connectorOf(selectedConnection.source_type) !== null ? (
+            <DatasetSourceIngestionPanel
+              key={selectedConnection.id}
+              apiBaseUrl={apiBaseUrl}
+              organizationId={organizationId}
+              projectId={projectId}
+              connectionId={selectedConnection.id}
+              allowedPurposes={selectedConnection.allowed_purposes}
+              locale={locale}
+            />
+          ) : (
+            <p data-testid="ingestion-upload-note">{t6("uploadNote", locale)}</p>
           )}
         </section>
       )}
