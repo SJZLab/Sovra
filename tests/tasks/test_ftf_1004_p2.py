@@ -124,6 +124,9 @@ class Registry:
         mine = lambda v: getattr(v, "id", None) in self.versions  # noqa: E731
 
         def get_model_version(session: Any, context: Any, project_id: Any, version_id: Any) -> Any:
+            # the gate never looks a version up by a null id (an adapter with no recorded base
+            # is refused before its base is read)
+            assert isinstance(version_id, uuid.UUID), "a model version is read by a UUID only"
             found = self.versions.get(version_id)
             if found is None:
                 return before["get_model_version"](session, context, project_id, version_id)
@@ -452,7 +455,7 @@ def refusals(fx: Any, gate: Any, factory: Any, registry: Registry) -> None:
         case.store.approve = approve
         store.get_model_version = parent_differs
         try:
-            result = case.start("other-base", serving({"tone": other_base}))
+            result = bounded(case, "other-base", serving({"tone": other_base}))
         finally:
             store.get_model_version = real
         check(
@@ -467,7 +470,7 @@ def refusals(fx: Any, gate: Any, factory: Any, registry: Registry) -> None:
     def files_refused(label: str, uri: str, code: str, **over: Any) -> None:
         version = registry.add(uri)
         case = p2.Case(fx, gate, factory)
-        result = case.start("files", serving({"tone": version}, **over))
+        result = bounded(case, "files", serving({"tone": version}, **over))
         check(
             f"{label}: REFUSED {code} (got {result.status} {result.code})",
             (result.status, result.code) == ("REFUSED", code) and nothing_started(case),
@@ -515,7 +518,7 @@ def refusals(fx: Any, gate: Any, factory: Any, registry: Registry) -> None:
         t1004.lora_weights(8) + b"x"
     )
     case = p2.Case(fx, gate, factory)
-    result = case.start("drift", serving({"tone": drifted}))
+    result = bounded(case, "drift", serving({"tone": drifted}))
     check(
         f"adapter files that no longer hash to the recorded digest: REFUSED artifact_digest_mismatch ({result.status} {result.code})",
         (result.status, result.code) == ("REFUSED", "artifact_digest_mismatch")
@@ -523,14 +526,14 @@ def refusals(fx: Any, gate: Any, factory: Any, registry: Registry) -> None:
     )
     # one set of weights under two route names
     case = p2.Case(fx, gate, factory)
-    result = case.start("alias", serving({"tone": good, "tone2": good}))
+    result = bounded(case, "alias", serving({"tone": good, "tone2": good}))
     check(
         f"one adapter version under two route names: {REFUSED} ({result.status} {result.code})",
         (result.status, result.code) == REFUSED and nothing_started(case),
     )
     twin = registry.add("adapters/p2-tone")
     case = p2.Case(fx, gate, factory)
-    result = case.start("alias-dir", serving({"tone": good, "tone2": twin}))
+    result = bounded(case, "alias-dir", serving({"tone": good, "tone2": twin}))
     check(
         f"two versions that are one directory, under two route names: {REFUSED} ({result.status} {result.code})",
         (result.status, result.code) == REFUSED and nothing_started(case),
@@ -544,7 +547,7 @@ def refusals(fx: Any, gate: Any, factory: Any, registry: Registry) -> None:
         ),
     ):
         case = p2.Case(fx, gate, factory)
-        result = case.start("inject", document)
+        result = bounded(case, "inject", document)
         check(
             f"{label}: refused, nothing started ({result.status} {result.code})",
             result.status == "REFUSED" and nothing_started(case),
@@ -552,7 +555,7 @@ def refusals(fx: Any, gate: Any, factory: Any, registry: Registry) -> None:
     # the store being unreachable while an adapter is resolved is a block, never a refusal
     case = p2.Case(fx, gate, factory)
     case.store.unreachable.add("approve_adapter")
-    result = case.start("store", serving({"tone": good}))
+    result = bounded(case, "store", serving({"tone": good}))
     check(
         f"store unreachable while resolving an adapter: BLOCKED store_unavailable ({result.status} {result.code})",
         (result.status, result.code) == ("BLOCKED", "store_unavailable")
@@ -639,6 +642,55 @@ def readiness(fx: Any, gate: Any, factory: Any, registry: Registry) -> None:
     )
 
 
+def roots_and_reuse(fx: Any, gate: Any, factory: Any, registry: Registry) -> None:
+    """An adapter found under more than one approved root is refused; a base-only start after an
+    adapter start on the same controller does no adapter re-check."""
+    import shutil
+    import tempfile
+
+    tone = registry.add("adapters/p2-tone")
+    second = Path(tempfile.mkdtemp(dir=fx.base)) / "approved2"
+    shutil.copytree(fx.root / "adapters/p2-tone", second / "adapters/p2-tone")
+    case = p2.Case(fx, gate, factory)
+    twice = vc.ServingController(
+        organization_id=p2.ORG,
+        settings=__import__("dataclasses").replace(case.settings, approved_roots=(fx.root, second)),
+        store=case.store,
+        secrets_source=case.secret,
+        provider=case.provider,
+        validate=lambda compiled: None,
+    )
+    result = twice._compile(
+        case.store.approve(p2.PROJECT, p2.VERSION),
+        "k",
+        serving({"tone": tone}),
+        {"tone": case.store.approve_adapter(p2.PROJECT, tone)},
+    )
+    check(
+        f"an adapter present under two approved roots: REFUSED path_not_approved ({result})",
+        isinstance(result, vc.ServingOutcome)
+        and (result.status, result.code) == ("REFUSED", "path_not_approved"),
+    )
+    base, adapters = (
+        case.store.approve(p2.PROJECT, p2.VERSION),
+        {"tone": case.store.approve_adapter(p2.PROJECT, tone)},
+    )
+    case.controller._compile(base, "k", serving({"tone": tone}), adapters)
+    target = fx.root / "adapters/p2-tone/adapter_model.safetensors"
+    original = target.read_bytes()
+    target.write_bytes(original + b"changed")
+    try:
+        armed = case.controller._before_launch()
+        case.controller._compile(base, "k", dict(p2.SERVING), {})
+        disarmed = case.controller._before_launch()
+    finally:
+        target.write_bytes(original)
+    check(
+        f"the re-check belongs to the start that compiled adapters; a base-only start has none ({armed} {disarmed})",
+        armed == "artifact_digest_mismatch" and disarmed is None,
+    )
+
+
 def gate_unit(gate: Any) -> None:
     """The base gate's judgement of an adapter version, and the adapter gate's argument check."""
     code = p2.code_of
@@ -682,6 +734,7 @@ def main() -> None:
                 refusals(fx, gate, factory, registry)
                 before_launch(fx, gate, factory, registry)
                 readiness(fx, gate, factory, registry)
+                roots_and_reuse(fx, gate, factory, registry)
                 gate_unit(gate)
             finally:
                 restore()
