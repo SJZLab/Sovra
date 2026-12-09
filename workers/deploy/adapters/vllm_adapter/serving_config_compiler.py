@@ -254,6 +254,8 @@ class PinnedParserResult:
     namespace: Mapping[str, Any]
     engine: Mapping[str, Any]
     switches: Mapping[str, bool]
+    # FTF-1006-P2: the tool-call parser names the pinned release itself registers
+    tool_parsers: tuple[str, ...] = ()
 
 
 # -- the configuration allow-list ----------------------------------------------------------------
@@ -1061,6 +1063,14 @@ def validate_with_pinned_vllm(
         raise _fail("vllm_config_drifted", "parser_changed_an_emitted_value")
     if result.get("engine") != dict(compiled.expected_engine):
         raise _fail("vllm_config_drifted", "engine_arguments_changed_an_emitted_value")
+    listed = result.get("tool_parsers")
+    registered = (
+        tuple(listed) if type(listed) is list and all(type(name) is str for name in listed) else ()
+    )
+    if compiled.tool_call_parser is not None and compiled.tool_call_parser not in registered:
+        # FTF-1006-P2: the pinned release's own registry does not know the compiled parser (or
+        # did not report its registry): never launched with it
+        raise _fail("vllm_config_rejected", "tool_call_parser_not_registered_in_pinned_engine")
     return PinnedParserResult(
         record_sha256=qualified[1],
         vllm_version=result["vllm_version"],
@@ -1068,6 +1078,7 @@ def validate_with_pinned_vllm(
         namespace=MappingProxyType(result["namespace"]),
         engine=MappingProxyType(result["engine"]),
         switches=MappingProxyType(result["switches"]),
+        tool_parsers=registered,
     )
 
 
