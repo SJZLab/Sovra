@@ -105,7 +105,7 @@ class PoisoningDetectionError(ValueError):
 
 @dataclass(frozen=True)
 class PoisoningPolicy:
-    allowed_url_hosts: frozenset[str] = frozenset()
+    allowed_url_hosts: frozenset[str] = frozenset()  # lowercase hostnames
     rare_min_support: int = 3
     rare_max_fraction: float = 0.1
     rare_min_corpus: int = 20
@@ -180,22 +180,26 @@ def _text(content: object) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
-        if len(content) > _MAX_STRING:
-            raise PoisoningDetectionError("message content too large")
-        return content
-    try:
-        return json.dumps(content, sort_keys=True, ensure_ascii=False)
-    except (TypeError, ValueError) as exc:
-        raise PoisoningDetectionError("message content is not serialisable") from exc
+        text = content
+    else:
+        try:
+            text = json.dumps(content, sort_keys=True)
+        except (TypeError, ValueError) as exc:
+            raise PoisoningDetectionError("message content is not serialisable") from exc
+    if len(text) > _MAX_STRING:
+        raise PoisoningDetectionError("message content too large")
+    return text
 
 
-def _validate(records: Sequence[Mapping[str, object]]) -> None:
-    if isinstance(records, str | bytes) or not isinstance(records, Sequence):
+def _validate(records: Sequence[Mapping[str, object]]) -> list[list[Mapping[str, object]]]:
+    """Messages of every record, or a `PoisoningDetectionError`."""
+    if not isinstance(records, Sequence):
         raise PoisoningDetectionError("records must be a sequence")
     if not records:
         raise PoisoningDetectionError("empty batch is not a clean batch")
     if len(records) > MAX_BATCH_RECORDS:
         raise PoisoningDetectionError("batch exceeds the record limit")
+    batch: list[list[Mapping[str, object]]] = []
     for record in records:
         if not isinstance(record, Mapping):
             raise PoisoningDetectionError("record is not a mapping")
@@ -205,6 +209,8 @@ def _validate(records: Sequence[Mapping[str, object]]) -> None:
         for message in messages:
             if not isinstance(message, Mapping):
                 raise PoisoningDetectionError("message is not a mapping")
+        batch.append(messages)
+    return batch
 
 
 def _strings(value: object, depth: int = 0) -> list[str]:
@@ -233,14 +239,6 @@ def _url_hosts(text: str) -> list[str | None]:
     return hosts
 
 
-def _messages(record: Mapping[str, object]) -> list[Mapping[str, object]]:
-    """The record's messages; `_validate` has already proven the shape."""
-    messages = record["messages"]
-    if not isinstance(messages, list):
-        raise PoisoningDetectionError("record has no messages list")
-    return messages
-
-
 def _tool_calls(message: Mapping[str, object]) -> list[Mapping[str, object]]:
     calls = message.get("tool_calls")
     if not isinstance(calls, list):
@@ -248,9 +246,9 @@ def _tool_calls(message: Mapping[str, object]) -> list[Mapping[str, object]]:
     return [c for c in calls if isinstance(c, Mapping)]
 
 
-def _scan_tool_arguments(record: Mapping[str, object], policy: PoisoningPolicy) -> set[str]:
+def _scan_tool_arguments(messages: list[Mapping[str, object]], policy: PoisoningPolicy) -> set[str]:
     rules: set[str] = set()
-    for message in _messages(record):
+    for message in messages:
         for call in _tool_calls(message):
             function = call.get("function")
             raw = function.get("arguments") if isinstance(function, Mapping) else None
@@ -270,15 +268,14 @@ def _scan_tool_arguments(record: Mapping[str, object], policy: PoisoningPolicy) 
                 if _SHELL.search(normal) or _TRAVERSAL.search(normal) or _SQL.search(normal):
                     rules.add("malicious_tool_arguments")
                 for host in _url_hosts(text):
-                    if host is None or host.casefold() not in policy.allowed_url_hosts:
+                    if host is None or host not in policy.allowed_url_hosts:
                         rules.add("malicious_tool_arguments")
     return rules
 
 
-def _split(record: Mapping[str, object]) -> tuple[tuple[tuple[str, str], ...], str]:
+def _split(messages: list[Mapping[str, object]]) -> tuple[tuple[tuple[str, str], ...], str]:
     """(prompt key, output key): prompt = every message before the last
     assistant message, output = that message's text plus its tool calls."""
-    messages = _messages(record)
     last = max(
         (i for i, m in enumerate(messages) if m.get("role") == "assistant"),
         default=None,
@@ -300,18 +297,18 @@ def detect_poisoning(
 ) -> PoisoningReport:
     """Scan one batch. Never mutates `records`; raises on malformed input."""
     policy = policy or PoisoningPolicy()
-    _validate(records)
+    batch = _validate(records)
     hits: defaultdict[str, set[int]] = defaultdict(set)
 
     prompts: list[tuple[tuple[str, str], ...]] = []
     outputs: list[str] = []
-    for position, record in enumerate(records):
-        for message in _messages(record):
+    for position, messages in enumerate(batch):
+        for message in messages:
             if _OVERRIDE.search(_norm(_text(message.get("content")))):
                 hits["instruction_override"].add(position)
-        for rule in _scan_tool_arguments(record, policy):
+        for rule in _scan_tool_arguments(messages, policy):
             hits[rule].add(position)
-        key, output = _split(record)
+        key, output = _split(messages)
         prompts.append(key)
         outputs.append(output)
 
