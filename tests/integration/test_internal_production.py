@@ -276,8 +276,10 @@ BOUNDARY_PROCESSES = {"factory-api", "training-worker", "evaluation-worker", "or
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")
 # FTF-H027-P3c-3a: the resolver the release's pods use (the values this proof installs with): a
 # non-forwarding stand-in outside the release, at a fixed Service address.
+# The stand-in's pods carry the chart's default resolver label in their OWN namespace (Helm merges
+# a values map into the default, so another label would be added to the default, not replace it).
 DNS_NAMESPACE = "sovra-dns"
-DNS_LABELS = {"app.kubernetes.io/name": "sovra-dns"}
+DNS_LABELS = {"k8s-app": "kube-dns"}
 DNS_SERVER = "10.96.0.53"
 DNS_PUBLIC_NAME = "example.com"
 

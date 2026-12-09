@@ -189,7 +189,6 @@ def chart_problems(texts: dict[str, Any]) -> list[str]:
         dns = yaml.safe_load(texts[name]).get("clusterDns") or {}
         if dns != {
             "namespace": "sovra-dns",
-            "podLabels": {"app.kubernetes.io/name": "sovra-dns"},
             "nameservers": ["10.96.0.53"],
         }:
             found.append(f"{name}: the CI resolver is {dns}")
