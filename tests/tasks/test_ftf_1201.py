@@ -580,6 +580,162 @@ print("STATE=" + result.state.value)
         )
 
 
+# -- FTF-1201-F1: the shapes a real LiteLLM (1.81, the release the live proof pins) answers ----
+
+# a self-lookup by an admin user's key, and by the master key: no user record in place
+_REAL_SELF_LOOKUP_NO_USER = b'{"user_id":null,"user_info":null,"keys":[],"teams":[]}'
+
+
+def _real_gateway(
+    *,
+    key_info: tuple[int, bytes] = (200, b'{"key":"h","info":{"user_id":"sovra-mgmt"}}'),
+    user_record: tuple[int, bytes] = (
+        200,
+        b'{"user_id":"sovra-mgmt","user_info":{"user_id":"sovra-mgmt","user_role":"proxy_admin"}}',
+    ),
+    self_lookup: bytes = _REAL_SELF_LOOKUP_NO_USER,
+    seen: list[str] | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    class _Real(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+        def _respond(self, status: int, body: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if seen is not None:
+                seen.append(self.path)
+            if self.headers.get("Authorization", "") != f"Bearer {_SECRET_VALUE}":
+                self._respond(401, b'{"error":"invalid token"}')
+            elif self.path == "/user/info":
+                self._respond(200, self_lookup)
+            elif self.path == "/key/info":
+                self._respond(*key_info)
+            elif self.path == "/user/info?user_id=sovra-mgmt":
+                self._respond(*user_record)
+            else:
+                self._respond(404, b"")
+
+    return _Real
+
+
+def _detect_against(handler: type[BaseHTTPRequestHandler]) -> object:
+    server = _start_https_server(handler, _TRUSTED_LEAF, _TRUSTED_KEY)
+    port = server.server_address[1]
+    return detect_registration_capability(
+        base_url=f"https://127.0.0.1:{port}",
+        secret_ref=_secret_ref(),
+        secret_config=_SECRET_CONFIG,
+        policy=_policy_for(port),
+    )
+
+
+def test_real_admin_key_is_read_through_its_user() -> None:
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    seen: list[str] = []
+    result = _detect_against(_real_gateway(seen=seen))
+    check(
+        "FTF-1201-F1",
+        f"a real admin user's key (self-lookup has no user record) is read through /key/info "
+        f"and its own user's record: management_capable ({getattr(result, 'state', None)}, {seen})",
+        getattr(result, "state", None) == RegistrationCapabilityState.MANAGEMENT_CAPABLE
+        and getattr(result, "observed_role", None) == "proxy_admin"
+        and seen == ["/user/info", "/key/info", "/user/info?user_id=sovra-mgmt"],
+    )
+
+
+def test_real_shapes_never_invent_capability() -> None:
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    malformed = RegistrationCapabilityState.MALFORMED_RESPONSE
+    cases = (
+        (
+            "the master key: the gateway keeps no key record for it",
+            {"key_info": (404, b"{}")},
+            malformed,
+        ),
+        (
+            "a key with no user",
+            {"key_info": (200, b'{"key":"h","info":{"user_id":null}}')},
+            malformed,
+        ),
+        ("a key record that is not JSON", {"key_info": (200, b"no")}, malformed),
+        (
+            "a key lookup the gateway refuses",
+            {"key_info": (403, b"{}")},
+            RegistrationCapabilityState.FORBIDDEN,
+        ),
+        (
+            "a key lookup that fails",
+            {"key_info": (500, b"{}")},
+            RegistrationCapabilityState.UNAVAILABLE,
+        ),
+        (
+            "the user is an internal user",
+            {
+                "user_record": (
+                    200,
+                    b'{"user_info":{"user_id":"sovra-mgmt","user_role":"internal_user"}}',
+                )
+            },
+            RegistrationCapabilityState.INFERENCE_ONLY,
+        ),
+        (
+            "the user is a read-only admin",
+            {
+                "user_record": (
+                    200,
+                    b'{"user_info":{"user_id":"sovra-mgmt","user_role":"proxy_admin_viewer"}}',
+                )
+            },
+            RegistrationCapabilityState.INFERENCE_ONLY,
+        ),
+        (
+            "the record returned is another user's",
+            {
+                "user_record": (
+                    200,
+                    b'{"user_info":{"user_id":"someone-else","user_role":"proxy_admin"}}',
+                )
+            },
+            malformed,
+        ),
+        (
+            "the user record has no role",
+            {"user_record": (200, b'{"user_info":{"user_id":"sovra-mgmt"}}')},
+            malformed,
+        ),
+        ("the user record is missing", {"user_record": (404, b"{}")}, malformed),
+        (
+            "the user lookup is refused",
+            {"user_record": (403, b"{}")},
+            RegistrationCapabilityState.FORBIDDEN,
+        ),
+        (
+            "the user lookup fails",
+            {"user_record": (502, b"{}")},
+            RegistrationCapabilityState.UNAVAILABLE,
+        ),
+        (
+            "a self-lookup without the user_info key is not followed",
+            {"self_lookup": b'{"spend": 12.5}'},
+            malformed,
+        ),
+    )
+    for label, shape, expected in cases:
+        result = _detect_against(_real_gateway(**shape))
+        check(
+            "FTF-1201-F1",
+            f"{label}: {expected.value} (got {getattr(result, 'state', None)})",
+            getattr(result, "state", None) == expected,
+        )
+
+
 def test_network_calls_go_through_the_gateway_surface() -> None:
     import ast
 

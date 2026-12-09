@@ -59,6 +59,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Final
+from urllib.parse import urlencode
 
 from packages.litellm_client.gateway_transport import gateway_fetch
 from packages.litellm_client.secret_manager_integration import (
@@ -81,6 +82,7 @@ __all__ = [
 ]
 
 _USER_INFO_PATH = "/user/info"
+_KEY_INFO_PATH = "/key/info"
 _DEFAULT_TIMEOUT_SECONDS = 10.0
 
 # The only role LiteLLM's own documented proxy RBAC model grants
@@ -215,6 +217,101 @@ def _extract_observed_role(payload: object) -> str | None:
     return None
 
 
+def _names_no_user(payload: object) -> bool:
+    """The real self-lookup answer for a key the gateway does not resolve to a user record in
+    place: `user_info` present and null."""
+    return isinstance(payload, dict) and "user_info" in payload and payload["user_info"] is None
+
+
+def _get_json(
+    url: str, policy: ConnectionPolicy, *, headers: dict[str, str], timeout: float
+) -> tuple[int, object]:
+    """(status, parsed JSON body or None). A connection failure or a policy refusal raises
+    exactly as `gateway_fetch` does."""
+    response = gateway_fetch(url, policy, headers=headers, timeout=timeout)
+    try:
+        return response.status, json.loads(response.body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return response.status, None
+
+
+def _role_of_calling_user(
+    base_url: str,
+    policy: ConnectionPolicy,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    checked_at: datetime,
+) -> str | None | RegistrationCapabilityResult:
+    """The `user_role` of the user the calling key belongs to, or None when the gateway names
+    none (then MALFORMED_RESPONSE, as before), or a finished typed result. The master key and
+    a key the gateway does not know as a user key never become capable here."""
+    base = base_url.rstrip("/")
+    try:
+        status, key_info = _get_json(
+            f"{base}{_KEY_INFO_PATH}", policy, headers=headers, timeout=timeout
+        )
+        info = key_info.get("info") if isinstance(key_info, dict) else None
+        user_id = info.get("user_id") if isinstance(info, dict) else None
+        if status in (401, 403):
+            return RegistrationCapabilityResult(
+                RegistrationCapabilityState.FORBIDDEN,
+                None,
+                "gateway denied the key lookup of the capability-detection probe",
+                checked_at,
+            )
+        if status == 404 or (status == 200 and (type(user_id) is not str or not user_id)):
+            # the master key (no key record) or a key with no user: no role can be read
+            return None
+        if status != 200:
+            return RegistrationCapabilityResult(
+                RegistrationCapabilityState.UNAVAILABLE,
+                None,
+                f"gateway returned unexpected status {status} to the key lookup",
+                checked_at,
+            )
+        status, user = _get_json(
+            f"{base}{_USER_INFO_PATH}?{urlencode({'user_id': user_id})}",
+            policy,
+            headers=headers,
+            timeout=timeout,
+        )
+    except OutboundGuardError:
+        return RegistrationCapabilityResult(
+            RegistrationCapabilityState.UNAVAILABLE,
+            None,
+            "gateway connection failed",
+            checked_at,
+        )
+    except OutboundPolicyError:
+        return RegistrationCapabilityResult(
+            _at_contract_edge(_InternalOutcome.DESTINATION_DENIED),
+            None,
+            REFUSED_BY_POLICY_DETAIL,
+            checked_at,
+        )
+    if status in (401, 403):
+        return RegistrationCapabilityResult(
+            RegistrationCapabilityState.FORBIDDEN,
+            None,
+            "gateway denied the user lookup of the capability-detection probe",
+            checked_at,
+        )
+    if status not in (200, 404):
+        return RegistrationCapabilityResult(
+            RegistrationCapabilityState.UNAVAILABLE,
+            None,
+            f"gateway returned unexpected status {status} to the user lookup",
+            checked_at,
+        )
+    record = user.get("user_info") if isinstance(user, dict) else None
+    if status != 200 or not isinstance(record, dict) or record.get("user_id") != user_id:
+        # only the record of exactly the calling key's user counts
+        return None
+    role = record.get("user_role")
+    return role if isinstance(role, str) else None
+
+
 def detect_registration_capability(
     *,
     base_url: str,
@@ -290,6 +387,16 @@ def detect_registration_capability(
         )
 
     observed_role = _extract_observed_role(payload)
+    if observed_role is None and _names_no_user(payload):
+        # FTF-1201-F1: a real LiteLLM (1.81) answers a self-lookup by an admin user's key with
+        # `user_info: null` (it would list every user instead): read the calling key's own user
+        # (`/key/info`) and then that user's record (`/user/info?user_id=`)
+        looked_up = _role_of_calling_user(
+            base_url, policy, headers=headers, timeout=timeout, checked_at=checked_at
+        )
+        if isinstance(looked_up, RegistrationCapabilityResult):
+            return looked_up
+        observed_role = looked_up
     if observed_role is None:
         return RegistrationCapabilityResult(
             RegistrationCapabilityState.MALFORMED_RESPONSE,
