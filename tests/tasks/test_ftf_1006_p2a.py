@@ -30,7 +30,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -89,7 +89,7 @@ def infer_suite() -> None:
         got = tcp.infer_tool_call_parser(template)
         check(f"infer: {label} -> {parser} (got {got})", got == parser)
     for not_text in (5, ["tools <tool_call>"], {"chat_template": HERMES}, HERMES.encode()):
-        got = tcp.infer_tool_call_parser(not_text)
+        got = tcp.infer_tool_call_parser(cast(Any, not_text))
         check(
             f"infer: a template that is not text ({type(not_text).__name__}) -> None", got is None
         )
