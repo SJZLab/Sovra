@@ -2507,6 +2507,777 @@
     }
    },
    "field": "schema"
+  },
+  {
+   "name": "database: IPv6 host '::1' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "::1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '::' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "::",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '1:2:3:4:5:6:7:8' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1:2:3:4:5:6:7:8",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "1:2:3:4:5:6:7:8",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '[fd00::5]' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "[fd00::5]",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "[fd00::5]",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host 'fe80::1%eth0' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "fe80::1%eth0",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "fe80::1%eth0",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '::ffff:192.0.2.1' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::ffff:192.0.2.1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "::ffff:192.0.2.1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '64:ff9b::192.0.2.33' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "64:ff9b::192.0.2.33",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "64:ff9b::192.0.2.33",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '1::' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1::",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "1::",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host ':::' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": ":::",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": ":::",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '1::2::3' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1::2::3",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "1::2::3",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '1:2:3:4:5:6:7:8:9' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1:2:3:4:5:6:7:8:9",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "1:2:3:4:5:6:7:8:9",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '12345::1' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "12345::1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "12345::1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '::ffff:192.0.2.256' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::ffff:192.0.2.256",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "::ffff:192.0.2.256",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '::ffff:192.0.02.1' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::ffff:192.0.02.1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "::ffff:192.0.02.1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host 'fe80::1%' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "fe80::1%",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "fe80::1%",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host ':1:2:3:4:5:6:7' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": ":1:2:3:4:5:6:7",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": ":1:2:3:4:5:6:7",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '1:2:3:4:5:6:7:' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1:2:3:4:5:6:7:",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "1:2:3:4:5:6:7:",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '1:2:3:4:5:6:7' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1:2:3:4:5:6:7",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "1:2:3:4:5:6:7",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host 'g::1' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "g::1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "g::1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
   }
  ]
 }
