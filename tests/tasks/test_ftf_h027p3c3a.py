@@ -54,7 +54,7 @@ def compose_problems(text: str) -> list[str]:
     networks = yaml.safe_load(text)["networks"]
     factory = factory_services(services)
     found: list[str] = []
-    if len(factory) < 7:
+    if len(factory) < 8:
         found.append(f"only {sorted(factory)} are recognised as Factory services")
     for name in sorted(factory):
         body = services[name]
@@ -67,15 +67,20 @@ def compose_problems(text: str) -> list[str]:
         if name in factory:
             continue
         # A reused engine keeps the runtime's resolver only while every network it joins is
-        # internal (the engine forwards nothing for a container with no external network).
+        # internal (the engine forwards nothing for a container with no external network); one
+        # that joins a network that is not internal carries the same option as the Factory's.
         # (A one-shot volume job with `network_mode: none` has no network at all.)
-        if any(key in body for key in RESOLVER_KEYS[:-1]) or body.get("network_mode", "none") != (
+        external = [
+            net
+            for net in body.get("networks") or []
+            if not (networks.get(net) or {}).get("internal")
+        ]
+        if body.get("dns") != (RESOLVER if external else None):
+            found.append(f"{name}: dns is {body.get('dns')!r} on networks {body.get('networks')}")
+        if any(key in body for key in RESOLVER_KEYS[1:-1]) or body.get("network_mode", "none") != (
             "none"
         ):
             found.append(f"{name}: sets a resolver option")
-        for net in body.get("networks") or []:
-            if not (networks.get(net) or {}).get("internal"):
-                found.append(f"{name}: joins {net}, which is not internal")
     return found
 
 
@@ -228,7 +233,7 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "compose",
         "the API without the resolver option",
-        r'(    networks: \[edge, data, control\]\n)    dns: \["127\.0\.0\.1"\]\n',
+        r'(    networks: \[edge, data, control, upload\]\n)    dns: \["127\.0\.0\.1"\]\n',
         r"\1",
     ),
     (
@@ -254,6 +259,12 @@ FAULTS: list[tuple[str, str, str, str]] = [
         "a reused engine on the external network",
         r"(  mlflow:\n(?:.*\n)*?    networks: \[)data, control\]",
         r"\1data, control, edge]",
+    ),
+    (
+        "compose",
+        "the upload front door forwarding names",
+        r'(    networks: \[upload, upload-edge\]\n)    dns: \["127\.0\.0\.1"\]\n',
+        r"\1",
     ),
     (
         "compose",

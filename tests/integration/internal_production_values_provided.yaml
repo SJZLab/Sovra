@@ -24,6 +24,12 @@ provided:
     mlflow:
       host: s3-mlflow.sovra.invalid
       port: 9443
+    # FTF-R008-P2c-U: the upload store browsers reach, its own network and CA.
+    upload:
+      host: uploads.sovra.invalid
+      port: 443
+      network: 10.30.4.0/24
+      caSecret: sovra-upload-ca
   network: 10.20.0.0/16
   caSecret: sovra-provided-ca
   identityProvider:

@@ -9,10 +9,13 @@
 #   * no credential is in this file: every secret is a Docker secret whose value comes from the
 #     operator's environment (exported from the organization's secret store, never committed);
 #   * every datastore requires authentication, and each client has its own least-privilege role;
-#   * no port is published except the declared front doors (the Factory API and web UI), each on
-#     the operator-chosen host address SOVRA_FRONT_DOOR_ADDRESS (default 127.0.0.1);
+#   * no port is published except the declared front doors (the Factory API, the web UI and, since
+#     FTF-R008-P2c-U, the dataset upload store), each on the operator-chosen host address
+#     SOVRA_FRONT_DOOR_ADDRESS (default 127.0.0.1);
 #   * networks are `internal` (no route out of the host), one per trust zone, except `edge`, which
-#     only the front door joins (Docker publishes ports only from a non-internal network);
+#     only the API and web front doors join, and `upload-edge`, which only the upload store joins
+#     (Docker publishes ports only from a non-internal network; upload-edge masquerades nothing,
+#     so the upload store has no egress);
 #   * LiteLLM and the identity provider are NOT deployed: they are the organization's existing
 #     services, declared in the inventory (Section 77.3; Control-plane ruling GAP D).
 #
@@ -57,6 +60,8 @@ services:
       - ./seaweedfs/tls.sh:/etc/sovra/tls.sh:ro
       - seaweedfs_tls_mlflow:/tls/mlflow
       - seaweedfs_tls_factory:/tls/factory
+      - seaweedfs_tls_upload:/tls/upload
+      - seaweedfs_upload_ca:/tls/upload-ca
     tmpfs: [/tmp]
     network_mode: none
     restart: "no"
@@ -96,6 +101,38 @@ services:
       seaweedfs-tls: {condition: service_completed_successfully}
     networks: [data]
     healthcheck: *seaweedfs-health
+
+  # FTF-R008-P2c-U: the dataset upload store, the third front door. Browsers PUT the parts of a
+  # presigned URL here (the API never proxies object bytes); the API reaches it on the internal
+  # `upload` network under the same name (seaweedfs-upload:8333, TLS), so the presigned URL's
+  # host is the one both sign and send. It holds only the bucket sovra-uploads and two identities
+  # scoped to it (start.sh); no Factory identity. It publishes only its S3 gateway, on the
+  # operator's host address; `upload-edge` masquerades nothing, so it has no egress.
+  seaweedfs-upload:
+    image: *seaweedfs-image
+    entrypoint: ["/bin/sh", "/etc/sovra/start.sh"]
+    command: ["upload"]
+    secrets:
+      - sovra_s3_upload_api_access_key
+      - sovra_s3_upload_api_secret_key
+      - sovra_s3_upload_reader_access_key
+      - sovra_s3_upload_reader_secret_key
+    volumes:
+      - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
+      - ./seaweedfs/upload-s3-identity.json:/etc/sovra/upload-s3-identity.json:ro
+      - seaweedfs_upload_data:/data
+      - seaweedfs_tls_upload:/etc/sovra/seaweedfs-tls:ro
+    depends_on:
+      seaweedfs-tls: {condition: service_completed_successfully}
+    ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8333:8333"]
+    networks: [upload, upload-edge]
+    dns: ["127.0.0.1"]
+    healthcheck:
+      # Ready once the master and filer answer, the bucket exists and the TLS gateway listens.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && wget -q -O /dev/null http://127.0.0.1:8888/buckets/sovra-uploads/ && netstat -tln | grep -q ':8333 '"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
 
   openbao:
     build: ./openbao
@@ -271,6 +308,8 @@ services:
   # where nothing listens, so a public name gets no answer and no query leaves the container. A
   # provided host (identity provider, LiteLLM) must therefore resolve without DNS: it is named by
   # address, or by a hosts entry the operator adds.
+  # The upload store's front door (seaweedfs-upload) is the one reused engine on a network that
+  # is not internal, so it carries the same option.
   factory-migrate:
     build: &factory-build {context: ../.., dockerfile: infra/internal/factory/Dockerfile}
     environment:
@@ -290,6 +329,26 @@ services:
     depends_on:
       seaweedfs-factory: {condition: service_healthy}
     networks: [data]
+    dns: ["127.0.0.1"]
+    restart: "no"
+
+  # FTF-R008-P2c-U: the upload store's CORS rule -- exactly the web front door's origin, PUT
+  # only (the browser PUTs presigned parts), nothing else -- set and read back by the API's own
+  # identity on every start (the bucket itself is created by the store, start.sh).
+  upload-bucket:
+    build: *factory-build
+    environment:
+      SOVRA_FACTORY_ROLE: upload-bucket
+      SOVRA_UPLOAD_S3_ENDPOINT: https://seaweedfs-upload:8333
+      SOVRA_UPLOAD_S3_BUCKET: sovra-uploads
+      SOVRA_UPLOAD_ALLOWED_ORIGIN: ${SOVRA_PUBLIC_WEB_ORIGIN:?set the web UI origin browsers use}
+      AWS_CA_BUNDLE: /etc/sovra/upload-ca/ca.pem
+    secrets: [sovra_s3_upload_api_access_key, sovra_s3_upload_api_secret_key]
+    volumes:
+      - seaweedfs_upload_ca:/etc/sovra/upload-ca:ro
+    depends_on:
+      seaweedfs-upload: {condition: service_healthy}
+    networks: [upload]
     dns: ["127.0.0.1"]
     restart: "no"
 
@@ -317,14 +376,27 @@ services:
       SOVRA_OIDC_ALLOWED_ORIGIN: ${SOVRA_PUBLIC_WEB_ORIGIN:?set the web UI origin browsers use}
       SOVRA_SESSION_SIGNING_KEY_SECRET_REF: ${SOVRA_SESSION_SIGNING_KEY_SECRET_REF:?}
       SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
+      # FTF-R008-P2c-U: the upload store (declared on the boundary's `data` surface; the API does
+      # not start otherwise). Its keys are the upload-api identity's, read by api.sh from secrets.
+      SOVRA_UPLOAD_S3_ENDPOINT: https://seaweedfs-upload:8333
+      SOVRA_UPLOAD_S3_BUCKET: sovra-uploads
+      SOVRA_UPLOAD_S3_REGION: us-east-1
+      SOVRA_UPLOAD_CA_FILE: /etc/sovra/upload-ca/ca.pem
     volumes:
       - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
-    secrets: [sovra_db_sovra_app, sovra_oidc_client_secret, sovra_session_signing_key]
+      - seaweedfs_upload_ca:/etc/sovra/upload-ca:ro
+    secrets:
+      - sovra_db_sovra_app
+      - sovra_oidc_client_secret
+      - sovra_session_signing_key
+      - sovra_s3_upload_api_access_key
+      - sovra_s3_upload_api_secret_key
     depends_on:
       factory-migrate: {condition: service_completed_successfully}
       factory-buckets: {condition: service_completed_successfully}
+      upload-bucket: {condition: service_completed_successfully}
     ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8080:8080"]
-    networks: [edge, data, control]
+    networks: [edge, data, control, upload]
     dns: ["127.0.0.1"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/openapi.json', timeout=3)"]
@@ -340,10 +412,11 @@ services:
       args:
         NEXT_PUBLIC_API_BASE_URL: ${SOVRA_PUBLIC_API_URL:?set the API URL browsers use}
         # FTF-H027-P3c-1b: the origin browsers upload dataset parts to, for the web UI's
-        # Content-Security-Policy. It must equal the origin of the API's SOVRA_UPLOAD_S3_ENDPOINT.
-        # This placement sets no upload endpoint on the API, so the default is empty (pinned by
-        # tests/tasks/test_ftf_h027_p3c1b.py): no upload origin is in the policy.
-        NEXT_PUBLIC_UPLOAD_ORIGIN: ${SOVRA_PUBLIC_UPLOAD_ORIGIN:-}
+        # Content-Security-Policy. FTF-R008-P2c-U: exactly the origin of the API's
+        # SOVRA_UPLOAD_S3_ENDPOINT, the upload store's front door (pinned by
+        # tests/tasks/test_ftf_h027_p3c1b.py); a browser resolves seaweedfs-upload to the front
+        # door address (the operator's DNS).
+        NEXT_PUBLIC_UPLOAD_ORIGIN: https://seaweedfs-upload:8333
     ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:3000:3000"]
     networks: [edge]
     dns: ["127.0.0.1"]
@@ -464,12 +537,18 @@ networks:
   # later; an older engine refuses the option) gives the bridge no host address. IPv6 is not
   # enabled on any of them, so there is no IPv6 gateway to isolate.
   edge: {}
+  # FTF-R008-P2c-U: the upload store's publishing network, its only member. No masquerade: a
+  # packet the store sends off the host leaves without NAT and gets no answer (no egress); the
+  # published port still answers (inbound DNAT).
+  upload-edge: {driver_opts: {com.docker.network.bridge.enable_ip_masquerade: "false"}}
   # FTF-H027-P3b: each internal network has a fixed subnet, so the boundary manifest
   # (boundary.json) declares every component's DNS name on exactly the networks it is reached on.
   data: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}, ipam: {config: [{subnet: 10.231.0.0/24}]}}
   control: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}, ipam: {config: [{subnet: 10.231.1.0/24}]}}
   review: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}, ipam: {config: [{subnet: 10.231.2.0/24}]}}
   secrets: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}, ipam: {config: [{subnet: 10.231.4.0/24}]}}
+  # FTF-R008-P2c-U: the API (and its CORS job) and the upload store.
+  upload: {internal: true, driver_opts: {com.docker.network.bridge.gateway_mode_ipv4: isolated}, ipam: {config: [{subnet: 10.231.5.0/24}]}}
 
 volumes:
   postgres_data:
@@ -477,6 +556,9 @@ volumes:
   seaweedfs_factory_data:
   seaweedfs_tls_mlflow:
   seaweedfs_tls_factory:
+  seaweedfs_upload_data:
+  seaweedfs_tls_upload:
+  seaweedfs_upload_ca:
   openbao_data:
   opensearch_tls:
   opensearch_ca:
@@ -496,6 +578,10 @@ secrets:
   sovra_s3_mlflow_secret_key: {environment: SOVRA_S3_MLFLOW_SECRET_KEY}
   sovra_s3_factory_access_key: {environment: SOVRA_S3_FACTORY_ACCESS_KEY}
   sovra_s3_factory_secret_key: {environment: SOVRA_S3_FACTORY_SECRET_KEY}
+  sovra_s3_upload_api_access_key: {environment: SOVRA_S3_UPLOAD_API_ACCESS_KEY}
+  sovra_s3_upload_api_secret_key: {environment: SOVRA_S3_UPLOAD_API_SECRET_KEY}
+  sovra_s3_upload_reader_access_key: {environment: SOVRA_S3_UPLOAD_READER_ACCESS_KEY}
+  sovra_s3_upload_reader_secret_key: {environment: SOVRA_S3_UPLOAD_READER_SECRET_KEY}
   sovra_mlflow_admin_password: {environment: SOVRA_MLFLOW_ADMIN_PASSWORD}
   sovra_mlflow_factory_password: {environment: SOVRA_MLFLOW_FACTORY_PASSWORD}
   sovra_mlflow_flask_secret_key: {environment: SOVRA_MLFLOW_FLASK_SECRET_KEY}

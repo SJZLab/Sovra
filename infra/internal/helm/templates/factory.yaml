@@ -9,6 +9,8 @@ the declared private boundary.
 {{- $factoryImage := include "sovra.factoryImage" (dict "Values" .Values "image" "factory") }}
 {{- $webImage := include "sovra.factoryImage" (dict "Values" .Values "image" "web") }}
 {{- $dbUrl := printf "postgresql+psycopg://sovra_app@%s:%v/factory" .Values.provided.postgres.host .Values.provided.postgres.port }}
+{{- /* FTF-R008-P2c-U: the provided upload store (declared on the boundary's `data`, boundary.yaml). */}}
+{{- $up := .Values.provided.objectStore.upload }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -95,6 +97,57 @@ spec:
               (dict "secret" "objectStoreFactory" "key" "access_key" "file" "sovra_s3_factory_access_key")
               (dict "secret" "objectStoreFactory" "key" "secret_key" "file" "sovra_s3_factory_secret_key"))) | nindent 8 }}
 ---
+{{- /*
+FTF-R008-P2c-U: the upload store's CORS rule -- exactly settings.publicWebOrigin, PUT only -- written
+and read back with the API's own identity on every install and upgrade
+(infra/internal/factory/upload_bucket.py). The bucket itself is the operator's (README).
+*/}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: upload-bucket
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "upload-bucket") | nindent 4 }}
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "upload-bucket") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
+      {{- include "sovra.podDns" $ | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: upload-bucket
+          image: {{ $factoryImage }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          env:
+            - {name: SOVRA_FACTORY_ROLE, value: upload-bucket}
+            - {name: SOVRA_UPLOAD_S3_ENDPOINT, value: {{ printf "https://%s:%v" $up.host $up.port | quote }}}
+            - {name: SOVRA_UPLOAD_S3_BUCKET, value: sovra-uploads}
+            - {name: SOVRA_UPLOAD_ALLOWED_ORIGIN, value: {{ required "settings.publicWebOrigin" .Values.settings.publicWebOrigin | quote }}}
+            - {name: AWS_CA_BUNDLE, value: /etc/sovra/upload-ca/ca.crt}
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: upload-ca, mountPath: /etc/sovra/upload-ca, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        {{- include "sovra.uploadCaVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "objectStoreUpload" "key" "api_access_key" "file" "sovra_s3_upload_api_access_key")
+              (dict "secret" "objectStoreUpload" "key" "api_secret_key" "file" "sovra_s3_upload_api_secret_key"))) | nindent 8 }}
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -161,7 +214,8 @@ spec:
       initContainers:
         # FTF-R008-P2a2a: one trust bundle for the API's HTTPS clients -- the image's system CAs (the
         # organisation's public endpoints), the provided stores' CA and the placement CA (MLflow,
-        # OpenBao). Built at start, never written into the image.
+        # OpenBao), and (FTF-R008-P2c-U) the upload store's CA. Built at start, never written into
+        # the image.
         - name: trust-bundle
           image: {{ $factoryImage }}
           imagePullPolicy: {{ .Values.images.pullPolicy }}
@@ -171,7 +225,7 @@ spec:
             - |
               import ssl
               system = ssl.get_default_verify_paths().cafile or "/etc/ssl/certs/ca-certificates.crt"
-              parts = [open(p).read() for p in (system, "/etc/sovra/provided-ca/ca.crt", "/etc/sovra/placement-ca/ca.crt")]
+              parts = [open(p).read() for p in (system, "/etc/sovra/provided-ca/ca.crt", "/etc/sovra/placement-ca/ca.crt", "/etc/sovra/upload-ca/ca.crt")]
               open("/etc/sovra/trust/ca-bundle.crt", "w").write("\n".join(parts))
           securityContext:
             {{- include "sovra.containerSecurity" . | nindent 12 }}
@@ -179,6 +233,7 @@ spec:
             - {name: trust, mountPath: /etc/sovra/trust}
             - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
             - {name: placement-ca, mountPath: /etc/sovra/placement-ca, readOnly: true}
+            - {name: upload-ca, mountPath: /etc/sovra/upload-ca, readOnly: true}
       containers:
         - name: api
           image: {{ $factoryImage }}
@@ -206,6 +261,12 @@ spec:
             - {name: SOVRA_OIDC_ALLOWED_ORIGIN, value: {{ required "settings.publicWebOrigin" .Values.settings.publicWebOrigin | quote }}}
             - {name: SOVRA_SESSION_SIGNING_KEY_SECRET_REF, value: {{ .Values.settings.sessionSigningKeyRef | quote }}}
             - {name: SSL_CERT_FILE, value: /etc/sovra/trust/ca-bundle.crt}
+            # FTF-R008-P2c-U: the upload store, declared on the boundary's `data` surface (the API
+            # refuses to start otherwise); its keys are the API's own identity there, read by api.sh
+            # from the secret files below.
+            - {name: SOVRA_UPLOAD_S3_ENDPOINT, value: {{ printf "https://%s:%v" $up.host $up.port | quote }}}
+            - {name: SOVRA_UPLOAD_S3_BUCKET, value: sovra-uploads}
+            - {name: SOVRA_UPLOAD_S3_REGION, value: us-east-1}
             # FTF-R008-P2a2a: the in-cluster OpenBao (declared on the boundary's `secrets` surface)
             # and the API's scoped token, which the operator creates after initialising and
             # unsealing it (README). Until then every route that needs a secret answers its typed
@@ -240,11 +301,14 @@ spec:
         {{- include "sovra.caVolume" . | nindent 8 }}
         {{- include "sovra.tlsVolume" (dict "root" . "service" "factory-api") | nindent 8 }}
         {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.uploadCaVolume" . | nindent 8 }}
         {{- include "sovra.boundaryVolume" . | nindent 8 }}
         {{- include "sovra.secretFiles" (dict "root" . "items" (list
               (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app")
               (dict "secret" "api" "key" "oidc_client_secret" "file" "sovra_oidc_client_secret")
-              (dict "secret" "api" "key" "session_signing_key" "file" "sovra_session_signing_key"))) | nindent 8 }}
+              (dict "secret" "api" "key" "session_signing_key" "file" "sovra_session_signing_key")
+              (dict "secret" "objectStoreUpload" "key" "api_access_key" "file" "sovra_s3_upload_api_access_key")
+              (dict "secret" "objectStoreUpload" "key" "api_secret_key" "file" "sovra_s3_upload_api_secret_key"))) | nindent 8 }}
 ---
 apiVersion: v1
 kind: Service
