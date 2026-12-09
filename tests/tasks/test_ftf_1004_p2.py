@@ -738,6 +738,11 @@ def roots_and_reuse(fx: Any, gate: Any, factory: Any, registry: Registry) -> Non
         trainable_artifact_id=uuid.uuid4(),
     )
     orphan = registry.add("adapters/p2-tone", parent_model_version_id=no_digest_base)
+    check(
+        "the gate itself refuses an adapter whose base has no recorded digest (not the compile later)",
+        p2.code_of(lambda: case.store.approve_adapter(p2.PROJECT, orphan))
+        == "adapter_not_approved",
+    )
     for label, version in (
         ("an artifact source type in another spelling", odd),
         ("an adapter whose base has no recorded digest", orphan),
