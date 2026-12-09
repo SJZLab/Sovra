@@ -392,6 +392,32 @@ FAULTS = [
         f"FROM memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
         "{t}: policy {p} USING " + _EVERY_ROW,
     ),
+    # GOV-F2: every OR branch must restrict by the request context: a branch that only checks
+    # that a setting is present, or that holds for every row, opens the table to that request
+    (
+        _SWAP + f"USING (({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND {{c}} IS NOT NULL))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING ({_SUBJ} IS NOT NULL AND ({{c}}::text IN (SELECT m.organization_id::text "
+        f"FROM memberships m WHERE m.subject = {_SUBJ}) OR {{c}} IS NOT NULL))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND length({{c}}::text) >= 0))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND "
+        "(organization_id IS NOT NULL OR {c} IS NULL)))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {{c}}::text IN "
+        "(SELECT m.organization_id::text FROM memberships m "
+        f"WHERE m.subject = {_SUBJ} OR m.role IS NOT NULL)))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
     # -- built-in objects --
     (
         "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",
@@ -590,6 +616,11 @@ ALLOWED = [
     'WHERE m.organization_id = "Docs".organization_id '
     f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS})) WITH CHECK (organization_id = "
     f"NULLIF({_CTX}, '')::uuid)",
+    # the tenant policy OR an ungated correlated membership: both branches restrict (with no
+    # subject the EXISTS folds to an InitPlan that is false for every row)
+    f"CREATE POLICY end_state_tenant_or_member ON {{t}} FOR SELECT USING (({{u}}) OR EXISTS "
+    "(SELECT 1 FROM memberships m WHERE m.organization_id::text = {t}.{c}::text "
+    f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS}))",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",

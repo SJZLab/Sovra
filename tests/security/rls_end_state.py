@@ -35,14 +35,21 @@ policy grants access, so each of its expressions must:
   the call written inline (a helper function that hides it is reported; inline it);
 * admit NO row when the context is absent or empty: the expression is planned with every
   `current_setting(...)` call replaced by NULL and by '' and the whole plan must be the
-  planner's "no rows" result, nothing else. This is what refuses `true OR ...`,
+  planner's "no rows" result, or a one-time filter on an InitPlan that is itself "no rows"
+  (`x OR EXISTS (...)` plans that way when the EXISTS needs a missing setting), nothing else.
+  This is what refuses `true OR ...`,
   `ctx IS NULL OR ...`, `COALESCE(ctx, column)` and `NOT EXISTS (...)` in any policy, for reads
   and writes alike. A call compared without `NULLIF(..., '')` cannot be planned with an empty
   context and is refused: write `NULLIF(current_setting('...', true), '')`;
 * admit no row unless a row filter remains whenever some or all of the reviewed settings are
   set: the expression is also planned for every other combination of each setting absent or set
-  (to a fixed value), and must then either fold to no rows or keep a per-row condition that
-  compares a column with a value that was set. A plan with an InitPlan never passes this way: an
+  (to a value new on every run), and must then either fold to no rows or keep a per-row
+  condition that compares a column with a value that was set. Every top-level OR branch of
+  that condition must restrict the row this way (an AND needs one restricting term): a branch
+  that only checks that a setting is present or that holds for every row
+  (`org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)`) opens the table to any request
+  that sets it, and is reported. A plan with an InitPlan never passes this way (unless the
+  InitPlan is "no rows" itself): an
   uncorrelated subquery runs once and gates the whole scan (a membership arm that forgot
   `m.organization_id = <table>.organization_id` lets every member see every tenant). Write the
   subquery correlated, or as `organization_id IN (SELECT m.organization_id ...)`. When the
@@ -111,6 +118,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import uuid
 from typing import Any
 
 APP_ROLE = "sovra_app"
@@ -137,10 +145,10 @@ _CALL = re.compile(
 # What a request with no context, or an empty one, makes every such call return.
 ABSENT_CONTEXT = (("absent", "NULL::text"), ("empty", "''::text"))
 # A fixed value per reviewed setting, for the combinations where only some of them are set.
+# New on every run, like the probe table's name: no migration can write one into a policy.
 PRESENT_VALUES = {
-    "app.current_organization_id": "'00000000-0000-4000-8000-0000000e5001'::text",
-    "app.current_subject": "'00000000-0000-4000-8000-0000000e5002'::text",
-    "app.current_issuer": "'00000000-0000-4000-8000-0000000e5003'::text",
+    name: f"'{uuid.uuid4()}'::text"
+    for name in ("app.current_organization_id", "app.current_subject", "app.current_issuer")
 }
 # A per-row condition in a plan (a one-time filter gates the whole scan, not a row).
 _ROW_CONDITION = re.compile(
@@ -648,39 +656,82 @@ def _conjuncts(condition: str) -> list[str]:
     return [_split(term, "AND")[0] for term in _split(body, "AND")]
 
 
-def _positive_atoms(expression: str) -> list[str]:
-    """The terms reached from the top through AND and OR only (not under NOT, IS NULL, ...)."""
-    for word in ("AND", "OR"):
-        parts = _split(expression, word)
-        if len(parts) > 1:
-            return [a for part in parts for a in _positive_atoms(part)]
-    return [_split(expression, "AND")[0]]
+_INITPLAN = re.compile(r"InitPlan \d+ \(returns (\$\d+)\)")
+
+
+def _false_params(plan: str) -> tuple[set[str], bool]:
+    """The InitPlan parameters that are false whatever the row (an InitPlan whose top node is
+    gated by `One-Time Filter: false`: an EXISTS over nothing), and whether every InitPlan in
+    the plan is one of them."""
+    lines = plan.split("\n")
+    false: set[str] = set()
+    every = True
+    for number, line in enumerate(lines):
+        label = _INITPLAN.fullmatch(line.strip())
+        if not label:
+            continue
+        indent = len(line) - len(line.lstrip())
+        body = []
+        for inner in lines[number + 1 :]:
+            if len(inner) - len(inner.lstrip()) <= indent:
+                break
+            body.append(inner.strip())
+        if body[1:2] == ["One-Time Filter: false"]:  # its top node, and so its children, never run
+            false.add(label.group(1))
+        else:
+            every = False
+    return false, every
+
+
+def admits_nothing(plan: str) -> bool:
+    """The planner's own "no rows" plan, or a one-time filter on an InitPlan that is false
+    whatever the row (`x OR EXISTS (... m.subject = NULL ...)` plans that way)."""
+    if plan.strip() == _NO_ROWS_PLAN:
+        return True
+    false, every = _false_params(plan)
+    lines = plan.split("\n")
+    return (
+        every
+        and len(lines) > 1
+        and lines[1].strip() in {f"One-Time Filter: {param}" for param in false}
+    )
+
+
+def _with_literals(parts: list[str], literals: list[str]) -> list[tuple[str, list[str]]]:
+    """Each part of a masked expression with the literals that were blanked inside it."""
+    paired, used = [], 0
+    for part in parts:
+        count = part.count("''")
+        paired.append((part, literals[used : used + count]))
+        used += count
+    return paired
 
 
 def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozenset()) -> bool:
-    """A plan made with some settings set whose rows still depend on what was set: a per-row
-    condition with one of the fixed values in a string literal, either on the probed table
-    itself or on a relation tied to the probed rows. A relation is tied by an equality between
-    a column of the table and one of the relation's columns, as a top-level AND term of a
-    condition (`datasets.organization_id = m.organization_id`), or as the rows of a hashed
-    SubPlan the table's rows are tested against (a bare AND or OR term, and only when the
-    planner's tree shows the test compares a column of the row: `ties`). A join's own
-    condition counts only if every relation it names is tied. Names, operators and parentheses
-    are read outside string literals and quoted identifiers (_mask)."""
-    if plan.startswith("PROBE-ERROR") or re.search(r"^\s*InitPlan\b", plan, re.M):
+    """A plan made with some settings set whose rows still depend on what was set.
+
+    A condition restricts rows when every top-level OR branch of it does, and an AND does when
+    one of its terms does. A term restricts when one of the fixed values is in one of its string
+    literals, when it is a SubPlan whose rows are restricted and tied to the probed row (a
+    `hashed SubPlan` whose test, read from the planner's tree, compares a column of the row:
+    `ties`; or a correlated SubPlan whose restricted relation is tied by an equality with the
+    table), or when it is an InitPlan that is false whatever the row. So
+    `org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)` does not restrict: its second branch
+    only checks that a setting is present. The rows restrict when a condition of the probed table
+    does, or when a relation the table is joined to (outside any SubPlan) has a restricting
+    condition and is tied: by an equality between a column of the table and one of its columns
+    as a top-level AND term (`datasets.organization_id = m.organization_id`), or, for a join's
+    own condition, when every relation it names is tied. Names, operators and parentheses are
+    read outside string literals and quoted identifiers (_mask)."""
+    if plan.startswith("PROBE-ERROR"):
+        return False
+    false, every = _false_params(plan)
+    if not every:  # an InitPlan runs once and gates the whole scan
         return False
     values = [v.split("'")[1] for v in PRESENT_VALUES.values()]
     alias = _mask(alias)[0]
-
-    def names_value(literals: list[str]) -> bool:
-        return any(value in literal for literal in literals for value in values)
-
     nodes = _plan_nodes(plan)
-    probed = [n for n in nodes if n["relation"] == _PROBE_TABLE]
-    if any(names_value(lits) for n in probed for _, lits in n["conditions"]):
-        return True
     correlated: set[str] = set()
-    hashed: set[str] = set()
     for node in nodes:
         for condition, _ in node["conditions"]:
             for term in _conjuncts(condition):
@@ -692,18 +743,44 @@ def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozense
                     other = (right if left == alias else left) or node["alias"]
                     if other:
                         correlated.add(other)
-            if node["relation"] == _PROBE_TABLE:
-                for atom in _positive_atoms(condition.split(":", 1)[1].strip()):
-                    subplan = _HASHED_SUBPLAN.fullmatch(atom)
-                    if subplan and subplan.group(1) in ties:
-                        hashed.add(subplan.group(1))
+
+    def ties_node(node: dict[str, Any], condition: str) -> bool:
+        names = set(_QUALIFIER.findall(condition))
+        return node["alias"] in correlated or (
+            node["alias"] is None and bool(names) and names <= correlated | {alias}
+        )
+
+    def subplan_restricts(name: str, hashed: bool) -> bool:
+        return any(
+            restricts(body, lits) and (hashed or ties_node(node, body))
+            for node in nodes
+            if name in node["blocks"]
+            for condition, lits in node["conditions"]
+            for body in [condition.split(":", 1)[1].strip()]
+        )
+
+    def restricts(expression: str, literals: list[str]) -> bool:
+        for word, combine in (("OR", all), ("AND", any)):
+            parts = _split(expression, word)
+            if len(parts) > 1:
+                return combine(restricts(p, lits) for p, lits in _with_literals(parts, literals))
+        atom = _split(expression, "AND")[0]
+        if any(value in literal for literal in literals for value in values) or atom in false:
+            return True
+        hashed = _HASHED_SUBPLAN.fullmatch(atom)
+        if hashed:
+            return hashed.group(1) in ties and subplan_restricts(hashed.group(1), True)
+        correlated_subplan = re.fullmatch(r"SubPlan \d+", atom)
+        return bool(correlated_subplan) and subplan_restricts(atom, False)
+
     for node in nodes:
-        tied = node["alias"] in correlated or bool(node["blocks"] & hashed)
+        if node["blocks"]:
+            continue  # inside a SubPlan: judged where the SubPlan is used
         for condition, lits in node["conditions"]:
-            if not names_value(lits):
+            body = condition.split(":", 1)[1].strip()
+            if not restricts(body, lits):
                 continue
-            names = set(_QUALIFIER.findall(condition))
-            if tied or (node["alias"] is None and names and names <= correlated | {alias}):
+            if node["relation"] == _PROBE_TABLE or ties_node(node, condition):
                 return True
     return False
 
@@ -753,7 +830,7 @@ def _policy_problems(policy: dict[str, Any]) -> list[str]:
         found.append(f"{where} {label} was not planned with the context {context}")
     for probe in policy["absent_context"]:
         plan = probe["plan"]
-        if plan.strip() == _NO_ROWS_PLAN:
+        if admits_nothing(plan):
             continue
         first = plan.splitlines()[0][:100] if plan else ""
         if plan.startswith("PROBE-ERROR"):
@@ -781,7 +858,7 @@ def _policy_problems(policy: dict[str, Any]) -> list[str]:
     for probe in partial:
         plan = probe["plan"]
         ties = frozenset(probe.get("ties", ()))
-        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan, alias, ties):
+        if admits_nothing(plan) or _context_filters_rows(plan, alias, ties):
             continue
         first = plan.splitlines()[0][:100] if plan else ""
         found.append(
