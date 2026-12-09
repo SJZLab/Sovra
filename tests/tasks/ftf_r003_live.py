@@ -17,7 +17,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -177,17 +179,38 @@ def storage_environment() -> dict[str, str]:
     return {ENV_VARS[name]: value for name, value in values.items()}
 
 
+# `training-job prepare` waits on its work thread. A fault that stops that thread from starting
+# or from reporting leaves the command waiting for ever, so a proof bounds it: past the bound the
+# proof process ends RED at once (the longest real prepare in these proofs is seconds).
+PREPARE_BOUND_SECONDS = 30.0
+
+
+def _hung(argv: list[str], bound: float) -> None:
+    os.write(
+        2,
+        f"FAIL [FTF-R003-P5b] `{' '.join(argv[:2])}` did not return within {bound:.0f}s\n".encode(),
+    )
+    os._exit(1)
+
+
 def _command(
-    argv: list[str], patches: dict[str, Any], env: dict[str, str]
+    argv: list[str], patches: dict[str, Any], env: dict[str, str], bound: float | None = None
 ) -> tuple[int, dict[str, Any]]:
     saved = {name: getattr(cli, name) for name in patches}
     out, err = io.StringIO(), io.StringIO()
+    watchdog = None
+    if bound is not None:
+        watchdog = threading.Timer(bound, _hung, (argv, bound))
+        watchdog.daemon = True
+        watchdog.start()
     try:
         for name, value in patches.items():
             setattr(cli, name, value)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(argv, env=env)
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         for name, value in saved.items():
             setattr(cli, name, value)
     text = out.getvalue().strip()
@@ -238,7 +261,7 @@ def prepare_command(
     reader = Source(case) if source is None else source
     patches["JOB_SOURCE"] = lambda environ, org: None if reader is NO_JOB_STORE else reader
     patches["ARTIFACT_FETCH"] = case.store.fetch if fetch is None else fetch
-    return _command(argv, patches, storage_environment())
+    return _command(argv, patches, storage_environment(), PREPARE_BOUND_SECONDS)
 
 
 def run_command(

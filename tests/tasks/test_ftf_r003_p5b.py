@@ -1651,9 +1651,35 @@ def wiring_suite() -> None:
         isinstance(source, tp.SqlJobSource) and (source._factory, source._org) == (FACTORY, ORG),
     )
     check(
-        "H6 ...and with no SOVRA_STORAGE_* variables it has no dataset storage",
+        "H6 ...and with no SOVRA_UPLOAD_S3_* variables it has no dataset storage",
         source._storage() is None,
     )
+    upload = {
+        "SOVRA_DATABASE_URL": "postgresql+psycopg://x/y",
+        "SOVRA_UPLOAD_S3_ENDPOINT": "http://uploads.internal:8333",
+        "SOVRA_UPLOAD_S3_BUCKET": "sovra-uploads",
+        "SOVRA_UPLOAD_S3_ACCESS_KEY": fix.fx.CONNECTION.credentials.access_key,
+        "SOVRA_UPLOAD_S3_SECRET_KEY": fix.fx.CONNECTION.credentials.secret_key,
+    }
+    recording.session_factory_from_environment = lambda environ: FACTORY  # type: ignore[assignment]
+    try:
+        configured = cli._sql_job_source(upload, ORG)._storage()
+        partly = cli._sql_job_source(
+            {k: v for k, v in upload.items() if k != "SOVRA_UPLOAD_S3_BUCKET"}, ORG
+        )._storage()
+    finally:
+        recording.session_factory_from_environment = saved
+    endpoint: Any = getattr(getattr(configured, "client", None), "_endpoint", None)
+    check(
+        f"H6b with the SOVRA_UPLOAD_S3_* variables its dataset storage is the upload store's "
+        f"bucket and client ({type(configured).__name__} {getattr(configured, 'bucket', None)} "
+        f"{endpoint})",
+        type(configured).__name__ == "DatasetObjectStorage"
+        and configured.bucket == "sovra-uploads"
+        and endpoint is not None
+        and (endpoint.scheme, endpoint.host, endpoint.port) == ("http", "uploads.internal", 8333),
+    )
+    check("H6c ...and partly configured it has none", partly is None)
     case = fix.build()
     stores = Stores(case)
     with patched(stores):
