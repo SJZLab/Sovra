@@ -82,6 +82,12 @@ def main() -> None:
         tokenizer_revision=base.base_revision,
         chat_template_sha256=base.tokenizer_config.chat_template_sha256,
         license_id=LICENSE_ID,
+        # the FTF-0706 digests of the base artifact's verified tokenizer files
+        tokenizer_files=tuple(
+            (item.path, item.sha256)
+            for item in sorted(base.files, key=lambda f: f.path)
+            if item.path in fp.TOKENIZER_FILES
+        ),
     )
     check(
         "R0 a real CPU run was published with its manifest",
@@ -114,6 +120,26 @@ def main() -> None:
         template.sha256
         == base.tokenizer_config.chat_template_sha256
         == package.document["chat_template"]["sha256"],
+    )
+    tokenizers = [f for f in package.files if f.name in fp.TOKENIZER_FILES]
+    check(
+        "R3b the tokenizer packaged is the base artifact's verified one (its FTF-0706 digests), "
+        "read from the job's base directory",
+        [(f.name, f.sha256) for f in tokenizers] == list(refs.tokenizer_files)
+        and len(tokenizers) == 2
+        and all(f.path == base.directory / f.name for f in tokenizers)
+        and package.document["tokenizer"]["source"] == "base_artifact"
+        and package.document["tokenizer"]["revision"] == base.base_revision,
+    )
+    saved = {n: hashlib.sha256((out / n).read_bytes()).hexdigest() for n in fp.TOKENIZER_FILES}
+    differing = sorted(n for n, sha in saved.items() if sha != dict(refs.tokenizer_files)[n])
+    check(
+        f"R3c the real trainer saved its own tokenizer files (differing from the base's: "
+        f"{differing}); recorded as an observation with the same token ids, not packaged",
+        len(differing) > 0
+        and [(n, sha) for n, _size, sha in package.document["trainer_saved_tokenizer"]["files"]]
+        == sorted(saved.items())
+        and package.document["trainer_saved_tokenizer"]["token_ids_identical_to_base"] is True,
     )
     published = {name for name, _size, _sha in receipt.artifact.files}
     check(
