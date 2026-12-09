@@ -134,6 +134,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from packages.security.url_policy import ConnectionPolicy
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.auth.rbac_middleware import Role
 from app.db.tenant_context import TenantContext
@@ -167,8 +168,6 @@ from workers.evaluation.adapters.inspect_adapter.evaluation_run_recorder import 
     record_bridge_run,
 )
 from workers.evaluation.adapters.inspect_adapter.provider_boundary import ScreeningPolicy
-from sqlalchemy.exc import InterfaceError, OperationalError
-
 from workers.evaluation.adapters.inspect_adapter.result_reader import ResultReaderError
 from workers.evaluation.adapters.inspect_adapter.runtime_bridge import (
     BridgeError,
