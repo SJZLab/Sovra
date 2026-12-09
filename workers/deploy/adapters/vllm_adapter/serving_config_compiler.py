@@ -702,31 +702,59 @@ def compile_serving_inputs(
 
 
 def plan_serving_inputs(
-    request: object, *, declaration: ServingDeclaration, artifact: VerifiedArtifactRef
+    request: object,
+    *,
+    declaration: ServingDeclaration,
+    artifact: VerifiedArtifactRef,
+    adapters: Sequence[ApprovedAdapterRef] = (),
 ) -> CompiledServingInputs:
     """FTF-1003-P4: for a controller that cannot read the artifact (it sits on a cluster volume):
     every check that needs no file, and the exact identity -- `serving_config_sha256` -- that the
     pod must reproduce with `compile_serving_inputs` after verifying the files itself. A pod
-    whose verified compile differs refuses to serve. No adapters (live adapter serving is
-    FTF-1004's)."""
+    whose verified compile differs refuses to serve. FTF-1004-P3: the approved adapters are
+    planned the same way (scope, base digest, digest and path shape; the files, and with them
+    each adapter's rank, are the pod's to verify)."""
     config = _checked_config(request, declaration, artifact)
-    if config.get("adapters"):
+    if config.get("adapters") and not adapters:
         raise _fail("adapter_not_approved", "adapters_not_planned_for_this_provider")
     if artifact.approved_root not in declaration.approved_roots:
         raise _fail("path_not_approved", "root_not_declared_for_serving")
     if not _DIGEST.fullmatch(artifact.registry_weights_digest):
         raise _fail("artifact_digest_mismatch", "registry_digest_malformed")
-    source = artifact.source_uri
+    model_path = _planned_directory(artifact)
+    planned = [ref for ref in adapters if _in_scope(ref, config)]
+    by_name = {ref.name: ref for ref in planned}
+    if len(planned) != len(adapters) or list(by_name) != list(config.get("adapters", [])):
+        # exactly the requested adapters, each approved for this scope, in the requested order
+        raise _fail("adapter_not_approved", "adapter_set_differs_from_approved")
+    resolved: list[tuple[str, Path, str]] = []
+    for ref in planned:
+        if ref.approved_root != artifact.approved_root:
+            raise _fail("path_not_approved", "adapter_outside_the_weights_mount")
+        if not _DIGEST.fullmatch(ref.base_weights_digest) or not hmac.compare_digest(
+            ref.base_weights_digest, artifact.registry_weights_digest
+        ):
+            raise _fail("adapter_not_approved", "adapter_not_approved_for_this_base")
+        if not _DIGEST.fullmatch(ref.registry_weights_digest):
+            raise _fail("artifact_digest_mismatch", "registry_digest_malformed")
+        resolved.append((ref.name, _planned_directory(ref), ref.registry_weights_digest))
+    return _assemble(config, declaration, artifact, model_path, resolved)
+
+
+def _planned_directory(ref: VerifiedArtifactRef | ApprovedAdapterRef) -> Path:
+    """Where an artifact will lie under its mount, from its recorded location alone (no file is
+    read): a plain relative path of safe segments."""
+    source = ref.source_uri
     if not (
         type(source) is str
         and _SOURCE_URI.fullmatch(source)
         and not {"", ".", ".."} & set(source.split("/"))
     ):
         raise _fail("path_not_approved", "artifact_path_refused")
-    model_path = artifact.approved_root / source
-    if not _SAFE_PATH.fullmatch(str(model_path)):
+    directory = ref.approved_root / source
+    if not _SAFE_PATH.fullmatch(str(directory)):
         raise _fail("path_not_approved", "artifact_is_not_a_safe_directory")
-    return _assemble(config, declaration, artifact, model_path, ())
+    return directory
 
 
 def _checked_config(
