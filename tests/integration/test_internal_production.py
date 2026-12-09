@@ -79,10 +79,25 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       DisruptionTarget condition (PreemptionByScheduler), its Job fails and never succeeds, and
       serving becomes ready. L20's own arithmetic and verdicts are self-tested statically, each
       shown able to fail. The typed product outcome of a preempted training run is FTF-0801's.
+  L21 (FTF-R008-P2c-MA) availability, one bounded loop over the single-replica components the
+      chart deploys (Temporal, MLflow, Argilla, OpenSearch, Redis, OpenBao): data written through
+      its dependent path, the pod deleted (its controller scaled to zero, so it stays gone for the
+      call), the dependent call made while it is gone ends with its typed unavailable result, never
+      success (Law 17), the pod back, and the data read back. The calls: Temporal's own CLI with
+      the API's client certificate and a write token (no Factory workflow runs on Temporal yet);
+      the Factory's MLflow client (TrackingUnavailableError); its Argilla client and review-queue
+      client (ArgillaUnavailableError: the workspace list; Argilla's record search and status for
+      OpenSearch; a dataset update, which queues a Redis job, for Redis, while the review queue's
+      own read keeps answering); the product's secret resolution for OpenBao (secret_backend_error),
+      which comes back sealed until the operator's unseal, its recovery path. L21's verdict is
+      self-tested statically, each fault shown RED.
 Static R14 (FTF-R008-P2c-QW, P2c-S): the workload classes (training never preempting, serving
 preempting lower classes), their quotas and the two refusing quotas, no Node or simulated GPU,
 every pod in its class, the worker templates on sovra-worker passing FTF-0805's pod check with
 only their own Secrets, training and the sweeper on the GPU nodes.
+Static R16 (FTF-R008-P2c-MA): every component the chart runs as one replica has an availability
+line in the inventory (failure effect, recovery path, where its data lives, proven by L21), its
+replicas the rendered ones, and L21 takes down exactly those components' own workloads.
 
 Run: python3 tests/integration/test_internal_production.py [--static-only]
 Without helm on PATH the static part cannot run: locally that is reported and the run fails
@@ -95,6 +110,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import functools
 import hashlib
 import json
 import os
@@ -1693,6 +1709,138 @@ def check_inventory(docs: Docs, inv: dict[str, Any]) -> list[str]:
     return errors
 
 
+# FTF-R008-P2c-MA: the single-replica components the chart deploys, in L21's order (Temporal
+# first: it needs OpenBao unsealed to mint its tokens; OpenBao last: it comes back sealed), each
+# with the workload L21 takes down.
+AVAILABILITY: dict[str, tuple[str, str]] = {
+    "temporal": ("Deployment", "temporal"),
+    "mlflow": ("Deployment", "mlflow"),
+    "argilla": ("Deployment", "argilla"),
+    "opensearch": ("StatefulSet", "opensearch"),
+    "redis": ("Deployment", "redis"),
+    "openbao": ("StatefulSet", "openbao"),
+}
+
+
+def check_availability(docs: Docs, inv: dict[str, Any]) -> list[str]:
+    """R16 (FTF-R008-P2c-MA): every component the chart runs as one replica has an availability
+    line (failure effect, recovery path, where its data lives, proven by L21), its `replicas` is
+    the rendered one, and L21 takes down exactly those components' own workloads."""
+    errors: list[str] = []
+    entries = {e["id"]: e for e in inv["entries"]}
+    running = {
+        d["metadata"]["name"]: (d["kind"], int(d["spec"].get("replicas", 1)))
+        for d in docs
+        if d.get("kind") in ("Deployment", "StatefulSet")
+    }
+    declared = sorted(e["id"] for e in inv["entries"] if "availability" in e)
+    if declared != sorted(AVAILABILITY):
+        errors.append(f"R16: availability lines on {declared}, not {sorted(AVAILABILITY)}")
+    for e in entries.values():
+        if e["provision"] != "deployed" or e["kind"] == "factory_process":
+            continue
+        own = [w for w in e.get("workloads", []) if w in running]
+        single = [w for w in own if running[w][1] < 2]
+        line = e.get("availability")
+        if single and not line:
+            errors.append(f"R16: {e['id']} runs {single} as one replica with no availability line")
+        if line and any(running[w][1] != line["replicas"] for w in own):
+            errors.append(
+                f"R16: {e['id']} declares {line['replicas']} replica(s), the chart renders {[running[w][1] for w in own]}"
+            )
+    for component, (kind, name) in AVAILABILITY.items():
+        if name not in entries.get(component, {}).get("workloads", []):
+            errors.append(f"R16: L21 takes down {name}, not a workload of {component}")
+        if running.get(name) != (kind, 1):
+            errors.append(f"R16: {name} is not one {kind} replica ({running.get(name)})")
+    return errors
+
+
+def availability_docs(inv: dict[str, Any]) -> Docs:
+    """A render's long-running workloads as the inventory describes them (no helm): the Factory's
+    API and web two replicas, every other deployed workload one, L21's StatefulSets as such. The
+    self-test runs R16 on it; the static part runs R16 on the real render. One-shot jobs are Jobs."""
+    docs: Docs = []
+    kinds = {name: kind for kind, name in AVAILABILITY.values()}
+    for e in inv["entries"]:
+        if e["provision"] != "deployed":
+            continue
+        for w in e.get("workloads", []):
+            replicas = 2 if w in ("factory-api", "factory-web") else 1
+            job = e["kind"] == "one_shot_job" or w in ("mlflow-bucket", "temporal-schema")
+            docs.append(
+                {
+                    "kind": "Job" if job else kinds.get(w, "Deployment"),
+                    "metadata": {"name": w},
+                    "spec": {"replicas": replicas},
+                }
+            )
+    return docs
+
+
+def _workload_doc(docs: Docs, name: str) -> dict[str, Any]:
+    return next(d for d in docs if d["metadata"]["name"] == name)
+
+
+# R16 faults: (label, inventory mutation, render mutation).
+AVAILABILITY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None], Callable[[Docs], None]]] = [
+    (
+        "Redis's availability line removed",
+        lambda i: _entry(i, "redis").pop("availability"),
+        lambda d: None,
+    ),
+    (
+        "OpenSearch's line claims two replicas",
+        lambda i: _entry(i, "opensearch")["availability"].update(replicas=2),
+        lambda d: None,
+    ),
+    (
+        "MLflow rendered with three replicas (its line says one)",
+        lambda i: None,
+        lambda d: _workload_doc(d, "mlflow")["spec"].update(replicas=3),
+    ),
+    (
+        "an availability line on a component L21 does not take down",
+        lambda i: _entry(i, "postgres").update(availability=_entry(i, "redis")["availability"]),
+        lambda d: None,
+    ),
+    (
+        "L21's OpenBao rendered as a Deployment (L21 restarts a StatefulSet pod)",
+        lambda i: None,
+        lambda d: _workload_doc(d, "openbao").update(kind="Deployment"),
+    ),
+    (
+        "a new single-replica component with no availability line",
+        lambda i: i["entries"].append(
+            {
+                "id": "redis-sentinel",
+                "kind": "job_queue",
+                "provision": "deployed",
+                "workloads": ["redis-sentinel"],
+            }
+        ),
+        lambda d: d.append(
+            {"kind": "Deployment", "metadata": {"name": "redis-sentinel"}, "spec": {"replicas": 1}}
+        ),
+    ),
+]
+
+
+def availability_faults_missed(docs: Docs, inv: dict[str, Any]) -> int:
+    """R16 holds on `docs` and each fault reddens it."""
+    errors = check_availability(docs, inv)
+    print(f"{'ok  ' if not errors else 'FAIL'} R16 every single-replica component: {errors[:3]}")
+    missed = 1 if errors else 0
+    for label, mutate_inv, mutate_docs in AVAILABILITY_FAULTS:
+        faulty_inv, faulty_docs = copy.deepcopy(inv), copy.deepcopy(docs)
+        mutate_inv(faulty_inv)
+        mutate_docs(faulty_docs)
+        hit = any(e.startswith("R16:") for e in check_availability(faulty_docs, faulty_inv))
+        print(f"ok   fault '{label}' -> RED (R16)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
+
+
 def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
     """R12: the chart's production shape (stand-ins off) renders no stand-in; every store link is
     an ipBlock of the stores' declared network and the identity provider and gateway links are
@@ -3255,7 +3403,14 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
 
 
 def run_static() -> int:
-    selftest_missed = sampler_wait_selftest() + csp_selftest() + serving_protection_selftest()
+    inventory_text = yaml.safe_load(INVENTORY.read_text(encoding="utf-8"))
+    selftest_missed = (
+        sampler_wait_selftest()
+        + csp_selftest()
+        + serving_protection_selftest()
+        + availability_faults_missed(availability_docs(inventory_text), inventory_text)
+        + availability_selftest()
+    )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
         return 0 if "--allow-missing-helm" in sys.argv and not selftest_missed else 1
@@ -3290,6 +3445,8 @@ def run_static() -> int:
         hit = any(e.startswith("R11:") for e in check_inventory(docs, faulty_inv))
         print(f"ok   fault '{label}' -> RED (R11)" if hit else f"FAIL fault '{label}' not detected")
         missed += 0 if hit else 1
+    # R16 (FTF-R008-P2c-MA) on the real render.
+    missed += availability_faults_missed(docs, inventory)
     # R07: a second render regenerates every certificate under a new CA, and every checksum moves.
     again = render()
     first = {
@@ -3364,7 +3521,14 @@ def run_static() -> int:
     if missed:
         print(f"FTF-R008-P2a static: {missed} fault(s) not detected")
         return 1
-    total = len(FAULTS) + len(INVENTORY_FAULTS) + len(PRODUCTION_FAULTS) + len(RENDER_REFUSALS) + 3
+    total = (
+        len(FAULTS)
+        + len(INVENTORY_FAULTS)
+        + len(AVAILABILITY_FAULTS)
+        + len(PRODUCTION_FAULTS)
+        + len(RENDER_REFUSALS)
+        + 3
+    )
     print(f"ok   static: {total} faults RED")
     return 0
 
@@ -7329,6 +7493,521 @@ def _phase_b(
         _stop(p4, controller, result, owner, "preemption")
 
 
+# -- L21 (FTF-R008-P2c-MA): each single-replica component lost and recovered ----------------------
+
+# The typed result each component's dependent call must end with while its pod is gone: a typed
+# unavailable or blocked answer, never success and never a raw error (Law 17).
+L21_TYPED_DOWN = {
+    "temporal": "failed reaching server",
+    "mlflow": "TrackingUnavailableError",
+    "argilla": "ArgillaUnavailableError",
+    "opensearch": "ArgillaUnavailableError",
+    "redis": "ArgillaUnavailableError",
+    "openbao": "secret_backend_error",
+}
+# The whole loop's bound (six components, OpenSearch's restart the longest).
+L21_BOUND_S = 1800
+L21_TOKEN_SECRET = "l21-temporal-token"
+
+# Run in the API pod (its image, network, boundary and trust bundle) on stdin, after a line that
+# sets P (the component, the phase, the state the write left, and the keys): the Factory's own
+# MLflow client, and its own Argilla client and review-queue client (packages/integrations/argilla:
+# review_mapping.ArgillaReviewApi is what the review routes call). Prints one line, L21=<json>:
+# `write` and `read` are "ok" or the exception's type name, never a value.
+L21_API = r"""
+import hashlib, ipaddress, json
+from packages.security.url_policy import ConnectionPolicy
+C, PHASE, TAG, S = P["component"], P["phase"], P["tag"], P["state"]
+out = {}
+def policy(name, port):
+    return ConnectionPolicy(name=name, allowed_schemes=frozenset({"https"}), allowed_ports=frozenset({port}), explicit_private_allowlist=(ipaddress.ip_network("10.96.0.0/12"),))
+def attempt(key, call):
+    try:
+        out[key] = call() or "ok"
+    except Exception as e:
+        out[key] = type(e).__name__
+if C == "mlflow":
+    from packages.integrations.mlflow.client import MlflowClient
+    c = MlflowClient("https://mlflow:5443", policy("mlflow-binding", 5443), basic=("sovra-factory", P["mlflow_password"]))
+    def write():
+        eid = c.get_or_create_experiment("l21-" + TAG)
+        S.update(experiment=eid, run=c.create_run(eid, run_name="l21", tags={"proof": TAG}))
+    def read():
+        info = c.get_run(S["run"]).get("info") or {}
+        return "ok" if info.get("experiment_id") == S["experiment"] else "mismatch"
+    extra = {}
+else:
+    from packages.integrations.argilla.client import ArgillaClient
+    from packages.integrations.argilla.review_mapping import ArgillaReviewApi, review_record_payload
+    a = ArgillaClient("https://argilla:6900", policy("argilla-binding", 6900), api_key=P["argilla_key"])
+    review = ArgillaReviewApi(a.transport)
+    def sha(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+    def dataset(suffix, n):
+        ws = a.ensure_workspace(f"l21{suffix}-{TAG}")
+        ds = review.ensure_dataset(ws.id, "sovra-rq-" + sha(suffix + TAG)[:24])
+        payloads = [review_record_payload(record_id=f"l21-{TAG}-{i}", group_id=sha(f"g{TAG}{i}"), record_sha256=sha(f"r{TAG}{i}"), messages=[{"role": "user", "content": f"l21 record {i}"}]) for i in range(n)]
+        review.create_records(ds.id, payloads)
+        S.update(workspace=ws.name, dataset=ds.id)
+    extra = {}
+    if C == "argilla":
+        def write():
+            S.update(workspace=a.ensure_workspace("l21-" + TAG).name)
+        def read():
+            return "ok" if S["workspace"] in [w.name for w in a.list_workspaces_me()] else "missing"
+    elif C == "opensearch":
+        def write():
+            dataset("os", 2)
+        def read():
+            # Argilla's record search reads its OpenSearch index (the review UI's own search).
+            found = a.transport.call("POST", f"/datasets/{S['dataset']}/records/search", body={})
+            ids = sorted(str((i.get("record") or {}).get("external_id")) for i in found.get("items") or [])
+            return "ok" if found.get("total") == 2 and ids == [f"l21-{TAG}-0", f"l21-{TAG}-1"] else "mismatch:" + str(found.get("total"))
+        def status():
+            return "search=" + str(((a.get_status().get("search_engine") or {}).get("version") or {}).get("distribution"))
+        extra = {"status": status}
+    else:
+        def write():
+            dataset("rd", 1)
+        def read():
+            # A dataset update makes Argilla queue a background job in Redis.
+            a.transport.call("PATCH", f"/datasets/{S['dataset']}", body={"guidelines": "l21 " + PHASE})
+        def review_read():
+            # The review queue's own read (Argilla's PostgreSQL only): it needs no Redis.
+            return "records=" + str(len(review.list_records(S["dataset"])))
+        extra = {"review_read": review_read}
+if PHASE == "write":
+    attempt("write", write)
+attempt("read", read)
+for key, call in extra.items():
+    attempt(key, call)
+out["state"] = S
+print("L21=" + json.dumps(out))
+"""
+
+
+def l21_api(
+    component: str, phase: str, tag: str, state: dict[str, Any], creds: dict[str, dict[str, str]]
+) -> dict[str, Any]:
+    params = {
+        "component": component,
+        "phase": phase,
+        "tag": tag,
+        "state": state,
+        "mlflow_password": creds["sovra-mlflow"]["factory_password"],
+        "argilla_key": creds["sovra-argilla"]["owner_api_key"],
+    }
+    prelude = f"import json\nP = json.loads({json.dumps(json.dumps(params))})\n"
+    out = exec_py("factory-api", prelude + L21_API, timeout=240)
+    for line in out.splitlines():
+        if line.startswith("L21="):
+            try:
+                got = dict(json.loads(line[4:]))
+            except ValueError:
+                break
+            state.update(got.get("state") or {})
+            return got
+    return {"read": "no-answer", "raw": out[-400:]}
+
+
+def l21_temporal(phase: str, tag: str) -> dict[str, Any]:
+    """Temporal's own CLI (admin-tools, the client L14 and L15 use) with the API's client
+    certificate and a write token from OpenBao, in a pod carrying the API's labels: no Factory
+    workflow runs on Temporal in this release, so there is no product caller to use."""
+    wid = f"l21-{tag}"
+    script = (
+        'C="--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.crt'
+        ' --tls-cert-path /f/tls.crt --tls-key-path /f/tls.key"; '
+        # The token reaches the CLI in an environment file, never on its command line.
+        'printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/token)" > /tmp/e; '
+        + (
+            f'echo "write=$(temporal workflow start --namespace sovra --type l21 --task-queue l21 --workflow-id {wid} $C --env-file /tmp/e 2>&1 | grep -c "Running execution")"; '
+            if phase == "write"
+            else ""
+        )
+        + f"out=$(temporal workflow describe -o json --namespace sovra --workflow-id {wid} $C --env-file /tmp/e 2>&1); "
+        'if echo "$out" | grep -q "failed reaching server"; then echo "read=failed reaching server"; '
+        # Running: the JSON form names its status (the text form prints none for a running one).
+        f'elif echo "$out" | grep -q \'"workflowId": "{wid}"\' && echo "$out" | grep -q WORKFLOW_EXECUTION_STATUS_RUNNING; then echo "read=ok"; '
+        'else echo "read=other:$(echo "$out" | tail -n 1 | cut -c1-160)"; fi; rm -f /tmp/e'
+    )
+    values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    out = secret_probe_as_api(
+        f"l21-temporal-{phase}",
+        values["images"]["temporalAdminTools"],
+        ["sh", "-c", script],
+        {f"{RELEASE}-temporal-tls-factory-api": "/f", L21_TOKEN_SECRET: "/t"},
+    )
+    lines: dict[str, Any] = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    if phase == "write":
+        lines["write"] = "ok" if lines.get("write") == "1" else f"not started: {out[-300:]}"
+    return lines
+
+
+def l21_openbao(ref: str, value: str) -> dict[str, Any]:
+    """The product's secret resolution in the API pod (L12's): "ok" only for the written value;
+    its typed refusal as `secret_backend_error` only with the resolver's own detail."""
+    out = resolve_in_api(ref, value)
+    lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    if lines.get("state") == "ok" and lines.get("match") == "True":
+        return {"read": "ok"}
+    if (
+        lines.get("state") == "secret_backend_error"
+        and lines.get("detail") == "secret backend request failed"
+    ):
+        return {"read": "secret_backend_error"}
+    return {"read": "other:" + out[-200:]}
+
+
+def l21_pods(name: str) -> list[str]:
+    return kube(
+        "get",
+        "pods",
+        "-l",
+        f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name={name}",
+        "-o",
+        "name",
+        timeout=60,
+    ).stdout.split()
+
+
+def l21_down(kind: str, name: str) -> bool:
+    """The pod is deleted by scaling its controller to zero, so it stays gone for the call (a plain
+    pod delete races the controller's replacement); True once no pod of it is left."""
+    kube("scale", f"{kind.lower()}/{name}", "--replicas=0", timeout=60)
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        if not l21_pods(name):
+            return True
+        time.sleep(2)
+    return False
+
+
+def l21_up(kind: str, name: str, ready: bool = True) -> bool:
+    """The controller back at one replica: rolled out and Ready (OpenBao: Running, it is sealed)."""
+    kube("scale", f"{kind.lower()}/{name}", "--replicas=1", timeout=60)
+    if ready:
+        rolled = kube("rollout", "status", f"{kind.lower()}/{name}", "--timeout=600s", timeout=660)
+        return rolled.returncode == 0
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        phase = kube(
+            "get", "pod", f"{name}-0", "-o", "jsonpath={.status.phase}", timeout=60
+        ).stdout.strip()
+        if phase == "Running":
+            return True
+        time.sleep(3)
+    return False
+
+
+def availability_verdict(component: str, phases: dict[str, Any]) -> list[str]:
+    """L21's verdict on one component: what fails, empty when it holds. The write and the
+    dependent call before the kill succeed; the pod is gone; the call while it is gone ends with
+    the component's typed unavailable result (never success, never a raw error); the pod comes
+    back; the data written before the kill is read back."""
+    typed = L21_TYPED_DOWN[component]
+    write, down, after = (phases.get(k) or {} for k in ("write", "down", "after"))
+    pod = phases.get("pod") or {}
+    problems = []
+    if write.get("write") != "ok":
+        problems.append(f"the write failed ({write.get('write')})")
+    if write.get("read") != "ok":
+        problems.append(f"the dependent call failed before the kill ({write.get('read')})")
+    if pod.get("down") is not True:
+        problems.append("the pod did not go away")
+    if down.get("read") != typed:
+        problems.append(f"while down: {down.get('read')!r}, not the typed {typed!r} (Law 17)")
+    if component == "openbao" and (phases.get("sealed") or {}).get("read") != typed:
+        problems.append(
+            f"back but sealed: {(phases.get('sealed') or {}).get('read')!r}, not {typed!r}"
+        )
+    if pod.get("up") is not True:
+        problems.append("the pod did not come back")
+    if after.get("read") != "ok":
+        problems.append(
+            f"after: the data written before the kill was not read back ({after.get('read')})"
+        )
+    if component == "opensearch" and after.get("status") != "search=opensearch":
+        problems.append(f"after: Argilla does not reach its search engine ({after.get('status')})")
+    if component == "redis":
+        if down.get("review_read") != "records=1":
+            problems.append(
+                f"while Redis is down the review queue's read failed ({down.get('review_read')})"
+            )
+        if phases.get("worker") != "Running":
+            problems.append(f"Argilla's worker did not run again ({phases.get('worker')})")
+    return problems
+
+
+def _l21_good(component: str) -> dict[str, Any]:
+    typed = L21_TYPED_DOWN[component]
+    phases: dict[str, Any] = {
+        "write": {"write": "ok", "read": "ok"},
+        "pod": {"down": True, "up": True},
+        "down": {"read": typed},
+        "after": {"read": "ok"},
+    }
+    if component == "openbao":
+        phases["sealed"] = {"read": typed}
+    if component == "opensearch":
+        phases["after"]["status"] = "search=opensearch"
+    if component == "redis":
+        phases["down"]["review_read"] = "records=1"
+        phases["worker"] = "Running"
+    return phases
+
+
+# L21's own faults: (component, label, mutation of a good result).
+L21_FAULTS: list[tuple[str, str, Callable[[dict[str, Any]], None]]] = [
+    (
+        "mlflow",
+        "MLflow's call succeeds while its pod is gone",
+        lambda p: p["down"].update(read="ok"),
+    ),
+    (
+        "argilla",
+        "Argilla answers a raw HTTP error while down",
+        lambda p: p["down"].update(read="HTTPError"),
+    ),
+    (
+        "opensearch",
+        "a search engine outage read as a refusal (rejected, not unavailable)",
+        lambda p: p["down"].update(read="ArgillaRejectedError"),
+    ),
+    (
+        "temporal",
+        "the workflow describe answers while Temporal is down",
+        lambda p: p["down"].update(read="ok"),
+    ),
+    ("openbao", "a secret resolved while OpenBao is down", lambda p: p["down"].update(read="ok")),
+    (
+        "openbao",
+        "a secret resolved while OpenBao is back but sealed",
+        lambda p: p["sealed"].update(read="ok"),
+    ),
+    (
+        "mlflow",
+        "the run written before the kill is gone after it",
+        lambda p: p["after"].update(read="mismatch"),
+    ),
+    (
+        "opensearch",
+        "the indexed records are gone after the restart",
+        lambda p: p["after"].update(read="mismatch:0"),
+    ),
+    (
+        "temporal",
+        "the workflow written before the kill is gone after it",
+        lambda p: p["after"].update(read="other:not found"),
+    ),
+    ("argilla", "the pod never went away", lambda p: p["pod"].update(down=False)),
+    ("redis", "the pod never came back", lambda p: p["pod"].update(up=False)),
+    (
+        "redis",
+        "the review queue's read fails while Redis is down",
+        lambda p: p["down"].update(review_read="ArgillaUnavailableError"),
+    ),
+    ("redis", "Argilla's worker never runs again", lambda p: p.update(worker="CrashLoopBackOff")),
+    (
+        "mlflow",
+        "the dependent call already failing before the kill",
+        lambda p: p["write"].update(read="TrackingUnavailableError"),
+    ),
+    (
+        "argilla",
+        "nothing written before the kill",
+        lambda p: p["write"].update(write="ArgillaUnavailableError"),
+    ),
+    (
+        "opensearch",
+        "Argilla not on its search engine after the restart",
+        lambda p: p["after"].update(status="search=error"),
+    ),
+]
+
+
+def availability_selftest() -> int:
+    """Static (FTF-R008-P2c-MA, L21): a good result holds for every component, and each fault
+    reddens the verdict."""
+    missed = 0
+    for component in AVAILABILITY:
+        problems = availability_verdict(component, _l21_good(component))
+        print(
+            f"{'ok  ' if not problems else 'FAIL'} L21 verdict: a recovered {component} holds {problems}"
+        )
+        missed += 1 if problems else 0
+    for component, label, mutate in L21_FAULTS:
+        phases = _l21_good(component)
+        mutate(phases)
+        hit = bool(availability_verdict(component, phases))
+        print(f"ok   fault '{label}' -> RED (L21)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    covered = {c for c, _, _ in L21_FAULTS}
+    if covered != set(AVAILABILITY):
+        print(f"FAIL L21 faults cover {sorted(covered)}, not every component")
+        missed += 1
+    return missed
+
+
+def _l21_cycle(
+    component: str,
+    write: Callable[[], dict[str, Any]],
+    read: Callable[[str], dict[str, Any]],
+    recover: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Write, take the pod down, call, bring it back (and `recover`: the operator's step), read."""
+    kind, name = AVAILABILITY[component]
+    phases: dict[str, Any] = {"write": write()}
+    gone = l21_down(kind, name)
+    phases["down"] = read("down")
+    back = l21_up(kind, name, ready=recover is None)
+    if recover is not None:
+        phases["sealed"] = read("sealed")
+        recover()
+    phases["pod"] = {"down": gone, "up": back}
+    phases["after"] = read("after")
+    return phases
+
+
+def _l21_secret_write(root: str, tag: str, ref: str, value: str) -> dict[str, Any]:
+    """The operator writes the secret (the product only reads secrets); the product resolves it."""
+    put = bao("kv", "put", f"secret/sovra/l21-{tag}", "value=-", token=root, inp=value)
+    return {"write": "ok" if put.returncode == 0 else put.stderr[-200:], **l21_openbao(ref, value)}
+
+
+def _l21_secret_read(ref: str, value: str, _phase: str) -> dict[str, Any]:
+    return l21_openbao(ref, value)
+
+
+def _l21_unseal(key: str) -> None:
+    """OpenBao's recovery path: the operator's unseal inside its pod, then Ready."""
+    unseal(key)
+    kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
+
+
+def _l21_api_read(
+    component: str, tag: str, state: dict[str, Any], creds: dict[str, dict[str, str]], phase: str
+) -> dict[str, Any]:
+    return l21_api(component, phase, tag, state, creds)
+
+
+def availability_live(
+    root: str | None, unseal_key: str | None, creds: dict[str, dict[str, str]]
+) -> None:
+    """L21 (FTF-R008-P2c-MA): for each single-replica component the chart deploys, in one bounded
+    loop: data written through its dependent path, its pod deleted (controller at zero), the
+    dependent call made while it is gone ends with its typed unavailable result (never success,
+    Law 17), the pod brought back, and the data read back. OpenBao comes back sealed: the
+    operator's unseal is its recovery path."""
+    began = time.monotonic()
+    tag = secrets.token_hex(4)
+    results: dict[str, dict[str, Any]] = {}
+    token = ""
+    if root:
+        # A write token for Temporal from OpenBao (L15's operator setup), minted for this loop.
+        minter_pw = "Aa1-" + secrets.token_hex(12)
+        bao(
+            "write",
+            "auth/userpass/users/l21-minter",
+            "password=-",
+            "policies=temporal-mint",
+            token=root,
+            inp=minter_pw,
+        )
+        login = bao(
+            "write", "-field=token", "auth/userpass/login/l21-minter", "password=-", inp=minter_pw
+        )
+        token = bao(
+            "read",
+            "-field=token",
+            "identity/oidc/token/temporal-sovra-write",
+            token=login.stdout.strip(),
+        ).stdout.strip()
+        manifest = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": L21_TOKEN_SECRET},
+            "type": "Opaque",
+            "stringData": {"token": token},
+        }
+        kube("apply", "-f", "-", inp=json.dumps(manifest))
+    for component in AVAILABILITY:
+        try:
+            if component == "temporal":
+                if token.count(".") != 2:
+                    results[component] = {"write": {"write": "no Temporal token (L12/L15)"}}
+                    continue
+                results[component] = _l21_cycle(
+                    component,
+                    lambda: l21_temporal("write", tag),
+                    lambda phase: l21_temporal(phase, tag),
+                )
+            elif component == "openbao":
+                if not root or not unseal_key:
+                    results[component] = {"write": {"write": "OpenBao was not initialised (L12)"}}
+                    continue
+                value = secrets.token_hex(16)
+                ref = f"openbao://secret/sovra/l21-{tag}/value"
+                results[component] = _l21_cycle(
+                    component,
+                    functools.partial(_l21_secret_write, root, tag, ref, value),
+                    functools.partial(_l21_secret_read, ref, value),
+                    functools.partial(_l21_unseal, unseal_key),
+                )
+            else:
+                state: dict[str, Any] = {}
+                results[component] = _l21_cycle(
+                    component,
+                    functools.partial(l21_api, component, "write", tag, state, creds),
+                    functools.partial(_l21_api_read, component, tag, state, creds),
+                )
+            if component == "redis":
+                deadline = time.monotonic() + 300
+                worker = ""
+                while time.monotonic() < deadline:
+                    worker = kube(
+                        "get",
+                        "pods",
+                        "-l",
+                        f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=argilla-worker",
+                        "-o",
+                        "jsonpath={range .items[*]}{.status.phase}:{.status.containerStatuses[0].ready}:{.status.containerStatuses[0].restartCount} {end}",
+                        timeout=60,
+                    ).stdout.strip()
+                    if worker.startswith("Running:true"):
+                        break
+                    time.sleep(5)
+                print(f"info L21 Argilla's worker after Redis returned: {worker}", flush=True)
+                results[component]["worker"] = (
+                    worker.split(":")[0] if worker.startswith("Running:true") else worker
+                )
+        except Exception as exc:  # noqa: BLE001 -- a step that cannot run is a finding, not a crash
+            results.setdefault(component, {})["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        problems = availability_verdict(component, results[component])
+        kind, name = AVAILABILITY[component]
+        print(
+            f"info L21 {component}: {json.dumps(results[component], default=str)[:1500]}",
+            flush=True,
+        )
+        live_check(
+            "L21",
+            f"{component} ({kind} {name}, one replica): data written, the pod deleted, the dependent call while it was gone ended {L21_TYPED_DOWN[component]!r} (never success), back"
+            + (" (sealed until the operator's unseal)" if component == "openbao" else "")
+            + ", the data read back",
+            not problems,
+            problems,
+        )
+    kube("delete", "secret", L21_TOKEN_SECRET, "--ignore-not-found", timeout=60)
+    spent = time.monotonic() - began
+    print(f"info L21 the loop over {len(AVAILABILITY)} components took {spent:.0f}s", flush=True)
+    live_check(
+        "L21",
+        f"the kill-and-recover loop over the six components ended within its bound ({L21_BOUND_S}s)",
+        spent <= L21_BOUND_S,
+        f"{spent:.0f}s",
+    )
+
+
 def run_live() -> int:
     tag = os.environ.setdefault(
         "SOVRA_TAG", "proof-" + hashlib.sha256(str(time.time()).encode()).hexdigest()[:12]
@@ -7351,6 +8030,9 @@ def run_live() -> int:
         temporal_auth_live(root, unseal_key)
         opensearch_fail_closed()
         opensearch_rotation(tag, extra, creds)
+        # FTF-R008-P2c-MA: before L10's regenerate (OpenBao, OnDelete, keeps its old certificate
+        # until the operator restarts it).
+        availability_live(root, unseal_key, creds)
         tls_upgrade(tag, extra, creds)
         # Last: it advertises a simulated GPU and saturates the GPU node.
         serving_protection_live(tag, extra)

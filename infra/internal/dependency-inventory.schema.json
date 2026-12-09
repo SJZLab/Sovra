@@ -142,6 +142,19 @@
           "additionalProperties": {"type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
           "description": "FTF-R008-P1-F1: for each long-running compose service of this entry, every TCP port it listens on beyond its own loopback, exactly. The live placement test reads them inside each container's network namespace and compares; the host must reach none of them but a front door's own port on `edge`."
         },
+        "availability": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["replicas", "failure_effect", "recovery", "data", "proven_by"],
+          "properties": {
+            "replicas": {"type": "integer", "minimum": 1, "description": "The replicas the chart runs of this entry's long-running workloads (the placement proof compares it with the render)."},
+            "failure_effect": {"type": "string", "minLength": 20, "description": "What stops while it is down, and the typed answer a caller gets (never success, Law 17)."},
+            "recovery": {"type": "string", "minLength": 20, "description": "How it comes back, and any operator step that recovery needs."},
+            "data": {"type": "string", "minLength": 10, "description": "Where its data lives and what a pod loss keeps or loses."},
+            "proven_by": {"const": "L21", "description": "The live kill-and-recover check (tests/integration/test_internal_production.py)."}
+          },
+          "description": "INTERNAL_PRODUCTION (FTF-R008-P2c-MA): a single-replica component the chart deploys makes no availability claim; this records the effect of losing its pod and the recovery path, proven live by L21."
+        },
         "factory_reachable": {
           "type": "boolean",
           "description": "For a component the Factory calls: whether the Factory's own client can authenticate to it as deployed here. False is stated, never hidden."
