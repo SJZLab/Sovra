@@ -153,13 +153,26 @@ def _generate_trusted_server_cert() -> tuple[Path, Path]:
             str(ca_crt),
             "-subj",
             "/CN=FTF-1201 Test CA",
+            # a CA Python 3.13's strict verification accepts (FTF-1201-F1b)
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext",
+            "subjectKeyIdentifier=hash",
         ]
     )
     _run_openssl(["genrsa", "-out", str(leaf_key), "2048"])
     _run_openssl(
         ["req", "-new", "-key", str(leaf_key), "-out", str(leaf_csr), "-subj", "/CN=127.0.0.1"]
     )
-    leaf_ext.write_text("subjectAltName=IP:127.0.0.1\n")
+    leaf_ext.write_text(
+        "subjectAltName=IP:127.0.0.1\n"
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "authorityKeyIdentifier=keyid\n"
+    )
     _run_openssl(
         [
             "x509",
@@ -237,6 +250,7 @@ def _make_gateway_handler(
     valid_token: str,
     user_info_status: int = 200,
     user_info_body: bytes = b'{"user_role":"proxy_admin"}',
+    key_info: tuple[int, bytes] = (200, b'{"key":"h","info":{"user_id":"u","allowed_routes":[]}}'),
 ) -> type[BaseHTTPRequestHandler]:
     class _GatewayHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -256,6 +270,9 @@ def _make_gateway_handler(
                     self._respond(401, b'{"error":"invalid token"}')
                     return
                 self._respond(user_info_status, user_info_body)
+            elif self.path == "/key/info" and auth == f"Bearer {valid_token}":
+                # FTF-1201-F1b: the key's own record (its allowed_routes)
+                self._respond(*key_info)
             else:
                 self._respond(404, b"")
 
@@ -647,18 +664,18 @@ def test_real_admin_key_is_read_through_its_user() -> None:
     check(
         "FTF-1201-F1",
         f"a real admin user's key (self-lookup has no user record) is read through /key/info "
-        f"and its own user's record: management_capable ({getattr(result, 'state', None)}, {seen})",
+        f"and its own user's record, then its own route restriction: management_capable ({getattr(result, 'state', None)}, {seen})",
         getattr(result, "state", None) == RegistrationCapabilityState.MANAGEMENT_CAPABLE
         and getattr(result, "observed_role", None) == "proxy_admin"
-        and seen == ["/user/info", "/key/info", "/user/info?user_id=sovra-mgmt"],
+        and seen == ["/user/info", "/key/info", "/user/info?user_id=sovra-mgmt", "/key/info"],
     )
     seen = []
     slashed = _detect_against(_real_gateway(seen=seen), suffix="/")
     check(
         "FTF-1201-F1",
-        f"a base URL with a trailing slash reaches the same three paths ({seen})",
+        f"a base URL with a trailing slash reaches the same four lookups ({seen})",
         getattr(slashed, "state", None) == RegistrationCapabilityState.MANAGEMENT_CAPABLE
-        and seen == ["/user/info", "/key/info", "/user/info?user_id=sovra-mgmt"],
+        and seen == ["/user/info", "/key/info", "/user/info?user_id=sovra-mgmt", "/key/info"],
     )
     from datetime import UTC, datetime
 
@@ -846,6 +863,112 @@ def test_network_calls_go_through_the_gateway_surface() -> None:
         bool(calls & {"gateway_fetch", "gateway_stream_fetch"})
         and not calls & {"guarded_fetch", "guarded_stream_fetch"},
     )
+
+
+def test_key_route_restrictions() -> None:
+    """FTF-1201-F1b: a proxy_admin user's key is capable only when its own allowed_routes reach
+    both /model/new and /model/delete (the proxy refuses any other route before any role)."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    capable = RegistrationCapabilityState.MANAGEMENT_CAPABLE
+    inference = RegistrationCapabilityState.INFERENCE_ONLY
+    malformed = RegistrationCapabilityState.MALFORMED_RESPONSE
+    cases = (
+        ("a key limited to info_routes", ["info_routes"], inference),
+        (
+            "a key limited to an explicit route list",
+            ["/chat/completions", "/user/info", "/key/info"],
+            inference,
+        ),
+        ("a key limited to llm_api_routes", ["llm_api_routes"], inference),
+        ("a key limited to key_management_routes", ["key_management_routes"], inference),
+        ("a key allowed only /model/new", ["/model/new"], inference),
+        ("a key allowed a non-boundary prefix", ["/model/ne"], inference),
+        ("a group name in another case", ["Management_Routes"], inference),
+        ("a key whose route entries are not strings", [5, None, "/model/new"], inference),
+        ("a key allowed management_routes", ["management_routes"], capable),
+        ("a key allowed self_managed_routes", ["self_managed_routes"], capable),
+        ("a key allowed org_admin_allowed_routes", ["org_admin_allowed_routes"], capable),
+        ("a key allowed both registration routes", ["/model/new", "/model/delete"], capable),
+        ("a key allowed the /model prefix", ["/model"], capable),
+        ("a key allowed /model/*", ["/model/*"], capable),
+        ("a key allowed /mod*", ["/mod*"], capable),
+        ("a key allowed /model/new* only", ["/model/new*"], inference),
+        ("a key with an empty allowed_routes", [], capable),
+        ("a key with no allowed_routes", None, capable),
+        ("a key whose allowed_routes is a string", "management_routes", malformed),
+        ("a key whose allowed_routes is an object", {"routes": ["/model/new"]}, malformed),
+    )
+    for label, allowed, expected in cases:
+        info = {"user_id": "sovra-mgmt", **({} if allowed is None else {"allowed_routes": allowed})}
+        body = json.dumps({"key": "h", "info": info}).encode()
+        for path, result in (
+            ("real self-lookup", _detect_against(_real_gateway(key_info=(200, body)))),
+            (
+                "role in the self-lookup",
+                _detect_against(
+                    _make_gateway_handler(valid_token=_SECRET_VALUE, key_info=(200, body))
+                ),
+            ),
+        ):
+            check(
+                "FTF-1201-F1b",
+                f"{label} ({path}): {expected.value} (got {getattr(result, 'state', None)})",
+                getattr(result, "state", None) == expected
+                and (
+                    expected != inference or getattr(result, "observed_role", None) == "proxy_admin"
+                ),
+            )
+    for label, key_info, expected in (
+        ("a key lookup the gateway refuses", (403, b"{}"), RegistrationCapabilityState.FORBIDDEN),
+        ("a key lookup that fails", (500, b"{}"), RegistrationCapabilityState.UNAVAILABLE),
+        ("no key record", (404, b"{}"), RegistrationCapabilityState.UNAVAILABLE),
+        ("a key record without info", (200, b'{"key":"h"}'), malformed),
+        ("a key record that is not JSON", (200, b"<html>"), malformed),
+    ):
+        result = _detect_against(
+            _make_gateway_handler(valid_token=_SECRET_VALUE, key_info=key_info)
+        )
+        check(
+            "FTF-1201-F1b",
+            f"{label} behind an admin role: {expected.value}, never capable (got {getattr(result, 'state', None)})",
+            getattr(result, "state", None) == expected,
+        )
+
+
+def test_expired_key_is_forbidden() -> None:
+    """FTF-1201-F1b: LiteLLM answers an expired key with 400 `expired_key`: forbidden, not an
+    outage; any other 400 stays unavailable."""
+    if not _UPDATE_CA_AVAILABLE:
+        return
+    for label, body, expected in (
+        (
+            "an expired key",
+            b'{"error":{"message":"Authentication Error - Expired Key","type":"expired_key","code":"400"}}',
+            RegistrationCapabilityState.FORBIDDEN,
+        ),
+        (
+            "another 400",
+            b'{"error":{"type":"bad_request"}}',
+            RegistrationCapabilityState.UNAVAILABLE,
+        ),
+        ("a 400 that is not JSON", b"bad", RegistrationCapabilityState.UNAVAILABLE),
+        (
+            "a 400 whose error is text",
+            b'{"error":"expired_key"}',
+            RegistrationCapabilityState.UNAVAILABLE,
+        ),
+    ):
+        result = _detect_against(
+            _make_gateway_handler(
+                valid_token=_SECRET_VALUE, user_info_status=400, user_info_body=body
+            )
+        )
+        check(
+            "FTF-1201-F1b",
+            f"{label}: {expected.value} (got {getattr(result, 'state', None)})",
+            getattr(result, "state", None) == expected,
+        )
 
 
 def main() -> None:

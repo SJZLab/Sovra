@@ -255,6 +255,108 @@ def _destination_denied(checked_at: datetime) -> RegistrationCapabilityResult:
     )
 
 
+# FTF-1201-F1b: a key may itself be restricted to some routes (`allowed_routes` on its record,
+# enforced by the proxy before any role check: "Virtual key is not allowed to call this route").
+# Registration needs both of these routes.
+_REGISTRATION_ROUTES: Final = ("/model/new", "/model/delete")
+# The named route groups of the pinned release (LiteLLM 1.81.12, `LiteLLMRoutes`) that contain
+# both registration routes. Any other group name is not trusted to reach them.
+_GROUPS_WITH_REGISTRATION: Final = frozenset(
+    {"management_routes", "self_managed_routes", "org_admin_allowed_routes"}
+)
+
+
+def _entry_reaches(entry: object, route: str) -> bool:
+    """The proxy's own matching of one `allowed_routes` entry (route_checks.py): the exact route,
+    a path prefix ending at a `/`, a trailing `*` wildcard, or a known route group."""
+    if type(entry) is not str or not entry:
+        return False
+    if entry in _GROUPS_WITH_REGISTRATION:
+        return True
+    if entry.endswith("*"):
+        return route.startswith(entry[:-1])
+    return route == entry or route.startswith(entry + "/")
+
+
+def _key_reaches_registration(
+    base_url: str,
+    policy: ConnectionPolicy,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    checked_at: datetime,
+    observed_role: str,
+) -> RegistrationCapabilityResult | None:
+    """None when the calling key's own record lets it call every registration route, else the
+    typed result: a key restricted away from them is INFERENCE_ONLY (its user's role kept as
+    observed), and a record that cannot be read is never capable."""
+    try:
+        status, key_info = _get_json(
+            f"{base_url.removesuffix('/')}{_KEY_INFO_PATH}",
+            policy,
+            headers=headers,
+            timeout=timeout,
+        )
+    except OutboundGuardError:
+        return RegistrationCapabilityResult(
+            RegistrationCapabilityState.UNAVAILABLE, None, "gateway connection failed", checked_at
+        )
+    except OutboundPolicyError:
+        return _destination_denied(checked_at)
+    if status in (401, 403):
+        return RegistrationCapabilityResult(
+            RegistrationCapabilityState.FORBIDDEN,
+            None,
+            "gateway denied the key lookup of the capability-detection probe",
+            checked_at,
+        )
+    if status != 200:
+        return RegistrationCapabilityResult(
+            RegistrationCapabilityState.UNAVAILABLE,
+            None,
+            f"gateway returned unexpected status {status} to the key lookup",
+            checked_at,
+        )
+    info = key_info.get("info") if isinstance(key_info, dict) else None
+    if not isinstance(info, dict):
+        return RegistrationCapabilityResult(
+            RegistrationCapabilityState.MALFORMED_RESPONSE,
+            None,
+            "gateway key record carried no info",
+            checked_at,
+        )
+    allowed = info.get("allowed_routes")
+    if allowed is None or allowed == []:
+        return None
+    if type(allowed) is not list:
+        return RegistrationCapabilityResult(
+            RegistrationCapabilityState.MALFORMED_RESPONSE,
+            None,
+            "gateway key record carried unreadable allowed_routes",
+            checked_at,
+        )
+    if all(
+        any(_entry_reaches(entry, route) for entry in allowed) for route in _REGISTRATION_ROUTES
+    ):
+        return None
+    return RegistrationCapabilityResult(
+        RegistrationCapabilityState.INFERENCE_ONLY,
+        observed_role,
+        "the key's allowed_routes do not reach model registration",
+        checked_at,
+    )
+
+
+def _expired(body: bytes) -> bool:
+    """LiteLLM's answer to an expired key: 400 with `error.type` `expired_key`."""
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return isinstance(error, dict) and error.get("type") == "expired_key"
+
+
 def _role_of_calling_user(
     base_url: str,
     policy: ConnectionPolicy,
@@ -376,7 +478,7 @@ def detect_registration_capability(
             checked_at,
         )
 
-    if response.status in (401, 403):
+    if response.status in (401, 403) or (response.status == 400 and _expired(response.body)):
         return RegistrationCapabilityResult(
             RegistrationCapabilityState.FORBIDDEN,
             None,
@@ -421,6 +523,16 @@ def detect_registration_capability(
         )
 
     if observed_role in _MANAGEMENT_CAPABLE_ROLES:
+        restricted = _key_reaches_registration(
+            base_url,
+            policy,
+            headers=headers,
+            timeout=timeout,
+            checked_at=checked_at,
+            observed_role=observed_role,
+        )
+        if restricted is not None:
+            return restricted
         return RegistrationCapabilityResult(
             RegistrationCapabilityState.MANAGEMENT_CAPABLE,
             observed_role,
