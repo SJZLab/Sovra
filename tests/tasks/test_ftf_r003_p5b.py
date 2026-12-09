@@ -1571,6 +1571,7 @@ def direct_suite() -> None:
         f"({seen} {mount.calls})",
         seen == {"same": True, "beats": 0}
         and mount.calls == []
+        and marker_of(case).exists()
         and marker_of(case).read_text() == owner_text(case),
     )
     outcome, case, mount, seen = racing(unlink_marker=False)
