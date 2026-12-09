@@ -1171,7 +1171,11 @@ def test_cli(tmp: Path) -> None:
     for label, got_evidence, pinned in (
         ("an unreached destination that is not pinned", lost, None),
         ("another cause than pinned", lost, {"data_routed": {"store": "unreachable:timed_out"}}),
-        ("another destination than pinned", lost, {"data_routed": {"db": "unreachable:x"}}),
+        (
+            "another destination than pinned, with the same cause",
+            lost,
+            {"data_routed": {"db": "unreachable:tls_untrusted"}},
+        ),
         ("a pin without a cause class", lost, {"data_routed": {"store": "unreachable:"}}),
         ("a pin that is not an unreached outcome", lost, {"data_routed": {"store": "reached"}}),
         ("a pinned destination that was reached", good, pin),
@@ -1180,12 +1184,12 @@ def test_cli(tmp: Path) -> None:
         (
             "more pins than declared destinations",
             lost,
-            {"data_routed": dict.fromkeys("abc", "unreachable:x")},
+            {"data_routed": dict.fromkeys("abc", "unreachable:tls_untrusted")},
         ),
         (
             "a pin on a surface that declares nothing",
             lost,
-            {**pin, "judge_routed": {"j": "unreachable:x"}},
+            {**pin, "judge_routed": {"j": "unreachable:timed_out"}},
         ),
     ):
         check(
@@ -1193,6 +1197,21 @@ def test_cli(tmp: Path) -> None:
             f"the live judge reports {label}",
             probe.problems(got_evidence, "answered", head, pinned) != [],
         )
+    # A pin names one of the collector's cause classes: an outcome that is not an unreached one,
+    # an unclassified failure or free text cannot be pinned even when the evidence says the same.
+    for outcome in ("refused", "unreachable", "unreachable:unclassified", "unreachable:by design"):
+        same = copy.deepcopy(lost)
+        same["raw"]["data_routed"] = json.dumps({"results": {"db": "reached", "store": outcome}})
+        check(
+            cid,
+            f"the live judge refuses a pin of {outcome!r} that the evidence matches",
+            probe.problems(same, "answered", head, {"data_routed": {"store": outcome}}) != [],
+        )
+    check(
+        cid,
+        "the judge's cause classes are the collector's, without `unclassified`",
+        list(probe.CAUSE_CLASSES) == list(dict.fromkeys(name for _k, name in pbe._CAUSES)),
+    )
     for label, raw_value in (
         ("no per-destination results", None),
         ("results that are not the declared count", json.dumps({"results": {"db": "reached"}})),

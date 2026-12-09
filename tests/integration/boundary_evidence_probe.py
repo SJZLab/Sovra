@@ -81,6 +81,18 @@ SURFACES = (
 )
 
 
+# The collector's cause classes a pin may name. `unclassified` is not one: an unreached
+# destination is pinned only with a cause that explains it.
+CAUSE_CLASSES = (
+    "tls_untrusted",
+    "tls_other",
+    "name_not_resolved",
+    "connection_refused",
+    "connection_reset",
+    "timed_out",
+)
+
+
 def parse(stdout: str) -> dict[str, Any]:
     for line in reversed(stdout.splitlines()):
         if line.startswith("EVIDENCE="):
@@ -140,7 +152,7 @@ def problems(
         count = declared.get(check_id.removesuffix("_routed")) or 0
         if not pinned or len(pinned) > count:
             return [f"{check_id}: {len(pinned)} pinned unreached of {count} declared"]
-        if not all(v.startswith("unreachable:") and v != "unreachable:" for v in pinned.values()):
+        if not set(pinned.values()) <= {f"unreachable:{name}" for name in CAUSE_CLASSES}:
             return [f"{check_id}: a pinned destination needs its cause class: {pinned}"]
         want[check_id] = f"{count - len(pinned)}/{count}"
     for surface in SURFACES:

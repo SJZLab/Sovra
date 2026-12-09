@@ -270,9 +270,13 @@ EVIDENCE_DNS_FORWARDING = "answered"
 # - preview `api` (timed_out): the manifest declares the API's own Service, and the chart's
 #   NetworkPolicy gives the API pod no egress to itself (default deny drops it).
 # - identity `identity-provider`, gateway `litellm` (tls_other): provided hosts; CI deploys a TCP
-#   stub for each (L09) that accepts the connection and speaks no TLS, so the handshake ends.
+#   stub for each (L09) that accepts the connection, reads the client's first bytes and closes
+#   without answering, so the TLS handshake ends at end-of-stream (a close before the read
+#   would sometimes be a reset instead).
 # - secrets `openbao` (timed_out): at L05 OpenBao is uninitialised and NotReady by design, and
-#   its Service publishes no NotReady pod. L12 shows the same check reach it once unsealed.
+#   its Service publishes no NotReady pod, so nothing answers behind the Service address (the
+#   timeout is what CI observed; which component drops the dial was not established). L12
+#   shows the same check reach it once unsealed.
 EVIDENCE_UNREACHED = {
     "preview_routed": {"api": "unreachable:timed_out"},
     "identity_routed": {"identity-provider": "unreachable:tls_other"},
@@ -3452,7 +3456,14 @@ spec:
               s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
               s.bind(("0.0.0.0", port)); s.listen(16)
               while True:
-                  c, _ = s.accept(); c.close()
+                  c, _ = s.accept()
+                  # Read what the client sends first, then close: a TLS client always sees its
+                  # handshake end (never a reset from unread bytes), a plain dial sees a close.
+                  try:
+                      c.settimeout(2); c.recv(65536)
+                  except OSError:
+                      pass
+                  c.close()
           for port in (4000, 9444):
               threading.Thread(target=serve, args=(port,), daemon=True).start()
           serve(9443)
