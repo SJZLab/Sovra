@@ -11,8 +11,9 @@
 * ROW: the gateway proof's docstring says what the owed row FTF-0615 in
   docs/certifications/gpu-owed.md claims: it names this script and its three variables, and it
   keeps apart the script's own BLOCKED_EXTERNAL exit 2 from the row's "BLOCKED, exit 3" (the
-  worker with no route) and the PostgreSQL-stored half (the S5/F2 real-store proofs). Where the
-  row already names a command, it is exactly this script with exactly these variables.
+  worker with no route) and the PostgreSQL-stored half (the S5/F2 real-store proofs). The row
+  names exactly one command, and it is this script with exactly these variables (F2-B1: a row
+  that names none fails).
 
 No database, gateway or object store is needed.
 
@@ -164,20 +165,14 @@ def part_row() -> None:
     )
     check("ROW", "docs/certifications/gpu-owed.md has an FTF-0615 row", bool(row))
     commands = re.findall(r"`([^`]*python3 [^`]*)`", row)
-    if commands:
-        command = commands[0]
-        names = set(re.findall(r"\b(SOVRA_[A-Z_]+)=", command))
-        check(
-            "ROW",
-            f"the row's command is this script with exactly its three variables ({command})",
-            command.split()[-1] == SCRIPT and names == set(gateway.NEEDS),
-        )
-    else:
-        check(
-            "ROW",
-            "a row without a command still says none is recorded (record PR #1377 adds it)",
-            "No command yet" in row,
-        )
+    command = commands[0] if commands else ""
+    names = set(re.findall(r"\b(SOVRA_[A-Z_]+)=", command))
+    # F2-B1: the row must name the command; a row without one is a failure, never a pass
+    check(
+        "ROW",
+        f"the row names exactly one command, and it is this script with exactly its three variables ({command or row[:120]})",
+        len(commands) == 1 and command.split()[-1:] == [SCRIPT] and names == set(gateway.NEEDS),
+    )
 
 
 def main() -> None:
