@@ -4,6 +4,11 @@ A served deployment is registered as a CANDIDATE alias in the organization's exi
 gateway through that gateway's model-management API, using the connection's MANAGEMENT
 binding, never its inference key.
 
+- `serving_deployments.engine_key_ref`: the REFERENCE of the deployment's own engine key, minted
+  at `serving start` (local placement) and stored in OpenBao under the host reference's path at
+  `deployments/<deployment id>`. NULL for BYOC deployments and rows written before this
+  revision. It is immutable after insert: 0055's lifecycle trigger function is replaced with the
+  same body plus this column, and restored on downgrade.
 - `litellm_connections.management_secret_ref`: a nullable secret REFERENCE (never a value) to
   the gateway management key. NULL means the connection has no management binding, and
   registration is refused (`management_binding_missing`). It is set through the same audited,
@@ -78,7 +83,35 @@ GUARD_SQL = (
 )
 
 
+def _lifecycle(extra: str) -> str:
+    """0055's `serving_deployments_lifecycle`, with `extra` added to its immutable columns."""
+    return (
+        "CREATE OR REPLACE FUNCTION serving_deployments_lifecycle() RETURNS trigger AS $$ BEGIN "
+        "IF NEW.id <> OLD.id OR NEW.organization_id <> OLD.organization_id "
+        "OR NEW.project_id <> OLD.project_id OR NEW.model_version_id <> OLD.model_version_id "
+        "OR NEW.deployment_key <> OLD.deployment_key "
+        "OR NEW.serving_provider <> OLD.serving_provider "
+        "OR NEW.serving_config_sha256 <> OLD.serving_config_sha256 "
+        "OR NEW.weights_digest <> OLD.weights_digest OR NEW.vllm_version <> OLD.vllm_version "
+        "OR NEW.endpoint <> OLD.endpoint OR NEW.health_endpoint <> OLD.health_endpoint "
+        "OR NEW.provider_ref <> OLD.provider_ref OR NEW.created_by <> OLD.created_by "
+        "OR NEW.created_at <> OLD.created_at "
+        + extra
+        + "OR NOT ((OLD.state = NEW.state AND OLD.state IN ('ready', 'unknown', 'starting')) "
+        "OR (OLD.state = 'starting' AND NEW.state IN ('ready', 'failed', 'unknown', 'terminated')) "
+        "OR (OLD.state = 'ready' AND NEW.state IN ('failed', 'unknown', 'terminated')) "
+        "OR (OLD.state = 'unknown' AND NEW.state IN ('ready', 'failed', 'terminated')) "
+        "OR (OLD.state = 'failed' AND NEW.state = 'terminated')) "
+        "OR (OLD.failure_code IS NOT NULL AND NEW.failure_code IS DISTINCT FROM OLD.failure_code) "
+        "THEN RAISE EXCEPTION 'serving_deployment_transition_refused' USING ERRCODE = '23514'; "
+        "END IF; RETURN NEW; END; $$ LANGUAGE plpgsql"
+    )
+
+
 def upgrade() -> None:
+    # the per-deployment engine key's REFERENCE, immutable like every identity column
+    op.add_column(DEPLOYMENTS, sa.Column("engine_key_ref", sa.String(512), nullable=True))
+    op.execute(_lifecycle("OR NEW.engine_key_ref IS DISTINCT FROM OLD.engine_key_ref "))
     op.add_column(CONNECTIONS, sa.Column("management_secret_ref", sa.String(512), nullable=True))
     op.create_unique_constraint(
         "uq_litellm_connections_org_id", CONNECTIONS, ["organization_id", "id"]
@@ -102,10 +135,16 @@ def upgrade() -> None:
         sa.Column("failure_code", sa.String(64), nullable=True),
         sa.Column("created_by", sa.String(200), nullable=False),
         sa.Column(
-            "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+            "created_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("now()"),
         ),
         sa.Column(
-            "updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
+            "updated_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("now()"),
         ),
         sa.ForeignKeyConstraint(
             ["organization_id", "deployment_id"],
@@ -177,3 +216,5 @@ def downgrade() -> None:
     op.drop_table(TABLE)
     op.drop_constraint("uq_litellm_connections_org_id", CONNECTIONS, type_="unique")
     op.drop_column(CONNECTIONS, "management_secret_ref")
+    op.execute(_lifecycle(""))
+    op.drop_column(DEPLOYMENTS, "engine_key_ref")

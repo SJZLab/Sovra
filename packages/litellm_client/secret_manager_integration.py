@@ -107,6 +107,7 @@ __all__ = [
     "SecretRefFormatError",
     "SecretValueError",
     "build_secret_ref",
+    "delete_secret_ref",
     "describe_secret_ref",
     "parse_secret_ref",
     "resolve_secret_ref",
@@ -573,6 +574,18 @@ def store_secret_ref(
     if expires_at is not None:
         _write_expiry_metadata(config, mount=mount, path=path, expires_at=expires_at)
     return build_secret_ref(mount=mount, path=path, field=field)
+
+
+def delete_secret_ref(ref: str, *, config: OpenBaoConfig) -> None:
+    """FTF-1006-P3a: removes every version of `ref`'s path and its metadata (KV v2 `DELETE
+    .../metadata/<path>`). Only for a path that holds exactly one secret owned by one caller
+    (a deployment's own engine key): the other fields of a shared path would go with it. A path
+    that is already gone is not an error."""
+    parsed = parse_secret_ref(ref)
+    try:
+        _request(config, "DELETE", f"/v1/{parsed.mount}/metadata/{parsed.path}")
+    except SecretNotFoundError:
+        return
 
 
 def rotate_secret_ref(

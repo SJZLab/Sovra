@@ -57,6 +57,7 @@ def _row(deployment: ServingDeployment) -> DeploymentRow:
         provider_ref=deployment.provider_ref,
         state=deployment.state,
         failure_code=deployment.failure_code,
+        engine_key_ref=deployment.engine_key_ref,
     )
 
 

@@ -209,6 +209,9 @@ class DeploymentRow:
     provider_ref: str
     state: str
     failure_code: str | None
+    # FTF-1006-P3a: the per-deployment engine key's REFERENCE (None for BYOC and older rows);
+    # never part of any answer document
+    engine_key_ref: str | None = None
 
 
 class ServingStore(Protocol):
@@ -235,6 +238,16 @@ class ServingStore(Protocol):
 
 class SecretSource(Protocol):
     def resolve(self, reference: str) -> str: ...
+
+    def deployment_key(self, reference: str, deployment_id: str) -> tuple[str, str]:
+        """FTF-1006-P3a: mint a fresh engine key for ONE deployment, store it under the host
+        reference's path (`.../deployments/<deployment id>`) and return (its reference, the
+        key). The key is never stored by the Factory anywhere else."""
+        ...
+
+    def delete(self, reference: str) -> None:
+        """Remove a stored per-deployment key (every version of it)."""
+        ...
 
 
 class LeaseProvider(Protocol):
@@ -930,17 +943,24 @@ class ServingController:
             check_vllm_arguments(compiled.argv, self._settings.declaration())
         except VllmServingConfigError as exc:
             return ServingOutcome("REFUSED", exc.code)
+        # FTF-1006-P3a: the deployment is named now, so its engine key can be its own: minted
+        # fresh, stored under the host reference's path, never the host's shared key
+        deployment_id = uuid.uuid4()
         try:
-            api_key = self._secrets.resolve(self._settings.api_key_secret_ref)
+            key_ref, api_key = self._secrets.deployment_key(
+                self._settings.api_key_secret_ref, str(deployment_id)
+            )
         except Exception:  # noqa: BLE001 -- every secret failure is the same typed block
             return ServingOutcome("BLOCKED", "secret_unavailable", blocked_external=True)
-        if not api_key or api_key.isspace():
+        if type(api_key) is not str or not api_key or api_key.isspace():
             # an empty or whitespace-only key is no key
+            self._delete_engine_key(key_ref, None)
             return ServingOutcome("BLOCKED", "secret_unavailable", blocked_external=True)
         try:
             # bound before anything is leased or launched: a port clash starts nothing
             server = self._serve_health()
         except OSError:
+            self._delete_engine_key(key_ref, None)
             return ServingOutcome("REFUSED", "health_port_unavailable")
         try:
             try:
@@ -948,14 +968,36 @@ class ServingController:
             except OSError:
                 return ServingOutcome("REFUSED", "serving_port_unavailable")
             try:
+                # `start` supervises until the deployment has ended (or never began)
                 return self._lease_and_launch(
-                    project_id, model_version_id, deployment_key, compiled, api_key
+                    project_id,
+                    model_version_id,
+                    deployment_key,
+                    compiled,
+                    api_key,
+                    deployment_id=deployment_id,
+                    engine_key_ref=key_ref,
                 )
             finally:
                 front.close()
         finally:
             server.shutdown()
             server.server_close()
+            # whatever ended it (a refusal before the launch, a stop, a failure): this key
+            # served this deployment only, so it is removed from the secret store now
+            self._delete_engine_key(key_ref, str(deployment_id))
+
+    def _delete_engine_key(self, reference: str | None, deployment: str | None) -> None:
+        """Best effort: the per-deployment key is removed from the secret store once nothing
+        can use it; the outcome is logged by code only (never the key, never the reference)."""
+        if reference is None:
+            return
+        try:
+            self._secrets.delete(reference)
+        except Exception:  # noqa: BLE001 -- best effort, typed outcome
+            self._log("warning", "engine_key_delete_failed", deployment)
+            return
+        self._log("info", "engine_key_deleted", deployment)
 
     def _lease_and_launch(
         self,
@@ -964,6 +1006,9 @@ class ServingController:
         deployment_key: str,
         compiled: CompiledServingInputs,
         api_key: str,
+        *,
+        deployment_id: uuid.UUID,
+        engine_key_ref: str,
     ) -> ServingOutcome:
         from app.serving.serving_deployment_store import ServingDeploymentError
 
@@ -991,6 +1036,8 @@ class ServingController:
                 endpoint=_address(self._settings.bind_host, self._settings.port),
                 health_endpoint=_address(self._settings.bind_host, self._settings.health_port),
                 provider_ref=lease.lease_id,
+                deployment_id=deployment_id,
+                engine_key_ref=engine_key_ref,
             )
         except ServingDeploymentError as exc:
             # FTF-0802-F1: nothing was started under this lease; the provider still verifies
@@ -1495,4 +1542,7 @@ class ServingController:
         if not isinstance(lease, ComputeStatus):
             return ServingOutcome("BLOCKED", "engine_state_unknown", row)
         engine = _engine_identity(group.pgid, group.start_ticks)
-        return self._close(row, lease, "controller_lost", None if engine is None else (engine,))
+        closed = self._close(row, lease, "controller_lost", None if engine is None else (engine,))
+        # the controller that minted this deployment's key is gone: remove the key here
+        self._delete_engine_key(row.engine_key_ref, row.id)
+        return closed

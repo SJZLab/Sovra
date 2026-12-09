@@ -121,6 +121,11 @@ ERROR_CODES: Final[Mapping[str, str]] = {
 }
 
 
+# an OpenBao reference to a key under a `deployments/<deployment id>` path (FTF-1006-P3a)
+_ENGINE_KEY_REF: Final = re.compile(
+    r"openbao://[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-.]+)*/deployments/"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[A-Za-z0-9_\-]+"
+)
 TOOL_CALLS_SERVED: Final = "served"
 TOOL_CALLS_NOT_SERVED: Final = "not_served"
 TOOL_CALLS_UNKNOWN: Final = "unknown"
@@ -165,6 +170,8 @@ class ServingDeployment(Base):
     provider_ref: Mapped[str] = mapped_column(String(128), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False)
     failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # FTF-1006-P3a (0064): the REFERENCE of this deployment's own engine key, never a value
+    engine_key_ref: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_by: Mapped[str] = mapped_column(String(200), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -305,11 +312,20 @@ def create_deployment(
     health_endpoint: str,
     provider_ref: str,
     deployment_id: uuid.UUID | None = None,
+    engine_key_ref: str | None = None,
 ) -> ServingDeployment:
     """A new `starting` record. `deployment_id` lets a controller name the record before it
     exists (FTF-1003-P4: the BYOC pod is planned with its deployment's id); a duplicate id is
     refused by the primary key like any other collision."""
     if deployment_id is not None and type(deployment_id) is not uuid.UUID:
+        raise ServingDeploymentError("invalid_request")
+    if engine_key_ref is not None and (
+        type(engine_key_ref) is not str or _ENGINE_KEY_REF.fullmatch(engine_key_ref) is None
+    ):
+        # a reference of this deployment's own key, never a value (FTF-1006-P3a)
+        raise ServingDeploymentError("invalid_request")
+    if engine_key_ref is not None and f"/deployments/{deployment_id}/" not in engine_key_ref:
+        # the key is this record's own: its reference names this record's id
         raise ServingDeploymentError("invalid_request")
     _check_fields(
         deployment_key=deployment_key,
@@ -342,6 +358,7 @@ def create_deployment(
         provider_ref=provider_ref,
         state=STARTING,
         created_by=actor.actor_id,
+        engine_key_ref=engine_key_ref,
     )
     try:
         with session.begin_nested():

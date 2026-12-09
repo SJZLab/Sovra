@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import signal
 import sys
 import threading
@@ -71,6 +72,35 @@ class OpenBaoSecretSource:
         )
 
         return resolve_secret_ref(reference, config=OpenBaoConfig.from_env(self._env))
+
+    def deployment_key(self, reference: str, deployment_id: str) -> tuple[str, str]:
+        """FTF-1006-P3a: a fresh key for ONE deployment, stored at
+        `<host reference path>/deployments/<deployment id>` (same mount and field). The key
+        reaches the engine only through its environment; it is never printed or recorded."""
+        from packages.litellm_client.secret_manager_integration import (
+            OpenBaoConfig,
+            parse_secret_ref,
+            store_secret_ref,
+        )
+
+        host = parse_secret_ref(reference)
+        key = secrets.token_urlsafe(32)
+        stored = store_secret_ref(
+            config=OpenBaoConfig.from_env(self._env),
+            mount=host.mount,
+            path=f"{host.path}/deployments/{uuid.UUID(deployment_id)}",
+            field=host.field,
+            value=key,
+        )
+        return stored, key
+
+    def delete(self, reference: str) -> None:
+        from packages.litellm_client.secret_manager_integration import (
+            OpenBaoConfig,
+            delete_secret_ref,
+        )
+
+        delete_secret_ref(reference, config=OpenBaoConfig.from_env(self._env))
 
 
 def _uuid(value: str) -> uuid.UUID:
