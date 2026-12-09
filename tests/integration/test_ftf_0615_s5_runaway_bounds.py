@@ -469,7 +469,7 @@ def main() -> None:
         code == 3
         and bool(result)
         and result["status"] == "blocked"
-        and bool(result["code"])
+        and result["code"] == "case_artifact_storage_unavailable"
         and result["evaluation_run_id"] is None
         and counts() == before,
     )
