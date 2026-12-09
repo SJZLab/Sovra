@@ -158,11 +158,12 @@ next item. The list is rewritten in each Control-plane record.
 - FTF-0713-P2 (the run through `training-job run` on the real store; waits on FTF-R003-P5b).
 - FTF-0715 (final adapter packaging: slices P1, P2, P3), FTF-0716 and FTF-1004-F1, which depend on it in that order.
 - FTF-0615 slice 4 (PR #1336).
-- FTF-1004-P3 (PR #1346) and FTF-1006 slices P2a, P2b and P3 (tool-call compatibility in live serving; migration
+- FTF-1006 slices P2a, P2b and P3 (tool-call compatibility in live serving; migration
   `0062_tool_call_parser`).
 - FTF-R008 slices P2c-U (PR #1342, dataset upload wiring in both placements), P2c-S and P2c-MA.
 - FTF-H027 slices P3c-2 (PR #1345) and P3c-3.
-- FTF-H012-P6-F1 (PR #1349), FTF-H012-P5-F1 and FTF-H012-P7.
+- FTF-H012-P5-F1 and FTF-H012-P7 (FTF-H012 itself is certified), and PR #1352 (CI job selection for browser-driven
+  jobs; not a queue item).
 - The LOOP series (every change that moves an API route handler or dependency off the event loop, or bounds what
   it blocks on): LOOP-0 to LOOP-5 and LOOP-P in the Backlog follow-ups.
 
@@ -2256,6 +2257,8 @@ docs/spec-matrix.yaml. It never invents criteria.)
   - FTF-R003 follow-ups, 2026-12-09: FTF-R003-P5b-F1 a heartbeat before or during the base download (today the first beat is at the mount); FTF-R003-P5c-F1 shape validation of the storage host and scheme settings; FTF-R003-F2 a typed command failure, not a traceback, for an unloadable boundary manifest and for a database outage (both fail closed today).
   - FTF-R008-P2c-U follow-ups, 2026-12-09: F1 a store identity for the API that cannot change bucket configuration, when the store offers one; F2 on the chart, only the S3 port of the upload store reachable from the edge.
   - FTF-H012-P5-A1: folded into FTF-H012-P6-F1 (a console spy so a logged request body is red).
+  - From the FTF-1004-P3 review, 2026-12-09: FTF-1003-P4-A8 the owed real-GPU proof tests/integration/test_ftf_1003_p4_real_gpu_byoc.py passes the serving key on a command line through `kubectl exec`; move it to standard input. FTF-1004-P3-A1 `parse_plan` accepts duplicate adapter names; refuse or pin. FTF-1004-F1 conditions: bind the reference to the adapter version, base weights digest, probe prompt, decoding parameters and serving profile; compare only a deterministic probe run alone; equality on the real engine is one more real-GPU clause.
+  - Rule, 2026-12-09: a browser-driven real-API harness names the source modules it exercises (an `EXERCISES` constant), so job selection runs it when they change; when production UI code changes, the live job for that screen must have run on the head before the merge.
   - Governance follow-up, 2026-12-09: scripts/release_evidence_gate.py words every open row of docs/certifications/gpu-owed.md as a real-GPU run and names an NVIDIA host as the next action; real-cloud rows share the register since the owner's decision. The check already blocks on any open row; only the wording is owed.
 
 ## Parked (item-level blockers — relay continues other work; Control plane resolves)

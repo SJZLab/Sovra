@@ -2146,9 +2146,11 @@
       "blockers": []
     },
     "FTF-H012": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "07cf3b2ab1fb27168d875d44978ac6fdb1d426d0"
+      ],
       "independent_review": null,
       "blockers": []
     },
