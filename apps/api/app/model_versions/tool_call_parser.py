@@ -1,15 +1,15 @@
 """FTF-1006-P2 -- which engine tool-call parser a chat template calls for
 (FINE_TUNING_FACTORY_RELEASE_1.md Sections 34-36, 68.3).
 
-One pinned table, read in two places: import weights validation records the parser of a verified
-template on the model version (`model_versions.tool_call_parser`), and `serving start` re-derives
-it from the verified files and refuses a deployment whose files no longer agree with the record.
+One pinned table. Import weights validation records the parser of a verified template on the
+model version (`model_versions.tool_call_parser`). Nothing reads that record in this slice (P2a);
+`serving start` planning from it and re-deriving it from the verified files is the next (P2b).
 
 The table is an INFERENCE from the template's text, never the proof (Section 36: runtime flags
 are validated against the exact engine version; do not presume tool compatibility). The proof is
-the serving readiness probe: a recorded parser the engine does not really parse calls with is
-never ready. Every parser name here is checked against the pinned engine's own parser registry
-in CI.
+the serving readiness probe of P2b: a recorded parser the engine does not really parse calls
+with must never read ready. Checking each name against the pinned engine's own parser registry
+in CI also comes with P2b (checked by hand for this slice; see the PR).
 
 A template is tool-capable when it reads the `tools` variable. It gets a parser only when it
 carries the call markup of exactly one row; no tools, unknown markup or the markup of two rows

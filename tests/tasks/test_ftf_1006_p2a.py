@@ -89,7 +89,7 @@ def infer_suite() -> None:
         got = tcp.infer_tool_call_parser(template)
         check(f"infer: {label} -> {parser} (got {got})", got == parser)
     for not_text in (5, ["tools <tool_call>"], {"chat_template": HERMES}, HERMES.encode()):
-        got = tcp.infer_tool_call_parser(not_text)  # type: ignore[arg-type]
+        got = tcp.infer_tool_call_parser(not_text)
         check(
             f"infer: a template that is not text ({type(not_text).__name__}) -> None", got is None
         )
@@ -124,6 +124,11 @@ def writer_helper_suite() -> None:
         "writer: no recorded digest gives nothing", parser({"chat_template": HERMES}, None) is None
     )
     check("writer: no template gives nothing", parser({"eos_token": "</s>"}, sha) is None)
+    plain_sha = hashlib.sha256(PLAIN.encode()).hexdigest()
+    check(
+        "writer: tool markup elsewhere in the file is not the template",
+        parser({"chat_template": PLAIN, "note": HERMES}, plain_sha) is None,
+    )
     check(
         "writer: a template that is not one text gives nothing",
         parser({"chat_template": [{"name": "default", "template": HERMES}]}, sha) is None,
@@ -195,7 +200,10 @@ def schema_suite() -> None:
     column = version_schema.ModelVersion.__table__.c.tool_call_parser
     check(
         "schema: the column is nullable text with no default",
-        column.nullable and column.default is None and column.server_default is None,
+        column.nullable
+        and column.default is None
+        and column.server_default is None
+        and column.type.length == 32,
     )
     constraint = next(
         (
