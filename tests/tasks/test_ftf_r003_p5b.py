@@ -1421,6 +1421,52 @@ def wiring_suite() -> None:
         and "tj._first_beat(request, store, server_key, facts)"
         in inspect.getsource(tp.prepare_job),
     )
+    # The stores the entry point REALLY builds have every method the commands call on them
+    # (FTF-R003-P5b: `training-job run` called `store.recorder` on a store that had none, and
+    # no proof saw it because the real-launch proof used a double of the store).
+    import re
+
+    environ = {"SOVRA_DATABASE_URL": "postgresql+psycopg://nobody@127.0.0.1:1/none"}
+    real_store = cli._sql_heartbeat_store(environ, ORG, b"k" * 32)
+    protocol = {
+        name
+        for name, value in vars(tj.LeaseFactsPort).items()
+        if callable(value) and not name.startswith("_")
+    } | set(tj.LeaseFactsPort.__annotations__)
+    called: set[str] = set()
+    for function in (tj.run_compiled_job, tj._lease_facts, tj._first_beat, tp.prepare_job):
+        called |= set(re.findall(r"\bstore\.(\w+)", inspect.getsource(function)))
+    called.add("beat")  # the Heartbeater's port call
+    missing = sorted(name for name in called | protocol if not hasattr(real_store, name))
+    check(
+        f"H10 the heartbeat store the entry point builds ({type(real_store).__name__}) has every "
+        f"method `run` and `prepare` call on it (missing {missing}; called {sorted(called)})",
+        type(real_store).__name__ == "SqlHeartbeatStore"
+        and missing == []
+        and {"lease", "binding", "recorder", "settings", "beat"} <= called,
+    )
+    check(
+        f"H11 ...and the commands call nothing outside the store's declared port "
+        f"({sorted(called - protocol)})",
+        called <= protocol,
+    )
+    saved_factory = recording.session_factory_from_environment
+    recording.session_factory_from_environment = lambda environ: FACTORY  # type: ignore[assignment]
+    try:
+        real_profiles = cli._sql_hardware_profiles(environ, ORG)
+        real_source = cli._sql_job_source(environ, ORG)
+    finally:
+        recording.session_factory_from_environment = saved_factory
+    real_leases = cli._sql_lease_store(environ, ORG)
+    check(
+        "H12 the profile reader, the lease store and the job store the entry point builds have "
+        "the methods the commands call (`leased_profile`, `get`, `resolve`)",
+        callable(getattr(real_profiles, "leased_profile", None))
+        and callable(getattr(real_leases, "get", None))
+        and callable(getattr(real_source, "resolve", None))
+        and set(vars(tj.HardwareProfiles)) >= {"leased_profile"}
+        and set(vars(tp.JobSource)) >= {"resolve"},
+    )
     check(
         "H9 the old stage is gone",
         not (ROOT / "workers" / "training" / "training_run.py").exists(),

@@ -61,6 +61,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -154,6 +155,7 @@ class Live:
         self.server_key = os.urandom(32)
         self.suffix = uuid.uuid4().hex[:8]
         self.devices = 0
+        self.fetched: list[str] = []
         self.leases = SqlLeaseStore(env.factory, self.org, request_id="req-r003p5b")
         self.environ = {
             **{k: v for k, v in os.environ.items() if not k.startswith("SOVRA_")},
@@ -320,10 +322,16 @@ class Live:
             storage=lambda: self.proof.store,
         )
 
+    def _artifact_fetch(self, url: str, policy: Any, **kwargs: Any) -> Any:
+        """The seam's stand-in store, for the base artifact only: every URL asked of it is
+        recorded so the proof can show no dataset byte ever goes through it."""
+        self.fetched.append(url)
+        return self.artifact.store.fetch(url, policy, **kwargs)
+
     def command(self, *argv: str) -> tuple[int, dict[str, Any]]:
         patches: dict[str, Any] = {
             "BYOC_IDENTITY_KEY": lambda environ: self.server_key,  # the secret manager, swapped
-            "ARTIFACT_FETCH": self.artifact.store.fetch,
+            "ARTIFACT_FETCH": self._artifact_fetch,
         }
         if self.object_store != "seaweedfs":
             patches["JOB_SOURCE"] = self._job_source
@@ -520,16 +528,62 @@ def section_prepare_and_run(live: Live) -> None:
         f"L2 the lease prepare bound kept beating for the same job through the run ({beat})",
         len(beat) == 1 and beat[0]["j"] == job and beat[0]["seq"] > prepare_seq,
     )
-    trainers = int(
-        env.scalar(
-            "SELECT count(*) FROM compute_lease_trainers WHERE lease_id = CAST(:l AS uuid)",
+    from sqlalchemy import text
+
+    recorded = [
+        dict(r._mapping)
+        for r in env.rows(
+            "SELECT organization_id::text AS o, holder_ref, fencing_epoch, pgid, leader_pid, "
+            "leader_start_ticks, host_id, boot_id FROM compute_lease_trainers "
+            "WHERE lease_id = CAST(:l AS uuid)",
             l=lease.lease_id,
         )
-        or 0
-    )
+    ]
     check(
-        f"L2 the supervised trainers were recorded for the lease by the real store ({trainers})",
-        trainers >= 1,
+        f"L2 the real store recorded the supervised trainers for the lease: this organization, "
+        f"holder and fencing epoch, a real process group ({recorded})",
+        len(recorded) >= 1
+        and all(
+            (r["o"], r["holder_ref"], r["fencing_epoch"])
+            == (str(live.org), holder, lease.fencing_epoch)
+            and r["pgid"] > 1
+            and r["leader_pid"] > 1
+            and r["leader_start_ticks"] > 0
+            and r["host_id"]
+            and r["boot_id"]
+            for r in recorded
+        ),
+    )
+
+    def visible(ctx: Any) -> int:
+        count, error = env.run(
+            ctx,
+            lambda s: s.execute(
+                text(
+                    "SELECT count(*) FROM compute_lease_trainers WHERE lease_id = CAST(:l AS uuid)"
+                ),
+                {"l": lease.lease_id},
+            ).scalar(),
+        )
+        if error is not None:
+            raise error
+        return int(count or 0)
+
+    check(
+        f"L2 as sovra_app the trainer record is this organization's only: {visible(live.w.ctx)} "
+        f"row(s) in its own session, {visible(env.ctx2)} in another organization's",
+        visible(live.w.ctx) == len(recorded) and visible(env.ctx2) == 0,
+    )
+    dataset_keys = set(proof.keys.values())
+    check(
+        f"L2 the fetch seam served the base artifact only ({len(live.fetched)} request(s)): "
+        f"never a dataset object",
+        len(live.fetched) >= 1
+        and all(
+            urlsplit(url).path.lstrip("/").partition("/")[0] == auto.t6.BUCKET
+            for url in live.fetched
+        )
+        and not any(key in url for url in live.fetched for key in dataset_keys),
     )
     other = str(uuid.uuid4())
     code, refused = live.run(lease, holder, other, str(directory), digest)
