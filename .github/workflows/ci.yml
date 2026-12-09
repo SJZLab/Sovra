@@ -654,6 +654,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1004.py
       - name: FTF-1004-P2 negative-test proof (LoRA adapters on the live serving controller -- each adapter route resolved by an approved version id of the same organization and project and never by a path, one answer for a missing, unapproved, revoked or other-project adapter before anything is leased or launched; base digest, rank, template and tokenizer facts from the verified files; every adapter re-hashed immediately before launch; each route compiled to its own version's directory; readiness needs every adapter listed under the base and answering differently from the base and from each other; stand-in engine, no DB required; the real PostgreSQL half is the lora-serving-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1004_p2.py
+      - name: FTF-1004-P3 negative-test proof (LoRA adapters on the BYOC serving pod -- the file-free plan and the pod's verified compile are one identity; the plan carries each approved version at its own location under the read-only mount and a base-only plan is unchanged; the pod verifies rank, template and tokenizer facts from the mount, re-hashes before launch and is ready only through the adapter probe; the controller resolves adapters by approved version id, one answer before anything is dry-run, leased or applied; the FTF-0805 admission, unchanged, admits the pod; stand-in engine and scripted cluster, no DB required; the real cluster half is the byoc-lora-serving-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1004_p3.py
       - name: FTF-1003-P3 negative-test proof (vLLM serving bounds -- waiting-queue bound, the bounded front's allow-list, request bytes, output cap, deadline, disconnect, thread bound and fail-closed port, content-free evidence events; stand-in engine, no GPU or DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p3.py
       - name: FTF-1003-P4 negative-test proof (BYOC serving pieces -- ClusterIP-only Service and declared-client policies with exposure re-checks, the read-only claim and secretKeyRef key, plan/compile parity, the production pod runner's typed outcomes; no cluster required)
@@ -2204,6 +2206,59 @@ jobs:
           kubectl version --client
       - name: Prove BYOC serving on a real cluster (FTF-1003-P4)
         run: uv run python3 tests/integration/test_ftf_1003_p4_byoc_serving.py
+
+  byoc-lora-serving-integration:
+    # FTF-1004-P3: LoRA adapters on the BYOC serving pod, on a real kind + Calico cluster, started
+    # by the real `python -m workers.deploy serving start` on real Postgres (only the pod's command
+    # is the stand-in entry: the test image holds no pinned engine). The real FTF-0805 admission
+    # admits the unchanged pod (the adapters lie on the one declared read-only claim); two adapters
+    # Ready through the adapter probe, each route its own files; an unapproved, cross-tenant or
+    # revoked adapter creates no Job; wrong rank, wrong template and a drifted adapter end with the
+    # pod's typed code. Same pinned kind/kubectl/OpenBao/Postgres as byoc-serving-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' byoc-lora-serving-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Start Postgres for the serving record and the job lease (same pinned digest as the other integration jobs)
+        run: |
+          docker run -d --name ftf1003-postgres -p 5432:5432 \
+            -e POSTGRES_USER=sovra_migrate -e POSTGRES_PASSWORD=sovra_migrate_ci_only -e POSTGRES_DB=sovra_ftf1003 \
+            postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+          for _ in $(seq 1 30); do
+            docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003 && break
+            sleep 2
+          done
+          docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003
+          echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1003" >> "$GITHUB_ENV"
+          echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Prove LoRA adapters on the BYOC serving pod on a real cluster (FTF-1004-P3)
+        run: uv run python3 tests/integration/test_ftf_1004_p3_byoc_lora.py
 
   cost-binding-integration:
     # FTF-0807-P2: the actual-cost binding and the compute-cost worker entry on real Postgres 16 as
@@ -6580,6 +6635,7 @@ jobs:
       - mutation-gate
       - docker-local-stack-integration
       - byoc-serving-integration
+      - byoc-lora-serving-integration
       - organization-workspace-schema-integration
       - audit-event-writer-integration
       - auto-config-inputs-integration
