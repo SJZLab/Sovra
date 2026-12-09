@@ -279,9 +279,13 @@ def _schema(engine: Any) -> dict[str, Any]:
 def _migration(migration_url: str) -> None:
     engine = create_engine(migration_url)
     now = _schema(engine)
+    head = p1._alembic(["heads"], migration_url).stdout.split()[0]
+    history = p1._alembic(["history"], migration_url).stdout
     check(
         f"L0 head is 0061 with cancel_requested_at ({now['version']}, {now['column']})",
-        now["version"] == "0061_ingestion_cancel" and now["column"] == "timestamp with time zone",
+        now["version"] == head
+        and "0061_ingestion_cancel" in history
+        and now["column"] == "timestamp with time zone",
     )
     check(
         "L0 the status CHECK admits cancelled; ck_dataset_source_ingestions_cancel ties it to cancel_requested_at",
@@ -311,7 +315,7 @@ def _migration(migration_url: str) -> None:
         and "'cancelled'" not in after_down["checks"]["ck_dataset_source_ingestions_status"]
         and "'cancelled'" not in after_down["guard"]
         and up.returncode == 0
-        and after_up["version"] == "0061_ingestion_cancel",
+        and after_up["version"] == now["version"],
     )
     engine.dispose()
 
@@ -716,6 +720,8 @@ def _run(migration_url: str, app_password: str) -> None:
             f"L0 cancelled without cancel_requested_at violates the CHECK ({outcomes})",
             outcomes and outcomes[0] and "ck_dataset_source_ingestions_cancel" in outcomes[0],
         )
+        with Session(owner_engine) as session:
+            before = session.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
         down = p1._alembic(["downgrade", "0060_case_termination"], migration_url)
         with Session(owner_engine) as session:
             version = session.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
@@ -723,7 +729,7 @@ def _run(migration_url: str, app_password: str) -> None:
             f"L0 a downgrade with a cancelled ingestion present is refused ({down.returncode}, {version})",
             down.returncode != 0
             and "dataset_source_ingestions_cancelled_present" in down.stderr
-            and version == "0061_ingestion_cancel",
+            and version == before,
         )
 
         # ---- L2: a cancel after a stored part ------------------------------------------------

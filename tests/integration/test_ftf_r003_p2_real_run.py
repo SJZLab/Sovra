@@ -2,11 +2,14 @@
 # ci-extra: axolotl
 """FTF-R003-P2 -- real-run evidence for the Axolotl supervisor (integration; needs the extra).
 
-A REAL run: `run_training_job` runs the FTF-0705 environment preflight on the real host,
-FTF-0706/0707 on a tiny real Llama (one layer, hidden 16) served by the FTF-0706 bucket, the
-FTF-R003-P1 compiler, then the pinned Axolotl 0.21.1 in a supervised child on CPU (the explicit
-`cpu_proof` profile). The supervisor verifies the checkpoints, loads the produced adapter back and
-publishes hashes. Then the real load-back child refuses an adapter whose lora_B weights are
+A REAL run through the live commands (`python -m workers.training training-job prepare` then
+`training-job run`, driven through `workers.training.__main__.main` by tests/tasks/
+ftf_r003_live.py): `prepare` runs FTF-0706/0707 on a tiny real Llama (one layer, hidden 16) served
+by the FTF-0706 bucket and the FTF-R003-P1 compiler under the job's lease; `run` then runs the
+pinned Axolotl 0.21.1 in a supervised child on CPU (`--device cpu`). The supervisor verifies the
+checkpoints, loads the produced adapter back and publishes hashes; the command prints its receipt,
+and everything else is read from the job directory as the run left it (publication.json, output/,
+the logs). Then the real load-back child refuses an adapter whose lora_B weights are
 zeroed (it changes nothing) and a corrupt one, and publishes the real one. The real output is
 checked against `verify_run_outputs` and against the shape the fast task test's synthetic outputs
 assume (tests/tasks/test_ftf_r003_p2.py).
@@ -15,8 +18,9 @@ Run: uv sync --all-packages --extra axolotl && uv run --no-sync python3 \
 tests/integration/test_ftf_r003_p2_real_run.py
 
 GPU (owed, BLOCKED_EXTERNAL until an NVIDIA host exists): the same command with `--profile gpu`
-runs `run_training_job(profile="gpu")` on the real host and asserts a completed receipt on cuda;
-on a host without a SUPPORTED FTF-0705 profile it prints BLOCKED_EXTERNAL and exits 2.
+probes the real host (FTF-0705), leases its first qualified GPU and runs both commands with
+`--device cuda` on that profile, asserting a completed receipt on cuda; on a host without a
+SUPPORTED FTF-0705 profile it prints BLOCKED_EXTERNAL and exits 2.
 """
 
 from __future__ import annotations
@@ -42,7 +46,7 @@ t2: Any = importlib.util.module_from_spec(_spec)
 sys.modules["ftf_r003_p2_task"] = t2
 _spec.loader.exec_module(t2)  # helpers only; its suites do not run
 
-fix, sv, lock, run, sha = t2.fix, t2.sv, t2.lock, t2.run, t2.sha
+fix, sv, lock, run, sha, live, cc = t2.fix, t2.sv, t2.lock, t2.run, t2.sha, t2.live, t2.cc
 FAILURES: list[str] = []
 CID = "FTF-R003-P2"
 REAL: dict[str, Any] = {}
@@ -51,6 +55,13 @@ REAL: dict[str, Any] = {}
 def check(description: str, condition: bool) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
+
+
+def load_back_verdict(job: Path) -> dict[str, Any]:
+    """The verdict the run's own load-back child printed (`<job>/run/load_check.log`): the one
+    the supervisor published on."""
+    lines = (job / "run" / "load_check.log").read_text(errors="replace").splitlines()
+    return dict(json.loads(next(line for line in reversed(lines) if line.startswith("{"))))
 
 
 def acceptance_suite() -> None:
@@ -64,65 +75,96 @@ def acceptance_suite() -> None:
         made.append(real_mkdtemp(*a, **k))
         return made[-1]
 
+    profiles = live.Profiles()
     started = time.monotonic()
     try:
         with unittest.mock.patch.object(sv.tempfile, "mkdtemp", spy):
-            result = run(case)
+            result = run(case, profiles=profiles)
     finally:
         del os.environ["HTTPS_PROXY"], os.environ["HF_TOKEN"]
+    elapsed = time.monotonic() - started
     receipt = result.receipt
     job = case.root / case.config.config_sha256
-    check("run completed", receipt.status == "completed" and receipt.exit_code == 0)
-    check("ran on the CPU proof profile", result.profile == "cpu_proof" and receipt.device == "cpu")
     check(
-        "FTF-0705 result recorded",
-        result.environment_status in ("SUPPORTED", "BLOCKED") and bool(result.environment_code),
+        "both commands ended well: PREPARED then COMPLETED, on this job directory",
+        result.prepared.get("status") == "PREPARED"
+        and result.result.get("status") == "COMPLETED"
+        and result.job_directory == job,
     )
+    check("run completed", receipt.get("status") == "completed")
     check(
-        "measured wall clock within the run",
-        0 < receipt.wall_clock_seconds < time.monotonic() - started,
+        "ran on the CPU, on no GPU, consulting no hardware profile",
+        receipt.get("device") == "cpu"
+        and receipt.get("gpu_indices") == []
+        and profiles.asked == [],
     )
+    beats = result.store.beats
+    check(
+        "the run beat on its lease from `starting` to the running trainer, within the run",
+        len(beats) >= 2
+        and beats[0].last_state == "starting"
+        and "running" in {beat.last_state for beat in beats}
+        and 0 < (beats[-1].sent_at - beats[0].sent_at).total_seconds() < elapsed,
+    )
+    document = json.loads((job / "publication.json").read_text())
     check(
         "checkpoints at steps 4 and 8 (16 rows, micro batch 2)",
-        [c.step for c in receipt.checkpoints] == [4, 8] and receipt.global_step == 8,
+        [c["step"] for c in document["checkpoints"]] == [4, 8] and receipt.get("global_step") == 8,
     )
+    final_loss = receipt.get("final_loss")
     check(
         "final loss is a finite measured value",
-        receipt.final_loss == receipt.final_loss and 0 < receipt.final_loss < 100,
+        type(final_loss) is float and 0 < final_loss < 100,
     )
-    check("adapter changes the model's logits", receipt.max_logit_delta > 0)
+    verdict = load_back_verdict(job)
+    check(
+        "adapter changes the model's logits",
+        verdict.get("loaded") is True and verdict.get("max_logit_delta", 0) > 0,
+    )
     check(
         "receipt carries both config hashes",
-        receipt.training_config_sha256 == case.config.config_sha256
-        and receipt.config_sha256 == sha(job / "axolotl" / "config.yml"),
+        receipt.get("training_config_sha256") == case.config.config_sha256
+        and receipt.get("config_sha256") == sha(job / "axolotl" / "config.yml"),
     )
-    check("dependency tuple pins axolotl", receipt.dependency_tuple["axolotl"] == "0.21.1")
+    compiled = cc.load_compiled_inputs(job, result.inputs_sha256).inputs
+    check(
+        "dependency tuple of the inputs the run verified pins axolotl",
+        compiled.dependency_tuple["axolotl"] == "0.21.1"
+        and compiled.config_sha256 == receipt.get("config_sha256"),
+    )
 
     entry = lock.build_axolotl_lock_entry(lock.verify_installed_axolotl_lock())
     check(
-        "receipt carries the verified component-lock entry",
-        receipt.component_lock_sha256 == lock.lock_entry_sha256(entry),
+        "the publication carries the verified component-lock entry",
+        document["component_lock_sha256"] == lock.lock_entry_sha256(entry),
     )
 
     publication = job / "publication.json"
     check(
         "publication written", publication.is_file() and not (job / "publication.json.tmp").exists()
     )
-    check("publication hash recorded", sha(publication) == receipt.publication_sha256)
-    document = json.loads(publication.read_text())
+    check("publication hash recorded", sha(publication) == receipt.get("publication_sha256"))
     check(
         "publication names the run",
-        document["config_sha256"] == receipt.config_sha256
-        and document["component_lock_sha256"] == receipt.component_lock_sha256,
+        document["config_sha256"] == receipt.get("config_sha256")
+        and document["training_config_sha256"] == receipt.get("training_config_sha256")
+        and document["artifact"]["manifest_sha256"] == receipt.get("artifact_manifest_sha256")
+        and document["generation"] == receipt.get("publication_generation") == 1
+        and receipt.get("resumed_from_step") is None,
     )
-    for published in (receipt.artifact, *receipt.checkpoints):
-        for name, size, digest in published.files:
-            path = published.directory / name
+    output = job / "output"
+    listed = [(output, document["artifact"]["files"])] + [
+        (output / f"checkpoint-{c['step']}", c["files"]) for c in document["checkpoints"]
+    ]
+    for directory, files in listed:
+        check(f"published {directory.name} lists files", bool(files))
+        for name, size, digest in files:
+            path = directory / name
             check(
-                f"published {path.name} size and hash",
+                f"published {directory.name}/{path.name} size and hash",
                 path.stat().st_size == size and sha(path) == digest,
             )
-    names = {name for name, _s, _d in receipt.artifact.files}
+    names = {name for name, _s, _d in document["artifact"]["files"]}
     check(
         "artifact manifest holds the adapter",
         {"adapter_model.safetensors", "adapter_config.json"} <= names,
@@ -130,8 +172,8 @@ def acceptance_suite() -> None:
     check(
         "checkpoint manifests hold the full state",
         all(
-            set(sv.REQUIRED_CHECKPOINT_FILES) <= {n for n, _s, _d in c.files}
-            for c in receipt.checkpoints
+            set(sv.REQUIRED_CHECKPOINT_FILES) <= {n for n, _s, _d in c["files"]}
+            for c in document["checkpoints"]
         ),
     )
     log = (job / "run" / "axolotl.log").read_text(errors="replace")
@@ -198,6 +240,10 @@ def real_load_back_suite() -> None:
         "the real adapter loads back and publishes",
         good.status == "completed" and good.max_logit_delta > 0,
     )
+    check(
+        "the supervisor's receipt for it: child exit 0 and a measured wall clock",
+        good.exit_code == 0 and good.wall_clock_seconds > 0,
+    )
 
 
 def real_output_shape_suite() -> None:
@@ -222,37 +268,48 @@ def real_output_shape_suite() -> None:
 
 
 def gpu_run() -> int:
-    """`--profile gpu`: the GPU profile on THIS host -- the real FTF-0705 probe, then the pinned
-    Axolotl on CUDA. Without a SUPPORTED NVIDIA profile it reports BLOCKED_EXTERNAL and exits 2:
-    never a pass."""
-    from workers.training.nvidia_environment_validation import (
-        SupportedNvidiaProfile,
-        validate_nvidia_environment,
-    )
+    """`--profile gpu`: `--device cuda` on THIS host -- the real FTF-0705 probe, a lease on its
+    first qualified GPU, then both commands and the pinned Axolotl on CUDA. Without a SUPPORTED
+    NVIDIA profile it reports BLOCKED_EXTERNAL and exits 2: never a pass."""
+    from workers.training.nvidia_environment_validation import SupportedNvidiaProfile
 
     case = fix.build()
-    probed = validate_nvidia_environment(t2.requirements(case.root))
+    # The worker's stored profile, read as the commands read it: FTF-0705's answer for this
+    # host, narrowed to the leased GPU.
+    profiles = t2.HostProfiles(t2.requirements(case.root))
+    probed = profiles.probed
     if not isinstance(probed, SupportedNvidiaProfile):
         print(
             "BLOCKED_EXTERNAL: --profile gpu needs a host with a supported NVIDIA profile "
             f"(FTF-0705 SUPPORTED); this host reports {getattr(probed, 'code', 'blocked')}"
         )
         return 2
-    result = run(case, "gpu")
+    leased = next(g for g in probed.gpus if g.index == probed.qualified_device_indices[0])
+    try:
+        result = run(case, "gpu", profiles=profiles, device_uuid=leased.uuid)
+    except live.Refused as refused:
+        print(f"FAIL [{CID}] gpu run refused by `training-job {refused.stage}`: {refused.result}")
+        return 1
     receipt = result.receipt
+    job = result.job_directory
     check(
         "gpu run completed on cuda",
-        result.profile == "gpu"
-        and result.environment_status == "SUPPORTED"
-        and receipt.status == "completed"
-        and receipt.device == "cuda"
-        and receipt.exit_code == 0,
+        result.result.get("status") == "COMPLETED"
+        and receipt.get("status") == "completed"
+        and receipt.get("device") == "cuda",
     )
     check(
-        "gpu run on exactly the GPUs FTF-0705 qualified (observed by the device probe)",
-        receipt.gpu_indices == probed.qualified_device_indices,
+        "gpu run on exactly the leased GPU, one FTF-0705 qualified (observed by the device probe)",
+        receipt.get("gpu_indices") == [leased.index]
+        and profiles.asked == [(live.WORKER, leased.uuid)] * 2,
     )
-    check("gpu run published", receipt.publication_path.is_file() and receipt.max_logit_delta > 0)
+    publication = job / "publication.json"
+    check(
+        "gpu run published",
+        publication.is_file()
+        and sha(publication) == receipt.get("publication_sha256")
+        and load_back_verdict(job).get("max_logit_delta", 0) > 0,
+    )
     if FAILURES:
         print("\n".join(FAILURES))
         return 1

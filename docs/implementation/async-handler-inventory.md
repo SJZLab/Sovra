@@ -29,6 +29,80 @@ Counts on main 707b6f471 after FTF-H012-P4-F1: 150 routes, 141 `async def` handl
 
 FTF-H012-P4-F1 made the four other ingestion handlers plain `def`.
 
+## FTF-LOOP1A: the ten `no_await_net` handlers are plain `def`
+
+The ten `no_await_net` rows below are now plain `def` handlers: FastAPI runs them in its
+threadpool, and their bodies are unchanged. They are `validate` (component binding), `read_parts`,
+the three LiteLLM connection handlers, `read_capabilities`, `catalog` and the three review-queue
+handlers. `tests/security/async_handler_check.py` pins them in `DEF_HANDLERS`. Counts are now
+150 routes and 131 `async def` handlers: 0 `no_await_net`, 60 `awaits_then_blocks`, 70
+`no_await_db`, 1 `truly_async`. The rows stay below as the record of what each one blocked on.
+
+## Shared mutable state: a standing step for every LOOP slice (control-plane ruling, 2026-12-09)
+
+When a slice moves a handler or a dependency onto a worker thread, it sweeps for the shared mutable
+state that handler can reach. Requests that ran one at a time on the loop can now run at once.
+The slice's pull request lists what it found and how each item is guarded.
+
+The sweep covers at least the reviewer's list:
+- module-level and router-level mutable objects (dicts, lists, sets, caches built in a
+  `build_*_router` closure);
+- `app.state`;
+- `functools` caches;
+- `ContextVar`, `threading.local` and `asyncio` use;
+- `request.state`;
+- clients with internal state.
+
+FTF-LOOP1A's sweep, over the ten handlers and what they call:
+- **`model_catalog_routes.catalog`: shared, now guarded.** The router keeps a per-connection
+  `LastKnownGoodCatalog` and `CatalogAnomalyDetector` for its whole life (`_registry`).
+  - The guards: a router lock for get-or-create; a per-connection lock around every in-memory
+    read and write of the pair (`snapshot`, `record`, `current`); and `probe`'s
+    `is_call_authorized` read under the same lock.
+  - Neither lock is ever held across a network or database call (`tests/tasks/test_ftf_loop1a.py`
+    part L).
+  - Concurrent requests never update one catalog at once (`tests/integration/test_ftf_loop1a_off_loop.py`
+    C1).
+  - A held gateway stalls neither the same connection nor another one (C2).
+- **The private boundary (`packages/security/privacy_boundary.runtime_private_boundary`):
+  set once, then read-only.** `create_app()` loads it at process start, and requests only read it.
+- **The session principal resolver and its revocation set:** already behind a `threading.Lock`
+  (FTF-0101).
+- **Everything else is per request:** the database sessions (`tenant_scoped_session_for`, a fresh
+  session from a thread-safe `sessionmaker`), the S3, Argilla, OpenBao and gateway clients, and the
+  policies built by their factories.
+- **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools` cache
+  is reachable from the ten.
+
+## Dependencies (LOOP-0)
+
+A dependency runs before the handler it guards, on the loop when it is `async def`. The check now
+walks every dependency reachable from a route (`route.dependant`, recursively), lists each async
+one in `ASYNC_DEPENDENCIES` with its class, and pins the number of distinct dependencies (3). A
+dependency may only be `truly_async` or `inert` (awaits nothing, calls nothing but reading a
+header and refusing): none may block. The role lookup (`role_lookup` / `lookup_org_role`, a
+PostgreSQL query) is a `DB_CALLS` entry.
+
+| dependency | routes | before LOOP-0 | after |
+|---|---|---|---|
+| `rbac_middleware.require_role` | 144 | awaits the body, then the role lookup on the loop | `truly_async`: the lookup in the threadpool |
+| `my_role_routes._member_of_path_organization` | 1 | awaits nothing, the role lookup on the loop | plain `def` (threadpool) |
+| `evaluation_case_routes._reject_oversized_body` | 2 | awaits nothing, reads `Content-Length` | `inert`, unchanged |
+
+The principal resolver called inside the guards (`SessionPrincipalResolver`) is CPU only: a
+signature check and an in-memory revocation set.
+
+Thread pool after LOOP-0 (measured in tests/integration/test_loop_0_role_lookup_off_loop.py, H3):
+a held role lookup occupies one worker thread for as long as PostgreSQL holds it (no statement or
+lock timeout yet: LOOP-2). With 40 held at once (anyio's default limiter), 15 wait inside
+PostgreSQL on the API's 15 connections (measured: pg_locks and pg_stat_activity; the SQLAlchemy
+pool is 5 + 10 overflow). Inferred, not measured: the other 25 hold a worker thread while waiting
+for a pool connection, and would fail after pool_timeout (30 s); the proof releases the lock
+sooner, so that failure is not exercised. A request the guard settles on the loop
+(401, 400, 403 tenant_mismatch) is still answered at once; any request that needs a worker thread
+(another role lookup, a plain `def` handler such as `/auth/session`) waits until one frees. The
+pool and limiter sizing is LOOP-5.
+
 ## Bounds used in the worst-case column
 
 Each value was traced in the code (read-only research, FTF-H012-P4-F1).

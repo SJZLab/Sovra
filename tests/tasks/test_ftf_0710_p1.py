@@ -31,11 +31,18 @@ Suites:
   completed run and a resume carry their figure and their facts in the receipt. FTF-R003-P2/P3
   and FTF-0708/0709 hold these lines; they are pinned here again, cheaply and before the first
   fixture run, because the mutation gate mutates every function this slice touched.
-- W (wiring, Law 7): `run_training_job` on FTF-0705's scripted A100 (a SIMULATED GPU, 80 GiB):
-  the receipt carries the child's figure; an overrun or a missing figure is refused before the
-  trainer is launched; a CPU proof run (the REAL preflight child on the fixture's tiny real model)
-  carries its real CPU figure.
-- M: each pin RED on its mutant of the changed production lines.
+- W (wiring, Law 7): the live commands (`python -m workers.training training-job prepare` then
+  `training-job run`, driven through tests/tasks/ftf_r003_live.py) with `--device cuda` on the
+  leased GPU's stored profile -- FTF-0705's scripted A100 (a SIMULATED GPU, 80 GiB), narrowed to
+  the one leased device: the supervisor's receipt carries the child's figure; an overrun or a
+  missing figure is refused by `run` before the trainer is launched; a `--device cpu` run (the
+  REAL preflight child on the fixture's tiny real model) carries its real CPU figure. The JSON
+  receipt `training-job run` prints has no memory field (`training_job._receipt`), so the figure
+  is read off the `EngineRunReceipt` the supervisor hands the command: `receipts()` wraps
+  `training_job.supervise_axolotl_run` with a pass-through that records what it returns and
+  replaces nothing.
+- M: each pin RED on its mutant of the changed production lines (the supervisor wiring mutants
+  are put in `training_job.supervise_axolotl_run`'s place, in memory).
 
 The real child on a real model: tests/integration/test_ftf_r003_p3_real_run.py ("FTF-0710-P1"):
 the pinned Axolotl's own trainer on CPU, whose peak resident set reaches the receipt. The real-GPU
@@ -80,9 +87,10 @@ def _load(name: str, rel: str) -> Any:
 t9: Any = _load("ftf_0709_p1_task", "tests/tasks/test_ftf_0709_p1.py")
 t2 = t9.t2
 fix = t2.fix
+live = t9.live
 
 # Imported by name so the mutation gate runs this file against mutants of every module it proves.
-from workers.training import training_run  # noqa: E402
+from workers.training import training_job  # noqa: E402
 from workers.training.adapters.axolotl_adapter import preflight_step  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 from workers.training.auto_config_rule_table import RULE_TABLE  # noqa: E402
@@ -106,6 +114,7 @@ def expect(
     code: str,
     reason: str | None = None,
     state: str | None = None,
+    stage: str | None = None,
 ) -> Exception | None:
     try:
         action()
@@ -120,6 +129,10 @@ def expect(
                 f"{label}: state {state} (got {getattr(exc, 'state', None)})",
                 getattr(exc, "state", None) == state,
             )
+        if stage is not None:
+            # Which live command refused (`ftf_r003_live.Refused.stage`).
+            told = getattr(exc, "stage", None)
+            check(f"{label}: refused by `training-job {stage}` (got {told})", told == stage)
         return exc
     check(f"{label}: {code} (got no refusal)", False)
     return None
@@ -686,7 +699,7 @@ def supervisor_suite() -> None:
     )
 
 
-# -- W: through run_training_job ------------------------------------------------------------------
+# -- W: through `training-job prepare` and `training-job run` ------------------------------------
 
 
 def edited(memory: object) -> str:
@@ -704,26 +717,69 @@ def _figure(memory: Any) -> tuple[object, object]:
     return getattr(memory, "device", None), getattr(memory, "peak_bytes", None)
 
 
+@contextlib.contextmanager
+def receipts() -> Any:
+    """The `EngineRunReceipt`s the supervisor hands `training-job run` while this is open.
+    `training_job.supervise_axolotl_run` (whatever is in its place: the real supervisor, or a
+    mutant in the fault matrix) is called exactly as the command calls it and its result is
+    recorded and returned unchanged; nothing is replaced. The command's printed receipt has no
+    memory field, so this is where the figure the supervisor carried can be read."""
+    seen: list[Any] = []
+    inner = training_job.supervise_axolotl_run
+
+    def observed(*args: Any, **kwargs: Any) -> Any:
+        receipt = inner(*args, **kwargs)
+        seen.append(receipt)
+        return receipt
+
+    training_job.supervise_axolotl_run = observed
+    try:
+        yield seen
+    finally:
+        training_job.supervise_axolotl_run = inner
+
+
+def _reported(job: Path) -> object:
+    """The `memory` the preflight child itself reported (the last JSON line of the kept
+    `run/preflight.log`)."""
+    for line in reversed((job / "run" / "preflight.log").read_text().splitlines()):
+        if line.startswith("{"):
+            return json.loads(line).get("memory")
+    return None
+
+
 def wiring_suite(identity: bool = True) -> None:
     head = 80 * GIB * RULE_TABLE["memory"]["usable_percent"] // 100
 
     record = Path(tempfile.mkdtemp(prefix="ftf0710-w-"))
-    done = t9.gpu_run(fix.build(method="lora", dtype="bf16"), record)
+    with receipts() as seen:
+        done = t9.gpu_run(fix.build(method="lora", dtype="bf16"), record)
     check(
-        f"W1 a job on the simulated A100 launches and its receipt carries the child's figure "
-        f"({done.receipt.preflight_memory})",
+        f"W1 a job on the simulated A100 launches and the supervisor's receipt carries the "
+        f"child's figure ({[r.preflight_memory for r in seen]})",
         (record / "launched").exists()
-        and _figure(done.receipt.preflight_memory) == ("cuda", (2 * GIB,)),
+        and done.result.get("status") == "COMPLETED"
+        and done.receipt.get("device") == "cuda"
+        and done.receipt.get("gpu_indices") == [0]
+        and len(seen) == 1
+        and seen[0].publication_sha256 == done.receipt.get("publication_sha256")
+        and _figure(seen[0].preflight_memory) == ("cuda", (2 * GIB,))
+        and _reported(done.job_directory) == {"device": "cuda", "peak_bytes": [2 * GIB]},
     )
     exact = Path(tempfile.mkdtemp(prefix="ftf0710-we-"))
-    at = t9.gpu_run(
-        fix.build(method="lora", dtype="bf16"),
-        exact,
-        preflight=edited({"device": "cuda", "peak_bytes": [head]}),
-    )
+    with receipts() as seen:
+        at = t9.gpu_run(
+            fix.build(method="lora", dtype="bf16"),
+            exact,
+            preflight=edited({"device": "cuda", "peak_bytes": [head]}),
+        )
     check(
         "W2 a peak exactly at FTF-0705's 80 GiB times the usable share launches",
-        (exact / "launched").exists() and _figure(at.receipt.preflight_memory) == ("cuda", (head,)),
+        (exact / "launched").exists()
+        and at.result.get("status") == "COMPLETED"
+        and len(seen) == 1
+        and seen[0].publication_sha256 == at.receipt.get("publication_sha256")
+        and _figure(seen[0].preflight_memory) == ("cuda", (head,)),
     )
     for tag, memory, code, reason in (
         (
@@ -748,27 +804,36 @@ def wiring_suite(identity: bool = True) -> None:
             code,
             reason,
             "failed",
+            stage="run",
         )
+        job = case.root / case.config.config_sha256
         check(
-            f"{tag}: refused before launch (the trainer never ran, nothing quarantined)",
+            f"{tag}: refused before launch (the trainer never ran, nothing quarantined or "
+            "published)",
             not (refused / "launched").exists()
-            and (case.root / case.config.config_sha256 / "run" / "preflight.log").exists()
-            and not (case.root / case.config.config_sha256 / "quarantine").exists(),
+            and (job / "run" / "preflight.log").exists()
+            and not (job / "quarantine").exists()
+            and not (job / "publication.json").exists(),
         )
-    # The CPU proof profile runs the REAL preflight child on the fixture's tiny real model.
-    cpu = t2.run(fix.build())
-    figure = cpu.receipt.preflight_memory
+    # `--device cpu` runs the REAL preflight child on the fixture's tiny real model.
+    with receipts() as seen:
+        cpu = live.train(fix.build())
+    figure = seen[0].preflight_memory if len(seen) == 1 else None
     check(
-        f"W6 a CPU proof run carries the real child's CPU peak resident set ({figure})",
-        figure.device == "cpu"
+        f"W6 a CPU run carries the real child's CPU peak resident set ({figure})",
+        cpu.result.get("status") == "COMPLETED"
+        and cpu.receipt.get("device") == "cpu"
+        and figure is not None
+        and seen[0].publication_sha256 == cpu.receipt.get("publication_sha256")
+        and figure.device == "cpu"
         and len(figure.peak_bytes) == 1
         and type(figure.peak_bytes[0]) is int
         and figure.peak_bytes[0] > 0,
     )
     if identity:
         check(
-            "W7 run_training_job runs the supervisor that judges memory",
-            training_run.supervise_axolotl_run is sv.supervise_axolotl_run,
+            "W7 `training-job run` runs the supervisor that judges memory",
+            training_job.supervise_axolotl_run is sv.supervise_axolotl_run,
         )
 
 
@@ -861,7 +926,7 @@ def mutant_suite() -> None:
         check(f"{tag}: RED", _red(functools.partial(judge_suite, mutant)))
 
     # The supervisor wiring: the judge not called, or the figure not carried. The mutant module
-    # is put in run_training_job's place in memory (no file is changed).
+    # is put in `training-job run`'s place for the supervisor in memory (no file is changed).
     for tag, old, new in (
         (
             "M11 the memory judge not called",
@@ -875,12 +940,12 @@ def mutant_suite() -> None:
         ),
     ):
         mutant = _mutant(sup, "supervisor_mutant_0710w", old, new)
-        saved = training_run.supervise_axolotl_run
-        training_run.supervise_axolotl_run = mutant.supervise_axolotl_run
+        saved = training_job.supervise_axolotl_run
+        training_job.supervise_axolotl_run = mutant.supervise_axolotl_run
         try:
             red = _red(lambda: wiring_suite(identity=False))
         finally:
-            training_run.supervise_axolotl_run = saved
+            training_job.supervise_axolotl_run = saved
         check(f"{tag}: RED", red)
 
     child = "workers/training/adapters/axolotl_adapter/preflight_step.py"

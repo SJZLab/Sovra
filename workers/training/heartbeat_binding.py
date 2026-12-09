@@ -134,6 +134,20 @@ class SqlHeartbeatStore:
         assert found is None or isinstance(found, tuple)
         return found
 
+    def recorder(
+        self, lease_id: uuid.UUID, *, holder_ref: str, fencing_epoch: int
+    ) -> Callable[[TrainerIdentity], None]:
+        """The supervisor's `record_trainer` for a lease `training-job run` beats through this
+        store (FTF-R003-P5b: the command's store had none, so a real launch could not record its
+        trainer): `SqlTrainerFacts.recorder`, in this store's organization and sessions."""
+        facts = SqlTrainerFacts(
+            self._session_factory,
+            self._context.organization_id,
+            settings=self.settings,
+            request_id=self._actor.request_id,
+        )
+        return facts.recorder(lease_id, holder_ref=holder_ref, fencing_epoch=fencing_epoch)
+
     def expired(self, provider: str) -> list[ExpiredLease]:
         found = self._run(lambda s: expired_leases(s, self._context, provider=provider))
         assert isinstance(found, list)

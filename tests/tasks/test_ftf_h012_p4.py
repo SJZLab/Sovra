@@ -1716,7 +1716,7 @@ def part_f() -> None:
         "F",
         f"the real app: {walked} routes walked (pinned {ahc.EXPECTED_ROUTES}), every async "
         f"handler listed with the class its body has {problems[:3]}",
-        walked == ahc.EXPECTED_ROUTES == 150 and problems == [] and len(ahc.ASYNC_HANDLERS) == 141,
+        walked == ahc.EXPECTED_ROUTES == 150 and problems == [] and len(ahc.ASYNC_HANDLERS) == 131,
     )
     ingestion = {
         r.endpoint.__name__: ahc.classify(r.endpoint)
