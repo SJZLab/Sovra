@@ -435,6 +435,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p3_f2.py
       - name: FTF-H012-P4 negative-test proof (REST import controls -- cancel at a page boundary with nothing published and exactly one of completed or cancelled, record-key de-dup with drift refused and the state resumable, cross-step cursor cycles, the trace time range and schema, 429 waited on the step clock or not_before with hostile Retry-After refused; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p4.py
+      - name: FTF-H012-P5 negative-test proof (the source form's contract generated from the API's own constants; the shared settings vectors through the API's real S3, PostgreSQL and REST parsers -- valid accepted, invalid refused; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p5.py
+      - name: FTF-H012-P6 negative-test proof (every typed code the ingestion API answers or records -- refusals, source verdicts, runner outcomes, claim verdicts, finalize verdicts -- worded in the panel's tables in English and Arabic; the panel's state words exactly the statuses the database admits; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p6.py
       - name: FTF-0206 negative-test proof (`/model_group/info` enrichment, no DB required)
         # Same watchdog finding as FTF-0205 above -- this is the FTF-0206
         # half of that gap, now closeable since this task's test file
@@ -650,6 +654,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1004.py
       - name: FTF-1004-P2 negative-test proof (LoRA adapters on the live serving controller -- each adapter route resolved by an approved version id of the same organization and project and never by a path, one answer for a missing, unapproved, revoked or other-project adapter before anything is leased or launched; base digest, rank, template and tokenizer facts from the verified files; every adapter re-hashed immediately before launch; each route compiled to its own version's directory; readiness needs every adapter listed under the base and answering differently from the base and from each other; stand-in engine, no DB required; the real PostgreSQL half is the lora-serving-integration job)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1004_p2.py
+      - name: FTF-1004-P3 negative-test proof (LoRA adapters on the BYOC serving pod -- the file-free plan and the pod's verified compile are one identity; the plan carries each approved version at its own location under the read-only mount and a base-only plan is unchanged; the pod verifies rank, template and tokenizer facts from the mount, re-hashes before launch and is ready only through the adapter probe; the controller resolves adapters by approved version id, one answer before anything is dry-run, leased or applied; the FTF-0805 admission, unchanged, admits the pod; stand-in engine and scripted cluster, no DB required; the real cluster half is the byoc-lora-serving-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1004_p3.py
       - name: FTF-1003-P3 negative-test proof (vLLM serving bounds -- waiting-queue bound, the bounded front's allow-list, request bytes, output cap, deadline, disconnect, thread bound and fail-closed port, content-free evidence events; stand-in engine, no GPU or DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p3.py
       - name: FTF-1003-P4 negative-test proof (BYOC serving pieces -- ClusterIP-only Service and declared-client policies with exposure re-checks, the read-only claim and secretKeyRef key, plan/compile parity, the production pod runner's typed outcomes; no cluster required)
@@ -2201,6 +2207,59 @@ jobs:
       - name: Prove BYOC serving on a real cluster (FTF-1003-P4)
         run: uv run python3 tests/integration/test_ftf_1003_p4_byoc_serving.py
 
+  byoc-lora-serving-integration:
+    # FTF-1004-P3: LoRA adapters on the BYOC serving pod, on a real kind + Calico cluster, started
+    # by the real `python -m workers.deploy serving start` on real Postgres (only the pod's command
+    # is the stand-in entry: the test image holds no pinned engine). The real FTF-0805 admission
+    # admits the unchanged pod (the adapters lie on the one declared read-only claim); two adapters
+    # Ready through the adapter probe, each route its own files; an unapproved, cross-tenant or
+    # revoked adapter creates no Job; wrong rank, wrong template and a drifted adapter end with the
+    # pod's typed code. Same pinned kind/kubectl/OpenBao/Postgres as byoc-serving-integration.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' byoc-lora-serving-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        run: uv sync --all-packages
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Start Postgres for the serving record and the job lease (same pinned digest as the other integration jobs)
+        run: |
+          docker run -d --name ftf1003-postgres -p 5432:5432 \
+            -e POSTGRES_USER=sovra_migrate -e POSTGRES_PASSWORD=sovra_migrate_ci_only -e POSTGRES_DB=sovra_ftf1003 \
+            postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+          for _ in $(seq 1 30); do
+            docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003 && break
+            sleep 2
+          done
+          docker exec ftf1003-postgres pg_isready -U sovra_migrate -d sovra_ftf1003
+          echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1003" >> "$GITHUB_ENV"
+          echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
+      - name: Install kind
+        run: |
+          curl -Lo /tmp/kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+          sudo install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+      - name: Install kubectl
+        run: |
+          curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
+          sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+      - name: Prove LoRA adapters on the BYOC serving pod on a real cluster (FTF-1004-P3)
+        run: uv run python3 tests/integration/test_ftf_1004_p3_byoc_lora.py
+
   cost-binding-integration:
     # FTF-0807-P2: the actual-cost binding and the compute-cost worker entry on real Postgres 16 as
     # sovra_app -- the three stores it reads (leases, reconciliation records, cost profiles) have RLS
@@ -2686,6 +2745,134 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_h012_p3_rest_ingestion.py
       - name: Prove the REST import controls (FTF-H012-P4) -- cancel as an access-controlled write with nothing published and exactly one of completed or cancelled, record-key de-dup across steps, a cross-step cursor cycle, the trace scope, 429 back-off and not_before -- against a real HTTPS API, PostgreSQL 16 (migration 0061 both ways), SeaweedFS and OpenBao
         run: uv run python3 tests/integration/test_ftf_h012_p4_rest_controls.py
+
+  dataset-source-form-ui-real-api-integration:
+    # FTF-H012-P5: the FTF-0500A source form in REAL Chromium on the production build (`next build` +
+    # `next start`), every journey starting at "/", against the real FTF-0500 connection, FTF-H012
+    # ingestion and FTF-H011 mapping routes on a real uvicorn server (PostgreSQL 16 as sovra_app, the
+    # product's signed session cookie and membership table, OpenBao, SeaweedFS): a source of every type
+    # the API reads from created through the form, its settings and credential read back from OpenBao
+    # in exactly the API's shapes; direct upload with none; an unshipped type, a malformed setting per
+    # type (refused by the form; forced past it, refused at the ingestion start), a viewer and another
+    # organization's project refused with nothing stored; and one composed journey: an S3 source from
+    # the form, an ingestion run through the real routes to completed, the dataset version's rows shown
+    # by the mapping page -- tests/integration/test_ftf_h012_p5_source_form.py (spec:
+    # apps/web/tests/real_api/ftf_h012_p5_source_form.realapi.ts).
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' dataset-source-form-ui-real-api-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftfh012p5
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftfh012p5"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftfh012p5
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - name: Install JS/TS dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: pnpm exec playwright install --with-deps chromium
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Prove the source form in Chromium from "/" against the real API, PostgreSQL 16, OpenBao and SeaweedFS
+        run: uv run python3 tests/integration/test_ftf_h012_p5_source_form.py
+
+  dataset-ingestion-panel-ui-real-api-integration:
+    # FTF-H012-P6: the ingestion panel on the FTF-0500A source screen in REAL Chromium on the
+    # production build (`next build` + `next start`), every journey starting at "/", against the real
+    # connection, ingestion and mapping routes on a real uvicorn server (PostgreSQL 16 as sovra_app,
+    # the product's signed session cookie and membership table, OpenBao, SeaweedFS, 5 MiB parts one
+    # per step): one composed journey (an S3 source from the form, an import started from the panel
+    # and run by it through the real run route to completed, the dataset version's rows shown by the
+    # mapping page), a three-step import paused and cancelled with the confirm step, a cancel on a
+    # stale view answered with the typed 409 in words, a failed import with its typed reason in
+    # English and Arabic, an ml_engineer's held-out start refused, a viewer and another organization
+    # refused -- tests/integration/test_ftf_h012_p6_ingestion_panel.py (spec:
+    # apps/web/tests/real_api/ftf_h012_p6_ingestion_panel.realapi.ts).
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' dataset-ingestion-panel-ui-real-api-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftfh012p6
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftfh012p6"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftfh012p6
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - name: Install JS/TS dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: pnpm exec playwright install --with-deps chromium
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Prove the ingestion panel in Chromium from "/" against the real API, PostgreSQL 16, OpenBao and SeaweedFS
+        run: uv run python3 tests/integration/test_ftf_h012_p6_ingestion_panel.py
 
   target-application-connection-integration:
     # FTF-04A01: real Postgres + real OpenBao TargetApplicationConnection
@@ -6491,6 +6678,7 @@ jobs:
       - mutation-gate
       - docker-local-stack-integration
       - byoc-serving-integration
+      - byoc-lora-serving-integration
       - organization-workspace-schema-integration
       - audit-event-writer-integration
       - auto-config-inputs-integration
@@ -6530,6 +6718,8 @@ jobs:
       - dataset-source-ingestion-integration
       - dataset-postgres-ingestion-integration
       - dataset-rest-ingestion-integration
+      - dataset-source-form-ui-real-api-integration
+      - dataset-ingestion-panel-ui-real-api-integration
       - argilla-identity-scope-integration
       - argilla-real-server-integration
       - argilla-review-export-integration
