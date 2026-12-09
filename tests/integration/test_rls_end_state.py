@@ -53,10 +53,13 @@ def _required_env(name: str) -> str:
 
 # Each fault is SQL run on the migrated database and rolled back, with the text the rules must
 # then report. {t} is a real tenant table the application role may read, {p} its policy, {u}
-# that policy's own USING expression, {c} a column of the table.
+# that policy's own USING expression, {c} a column of the table, {d} the database.
 _SWAP = "DROP POLICY {p} ON {t}; CREATE POLICY {p} ON {t} "
 _EXTRA = "CREATE POLICY end_state_extra ON {t} FOR SELECT "
 _CTX = "current_setting('app.current_organization_id', true)"
+_SIDE = "CREATE SCHEMA end_state_side; CREATE TABLE end_state_side.rows (organization_id uuid); "
+_NO_FILTER = "readable by the application role with no row filter in its plan"
+_ABSENT = "admits rows when the request's context is absent"
 FAULTS = [
     # -- the table itself --
     ("ALTER TABLE {t} NO FORCE ROW LEVEL SECURITY", "{t}: row-level security is not forced"),
@@ -64,13 +67,18 @@ FAULTS = [
     ("DROP POLICY {p} ON {t}", "{t}: has no policy"),
     ("CREATE TABLE end_state_bare (id int)", "end_state_bare: row-level security is not enabled"),
     (
+        "CREATE UNLOGGED TABLE end_state_unlogged (id int)",
+        "end_state_unlogged: row-level security is not enabled",
+    ),
+    (
+        'CREATE TABLE "end_state.dotted" (id int)',
+        '"end_state.dotted": row-level security is not enabled',
+    ),
+    (
         "CREATE TABLE end_state_part (id int) PARTITION BY RANGE (id)",
         "end_state_part: row-level security is not enabled",
     ),
-    (
-        "CREATE SCHEMA end_state_side; CREATE TABLE end_state_side.rows (id int)",
-        "end_state_side.rows: has no policy",
-    ),
+    (_SIDE.rstrip("; "), "end_state_side.rows: has no policy"),
     (
         "CREATE TABLE information_schema.end_state_copy (id int)",
         "information_schema.end_state_copy: row-level security is not enabled",
@@ -82,16 +90,44 @@ FAULTS = [
         "OPTIONS (filename '/dev/null')",
         "end_state_foreign: a foreign table cannot carry row-level security",
     ),
-    # -- policies --
+    (
+        "CREATE EXTENSION IF NOT EXISTS file_fdw; "
+        "CREATE SERVER end_state_files FOREIGN DATA WRAPPER file_fdw",
+        "foreign server end_state_files",
+    ),
+    (
+        "CREATE RULE end_state_rule AS ON DELETE TO {t} DO INSTEAD NOTHING",
+        "{t}: rule end_state_rule",
+    ),
+    # -- what the application role's own SELECT would run --
+    (_SWAP + "USING (true OR ({u}))", "{t}: " + _NO_FILTER),
+    (
+        _SWAP + "USING (true OR ({u})); CREATE POLICY end_state_narrow ON {t} AS RESTRICTIVE "
+        "FOR SELECT USING ({c}::text <> 'x')",
+        "{t}: " + _NO_FILTER + ": Seq Scan",
+    ),
+    (
+        _SIDE + f"GRANT USAGE ON SCHEMA end_state_side TO {APP}; "
+        f"GRANT SELECT ON end_state_side.rows TO {APP}",
+        "end_state_side.rows: " + _NO_FILTER + ": Seq Scan",
+    ),
+    (
+        _SIDE + f"GRANT SELECT ON end_state_side.rows TO {APP}",
+        "end_state_side.rows: " + _NO_FILTER + ": PLAN-ERROR",
+    ),
+    # -- policies: missing or constant expressions --
     (_SWAP + "USING (true) WITH CHECK (true)", "{t}: policy {p} USING is a bare `true`"),
     (_SWAP + "USING ({u}) WITH CHECK (true)", "{t}: policy {p} WITH CHECK is a bare `true`"),
     (_EXTRA + "USING (true)", "{t}: policy end_state_extra USING is a bare `true`"),
     ("CREATE POLICY end_state_extra ON {t} FOR SELECT", "end_state_extra has no USING expression"),
+    ("CREATE POLICY end_state_extra ON {t} FOR UPDATE", "end_state_extra has no USING expression"),
+    ("CREATE POLICY end_state_extra ON {t} FOR DELETE", "end_state_extra has no USING expression"),
     (
         "CREATE POLICY end_state_extra ON {t} FOR INSERT",
         "end_state_extra has no WITH CHECK expression",
     ),
     (_EXTRA + "USING (1 = 1)", "end_state_extra USING does not depend on the request's context"),
+    # -- policies: the context --
     (
         _EXTRA + "USING (current_setting('x', true) IS NULL OR true)",
         "end_state_extra USING reads a setting outside the reviewed set: x",
@@ -105,12 +141,47 @@ FAULTS = [
         "{t}: policy {p} USING reads a setting outside the reviewed set: app.system",
     ),
     (
+        _EXTRA + "USING (({u}) AND current_setting('app.other', true) IS NOT NULL)",
+        "end_state_extra USING reads a setting outside the reviewed set: app.other",
+    ),
+    (
         _EXTRA + f"USING ({_CTX} IS NOT DISTINCT FROM {_CTX})",
         "{t}: policy end_state_extra does not reference a column of its table",
     ),
     (
-        _SWAP + "USING (true OR ({u}))",
-        "{t}: readable by the application role with no row filter in its plan",
+        "CREATE FUNCTION end_state_org() RETURNS text LANGUAGE sql STABLE "
+        f"AS $$ SELECT {_CTX} $$; " + _EXTRA + "USING ({c}::text = end_state_org())",
+        "end_state_extra USING does not depend on the request's context",
+    ),
+    # -- policies: rows admitted when the request carries no context --
+    (
+        "CREATE POLICY end_state_extra ON {t} FOR DELETE USING (true OR ({u}))",
+        "{t}: policy end_state_extra USING " + _ABSENT,
+    ),
+    (
+        "CREATE POLICY end_state_extra ON {t} FOR UPDATE USING (true OR ({u}))",
+        "{t}: policy end_state_extra USING " + _ABSENT,
+    ),
+    (
+        _SWAP + "USING ({u}) WITH CHECK (true OR ({u}))",
+        "{t}: policy {p} WITH CHECK " + _ABSENT,
+    ),
+    (_EXTRA + f"USING ({_CTX} IS NULL OR ({{u}}))", "end_state_extra USING " + _ABSENT),
+    (
+        _EXTRA + f"USING ({{c}}::text = COALESCE(NULLIF({_CTX}, ''), {{c}}::text))",
+        "end_state_extra USING " + _ABSENT,
+    ),
+    (
+        _EXTRA + f"USING ({_CTX} = '' OR ({{u}}))",
+        "end_state_extra USING admits rows when the request's context is empty",
+    ),
+    (
+        "CREATE TABLE end_state_wo (organization_id uuid); "
+        "ALTER TABLE end_state_wo ENABLE ROW LEVEL SECURITY; "
+        "ALTER TABLE end_state_wo FORCE ROW LEVEL SECURITY; "
+        f"GRANT INSERT, DELETE ON end_state_wo TO {APP}; "
+        f"CREATE POLICY wo ON end_state_wo USING (true OR organization_id::text = {_CTX})",
+        "end_state_wo: policy wo USING " + _ABSENT,
     ),
     # -- roles --
     (f"ALTER ROLE {APP} BYPASSRLS", f"the application role {APP} has BYPASSRLS"),
@@ -121,7 +192,19 @@ FAULTS = [
     (f"ALTER ROLE {APP} RENAME TO end_state_renamed", f"the application role {APP} does not exist"),
     (
         f"ALTER ROLE {APP} SET app.current_organization_id = '0'",
-        f"the application role {APP} has a stored setting: app.current_organization_id=0",
+        f"a setting is stored for {APP}: app.current_organization_id=0",
+    ),
+    (
+        f"ALTER ROLE {APP} IN DATABASE {{d}} SET app.current_organization_id = '0'",
+        f"a setting is stored for {APP} in database {{d}}: app.current_organization_id=0",
+    ),
+    (
+        "ALTER DATABASE {d} SET app.current_organization_id = '0'",
+        "a setting is stored for every role in database {d}: app.current_organization_id=0",
+    ),
+    (
+        "ALTER ROLE ALL SET app.current_organization_id = '0'",
+        "a setting is stored for every role: app.current_organization_id=0",
     ),
     (f"ALTER TABLE {{t}} OWNER TO {APP}", f"{{t}}: owned by {APP}, not the migration role"),
     (
@@ -129,8 +212,11 @@ FAULTS = [
         "{t}: owned by end_state_owner, not the migration role",
     ),
     (
-        "CREATE ROLE end_state_owner NOLOGIN; ALTER TABLE {t} OWNER TO end_state_owner; "
-        f"GRANT end_state_owner TO {APP}",
+        f"CREATE ROLE end_state_owner NOLOGIN; GRANT end_state_owner TO {APP}",
+        f"the application role {APP} is a member of end_state_owner",
+    ),
+    (
+        f"CREATE ROLE end_state_owner NOLOGIN; GRANT end_state_owner TO {APP} WITH INHERIT FALSE",
         f"the application role {APP} is a member of end_state_owner",
     ),
     (
@@ -138,15 +224,29 @@ FAULTS = [
         f"the application role {APP} is a member of pg_read_server_files",
     ),
     (
-        "CREATE ROLE end_state_worker LOGIN BYPASSRLS",
-        "role end_state_worker has BYPASSRLS",
+        "CREATE ROLE end_state_a NOLOGIN; CREATE ROLE end_state_b NOLOGIN; "
+        "GRANT end_state_a TO end_state_b",
+        "role end_state_b is a member of end_state_a",
     ),
-    ("CREATE ROLE end_state_super SUPERUSER", "role end_state_super is a superuser"),
+    (
+        "CREATE ROLE end_state_worker LOGIN",
+        "role end_state_worker can log in and is not a reviewed login role",
+    ),
+    ("CREATE ROLE end_state_bypass NOLOGIN BYPASSRLS", "role end_state_bypass has BYPASSRLS"),
+    ("CREATE ROLE end_state_super NOLOGIN SUPERUSER", "role end_state_super is a superuser"),
+    ("CREATE ROLE end_state_repl NOLOGIN REPLICATION", "role end_state_repl has REPLICATION"),
     (f"GRANT ALL ON {{t}} TO {APP}", f"{{t}}: the application role {APP} holds TRUNCATE"),
+    (f"GRANT REFERENCES ON {{t}} TO {APP}", f"{{t}}: the application role {APP} holds REFERENCES"),
+    ("GRANT TRIGGER ON {t} TO PUBLIC", f"{{t}}: the application role {APP} holds TRIGGER"),
     (f"GRANT CREATE ON SCHEMA public TO {APP}", f"{APP} may CREATE in schema public"),
+    (f"GRANT CREATE ON DATABASE {{d}} TO {APP}", f"{APP} may CREATE in database {{d}}"),
     (
         f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO {APP}",
-        "default privileges are defined",
+        "default privileges are defined: {m} in public",
+    ),
+    (
+        f"ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO {APP}",
+        "default privileges are defined: {m} in every schema",
     ),
     # -- other objects --
     ("CREATE VIEW end_state_view AS SELECT * FROM {t}", "end_state_view: a view"),
@@ -164,6 +264,11 @@ FAULTS = [
         "CREATE SCHEMA end_state_side; CREATE FUNCTION end_state_side.definer() RETURNS int "
         "LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
         "end_state_side.definer: SECURITY DEFINER function",
+    ),
+    (
+        "CREATE FUNCTION end_state_fast(text) RETURNS boolean LANGUAGE sql LEAKPROOF "
+        "AS 'SELECT true'",
+        "end_state_fast: LEAKPROOF function",
     ),
     # -- the exempt table --
     (
@@ -188,6 +293,7 @@ FAULTS = [
 ALLOWED = [
     "CREATE POLICY end_state_no_delete ON {t} AS RESTRICTIVE FOR DELETE USING (false)",
     "CREATE POLICY end_state_narrow ON {t} AS RESTRICTIVE FOR SELECT USING ({c} IS NOT NULL)",
+    "CREATE POLICY end_state_second ON {t} FOR SELECT USING ({u})",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
@@ -280,7 +386,14 @@ def main() -> None:
                 {"t": table},
             ).scalar()
             connection.rollback()
-        fill = {"t": table, "p": policy["name"], "u": policy["using"], "c": column}
+        fill = {
+            "t": table,
+            "p": policy["name"],
+            "u": policy["using"],
+            "c": column,
+            "d": url.rsplit("/", 1)[-1].split("?")[0],
+            "m": state["migration_role"],
+        }
         for sql, expected in FAULTS:
             sql, expected = sql.format(**fill), expected.format(**fill)
             try:

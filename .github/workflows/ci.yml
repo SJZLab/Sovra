@@ -1189,18 +1189,20 @@ jobs:
   rls-end-state-integration:
     # Law 18 on the real end state (Control plane gate, 2026-12-09): `alembic upgrade head` on a
     # real Postgres, then everything the migrations leave behind is judged from the catalog
-    # (tests/security/rls_end_state.py): every table has row-level security enabled and forced, a
-    # policy, the migration role as owner and a row filter in the application role's own plan;
-    # every permissive policy reads the reviewed request-context settings and a column of its
-    # table; the application role has no BYPASSRLS, membership, TRUNCATE or CREATE; no other role
-    # bypasses row-level security; no foreign table, owner-rights view or unreviewed SECURITY
-    # DEFINER function. It sees what the static scripts/data_exposure_check.py cannot: a LATER
-    # migration that replaces a policy with `USING (true)` or lifts FORCE. In every run the proof
-    # also opens each surface on the migrated database in a rolled-back transaction and requires
-    # it to be reported.
+    # (tests/security/rls_end_state.py; its docstring is the rule list). Tables: row-level
+    # security enabled and forced, a policy, the migration role as owner, a row filter in the
+    # application role's own plan. Permissive policies: only the reviewed request-context
+    # settings, a column of the table, and no row admitted when the context is absent or empty.
+    # Roles: the application role is the only login role a migration makes, with no BYPASSRLS,
+    # membership, TRUNCATE or CREATE; no stored setting. No foreign table or server, rewrite
+    # rule, owner-rights view, LEAKPROOF or unreviewed SECURITY DEFINER function. It sees what
+    # the static scripts/data_exposure_check.py cannot: a LATER migration that replaces a policy
+    # with `USING (true)` or lifts FORCE. In every run the proof also opens each surface on the
+    # migrated database in a rolled-back transaction and requires it to be reported.
     # Selected for every pull request that changes a migration (the proof names apps.api.alembic),
-    # apps/api/alembic.ini, tests/security/rls_end_state.py or
-    # tests/integration/test_rls_end_state.py (named here so select_jobs sees them).
+    # apps/api/alembic.ini, packages/security/boundary_database.py (the connection arguments
+    # env.py uses), tests/security/rls_end_state.py or tests/integration/test_rls_end_state.py
+    # (named here so select_jobs sees them).
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' rls-end-state-integration ')
     runs-on: ubuntu-24.04
