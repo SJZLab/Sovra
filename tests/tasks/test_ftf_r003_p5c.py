@@ -34,16 +34,21 @@ Run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p5c.py
 
 from __future__ import annotations
 
-import inspect
+import contextlib
+import importlib.util
+import io
 import ipaddress
+import json
 import logging
 import os
 import shutil
 import sys
 import tempfile
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -145,31 +150,53 @@ def endpoint(**change: Any) -> dict[str, Any]:
     return declared
 
 
-def boundary(**surfaces_in: list[dict[str, Any]]) -> Any:
+def document(**surfaces_in: list[dict[str, Any]]) -> dict[str, Any]:
     surfaces: dict[str, list[dict[str, Any]]] = {s: [] for s in pb.BOUNDARY_SURFACES}
     surfaces.update(surfaces_in)
-    return pb.parse_private_boundary(
-        {
-            "schema_version": 1,
-            "boundary_id": "ftf-r003-p5c",
-            "profile": "zero_egress",
-            "deployment": {
-                "account": "a",
-                "cluster": "none",
-                "network": "lo",
-                "storage": "s",
-                "region": "r",
-                "operator_identities": ["op"],
-            },
-            "threat_model_exclusions": [
-                "authorized_operator_access",
-                "model_memorization",
-                "privileged_host_compromise",
-                "ciphertext_only_capture",
-            ],
-            "surfaces": surfaces,
-        }
-    )
+    return {
+        "schema_version": 1,
+        "boundary_id": "ftf-r003-p5c",
+        "profile": "zero_egress",
+        "deployment": {
+            "account": "a",
+            "cluster": "none",
+            "network": "lo",
+            "storage": "s",
+            "region": "r",
+            "operator_identities": ["op"],
+        },
+        "threat_model_exclusions": [
+            "authorized_operator_access",
+            "model_memorization",
+            "privileged_host_compromise",
+            "ciphertext_only_capture",
+        ],
+        "surfaces": surfaces,
+    }
+
+
+def boundary(**surfaces_in: list[dict[str, Any]]) -> Any:
+    return pb.parse_private_boundary(document(**surfaces_in))
+
+
+class ManifestFile:
+    """The process's boundary as a deployment sets it: `SOVRA_PRIVATE_BOUNDARY` names a manifest
+    FILE, loaded by the product's own `runtime_private_boundary` at first use."""
+
+    def __init__(self, **surfaces_in: list[dict[str, Any]]) -> None:
+        handle, name = tempfile.mkstemp(prefix="ftf-r003-p5c-boundary-", suffix=".json")
+        os.close(handle)
+        self.path = Path(name)
+        self.path.write_text(json.dumps(document(**surfaces_in)), encoding="utf-8")
+
+    def __enter__(self) -> None:
+        pb._RUNTIME.clear()
+        os.environ[pb.BOUNDARY_ENV_VAR] = str(self.path)
+
+    def __exit__(self, *_a: object) -> None:
+        os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+        pb._RUNTIME.clear()
+        self.path.unlink(missing_ok=True)
 
 
 class Enforced:
@@ -289,13 +316,6 @@ def policy_suite() -> None:
         bal.BOUNDARY_SURFACE == "training"
         and bal.runtime_private_boundary is pb.runtime_private_boundary,
     )
-    for name in ("load_base_artifact", "verify_base_artifact"):
-        source = inspect.getsource(getattr(bal, name))
-        check(
-            f"P15 {name}: with no policy given it fetches under worker_artifact_policy(connection)",
-            "active_policy = policy or worker_artifact_policy(connection)" in source
-            and "default_private_s3_resolver_policy" not in source,
-        )
 
 
 # -- C: `training-job prepare` through the entry point, the fetch seam at None -------------------
@@ -522,24 +542,210 @@ def verify_suite() -> None:
         f"no request ({explicit} {STORE.requests})",
         explicit == "artifact_location_denied" and STORE.requests == [],
     )
-    for module, name in (
-        (preflight_calibration_recording, "run_preflight_calibration"),
-        (auto_input_recording, "record_artifact_inputs"),
-    ):
-        function = getattr(module, name)
-        parameters = inspect.signature(function).parameters
-        check(
-            f"V4 {name} hands verify_base_artifact the caller's policy, which defaults to none",
-            parameters["policy"].default is None and "policy=policy" in inspect.getsource(function),
-        )
-    handlers = (
-        inspect.getsource(cli._preflight_calibration)
-        + inspect.getsource(cli._record_auto_inputs)
-        + inspect.getsource(cli._training_job_prepare)
+
+
+# -- M: `preflight-calibration` and `record-auto-inputs` through the entry point -----------------
+
+
+@contextlib.contextmanager
+def stored(module: Any, **doubles: Any) -> Any:
+    """Doubles of the DATABASE calls a worker module makes (the stored experiment, the artifact
+    row, the recording writes). The boundary, the policy and the fetch are the product's own."""
+    saved = {name: getattr(module, name) for name in doubles}
+    for name, value in doubles.items():
+        setattr(module, name, value)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(module, name, value)
+
+
+@contextlib.contextmanager
+def _session(factory: Any, context: Any) -> Any:
+    yield SimpleNamespace(expunge=lambda row: None)
+
+
+def through_main(
+    argv: list[str], env: dict[str, str], host: Any = None
+) -> tuple[int, dict[str, Any]]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main(argv, env=env, host=host)
+    text = out.getvalue().strip()
+    return code, (json.loads(text) if text else {"stderr": err.getvalue()[-300:]})
+
+
+def other_commands_suite() -> None:
+    spec = importlib.util.spec_from_file_location(
+        "ftf_r003_p2_for_p5c", ROOT / "tests" / "tasks" / "test_ftf_r003_p2.py"
     )
+    assert spec is not None and spec.loader is not None
+    t2 = importlib.util.module_from_spec(spec)
+    sys.modules["ftf_r003_p2_for_p5c"] = t2
+    spec.loader.exec_module(t2)  # helpers only: the scripted (SIMULATED) GPU host
+    from workers.training.nvidia_environment_validation import validate_nvidia_environment
+
+    case = fix.build(dtype="bf16")
+    root = Path(tempfile.mkdtemp(prefix="ftf-r003-p5c-"))
+    connection_flags = [
+        "--artifact-bucket",
+        fix.fx.CONNECTION.expected_bucket,
+        "--tenant-key-prefix",
+        fix.fx.CONNECTION.tenant_key_prefix,
+        "--work-dir",
+        str(root),
+    ]
+    env = {
+        **environ(),
+        "SOVRA_TRAINING_WORKER_ID": "worker-1",
+        "SOVRA_DATABASE_URL": "postgresql+psycopg://nobody@127.0.0.1:1/none",
+    }
+    declared = {"training": [endpoint()]}
+    undeclared = {"data": [endpoint()]}
+
+    # `record-auto-inputs`
+    (root / "train.jsonl").write_text("")
+    argv = [
+        "record-auto-inputs",
+        "--organization-id", live.ORG, "--project-id", live.PROJECT,
+        "--artifact-id", str(uuid.uuid4()), "--split-manifest-id", str(uuid.uuid4()),
+        "--train-records", str(root / "train.jsonl"), *connection_flags,
+    ]  # fmt: skip
+    recorded: list[str] = []
+
+    def record(kind: str) -> Any:
+        def write(*args: Any, **kwargs: Any) -> Any:
+            recorded.append(kind)
+            return SimpleNamespace(id=uuid.uuid4())
+
+        return write
+
+    doubles = {
+        "tenant_scoped_session_for": _session,
+        "get_artifact": lambda session, context, artifact_id: case.artifact,
+        "record_model_facts": record("model_facts"),
+        "record_token_statistics": record("token_statistics"),
+        "session_factory_from_environment": lambda environ: object(),
+    }
+    with stored(auto_input_recording, **doubles):
+        STORE.serve(case.store)
+        with ManifestFile(**declared):
+            code, result = through_main(argv, env)
+        check(
+            f"M1 `record-auto-inputs` through main, the store declared on training in a manifest "
+            f"file: RECORDED after {len(STORE.requests)} real requests ({code} {result.get('status')})",
+            code == cli.EXIT_SUPPORTED
+            and result.get("status") == "RECORDED"
+            and len(STORE.requests) >= 3
+            and recorded == ["model_facts", "token_statistics"],
+        )
+        recorded.clear()
+        STORE.serve(case.store)
+        with ManifestFile(**undeclared):
+            code, result = through_main(argv, env)
+        check(
+            f"M2 ...not declared on training: REFUSED artifact_location_denied, not one request, "
+            f"nothing recorded ({code} {result} {STORE.requests})",
+            code == cli.EXIT_BLOCKED
+            and result == {"status": "REFUSED", "code": "artifact_location_denied"}
+            and STORE.requests == []
+            and recorded == [],
+        )
+        check(
+            "M2 ...and no verified file left in the work directory",
+            sorted(p.name for p in root.iterdir()) == ["train.jsonl"],
+        )
+
+    # `preflight-calibration`, on a SIMULATED GPU (FTF-0705's scripted host facts; CLAUDE.md
+    # "GPU evidence until release"): the environment result is the scripted host's, everything
+    # from the artifact fetch on is the product's own.
+    host = t2.scripted_gpu_host(root)
+    profile = validate_nvidia_environment(t2.gpu_requirements(root), host)
+    argv = [
+        "preflight-calibration",
+        "--organization-id", live.ORG, "--project-id", live.PROJECT,
+        "--experiment-id", live.EXPERIMENT, "--device-index", "0",
+        "--min-gpu-vram-gb", "24", "--min-free-storage-gb", "1", *connection_flags,
+    ]  # fmt: skip
+    doubles = {
+        "tenant_scoped_session_for": _session,
+        "get_training_experiment": lambda session,
+        context,
+        project_id,
+        experiment_id: SimpleNamespace(
+            config_json=case.config.doc,
+            config_sha256=case.config.config_sha256,
+            trainable_artifact_id="artifact",
+        ),
+        "get_artifact": lambda session, context, artifact_id: case.artifact,
+        "validate_nvidia_environment": lambda requirements, access: profile,
+        "record_preflight_calibration": record("calibration"),
+    }
+    with (
+        stored(preflight_calibration_recording, **doubles),
+        stored(auto_input_recording, session_factory_from_environment=lambda environ: object()),
+    ):
+        recorded.clear()
+        STORE.serve(case.store)
+        with ManifestFile(**declared):
+            code, result = through_main(argv, env, host)
+        check(
+            f"M3 `preflight-calibration` through main (SIMULATED GPU), the store declared on "
+            f"training: the base artifact is verified over {len(STORE.requests)} real requests and "
+            f"the command goes on to the probe ({code} {result.get('code')})",
+            len(STORE.requests) >= 3
+            and type(profile).__name__ == "SupportedNvidiaProfile"
+            and result.get("code") != "artifact_location_denied"
+            and str(result.get("code", "")).startswith("calibration_"),
+        )
+        STORE.serve(case.store)
+        with ManifestFile(**undeclared):
+            code, result = through_main(argv, env, host)
+        check(
+            f"M4 ...not declared on training: BLOCKED artifact_location_denied, not one request, "
+            f"nothing recorded ({code} {result} {STORE.requests})",
+            code == cli.EXIT_BLOCKED
+            and (result.get("status"), result.get("code"))
+            == ("BLOCKED", "artifact_location_denied")
+            and STORE.requests == []
+            and recorded == [],
+        )
+    shutil.rmtree(root, ignore_errors=True)
+
+    # `training-job prepare` with the boundary loaded from a manifest file (C1 installs it)
+    case = fix.build()
+    STORE.serve(case.store)
+    with ManifestFile(**declared):
+        code, result = prepare(case, live.Store())
     check(
-        "V5 no worker command passes a connection policy of its own",
-        "policy=" not in handlers and "ConnectionPolicy" not in handlers,
+        f"M5 `training-job prepare` with the boundary loaded from a manifest file: PREPARED "
+        f"({code} {result.get('status')})",
+        code == cli.EXIT_SUPPORTED
+        and result.get("status") == "PREPARED"
+        and len(STORE.requests) >= 3,
+    )
+    # a caller's explicit policy is never replaced on the load path either
+    case = fix.build()
+    STORE.serve(case.store)
+    target = Path(tempfile.mkdtemp(prefix="ftf-r003-p5c-")) / "base"
+    explicit: str | None = None
+    with Enforced(boundary(training=[endpoint()])):
+        try:
+            bal.load_base_artifact(
+                case.config,
+                case.artifact,
+                connection=connection(),
+                directory=target,
+                policy=default_private_s3_resolver_policy(),
+            )
+        except bal.BaseArtifactLoadError as refused:
+            explicit = refused.code
+    shutil.rmtree(target.parent, ignore_errors=True)
+    check(
+        f"M6 load_base_artifact with an explicit https-only policy and the store declared on "
+        f"training: still refused, no request ({explicit} {STORE.requests})",
+        explicit == "artifact_location_denied" and STORE.requests == [],
     )
 
 
@@ -548,6 +754,7 @@ def main() -> None:
     policy_suite()
     command_suite()
     verify_suite()
+    other_commands_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} {CID} check(s) failed")
