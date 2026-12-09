@@ -38,6 +38,16 @@ non-`proxy_admin` role is `INFERENCE_ONLY` -- neither path can ever produce
 a false `MANAGEMENT_CAPABLE`; the only way this module reports capable is
 a genuine `proxy_admin` value actually present on a real response.
 
+FTF-1201-F1 (verified against a real LiteLLM 1.81 proxy, the release the CI test service
+pins): a self-lookup by a `proxy_admin` user's key -- and by the master key -- answers
+`{"user_id": null, "user_info": null, ...}`, with no role anywhere, so the paragraph above did not
+hold for a real gateway, and this module answered MALFORMED_RESPONSE for every real management
+key. When the self-lookup names no user, the module now reads the calling key's own user
+(`GET /key/info` -> `info.user_id`) and then exactly that user's record
+(`GET /user/info?user_id=...`, whose `user_info.user_id` must be the same id). The
+classification is unchanged: only `proxy_admin` is capable. The master key has no key record
+(404), so it stays MALFORMED_RESPONSE and can never be a management binding (README).
+
 Never mutates gateway state: `GET /user/info` is a read-only introspection
 call. This module deliberately does not probe `POST /model/new` (the real
 registration endpoint) directly, since dry-running it would either require
