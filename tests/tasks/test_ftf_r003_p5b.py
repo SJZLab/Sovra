@@ -223,6 +223,30 @@ def exact_suite() -> None:
         result.get("code") == " Worker_Mismatch",
     )
 
+    case = fix.build()
+    shouting = SimpleNamespace(
+        provider="local_nvidia", resource_id=None, holder_ref=live.HOLDER, fencing_epoch=7,
+        state="ACTIVE",
+    )  # fmt: skip
+    store = live.Store(facts=shouting)
+    _, result = live.prepare_command(case, store=store, source=live.Source(case))
+    check(
+        f"X6 a lease state is matched exactly: ACTIVE is not active ({result})",
+        result.get("code") == "lease_not_active" and store.beats == [],
+    )
+    case = fix.build()
+    source = live.Source(case)
+    with unittest.mock.patch.object(
+        wh.Heartbeater, "beat", return_value=SimpleNamespace(status="MISSED", code="store_slow")
+    ):
+        _, result = live.prepare_command(case, store=live.Store(), source=source)
+    check(
+        f"X7 a first beat that is not ACCEPTED blocks prepare as heartbeat_unconfirmed ({result})",
+        result.get("code") == "heartbeat_unconfirmed"
+        and result.get("status") == "BLOCKED"
+        and listing(case.root) == [],
+    )
+
     waits: list[float | None] = []
     beats: list[int] = []
 
@@ -246,6 +270,21 @@ def exact_suite() -> None:
         wh.RUN_HEARTBEAT.reset(token)
     check(
         "X3 a lease deadline already passed is lease_lost before any wait or beat "
+        f"({answered!r}, waits {waits}, beats {beats})",
+        answered == "lease_lost" and waits == [] and beats == [],
+    )
+
+    waits.clear()
+    with unittest.mock.patch.object(sv.time, "monotonic", return_value=100.0):
+        token = wh.RUN_HEARTBEAT.set((beat, 10.0, lambda: 100.0))
+        try:
+            answered = sv.wait_beating(Process(), 1000.0, 100.0)
+        except sv.AxolotlRunError as lost:
+            answered = lost.code
+        finally:
+            wh.RUN_HEARTBEAT.reset(token)
+    check(
+        "X8 a lease deadline reached exactly now is lease_lost before any wait or beat "
         f"({answered!r}, waits {waits}, beats {beats})",
         answered == "lease_lost" and waits == [] and beats == [],
     )
