@@ -369,10 +369,44 @@ def _additive_only(before: str, after: str) -> str | None:
     return None
 
 
+# The jobs that decide scope, policy, the mutation result and the verdict. A step added to one of
+# them runs in the same workspace as the job's own steps and could rewrite what those steps read
+# (the base copy of this script, the allowlist, the test selection), so a [relay] PR may not add
+# one: the first three stay byte-identical, and the verdict job may only gain `needs` entries.
+FROZEN_JOBS = ("classify", "relay-policy", "mutation-gate")
+VERDICT_JOB = "ci-verdict"
+NEEDS_ITEM = re.compile(r"^      - ([A-Za-z0-9_-]+)\s*$")
+
+
+def _needs_only(before: str, after: str, jobs: set[str]) -> str | None:
+    """None if `after` is `before` plus new entries in its block-form `needs:` list, each naming
+    a job of the workflow; otherwise a description of the first other change."""
+    a, b = before.splitlines(), after.splitlines()
+    if "    needs:" not in a:
+        return "it has no block-form `needs:` list"
+    start = a.index("    needs:")
+    end = start + 1
+    while end < len(a) and NEEDS_ITEM.match(a[end]):
+        end += 1
+    for op, i1, _i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        if op != "insert":
+            return f"line {i1 + 1} changed or removed: {a[i1].strip()[:80]!r}"
+        if not start < i1 <= end:
+            return f"text inserted outside the `needs:` list: {b[j1].strip()[:80]!r}"
+        for line in b[j1:j2]:
+            m = NEEDS_ITEM.match(line)
+            if not m or m.group(1) not in jobs:
+                return f"inserted line is not a `needs` entry naming a job: {line.strip()[:80]!r}"
+    return None
+
+
 def ci_yml_violations(base_text: str, head_text: str) -> list[str]:
     """A [relay] PR may only ADD to ci.yml: new jobs, new steps, new `needs` entries. The
     workflow header (triggers, concurrency) and every existing line stay as they are, so an
-    added step can never edit, weaken or skip an existing check."""
+    added step can never edit, weaken or skip an existing check. The governance jobs are
+    stricter (FROZEN_JOBS, VERDICT_JOB): no step may be added to them at all."""
     problems: list[str] = []
     base_head, base_jobs = _job_blocks(base_text)
     head_head, head_jobs = _job_blocks(head_text)
@@ -381,6 +415,19 @@ def ci_yml_violations(base_text: str, head_text: str) -> list[str]:
     for job, body in base_jobs.items():
         if job not in head_jobs:
             problems.append(f"ci.yml: existing job {job!r} was removed")
+            continue
+        if job in FROZEN_JOBS:
+            if body != head_jobs[job]:
+                problems.append(
+                    f"ci.yml: governance job {job!r} changed; a [relay] PR may not add to it"
+                )
+            continue
+        if job == VERDICT_JOB:
+            why = _needs_only(body, head_jobs[job], set(head_jobs))
+            if why:
+                problems.append(
+                    f"ci.yml: governance job {job!r} may only gain `needs` entries: {why}"
+                )
             continue
         why = _additive_only(body, head_jobs[job])
         if why:

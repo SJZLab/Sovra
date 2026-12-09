@@ -226,6 +226,82 @@ def test_step_inserted_inside_an_existing_step_is_rejected():
     assert any("inside an existing step" in p for p in cp.ci_yml_violations(BASE_CI, head))
 
 
+GOV_CI = BASE_CI.replace(
+    "  ci-verdict:\n",
+    "  classify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: classify\n"
+    "  relay-policy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: policy\n"
+    "  mutation-gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mutate\n"
+    "  ci-verdict:\n",
+    1,
+)
+
+
+@pytest.mark.parametrize("job", ["classify", "relay-policy", "mutation-gate"])
+@pytest.mark.parametrize("where", ["before", "after"])
+def test_relay_may_not_add_a_step_to_a_governance_job(job, where):
+    cmd = {"classify": "classify", "relay-policy": "policy", "mutation-gate": "mutate"}[job]
+    step = f"      - run: {cmd}\n"
+    injected = "      - run: sed -i s/x/y/ scripts/ci_policy.py\n"
+    head = GOV_CI.replace(step, injected + step if where == "before" else step + injected, 1)
+    assert head != GOV_CI
+    problems = cp.ci_yml_violations(GOV_CI, head)
+    assert [p for p in problems if f"governance job {job!r} changed" in p], problems
+    # the same step in an ordinary job stays additive
+    ordinary = GOV_CI.replace("      - name: lint\n", injected + "      - name: lint\n", 1)
+    assert cp.ci_yml_violations(GOV_CI, ordinary) == []
+
+
+@pytest.mark.parametrize(
+    "old,new,what",
+    [
+        # a step in the verdict job, before or after its own
+        ("      - run: verdict\n", "      - run: true\n      - run: verdict\n", "outside the"),
+        ("      - run: verdict\n", "      - run: verdict\n      - run: true\n", "outside the"),
+        # a `needs` entry that names no job of the workflow
+        ("      - db-integration\n", "      - db-integration\n      - nothing\n", "naming a job"),
+        # a step written where a `needs` entry goes
+        ("      - db-integration\n", "      - db-integration\n      - run: x\n", "naming a job"),
+        # a key between the list and the rest of the job
+        ("    needs:\n", "    continue-on-error: true\n    needs:\n", "outside the"),
+        ("      - gate\n      - db-integration\n", "      - gate\n", "changed or removed"),
+    ],
+)
+def test_verdict_job_may_only_gain_needs_entries(old, new, what):
+    assert old in GOV_CI
+    problems = cp.ci_yml_violations(GOV_CI, GOV_CI.replace(old, new, 1))
+    assert problems and all("ci-verdict" in p for p in problems), problems
+    assert what in " ".join(problems), problems
+
+
+def test_verdict_job_needs_entry_for_a_new_job_is_allowed_anywhere_in_the_list():
+    job = "  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: x\n  ci-verdict:\n"
+    for old, new in (
+        ("    needs:\n      - gate\n", "    needs:\n      - extra\n      - gate\n"),
+        ("      - gate\n      - db", "      - gate\n      - extra\n      - db"),
+        ("      - db-integration\n    runs", "      - db-integration\n      - extra\n    runs"),
+    ):
+        assert old in GOV_CI
+        head = GOV_CI.replace("  ci-verdict:\n", job, 1).replace(old, new, 1)
+        assert cp.ci_yml_violations(GOV_CI, head) == [], (old, cp.ci_yml_violations(GOV_CI, head))
+
+
+def test_the_real_workflow_has_the_governance_jobs_the_rule_names():
+    _, jobs = cp._job_blocks((ROOT / ".github/workflows/ci.yml").read_text())
+    for job in (*cp.FROZEN_JOBS, cp.VERDICT_JOB):
+        assert job in jobs, job
+    real = (ROOT / ".github/workflows/ci.yml").read_text()
+    step = '      - name: injected\n        run: "true"\n'
+    for job in cp.FROZEN_JOBS:
+        body = jobs[job]
+        head = real.replace(body, body + "\n" + step.rstrip("\n"), 1)
+        assert head != real
+        assert any(f"governance job {job!r}" in p for p in cp.ci_yml_violations(real, head)), job
+    verdict = jobs[cp.VERDICT_JOB]
+    head = real.replace(verdict, verdict + "\n" + step.rstrip("\n"), 1)
+    assert any("may only gain `needs`" in p for p in cp.ci_yml_violations(real, head))
+    assert cp._needs_only(verdict, verdict, set(jobs)) is None
+
+
 def test_relay_ci_yml_change_without_texts_is_rejected():
     assert any(
         "not provided" in p
