@@ -16,6 +16,10 @@ on:
 # different merge candidates and keep separate runs. A superseded (cancelled) run gets no
 # ci-verdict at all, so it can never read as a pass; only the newest run's verdict counts.
 # Scope: this workflow only. Release/smoke workflows and Railway deploys are untouched.
+# The workflow's token can read and nothing else, whatever the repository default is. No job here
+# writes with it (artifacts and caches use the runner's own token). A job that asks for more needs
+# its own `permissions:` block, which a [relay] PR may not add (scripts/ci_policy.py NEW_JOB_KEYS).
+permissions: read-all
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
