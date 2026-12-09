@@ -4342,6 +4342,45 @@ jobs:
       - name: Prove evaluation runs and the engine-evidence view against real Postgres
         run: uv run python3 tests/integration/test_ftf_r004_p5_evaluation_runs.py
 
+  evaluation-runaway-bounds-integration:
+    # FTF-0615 S5: the runaway bounds through the real worker entry into PostgreSQL -- every run
+    # goes through `python -m workers.evaluation run-development-suite` with the real store and
+    # the real artifact writer (PostgreSQL 16 as the app role, the SeaweedFS S3 API booted by the
+    # test; no recording sink, no fake object store), and each case's stored row is read back
+    # through the engine-evidence view: a tool loop and an assistant loop -> loop_detected /
+    # model_fail; reads and polls around writes -> pass; failing retries up to the step limit;
+    # the model-turn bound; a case that overruns its deadline -> timeout; a provider or
+    # object-store failure mid-run -> blocked, nothing recorded --
+    # tests/integration/test_ftf_0615_s5_runaway_bounds.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' evaluation-runaway-bounds-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0615s5
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0615s5"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0615s5
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (all workspace members, incl. the pinned inspect_ai)
+        run: uv sync --all-packages
+      - name: Prove the runaway bounds through the real worker entry against PostgreSQL 16 and SeaweedFS
+        run: uv run python3 tests/integration/test_ftf_0615_s5_runaway_bounds.py
+
   evaluation-suite-integration:
     # FTF-0601: real Postgres EvaluationSuite evidence (Section 23-30/69/
     # 45/65-67/77/81) -- two real organizations (org1 with two real
@@ -6794,6 +6833,7 @@ jobs:
       - database-api-trace-source-integration
       - evaluation-case-artifact-integration
       - evaluation-run-integration
+      - evaluation-runaway-bounds-integration
       - evaluation-suite-integration
       - organization-gateway-policy-integration
       - external-provider-denial-integration
