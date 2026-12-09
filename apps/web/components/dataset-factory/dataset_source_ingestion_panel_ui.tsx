@@ -135,13 +135,24 @@ async function refusalText(response: Response, locale: Locale): Promise<string> 
   return phrase("requestFailedRetryable", locale);
 }
 
-function isView(body: unknown): body is IngestionView {
-  const v = body as IngestionView | null;
+// FTF-H012-P6-F1: the statuses the API (its status CHECK) can answer; any other is not an import.
+const STATUSES = new Set(["capturing", "blocked", "completed", "failed", "cancelled"]);
+
+/** An import as the API describes it -- the fields this panel reads. A 200 that is not one (a
+ * start, a step, a re-read, a cancel or a list item) is said, never taken as success (Law 17). */
+export function isView(body: unknown): body is IngestionView {
+  if (typeof body !== "object" || body === null) return false;
+  const v = body as Record<string, unknown>;
   return (
-    !!v &&
     typeof v.id === "string" &&
+    v.id !== "" &&
     typeof v.status === "string" &&
-    typeof v.parts_stored === "number"
+    STATUSES.has(v.status) &&
+    typeof v.dataset_name === "string" &&
+    typeof v.parts_stored === "number" &&
+    typeof v.extract_bytes_written === "number" &&
+    typeof v.cancel_requested === "boolean" &&
+    typeof v.created_at === "string"
   );
 }
 

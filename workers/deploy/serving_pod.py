@@ -41,6 +41,7 @@ from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     ENGINE_PYTHON,
     VLLM_SERVING_ERROR_CODES,
+    ApprovedAdapterRef,
     CompiledServingInputs,
     ServingDeclaration,
     VerifiedArtifactRef,
@@ -98,10 +99,29 @@ class PodPlan:
     front_port: int
     engine_port: int
     deployment_id: str
+    # FTF-1004-P3: the approved adapters, each under the weights mount (empty: base only)
+    adapters: tuple[ApprovedAdapterRef, ...] = ()
 
     def to_json(self) -> str:
         return json.dumps(
             {
+                # a base-only plan carries no `adapters` key (its text is what it always was)
+                **(
+                    {
+                        "adapters": [
+                            {
+                                "name": ref.name,
+                                "model_version_id": ref.model_version_id,
+                                "source_uri": ref.source_uri,
+                                "weights_digest": ref.registry_weights_digest,
+                                "base_weights_digest": ref.base_weights_digest,
+                            }
+                            for ref in self.adapters
+                        ]
+                    }
+                    if self.adapters
+                    else {}
+                ),
                 "request": dict(self.request),
                 "organization_id": self.artifact.organization_id,
                 "project_id": self.artifact.project_id,
@@ -120,6 +140,9 @@ class PodPlan:
         )
 
 
+_ADAPTER_KEYS: Final = frozenset(
+    {"name", "model_version_id", "source_uri", "weights_digest", "base_weights_digest"}
+)
 PLAN_PART_CHARS: Final = 1000  # FTF-0804 bounds each Job command argument at 1024 characters
 
 
@@ -133,7 +156,7 @@ def plan_arguments(plan: PodPlan) -> list[str]:
 def parse_plan(text: str) -> PodPlan:
     """The plan from its JSON, strictly: a closed key set and a shape for every value."""
     document = json.loads(text)
-    if type(document) is not dict or set(document) != _PLAN_KEYS:
+    if type(document) is not dict or set(document) - {"adapters"} != _PLAN_KEYS:
         raise ValueError("the pod plan has missing or unknown keys")
     request = document["request"]
     if type(request) is not dict:
@@ -154,6 +177,29 @@ def parse_plan(text: str) -> PodPlan:
     mount = Path(document["weights_mount"])
     if not mount.is_absolute():
         raise ValueError("the weights mount must be absolute")
+    listed = document.get("adapters", None)
+    if "adapters" in document and (type(listed) is not list or not listed):
+        raise ValueError("the pod plan's adapters must be a non-empty list when present")
+    adapters = []
+    for entry in listed or []:
+        if type(entry) is not dict or set(entry) != _ADAPTER_KEYS:
+            raise ValueError("a pod plan adapter has missing or unknown keys")
+        if not all(type(value) is str and value for value in entry.values()):
+            raise ValueError("a pod plan adapter value is missing")
+        if not _UUID.fullmatch(entry["model_version_id"]):
+            raise ValueError("a pod plan adapter identity is not a canonical UUID")
+        adapters.append(
+            ApprovedAdapterRef(
+                name=entry["name"],
+                organization_id=document["organization_id"],
+                project_id=document["project_id"],
+                model_version_id=entry["model_version_id"],
+                approved_root=mount,
+                source_uri=entry["source_uri"],
+                registry_weights_digest=entry["weights_digest"],
+                base_weights_digest=entry["base_weights_digest"],
+            )
+        )
     return PodPlan(
         request=request,
         artifact=VerifiedArtifactRef(
@@ -169,6 +215,7 @@ def parse_plan(text: str) -> PodPlan:
         front_port=document["front_port"],
         engine_port=document["engine_port"],
         deployment_id=document["deployment_id"],
+        adapters=tuple(adapters),
     )
 
 
@@ -190,6 +237,11 @@ TERMINATION_MESSAGE_MAX_BYTES: Final = 4096
 # Every code a serving pod can end with -- the closed set the controller accepts from a pod.
 POD_OUTCOME_CODES: Final = frozenset(VLLM_SERVING_ERROR_CODES) | frozenset(
     {
+        # FTF-1004-P3: what the pod's own adapter verification can refuse with
+        "adapter_config_invalid",
+        "adapter_rank_mismatch",
+        "adapter_template_mismatch",
+        "adapter_tokenizer_additions_refused",
         "authentication_required",
         "serving_config_mismatch",
         "engine_launch_failed",
@@ -262,6 +314,7 @@ def run_pod(
     startup_timeout_s: float = 900.0,
     stop_grace_s: float = 30.0,
     final: Callable[[Mapping[str, object]], None],
+    adapter_probe: Callable[[str, Sequence[str]], EngineProbe] | None = None,
 ) -> int:
     def log(level: str, code: str) -> None:
         events(
@@ -282,10 +335,31 @@ def run_pod(
 
     if not api_key:
         return end("REFUSED", "authentication_required", EXIT_REFUSED)
-    try:
-        compiled = compile_serving_inputs(
-            dict(plan.request), declaration=plan.declaration, artifact=plan.artifact
+    # imported here: lora_loading imports the controller module this one also imports
+    from workers.deploy.adapters.vllm_adapter.lora_loading import (
+        LoraEngineProbe,
+        LoraLoadingPlan,
+        verify_lora_loading,
+    )
+
+    def verified() -> CompiledServingInputs:
+        """The base and every planned adapter, hashed and read from the mount as they are now."""
+        if plan.adapters:
+            verify_lora_loading(
+                dict(plan.request),
+                artifact=plan.artifact,
+                adapters=plan.adapters,
+                declaration=plan.declaration,
+            )
+        return compile_serving_inputs(
+            dict(plan.request),
+            declaration=plan.declaration,
+            artifact=plan.artifact,
+            adapters=plan.adapters,
         )
+
+    try:
+        compiled = verified()
     except VllmServingConfigError as exc:
         return end("REFUSED", exc.code, EXIT_REFUSED)
     if not hmac.compare_digest(compiled.serving_config_sha256, plan.serving_config_sha256):
@@ -314,6 +388,20 @@ def run_pod(
         # (`readiness_window_s`: the interval plus the probe's own bound).
         return (200 if ok else 503), json.dumps({"status": "ok" if ok else "unavailable"}).encode()
 
+    names = tuple(compiled.adapter_digests)
+    if names:
+        # adapters: re-hashed before anything is bound or launched (the mount is read-only
+        # to this pod; a claim changed from outside meanwhile is refused here), and readiness
+        # needs every adapter route listed under the base and answering as itself
+        try:
+            verified()
+        except VllmServingConfigError as exc:
+            return end("REFUSED", exc.code, EXIT_REFUSED)
+        probe = (
+            adapter_probe(served, names)
+            if adapter_probe is not None
+            else LoraEngineProbe(LoraLoadingPlan(served, names))
+        )
     limits = compiled.front_limits
     front = ServingFront(
         bind_host="0.0.0.0",  # noqa: S104 -- the pod IP; ClusterIP + NetworkPolicy bound who calls
