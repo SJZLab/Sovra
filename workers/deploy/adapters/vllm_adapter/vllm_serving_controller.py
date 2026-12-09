@@ -171,6 +171,19 @@ class ApprovedVersion:
 
 
 @dataclass(frozen=True)
+class ApprovedAdapter:
+    """An approved adapter version (FTF-1004) and the recorded digest of the base it was imported
+    against."""
+
+    organization_id: str
+    project_id: str
+    model_version_id: str
+    weights_digest: str
+    source_uri: str
+    base_weights_digest: str
+
+
+@dataclass(frozen=True)
 class DeploymentRow:
     id: str
     project_id: str
@@ -189,6 +202,10 @@ class DeploymentRow:
 
 class ServingStore(Protocol):
     def approve(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> ApprovedVersion: ...
+
+    def approve_adapter(
+        self, project_id: uuid.UUID, adapter_version_id: uuid.UUID
+    ) -> ApprovedAdapter: ...
 
     def create(self, **fields: object) -> DeploymentRow: ...
 
