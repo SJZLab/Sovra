@@ -3852,7 +3852,9 @@ jobs:
     # TLS with a per-run CA the proof trusts through SSL_CERT_FILE
     # (tests/integration/litellm_proxy_harness.py). Keys of a proxy_admin, an internal_user and a
     # proxy_admin_viewer user, the master key, a deleted key and a stopped proxy each give their
-    # typed capability state -- tests/integration/test_ftf_1201_f1_real_litellm.py.
+    # typed capability state -- tests/integration/test_ftf_1201_f1_real_litellm.py -- and the
+    # certified FTF-1201 route (real uvicorn, real Postgres through the app role) is re-run against
+    # the same proxy: each state, 401 unauthenticated, 404 another organization, 409 revoked.
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' litellm-real-proxy-integration ')
     runs-on: ubuntu-24.04

@@ -22,11 +22,20 @@ from PyPI elsewhere), over TLS with a per-run CA trusted through `SSL_CERT_FILE`
 - a revoked key                     -> FORBIDDEN;
 - the proxy stopped                 -> UNAVAILABLE.
 
+The certified FTF-1201 route proof is then re-run against the same real proxy: the live
+`GET .../registration-capability` route (`build_litellm_connection_router`, real Postgres read
+through the restricted app role, a real uvicorn server, two organizations) reports each of those
+states for a connection holding that key, refuses an unauthenticated call (401), denies another
+organization's connection identically to a missing one (404) and refuses a revoked connection
+(409). The route proof's own helpers are reused (tests/integration/
+test_ftf_1201_registration_capability.py); only the gateway is now the real one.
+
 The secret backend is an OpenBao-shaped stand-in in this process (the keys are resolved through
 the real `resolve_secret_ref`); the gateway is the real one.
 
-Needs SOVRA_DATABASE_URL (a role that may create a database: the proxy keeps its models in its
-own database on the same server) and SOVRA_LITELLM_PROXY_IMAGE or SOVRA_LITELLM_PROXY_BIN.
+Needs SOVRA_DATABASE_URL (the migration owner, a role that may also create a database: the proxy
+keeps its models in its own database on the same server), SOVRA_APP_DB_PASSWORD, and
+SOVRA_LITELLM_PROXY_IMAGE or SOVRA_LITELLM_PROXY_BIN.
 Run as CI does:
   uv run --no-sync python3 tests/integration/test_ftf_1201_f1_real_litellm.py
 """
@@ -34,6 +43,7 @@ Run as CI does:
 from __future__ import annotations
 
 import atexit
+import contextlib
 import ipaddress
 import json
 import os
@@ -87,10 +97,108 @@ class _SecretBackend(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
+class _Route:
+    """The certified FTF-1201 route, served for real, its gateway policy pointed at the proxy."""
+
+    def __init__(self, admin_dsn: str, app_password: str, secrets_config: OpenBaoConfig) -> None:
+        import test_ftf_1201_registration_capability as route_proof
+        from fastapi import FastAPI
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session, sessionmaker
+
+        from app.auth.organization_workspace_schema import Organization
+        from app.auth.rbac_middleware import Role
+        from app.litellm.connection_routes import build_litellm_connection_router
+
+        migrated = route_proof._run_migration(admin_dsn)
+        if migrated.returncode != 0:
+            raise RuntimeError(f"alembic upgrade head failed: {migrated.stderr[-400:]}")
+        with Session(create_engine(admin_dsn)) as session:
+            tag = os.urandom(4).hex()
+            org1 = Organization(name="Acme 1201-F1", slug=f"acme-1201f1-{tag}")
+            org2 = Organization(name="Globex 1201-F1", slug=f"globex-1201f1-{tag}")
+            session.add_all([org1, org2])
+            session.commit()
+            self.org1, self.org2 = org1.id, org2.id
+        fixture = route_proof._Fixture({"org1": self.org1, "org2": self.org2})
+        self.admin1 = fixture.header_for("org1", Role.ORGANIZATION_ADMIN)
+        self.admin2 = fixture.header_for("org2", Role.ORGANIZATION_ADMIN)
+        self.port = [0]
+        app = FastAPI()
+        app.include_router(
+            build_litellm_connection_router(
+                sessionmaker(
+                    bind=create_engine(route_proof._app_role_url(admin_dsn, app_password))
+                ),
+                principal_resolver=fixture.principal_resolver,
+                role_lookup=fixture.role_lookup,
+                secret_manager_config_factory=lambda: secrets_config,
+                capability_policy_factory=lambda: ConnectionPolicy(
+                    name="ftf1201f1-real-litellm",
+                    allowed_schemes=frozenset({"https"}),
+                    allowed_ports=frozenset({self.port[0]}),
+                    explicit_private_allowlist=(ipaddress.ip_network("127.0.0.0/8"),),
+                ),
+            )
+        )
+        self.app, self.proof = app, route_proof
+        self.base = ""
+
+    def path(self, org: object, connection: object = None, capability: bool = False) -> str:
+        path = f"/api/v1/organizations/{org}/connections/litellm"
+        if connection is not None:
+            path += f"/{connection}"
+        return path + ("/registration-capability" if capability else "")
+
+    def connect(self, gateway: str, name: str, key: str) -> object:
+        KEYS[f"litellm/{name}"] = key
+        r = self.proof._request(
+            self.base,
+            "POST",
+            self.path(self.org1),
+            principal=self.admin1,
+            payload={
+                "name": f"real-{name}",
+                "base_url": gateway,
+                "secret_ref": f"openbao://kv/litellm/{name}/key",
+            },
+        )
+        check(
+            f"route: the connection for the {name} key is created (201, got {r.status})",
+            r.status == 201,
+        )
+        return r.json().get("id") if r.status == 201 else None
+
+    def capability(
+        self, connection: object, org: object = None, principal: object = ""
+    ) -> tuple[int, dict]:
+        r = self.proof._request(
+            self.base,
+            "GET",
+            self.path(org or self.org1, connection, capability=True),
+            principal=self.admin1 if principal == "" else principal,
+        )
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        return r.status, body if isinstance(body, dict) else {}
+
+    def expect(self, label: str, connection: object, state: str, role: object = "any") -> None:
+        status, body = self.capability(connection)
+        check(
+            f"route: {label} -> 200 {state} (got {status} {body.get('state')}, {body.get('observed_role')})",
+            status == 200
+            and body.get("state") == state
+            and (role == "any" or body.get("observed_role") == role),
+        )
+
+
 def main() -> None:
     admin_dsn = os.environ.get("SOVRA_DATABASE_URL", "")
-    if not admin_dsn:
-        print("SOVRA_DATABASE_URL is not set")
+    app_password = os.environ.get("SOVRA_APP_DB_PASSWORD", "")
+    if not admin_dsn or not app_password:
+        print("SOVRA_DATABASE_URL and SOVRA_APP_DB_PASSWORD must be set")
         sys.exit(2)
     backend = ThreadingHTTPServer(("127.0.0.1", 0), _SecretBackend)
     threading.Thread(target=backend.serve_forever, daemon=True).start()
@@ -99,8 +207,13 @@ def main() -> None:
         address=f"http://127.0.0.1:{backend.server_address[1]}", token=TOKEN
     )
     work = Path(tempfile.mkdtemp(prefix="ftf1201f1-"))
+    served = contextlib.ExitStack()
     try:
+        route = _Route(admin_dsn, app_password, secrets_config)
+        # the route is served for the whole proof, so it also sees the stopped proxy
+        route.base = served.enter_context(route.proof._running_app(route.app))
         with harness.running_proxy(work, admin_dsn) as proxy:
+            route.port[0] = proxy.port
             # the product trusts this run's CA the normal way
             os.environ["SSL_CERT_FILE"] = str(proxy.ca_bundle)
             policy = ConnectionPolicy(
@@ -168,7 +281,56 @@ def main() -> None:
                 f"the master key -> malformed_response: it has no user, so it is never the management binding ({getattr(result, 'state', None)})",
                 getattr(result, "state", None) == RegistrationCapabilityState.MALFORMED_RESPONSE,
             )
+
+            # -- the certified FTF-1201 route, re-run against the real proxy --
+            gateway = proxy.base_url
+            ids = {
+                name: route.connect(gateway, name, key)
+                for name, key in (
+                    ("route-admin", admin),
+                    ("route-internal", internal),
+                    ("route-viewer", viewer),
+                    ("route-master", proxy.master_key),
+                    ("route-revoked", internal),
+                    ("route-down", admin),
+                )
+            }
+            status, _ = route.capability(ids["route-admin"], principal=None)
+            check(f"route: an unauthenticated call is denied (401, got {status})", status == 401)
+            route.expect(
+                "a proxy_admin user's key", ids["route-admin"], "management_capable", "proxy_admin"
+            )
+            route.expect(
+                "an internal_user user's key",
+                ids["route-internal"],
+                "inference_only",
+                "internal_user",
+            )
+            route.expect(
+                "a proxy_admin_viewer user's key",
+                ids["route-viewer"],
+                "inference_only",
+                "proxy_admin_viewer",
+            )
+            route.expect("the master key", ids["route-master"], "malformed_response")
+            status, _ = route.capability(ids["route-admin"], org=route.org2, principal=route.admin2)
+            check(
+                f"route: another organization's connection is denied like a missing one (404, got {status})",
+                status == 404,
+            )
+            revoked = route.proof._request(
+                route.base,
+                "DELETE",
+                route.path(route.org1, ids["route-viewer"]),
+                principal=route.admin1,
+            )
+            status, _ = route.capability(ids["route-viewer"])
+            check(
+                f"route: a revoked connection is refused, never dialed (revoke {revoked.status}, then 409, got {status})",
+                revoked.status == 200 and status == 409,
+            )
             harness.call(proxy, "POST", "/key/delete", proxy.master_key, {"keys": [internal]})
+            route.expect("a deleted key", ids["route-revoked"], "forbidden")
             result = detect("revoked", internal)
             check(
                 f"a deleted key -> forbidden ({getattr(result, 'state', None)})",
@@ -186,9 +348,12 @@ def main() -> None:
             f"the proxy stopped -> unavailable, never capable ({getattr(result, 'state', None)})",
             getattr(result, "state", None) == RegistrationCapabilityState.UNAVAILABLE,
         )
+        route.expect("the proxy stopped", ids["route-down"], "unavailable")
     except Exception as exc:  # noqa: BLE001 -- the proof reports, with the proxy's log
         check(f"the proof ran to the end ({type(exc).__name__}: {exc})", False)
         print(harness.log_tail(work))
+    finally:
+        served.close()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} {CID} check(s) failed")
