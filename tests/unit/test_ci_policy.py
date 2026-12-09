@@ -668,6 +668,25 @@ def test_reference_code_is_under_the_mutation_and_product_truth_gates():
     assert mg.is_test_path("tests/reference/test_ftf_1706.py")
 
 
+def test_mutation_gate_runs_on_every_pull_request_not_by_title():
+    """2026-12-09: the job was keyed on the `[relay]` title, so a pull request that changed
+    production code under another title got no mutation run. Its condition is the event alone;
+    only the allowlist guard (a relay rule) may read the title."""
+    block = _jobs_block(CI.read_text(), "mutation-gate")
+    job_ifs = [ln.strip() for ln in block.splitlines() if ln.startswith("    if:")]
+    assert job_ifs == ["if: github.event_name == 'pull_request'"], job_ifs
+    lines = block.splitlines()
+    titled = [
+        i
+        for i, ln in enumerate(lines)
+        if "pull_request.title" in ln and ln.lstrip().startswith("if:")
+    ]
+    assert len(titled) == 1, titled
+    assert "may not edit the mutation allowlist" in lines[titled[0] - 1]
+    # the job still decides by the diff: nothing to mutate is said, an unjudged change fails
+    assert "nothing to mutate" in block and "production Python changed but this PR has no" in block
+
+
 def test_mutation_gate_selects_reference_tests():
     block = _jobs_block(CI.read_text(), "mutation-gate")
     assert '"tests/tasks/", "tests/reference/"' in block

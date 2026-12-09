@@ -897,7 +897,12 @@ jobs:
     # instead of one returned round at a time. Unit tests only for now: no
     # services, so only tests/tasks/test_*.py (all no-DB by convention) are used.
     # Reviewed equivalent mutants: docs/certifications/mutation-allowlist.yaml.
-    if: github.event_name == 'pull_request' && startsWith(github.event.pull_request.title, '[relay]')
+    # Runs on EVERY pull request since 2026-12-09, whatever its title: until then the job was
+    # keyed on the `[relay]` title, so a pull request that changed production code under another
+    # title merged with no mutation run (found on PR #1355 before it merged). The job decides by
+    # the diff: with no production Python changed it has nothing to mutate and says so; with
+    # production Python changed and no task test to judge it, it fails.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     continue-on-error: false
     # 120 since 2026-12-09 (was 90): a run of the full 200-mutant selection with 198 killed and none
@@ -919,6 +924,7 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --all-packages
       - name: Relay PRs may not edit the mutation allowlist (Control-plane file)
+        if: startsWith(github.event.pull_request.title, '[relay]')
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: |
@@ -6622,7 +6628,8 @@ jobs:
     # THE result to read for "CI is green" (merge-on-green, certification, Control plane).
     # Fails on any failed or cancelled job, on any skipped job without a documented exemption
     # (scripts/ci_policy.py skip_exemption: *-integration on a tracker-only change set;
-    # mutation-gate/relay-policy on non-[relay] PRs), and on any job missing from `needs`
+    # relay-policy on non-[relay] PRs; mutation-gate only outside pull requests, where its own
+    # `if` skips it: on a pull request it always runs), and on any job missing from `needs`
     # below (tests/unit/test_ci_policy.py also fails the gate if a job is left out). Writes an
     # evidence record bound to merge candidate, head, base, workflow hash, change-set hash,
     # runner image and every job result. Base-branch copy of the policy script.
