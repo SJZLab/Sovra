@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-# mypy: disable-error-code="misc,attr-defined,arg-type,union-attr,index"
+# mypy: disable-error-code="misc,attr-defined,arg-type,union-attr,index,method-assign"
 """FTF-R003-P5b -- `training-job prepare` then `training-job run` on real PostgreSQL 16, as the
 restricted `sovra_app` role, with the real pinned Axolotl on CPU.
 
