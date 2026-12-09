@@ -943,6 +943,13 @@ def config_decoder_suite() -> None:
         t for t in sorted(base["model"]["vocab"]) if t.isascii() and t.isalpha() and t.islower()
     )
     folded = f" {lower_token.upper()} "
+    # Two vocabulary texts equal once case-folded, the folded one first: both are distinct base
+    # tokens, so declaring both at their base ids is no duplicate.
+    case_pair = next(
+        (t.lower(), t)
+        for t in sorted(base["model"]["vocab"])
+        if t != t.lower() and t.lower() in base["model"]["vocab"]
+    )
     check(
         "V4 fixture: the case-folded text is not a base token",
         folded not in base["model"]["vocab"] and folded not in {a["content"] for a in added},
@@ -1049,19 +1056,33 @@ def config_decoder_suite() -> None:
             "declares a vocabulary token at its base id",
             _decoder(probe, **{str(vocabulary_id): entry(vocabulary_token)}),
         ),
+        (
+            "declares two base tokens whose texts differ only in case",
+            json.dumps(
+                {
+                    "added_tokens_decoder": {
+                        str(base["model"]["vocab"][text]): entry(text) for text in case_pair
+                    }
+                }
+            ).encode(),
+        ),
         ("has a null decoder", b'{"added_tokens_decoder": null}'),
         ("has an empty decoder", b'{"added_tokens_decoder": {}}'),
     ):
         compiled, job = published_job(config=body)
-        package = fp.build_adapter_package(
-            job,
-            job / "output",
-            base_refs(job),
-            training_config_sha256=compiled.training_config_sha256,
-        )
+        try:
+            package = fp.build_adapter_package(
+                job,
+                job / "output",
+                base_refs(job),
+                training_config_sha256=compiled.training_config_sha256,
+            )
+            accepted = package.document["trainer_saved_tokenizer"]["token_ids_identical_to_base"]
+        except fp.PackagingError as exc:
+            accepted = f"refused {exc.code}/{exc.reason}"
         check(
-            f"V5 a trainer tokenizer_config.json that {label} is accepted",
-            package.document["trainer_saved_tokenizer"]["token_ids_identical_to_base"] is True,
+            f"V5 a trainer tokenizer_config.json that {label} is accepted (got {accepted})",
+            accepted is True,
         )
     compiled, job = published_job()
     (job / "output" / "tokenizer.json").write_bytes(b"[" * 200_000 + b"]" * 200_000)
