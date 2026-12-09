@@ -900,7 +900,10 @@ def adapter_base_suite() -> None:
         tes_any: Any = tes
         tes_any.get_artifact = lambda _s, _c, _i, a=artifact: a
         try:
-            facts = tes._artifact_facts(None, tes.TenantContext(organization_id=ORG), artifact.id)
+            no_session: Any = None  # the stubbed get_artifact reads nothing
+            facts = tes._artifact_facts(
+                no_session, tes.TenantContext(organization_id=ORG), artifact.id
+            )
         finally:
             tes_any.get_artifact = saved
         check(
