@@ -19,6 +19,12 @@ R  429: the wait is on the step clock, after the stream is closed, at most `MAX_
    longer Retry-After ends the step blocked with `not_before` (no step calls the source before
    it); a hostile Retry-After is a typed failure, never a long block.
 
+F  FTF-H012-P4-F1: the ingestion handlers run off the event loop (a `/run` or a create in flight
+   never stops another request, on a real uvicorn loop); tests/security/async_handler_check.py
+   finds no unexcepted await-less `async def` handler in the real app; a CHECK or trigger
+   refusal on a cancel's write is the typed `ingestion_not_cancellable`; the three default-budget
+   callers' deadline and body budget are pinned (the row-lock race runs on PostgreSQL, L9).
+
 Every behaviour is checked here by assertion (fast, so a mutant fails in seconds); the live
 proofs are in tests/integration/test_ftf_h012_p4_rest_controls.py.
 """
@@ -1638,8 +1644,371 @@ def part_g() -> None:
         )
 
 
+# -- F: FTF-H012-P4-F1 -- the handlers off the event loop, the typed race, the caller budgets ------
+
+IN_FLIGHT_S = 3.0
+
+
+def _serve(app: Any) -> Any:
+    """A real uvicorn server (one event loop, as in production) on a free port."""
+    import threading
+    import time
+
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.02)
+    port = server.servers[0].sockets[0].getsockname()[1]
+
+    def request(
+        method: str,
+        path: str,
+        *,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = IN_FLIGHT_S,
+    ) -> tuple[Any, Any, float]:
+        import http.client
+
+        began = time.monotonic()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            data = None if body is None else json.dumps(body).encode()
+            conn.request(method, path, body=data, headers=headers or {})
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, json.loads(raw or b"null"), time.monotonic() - began
+        except TimeoutError:
+            return "timeout", None, time.monotonic() - began
+        finally:
+            conn.close()
+
+    return server, thread, request
+
+
+def part_f() -> None:
+    import asyncio
+    import threading
+
+    from fastapi import APIRouter, FastAPI, Request
+    from sqlalchemy.exc import IntegrityError
+
+    # F1: the security-suite check, on the real app and on a demo app.
+    sys.path.insert(0, str(ROOT / "tests" / "security"))
+    import async_handler_check as ahc
+
+    inspected, problems = ahc.violations(ahc._real_app())
+    check(
+        "F",
+        f"the real app: {inspected} routes, no unexcepted await-less async handler {problems[:3]}",
+        inspected >= 100 and problems == [],
+    )
+    check(
+        "F",
+        "no ingestion handler is excepted, and every excepted handler names its reason",
+        not [m for m, _ in ahc.EXCEPTIONS if m in ahc.NEVER_EXCEPTED]
+        and all(reason.strip() for reason in ahc.EXCEPTIONS.values()),
+    )
+    ingestion = [
+        r.endpoint
+        for r in ahc.routes_of(ahc._real_app())
+        if ahc._module_of(r.endpoint) == "app/datasets/dataset_source_ingestion_routes.py"
+    ]
+    check(
+        "F",
+        f"the five ingestion handlers: only `create` is async, and it awaits "
+        f"({sorted((f.__name__, asyncio.iscoroutinefunction(f)) for f in ingestion)})",
+        sorted((f.__name__, asyncio.iscoroutinefunction(f)) for f in ingestion)
+        == [
+            ("cancel", False),
+            ("create", True),
+            ("list_all", False),
+            ("read_one", False),
+            ("run", False),
+        ]
+        and not any(ahc.awaits_nothing(f) for f in ingestion),
+    )
+
+    demo = FastAPI()
+
+    @demo.get("/a")
+    async def awaitless() -> dict[str, Any]:
+        return {}
+
+    @demo.get("/b")
+    def plain() -> dict[str, Any]:
+        return {}
+
+    @demo.get("/c")
+    async def awaiting(request: Request) -> dict[str, Any]:
+        await request.body()
+        return {}
+
+    @demo.get("/d")
+    async def nested() -> dict[str, Any]:
+        async def inner() -> None:
+            await asyncio.sleep(0)
+
+        del inner
+        return {}
+
+    @demo.get("/e")
+    async def iterating(request: Request) -> dict[str, Any]:
+        async for _ in request.stream():
+            break
+        return {}
+
+    sub = APIRouter()
+
+    @sub.get("/f")
+    async def included() -> dict[str, Any]:
+        return {}
+
+    demo.include_router(sub, prefix="/x")
+    here = ahc._module_of(awaitless)
+    found = ahc.blocking_handlers(demo)
+    check(
+        "F",
+        f"the check flags an await-less async handler, one whose only await is in a nested "
+        f"function, and one in an included router; never a def or one that awaits "
+        f"({sorted(found)})",
+        found == {(here, "awaitless"), (here, "nested"), (here, "included")},
+    )
+    _, unexcepted = ahc.violations(demo, {})
+    reasoned = {(here, n): "why" for n in ("awaitless", "nested", "included")}
+    _, clean = ahc.violations(demo, reasoned)
+    _, stale = ahc.violations(demo, {**reasoned, (here, "gone"): "why"})
+    _, unreasoned = ahc.violations(demo, {**reasoned, (here, "nested"): " "})
+    _, forbidden = ahc.violations(
+        demo, {**reasoned, ("app/datasets/dataset_source_ingestion_routes.py", "run"): "why"}
+    )
+    check(
+        "F",
+        f"each unexcepted one fails; a reasoned exception clears it; a stale, unreasoned or "
+        f"ingestion exception fails ({len(unexcepted)}, {clean}, {len(stale)}, "
+        f"{len(unreasoned)}, {len(forbidden)})",
+        len(unexcepted) == 3
+        and all("awaits nothing" in p for p in unexcepted)
+        and clean == []
+        and len(stale) == 1
+        and "gone" in stale[0]
+        and "matches no" in stale[0]
+        and unreasoned == [f"{here}: exception for `nested` gives no reason"]
+        and any("may never be excepted" in p for p in forbidden),
+    )
+
+    # F2: on one event loop, a /run (and a create) in flight never stops another request.
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+
+    def resolver(request: Any) -> Any:
+        return AuthenticatedPrincipal(
+            issuer="https://issuer.example", subject=request.headers.get("x-test-principal")
+        )
+
+    def lookup(issuer: str, subject: str, organization_id: uuid.UUID) -> Any:
+        return Role.WORKSPACE_ADMIN if organization_id == h1.ORG else None
+
+    app = FastAPI()
+    app.include_router(
+        routes.build_dataset_source_ingestion_router(
+            cast(Any, None),
+            principal_resolver=resolver,
+            role_lookup=lookup,
+            runtime_factory=lambda: cast(Any, "runtime"),
+        )
+    )
+
+    @app.get("/health")
+    async def health() -> dict[str, bool]:
+        return {"ok": True}
+
+    base = (
+        f"/api/v1/organizations/{h1.ORG}/projects/{h1.PROJECT}/dataset-sources/"
+        f"{uuid.uuid4()}/ingestions"
+    )
+    ing = str(uuid.uuid4())
+    admin = {"x-test-principal": "user-admin"}
+    entered, released = threading.Event(), threading.Event()
+
+    def blocking_step(*a: Any, **k: Any) -> dict[str, Any]:
+        entered.set()
+        released.wait(10)
+        return {"status": "cancelled"}
+
+    def cancel_arrives(*a: Any, **k: Any) -> dict[str, Any]:
+        released.set()
+        return {"status": "capturing", "cancel_requested": True}
+
+    saved = routes.run_ingestion_step, routes.cancel_ingestion, routes.start_ingestion
+    server, thread, request = _serve(app)
+    try:
+        routes.run_ingestion_step, routes.cancel_ingestion = blocking_step, cancel_arrives
+        ran: list[Any] = []
+        runner = threading.Thread(
+            target=lambda: ran.append(
+                request("POST", f"{base}/{ing}/run", headers=admin, timeout=30)
+            )
+        )
+        runner.start()
+        entered.wait(5)
+        other = request("GET", "/health", headers={"x-test-principal": "user-other"})
+        cancelled = request("POST", f"{base}/{ing}/cancel", headers=admin)
+        released.set()
+        runner.join(15)
+        check(
+            "F",
+            f"while /run is in flight, another principal's request is answered "
+            f"({other[0]}, {other[2]:.2f} s) and the cancel over HTTP too ({cancelled[0]}, "
+            f"{cancelled[2]:.2f} s); the step then ends ({ran[0][:2] if ran else None})",
+            other[0] == 200
+            and other[2] < IN_FLIGHT_S
+            and cancelled[:2] == (200, {"status": "capturing", "cancel_requested": True})
+            and ran
+            and ran[0][:2] == (200, {"status": "cancelled"}),
+        )
+        entered.clear()
+        released.clear()
+
+        def blocking_start(*a: Any, **k: Any) -> tuple[dict[str, Any], bool]:
+            entered.set()
+            released.wait(10)
+            return {"status": "capturing"}, True
+
+        routes.start_ingestion = blocking_start
+        created: list[Any] = []
+        starter = threading.Thread(
+            target=lambda: created.append(
+                request(
+                    "POST",
+                    base,
+                    body={"purpose": "training", "dataset_name": "f2"},
+                    headers={
+                        **admin,
+                        "Idempotency-Key": "f2-key-0001",
+                        "Content-Type": "application/json",
+                    },
+                    timeout=30,
+                )
+            )
+        )
+        starter.start()
+        entered.wait(5)
+        during = request("GET", "/health")
+        released.set()
+        starter.join(15)
+        check(
+            "F",
+            f"while a create pins its snapshot, another request is answered ({during[0]}, "
+            f"{during[2]:.2f} s); the create then answers ({created[0][:2] if created else None})",
+            during[0] == 200
+            and during[2] < IN_FLIGHT_S
+            and created
+            and created[0][:2] == (201, {"status": "capturing"}),
+        )
+    finally:
+        released.set()
+        routes.run_ingestion_step, routes.cancel_ingestion, routes.start_ingestion = saved
+        server.should_exit = True
+        thread.join(10)
+
+    # F3: a CHECK or trigger refusal on the cancel's write is the typed refusal, never a 500.
+    class _PgError(Exception):
+        def __init__(self, sqlstate: str) -> None:
+            super().__init__(sqlstate)
+            self.sqlstate = sqlstate
+
+    with h1_world() as w:
+        w.source = Paged(n=10, page=5)
+        cid = rest_connect(w, {**p3.CONFIG, "fields": None})
+        view, _ = w.start(cid, "k-f3", runtime=w.runtime(private_networks=p3.NETS))
+        saved_request = store.request_cancel
+        got: dict[str, Any] = {}
+        try:
+            for state in ("23514", "23505"):
+
+                def refused(*a: Any, state: str = state, **k: Any) -> Any:
+                    raise IntegrityError("UPDATE", {}, _PgError(state))
+
+                store.request_cancel = refused
+                got[state] = cancel(w, cid, view["id"])
+        finally:
+            store.request_cancel = saved_request
+        check(
+            "F",
+            f"a check violation (CHECK or the final-state trigger, 23514) on the cancel's write "
+            f"is ingestion_not_cancellable; any other integrity error is not swallowed ({got})",
+            got["23514"] == "ingestion_not_cancellable"
+            and str(got["23505"]).startswith("IntegrityError: (")
+            and "23505" in str(got["23505"])
+            and service.CHECK_VIOLATION == "23514",
+        )
+
+    # F4: the deadline and body budget each default-budget caller reaches the transport with.
+    import inspect
+    import urllib.request
+
+    from packages.litellm_client import secret_manager_integration as secrets_mod
+    from packages.security import privacy_boundary as pb
+    from packages.security.outbound_guard import BodyBudget
+    from workers.training import object_store_probe
+
+    from app.auth import oidc_login
+
+    class _Stop(Exception):
+        pass
+
+    seen: dict[str, Any] = {}
+    real = pb.urlopen_in_boundary
+    signature = inspect.signature(real)
+
+    def recording(name: str) -> Any:
+        def wrapper(*a: Any, **k: Any) -> Any:
+            bound = signature.bind(*a, **k)
+            bound.apply_defaults()
+            seen[name] = (
+                bound.arguments["timeout"],
+                bound.arguments["deadline"],
+                bound.arguments["body_budget"],
+            )
+            raise _Stop
+
+        return wrapper
+
+    request_ = urllib.request.Request("https://budget.example/x")
+    saved_boundary = pb.runtime_private_boundary
+    pb.runtime_private_boundary = lambda: cast(Any, object())
+    try:
+        for name, call in (
+            ("oidc_login", lambda: oidc_login.identity_provider_opener(request_)),
+            ("secret_manager_integration", lambda: secrets_mod._open(request_, 7.0)),
+            ("object_store_probe", lambda: object_store_probe._open(request_, 7.0)),
+        ):
+            pb.urlopen_in_boundary = recording(name)
+            with contextlib.suppress(_Stop):
+                call()
+    finally:
+        pb.urlopen_in_boundary = real
+        pb.runtime_private_boundary = saved_boundary
+    stream = BodyBudget(total_s=300.0, min_rate_bps=None, window_s=20.0)
+    check(
+        "F",
+        f"the three default-budget callers reach the transport with a 60 s header deadline and "
+        f"the 300 s stream body budget, exactly ({seen})",
+        seen
+        == {
+            "oidc_login": (10.0, 60.0, stream),
+            "secret_manager_integration": (7.0, 60.0, stream),
+            "object_store_probe": (7.0, 60.0, stream),
+        },
+    )
+
+
 def main() -> int:
-    for part in (part_r, part_d, part_t, part_c, part_g):
+    for part in (part_r, part_d, part_t, part_c, part_g, part_f):
         part()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")

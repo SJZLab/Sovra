@@ -60,6 +60,7 @@ from packages.litellm_client.secret_manager_integration import (
     resolve_secret_ref,
 )
 from packages.security.privacy_boundary import PrivateBoundary, runtime_private_boundary
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.datasets import dataset_source_ingestion_store as store
@@ -923,6 +924,10 @@ def _end_cancelled(
         return ingestion_view(row)
 
 
+# SQLSTATE of a CHECK constraint, and of the ingestion guard trigger (migrations 0050, 0061).
+CHECK_VIOLATION = "23514"
+
+
 def cancel_ingestion(
     session_factory: SessionFactory,
     context: TenantContext,
@@ -936,22 +941,32 @@ def cancel_ingestion(
     now: datetime | None = None,
 ) -> dict[str, object]:
     """FTF-H012-P4: cancels an ingestion. Raises `store.IngestionStoreError`: `not_found` (no such
-    row for this caller) or `ingestion_not_cancellable` (final, or already cancelled)."""
-    with tenant_scoped_session_for(session_factory, context) as session:
-        row, ended = store.request_cancel(
-            session,
-            context,
-            project_id=project_id,
-            connection_id=connection_id,
-            ingestion_id=ingestion_id,
-            include_held_out=include_held_out,
-            now=now or datetime.now(UTC),
-            actor=actor,
-        )
-        view = ingestion_view(row)
-        key = store.extract_object_key(row)
-        expires_at = store._aware(row.expires_at)
-        content_type, encoding = row.extract_content_type, row.extract_encoding
+    row for this caller) or `ingestion_not_cancellable` (final, or already cancelled).
+
+    The row lock in `store.request_cancel` decides the race with a completing step. Should the
+    database still refuse the write -- `ck_dataset_source_ingestions_cancel` or the final-state
+    trigger, both SQLSTATE 23514 -- the row was already final: the same typed refusal, never an
+    untyped error (FTF-H012-P4-F1)."""
+    try:
+        with tenant_scoped_session_for(session_factory, context) as session:
+            row, ended = store.request_cancel(
+                session,
+                context,
+                project_id=project_id,
+                connection_id=connection_id,
+                ingestion_id=ingestion_id,
+                include_held_out=include_held_out,
+                now=now or datetime.now(UTC),
+                actor=actor,
+            )
+            view = ingestion_view(row)
+            key = store.extract_object_key(row)
+            expires_at = store._aware(row.expires_at)
+            content_type, encoding = row.extract_content_type, row.extract_encoding
+    except IntegrityError as exc:
+        if getattr(exc.orig, "sqlstate", None) != CHECK_VIOLATION:
+            raise
+        raise store.IngestionStoreError("ingestion_not_cancellable") from exc
     if ended and runtime is not None:
         try:
             abort_upload(

@@ -17,11 +17,19 @@ L1  cancel is an access-controlled write (Law 18): another organization and anot
     project cancels (200), a second cancel is 409 `ingestion_not_cancellable`
 L2  a cancel after a stored part: `cancelled`, no multipart upload and no object in SeaweedFS,
     no dataset
-L3  a cancel while a step runs (sent while the API serves a page): the step ends `cancelled` at
+L3  a cancel sent over HTTP while a `/run` is in flight (sent while the API serves a page) is
+    answered within IN_FLIGHT_S, and so is another organization's unrelated request: the
+    ingestion handlers run off the event loop (FTF-H012-P4-F1); the step ends `cancelled` at
     the next page boundary, nothing stored
 L4  the completion race on PostgreSQL row locks, both orders: cancel before the completing
     transaction -> `cancelled`, the finished object removed, no dataset; completion first ->
     `completed` with its dataset, the cancel 409
+L9  the same race as two live PostgreSQL transactions, one holding the row uncommitted while the
+    other acts (FTF-H012-P4-F1): completion holds / cancel arrives (the cancel waits, 409);
+    the same without the cancel's row lock (the CHECK fires; still the typed 409, no 500);
+    cancel holds / completion arrives (completion waits, ends cancelled, no dataset);
+    record_outcome holds / cancel arrives (blocked: the cancel waits, then ends it at once;
+    failed: 409); cancel holds / the step fails (record_outcome waits, ends cancelled)
 L5  de-duplication across 1-part steps on a declared record key: the Dataset is every distinct
     record once, in order (an independent rendering), `duplicates_dropped` exact; the same key
     with other content (in a later step) -> `failed` / `source_changed`, nothing stored
@@ -91,6 +99,8 @@ BAO_ADDRESS = "http://127.0.0.1:18515"
 BAO_TOKEN = f"sovra-h012p4-{uuid.uuid4().hex}"
 FIELDS = ["id", "messages", "label"]
 ANY = ["string", "integer", "number", "boolean", "object", "array", "null"]
+# A request sent while a /run is in flight must be answered within this (FTF-H012-P4-F1).
+IN_FLIGHT_S = 15.0
 RANGE = {"start": "2026-11-01T00:00:00Z", "end": "2026-12-01T00:00:00Z"}
 
 
@@ -416,7 +426,12 @@ def _run(migration_url: str, app_password: str) -> None:
         host, port = base.removeprefix("http://").split(":")
 
         def route(
-            method: str, path: str, body: Any, principal: str, key: str | None = None
+            method: str,
+            path: str,
+            body: Any,
+            principal: str,
+            key: str | None = None,
+            timeout: float = 300,
         ) -> tuple[int, Any]:
             headers = {"X-Test-Principal": principal}
             data = None
@@ -425,7 +440,7 @@ def _run(migration_url: str, app_password: str) -> None:
                 headers["Content-Type"] = "application/json"
             if key is not None:
                 headers["Idempotency-Key"] = key
-            conn = http.client.HTTPConnection(host, int(port), timeout=300)
+            conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
             try:
                 conn.request(method, path, body=data, headers=headers)
                 response = conn.getresponse()
@@ -505,22 +520,35 @@ def _run(migration_url: str, app_password: str) -> None:
         ) -> tuple[int, Any]:
             return route("POST", f"{item(connection, ingestion, **kw)}/cancel", None, principal)
 
-        def cancel_in_step(connection: str, ingestion: str) -> tuple[int, Any]:
-            """The service the cancel route calls, as sovra_app, from inside a running step (the
-            route itself is proven in L1; the one uvicorn loop is busy running the step)."""
-            view = service.cancel_ingestion(
-                factory,
-                TenantContext(organization_id=org_ids["org1"]),
-                project_id=p1_id,
-                connection_id=uuid.UUID(connection),
-                ingestion_id=uuid.UUID(ingestion),
-                include_held_out=True,
-                runtime=runtime_state["runtime"],
-                actor=UploadActor(
-                    actor_type="user", actor_id="user-org1-admin", request_id="in-step"
-                ),
+        def in_flight(request: Callable[[], tuple[int, Any]]) -> tuple[int | str, Any, float]:
+            """A request sent over HTTP while a `/run` holds the server: (status, body, seconds).
+            `timeout` when the server cannot answer within IN_FLIGHT_S -- the event loop is
+            blocked (FTF-H012-P4-F1: the ingestion handlers run off the loop)."""
+            began = time.monotonic()
+            try:
+                status, body = request()
+            except TimeoutError:
+                return "timeout", None, time.monotonic() - began
+            return status, body, time.monotonic() - began
+
+        def http_cancel(connection: str, ingestion: str) -> tuple[int | str, Any, float]:
+            return in_flight(
+                lambda: route(
+                    "POST",
+                    f"{item(connection, ingestion)}/cancel",
+                    None,
+                    admin,
+                    timeout=IN_FLIGHT_S,
+                )
             )
-            return 200, view
+
+        def other_principal() -> tuple[int | str, Any, float]:
+            """Another organization's admin listing its own sources: unrelated to the step."""
+            return in_flight(
+                lambda: route(
+                    "GET", sources("org2", p2_id), None, "user-org2-admin", timeout=IN_FLIGHT_S
+                )
+            )
 
         def run_to_end(connection: str, ingestion: str, limit: int = 30) -> list[Any]:
             views = []
@@ -717,10 +745,12 @@ def _run(migration_url: str, app_password: str) -> None:
         status, created = start(big3, "l3-key-0001")
         ing3 = created["id"]
         fired: list[Any] = []
+        unrelated: list[Any] = []
 
         def cancel_on_second_page(name: str, offset: int) -> None:
             if name == "big" and offset == 500 and not fired:
-                fired.append(cancel_in_step(big3, ing3))
+                unrelated.append(other_principal())
+                fired.append(http_cancel(big3, ing3))
 
         api.on_page = cancel_on_second_page
         try:
@@ -728,9 +758,18 @@ def _run(migration_url: str, app_password: str) -> None:
         finally:
             api.on_page = None
         check(
-            f"L3 a cancel sent while the step reads is recorded ({fired[0][1].get('status') if fired else None}) and the step ends it at the next page ({ran.get('status')})",
+            f"L3 while /run is in flight, another principal's request is answered within "
+            f"{IN_FLIGHT_S:.0f} s ({unrelated[0][:1] if unrelated else None}, "
+            f"{unrelated[0][2] if unrelated else 0:.2f} s)",
+            unrelated and unrelated[0][0] == 200 and unrelated[0][2] < IN_FLIGHT_S,
+        )
+        check(
+            f"L3 a cancel sent over HTTP while the step reads is answered "
+            f"({fired[0][0] if fired else None}, {fired[0][2] if fired else 0:.2f} s), recorded "
+            f"and the step ends it at the next page ({ran.get('status')})",
             fired
             and fired[0][0] == 200
+            and fired[0][2] < IN_FLIGHT_S
             and fired[0][1]["status"] == "capturing"
             and fired[0][1]["cancel_requested"] is True
             and ran.get("status") == "cancelled"
@@ -746,7 +785,7 @@ def _run(migration_url: str, app_password: str) -> None:
 
         def finalize_then_cancel(*a: Any, **k: Any) -> Any:
             result = saved(*a, **k)
-            fired.append(cancel_in_step(race, ing4))
+            fired.append(http_cancel(race, ing4))
             return result
 
         service._finalize = finalize_then_cancel
@@ -772,6 +811,277 @@ def _run(migration_url: str, app_password: str) -> None:
             and status == 409
             and row(created["id"])["cancel_requested_at"] is None
             and datasets() == count + 1,
+        )
+
+        # ---- L9: the race on real row locks, two live transactions (FTF-H012-P4-F1) ---------------
+        # One transaction holds the row (its write flushed, uncommitted) while the other acts over
+        # HTTP; HOLD_S later the holder commits. `waited` proves the second really waited on it.
+        HOLD_S = 1.5
+
+        def background(fn: Callable[[], Any]) -> tuple[threading.Thread, list[Any]]:
+            out: list[Any] = []
+
+            def body() -> None:
+                began = time.monotonic()
+                try:
+                    out.append((fn(), time.monotonic() - began))
+                except Exception as exc:  # noqa: BLE001 -- reported by the check below
+                    out.append((("raised", type(exc).__name__), time.monotonic() - began))
+
+            thread = threading.Thread(target=body, daemon=True)
+            thread.start()
+            return thread, out
+
+        def holding(name: str) -> tuple[threading.Event, threading.Event, Callable[[], None]]:
+            """Wraps `store.<name>`: after its write it signals `held` and keeps the transaction
+            open until `go` (at most IN_FLIGHT_S). Returns (held, go, restore)."""
+            saved_fn = getattr(store, name)
+            held, go = threading.Event(), threading.Event()
+
+            def wrapper(*a: Any, **k: Any) -> Any:
+                result = saved_fn(*a, **k)
+                held.set()
+                go.wait(IN_FLIGHT_S)
+                return result
+
+            setattr(store, name, wrapper)
+            return held, go, lambda: setattr(store, name, saved_fn)
+
+        def release_after(go: threading.Event, seconds: float = HOLD_S) -> None:
+            threading.Timer(seconds, go.set).start()
+
+        # (a) completion holds the row, the cancel arrives: the cancel waits, then 409.
+        ra = connect(grant("small"))
+        status, created = start(ra, "l9-key-0001")
+        ing_a = created["id"]
+        count = datasets()
+        held, go, restore = holding("complete_ingestion")
+        try:
+            runner, ran_a = background(lambda: run(ra, ing_a))
+            got = held.wait(IN_FLIGHT_S)
+            canceller, cancelled_a = background(lambda: cancel(ra, ing_a))
+            time.sleep(HOLD_S)
+            waiting = canceller.is_alive()
+            go.set()
+            canceller.join(IN_FLIGHT_S)
+            runner.join(IN_FLIGHT_S)
+        finally:
+            go.set()
+            restore()
+        check(
+            f"L9a completion holds, cancel arrives: the cancel waited on the lock ({waiting}), "
+            f"then 409 ingestion_not_cancellable ({cancelled_a[0][0] if cancelled_a else None}); "
+            f"completed with its dataset ({ran_a[0][0][1].get('status') if ran_a and ran_a[0][0][0] == 200 else ran_a})",
+            got
+            and waiting
+            and cancelled_a
+            and cancelled_a[0][0] == (409, {"detail": "ingestion_not_cancellable"})
+            and ran_a
+            and ran_a[0][0][1].get("status") == "completed"
+            and row(ing_a)["status"] == "completed"
+            and row(ing_a)["cancel_requested_at"] is None
+            and datasets() == count + 1,
+        )
+
+        # (a') the same race with the cancel's row lock taken away in-process: the database's own
+        # ck_dataset_source_ingestions_cancel fires on the completed row, and the route still
+        # answers its typed 409 -- never a 500.
+        rb = connect(grant("small"))
+        status, created = start(rb, "l9-key-0002")
+        ing_b = created["id"]
+        count = datasets()
+        saved_fetch = store._fetch
+        held, go, restore = holding("complete_ingestion")
+        try:
+            runner, ran_b = background(lambda: run(rb, ing_b))
+            got = held.wait(IN_FLIGHT_S)
+            store._fetch = lambda *a, **k: saved_fetch(*a, **{**k, "for_update": False})
+            canceller, cancelled_b = background(lambda: cancel(rb, ing_b))
+            release_after(go)
+            canceller.join(IN_FLIGHT_S)
+            runner.join(IN_FLIGHT_S)
+        finally:
+            go.set()
+            store._fetch = saved_fetch
+            restore()
+        check(
+            f"L9a' without the cancel's row lock the CHECK fires on the completed row and the route "
+            f"answers 409 ingestion_not_cancellable, not a 500 ({cancelled_b[0][0] if cancelled_b else None})",
+            got
+            and cancelled_b
+            and cancelled_b[0][0] == (409, {"detail": "ingestion_not_cancellable"})
+            and row(ing_b)["status"] == "completed"
+            and row(ing_b)["cancel_requested_at"] is None
+            and datasets() == count + 1,
+        )
+
+        # (b) the cancel holds the row, the completion arrives: completion waits, sees the cancel,
+        # and the step ends it cancelled with the finished object removed and no dataset.
+        rc = connect(grant("small"))
+        status, created = start(rc, "l9-key-0003")
+        ing_c = created["id"]
+        count = datasets()
+        held, go, restore = holding("request_cancel")
+        saved_finalize = service._finalize
+        cancelled_c: list[Any] = []
+        completing: list[float] = []
+        saved_complete = store.complete_ingestion
+
+        def finalize_then_hold(*a: Any, **k: Any) -> Any:
+            result = saved_finalize(*a, **k)
+            _, out = background(lambda: cancel(rc, ing_c))
+            cancelled_c.append(out)
+            held.wait(IN_FLIGHT_S)
+            release_after(go)
+            return result
+
+        def timed_complete(*a: Any, **k: Any) -> Any:
+            began = time.monotonic()
+            try:
+                return saved_complete(*a, **k)
+            finally:
+                completing.append(time.monotonic() - began)
+
+        service._finalize = finalize_then_hold
+        store.complete_ingestion = timed_complete
+        try:
+            status, ran_c = run(rc, ing_c)
+        finally:
+            go.set()
+            service._finalize = saved_finalize
+            store.complete_ingestion = saved_complete
+            restore()
+        time.sleep(0.2)
+        answer_c = cancelled_c[0][0][0] if cancelled_c and cancelled_c[0] else None
+        check(
+            f"L9b cancel holds, completion arrives: the completion waited on the lock "
+            f"({completing[0] if completing else 0:.2f} s), the cancel 200 "
+            f"({answer_c[0] if answer_c else None}), the step ended it {ran_c.get('status')}, "
+            "the finished object removed, no dataset",
+            status == 200
+            and completing
+            and completing[0] >= HOLD_S * 0.8
+            and answer_c
+            and answer_c[0] == 200
+            and answer_c[1]["cancel_requested"] is True
+            and ran_c.get("status") == "cancelled"
+            and ran_c.get("dataset_id") is None
+            and nothing_stored(ing_c)
+            and datasets() == count,
+        )
+
+        # (c) record_outcome holds the row (a blocked step), the cancel arrives: the cancel waits,
+        # then finds no lease and ends it at once. A cancel that read the row without its lock
+        # would only have asked for a cancel on a row whose step had already gone.
+        rd = connect(grant("small"))
+        status, created = start(rd, "l9-key-0004")
+        ing_d = created["id"]
+        api.plan = [(503, {})]
+        held, go, restore = holding("record_outcome")
+        try:
+            runner, ran_d = background(lambda: run(rd, ing_d))
+            got = held.wait(IN_FLIGHT_S)
+            canceller, cancelled_d = background(lambda: cancel(rd, ing_d))
+            time.sleep(HOLD_S)
+            waiting = canceller.is_alive()
+            go.set()
+            canceller.join(IN_FLIGHT_S)
+            runner.join(IN_FLIGHT_S)
+        finally:
+            go.set()
+            api.plan = []
+            restore()
+        answer_d = cancelled_d[0][0] if cancelled_d else None
+        check(
+            f"L9c record_outcome holds, cancel arrives: the cancel waited ({waiting}), then "
+            f"ended it at once ({answer_d}); the step answered "
+            f"{ran_d[0][0][1].get('status') if ran_d and ran_d[0][0][0] == 200 else ran_d}",
+            got
+            and waiting
+            and answer_d
+            and answer_d[0] == 200
+            and answer_d[1]["status"] == "cancelled"
+            and ran_d
+            and ran_d[0][0][1].get("status") == "blocked"
+            and row(ing_d)["status"] == "cancelled"
+            and row(ing_d)["cancel_requested_at"] is not None,
+        )
+        # ... and a step that FAILED under the lock: the cancel answers 409, the row stays failed.
+        re_ = connect(grant("small"))
+        status, created = start(re_, "l9-key-0005")
+        ing_e = created["id"]
+        api.plan = [(404, {})]
+        held, go, restore = holding("record_outcome")
+        try:
+            runner, ran_e = background(lambda: run(re_, ing_e))
+            got = held.wait(IN_FLIGHT_S)
+            canceller, cancelled_e = background(lambda: cancel(re_, ing_e))
+            release_after(go)
+            canceller.join(IN_FLIGHT_S)
+            runner.join(IN_FLIGHT_S)
+        finally:
+            go.set()
+            api.plan = []
+            restore()
+        check(
+            f"L9c' a failed outcome holds, cancel arrives: 409 ingestion_not_cancellable "
+            f"({cancelled_e[0][0] if cancelled_e else None}), the row stays failed",
+            got
+            and cancelled_e
+            and cancelled_e[0][0] == (409, {"detail": "ingestion_not_cancellable"})
+            and row(ing_e)["status"] == "failed"
+            and row(ing_e)["cancel_requested_at"] is None,
+        )
+
+        # (d) the cancel holds the row, the step fails: the failure's record_outcome waits, sees
+        # the cancel, and the row ends cancelled, never failed and never left leased.
+        rf = connect(grant("big"))
+        status, created = start(rf, "l9-key-0006")
+        ing_f = created["id"]
+        held, go, restore = holding("request_cancel")
+        cancelled_f: list[Any] = []
+        outcome_wait: list[float] = []
+        saved_outcome = store.record_outcome
+
+        def cancel_then_fail(name: str, offset: int) -> None:
+            if name == "big" and offset == 0 and not cancelled_f:
+                _, out = background(lambda: cancel(rf, ing_f))
+                cancelled_f.append(out)
+                held.wait(IN_FLIGHT_S)
+                api.plan = [(404, {})]  # the next page: the collection is gone
+
+        def timed_outcome(*a: Any, **k: Any) -> Any:
+            release_after(go)
+            began = time.monotonic()
+            try:
+                return saved_outcome(*a, **k)
+            finally:
+                outcome_wait.append(time.monotonic() - began)
+
+        api.on_page = cancel_then_fail
+        store.record_outcome = timed_outcome
+        try:
+            status, ran_f = run(rf, ing_f)
+        finally:
+            go.set()
+            api.on_page = None
+            api.plan = []
+            store.record_outcome = saved_outcome
+            restore()
+        time.sleep(0.2)
+        answer_f = cancelled_f[0][0][0] if cancelled_f and cancelled_f[0] else None
+        check(
+            f"L9d cancel holds, the step fails: record_outcome waited "
+            f"({outcome_wait[0] if outcome_wait else 0:.2f} s), the cancel 200, the row ends "
+            f"{ran_f.get('status')} ({row(ing_f)['status']}), nothing stored",
+            status == 200
+            and outcome_wait
+            and outcome_wait[0] >= HOLD_S * 0.8
+            and answer_f
+            and answer_f[0] == 200
+            and ran_f.get("status") == "cancelled"
+            and row(ing_f)["status"] == "cancelled"
+            and nothing_stored(ing_f),
         )
 
         # ---- L5: de-duplication across steps -----------------------------------------------------
