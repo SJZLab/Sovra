@@ -159,6 +159,11 @@ def _matches(pattern: re.Pattern[str], value: object) -> bool:
     return type(value) is str and pattern.fullmatch(value) is not None
 
 
+def _same(recorded: object, expected: str) -> bool:
+    """A recorded digest is `expected` (never raises: a non-text or non-ASCII value is not)."""
+    return type(recorded) is str and recorded.isascii() and hmac.compare_digest(recorded, expected)
+
+
 def _check_base(base: BaseRefs) -> None:
     if not _matches(_UUID, base.trainable_artifact_id):
         raise _unresolved("base_artifact_id_invalid")
@@ -170,9 +175,7 @@ def _check_base(base: BaseRefs) -> None:
         raise _unresolved("base_weights_digest_invalid")
     if not _matches(_SHA256, base.base_manifest_sha256):
         raise _unresolved("base_manifest_digest_invalid")
-    if type(base.tokenizer_revision) is not str or base.tokenizer_revision != (
-        base.base_model_revision
-    ):
+    if not _same(base.tokenizer_revision, base.base_model_revision):
         raise _unresolved("tokenizer_revision_differs_from_base")
     if not _matches(_SHA256, base.chat_template_sha256):
         raise _unresolved("chat_template_digest_invalid")
@@ -190,7 +193,7 @@ def _read_publication(job_directory: Path, training_config_sha256: str) -> tuple
     except (OSError, ValueError):
         raise PackagingError("publication_unreadable", "no_readable_publication") from None
     recorded = document.get("training_config_sha256") if type(document) is dict else None
-    if type(recorded) is not str or not hmac.compare_digest(recorded, training_config_sha256):
+    if not _same(recorded, training_config_sha256):
         raise PackagingError("publication_unreadable", "publication_of_another_training_config")
     if type(document.get("generation")) is not int:
         raise PackagingError("publication_unreadable", "publication_has_no_generation")
@@ -211,33 +214,31 @@ def build_adapter_package(
     try:
         vouched = published_artifact(publication)
     except ManifestError as exc:
-        if exc.reason == "held_out_data_refused":
-            raise PackagingError(
-                "held_out_data_refused", "manifest_lists_a_held_out_role"
-            ) from None
-        raise PackagingError("manifest_refused", exc.reason) from None
-    if not hmac.compare_digest(
-        str(publication.get("base_manifest_sha256")), base.base_manifest_sha256
-    ):
+        raise PackagingError(exc.code, exc.reason) from None
+    if not _same(publication.get("base_manifest_sha256"), base.base_manifest_sha256):
         raise PackagingError(
             "base_differs_from_publication", "base_manifest_is_not_the_published_one"
         )
     if artifact_directory != job_directory / "output":
         raise PackagingError("not_the_published_artifact", "directory_is_not_the_job_output")
+    current: tuple[tuple[str, int, str], ...] = ()
     try:
-        if not artifact_directory.is_dir() or _has_symbolic_link(artifact_directory):
-            raise PackagingError("artifact_changed_since_publication", "output_missing_or_linked")
-        current = _publish(artifact_directory, None).files
-    except OSError:
-        raise PackagingError("artifact_changed_since_publication", "output_unreadable") from None
+        usable = artifact_directory.is_dir() and not _has_symbolic_link(artifact_directory)
+        if usable:
+            current = _publish(artifact_directory, None).files
+    except OSError:  # it vanished or became unreadable between the checks: the same refusal
+        usable = False
+    if not usable:
+        raise PackagingError("artifact_changed_since_publication", "output_missing_or_linked")
     by_name = {name: (name, size, sha) for name, size, sha in vouched}
-    missing = [name for name in PACKAGED_FILES if name not in by_name]
-    if missing or any(not (artifact_directory / name).is_file() for name in PACKAGED_FILES):
+    if set(PACKAGED_FILES) - set(by_name) or any(
+        not (artifact_directory / name).is_file() for name in PACKAGED_FILES
+    ):
         raise PackagingError("artifact_file_missing", "required_file_absent")
     if sorted(current) != sorted(vouched):
         raise PackagingError("artifact_changed_since_publication", "files_differ_from_published")
     packaged = tuple(by_name[name] for name in PACKAGED_FILES)
-    if not hmac.compare_digest(by_name[CHAT_TEMPLATE_FILE][2], base.chat_template_sha256):
+    if not _same(by_name[CHAT_TEMPLATE_FILE][2], base.chat_template_sha256):
         raise PackagingError("chat_template_differs_from_base", "template_is_not_the_verified_one")
     weights_digest = f"sha256:{local_manifest_sha256(packaged)}"
     document: dict[str, Any] = {

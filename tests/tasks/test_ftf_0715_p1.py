@@ -131,6 +131,15 @@ def _only_row(row: list[Any], manifest: dict[str, Any]) -> None:
     manifest["artifact"]["files"] = [row]
 
 
+def _unlist(name: str, holder: dict[str, Any]) -> None:
+    """Drops one file from a manifest's (or a publication's) artifact listing."""
+    holder["artifact"]["files"] = [f for f in holder["artifact"]["files"] if f[0] != name]
+
+
+def _base_digest(value: object, manifest: dict[str, Any]) -> None:
+    manifest["model"]["base_manifest_sha256"] = value
+
+
 def _drop(section: str, manifest: dict[str, Any]) -> object:
     return manifest.pop(section)
 
@@ -173,12 +182,11 @@ def artifact_reader_suite(document: dict[str, Any]) -> None:
                 "manifest_differs_from_publication",
             )
         )
-    cases.append(
-        (
-            "a re-hashed manifest listing a held-out role",
-            rehashed(document, _held_out),
-            "held_out_data_refused",
-        )
+    expect(
+        "A3 a re-hashed manifest listing a held-out role (Law 12)",
+        functools.partial(cm.published_artifact, rehashed(document, _held_out)),
+        "held_out_data_refused",
+        "manifest_lists_a_held_out_role",
     )
     relisted = copy.deepcopy(document)
     relisted["artifact"]["files"][0][2] = "9" * 64
@@ -237,6 +245,7 @@ def package_suite(compiled: Any, job: Path) -> fp.AdapterPackage:
     document = json.loads(publication_bytes)
     refs = base_refs(job)
     before = sorted((p.name, p.read_bytes()) for p in out.iterdir() if p.is_file())
+    listing = sorted(str(p.relative_to(job)) for p in job.rglob("*"))
     package = fp.build_adapter_package(
         job, out, refs, training_config_sha256=compiled.training_config_sha256
     )
@@ -337,7 +346,7 @@ def package_suite(compiled: Any, job: Path) -> fp.AdapterPackage:
         again.manifest_bytes == package.manifest_bytes
         and sorted((p.name, p.read_bytes()) for p in out.iterdir() if p.is_file()) == before
         and (job / "publication.json").read_bytes() == publication_bytes
-        and sorted(p.name for p in job.iterdir()) == sorted(p.name for p in job.iterdir()),
+        and sorted(str(p.relative_to(job)) for p in job.rglob("*")) == listing,
     )
     check(
         "P11 any base reference changes the package hash",
@@ -405,6 +414,21 @@ def refusal_suite(compiled: Any, job: Path) -> None:
             "the floating revision HEAD",
             {"base_model_revision": "HEAD", "tokenizer_revision": "HEAD"},
             "base_revision_not_pinned",
+        ),
+        (
+            "a tokenizer revision that differs only in case",
+            {"tokenizer_revision": "V1-04EF3DA6"},
+            "tokenizer_revision_differs_from_base",
+        ),
+        (
+            "a base revision that differs from the tokenizer's only in case",
+            {"base_model_revision": "V1-04EF3DA6"},
+            "tokenizer_revision_differs_from_base",
+        ),
+        (
+            "a tokenizer revision padded with spaces",
+            {"tokenizer_revision": " v1-04ef3da6 "},
+            "tokenizer_revision_differs_from_base",
         ),
         (
             "a tokenizer at another revision",
@@ -602,6 +626,42 @@ def refusal_suite(compiled: Any, job: Path) -> None:
         lambda: fp.build_adapter_package(job, out, good, training_config_sha256="9" * 64),
         "publication_unreadable",
         "publication_of_another_training_config",
+    )
+    with_publication(
+        "a publication whose training config hash is upper-case",
+        json.dumps({**document, "training_config_sha256": config.upper()}),
+        "publication_unreadable",
+        "publication_of_another_training_config",
+    )
+    with_publication(
+        "a publication whose training config hash is not ASCII (typed, never a TypeError)",
+        json.dumps({**document, "training_config_sha256": config[:-1] + "\u00e9"}),
+        "publication_unreadable",
+        "publication_of_another_training_config",
+    )
+    expect(
+        "N6c the caller names the config in upper-case",
+        lambda: fp.build_adapter_package(job, out, good, training_config_sha256=config.upper()),
+        "publication_unreadable",
+        "publication_of_another_training_config",
+    )
+    for label, value in (("not ASCII", "b" * 63 + "\u00e9"), ("a number", 7), ("absent", None)):
+        odd = rehashed(document, functools.partial(_base_digest, value))
+        odd["base_manifest_sha256"] = value
+        with_publication(
+            f"a re-hashed publication whose base manifest digest is {label}",
+            json.dumps(odd),
+            "base_differs_from_publication",
+            "base_manifest_is_not_the_published_one",
+        )
+    # A required file still on disk, but neither the publication nor its manifest lists it.
+    unlisted = rehashed(document, functools.partial(_unlist, "tokenizer.json"))
+    _unlist("tokenizer.json", unlisted)
+    with_publication(
+        "a required file on disk that the manifest does not vouch for",
+        json.dumps(unlisted),
+        "artifact_file_missing",
+        "required_file_absent",
     )
     with_publication(
         "no manifest (a publication from before FTF-0713)",

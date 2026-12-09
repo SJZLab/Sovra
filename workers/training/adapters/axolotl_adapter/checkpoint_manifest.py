@@ -258,7 +258,7 @@ def _artifact_refusal(publication: Mapping[str, Any], manifest: Mapping[str, Any
     if refusal:
         return refusal[0]
     if any(item["role"] not in _ALLOWED_ROLES for item in manifest["data"]):
-        return "held_out_data_refused"
+        raise ManifestError("held_out_data_refused", "manifest_lists_a_held_out_role")
     entry = manifest["artifact"]
     if sorted(list(f) for f in publication["artifact"]["files"]) != entry["files"]:
         return "manifest_differs_from_publication"
@@ -282,9 +282,9 @@ def published_artifact(publication: object) -> tuple[tuple[str, int, str], ...]:
     """The final artifact's files (name, size, sha256) as the publication's manifest vouches for
     them (FTF-0715-P1, for packaging): the manifest is present, whole, unedited and the
     publication's own (the reasons of `resume_eligibility`), it lists only train and validation
-    data (`held_out_data_refused`), its artifact files are the publication's, and the artifact is
-    recorded adapter-only and never full-resume eligible. Anything else raises `ManifestError`
-    with code `manifest_refused` and that reason."""
+    data, its artifact files are the publication's, and the artifact is recorded adapter-only and
+    never full-resume eligible. Anything else raises `ManifestError`: `held_out_data_refused` for
+    a held-out role (Law 12), else code `manifest_refused` with that reason."""
     manifest = publication.get("manifest") if isinstance(publication, Mapping) else None
     if not isinstance(manifest, Mapping) or manifest.get("schema") != MANIFEST_SCHEMA:
         raise ManifestError("manifest_refused", "manifest_absent")
