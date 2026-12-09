@@ -24,6 +24,7 @@ spec:
     spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -65,6 +66,7 @@ spec:
     spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -135,6 +137,7 @@ spec:
         sovra.dev/temporal-tls-checksum: {{ include "sovra.temporalTls.checksum" (dict "root" . "part" "client") }}
     spec:
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -283,6 +286,7 @@ spec:
         sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "factory-web") }}
     spec:
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

@@ -296,6 +296,8 @@ LOCAL_MODULES: Mapping[str, str] = {
             "dataclasses",
             "datetime",
             "decimal",
+            # FTF-H012-P4: parsedate_to_datetime (a Retry-After HTTP-date); parsing only.
+            "email.utils",
             "enum",
             "errno",
             "fcntl",
