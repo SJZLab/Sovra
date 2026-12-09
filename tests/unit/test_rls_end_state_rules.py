@@ -297,6 +297,16 @@ CASES = [
         "admits every row with only issuer set: PROBE-ERROR",
     ),
     (
+        # an InitPlan runs once and gates the whole scan, even when its condition names a value
+        lambda s: _p(s)["partial_context"][4].update(
+            plan="Result\n  One-Time Filter: $0\n  InitPlan 1 (returns $0)\n"
+            "    ->  Index Only Scan using m_pk on memberships m\n"
+            f"          Index Cond: (subject = {es.PRESENT_VALUES['app.current_subject']})\n"
+            "  ->  Seq Scan on end_state_probe datasets"
+        ),
+        "policy tenant_isolation USING admits every row with only issuer and subject set: Result",
+    ),
+    (
         # a per-row condition that does not depend on what was set
         lambda s: _p(s)["partial_context"][3].update(
             plan="Seq Scan on end_state_probe datasets\n  Filter: (id IS NOT NULL)"
@@ -313,7 +323,7 @@ CASES = [
     ),
     (
         lambda s: _p(s)["partial_context"].pop(),
-        "policy tenant_isolation WITH CHECK was not planned with only organization_id and subject",
+        "tenant_isolation WITH CHECK was not planned with only issuer and organization_id and",
     ),
     (
         lambda s: s["altered_builtins"].append("current_setting(text,boolean) is no longer STABLE"),
@@ -445,9 +455,10 @@ def test_the_sets_that_widen_the_rule_are_as_reviewed():
     assert set(es.PRESENT_VALUES) == es.REVIEWED_SETTINGS
     # every combination with at least one setting set and at least one absent, once each
     combos = es.partial_contexts()
-    assert len(combos) == 2 ** len(es.REVIEWED_SETTINGS) - 2
+    assert len(combos) == 2 ** len(es.REVIEWED_SETTINGS) - 1
     assert len({frozenset(v) for _, v in combos}) == len(combos)
-    assert all(0 < len(v) < len(es.REVIEWED_SETTINGS) for _, v in combos)
+    assert all(0 < len(v) for _, v in combos)
+    assert any(len(v) == len(es.REVIEWED_SETTINGS) for _, v in combos)  # all of them set
 
 
 def test_each_setting_is_replaced_by_its_own_value():

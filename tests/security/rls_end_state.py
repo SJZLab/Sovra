@@ -39,12 +39,15 @@ policy grants access, so each of its expressions must:
   `ctx IS NULL OR ...`, `COALESCE(ctx, column)` and `NOT EXISTS (...)` in any policy, for reads
   and writes alike. A call compared without `NULLIF(..., '')` cannot be planned with an empty
   context and is refused: write `NULLIF(current_setting('...', true), '')`;
-* admit no row unless a row filter remains whenever only SOME of the reviewed settings are set:
-  the expression is also planned for every other combination of each setting absent or set (to
-  a fixed value), and must then either fold to no rows or keep a per-row condition that compares
-  a column with a value that was set. This refuses an arm that opens on an identity alone, such
-  as `... OR subject IS NOT NULL`, `(subject IS NOT NULL AND issuer IS NULL)` or
-  `(id IS NOT NULL AND length(subject) > 0)`;
+* admit no row unless a row filter remains whenever some or all of the reviewed settings are
+  set: the expression is also planned for every other combination of each setting absent or set
+  (to a fixed value), and must then either fold to no rows or keep a per-row condition that
+  compares a column with a value that was set. A plan with an InitPlan never passes this way: an
+  uncorrelated subquery runs once and gates the whole scan (a membership arm that forgot
+  `m.organization_id = <table>.organization_id` lets every member see every tenant). Write the
+  subquery correlated, or as `organization_id IN (SELECT m.organization_id ...)`. This
+  refuses an arm that opens on an identity alone, such as `... OR subject IS NOT NULL`,
+  `(subject IS NOT NULL AND issuer IS NULL)` or `(id IS NOT NULL AND length(subject) > 0)`;
 * depend on no function, operator or cast a migration created: the planner folds a function
   declared IMMUTABLE when it plans, as whoever is planning, so its answer here proves nothing
   about its answer for the application role;
@@ -72,8 +75,11 @@ Other objects: no view without `security_invoker` and no materialized view (both
 owner's rights), no `SECURITY DEFINER` function outside `REVIEWED_DEFINER_FUNCTIONS`, no
 LEAKPROOF function (the planner may run it before the row filter), and no foreign server.
 
-What it does not do: prove a policy's logic is right (an expression can pass every rule above
-and still compare the wrong column). The per-table isolation proofs do that. The reviewed
+What it does not do: prove a policy's logic is right (a comparison that is true for every row,
+such as `id::text <> subject`, still names the value it compares). Nor does it see a built-in
+function marked LEAKPROOF by a migration: there is no record of the initdb marks to compare with.
+Nor that an expression compares the right column: it can pass every rule above and still
+compare the wrong one. The per-table isolation proofs do that. The reviewed
 sets below are Control-plane decisions: this file and its two proofs are files a [relay] pull
 request may not change, and adding to a set is an ask-first change (CLAUDE.md "Ask owner first").
 """
@@ -119,11 +125,11 @@ _ROW_CONDITION = re.compile(
 
 
 def partial_contexts() -> list[tuple[str, dict[str, str]]]:
-    """Every combination of the reviewed settings with at least one set and at least one absent,
-    as (label, {setting: SQL value}); a setting left out of the mapping is absent."""
+    """Every combination of the reviewed settings with at least one set (all of them set
+    included), as (label, {setting: SQL value}); a setting left out of the mapping is absent."""
     names = sorted(PRESENT_VALUES)
     combos: list[tuple[str, dict[str, str]]] = []
-    for mask in range(1, 2 ** len(names) - 1):
+    for mask in range(1, 2 ** len(names)):
         present = [n for i, n in enumerate(names) if mask >> i & 1]
         label = "only " + " and ".join(n.removeprefix("app.current_") for n in present) + " set"
         combos.append((label, {n: PRESENT_VALUES[n] for n in present}))
@@ -426,7 +432,7 @@ def _probe_absent_context(
 def _context_filters_rows(plan: str) -> bool:
     """A plan made with some settings set whose rows still depend on what was set: a per-row
     condition that names one of the fixed values."""
-    if plan.startswith("PROBE-ERROR"):
+    if plan.startswith("PROBE-ERROR") or re.search(r"^\s*InitPlan\b", plan, re.M):
         return False
     values = [v.split("'")[1] for v in PRESENT_VALUES.values()]
     for line in plan.splitlines():

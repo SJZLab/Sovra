@@ -255,6 +255,17 @@ FAULTS = [
         _SWAP + f"USING ({{u}}) WITH CHECK (({{u}}) OR {_ISS} IS NOT NULL)",
         "{t}: policy {p} WITH CHECK " + _EVERY_ROW + " issuer set",
     ),
+    # an uncorrelated membership arm: it gates the whole scan once, for every member
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS "
+        f"(SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+        "{t}: policy {p} USING " + _EVERY_ROW + " issuer and subject set: Result",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({{c}} IS NOT NULL AND (SELECT count(*) FROM memberships m "
+        f"WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS}) > 0))",
+        "{t}: policy {p} USING " + _EVERY_ROW + " issuer and subject set",
+    ),
     # -- built-in objects --
     (
         "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",
@@ -275,6 +286,18 @@ FAULTS = [
     (
         "GRANT SELECT ON pg_statistic TO PUBLIC",
         f"the application role {APP} holds SELECT on pg_statistic (readable by it)",
+    ),
+    (
+        "GRANT SELECT ON pg_user_mapping TO PUBLIC",
+        f"the application role {APP} holds SELECT on pg_user_mapping (readable by it)",
+    ),
+    (
+        "GRANT SELECT ON pg_largeobject TO PUBLIC",
+        f"the application role {APP} holds SELECT on pg_largeobject (readable by it)",
+    ),
+    (
+        "GRANT SELECT ON pg_statistic_ext_data TO PUBLIC",
+        f"the application role {APP} holds SELECT on pg_statistic_ext_data (readable by it)",
     ),
     (
         "GRANT SELECT (subconninfo) ON pg_subscription TO PUBLIC",
@@ -414,6 +437,10 @@ ALLOWED = [
     # an identity-scoped policy (the shape memberships.identity_self_lookup has)
     "CREATE POLICY end_state_self ON {t} FOR SELECT USING "
     f"({{c}}::text = {_SUBJ} AND {{c}}::text <> {_ISS})",
+    # a membership-scoped policy written correlated (the outer row's organization is compared)
+    f"CREATE POLICY end_state_member ON {{t}} FOR SELECT USING ({_SUBJ} IS NOT NULL AND EXISTS "
+    "(SELECT 1 FROM memberships m WHERE m.organization_id::text = {t}.{c}::text "
+    f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS}))",
     # a subquery policy, uncorrelated and correlated (the outer table named in the subquery)
     "CREATE POLICY end_state_in ON {t} FOR SELECT USING ({c}::text IN "
     f"(SELECT m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))",
