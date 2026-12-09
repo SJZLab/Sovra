@@ -10196,37 +10196,44 @@ FTF-0803:
   proving_symbol: LocalNvidiaProvider
   proving_test: tests/tasks/test_ftf_0803.py
 FTF-0804:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: BYOCKubernetesProvider
-  evidence_hash: ''
+  evidence_hash: e246a1962f8c2bec2bc437dc19f7301a004882e9
   implementation_state: IMPLEMENTED
   notes: >-
-    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004, FTF-0403,
-    FTF-0803, FTF-0805. P1 (PR #1161, round 2 PR #1166, merge bf814fb4): BYOCKubernetesProvider submit,
-    status, logs and cancel for a CPU job on a real kind and Calico cluster (byoc-kubernetes-integration),
-    every submission behind FTF-0805 admit_provisioning with the full pod label set, namespace bound to
-    organisation and project and re-checked before create, live Job read back against the admitted
-    template, logs redacted and bounded. P1 CERTIFIED 2026-12-02 by an independent L2 reviewer on round
-    2. BLOCKED_EXTERNAL: the isolated GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on
-    the live path), workload identity, private object storage. P2 (PR #1164): validate() and the GPU
-    qualification path (GPU node pool and NVIDIA device-plugin discovery from live objects, taint
-    eligibility and exact tolerations, GPU isolation on the admitted pod). P3a, P3b, P3c (estimate, cost,
-    durable lease with fencing epoch) and P4 (PR #1201, merge 186c7a6e: service identity binding and
-    token, private object storage, storage endpoint bound to the allowed egress) are each CERTIFIED by
-    the same independent L2 reviewer. Whole-task review 2026-12-02 at 186c7a6e: every buildable clause
+    kind=retained_feature; requirements=AF-19; scenarios=Q11, Q13, Q14, Q15; deps=FTF-0004,
+    FTF-0403, FTF-0803, FTF-0805. P1 (PR #1161, round 2 PR #1166, merge bf814fb4):
+    BYOCKubernetesProvider submit, status, logs and cancel for a CPU job on a real kind and Calico
+    cluster (byoc-kubernetes-integration), every submission behind FTF-0805 admit_provisioning with
+    the full pod label set, namespace bound to organisation and project and re-checked before
+    create, live Job read back against the admitted template, logs redacted and bounded. P1
+    CERTIFIED 2026-12-02 by an independent L2 reviewer on round 2. BLOCKED_EXTERNAL: the isolated
+    GPU Job on a real GPU node pool (typed gpu_capacity_unavailable on the live path), workload
+    identity, private object storage. P2 (PR #1164): validate() and the GPU qualification path (GPU
+    node pool and NVIDIA device-plugin discovery from live objects, taint eligibility and exact
+    tolerations, GPU isolation on the admitted pod). P3a, P3b, P3c (estimate, cost, durable lease
+    with fencing epoch) and P4 (PR #1201, merge 186c7a6e: service identity binding and token,
+    private object storage, storage endpoint bound to the allowed egress) are each CERTIFIED by the
+    same independent L2 reviewer. Whole-task review 2026-12-02 at 186c7a6e: every buildable clause
     closed on the live path (kind and Calico, Postgres, OpenBao, SeaweedFS); no simulated switch in
     production code. Owed on real infrastructure: three real-GPU clauses (covered by CLAUDE.md "GPU
     evidence until release") and three real-cloud runs (EKS, GKE, AKS workload identity with private
-    storage), which that rule does not cover ("for real-GPU clauses only"). PROVISIONAL and not
-    counted until the owner extends the rule or the cloud runs exist (QUEUE.md "Owner actions —
-    current", 2026-12-02). F1 (PROVISIONAL, certifier advisory A2): the GKE metadata server's exact
-    egress rule (169.254.169.252/32 TCP 988, and 169.254.169.254/32 TCP 80 only beside it) is admitted
-    only in GKE workload identity mode; AKS workload identity is refused behind private-only egress
+    storage), which the owner placed under the same rule on 2026-12-09 ("yes, on the same conditions
+    as the GPU rule"; CLAUDE.md "GPU evidence until release", real-cloud clauses). CERTIFIED
+    2026-12-09 on that decision and the whole-task verdict of 2026-12-02 (certifier
+    session_01TEaAUzYq2UVoXvAUHTxw4e, restated at c2cac418 with F1). Rows G1 to G3 and C1 to C3 are
+    open in docs/certifications/gpu-owed.md and block the L4 ship gate. Evidence commit e246a196:
+    the latest tree on which an independent certifier requalified the task (FTF-0804 holds,
+    2026-12-09, certifier session_01TEaAUwUE7jp6MkoE9Ny9Q8, after the serving allowance changed the
+    FTF-0805 admission); it contains P1 to P4 and F1. F1 (PR #1213, merge c2cac418, CERTIFIED
+    2026-12-02; certifier advisory A2): the GKE metadata server's exact egress rule
+    (169.254.169.252/32 TCP 988, and 169.254.169.254/32 TCP 80 only beside it) is admitted only in
+    GKE workload identity mode; AKS workload identity is refused behind private-only egress
     (workload_identity_unavailable_private_egress, naming secret_reference); the EKS STS interface
     endpoint and GKE metadata requirements are stated as following the cloud docs, NOT verified on a
     real cluster (owed rows C1, C2).
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: BYOCKubernetesProvider
   proving_test: tests/tasks/test_ftf_0804.py
 FTF-0805:
