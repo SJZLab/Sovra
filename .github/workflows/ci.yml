@@ -6090,6 +6090,8 @@ jobs:
         run: uv sync --all-packages --frozen --extra axolotl
       - name: Prove training-job prepare (refusals, job directory, beats, the mount reached) (FTF-R003-P5b)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p5b.py
+      - name: Prove the worker's base-artifact policy comes from the enforced boundary (FTF-R003-P5c)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p5c.py
       - name: Prove prepare then run on PostgreSQL, the object store and the real Axolotl (FTF-R003-P5b)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p5b_prepare_run.py --object-store seaweedfs
 
