@@ -92,6 +92,76 @@ def adapter_files(fx: Any, uri: str, rank: int = 8, **extra: Any) -> None:
     fx.write(uri, {**t1004.Fixture.adapter_files(rank, **config), **extra})
 
 
+COUNTER = [1000]
+
+
+def add_adapter(
+    s: Any,
+    ids: dict[str, Any],
+    name: str,
+    uri: str,
+    digest: str,
+    *,
+    org: Any = None,
+    project: Any = None,
+    parent: Any = "approved",
+    origin: str = "factory_trained",
+    role: bool = True,
+    status: str = "ready",
+    source_type: str = "local_filesystem",
+) -> None:
+    """One adapter version row with its own artifact row (and an active role unless told not)."""
+    org = ids["org1"] if org is None else org
+    project = ids["p1"] if project is None else project
+    parent = ids["approved"] if parent == "approved" else parent
+    artifact = TrainableArtifact(
+        organization_id=org,
+        display_name=f"adapter-{uuid.uuid4().hex[:6]}",
+        source_type=source_type,
+        source_uri=uri if source_type == "local_filesystem" else "s3://bucket/adapter/",
+        model_family="llama",
+        base_model_revision="a1b2c3d4e5f6",
+        weights_digest=digest,
+        license_id="apache-2.0",
+        license_accepted_by="seed",
+        license_accepted_at=datetime.now(UTC),
+        trust_remote_code_allowed=False,
+        required_python_packages_json=[],
+        minimum_gpu_profile_json={},
+        status=status,
+    )
+    s.add(artifact)
+    s.flush()
+    COUNTER[0] += 1
+    vid = uuid.uuid4()
+    s.execute(
+        text(
+            "INSERT INTO model_versions (id, organization_id, project_id, version_number, import_kind, origin, "
+            "trainable_artifact_id, weights_digest, base_model_revision, created_by, adapter_only, parent_model_version_id) "
+            "VALUES (:id, :o, :p, :n, 'adapter', :origin, :a, :d, 'a1b2c3d4e5f6', 'seed', true, :parent)"
+        ),
+        {
+            "id": str(vid),
+            "o": str(org),
+            "p": str(project),
+            "n": COUNTER[0],
+            "origin": origin,
+            "a": str(artifact.id),
+            "d": digest,
+            "parent": None if parent is None else str(parent),
+        },
+    )
+    if role:
+        s.execute(
+            text(
+                "INSERT INTO model_role_assignments (organization_id, project_id, model_version_id, role, assigned_by, "
+                "request_id, idempotency_key, request_sha256) VALUES (:o, :p, :v, 'candidate', 'seed', 'r', :k, :h)"
+            ),
+            {"o": str(org), "p": str(project), "v": str(vid), "k": f"k-{vid}", "h": "0" * 64},
+        )
+    ids[name] = vid
+
+
 def seed_adapters(owner: Any, fx: Any, ids: dict[str, Any]) -> None:
     """Adapter versions as rows, each with its own artifact row; `factory_trained` versions are
     validated by origin (model_role_crud.is_validated), an `imported_adapter` with no succeeded
@@ -110,74 +180,10 @@ def seed_adapters(owner: Any, fx: Any, ids: dict[str, Any]) -> None:
         **{"tokenizer_config.json": json.dumps({"chat_template": "{{ other }}"})},
     )
     adapter_files(fx, "adapters/drift", 8, config={"lora_alpha": 4})
-    counter = [1000]
     with Session(owner) as s:
 
-        def add(
-            name: str,
-            uri: str,
-            *,
-            org: Any = ids["org1"],
-            project: Any = ids["p1"],
-            parent: Any = ids["approved"],
-            origin: str = "factory_trained",
-            role: bool = True,
-            status: str = "ready",
-            source_type: str = "local_filesystem",
-        ) -> None:
-            digest = fx.digest(uri)
-            artifact = TrainableArtifact(
-                organization_id=org,
-                display_name=f"adapter-{uuid.uuid4().hex[:6]}",
-                source_type=source_type,
-                source_uri=uri if source_type == "local_filesystem" else "s3://bucket/adapter/",
-                model_family="llama",
-                base_model_revision="a1b2c3d4e5f6",
-                weights_digest=digest,
-                license_id="apache-2.0",
-                license_accepted_by="seed",
-                license_accepted_at=datetime.now(UTC),
-                trust_remote_code_allowed=False,
-                required_python_packages_json=[],
-                minimum_gpu_profile_json={},
-                status=status,
-            )
-            s.add(artifact)
-            s.flush()
-            counter[0] += 1
-            vid = uuid.uuid4()
-            s.execute(
-                text(
-                    "INSERT INTO model_versions (id, organization_id, project_id, version_number, import_kind, origin, "
-                    "trainable_artifact_id, weights_digest, base_model_revision, created_by, adapter_only, parent_model_version_id) "
-                    "VALUES (:id, :o, :p, :n, 'adapter', :origin, :a, :d, 'a1b2c3d4e5f6', 'seed', true, :parent)"
-                ),
-                {
-                    "id": str(vid),
-                    "o": str(org),
-                    "p": str(project),
-                    "n": counter[0],
-                    "origin": origin,
-                    "a": str(artifact.id),
-                    "d": digest,
-                    "parent": None if parent is None else str(parent),
-                },
-            )
-            if role:
-                s.execute(
-                    text(
-                        "INSERT INTO model_role_assignments (organization_id, project_id, model_version_id, role, assigned_by, "
-                        "request_id, idempotency_key, request_sha256) VALUES (:o, :p, :v, 'candidate', 'seed', 'r', :k, :h)"
-                    ),
-                    {
-                        "o": str(org),
-                        "p": str(project),
-                        "v": str(vid),
-                        "k": f"k-{vid}",
-                        "h": "0" * 64,
-                    },
-                )
-            ids[name] = vid
+        def add(name: str, uri: str, **kw: Any) -> None:
+            add_adapter(s, ids, name, uri, fx.digest(uri), **kw)
 
         add("tone", "adapters/tone")
         add("billing", "adapters/billing")
@@ -460,7 +466,7 @@ def live(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
         refused = start(key, versions)
         output, _ = refused.communicate(timeout=120)
         docs = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
-        last = next((d for d in reversed(docs) if "status" in d), {})
+        last: dict[str, Any] = next((d for d in reversed(docs) if "status" in d), {})
         check(
             f"negative {key}: REFUSED {code}, exit 3, no record, no lease ({refused.returncode} {last.get('status')} {last.get('code')})",
             refused.returncode == 3
