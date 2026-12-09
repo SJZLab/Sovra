@@ -403,6 +403,17 @@ def main() -> int:
         refused("two refs pointing at the same directory under two names",
                 lambda: fx.verify(adapters=same_directory),
                 "adapter_not_approved", "adapter_served_under_two_names")  # fmt: skip
+        dotted = fx.adapters[0].source_uri.replace("/", "/./", 1)
+        assert dotted != fx.adapters[0].source_uri
+        same_place = (
+            fx.adapters[0],
+            dataclasses.replace(
+                fx.adapters[0], name="billing", model_version_id="mv-billing", source_uri=dotted
+            ),
+        )
+        refused("one directory spelled two ways under two names",
+                lambda: fx.verify(adapters=same_place),
+                "adapter_not_approved", "adapter_served_under_two_names")  # fmt: skip
         fx.verify()
 
         # negative: unreadable inputs refuse with a typed code (never an unhandled error)

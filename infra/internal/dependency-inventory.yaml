@@ -152,7 +152,7 @@ entries:
     backup: Postgres database factory
     license: proprietary
     notes: >-
-      One of the two declared front doors (with factory-web; Control-plane ruling (A)). Grants CORS
+      One of the declared front doors (with factory-web and seaweedfs-upload; Control-plane ruling (A)). Grants CORS
       to exactly the web front door's origin. Runs as `sovra_app`, the non-owner role migration 0001 creates,
       so FORCE row-level security binds it. Plain HTTP on the operator's host address; TLS
       termination is the organization's load balancer in INTERNAL_COMPACT and P2 in production.
@@ -265,6 +265,51 @@ entries:
       The Factory's own instance (tenant buckets sovra-*); same isolation as seaweedfs-mlflow.
       Stated, not yet closed (FTF-R008-F2, A2): the factory identity is Admin on sovra-*, so a
       PutObject to a sovra-* bucket that does not exist creates that bucket.
+  - id: seaweedfs-upload
+    kind: object_store
+    owner: factory
+    provision: deployed
+    placement: isolated
+    compose_services: [seaweedfs-upload]
+    listens: {seaweedfs-upload: [8333, 18333]}
+    image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
+    front_door:
+      port: 8333
+      bind_setting: SOVRA_FRONT_DOOR_ADDRESS
+      bind_default: 127.0.0.1
+      public_url_setting: SOVRA_UPLOAD_S3_ENDPOINT
+    auth: {method: s3_signature, principals: [upload-api, upload-reader], tls: true}
+    backup: scripts/object_storage_backup.py (FTF-1601) for the sovra-uploads bucket
+    license: Apache-2.0
+    notes: >-
+      FTF-R008-P2c-U: the dataset upload store, the third front door (Control-plane ruling
+      2026-12-09: publishing the Factory's own store to browsers is refused). Its own SeaweedFS
+      instance holding only the bucket sovra-uploads (created by start.sh through the loopback
+      master; no identity has Admin) and two identities scoped to it: upload-api (the API, the
+      single writer: Read, Write and List on sovra-uploads) and upload-reader (Read and List on
+      sovra-uploads; declared for the training mount, FTF-R003-P5b). No Factory identity is
+      accepted. Its S3 gateway serves only TLS (the seaweedfs-tls CA; name seaweedfs-upload, the
+      one name browsers and the API both use; the browser resolves it to the front door address).
+      Every unsigned request is refused; a browser can only PUT the part of a presigned URL (one
+      key, one method, one part, at most 300 s) from the web origin, the one origin the bucket's
+      CORS rule answers (upload-bucket). Its publishing network, upload-edge, masquerades
+      nothing: no egress. Its S3 gRPC port (18333) requires the deployment's client certificate.
+      Stated, not yet closed: SeaweedFS 3.99 lets any identity with Write on a bucket replace the
+      bucket's CORS rule, so the upload-api key could widen it (upload-bucket rewrites it on every
+      start). Abandoned multipart uploads: until the upload sweeper is deployed (a follow-up), an
+      upload abandoned without finalize keeps its parts until the API aborts it on expiry or an
+      operator runs `weed shell` s3.clean.uploads; the store's capacity (32 volumes of 512 MiB,
+      16 GiB) bounds them.
+  - id: upload-bucket
+    kind: one_shot_job
+    owner: factory
+    provision: deployed
+    placement: not_applicable
+    compose_services: [upload-bucket]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (writes the upload bucket's CORS rule, reads it back and exits)
+    license: proprietary
   - id: seaweedfs-tls
     kind: certificate_authority
     owner: platform

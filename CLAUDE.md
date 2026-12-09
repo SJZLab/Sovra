@@ -207,8 +207,15 @@ and counted. Three conditions keep this honest:
 2. Every clause proven this way is listed in docs/certifications/gpu-owed.md with its task, the clause
    and the command that proves it on real hardware.
 3. The L4 ship gate cannot pass while docs/certifications/gpu-owed.md lists an open clause.
-For real-GPU clauses only, this replaces the earlier practice of leaving such tasks PROVISIONAL
-(Laws 2 and 8); every other clause is still proven on the live path.
+Real-cloud clauses (owner instruction, 2026-12-09, live: "yes, on the same conditions as the GPU
+rule"): a clause that can only run on a real cloud account (for example workload identity with
+private storage on EKS, GKE or AKS) is treated the same way. It is proven on the local cluster and
+stores the proofs already use, the task may be certified and counted, and the same three conditions
+hold: production code never fakes a cloud and still returns its typed result where the cloud
+service is absent; the clause is listed in docs/certifications/gpu-owed.md with its task and the
+command that proves it on the real cloud account; the L4 ship gate cannot pass while a row is open.
+For real-GPU and real-cloud clauses only, this replaces the earlier practice of leaving such tasks
+PROVISIONAL (Laws 2 and 8); every other clause is still proven on the live path.
 
 ## Definition of Done (per criterion)
 □ Test written and shown able to fail (failure output bound to criterion ID)
