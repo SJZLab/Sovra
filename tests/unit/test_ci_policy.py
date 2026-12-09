@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -224,6 +225,121 @@ def test_step_inserted_inside_an_existing_step_is_rejected():
         1,
     )
     assert any("inside an existing step" in p for p in cp.ci_yml_violations(BASE_CI, head))
+
+
+_BEFORE_A = "      - name: proof A\n"
+_AFTER_A = "        run: python3 tests/tasks/test_a.py\n"
+_LEFT_OPEN = "opens a quoted or flow value it does not close"
+
+
+@pytest.mark.parametrize(
+    "opener,closer",
+    [
+        ('      - name: "x\n', '      - name: "\n        run: echo swallowed\n'),
+        ("      - name: 'x\n", "      - name: '\n        run: echo swallowed\n"),
+        ('      - name: &a "x\n', '      - name: "\n'),
+        ('      - name: !!str "x\n', '      - name: "\n'),
+        ('      - "name: x\n', '      - "\n'),
+        ('      - name: x\n        ? "k\n', '      - "\n'),
+        ('      - name: x\n        ? k\n        : "v\n', '      - "\n'),
+        ('      - name: x\n        with: {"a":"x}\n', '      - "\n'),
+        ('      - name: x\n        with: [a, "]"\n', "      - ]\n"),
+        ("      - name: x\n        with: [[a], [b\n", "      - ]]\n"),
+        ('      - name: x\n        with: [["]]"\n', "      - ]]\n"),
+        ("      - name: x\n        with: {a: |\n", "      - }\n"),
+        ("      - name: x\n        with: [a,\n", "      - b]\n"),
+        ("      - name: x\n        with: {a: 1,\n", "      - b: 2}\n"),
+        ('      - name: x\n        with: {a: "\n', '      - "}\n'),
+        ('      - name: x\n        with: [a, "\n', '      - "]\n'),
+        ('      - name: x\n        with: {a: [1, "\n', '      - "]}\n'),
+        ('      - name: x\n        env: {"k": "\n', '      - "}\n'),
+        ('      - name: "a \\" b\n', '      - "\n'),
+        ("      - name: 'it''s\n", "      - '\n"),
+        # a block scalar's content ends at the column of the key that opened it
+        ('      - run: |\n        x: "\n', '      - "\n'),
+        ('      - name: x\n        run: >-\n        y: "\n', '      - "\n'),
+    ],
+)
+def test_a_quote_or_flow_value_left_open_cannot_swallow_an_existing_step(opener, closer):
+    # Each inserted line is a whole step, yet YAML reads `proof A` as text inside the value.
+    head = BASE_CI.replace(_BEFORE_A, opener + _BEFORE_A, 1).replace(_AFTER_A, _AFTER_A + closer, 1)
+    problems = cp.ci_yml_violations(BASE_CI, head)
+    # the line that opens the value is named (the closing line opens one of its own as well)
+    opening = opener.rstrip("\n").split("\n")[-1].strip()
+    assert any(_LEFT_OPEN in p and repr(opening) in p for p in problems), problems
+    assert cp._lines_left_open(opener) == [opener.rstrip("\n").split("\n")[-1]]
+
+
+def test_a_new_job_cannot_leave_a_quote_open_over_an_existing_job():
+    head = (
+        BASE_CI.replace(
+            "  db-integration:\n",
+            '  aa:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "x\n  db-integration:\n',
+            1,
+        )
+        + '  zz:\n    runs-on: ubuntu-latest\n    steps:\n      - run: y"\n'
+    )
+    assert any(_LEFT_OPEN in p for p in cp.ci_yml_violations(BASE_CI, head))
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        '      - name: "Prove x: y"\n        run: echo "hi\n',
+        "      - name: q\n        if: \"github.event_name == 'pull_request'\"\n        run: x\n",
+        '      - name: f\n        with: {a: 1, b: [2, 3], c: "d, e"}\n        run: x\n',
+        "      - name: s\n        with: ['a', \"b\", {c: 'd'}]\n        run: x\n",
+        "      - name: py\n        run: python -c 'print(\"a\")'\n",
+        '      - name: esc\n        run: "a \\" b"\n',
+        "      - name: dq\n        run: 'it''s'\n",
+        '      - name: c\n        run: x # an odd quote "\n',
+        '      - name: t\n        run: !!str "x"\n',
+        "      - name: k\n        env:\n          \"KEY\": 'v'\n        run: x\n",
+        "      - name: m\n        run: a:b\n",
+        '      - name: m\n        run: a:"b\n',
+        '      - name: d\n        run: -"x\n',
+        "      - name: h\n        with: [a#b]\n",
+        '      - name: c\n        run: x # "a: "b\n',
+        '      - name: e\n        run: echo a, "b\n',
+        "      - name: e\n        run: echo [x\n",
+        '      - name: e\n        run: echo a], "b\n',
+        "      - name: s\n        run: 'a\\' b\n",
+        # inside a block scalar any text is content, whatever quotes it holds
+        '      - name: py\n        run: |\n          print("a: "\n          x = {\n'
+        "          y = [\n",
+        "      - name: fold\n        run: >\n          it's: [\n\n          more: \"x\n",
+        '      - run: |2\n          print("x\n',
+    ],
+)
+def test_a_value_closed_on_its_line_or_inside_a_block_scalar_is_allowed(step):
+    head = BASE_CI.replace(_AFTER_A, _AFTER_A + step, 1)
+    assert cp.ci_yml_violations(BASE_CI, head) == []
+
+
+def test_a_value_the_base_already_leaves_open_is_not_the_pr_s():
+    base = BASE_CI.replace(_BEFORE_A, '      - name: "multi\n          line"\n' + _BEFORE_A, 1)
+    head = base.replace(_AFTER_A, _AFTER_A + "      - name: B\n        run: b\n", 1)
+    assert cp._lines_left_open(base) == ['      - name: "multi']
+    assert not any(_LEFT_OPEN in p for p in cp.ci_yml_violations(base, head))
+
+
+@pytest.mark.parametrize(
+    "line,expected",
+    [
+        ('        run: "a""', (False, None)),
+        ('        run: "a" "b', (False, None)),
+        ("        |", (False, 8)),
+        ("      - - |", (False, 8)),
+        ("      - run: >-", (False, 8)),
+        ("      ? |", (False, 6)),
+    ],
+)
+def test_a_line_is_read_the_way_yaml_reads_it(line, expected):
+    assert cp._scan_line(line) == expected
+
+
+def test_the_real_workflow_leaves_no_value_open():
+    assert cp._lines_left_open((ROOT / ".github/workflows/ci.yml").read_text()) == []
 
 
 GOV_CI = BASE_CI.replace(
@@ -986,10 +1102,26 @@ def test_every_integration_job_is_scope_gated_and_nothing_else_is():
 
 def test_workflow_supersedes_older_runs_of_the_same_pr():
     text = CI.read_text()
-    assert re.search(
-        r"^concurrency:\n  group: ci-\$\{\{ github\.event\.pull_request\.number", text, re.M
+    group = re.search(
+        r"^concurrency:\n(?:  #.*\n)*  group: (.*)\n  cancel-in-progress: (.*)$", text, re.M
     )
-    assert "cancel-in-progress: true" in text
+    assert group and group.group(1).startswith("ci-${{ github.event.pull_request.number || ")
+    # only a pull request's run cancels; a scheduled run has a group of its own and is never
+    # cancelled (a nightly another run cancels hides a red main)
+    assert group.group(2) == "${{ github.event_name == 'pull_request' }}"
+    assert (
+        "(github.event_name == 'schedule' && format('schedule-{0}', github.run_id))"
+        in group.group(1)
+    )
+
+
+def test_the_scheduled_secret_sweep_is_never_cancelled():
+    text = (ROOT / ".github/workflows/secret-sweep.yml").read_text()
+    group = re.search(r"^concurrency:\n  group: (.*)\n  cancel-in-progress: (.*)$", text, re.M)
+    assert group and group.group(1).startswith(
+        "secret-sweep-${{ github.event_name == 'schedule' && format('schedule-{0}', github.run_id)"
+    )
+    assert group.group(2) == "${{ github.event_name == 'push' }}"
 
 
 def test_policy_and_verdict_run_the_base_branch_copy():
@@ -1460,3 +1592,71 @@ def test_an_edit_of_an_existing_line_is_still_rejected_against_the_merge_base(
     monkeypatch.chdir(tmp_path)
     problems = cp.ci_yml_violations(cp.ci_yml_base_text("main"), wf.read_text())
     assert any("modified, not only extended" in p for p in problems)
+
+
+# A proof that starts a first-party entry point as a subprocess (`"-m", "app.x"`) does not import
+# it, and the selector reads only the test's text: the proof names, in an EXERCISES constant, every
+# first-party module that entry point imports, or a change there never selects its job (2026-12-09:
+# FTF-0103A's live proof was red for a week behind a CLI that started importing packages.security).
+_CLI_ARG = re.compile(r'"-m",\s*"(app(?:\.\w+)+)"')
+
+
+def _module_file(module: str) -> Path | None:
+    parts = module.split(".")
+    base = ROOT / "apps" / "api" / Path(*parts) if parts[0] == "app" else ROOT / Path(*parts)
+    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _first_party_imports(module: str) -> set[str]:
+    """Every first-party module `module` imports, followed through each one (by the source)."""
+    seen: set[str] = set()
+    todo = [module]
+    while todo:
+        name = todo.pop()
+        path = _module_file(name)
+        if name in seen or path is None:
+            continue
+        seen.add(name)
+        package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                todo += [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    stem = package.split(".")[: len(package.split(".")) - node.level + 1]
+                    base = ".".join(stem + ([node.module] if node.module else []))
+                else:
+                    base = node.module or ""
+                todo += [base] + [f"{base}.{a.name}" for a in node.names]
+    return {m for m in seen if m.split(".")[0] in ("app", "packages", "workers")}
+
+
+def _as_path(module: str) -> str:
+    return ("apps/api/" if module.startswith("app.") else "") + module.replace(".", "/")
+
+
+def test_a_proof_that_runs_an_api_entry_point_names_what_it_imports():
+    _, blocks = cp._job_blocks((ROOT / ".github/workflows/ci.yml").read_text())
+    proofs = {t for b in blocks.values() for t in cp.TEST_PATH.findall(b) if t.endswith(".py")}
+    checked = 0
+    for proof in sorted(proofs):
+        text = (ROOT / proof).read_text(encoding="utf-8")
+        prefixes = cp._module_prefixes(text, proof)
+        for entry in _CLI_ARG.findall(text):
+            checked += 1
+            unseen = sorted(
+                m
+                for m in _first_party_imports(entry)
+                if not any(_as_path(m) == p or _as_path(m).startswith(p + "/") for p in prefixes)
+            )
+            assert not unseen, f"{proof} runs {entry}; add to its EXERCISES: {unseen}"
+    assert checked >= 2  # FTF-0103A's membership CLI and FTF-0909's qualification report
+
+
+def test_the_import_walk_follows_relative_and_package_imports():
+    found = _first_party_imports("app.auth.membership_admin_cli")
+    assert {"app.auth.membership_store", "packages.security.boundary_database"} <= found
+    assert "app.auth.membership_admin_cli" in found and "sqlalchemy" not in found
