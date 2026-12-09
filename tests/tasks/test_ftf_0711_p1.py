@@ -302,6 +302,17 @@ def part_a_validation() -> None:
         and record(Session(), train=[], evals=[], memory=[], publication_generation=1) == 0,
     )
     check(
+        "A11b",
+        "a holder of exactly 128 characters is accepted",
+        record(Session(), holder_ref="h" * 128) == 3,
+    )
+    exact = [TRAIN] * (rm.MAX_POINTS - 2)
+    check(
+        "A11c",
+        f"exactly {rm.MAX_POINTS} points are accepted (the bound is inclusive)",
+        record(Session(), train=exact, evals=[EVAL], memory=[MEMORY]) == rm.MAX_POINTS,
+    )
+    check(
         "A12",
         "an integer loss is a number (stored as a float)",
         record(
@@ -348,6 +359,12 @@ def part_b_mapping() -> None:
             check("B3", f"{label} propagates untouched (got {mapped.code})", False)
         except type(error):
             check("B3", f"{label} propagates untouched", True)
+        else:
+            check(
+                "B3",
+                f"{label} propagates untouched (got no error: a write reported as done)",
+                False,
+            )
     orig = _Orig("ERROR: training_metrics_stale_epoch", None)
     refused(
         "B4",
@@ -502,6 +519,8 @@ def part_c_migration() -> None:
         "l.organization_id IS DISTINCT FROM NEW.organization_id" in text
         and "l.state IS DISTINCT FROM 'active'" in text
         and "hb.reaped_at IS NOT NULL" in text
+        and "hb.lease_id = NEW.lease_id AND hb.expires_at <= now()" in text
+        and "hb.job_id = NEW.job_id AND hb.fencing_epoch > NEW.fencing_epoch" in text
         and "l.holder_ref IS DISTINCT FROM NEW.holder_ref OR l.fencing_epoch IS DISTINCT FROM NEW.fencing_epoch"
         in text
         and "hb.project_id = NEW.project_id AND hb.job_id = NEW.job_id" in text
@@ -728,12 +747,150 @@ def part_e_devices() -> None:
         "the worker's CPU device index is the store's",
         tj.CPU_DEVICE_INDEX == rm.CPU_DEVICE_INDEX,
     )
+    for spelling in ("CUDA", " cuda", "gpu", "CPU"):
+        try:
+            tj._metric_points(receipt(spelling, (0,), (100,)))
+        except ValueError:
+            check("E5", f"a device spelled {spelling!r} is refused, never guessed", True)
+        else:
+            check("E5", f"a device spelled {spelling!r} is refused, never guessed", False)
+
+
+# --- F: the reader and the worker binding --------------------------------------------------------
+def part_f_reader_and_binding() -> None:
+    from sqlalchemy.dialects import postgresql
+    from workers.training import heartbeat_binding as hb
+    from workers.training import worker_heartbeat as wh
+
+    seen: list[Any] = []
+    stored_row = rm.RunMetricsRow(
+        organization_id=ORG, project_id=PROJECT, job_id=JOB, publication_generation=2,
+        kind=rm.KIND_TRAIN, step=3, device_index=0, lease_id=LEASE, holder_ref="holder-1",
+        fencing_epoch=9, epoch=0.5, loss=1.5, learning_rate=0.01, grad_norm=2.0,
+        trainable_tokens=30, eval_loss=None, peak_memory_bytes=None,
+    )  # fmt: skip
+
+    def scoped(session: Any, organization_id: uuid.UUID, statement: Any) -> Any:
+        seen.append((organization_id, statement))
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [stored_row]))
+
+    real_scoped = rm.execute_tenant_scoped
+    rm.execute_tenant_scoped = scoped
+    try:
+        found = rm.metrics_for(Session(), TenantContext(organization_id=ORG), JOB)
+    finally:
+        rm.execute_tenant_scoped = real_scoped
+    compiled = seen[0][1].compile(dialect=postgresql.dialect()) if seen else None
+    sql = str(compiled) if compiled is not None else ""
+    params = dict(compiled.params) if compiled is not None else {}
+    check(
+        "F1",
+        f"metrics_for reads this organization's rows of this job only ({params})",
+        seen[0][0] == ORG
+        and "training_run_metrics.organization_id = %(organization_id_1)s" in sql
+        and "training_run_metrics.job_id = %(job_id_1)s" in sql
+        and params.get("organization_id_1") == ORG
+        and params.get("job_id_1") == JOB,
+    )
+    check(
+        "F2",
+        "...ordered by generation, kind, step and device",
+        "ORDER BY training_run_metrics.publication_generation, training_run_metrics.kind, "
+        "training_run_metrics.step, training_run_metrics.device_index" in sql,
+    )
+    check(
+        "F3",
+        f"...and returns the stored numbers as they are ({found})",
+        found
+        == [
+            rm.StoredMetric(
+                publication_generation=2,
+                kind=rm.KIND_TRAIN,
+                step=3,
+                device_index=0,
+                fencing_epoch=9,
+                epoch=0.5,
+                loss=1.5,
+                learning_rate=0.01,
+                grad_norm=2.0,
+                trainable_tokens=30,
+                eval_loss=None,
+                peak_memory_bytes=None,
+            )
+        ],  # fmt: skip
+    )
+
+    calls: list[dict[str, Any]] = []
+    answer: list[Any] = [17]
+
+    def fake_record(session: Any, context: Any, **kwargs: Any) -> int:
+        calls.append({"context": context, **kwargs})
+        if isinstance(answer[0], BaseException):
+            raise answer[0]
+        return int(answer[0])
+
+    @contextlib.contextmanager
+    def fake_session(factory: Any, context: Any) -> Any:
+        yield Session()
+
+    store = hb.SqlHeartbeatStore.__new__(hb.SqlHeartbeatStore)
+    store._session_factory = None
+    store._context = TenantContext(organization_id=ORG)
+    store._actor = ACTOR
+    real = (hb.record_run_metrics, hb.tenant_scoped_session_for)
+    hb.record_run_metrics, hb.tenant_scoped_session_for = fake_record, fake_session
+    try:
+        written = store.record_run_metrics(
+            LEASE, project_id=PROJECT, job_id=JOB, holder_ref="holder-1", fencing_epoch=7,
+            publication_generation=3, train=[(1, 0.5, 2.5, 0.001, 1.25, 40)],
+            evals=[(0, 2.75)], memory=[(-1, 99)],
+        )  # fmt: skip
+        args = calls[0] if calls else {}
+        check(
+            "F4",
+            f"the binding returns the store's count and passes every identity through ({written})",
+            written == 17
+            and args.get("context") == TenantContext(organization_id=ORG)
+            and (args.get("project_id"), args.get("job_id"), args.get("lease_id"))
+            == (PROJECT, JOB, LEASE)
+            and (
+                args.get("holder_ref"),
+                args.get("fencing_epoch"),
+                args.get("publication_generation"),
+            )
+            == ("holder-1", 7, 3)
+            and args.get("actor") == ACTOR,
+        )
+        check(
+            "F5",
+            "...as the store's own point types, field for field",
+            args.get("train") == [TRAIN]
+            and args.get("evals") == [rm.EvalMetric(step=0, eval_loss=2.75)]
+            and args.get("memory") == [rm.MemoryMetric(device_index=-1, peak_memory_bytes=99)],
+        )
+        answer[0] = rm.RunMetricsError("stale_epoch")
+        try:
+            store.record_run_metrics(
+                LEASE, project_id=PROJECT, job_id=JOB, holder_ref="holder-1", fencing_epoch=7,
+                publication_generation=3, train=[], evals=[], memory=[],
+            )  # fmt: skip
+        except wh.HeartbeatRefused as refused:
+            check(
+                "F6",
+                f"a store refusal is HeartbeatRefused with its code ({refused.code})",
+                refused.code == "stale_epoch",
+            )
+        else:
+            check("F6", "a store refusal is HeartbeatRefused with its code (got none)", False)
+    finally:
+        hb.record_run_metrics, hb.tenant_scoped_session_for = real
 
 
 def main() -> None:
     logging.disable(logging.CRITICAL)
     # Cheapest first: under the mutation gate the first failed check ends the run.
     part_e_devices()
+    part_f_reader_and_binding()
     part_a_validation()
     part_b_mapping()
     part_d_wiring()

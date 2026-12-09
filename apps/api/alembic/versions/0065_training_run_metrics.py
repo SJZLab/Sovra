@@ -19,9 +19,10 @@ present (IS NOT NULL: a CHECK passes when its comparison with NULL is unknown), 
 bounds). Identity columns are ids, the holder reference and integers.
 
 The current worker generation: the BEFORE INSERT guard accepts a row only for a lease of the row's
-organization that is ACTIVE and not claimed for reaping, at the row's holder and fencing epoch,
-whose heartbeat binds it to the row's project and job; and only when no row of a LATER publication
-generation exists for the job. Else it raises (SQLSTATE 23514):
+organization that is ACTIVE, not claimed for reaping and whose heartbeat has not expired, at the
+row's holder and fencing epoch, with no lease of a LARGER fencing epoch bound to the same job (a
+replaced worker), whose heartbeat binds it to the row's project and job; and only when no row of a
+LATER publication generation exists for the job. Else it raises (SQLSTATE 23514):
 `training_metrics_lease_not_found`, `training_metrics_lease_not_active`,
 `training_metrics_stale_epoch`, `training_metrics_not_this_job`,
 `training_metrics_stale_generation`. It stamps `recorded_at` with the database clock.
@@ -120,8 +121,18 @@ GUARD_SQL = (
     "AND hb.reaped_at IS NOT NULL) THEN "
     + _raise("training_metrics_lease_not_active")
     + " END IF; "
+    # A lease whose heartbeat has expired is a worker that stopped beating: its numbers are not
+    # the current generation's, even before the reaper claims it.
+    f"IF EXISTS (SELECT 1 FROM {HEARTBEATS} hb WHERE hb.lease_id = NEW.lease_id "
+    "AND hb.expires_at <= now()) THEN " + _raise("training_metrics_lease_not_active") + " END IF; "
     "IF l.holder_ref IS DISTINCT FROM NEW.holder_ref "
     "OR l.fencing_epoch IS DISTINCT FROM NEW.fencing_epoch THEN "
+    + _raise("training_metrics_stale_epoch")
+    + " END IF; "
+    # A newer lease (a larger fencing epoch: epochs come from one sequence) is bound to the same
+    # job by its own heartbeat: this worker was replaced, and its numbers are a stale worker's.
+    f"IF EXISTS (SELECT 1 FROM {HEARTBEATS} hb WHERE hb.organization_id = NEW.organization_id "
+    "AND hb.job_id = NEW.job_id AND hb.fencing_epoch > NEW.fencing_epoch) THEN "
     + _raise("training_metrics_stale_epoch")
     + " END IF; "
     # The lease's first beat bound it to one project and job: only that job's numbers.

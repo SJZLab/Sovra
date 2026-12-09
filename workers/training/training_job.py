@@ -434,11 +434,15 @@ def _metric_points(
     ]
     evals = [(p.step, p.eval_loss) for p in receipt.eval_metrics]
     peaks = receipt.preflight_memory.peak_bytes
-    if receipt.preflight_memory.device == "cuda":
+    device = receipt.preflight_memory.device
+    if device == "cuda":
         # per qualified GPU, in the order of the receipt's GPU indices
         memory = [(index, peak) for index, peak in zip(receipt.gpu_indices, peaks, strict=True)]
-    else:
+    elif device == "cpu":
         memory = [(CPU_DEVICE_INDEX, peak) for peak in peaks]
+    else:
+        # exactly "cuda" or "cpu": any other spelling is never guessed into a device index
+        raise ValueError("preflight_memory_device_unknown")
     return train, evals, memory
 
 

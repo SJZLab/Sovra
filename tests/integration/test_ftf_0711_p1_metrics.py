@@ -28,6 +28,10 @@ checkpoints every 4 steps.
   - L5 a resume after a kill right after checkpoint 4 writes generation 2 (its own steps) and
     leaves every generation-1 row exactly as it was; a generation-1 write after that is
     `stale_generation`.
+  - L6 only the job's current worker generation reports: the replaced worker's lease, still
+    active and beating, is `stale_epoch` for a later and for the current generation; the current
+    lease with an expired heartbeat, and claimed for reaping, is `lease_not_active`. Nothing is
+    stored by any of them.
 
 Requires SOVRA_DATABASE_URL (migration-owner role) and SOVRA_APP_DB_PASSWORD.
 Run as CI does: uv run --no-sync python3 tests/integration/test_ftf_0711_p1_metrics.py --object-store seaweedfs
@@ -438,7 +442,70 @@ def section_status_unchanged(live: Any) -> None:
     )
 
 
-def section_resume(job: Job) -> None:
+def section_replaced(job: Job, current: tuple[Any, str]) -> None:
+    """L6: the worker generation is the job's newest lease, beating and not reaped. Each state is
+    set on the real heartbeat rows as the migration owner (guards off), then written as
+    `sovra_app` through the store; nothing is stored by any of them."""
+    live = job.live
+    lease, holder = current
+    hb = "compute_lease_heartbeats"
+    before = total(live)
+    point = [
+        rm.TrainMetric(
+            step=777, epoch=1.0, loss=1.0, learning_rate=0.0, grad_norm=0.0, trainable_tokens=1
+        )
+    ]
+    # The replaced worker's lease still beats (its heartbeat is pushed into the future), is not
+    # reaped and is held at its own holder and epoch: a newer lease is bound to the same job.
+    live.owner_forced(
+        f"UPDATE {hb} SET expires_at = now() + interval '10 minutes' WHERE lease_id = CAST(:l AS uuid)",
+        l=job.lease.lease_id,
+    )
+    _r, error = write(live, live.w.ctx, **job.common(publication_generation=3, train=point))
+    check(
+        f"L6 a replaced worker (its lease active and beating, a newer lease bound to the job): stale_epoch ({code_of(error)})",
+        code_of(error) == "stale_epoch",
+    )
+    _r, error = write(live, live.w.ctx, **job.common(publication_generation=2, train=point))
+    check(
+        f"L6 ...nor into the current generation the newer lease wrote ({code_of(error)})",
+        code_of(error) == "stale_epoch",
+    )
+    # The current lease's heartbeat expired (not yet reaped): a worker that stopped beating.
+    live.owner_forced(
+        f"UPDATE {hb} SET expires_at = now() - interval '1 second' WHERE lease_id = CAST(:l AS uuid)",
+        l=lease.lease_id,
+    )
+    _r, error = write(
+        live,
+        live.w.ctx,
+        **job.common(lease=lease, holder=holder, publication_generation=3, train=point),
+    )
+    check(
+        f"L6 the current lease with an expired heartbeat: lease_not_active ({code_of(error)})",
+        code_of(error) == "lease_not_active",
+    )
+    # The current lease claimed for reaping (its heartbeat otherwise live).
+    live.owner_forced(
+        f"UPDATE {hb} SET expires_at = now() + interval '10 minutes', reaped_at = now(), "
+        "reap_request_id = 'req-reap-0711' WHERE lease_id = CAST(:l AS uuid)",
+        l=lease.lease_id,
+    )
+    _r, error = write(
+        live,
+        live.w.ctx,
+        **job.common(lease=lease, holder=holder, publication_generation=3, train=point),
+    )
+    check(
+        f"L6 the current lease claimed for reaping: lease_not_active ({code_of(error)})",
+        code_of(error) == "lease_not_active",
+    )
+    check(
+        f"L6 nothing was stored by any of them ({total(live)} vs {before})", total(live) == before
+    )
+
+
+def section_resume(job: Job) -> tuple[Any, str]:
     live = job.live
     before = stored(live, job.id)
     output = job.directory / "output"
@@ -498,6 +565,7 @@ def section_resume(job: Job) -> None:
         code_of(error) == "stale_generation",
     )
     check("L5 ...nothing stored", stored(live, job.id) == after)
+    return lease, holder
 
 
 def main() -> None:
@@ -529,7 +597,8 @@ def main() -> None:
             section_isolation(job)
             section_refusals(job)
             section_status_unchanged(live)
-            section_resume(job)
+            current = section_resume(job)
+            section_replaced(job, current)
     finally:
         shutil.rmtree(live.work, ignore_errors=True)
     finish()
