@@ -794,6 +794,7 @@ def section_fault(live: Live) -> None:
         check(
             f"L5 the stored bytes changed after the lock: typed refusal from the mount ({code} {result})",
             code == cli.EXIT_BLOCKED
+            and result.get("status") == "BLOCKED"
             and result.get("code") in ("source_unreadable", "record_content_changed"),
         )
         beat = live.beats(lease.lease_id)
