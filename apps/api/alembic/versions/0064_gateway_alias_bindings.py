@@ -33,7 +33,7 @@ Downgrade refuses while any binding is live (`registering` or `registered`): dro
 would forget a registration the gateway still holds.
 
 Revision ID: 0064_gateway_alias_bindings
-Revises: 0062_tool_call_parser
+Revises: 0063_case_status_reason_pair
 Create Date: 2026-12-09
 """
 
@@ -45,7 +45,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "0064_gateway_alias_bindings"
-down_revision = "0062_tool_call_parser"
+down_revision = "0063_case_status_reason_pair"
 branch_labels = None
 depends_on = None
 
