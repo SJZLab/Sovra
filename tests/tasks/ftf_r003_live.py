@@ -182,7 +182,7 @@ def storage_environment() -> dict[str, str]:
 # `training-job prepare` waits on its work thread. A fault that stops that thread from starting
 # or from reporting leaves the command waiting for ever, so a proof bounds it: past the bound the
 # proof process ends RED at once (the longest real prepare in these proofs is seconds).
-PREPARE_BOUND_SECONDS = 30.0
+PREPARE_BOUND_SECONDS = 15.0
 
 
 def _hung(argv: list[str], bound: float) -> None:

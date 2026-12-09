@@ -1680,6 +1680,39 @@ def wiring_suite() -> None:
         and (endpoint.scheme, endpoint.host, endpoint.port) == ("http", "uploads.internal", 8333),
     )
     check("H6c ...and partly configured it has none", partly is None)
+    import app.datasets.dataset_object_source as object_source
+    from app.datasets.direct_object_storage_upload import UploadStorageSettings
+
+    reads: list[tuple[str, str]] = []
+
+    class Client:
+        def stream_object_windows(self, bucket: str, key: str, **_kw: Any) -> Iterator[bytes]:
+            reads.append((bucket, key))
+            yield b"abc"
+
+    the_client = Client()
+    saved_client = UploadStorageSettings.client
+    UploadStorageSettings.client = lambda self: the_client  # type: ignore[method-assign,assignment,return-value]
+    recording.session_factory_from_environment = lambda environ: FACTORY  # type: ignore[assignment]
+    try:
+        built = cli._sql_job_source(upload, ORG)._storage()
+    finally:
+        recording.session_factory_from_environment = saved
+        UploadStorageSettings.client = saved_client  # type: ignore[method-assign]
+    got_bytes = (
+        b"".join(object_source._stream(built, "datasets/train.jsonl", 3))
+        if type(built).__name__ == "DatasetObjectStorage"
+        else None
+    )
+    check(
+        f"H6d the storage the entry point builds holds the settings' own client and bucket, and "
+        f"a read goes to that bucket through that client ({built} {reads} {got_bytes!r})",
+        type(built).__name__ == "DatasetObjectStorage"
+        and built.client is the_client
+        and built.bucket == "sovra-uploads"
+        and reads == [("sovra-uploads", "datasets/train.jsonl")]
+        and got_bytes == b"abc",
+    )
     case = fix.build()
     stores = Stores(case)
     with patched(stores):
@@ -1741,14 +1774,147 @@ def wiring_suite() -> None:
         and set(vars(tj.HardwareProfiles)) >= {"leased_profile"}
         and set(vars(tp.JobSource)) >= {"resolve"},
     )
+    # FTF-R003-P5b's fix, without a database: the REAL `SqlHeartbeatStore.recorder` and the REAL
+    # `record_trainer`, over a session double that keeps what reaches the insert and the audit.
+    from workers.training import heartbeat_binding as hb
+    from workers.training.process_identity import TrainerIdentity
+
+    import app.compute.lease_trainer_store as trainer_store
+    from app.compute.lease_heartbeat_store import HeartbeatSettings
+
+    class Session:
+        def __init__(self) -> None:
+            self.added: list[Any] = []
+            self.nested = 0
+
+        @contextlib.contextmanager
+        def begin_nested(self) -> Iterator[None]:
+            self.nested += 1
+            yield
+
+        def add(self, row: Any) -> None:
+            self.added.append(row)
+
+        def flush(self) -> None:
+            return None
+
+    session = Session()
+    opened: list[tuple[Any, Any]] = []
+    audits: list[dict[str, Any]] = []
+
+    @contextlib.contextmanager
+    def scoped(factory: Any, context: Any) -> Iterator[Any]:
+        opened.append((factory, context.organization_id))
+        yield session
+
+    lease_id = uuid.uuid4()
+    host, boot = "ab" * 32, "01234567-89ab-cdef-0123-456789abcdef"
+    identity = TrainerIdentity(
+        host_id=host, boot_id=boot, pgid=4242, leader_pid=4242, leader_start_ticks=99
+    )
+    sql_store = hb.SqlHeartbeatStore(
+        FACTORY, ORG, settings=HeartbeatSettings(), server_key=None, request_id="request-9"
+    )
+    saved_scope, saved_audit = hb.tenant_scoped_session_for, trainer_store.write_audit_event
+    hb.tenant_scoped_session_for = scoped  # type: ignore[assignment]
+    trainer_store.write_audit_event = lambda s, **kw: audits.append(kw)  # type: ignore[assignment]
+    try:
+        record = sql_store.recorder(lease_id, holder_ref="Holder-9", fencing_epoch=7)
+        answered = record(identity) if callable(record) else "no recorder"
+    finally:
+        hb.tenant_scoped_session_for, trainer_store.write_audit_event = saved_scope, saved_audit
+    row = session.added[0] if len(session.added) == 1 else None
+    written = row and (
+        type(row).__name__,
+        row.lease_id,
+        row.organization_id,
+        row.holder_ref,
+        row.fencing_epoch,
+        row.host_id,
+        row.boot_id,
+        row.pgid,
+        row.leader_pid,
+        row.leader_start_ticks,
+    )
+    check(
+        f"H13 the real store's recorder writes one trainer row for exactly the holder and epoch "
+        f"it was given, in this store's organization and session factory ({written} {opened})",
+        callable(record)
+        and answered is None
+        and written == ("LeaseTrainerRow", lease_id, ORG, "Holder-9", 7, host, boot, 4242, 4242, 99)
+        and session.nested == 1
+        and opened == [(FACTORY, ORG)],
+    )
+    check(
+        f"H14 ...audited as the worker with this store's request id ({audits})",
+        len(audits) == 1
+        and (audits[0]["organization_id"], audits[0]["actor_type"], audits[0]["request_id"])
+        == (ORG, "worker", "request-9")
+        and audits[0]["resource_id"] == str(lease_id)
+        and audits[0]["details"] == {"fencing_epoch": 7, "pgid": 4242},
+    )
     check(
         "H9 the old stage is gone",
         not (ROOT / "workers" / "training" / "training_run.py").exists(),
     )
 
 
+def work_thread_suite() -> None:
+    """`_Work` on its own, each wait bounded here: a start that never starts, a run that never
+    runs and an inverted wait fail in seconds (the command itself would wait for ever)."""
+    import subprocess
+
+    def waited(work: Any, timeout: float) -> object:
+        try:
+            return work.wait(timeout)
+        except subprocess.TimeoutExpired:
+            return "timeout"
+
+    work = tp._Work(lambda w: "digest")
+    work.start()
+    answer = waited(work, 5.0)
+    check(
+        f"W1 a started work runs its body and reports it: wait is 0, the digest is the body's, "
+        f"done and began_or_done are set ({answer} {work.digest})",
+        answer == 0
+        and work.digest == "digest"
+        and work.error is None
+        and work.done(0)
+        and work.began_or_done.is_set(),
+    )
+    release = threading.Event()
+    slow = tp._Work(lambda w: str(release.wait(10.0)))
+    slow.start()
+    early = waited(slow, 0.2)
+    not_done = slow.done(0)
+    release.set()
+    late = waited(slow, 5.0)
+    check(
+        f"W2 a wait on unfinished work times out and says so; once the body ends it is 0 "
+        f"({early} {not_done} {late})",
+        early == "timeout" and not_done is False and late == 0 and slow.digest == "True",
+    )
+    failure = ValueError("x")
+
+    def fails(w: Any) -> str:
+        raise failure
+
+    broken = tp._Work(fails)
+    broken.start()
+    answer = waited(broken, 5.0)
+    check(
+        f"W3 a body that raises is handed over, not lost ({answer} {broken.error!r})",
+        answer == 0 and broken.error is failure and broken.digest is None,
+    )
+    if FAILURES:
+        # Every later suite waits on this thread through the command: stop here, typed.
+        print("\n".join(FAILURES))
+        sys.exit(1)
+
+
 def main() -> None:
     logging.disable(logging.CRITICAL)
+    work_thread_suite()
     happy_suite()
     before_work_suite()
     source_suite()
