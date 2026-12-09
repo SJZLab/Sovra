@@ -6,7 +6,7 @@ restricted `sovra_app` role, with the real pinned Axolotl on CPU.
 
 Both commands are started through the worker's own entry point
 (`workers.training.__main__.main`) with the environment a worker has (`SOVRA_DATABASE_URL` = the
-application role, `SOVRA_STORAGE_*`, `SOVRA_TRAINING_WORK_DIR`). Real, written by the real stores:
+application role, `SOVRA_UPLOAD_S3_*`, `SOVRA_STORAGE_S3_*`, `SOVRA_TRAINING_WORK_DIR`). Real, written by the real stores:
 
   - four datasets created through the FTF-0501 upload store with REAL JSONL bytes, their
     mappings proposed and approved, a split manifest proposed and locked through the FTF-0519
@@ -18,7 +18,7 @@ application role, `SOVRA_STORAGE_*`, `SOVRA_TRAINING_WORK_DIR`). Real, written b
 
 Where the bytes live. `--object-store seaweedfs` (the CI job `training-prepare-integration`): the
 dataset bytes are in the live SeaweedFS bucket and the command reads them with the upload-store
-client it builds itself from `SOVRA_STORAGE_*` (no seam). Without the flag (a machine with no
+client it builds itself from `SOVRA_UPLOAD_S3_*` (no seam). Without the flag (a machine with no
 object store): the dataset bytes are in the P5a storage stand-in, handed to the REAL `SqlJobSource`
 the command would build. In both, the base artifact is fetched from the FTF-0706 store stand-in at
 the entry point's `ARTIFACT_FETCH` seam and the job identity key is the secret manager's, swapped
@@ -107,6 +107,21 @@ HOLDER, WORKER = "holder-r003p5b", "worker-r003p5b"
 HEARTBEATS = "compute_lease_heartbeats"
 
 
+def s3_fixture() -> tuple[Any, Any]:
+    """The live SeaweedFS S3 endpoint and its identity, booted from the compose `s3` service when
+    it is not already reachable (tests/integration/test_ftf_0706_base_artifact_loading_s3.py's
+    own helpers). No docker and no reachable store is a failure here, never a skip."""
+    s3 = _load("ftf_0706_s3_live", "tests/integration/test_ftf_0706_base_artifact_loading_s3.py")
+    endpoint, credentials = s3._endpoint_and_credentials()
+    try:
+        s3._wait_for_tcp(endpoint.host, endpoint.port, 3.0)
+    except TimeoutError:
+        s3.compose("up", "-d", "s3")
+        s3._wait_for_tcp(endpoint.host, endpoint.port, 90.0)
+    s3._wait_for_http(endpoint)
+    return endpoint, credentials
+
+
 def check(description: str, condition: object) -> None:
     CHECKS[0] += 1
     if not condition:
@@ -166,10 +181,11 @@ class Live:
 
     # ---- storage ---------------------------------------------------------------------------
     def _storage_environment(self) -> dict[str, str]:
-        if self.object_store == "seaweedfs":
-            return {k: v for k, v in os.environ.items() if k.startswith("SOVRA_STORAGE_")}
+        """The base-artifact connection is the fixture's (its fetch is the stand-in store's);
+        with a live object store, the upload-store variables name its endpoint and a bucket of
+        this run."""
         connection = fix.fx.CONNECTION
-        return {
+        environ = {
             "SOVRA_STORAGE_S3_SCHEME": connection.endpoint.scheme,
             "SOVRA_STORAGE_S3_HOST": connection.endpoint.host,
             "SOVRA_STORAGE_S3_PORT": str(connection.endpoint.port),
@@ -177,16 +193,35 @@ class Live:
             "SOVRA_STORAGE_S3_ACCESS_KEY": connection.credentials.access_key,
             "SOVRA_STORAGE_S3_SECRET_KEY": connection.credentials.secret_key,
         }
+        if self.object_store == "seaweedfs":
+            endpoint, credentials = s3_fixture()
+            environ.update(
+                {
+                    "SOVRA_UPLOAD_S3_ENDPOINT": f"{endpoint.scheme}://{endpoint.host}:{endpoint.port}",
+                    "SOVRA_UPLOAD_S3_REGION": endpoint.region,
+                    "SOVRA_UPLOAD_S3_BUCKET": f"ftf-r003-p5b-{uuid.uuid4().hex[:12]}",
+                    "SOVRA_UPLOAD_S3_ACCESS_KEY": credentials.access_key,
+                    "SOVRA_UPLOAD_S3_SECRET_KEY": credentials.secret_key,
+                }
+            )
+        return environ
 
     def _upload_datasets(self) -> None:
         """The datasets' real bytes into the live bucket, under each upload session's own key."""
         settings = UploadStorageSettings.from_env(self.environ)
-        assert settings is not None, "SOVRA_STORAGE_* must name the live object store"
+        assert settings is not None, "the upload-store variables must name the live object store"
         client = settings.client()
-        client.ensure_bucket(settings.bucket)
+        client.create_bucket(settings.bucket)
         for key, data in self.proof.storage.objects.items():
             client.put_object(settings.bucket, key, data)
         self.live_storage = DatasetObjectStorage(client=client, bucket=settings.bucket)
+        check(
+            "the dataset bytes are in the live object store (read back through its S3 API)",
+            all(
+                client.get_object(settings.bucket, key)[0] == data
+                for key, data in self.proof.storage.objects.items()
+            ),
+        )
 
     def put(self, key: str, data: bytes) -> None:
         """Replaces a dataset's stored bytes wherever the command reads them."""
@@ -195,7 +230,7 @@ class Live:
             self.live_storage.client.put_object(self.live_storage.bucket, key, data)
 
     # ---- seeding ---------------------------------------------------------------------------
-    def create_experiment(self, name: str) -> Any:
+    def create_experiment(self, name: str, **over: Any) -> Any:
         body = self.fx.body(
             hyperparameters__max_seq_length=1024,
             hyperparameters__micro_batch_size=2,
@@ -215,6 +250,9 @@ class Live:
             budget__max_wall_clock_seconds=900,
         )
         body["tokenizer"]["revision"] = self.artifact.version
+        for path, value in over.items():
+            section, key = path.split("__")
+            body[section][key] = value
         created, error = self.fx.create(name, body, f"key-{name}-{self.suffix}")
         if error is not None:
             raise error
@@ -421,9 +459,11 @@ def section_prepare_and_run(live: Live) -> None:
         == (str(live.project), job, WORKER, "local_nvidia", holder, "starting"),
     )
     after = live.counts()
+    names = (*p5a.COUNTED, "training_experiments", "trainable_artifacts", HEARTBEATS)
+    grew = {n: b - a for n, a, b in zip(names, before, after, strict=True) if a != b}
     check(
-        f"L1 prepare wrote the heartbeat row and nothing else ({before} -> {after})",
-        after[:-1] == before[:-1] and after[-1] == before[-1] + 1,
+        f"L1 prepare wrote one heartbeat row and its audit event, nothing else ({grew})",
+        grew == {"audit_events": 1, HEARTBEATS: 1},
     )
     check(f"L1 no marker is left in the work directory ({live.left()})", live.left() == [directory.name])
     prepare_seq = beat[0]["seq"]
@@ -442,7 +482,7 @@ def section_prepare_and_run(live: Live) -> None:
     started = time.monotonic()
     code, result = live.run(lease, holder, job, str(directory), digest)
     receipt = result.get("receipt", {})
-    steps = proof.role_count["train"] // 2
+    steps = -(-proof.role_count["train"] // 2)
     check(
         f"L2 run: COMPLETED on cpu by the real pinned Axolotl, {steps} steps on the stored config "
         f"({code} {result}, {time.monotonic() - started:.0f} s)",
@@ -546,9 +586,10 @@ def section_law12(live: Live) -> None:
         experiment_id=str(abroad),
     )
     check(
-        f"L4 a dataset version approved for another organization: BLOCKED "
-        f"dataset_version_not_found ({code} {result})",
-        code == cli.EXIT_BLOCKED and result.get("code") == "dataset_version_not_found",
+        f"L4 an experiment row of another organization on this organization's artifact and "
+        f"dataset version: BLOCKED at the first thing it cannot see, artifact_not_found "
+        f"({code} {result})",
+        code == cli.EXIT_BLOCKED and result.get("code") == "artifact_not_found",
     )
     check(
         "L4 ...no beat, no row, nothing mounted",
@@ -638,7 +679,7 @@ def section_fault(live: Live) -> None:
     job = str(uuid.uuid4())
     # a new experiment (another config hash, so another job directory) on the same version
     saved = live.experiment
-    live.experiment = live.create_experiment("p5b-fault")
+    live.experiment = live.create_experiment("p5b-fault", hyperparameters__max_checkpoints=49)
     try:
         live.put(key, original.replace(b"prompt", b"prompt ", 1))
         left = live.left()
