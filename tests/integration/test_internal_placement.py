@@ -3827,6 +3827,7 @@ def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None
         '"ExitCode":0' in job.stdout.replace(" ", ""),
         job.stdout[-400:],
     )
+    cors_restore_live_checks(env)
     # P15 no egress from the upload store; the same probe from the web front door (on `edge`)
     # reaches the same outside address, so the probe can fail.
     outside = ("1.1.1.1", 443)
@@ -3848,6 +3849,94 @@ def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None
         '"com.docker.network.bridge.enable_ip_masquerade":"false"' in net.stdout,
         net.stdout,
     )
+
+
+# Run inside a one-off upload-bucket container (its network, its CA, its two secret files): the
+# API's own upload identity widens the bucket's CORS rule to every origin and GET, the stated
+# limit (SeaweedFS lets any identity that may write the bucket replace its CORS rule). The keys
+# are read from the secret files, never from a command line; nothing is printed but a marker.
+_WIDEN_CORS = r"""
+import os
+from pathlib import Path
+import boto3
+from botocore.config import Config
+key = lambda n: Path("/run/secrets", n).read_text(encoding="utf-8").strip()
+s3 = boto3.client(
+    "s3",
+    endpoint_url=os.environ["SOVRA_UPLOAD_S3_ENDPOINT"],
+    region_name="us-east-1",
+    aws_access_key_id=key("sovra_s3_upload_api_access_key"),
+    aws_secret_access_key=key("sovra_s3_upload_api_secret_key"),
+    config=Config(s3={"addressing_style": "path"}),
+)
+s3.put_bucket_cors(
+    Bucket=os.environ["SOVRA_UPLOAD_S3_BUCKET"],
+    CORSConfiguration={"CORSRules": [{
+        "AllowedOrigins": ["*"], "AllowedMethods": ["GET", "PUT"], "AllowedHeaders": ["*"],
+    }]},
+)
+print("widened")
+"""
+
+
+def cors_restore_live_checks(env: dict[str, str]) -> None:
+    """P15 (FTF-R008-P2c-U, Control-plane ruling (2)): CORS is defence in depth, not the access
+    control (a presigned URL carries its own authorisation), and its stated limit is that the
+    API's identity can rewrite the rule. The control is that upload-bucket rewrites the rule and
+    reads it back on every start: widen it live with that identity (another origin's preflight is
+    then granted, so the check can fail), rerun the job, and the other origin is refused again
+    while the web origin is still answered."""
+    import upload_journey
+
+    origin = SETTINGS["SOVRA_PUBLIC_WEB_ORIGIN"]
+    other = "http://127.0.0.1:3001"
+    path = f"/{UPLOAD_BUCKET}/cors-restore-probe"
+    with tempfile.TemporaryDirectory() as tmp:
+        store = {
+            "name": "seaweedfs-upload",
+            "port": 8333,
+            "dial": "127.0.0.1",
+            "cafile": str(_upload_ca(env, Path(tmp))),
+        }
+
+        def granted(who: str) -> tuple[bool, str]:
+            try:
+                s, h, _ = upload_journey._call(
+                    store, "OPTIONS", path, {"Origin": who, "Access-Control-Request-Method": "PUT"}
+                )
+            except OSError as exc:
+                return False, f"error {type(exc).__name__}"
+            allow = h.get("access-control-allow-origin")
+            return s == 200 and allow in (who, "*"), f"{s} {allow}"
+
+        base = ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), "run", "--rm", "--no-deps"]
+        widen = sh(
+            [*base, "-T", "--entrypoint", "python", "upload-bucket", "-"], env=env, inp=_WIDEN_CORS
+        )
+        live_check(
+            "P15",
+            "the API's upload identity can widen the CORS rule (the stated limit, reproduced)",
+            widen.returncode == 0 and "widened" in widen.stdout,
+            (widen.stdout + widen.stderr)[-600:],
+        )
+        widened = granted(other)
+        live_check(
+            "P15", "after widening, another origin's preflight is granted", widened[0], widened[1]
+        )
+        rerun = sh([*base, "-T", "upload-bucket"], env=env)
+        live_check(
+            "P15",
+            "upload-bucket rerun rewrites and reads back the rule (exit 0)",
+            rerun.returncode == 0,
+            (rerun.stdout + rerun.stderr)[-600:],
+        )
+        after_other, after_web = granted(other), granted(origin)
+        live_check(
+            "P15",
+            "after the rerun, another origin is refused again and the web origin is answered",
+            not after_other[0] and after_web[0],
+            {"other": after_other[1], "web": after_web[1]},
+        )
 
 
 # A sampler in the same container as the start step: every process's command line, read over and
