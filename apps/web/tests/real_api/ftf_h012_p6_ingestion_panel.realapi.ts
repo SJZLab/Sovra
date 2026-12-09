@@ -190,12 +190,23 @@ async function openImport(page: Page, connection: string, ingestion: string) {
   await page.getByTestId(`ingestion-item-${ingestion}`).click();
 }
 
-/** The id of the panel's current import, read from its list (the API's own record). */
+/** The id of the panel's import named `name`, read from the API's own list (waits until the start
+ * the panel sent has been answered: a start whose first step is held returns before that). */
 async function importId(context: BrowserContext, connection: string, name: string) {
-  const response = await context.request.get(`${sourcesPath()}/${connection}/ingestions`);
-  const items = ((await response.json()) as { items: { id: string; dataset_name: string }[] })
-    .items;
-  return items.find((i) => i.dataset_name === name)!.id;
+  let found: string | undefined;
+  await expect
+    .poll(
+      async () => {
+        const response = await context.request.get(`${sourcesPath()}/${connection}/ingestions`);
+        const items = ((await response.json()) as { items: { id: string; dataset_name: string }[] })
+          .items;
+        found = items.find((i) => i.dataset_name === name)?.id;
+        return found !== undefined;
+      },
+      { timeout: 30_000 },
+    )
+    .toBe(true);
+  return found!;
 }
 
 describe("J: journeys", () => {
