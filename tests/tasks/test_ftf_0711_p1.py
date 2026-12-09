@@ -69,6 +69,8 @@ ORG = uuid.UUID(p4.ORG)
 PROJECT = uuid.UUID(p4.PROJECT)
 JOB = uuid.UUID(p4.JOB)
 LEASE = uuid.UUID(p4.LEASE)
+ATTEMPT = uuid.UUID("66666666-6666-4666-8666-666666666666")
+RECORDED_AT = __import__("datetime").datetime(2026, 12, 9, tzinfo=__import__("datetime").UTC)
 ACTOR = DeviceLeaseActor(actor_type="worker", actor_id="training-worker", request_id="req-0711")
 
 
@@ -122,6 +124,7 @@ def record(session: Session, **over: Any) -> int:
         "holder_ref": "holder-1",
         "fencing_epoch": 7,
         "publication_generation": 1,
+        "attempt_id": ATTEMPT,
         "train": [TRAIN],
         "evals": [EVAL],
         "memory": [MEMORY],
@@ -215,7 +218,13 @@ def part_a_validation() -> None:
         and audits[0].action == "training_run_metrics.record"
         and audits[0].resource_id == str(JOB)
         and audits[0].details_json
-        == {"publication_generation": 1, "fencing_epoch": 7, "points": 3},
+        == {
+            "publication_generation": 1,
+            "attempt_id": str(ATTEMPT),
+            "fencing_epoch": 7,
+            "points": 3,
+            "end": False,
+        },
     )
     bad_train: dict[str, dict[str, Any]] = {
         "a string loss (raw text)": {"loss": "2.5"},
@@ -587,10 +596,18 @@ def part_d_wiring() -> None:
     written = getattr(store, "metrics_written", [])
     check(
         "D2",
-        f"exactly one write, under the run's lease ({len(written)})",
-        len(written) == 1 and written[0][0] == LEASE,
+        f"every write is under the run's lease and one attempt; the last one ends it ({len(written)})",
+        bool(written)
+        and all(w[0] == LEASE for w in written)
+        and len({w[1].get("attempt_id") for w in written}) == 1
+        and isinstance(written[0][1].get("attempt_id"), uuid.UUID)
+        and written[-1][1].get("end_step") == receipt.get("global_step")
+        and all(w[1].get("end_step") is None for w in written[:-1]),
     )
-    args = written[0][1] if written else {}
+    args = dict(written[-1][1]) if written else {}
+    args["train"] = [t for w in written for t in w[1]["train"]]
+    args["evals"] = [e for w in written for e in w[1]["evals"]]
+    args["memory"] = [m for w in written for m in w[1]["memory"]]
     check(
         "D3",
         "the write is bound to this project, job, the lease's holder and fencing epoch, and the publication's generation",
@@ -632,9 +649,9 @@ def part_d_wiring() -> None:
     )
     check(
         "D7",
-        "the printed points are the stored ones",
+        "the printed points are the stored ones, with the end row",
         result.get("metrics", {}).get("points")
-        == len(train) + len(args.get("evals", [])) + len(memory),
+        == len(train) + len(args.get("evals", [])) + len(memory) + 1,
     )
     for code_name in ("stale_epoch", "lease_not_active", "stale_generation", "not_this_job"):
         refusing = p4.Store()
@@ -646,8 +663,8 @@ def part_d_wiring() -> None:
             f"a {code_name} refusal: metrics REFUSED metrics_{code_name}; status COMPLETED, exit 0 and "
             f"a full receipt as without it ({refused_result.get('metrics')})",
             exit_code == cli.EXIT_SUPPORTED
-            and refused_result.get("metrics")
-            == {"status": "REFUSED", "code": f"metrics_{code_name}"}
+            and refused_result.get("metrics", {}).get("status") == "REFUSED"
+            and refused_result.get("metrics", {}).get("code") == f"metrics_{code_name}"
             and same.get("status") == "COMPLETED"
             and set(same.get("receipt", {})) == set(receipt)
             and same.get("receipt", {}).get("global_step") == receipt.get("global_step")
@@ -664,10 +681,13 @@ def part_d_wiring() -> None:
         f"a store fault: metrics FAILED metrics_store_unavailable, the run still COMPLETED ({faulty.get('metrics')})",
         exit_code == cli.EXIT_SUPPORTED
         and faulty.get("status") == "COMPLETED"
-        and faulty.get("metrics") == {"status": "FAILED", "code": "metrics_store_unavailable"},
+        and faulty.get("metrics", {}).get("status") == "FAILED"
+        and faulty.get("metrics", {}).get("code") == "metrics_store_unavailable",
     )
 
     # Killed right after checkpoint 4, then resumed: generation 2 is written, as its own write.
+    first_attempt = store.metrics_written[0][1].get("attempt_id")
+    before = len(store.metrics_written)
     out = job / "output"
     shutil.rmtree(out / "checkpoint-8")
     for path in out.iterdir():
@@ -680,15 +700,20 @@ def part_d_wiring() -> None:
         job, digest, store=store, interpreter=t3.trainer(full, out, t3.scratch("rec"))
     )
     written = getattr(store, "metrics_written", [])
+    resumed_writes = written[before:]
     check(
         "D10",
-        f"the resume writes generation 2 as a second write ({resumed.get('metrics')})",
+        f"the resume writes generation 2 as its own attempt, ended ({resumed.get('metrics')})",
         exit_code == cli.EXIT_SUPPORTED
         and resumed.get("receipt", {}).get("resumed_from_step") == 4
-        and len(written) == 2
-        and written[1][1].get("publication_generation") == 2
+        and bool(resumed_writes)
+        and all(w[1].get("publication_generation") == 2 for w in resumed_writes)
+        and len({w[1].get("attempt_id") for w in resumed_writes}) == 1
+        and resumed_writes[0][1].get("attempt_id") != first_attempt
+        and resumed_writes[-1][1].get("end_step") == resumed.get("receipt", {}).get("global_step")
         and resumed.get("metrics", {}).get("publication_generation") == 2,
     )
+    count = len(written)
     exit_code, again = p4.run_command(
         job, digest, store=store, interpreter=t3.trainer(full, out, t3.scratch("rec"))
     )
@@ -697,7 +722,7 @@ def part_d_wiring() -> None:
         f"ALREADY_PUBLISHED writes nothing and prints no metrics ({again})",
         again.get("status") == "ALREADY_PUBLISHED"
         and "metrics" not in again
-        and len(store.metrics_written) == 2,
+        and len(store.metrics_written) == count,
     )
     blocked_store = p4.Store()
     exit_code, blocked = p4.run_command(job, "0" * 64, store=blocked_store, interpreter="")
@@ -765,7 +790,7 @@ def part_f_reader_and_binding() -> None:
     seen: list[Any] = []
     stored_row = rm.RunMetricsRow(
         organization_id=ORG, project_id=PROJECT, job_id=JOB, publication_generation=2,
-        kind=rm.KIND_TRAIN, step=3, device_index=0, lease_id=LEASE, holder_ref="holder-1",
+        attempt_id=ATTEMPT, recorded_at=RECORDED_AT, kind=rm.KIND_TRAIN, step=3, device_index=0, lease_id=LEASE, holder_ref="holder-1",
         fencing_epoch=9, epoch=0.5, loss=1.5, learning_rate=0.01, grad_norm=2.0,
         trainable_tokens=30, eval_loss=None, peak_memory_bytes=None,
     )  # fmt: skip
@@ -795,7 +820,8 @@ def part_f_reader_and_binding() -> None:
     check(
         "F2",
         "...ordered by generation, kind, step and device",
-        "ORDER BY training_run_metrics.publication_generation, training_run_metrics.kind, "
+        "ORDER BY training_run_metrics.publication_generation, training_run_metrics.attempt_id, "
+        "training_run_metrics.kind, "
         "training_run_metrics.step, training_run_metrics.device_index" in sql,
     )
     check(
@@ -805,6 +831,8 @@ def part_f_reader_and_binding() -> None:
         == [
             rm.StoredMetric(
                 publication_generation=2,
+                attempt_id=ATTEMPT,
+                recorded_at=RECORDED_AT,
                 kind=rm.KIND_TRAIN,
                 step=3,
                 device_index=0,
@@ -842,8 +870,8 @@ def part_f_reader_and_binding() -> None:
     try:
         written = store.record_run_metrics(
             LEASE, project_id=PROJECT, job_id=JOB, holder_ref="holder-1", fencing_epoch=7,
-            publication_generation=3, train=[(1, 0.5, 2.5, 0.001, 1.25, 40)],
-            evals=[(0, 2.75)], memory=[(-1, 99)],
+            publication_generation=3, attempt_id=ATTEMPT, train=[(1, 0.5, 2.5, 0.001, 1.25, 40)],
+            evals=[(0, 2.75)], memory=[(-1, 99)], end_step=12,
         )  # fmt: skip
         args = calls[0] if calls else {}
         check(
@@ -859,6 +887,7 @@ def part_f_reader_and_binding() -> None:
                 args.get("publication_generation"),
             )
             == ("holder-1", 7, 3)
+            and (args.get("attempt_id"), args.get("end_step")) == (ATTEMPT, 12)
             and args.get("actor") == ACTOR,
         )
         check(
@@ -872,7 +901,7 @@ def part_f_reader_and_binding() -> None:
         try:
             store.record_run_metrics(
                 LEASE, project_id=PROJECT, job_id=JOB, holder_ref="holder-1", fencing_epoch=7,
-                publication_generation=3, train=[], evals=[], memory=[],
+                publication_generation=3, attempt_id=ATTEMPT, train=[], evals=[], memory=[],
             )  # fmt: skip
         except wh.HeartbeatRefused as refused:
             check(
