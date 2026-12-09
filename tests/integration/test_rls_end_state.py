@@ -60,6 +60,11 @@ _CTX = "current_setting('app.current_organization_id', true)"
 _SIDE = "CREATE SCHEMA end_state_side; CREATE TABLE end_state_side.rows (organization_id uuid); "
 _NO_FILTER = "readable by the application role with no row filter in its plan"
 _ABSENT = "admits rows when the request's context is absent"
+_SUBJ = "NULLIF(current_setting('app.current_subject', true), '')"
+_OWN = (
+    "CREATE TABLE {n} (organization_id uuid){tail}; ALTER TABLE {n} ENABLE ROW LEVEL SECURITY; "
+    "ALTER TABLE {n} FORCE ROW LEVEL SECURITY; "
+)
 FAULTS = [
     # -- the table itself --
     ("ALTER TABLE {t} NO FORCE ROW LEVEL SECURITY", "{t}: row-level security is not forced"),
@@ -183,6 +188,54 @@ FAULTS = [
         f"CREATE POLICY wo ON end_state_wo USING (true OR organization_id::text = {_CTX})",
         "end_state_wo: policy wo USING " + _ABSENT,
     ),
+    # -- policies: the no-rows plan must be the whole plan, and the planner's own answer --
+    (
+        _SWAP + f"USING (({{u}}) OR NOT EXISTS (SELECT 1 FROM memberships m "
+        f"WHERE m.subject = {_SUBJ}))",
+        "{t}: policy {p} USING " + _ABSENT,
+    ),
+    (
+        _SWAP + f"USING ({{c}} IS NOT NULL AND (SELECT count(*) FROM memberships m "
+        f"WHERE m.subject = {_SUBJ}) = 0)",
+        "{t}: policy {p} USING " + _ABSENT,
+    ),
+    (
+        _SWAP + "USING (({u}) OR {c}::text <> 'One-Time Filter: false')",
+        "{t}: policy {p} USING " + _ABSENT,
+    ),
+    (
+        _SWAP + f"USING ({{u}}) WITH CHECK ({_CTX} = '' OR ({{u}}))",
+        "{t}: policy {p} WITH CHECK admits rows when the request's context is empty",
+    ),
+    (
+        _OWN.format(n="end_state_zp", tail=" PARTITION BY HASH (organization_id)")
+        + f"CREATE POLICY zp ON end_state_zp USING (true OR organization_id::text = {_CTX})",
+        "end_state_zp: policy zp USING " + _ABSENT,
+    ),
+    (
+        _OWN.format(n="end_state_nn", tail="")
+        + f"CREATE POLICY nn ON end_state_nn USING (organization_id = {_CTX}::uuid)",
+        "end_state_nn: policy nn USING could not be planned with the request's context empty",
+    ),
+    (
+        "CREATE FUNCTION end_state_is_app() RETURNS boolean LANGUAGE sql IMMUTABLE "
+        f"AS $$ select current_user = '{APP}' $$; "
+        "CREATE POLICY end_state_extra ON {t} FOR UPDATE USING (({u}) OR end_state_is_app())",
+        "{t}: policy end_state_extra depends on function end_state_is_app, which a migration",
+    ),
+    (
+        "CREATE FUNCTION end_state_is_login() RETURNS boolean LANGUAGE sql IMMUTABLE "
+        f"AS $$ select session_user = '{APP}' $$; "
+        + _SWAP
+        + "USING ({u}) WITH CHECK (({u}) OR end_state_is_login())",
+        "{t}: policy {p} depends on function end_state_is_login, which a migration created",
+    ),
+    (
+        "CREATE FUNCTION end_state_eq(text, text) RETURNS boolean LANGUAGE sql IMMUTABLE "
+        "AS 'select true'; CREATE OPERATOR === (LEFTARG = text, RIGHTARG = text, "
+        "FUNCTION = end_state_eq); " + _EXTRA + f"USING ({{c}}::text === {_CTX})",
+        "{t}: policy end_state_extra depends on operator ===, which a migration created",
+    ),
     # -- roles --
     (f"ALTER ROLE {APP} BYPASSRLS", f"the application role {APP} has BYPASSRLS"),
     (f"ALTER ROLE {APP} SUPERUSER", f"the application role {APP} is a superuser"),
@@ -205,6 +258,26 @@ FAULTS = [
     (
         "ALTER ROLE ALL SET app.current_organization_id = '0'",
         "a setting is stored for every role: app.current_organization_id=0",
+    ),
+    (
+        f"ALTER ROLE {APP} SET search_path = public",
+        f"a setting is stored for {APP}: search_path=public",
+    ),
+    (
+        "ALTER ROLE {m} SET search_path = public, pg_temp",
+        "a setting is stored for {m}: search_path=public, pg_temp",
+    ),
+    (
+        f"GRANT EXECUTE ON FUNCTION pg_read_binary_file(text) TO {APP}",
+        f"the application role {APP} holds EXECUTE on pg_read_binary_file(text)",
+    ),
+    (
+        f"GRANT SELECT ON pg_authid TO {APP}",
+        f"the application role {APP} holds SELECT on pg_authid",
+    ),
+    (
+        "CREATE ROLE end_state_worker LOGIN CREATEDB",
+        "role end_state_worker can log in and is not a reviewed login role",
     ),
     (f"ALTER TABLE {{t}} OWNER TO {APP}", f"{{t}}: owned by {APP}, not the migration role"),
     (
@@ -294,6 +367,11 @@ ALLOWED = [
     "CREATE POLICY end_state_no_delete ON {t} AS RESTRICTIVE FOR DELETE USING (false)",
     "CREATE POLICY end_state_narrow ON {t} AS RESTRICTIVE FOR SELECT USING ({c} IS NOT NULL)",
     "CREATE POLICY end_state_second ON {t} FOR SELECT USING ({u})",
+    # a subquery policy, uncorrelated and correlated (the outer table named in the subquery)
+    "CREATE POLICY end_state_in ON {t} FOR SELECT USING ({c}::text IN "
+    f"(SELECT m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))",
+    "CREATE POLICY end_state_exists ON {t} FOR SELECT USING (EXISTS (SELECT 1 FROM memberships m "
+    f"WHERE m.organization_id::text = {{t}}.{{c}}::text AND m.subject = {_SUBJ}))",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",

@@ -5,6 +5,7 @@ The same rules run against a real Postgres in tests/integration/test_rls_end_sta
 from __future__ import annotations
 
 import copy
+import inspect
 import sys
 from pathlib import Path
 
@@ -56,6 +57,7 @@ def _policy(table, name="tenant_isolation", **over):
         "using": TENANT,
         "with_check": TENANT,
         "references_column": True,
+        "depends_on": [],
     }
     row = {**row, **over}
     row.setdefault("absent_context", _probes(row["using"], row["with_check"]))
@@ -99,6 +101,7 @@ def _clean() -> dict:
         "views": [],
         "definer_functions": [],
         "exempt_grants": [],
+        "system_grants": [],
         "rules": [],
         "foreign_servers": [],
         "leakproof_functions": [],
@@ -239,7 +242,41 @@ CASES = [
     ),
     (
         lambda s: _p(s)["absent_context"][1].update(plan="PROBE-ERROR InvalidTextRepresentation"),
-        "USING admits rows when the request's context is empty: PROBE-ERROR",
+        "USING could not be planned with the request's context empty (compare through NULLIF",
+    ),
+    # the no-rows plan must be the whole plan: not a sub-node of it, not a string inside it
+    (
+        lambda s: _p(s)["absent_context"][0].update(
+            plan="Result\n  One-Time Filter: (NOT $0)\n  InitPlan 1 (returns $0)\n"
+            "    ->  Result\n          One-Time Filter: false\n  ->  Seq Scan on end_state_probe"
+        ),
+        "USING admits rows when the request's context is absent: Result",
+    ),
+    (
+        lambda s: _p(s)["absent_context"][0].update(
+            plan="Seq Scan on end_state_probe\n"
+            "  Filter: ((name)::text <> 'One-Time Filter: false'::text)"
+        ),
+        "USING admits rows when the request's context is absent: Seq Scan",
+    ),
+    (
+        lambda s: _p(s)["absent_context"][0].update(plan="Result\n  One-Time Filter: false\nX"),
+        "USING admits rows when the request's context is absent",
+    ),
+    (
+        lambda s: s["plans"].update(
+            datasets="Seq Scan on datasets\n  Filter: (name <> 'Result\n  One-Time Filter: false')"
+        ),
+        "datasets: readable by the application role with no row filter in its plan",
+    ),
+    # a function, operator or cast a migration made decides nothing the planner can vouch for
+    (
+        lambda s: _p(s)["depends_on"].append("function is_app"),
+        "policy tenant_isolation depends on function is_app, which a migration created",
+    ),
+    (
+        lambda s: s["system_grants"].append("EXECUTE on pg_read_binary_file(text)"),
+        "the application role sovra_app holds EXECUTE on pg_read_binary_file(text)",
     ),
     (
         lambda s: _p(s)["absent_context"].pop(2),
@@ -290,8 +327,11 @@ NARROWING = [
     lambda s: _extra(s, permissive=False, command="d", using="false", with_check=None),
     lambda s: _extra(s, permissive=False, command="r", using="(status <> 'deleted'::text)"),
     lambda s: _extra(s, permissive=False, command="r", using="true", references_column=False),
-    # a restrictive policy is not probed at all
+    # a restrictive policy is not probed at all, and may call what it likes
     lambda s: _extra(s, permissive=False, command="r", using="true", absent_context=[]),
+    lambda s: _extra(s, permissive=False, command="r", depends_on=["function archived"]),
+    # trailing whitespace around the planner's no-rows result is still that result
+    lambda s: _p(s)["absent_context"][0].update(plan="Result\n  One-Time Filter: false\n"),
     # a second sound permissive policy
     lambda s: _extra(s, command="r", with_check=None),
     # the application role may lack SELECT: then there is no plan to judge
@@ -375,7 +415,13 @@ def test_the_catalog_queries_find_objects_by_oid_not_by_schema_name():
     assert "polpermissive" in es.POLICIES_SQL and "polwithcheck" in es.POLICIES_SQL
     # every role's membership and every scope of stored setting, not only the application role's
     assert "to_regrole" not in es.MEMBERSHIPS_SQL
-    assert "s.setrole = 0 OR" in es.SETTINGS_SQL
+    assert "WHERE" not in es.SETTINGS_SQL
+    # the probe table cannot be replaced through a search path, and the no-rows result is exact
+    source = inspect.getsource(es._probe_absent_context)
+    assert source.count("pg_temp.end_state_probe") == 2 and " end_state_probe" not in source
+    assert es._NO_ROWS_PLAN == "Result\n  One-Time Filter: false"
+    for kind in ("pg_proc", "pg_operator", "pg_cast"):
+        assert f"'{kind}'::regclass" in es.POLICIES_SQL
 
 
 @pytest.mark.parametrize(
