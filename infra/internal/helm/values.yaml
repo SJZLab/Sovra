@@ -251,8 +251,8 @@ clusterDomain: cluster.local
 clusterDns:
   namespace: kube-system
   podLabels: {k8s-app: kube-dns}
-# The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
-# `preview` endpoint (the API itself) is declared on it. Required.
+# The cluster's Service network (CIDR): the release's own Services (MLflow, OpenBao, Argilla,
+# Temporal) resolve in it, so the boundary declares them on it. Required.
 clusterServiceNetwork: ""
 # The cluster's pod network (CIDR). Without the stand-ins, provided.network may overlap neither this
 # nor clusterServiceNetwork. Required.

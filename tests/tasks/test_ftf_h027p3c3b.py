@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""FTF-H027-P3c-3b -- the deployment's wiring made to agree with the declared private boundary.
+
+Control-plane ruling (2026-12-09): agreement, never a widening.
+
+- PREVIEW: the S3/MinIO metadata preview reads the customer's own source, so its transport
+  `preview_fetch` goes through the boundary on `source`, the surface the ingestion fetches use
+  (app.datasets.source_s3), never on `preview`. Proven by calling it: the surface it hands the
+  boundary is recorded. The routed/refused pair on a real boundary (declared on `source`: reached;
+  nothing declared, or declared only on `data`: the module's typed refusal with no request) is
+  the certified sweep tests/tasks/test_ftf_h027_p4c_b.py, whose S3/MinIO row now names `source`.
+- CHART: the chart's manifest declares nothing on `preview` (the API's own Service had no caller).
+- STANDIN: CI's identity-provider and gateway stand-ins are TLS peers that answer HTTP, with a
+  certificate for both names from the proof's own CA; the chart evidence pins neither as
+  unreached any more, and nothing but OpenBao at L05.
+- MAP: the data-flow map routes the preview (call site and flow F06) on `source`.
+
+Static plus one in-process call; every fault (FAULTS) is applied to a copy of the text in memory
+and must be reported; nothing on disk is changed.
+
+Run directly: uv run python3 tests/tasks/test_ftf_h027p3c3b.py
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+PREVIEW = ROOT / "apps/api/app/datasets/s3_minio_source_validation_metadata_preview.py"
+BOUNDARY_TEMPLATE = ROOT / "infra/internal/helm/templates/boundary.yaml"
+PRODUCTION = ROOT / "tests/integration/test_internal_production.py"
+MAP = ROOT / "docs/operations/data_flow_diagrams.md"
+SWEEP = ROOT / "tests/tasks/test_ftf_h027_p4c_b.py"
+
+FAILURES: list[str] = []
+
+
+def check(cid: str, description: str, condition: bool) -> None:
+    print(f"{'ok  ' if condition else 'FAIL'} [{cid}] {description}")
+    if not condition:
+        FAILURES.append(f"FAIL [{cid}] {description}")
+
+
+def _literal(text: str, name: str) -> Any:
+    for node in ast.parse(text).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == name for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    return None
+
+
+def preview_problems(text: str) -> list[str]:
+    found: list[str] = []
+    if _literal(text, "SOURCE_SURFACE") != "source":
+        found.append("the preview's surface constant is not `source`")
+    if "PREVIEW_SURFACE" in text or 'surface="preview"' in text:
+        found.append("the preview still names `preview`")
+    if text.count("guarded_fetch_in_boundary(url, policy, surface=SOURCE_SURFACE, **kwargs)") != 1:
+        found.append("preview_fetch does not hand the boundary SOURCE_SURFACE")
+    return found
+
+
+def chart_problems(text: str) -> list[str]:
+    found: list[str] = []
+    if not re.search(r"^      preview: \[\]$", text, re.M):
+        found.append("the chart's `preview` surface is not empty")
+    if "factory-api." in text or "{name: api," in text:
+        found.append("the chart's manifest still declares the API's own Service")
+    return found
+
+
+def standin_problems(text: str) -> list[str]:
+    found: list[str] = []
+    if _literal(text, "EVIDENCE_UNREACHED") != {
+        "secrets_routed": {"openbao": "unreachable:timed_out"}
+    }:
+        found.append(f"the chart evidence pins {_literal(text, 'EVIDENCE_UNREACHED')}")
+    for needle, what in (
+        ('ctx.load_cert_chain("/etc/stub-tls/tls.crt", "/etc/stub-tls/tls.key")', "a TLS server"),
+        ("server.socket = ctx.wrap_socket(server.socket, server_side=True)", "TLS on the socket"),
+        ("threading.Thread(target=tls, args=(4000,), daemon=True).start()", "TLS on 4000"),
+        ("          tls(9443)\n", "TLS on 9443"),
+        ("self.send_response(404)", "an HTTP answer"),
+        ('["DNS:sovra-idp-stub", "DNS:sovra-litellm-stub"]', "a certificate for both names"),
+        ('proof_cert(\n        ca,\n        "node",', "the upload store signed by the same CA"),
+        ("extra = stub_values(start_stub(ca), start_upload_store(ca))", "one CA for both"),
+    ):
+        if text.count(needle) != 1:
+            found.append(f"the stand-in lacks {what}")
+    if "c.recv(65536)" in text:
+        found.append("the plain TCP stub is back")
+    return found
+
+
+def map_problems(text: str) -> list[str]:
+    found: list[str] = []
+    if (
+        text.count(
+            "symbol: preview_fetch, transports: [guarded_fetch_in_boundary], route: boundary, "
+            "surface: source, flow: F06"
+        )
+        != 1
+    ):
+        found.append("the map's preview call site is not on `source`")
+    if not re.search(
+        r"^  F06: \{category: source, from: api, to: datasrc, surface: source,", text, re.M
+    ):
+        found.append("flow F06 is not on `source`")
+    return found
+
+
+def sweep_problems(text: str) -> list[str]:
+    row = '    (\n        "source",\n        "S3/MinIO metadata preview",\n'
+    return [] if text.count(row) == 1 else ["the sweep's S3/MinIO row is not on `source`"]
+
+
+def problems(texts: dict[str, str]) -> list[str]:
+    return [
+        *preview_problems(texts["preview"]),
+        *chart_problems(texts["chart"]),
+        *standin_problems(texts["production"]),
+        *map_problems(texts["map"]),
+        *sweep_problems(texts["sweep"]),
+    ]
+
+
+FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "preview",
+        "the preview on `preview` again",
+        r'SOURCE_SURFACE = "source"',
+        'SOURCE_SURFACE = "preview"',
+    ),
+    ("preview", "the preview on `data`", r'SOURCE_SURFACE = "source"', 'SOURCE_SURFACE = "data"'),
+    (
+        "preview",
+        "preview_fetch handing the boundary a literal surface",
+        r"surface=SOURCE_SURFACE, \*\*kwargs\)",
+        'surface="preview", **kwargs)',
+    ),
+    (
+        "chart",
+        "the API's own Service declared on `preview` again",
+        r"      preview: \[\]\n",
+        "      preview:\n        - {name: api, scheme: https, host: factory-api.x, port: 8443,"
+        " network: 10.96.0.0/12}\n",
+    ),
+    (
+        "production",
+        "the identity provider pinned unreached again",
+        r'    "secrets_routed": \{"openbao": "unreachable:timed_out"\},\n',
+        '    "secrets_routed": {"openbao": "unreachable:timed_out"},\n'
+        '    "identity_routed": {"identity-provider": "unreachable:tls_other"},\n',
+    ),
+    (
+        "production",
+        "OpenBao's L05 pin dropped",
+        r'    "secrets_routed": \{"openbao": "unreachable:timed_out"\},\n',
+        "",
+    ),
+    (
+        "production",
+        "the gateway stand-in plain TCP",
+        r"threading\.Thread\(target=tls, args=\(4000,\)",
+        "threading.Thread(target=plain, args=(4000,)",
+    ),
+    ("production", "no HTTP answer", r"self\.send_response\(404\)", "pass"),
+    (
+        "production",
+        "the stub's certificate missing the gateway's name",
+        r', "DNS:sovra-litellm-stub"\]',
+        "]",
+    ),
+    (
+        "map",
+        "the map's preview call site on `preview`",
+        r"route: boundary, surface: source, flow: F06",
+        "route: boundary, surface: preview, flow: F06",
+    ),
+    (
+        "map",
+        "flow F06 on `preview`",
+        r"to: datasrc, surface: source, trust_boundary: TB3, crosses: content, summary: \"S3",
+        'to: datasrc, surface: preview, trust_boundary: TB3, crosses: content, summary: "S3',
+    ),
+    (
+        "sweep",
+        "the sweep's S3/MinIO row on `preview`",
+        r'        "source",\n        "S3/MinIO metadata preview",',
+        '        "preview",\n        "S3/MinIO metadata preview",',
+    ),
+]
+
+
+def called_surface() -> list[str]:
+    """Call preview_fetch with the boundary function replaced by a recorder: the surface it
+    hands the boundary, as the code really runs."""
+    from app.datasets import s3_minio_source_validation_metadata_preview as preview
+
+    seen: list[str] = []
+    real = preview.guarded_fetch_in_boundary
+
+    def recorder(url: str, policy: Any, *, surface: str, **kwargs: Any) -> Any:
+        seen.append(surface)
+        return None
+
+    preview.guarded_fetch_in_boundary = recorder  # type: ignore[assignment]
+    try:
+        preview.preview_fetch("https://source.example.internal/bucket", object())  # type: ignore[arg-type]
+    finally:
+        preview.guarded_fetch_in_boundary = real  # type: ignore[assignment]
+    return seen
+
+
+def main() -> int:
+    texts = {
+        "preview": PREVIEW.read_text(encoding="utf-8"),
+        "chart": BOUNDARY_TEMPLATE.read_text(encoding="utf-8"),
+        "production": PRODUCTION.read_text(encoding="utf-8"),
+        "map": MAP.read_text(encoding="utf-8"),
+        "sweep": SWEEP.read_text(encoding="utf-8"),
+    }
+    seen = called_surface()
+    check(
+        "FTF-H027P3C3B-PREVIEW",
+        f"preview_fetch hands the boundary `source`, once ({seen})",
+        seen == ["source"],
+    )
+    for cid, found in (
+        (
+            "FTF-H027P3C3B-PREVIEW",
+            preview_problems(texts["preview"]) + sweep_problems(texts["sweep"]),
+        ),
+        ("FTF-H027P3C3B-CHART", chart_problems(texts["chart"])),
+        ("FTF-H027P3C3B-STANDIN", standin_problems(texts["production"])),
+        ("FTF-H027P3C3B-MAP", map_problems(texts["map"])),
+    ):
+        check(cid, f"as ruled ({found})", not found)
+    for which, description, pattern, replacement in FAULTS:
+        mutated, count = re.subn(pattern, replacement, texts[which])
+        reported = problems({**texts, which: mutated}) if count == 1 else []
+        check(
+            "FTF-H027P3C3B-FAULT",
+            f"fault -> RED: {description} ({count} match; {reported[:1]})",
+            count == 1 and bool(reported),
+        )
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"FTF-H027-P3c-3b: {len(FAILURES)} failure(s)")
+        return 1
+    print(f"FTF-H027-P3c-3b: all checks passed ({len(FAULTS)} faults RED)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
