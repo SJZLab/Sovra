@@ -98,15 +98,20 @@ def scratch(prefix: str) -> Path:
 
 
 def published_job(
-    *, tokenizer: bool = True, edit: Callable[[dict[str, Any]], object] | None = None
+    *,
+    tokenizer: bool = True,
+    edit: Callable[[dict[str, Any]], object] | None = None,
+    config: bytes | None = None,
 ) -> tuple[Any, Path]:
     """A compiled fixture job run by the real supervisor (stand-in trainer), published. `edit`
-    changes the tokenizer.json the trainer saves."""
+    changes the tokenizer.json the trainer saves; `config` replaces its tokenizer_config.json."""
     _case, compiled, job = t2.compiled_job()
     source = t2.synthetic_output(scratch("syn") / "output")
     if tokenizer:
         for name, content in TRAINER_FILES.items():
             (source / name).write_bytes(content)
+        if config is not None:
+            (source / "tokenizer_config.json").write_bytes(config)
         saved = trainer_tokenizer(json.loads((job / "base" / "tokenizer.json").read_text()))
         if edit is not None:
             edit(saved)
@@ -914,6 +919,174 @@ def tokenizer_suite() -> None:
     )
 
 
+def _decoder(job: Path, **entries: Any) -> bytes:
+    """A trainer tokenizer_config.json whose `added_tokens_decoder` declares the base's own added
+    tokens at their base ids, with `entries` (id text -> entry) added or replacing."""
+    base = json.loads((job / "base" / "tokenizer.json").read_text())
+    decoder: dict[str, Any] = {
+        str(a["id"]): {"content": a["content"], "special": True} for a in base["added_tokens"]
+    }
+    decoder.update(entries)
+    return json.dumps({"eos_token": "<|im_end|>", "added_tokens_decoder": decoder}).encode()
+
+
+def config_decoder_suite() -> None:
+    """The trainer's tokenizer_config.json `added_tokens_decoder`: a token it declares must be a
+    base token at its base id, even when the trainer's tokenizer.json is the base's."""
+    refusal = "tokenizer_differs_from_base"
+    _c, probe = published_job()
+    base = json.loads((probe / "base" / "tokenizer.json").read_text())
+    added = base["added_tokens"]
+    highest = max([*base["model"]["vocab"].values(), *(a["id"] for a in added)])
+    vocabulary_token, vocabulary_id = sorted(base["model"]["vocab"].items())[0]
+
+    def entry(content: Any) -> dict[str, Any]:
+        return {"content": content, "special": True}
+
+    cases: tuple[tuple[str, Callable[[Path], bytes], str], ...] = (
+        (
+            "declares a new id (a pad token)",
+            lambda j: _decoder(j, **{str(highest + 1): entry("<pad>")}),
+            "trainer_tokenizer_adds_a_token_id",
+        ),
+        (
+            "declares a new id for a base token's text",
+            lambda j: _decoder(j, **{str(highest + 1): entry(vocabulary_token)}),
+            "trainer_tokenizer_adds_a_token_id",
+        ),
+        (
+            "declares a base id with a text the base lacks",
+            lambda j: _decoder(j, **{str(added[0]["id"]): entry("<not-in-base>")}),
+            "trainer_tokenizer_remaps_a_token",
+        ),
+        (
+            "declares a base text at another base id",
+            lambda _j: json.dumps(
+                {"added_tokens_decoder": {str(vocabulary_id): entry(added[0]["content"])}}
+            ).encode(),
+            "trainer_tokenizer_remaps_a_token",
+        ),
+        (
+            "declares an id that is not a decimal number",
+            lambda j: _decoder(j, **{"0x1": entry(added[0]["content"])}),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "declares an id with a leading zero",
+            lambda j: _decoder(j, **{"0" + str(added[0]["id"]): entry(added[0]["content"])}),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "declares a number for a token",
+            lambda j: _decoder(j, **{str(added[0]["id"]): entry(7)}),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "declares an entry with no content",
+            lambda j: _decoder(j, **{str(added[0]["id"]): {"special": True}}),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "declares entries that are not objects",
+            lambda j: _decoder(j, **{str(added[0]["id"]): 1}),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "declares one text under two ids",
+            lambda _j: json.dumps(
+                {
+                    "added_tokens_decoder": {
+                        str(vocabulary_id): entry(vocabulary_token),
+                        str(vocabulary_id + 1): entry(vocabulary_token),
+                    }
+                }
+            ).encode(),
+            "tokenizer_vocabulary_unreadable",
+        ),
+        (
+            "has a decoder that is a list",
+            lambda _j: b'{"added_tokens_decoder": []}',
+            "tokenizer_vocabulary_unreadable",
+        ),
+        ("is a list", lambda _j: b"[]", "tokenizer_vocabulary_unreadable"),
+        ("is not JSON", lambda _j: b"{", "tokenizer_vocabulary_unreadable"),
+        (
+            "is nested past the parser's depth",
+            lambda _j: b'{"a":' + b"[" * 200_000 + b"]" * 200_000 + b"}",
+            "tokenizer_vocabulary_unreadable",
+        ),
+    )
+    for label, make, reason in cases:
+        compiled, job = published_job(config=make(probe))
+        expect(
+            f"V4 a trainer tokenizer_config.json that {label}",
+            functools.partial(
+                fp.build_adapter_package,
+                job,
+                job / "output",
+                base_refs(job),
+                training_config_sha256=compiled.training_config_sha256,
+            ),
+            refusal,
+            reason,
+        )
+    for label, body in (
+        ("declares the base's added tokens at their base ids", _decoder(probe)),
+        (
+            "declares a vocabulary token at its base id",
+            _decoder(probe, **{str(vocabulary_id): entry(vocabulary_token)}),
+        ),
+        ("has a null decoder", b'{"added_tokens_decoder": null}'),
+        ("has an empty decoder", b'{"added_tokens_decoder": {}}'),
+    ):
+        compiled, job = published_job(config=body)
+        package = fp.build_adapter_package(
+            job,
+            job / "output",
+            base_refs(job),
+            training_config_sha256=compiled.training_config_sha256,
+        )
+        check(
+            f"V5 a trainer tokenizer_config.json that {label} is accepted",
+            package.document["trainer_saved_tokenizer"]["token_ids_identical_to_base"] is True,
+        )
+    compiled, job = published_job()
+    (job / "output" / "tokenizer.json").write_bytes(b"[" * 200_000 + b"]" * 200_000)
+    out = job / "output"
+    document = json.loads((job / "publication.json").read_text())
+    relisted = rehashed(
+        document, functools.partial(_relist, [list(f) for f in sv._publish(out, None).files])
+    )
+    relisted["artifact"]["files"] = [list(f) for f in sv._publish(out, None).files]
+    (job / "publication.json").write_text(json.dumps(relisted))
+    expect(
+        "V6 a published trainer tokenizer.json nested past the parser's depth",
+        functools.partial(
+            fp.build_adapter_package,
+            job,
+            out,
+            base_refs(job),
+            training_config_sha256=compiled.training_config_sha256,
+        ),
+        refusal,
+        "tokenizer_vocabulary_unreadable",
+    )
+    refs = base_refs(job)
+    (job / "publication.json").write_bytes(b"[" * 200_000 + b"]" * 200_000)
+    expect(
+        "V7 a publication.json nested past the parser's depth",
+        functools.partial(
+            fp.build_adapter_package,
+            job,
+            out,
+            refs,
+            training_config_sha256=compiled.training_config_sha256,
+        ),
+        "publication_unreadable",
+        "no_readable_publication",
+    )
+
+
 def _fold_added(document: dict[str, Any]) -> None:
     for added in document.pop("added_tokens"):
         document["model"]["vocab"][added["content"]] = added["id"]
@@ -1078,6 +1251,7 @@ def main() -> None:
         refusal_suite(compiled, job)
         no_tokenizer_suite()
         tokenizer_suite()
+        config_decoder_suite()
         base_suite()
         surface_suite()
     except BaseException:

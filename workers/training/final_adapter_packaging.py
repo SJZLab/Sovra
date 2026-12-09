@@ -35,8 +35,9 @@ re-hashed now:
    base's tokenizer revision recorded. Training rows were rendered with that tokenizer
    (FTF-0707), so serving must load the same one;
 8. the tokenizer the trainer saved is recorded by its own digests as an observation, and must
-   assign every token the id the base assigns it and add no token id of its own
-   (`tokenizer_differs_from_base`): a token the trainer added means resized embeddings, which
+   assign every token the id the base assigns it and add no token id of its own; every token its
+   `tokenizer_config.json` declares in `added_tokens_decoder` must be a base token with its base
+   id (`tokenizer_differs_from_base`): a token the trainer added means resized embeddings, which
    serving on the base tokenizer cannot represent.
 
 The base facts are typed inputs in this slice (`BaseRefs`); FTF-0715-P3 persists them at prepare
@@ -118,6 +119,7 @@ _WEIGHTS_DIGEST: Final = re.compile(WEIGHTS_DIGEST_PATTERN_SOURCE)
 _UUID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _REVISION: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 _LICENSE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}")
+_DECIMAL: Final = re.compile(r"0|[1-9][0-9]{0,9}")
 
 
 class PackagingError(Exception):
@@ -238,16 +240,35 @@ def _token_ids(body: bytes) -> dict[str, int]:
     return ids
 
 
-def _check_trainer_tokenizer(base_body: bytes, trainer_body: bytes) -> None:
-    """The tokenizer the trainer saved assigns every base token its base id and adds no id."""
+def _declared_ids(config_body: bytes) -> dict[str, int]:
+    """Every token the trainer's `tokenizer_config.json` declares in `added_tokens_decoder`, with
+    its id. A document it cannot read that way raises `ValueError`."""
+    document = json.loads(config_body.decode("utf-8"))
+    declared = document.get("added_tokens_decoder")
+    if declared is None:
+        return {}
+    ids: dict[str, int] = {}
+    for key, entry in declared.items():
+        content = entry["content"]
+        if _DECIMAL.fullmatch(key) is None or type(content) is not str or content in ids:
+            raise ValueError
+        ids[content] = int(key)
+    return ids
+
+
+def _check_trainer_tokenizer(base_body: bytes, trainer_body: bytes, config_body: bytes) -> None:
+    """The tokenizer the trainer saved assigns every base token its base id and adds no id; every
+    added token its `tokenizer_config.json` declares is a base token with its base id."""
     try:
         base_ids = _token_ids(base_body)
         trainer_ids = _token_ids(trainer_body)
-    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        declared = _declared_ids(config_body)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
         raise _differs("tokenizer_vocabulary_unreadable") from None
-    if set(trainer_ids.values()) - set(base_ids.values()):
+    known = set(base_ids.values())
+    if set(trainer_ids.values()) - known or set(declared.values()) - known:
         raise _differs("trainer_tokenizer_adds_a_token_id")
-    if trainer_ids != base_ids:
+    if trainer_ids != base_ids or any(base_ids.get(t) != i for t, i in declared.items()):
         raise _differs("trainer_tokenizer_remaps_a_token")
 
 
@@ -284,7 +305,7 @@ def _read_publication(job_directory: Path, training_config_sha256: str) -> tuple
             raise OSError
         body = path.read_bytes()
         document = json.loads(body.decode("ascii"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raise PackagingError("publication_unreadable", "no_readable_publication") from None
     recorded = document.get("training_config_sha256") if type(document) is dict else None
     if not _same(recorded, training_config_sha256):
@@ -334,13 +355,21 @@ def build_adapter_package(
     if not _same(by_name[CHAT_TEMPLATE_FILE][2], base.chat_template_sha256):
         raise PackagingError("chat_template_differs_from_base", "template_is_not_the_verified_one")
     base_tokenizer, base_tokenizer_body = _base_tokenizer(job_directory, base)
-    try:
-        trainer_body = (artifact_directory / "tokenizer.json").read_bytes()
-    except OSError:
-        raise PackagingError("artifact_file_missing", "required_file_absent") from None
-    if not _same(hashlib.sha256(trainer_body).hexdigest(), by_name["tokenizer.json"][2]):
-        raise PackagingError("artifact_changed_since_publication", "files_differ_from_published")
-    _check_trainer_tokenizer(base_tokenizer_body, trainer_body)
+    trainer_bodies: dict[str, bytes] = {}
+    for name in TOKENIZER_FILES:
+        try:
+            trainer_bodies[name] = (artifact_directory / name).read_bytes()
+        except OSError:
+            raise PackagingError("artifact_file_missing", "required_file_absent") from None
+        if not _same(hashlib.sha256(trainer_bodies[name]).hexdigest(), by_name[name][2]):
+            raise PackagingError(
+                "artifact_changed_since_publication", "files_differ_from_published"
+            )
+    _check_trainer_tokenizer(
+        base_tokenizer_body,
+        trainer_bodies["tokenizer.json"],
+        trainer_bodies["tokenizer_config.json"],
+    )
     from_base = {name: (name, size, sha) for name, size, sha in base_tokenizer}
     sources = {name: job_directory / "base" for name in from_base}
     packaged = tuple(from_base.get(name, by_name[name]) for name in PACKAGED_FILES)
