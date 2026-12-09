@@ -346,9 +346,10 @@ class ServingOutcome:
     code: str | None = None
     deployment: DeploymentRow | None = None
     blocked_external: bool = False
+    provider: str = PROVIDER
 
     def to_dict(self) -> dict[str, object]:
-        body: dict[str, object] = {"provider": PROVIDER, "status": self.status}
+        body: dict[str, object] = {"provider": self.provider, "status": self.status}
         if self.code is not None:
             body["code"] = self.code
         if self.blocked_external:
@@ -367,10 +368,11 @@ class ServingStatus:
     deployment: DeploymentRow
     observed_state: str
     observation: str
+    provider: str = PROVIDER
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "provider": PROVIDER,
+            "provider": self.provider,
             "status": "STATUS",
             "deployment": _row_dict(self.deployment),
             "observed_state": self.observed_state,
@@ -599,18 +601,46 @@ def _has_running_thread(process: Path) -> bool:
     return False
 
 
+def stop_process_group(
+    pid: int,
+    start_time: int,
+    *,
+    grace_s: float,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> bool:
+    """TERM the engine's process group, then KILL it after the grace; True only once the GROUP
+    is verifiably empty (`group_members`) -- not just its leader: vLLM's EngineCore is a child in
+    the group and holds the device, and it can outlive (or ignore the TERM of) the leader. Shared
+    by the controller and the serving pod."""
+    for sig, wait in ((signal.SIGTERM, grace_s), (signal.SIGKILL, 10.0)):
+        if not group_members(pid, start_time):
+            return True
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, sig)
+        deadline = clock() + wait
+        while clock() < deadline:
+            # an exited child is a zombie until reaped, and a zombie is not running
+            if not group_members(pid, start_time):
+                return True
+            sleep(0.2)
+    return not group_members(pid, start_time)
+
+
 def engine_environment(
-    compiled: CompiledServingInputs, *, api_key: str, device_uuid: str, run_dir: Path
+    compiled: CompiledServingInputs, *, api_key: str, device_uuid: str | None, run_dir: Path
 ) -> dict[str, str]:
-    """The engine's complete environment: the compiled allow-list plus `LAUNCH_VARIABLES`."""
+    """The engine's complete environment: the compiled allow-list plus `LAUNCH_VARIABLES`. In a
+    Kubernetes pod the device plugin assigns the device, so `device_uuid` is None there."""
     launch = {
         "VLLM_API_KEY": api_key,
-        "CUDA_VISIBLE_DEVICES": device_uuid,
         "HOME": str(run_dir / "home"),
         "TMPDIR": str(run_dir / "tmp"),
         "XDG_CACHE_HOME": str(run_dir / "cache"),
         "PATH": FIXED_PATH,
     }
+    if device_uuid is not None:
+        launch["CUDA_VISIBLE_DEVICES"] = device_uuid
     return {**compiled.environment, **launch}
 
 
@@ -1076,21 +1106,14 @@ class ServingController:
         return not group_members(pgid, None)
 
     def _stop_engine(self, pid: int, start_time: int) -> bool:
-        """TERM the engine's process group, then KILL it after the grace; True only once the GROUP
-        is verifiably empty -- not just its leader: vLLM's EngineCore is a child in the group and
-        holds the device, and it can outlive (or ignore the TERM of) the leader."""
-        for sig, wait in ((signal.SIGTERM, self._settings.stop_grace_s), (signal.SIGKILL, 10.0)):
-            if not group_members(pid, start_time):
-                return True
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(pid, sig)
-            deadline = self._clock() + wait
-            while self._clock() < deadline:
-                # an exited child is a zombie until reaped, and a zombie is not running
-                if not group_members(pid, start_time):
-                    return True
-                self._sleep(0.2)
-        return not group_members(pid, start_time)
+        """TERM, grace, KILL of the engine's whole process group (`stop_process_group`)."""
+        return stop_process_group(
+            pid,
+            start_time,
+            grace_s=self._settings.stop_grace_s,
+            clock=self._clock,
+            sleep=self._sleep,
+        )
 
     def _release(
         self, lease: ComputeLease | ComputeStatus, started: Sequence[TrainerIdentity] | None

@@ -147,6 +147,8 @@ FINDING_CODES: tuple[str, ...] = (
     "storage_endpoint_not_allowed_egress",
     "storage_endpoint_not_private",
     "storage_endpoint_unresolved",
+    # FTF-1003-P4: a serving declaration on a target that is not a serving target.
+    "serving_declaration_on_training_target",
     # FTF-0804-F1: a workload identity that cannot work behind private-only egress.
     "workload_identity_unavailable_private_egress",
 )
@@ -385,6 +387,60 @@ SECRET_ENV: Mapping[str, str] = {
     "AWS_ACCESS_KEY_ID": "access_key_id",
     "AWS_SECRET_ACCESS_KEY": "secret_access_key",
 }
+# FTF-1003-P4: what a SERVING target's pod may carry beyond a training pod, and nothing else: the
+# one declared claim (read-only) and the endpoint key from the one declared Secret key.
+WORKLOADS = ("training", "serving")
+# The one workload whose target's serving declaration is honoured (a lookup, never a pattern).
+_HONOURS_SERVING: Mapping[str, bool] = {"serving": True}
+SERVING_WEIGHTS_VOLUME = "weights"
+SERVING_KEY_ENV = "SOVRA_SERVING_API_KEY"
+_SECRET_KEY = re.compile(r"[-._a-zA-Z0-9]{1,253}")
+_ABSOLUTE_PATH = re.compile(r"(/[A-Za-z0-9._-]{1,63}){1,8}")
+
+
+@dataclass(frozen=True)
+class ServingPodAllowance:
+    """The operator's serving declaration as admission reads it: the claim that holds the
+    approved weights, where the serving container mounts it, and the Secret key that holds the
+    endpoint key. Admission compares the pod with these by exact equality."""
+
+    weights_claim: str
+    weights_mount: str
+    api_key_secret: str
+    api_key_secret_key: str
+
+    def __post_init__(self) -> None:
+        for what, value in (
+            ("weights_claim", self.weights_claim),
+            ("api_key_secret", self.api_key_secret),
+        ):
+            if not isinstance(value, str) or not _DNS_LABEL.fullmatch(value):
+                raise ValueError(f"{what} must be a DNS-1123 label")
+        mount = self.weights_mount
+        if not isinstance(mount, str) or not _ABSOLUTE_PATH.fullmatch(mount) or ".." in mount:
+            raise ValueError("weights_mount must be an absolute path without '..'")
+        key = self.api_key_secret_key
+        if not isinstance(key, str) or not _SECRET_KEY.fullmatch(key):
+            raise ValueError("api_key_secret_key is not a valid Secret key")
+
+    def volume(self) -> dict[str, object]:
+        return {
+            "name": SERVING_WEIGHTS_VOLUME,
+            "persistentVolumeClaim": {"claimName": self.weights_claim, "readOnly": True},
+        }
+
+    def mount(self) -> dict[str, object]:
+        return {"name": SERVING_WEIGHTS_VOLUME, "mountPath": self.weights_mount, "readOnly": True}
+
+    def env(self) -> dict[str, object]:
+        return {
+            "name": SERVING_KEY_ENV,
+            "valueFrom": {
+                "secretKeyRef": {"name": self.api_key_secret, "key": self.api_key_secret_key}
+            },
+        }
+
+
 _BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 _PREFIX = re.compile(r"([a-z0-9][a-z0-9_.-]{0,62}/){1,8}")
 
@@ -511,8 +567,16 @@ class ProvisioningTarget:
     gpu_count: int = 1
     read_only_root_filesystem: bool = True
     storage: ObjectStorage | None = None
+    # FTF-1003-P4: "serving" only for a serving provider's pod; `serving` is honoured for that
+    # workload alone (on any other target it is itself a finding, never an allowance).
+    workload: str = "training"
+    serving: ServingPodAllowance | None = None
 
     def __post_init__(self) -> None:
+        if self.workload not in WORKLOADS:
+            raise ValueError("workload must be training or serving")
+        if self.serving is not None and not isinstance(self.serving, ServingPodAllowance):
+            raise ValueError("serving must be a ServingPodAllowance")
         for what, value in (
             ("namespace", self.namespace),
             ("service_account", self.service_account),
@@ -1297,10 +1361,17 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
             expiry = token.get("expirationSeconds", TOKEN_MAX_SECONDS)
             if type(expiry) is not int or expiry > TOKEN_MAX_SECONDS:
                 run.find("object_storage", "storage_token_expiry_too_long", "violated", name)
+    serving = run.target.serving if _HONOURS_SERVING.get(run.target.workload) else None
+    if run.target.serving is not None and serving is None:
+        run.find(
+            "job_pod", "serving_declaration_on_training_target", "violated", run.target.workload
+        )
     allowed_volume = identity.token_volume if identity is not None else None
     for volume in spec.get("volumes") or []:
         kinds = set(volume) - {"name"}
         if kinds == {"emptyDir"} or "hostPath" in kinds:
+            continue
+        if serving is not None and _identical(volume, serving.volume()):
             continue
         if kinds == {"projected"} and (volume.get("name"),) == (allowed_volume,):
             sources = (volume.get("projected") or {}).get("sources") or []
@@ -1315,6 +1386,8 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
     declared = {e["name"]: e for e in storage_pod_parts(storage)[0]}
     webhook = identity.webhook_env if identity is not None else frozenset()
     containers = [*(spec.get("initContainers") or []), *(spec.get("containers") or [])]
+    main = _serving_container(spec) if serving is not None else None
+    keys = 0
     for container in containers:
         if container.get("envFrom"):
             run.find("object_storage", "storage_secret_literal", "violated", "envFrom")
@@ -1328,10 +1401,71 @@ def _check_storage_pod(run: _Run, spec: dict) -> None:
                     run.find(
                         "object_storage", "storage_injection_unexpected", "violated", f"env:{name}"
                     )
+            elif (
+                serving is not None
+                and container is main
+                and _identical(_without_optional_false(entry), serving.env())
+            ):
+                keys += 1
             elif name not in webhook or "valueFrom" in entry:
                 run.find(
                     "object_storage", "storage_injection_unexpected", "violated", f"env:{name}"
                 )
+    if serving is None:
+        return
+    # Exactly the declared parts, once each, in the pod's one container: the claim's single
+    # read-only mount at the declared path (no subPath, no raw device, no second mount anywhere)
+    # and the key's single env entry. Anything else is refused, never read as close enough.
+    every = [*containers, *(spec.get("ephemeralContainers") or [])]
+    mounts = [
+        mount
+        for container in every
+        for mount in container.get("volumeMounts") or []
+        if mount.get("name") == SERVING_WEIGHTS_VOLUME
+    ]
+    devices = [d for container in every for d in container.get("volumeDevices") or []]
+    named = [v for v in spec.get("volumes") or [] if v.get("name") == SERVING_WEIGHTS_VOLUME]
+    if len(named) != 1 or main is None or not _identical(mounts, [serving.mount()]) or devices:
+        run.find(
+            "object_storage",
+            "storage_injection_unexpected",
+            "violated",
+            f"volume:{SERVING_WEIGHTS_VOLUME}",
+        )
+    if keys != 1:
+        run.find(
+            "object_storage", "storage_injection_unexpected", "violated", f"env:{SERVING_KEY_ENV}"
+        )
+
+
+def _identical(found: object, declared: object) -> bool:
+    """Equal as JSON, type for type: `readOnly: 1` is not `readOnly: true`."""
+    try:
+        return json.dumps(found, sort_keys=True) == json.dumps(declared, sort_keys=True)
+    except (TypeError, ValueError):
+        return False
+
+
+def _serving_container(spec: dict) -> dict | None:
+    """The pod's one container, or None when it has any other (init, ephemeral or a second)."""
+    main = spec.get("containers") or []
+    if len(main) != 1 or spec.get("initContainers") or spec.get("ephemeralContainers"):
+        return None
+    only = main[0]
+    return only if isinstance(only, dict) else None
+
+
+def _without_optional_false(entry: dict) -> dict:
+    """An env entry with `secretKeyRef.optional: false` (the API's own default, spelled out)
+    read as the entry without it; `optional: true` and every other shape are left as they are."""
+    source = entry.get("valueFrom")
+    if not isinstance(source, dict):
+        return entry
+    ref = source.get("secretKeyRef")
+    if not isinstance(ref, dict) or ref.get("optional") is not False:
+        return entry
+    kept = {k: v for k, v in ref.items() if k != "optional"}
+    return {**entry, "valueFrom": {**source, "secretKeyRef": kept}}
 
 
 def _storage_resolution(run: _Run, pod_name: str) -> None:
