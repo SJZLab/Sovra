@@ -1445,6 +1445,41 @@ def test_exact_values(tmp: Path) -> None:
             f"dialled as TCP under its own name ({paths})",
             paths == ["http", "http", "tcp:HTTP", "tcp: http ", "tcp:tcp"],
         )
+        paths.clear()
+        origin_calls: list[str] = []
+        with (
+            _patched(pb, "connect_in_boundary", tcp),
+            _patched(pbe, "_entry", http),
+            _patched(
+                pbe, "require_browser_origin_in_boundary", lambda *a: origin_calls.append(a[0])
+            ),
+        ):
+            for spelled in ("BROWSER", " browser ", "HISTORY", " history "):
+                _outcome(partial(pbe._dial, spelled, "http", "127.0.0.1", SERVICE))
+            _outcome(partial(pbe._dial, "browser", "http", "127.0.0.1", SERVICE))
+            _outcome(partial(pbe._dial, "history", "http", "127.0.0.1", SERVICE))
+        check(
+            cid,
+            f"only `browser` and `history` exactly leave the HTTP function ({paths}, "
+            f"{origin_calls})",
+            paths == ["http"] * 4 + ["tcp:http"]
+            and origin_calls == [f"http://127.0.0.1:{SERVICE}"],
+        )
+
+        class _Silent:
+            count = 0
+            _sock = types.SimpleNamespace(getsockname=lambda: ("127.0.0.1", SERVICE))
+
+            @staticmethod
+            def settle(_want: int) -> int:
+                return 0
+
+        silent: Any = _Silent()
+        check(
+            cid,
+            "a control dial the listener never counted is not a control",
+            pbe._control(silent) is False,
+        )
         check(
             cid,
             "a TCP dial refused by the boundary on a guarded surface is `refused`",
