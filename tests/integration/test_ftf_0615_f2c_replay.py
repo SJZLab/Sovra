@@ -17,7 +17,8 @@ The worker reaches PostgreSQL through a local proxy that watches what the worker
      the retry (so this cannot pass on a commit that never reached the server). Attempt 2, the
      same bridge run id straight to PostgreSQL, exits 0 `recorded`, `replayed`, with that run's
      id and its STORED status and outcomes; no row and no artifact object is added. A retry
-     under the same id with other limits is another run: `evaluation_run_conflict`.
+     under the same id with other limits, or in another tenant namespace, is another run:
+     `evaluation_run_conflict`.
   b. CONTROL: the proxy drops the COMMIT itself (it never reaches PostgreSQL). Attempt 1 exits 3
      and nothing is stored; the retry runs the suite and records a NEW run (not a replay).
 
@@ -243,7 +244,7 @@ def main() -> None:
     target_addr = (target.hostname or "127.0.0.1", target.port or 5432)
 
     def attempt(
-        bridge: str, database_url: str, max_steps: str = "6"
+        bridge: str, database_url: str, max_steps: str = "6", namespace: str = "tenant-a"
     ) -> tuple[int, dict[str, Any] | None, str]:
         args = [
             "run-development-suite",
@@ -253,7 +254,7 @@ def main() -> None:
             "--model-version-id", str(w["v1"]),
             "--adapter", "reference_tool_backend",
             "--expected-source-fingerprint", fingerprint,
-            "--tenant-namespace", "tenant-a",
+            "--tenant-namespace", namespace,
             "--bridge-run-id", bridge,
             "--max-steps", max_steps,
             "--case-seconds", "20",
@@ -348,6 +349,16 @@ def main() -> None:
         and bool(doc)
         and doc["code"] == "evaluation_run_conflict"
         and doc["replayed"] is None
+        and counts() == before
+        and objects() == before_objects,
+    )
+
+    code, doc, err = attempt(bridge, app_url, namespace="tenant-b")
+    check(
+        f"a. ... and so is a retry in another tenant namespace: exit 3, evaluation_run_conflict, nothing added ({code}, {doc and doc.get('code')})",
+        code == 3
+        and bool(doc)
+        and doc["code"] == "evaluation_run_conflict"
         and counts() == before
         and objects() == before_objects,
     )

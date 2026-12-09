@@ -1196,14 +1196,16 @@ def _stray_threads(
     return stray
 
 
-# FTF-0615 F2-C: the limits the run ran under, stored with it (its compatibility tuple), so a
-# retry under the same bridge run id is the same run only under the same limits
+# FTF-0615 F2-C: the limits the run ran under and its tenant namespace, stored with it (its
+# compatibility tuple), so a retry under the same bridge run id is the same run only under the
+# same limits in the same namespace
 # (as the SHA-256 of their canonical document: bounded whatever the number of allowed tools)
-RUN_LIMITS_KEY: Final = "run_limits_sha256"
+RUN_LIMITS_KEY: Final = "run_settings_sha256"
 
 
-def _limits_text(limits: RunLimits) -> str:
-    canonical = json.dumps(limits.document(), sort_keys=True, separators=(",", ":"))
+def _limits_text(limits: RunLimits, tenant_namespace: str) -> str:
+    document = {"limits": limits.document(), "tenant_namespace": tenant_namespace}
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -1230,7 +1232,7 @@ def _find_replay(
                 "source_fingerprint": request.expected_source_fingerprint,
                 "model_route": None if route is None else route.alias,
                 "model_route_connection_id": None if route is None else str(route.connection_id),
-                RUN_LIMITS_KEY: _limits_text(request.limits),
+                RUN_LIMITS_KEY: _limits_text(request.limits, request.tenant_namespace),
             },
         )
 
@@ -1458,7 +1460,7 @@ def run_development_suite(
             artifact_bucket=storage.bucket,
             model_evidence={
                 **_model_evidence(route, hook),
-                RUN_LIMITS_KEY: _limits_text(request.limits),
+                RUN_LIMITS_KEY: _limits_text(request.limits, request.tenant_namespace),
             },
             case_terminations=_case_terminations(case_set, limited),
         )

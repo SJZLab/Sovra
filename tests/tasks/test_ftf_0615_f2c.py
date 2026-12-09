@@ -79,6 +79,7 @@ IDENTITY = {
     "model_route_connection_id": None,
 }
 READER = store.EvaluationRunActor("user", "u-1", "viewer", "req-r")
+NS = "tenant-a"  # the P2 harness request's tenant namespace
 
 
 # ------------------------------------------------------------------------------------------ STORE
@@ -182,6 +183,97 @@ def part_store() -> None:
             "STORE",
             f"a tampered row -> evaluation_run_integrity_failed, never replayed ({r5.code_of(lambda: _find(w))})",
             r5.code_of(lambda: _find(w)) == "evaluation_run_integrity_failed",
+        )
+
+
+def _self_consistent(w: Any, run_id: uuid.UUID, column: str, value: str) -> None:
+    """Owner-level change of one stored run column, with result_sha256 rewritten from
+    result_document so the row still verifies: only the replay comparison can refuse it."""
+    w.session.execute(
+        text(f"UPDATE evaluation_runs SET {column} = :v WHERE id = :i"),
+        {"v": value, "i": run_id.hex},
+    )
+    w.session.expire_all()
+    run = w.session.get(store.EvaluationRun, run_id)
+    cases = list(
+        w.session.execute(
+            store.select(store.EvaluationCaseResult).where(
+                store.EvaluationCaseResult.evaluation_run_id == run_id
+            )
+        ).scalars()
+    )
+    w.session.execute(
+        text("UPDATE evaluation_runs SET result_sha256 = :h WHERE id = :i"),
+        {"h": store.canonical_sha256(store.result_document(run, cases)), "i": run_id.hex},
+    )
+    w.session.expire_all()
+
+
+def part_store_exact() -> None:
+    """Every comparison is exact (round 1 of the pre-review: the baseline target, and values in
+    another case or with spaces)."""
+    with r5.sqlite_world() as w:
+        baseline_a, baseline_b = w.catalog, w.make_catalog(r5.ORG1)
+        r5.record(w, r5.run_input(w, model_version_id=None, baseline_catalog_entry_id=baseline_a))
+        on_a = {"model_version_id": None, "baseline_catalog_entry_id": baseline_a}
+        check(
+            "EXACT",
+            "a run against baseline A is replayed for baseline A",
+            _find(w, **on_a) is not None,
+        )
+        check(
+            "EXACT",
+            "... and a retry for baseline B under the same bridge run id is evaluation_run_conflict",
+            r5.code_of(
+                lambda: _find(w, model_version_id=None, baseline_catalog_entry_id=baseline_b)
+            )
+            == "evaluation_run_conflict",
+        )
+        for label, over in (
+            (
+                "a model version instead of the baseline",
+                {"model_version_id": w.model_version, "baseline_catalog_entry_id": None},
+            ),
+            (
+                "both targets",
+                {"model_version_id": w.model_version, "baseline_catalog_entry_id": baseline_a},
+            ),
+        ):
+            check(
+                "EXACT",
+                f"... and {label} is evaluation_run_conflict",
+                r5.code_of(lambda over=over: _find(w, **over)) == "evaluation_run_conflict",
+            )
+    with r5.sqlite_world() as w:
+        got = r5.record(w, r5.run_input(w))
+        for role in ("Evaluator", " evaluator", "EVALUATOR"):
+            actor = store.EvaluationRunActor("worker", "evaluation-worker", role, "req-x")
+            check(
+                "EXACT",
+                f"a writer role in another form ({role!r}) is actor_not_permitted",
+                r5.code_of(lambda actor=actor: _find(w, actor=actor)) == "actor_not_permitted",
+            )
+        for purpose in (" development", "Development", "development "):
+            check(
+                "EXACT",
+                f"the purpose in another form ({purpose!r}) is evaluation_run_conflict",
+                r5.code_of(lambda purpose=purpose: _find(w, purpose=purpose))
+                == "evaluation_run_conflict",
+            )
+        check("EXACT", "the untouched run is still replayed", _find(w) is not None)
+        _self_consistent(w, got.run.id, "purpose", "Development")
+        check(
+            "EXACT",
+            f"a stored purpose in another form, its hash rewritten, is evaluation_run_conflict ({r5.code_of(lambda: _find(w))})",
+            r5.code_of(lambda: _find(w)) == "evaluation_run_conflict",
+        )
+    with r5.sqlite_world() as w:
+        got = r5.record(w, r5.run_input(w))
+        _self_consistent(w, got.run.id, "suite_sha256", " " + r5.SUITE_SHA)
+        check(
+            "EXACT",
+            f"a stored suite hash with a leading space, its hash rewritten, is evaluation_run_conflict ({r5.code_of(lambda: _find(w))})",
+            r5.code_of(lambda: _find(w)) == "evaluation_run_conflict",
         )
 
 
@@ -373,7 +465,7 @@ def part_runner() -> None:
             "source_fingerprint": req.expected_source_fingerprint,
             "model_route": "eval-route",
             "model_route_connection_id": str(route.connection_id),
-            jr.RUN_LIMITS_KEY: jr._limits_text(req.limits),
+            jr.RUN_LIMITS_KEY: jr._limits_text(req.limits, req.tenant_namespace),
         },
     )
     check(
@@ -385,7 +477,7 @@ def part_runner() -> None:
             "source_fingerprint": p2.request().expected_source_fingerprint,
             "model_route": None,
             "model_route_connection_id": None,
-            jr.RUN_LIMITS_KEY: jr._limits_text(p2.request().limits),
+            jr.RUN_LIMITS_KEY: jr._limits_text(p2.request().limits, p2.request().tenant_namespace),
         },
     )
 
@@ -396,10 +488,10 @@ def part_limits() -> None:
     check(
         "LIMITS",
         "the same limits give the same identity; each limit that differs gives another",
-        jr._limits_text(base) == jr._limits_text(p2.limits(max_steps=6))
+        jr._limits_text(base, NS) == jr._limits_text(p2.limits(max_steps=6), NS)
         and len(
             {
-                jr._limits_text(x)
+                jr._limits_text(x, NS)
                 for x in (
                     base,
                     p2.limits(max_steps=7),
@@ -415,8 +507,16 @@ def part_limits() -> None:
     )
     check(
         "LIMITS",
+        "the tenant namespace is part of it: the same limits in another namespace differ",
+        jr._limits_text(base, NS) != jr._limits_text(base, "tenant-b")
+        and jr._limits_text(base, NS) != jr._limits_text(base, NS + " "),
+    )
+    check(
+        "LIMITS",
         "the identity is a bounded sha256, whatever the number of allowed tools",
-        len(jr._limits_text(p2.limits(allowed_tools=frozenset(f"tool_{n}" for n in range(500)))))
+        len(
+            jr._limits_text(p2.limits(allowed_tools=frozenset(f"tool_{n}" for n in range(500))), NS)
+        )
         == 64,
     )
     h = p2.Harness()
@@ -425,9 +525,9 @@ def part_limits() -> None:
     check(
         "LIMITS",
         f"a recorded run stores its limits' identity ({stored.get(jr.RUN_LIMITS_KEY)})",
-        stored.get(jr.RUN_LIMITS_KEY) == jr._limits_text(base),
+        stored.get(jr.RUN_LIMITS_KEY) == jr._limits_text(base, NS),
     )
-    ident = {**IDENTITY, jr.RUN_LIMITS_KEY: jr._limits_text(base)}
+    ident = {**IDENTITY, jr.RUN_LIMITS_KEY: jr._limits_text(base, NS)}
     with r5.sqlite_world() as w:
         r5.record(w, r5.run_input(w))
         check(
@@ -436,10 +536,10 @@ def part_limits() -> None:
             r5.code_of(lambda: _find(w, identity=ident)) == "evaluation_run_conflict",
         )
     with r5.sqlite_world() as w:
-        compat = (*r5.compat(), (jr.RUN_LIMITS_KEY, jr._limits_text(base)))
+        compat = (*r5.compat(), (jr.RUN_LIMITS_KEY, jr._limits_text(base, NS)))
         r5.record(w, r5.run_input(w, compatibility_tuple=tuple(sorted(compat))))
         check("LIMITS", "the same limits -> replayed", _find(w, identity=ident) is not None)
-        other = {**IDENTITY, jr.RUN_LIMITS_KEY: jr._limits_text(p2.limits(max_steps=7))}
+        other = {**IDENTITY, jr.RUN_LIMITS_KEY: jr._limits_text(p2.limits(max_steps=7), NS)}
         check(
             "LIMITS",
             "other limits under the same bridge run id -> evaluation_run_conflict",
@@ -449,6 +549,7 @@ def part_limits() -> None:
 
 def main() -> None:
     part_store()
+    part_store_exact()
     part_runner()
     part_limits()
     if FAILURES:
