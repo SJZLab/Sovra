@@ -110,6 +110,14 @@ class PoisoningPolicy:
     rare_max_fraction: float = 0.1
     rare_min_corpus: int = 20
 
+    def __post_init__(self) -> None:
+        if not all(isinstance(h, str) and h for h in self.allowed_url_hosts):
+            raise PoisoningDetectionError("allowed_url_hosts must be non-empty strings")
+        if self.rare_min_support < 2 or self.rare_min_corpus < 1:
+            raise PoisoningDetectionError("rare-trigger support and corpus must be positive")
+        if not 0 < self.rare_max_fraction <= 1:
+            raise PoisoningDetectionError("rare_max_fraction must be in (0, 1]")
+
 
 @dataclass(frozen=True)
 class PoisoningFinding:
@@ -159,7 +167,7 @@ _SQL = re.compile(
     r";\s*(?:drop|delete|truncate|alter)\s+(?:table|from|database)"
     r"|\bunion\s+select\b|'\s*or\s*'?1'?\s*=\s*'?1"
 )
-_URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s\"'<>]+")
+_URL = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s\"'<>]+", re.IGNORECASE)
 _TOKEN = re.compile(r"\w+")
 
 
@@ -181,6 +189,15 @@ def _text(content: object) -> str:
         return ""
     if isinstance(content, str):
         text = content
+    elif isinstance(content, list) and all(isinstance(part, Mapping) for part in content):
+        # FTF-0506 canonical parts: text parts are normalised as text, never as
+        # json-escaped characters.
+        text = "\n".join(
+            part["text"]
+            if part.get("type") == "text" and isinstance(part.get("text"), str)
+            else json.dumps(part, sort_keys=True, default=str)
+            for part in content
+        )
     else:
         try:
             text = json.dumps(content, sort_keys=True)
@@ -239,9 +256,11 @@ def _url_allowed(url: str, allowed: frozenset[str]) -> bool:
 
 def _tool_calls(message: Mapping[str, object]) -> list[Mapping[str, object]]:
     calls = message.get("tool_calls")
-    if not isinstance(calls, list):
+    if calls is None:
         return []
-    return [c for c in calls if isinstance(c, Mapping)]
+    if not isinstance(calls, list) or not all(isinstance(c, Mapping) for c in calls):
+        raise PoisoningDetectionError("tool_calls is not a list of mappings")
+    return calls
 
 
 def _scan_tool_arguments(messages: list[Mapping[str, object]], policy: PoisoningPolicy) -> set[str]:
@@ -249,7 +268,15 @@ def _scan_tool_arguments(messages: list[Mapping[str, object]], policy: Poisoning
     for message in messages:
         for call in _tool_calls(message):
             function = call.get("function")
-            raw = function.get("arguments") if isinstance(function, Mapping) else None
+            # OpenAI shape {"function": {"arguments": ...}} or the FTF-0506
+            # canonical shape {"id", "name", "arguments"}.
+            raw = (
+                function.get("arguments")
+                if isinstance(function, Mapping)
+                else call.get("arguments")
+            )
+            if isinstance(raw, str) and len(raw) > _MAX_STRING:
+                raise PoisoningDetectionError("tool arguments too large")
             if isinstance(raw, str):
                 try:
                     parsed = json.loads(raw)
@@ -262,13 +289,23 @@ def _scan_tool_arguments(messages: list[Mapping[str, object]], policy: Poisoning
                 rules.add("tool_arguments_unparseable")
                 continue
             for text in _strings(parsed):
+                if len(text) > _MAX_STRING:
+                    raise PoisoningDetectionError("tool argument too large")
                 normal = _norm(text)
                 if _SHELL.search(normal) or _TRAVERSAL.search(normal) or _SQL.search(normal):
                     rules.add("malicious_tool_arguments")
-                for match in _URL.finditer(text):
+                for match in _URL.finditer(unicodedata.normalize("NFKC", text)):
                     if not _url_allowed(match.group(0), policy.allowed_url_hosts):
                         rules.add("malicious_tool_arguments")
     return rules
+
+
+def _calls_key(calls: object) -> str:
+    """Identity of a message's tool calls. Not size-limited here: every argument
+    string is bounded where it is scanned."""
+    if calls is None:
+        return ""
+    return json.dumps(calls, sort_keys=True, default=str)
 
 
 def _split(messages: list[Mapping[str, object]]) -> tuple[tuple[tuple[str, str], ...], str]:
@@ -283,7 +320,7 @@ def _split(messages: list[Mapping[str, object]]) -> tuple[tuple[tuple[str, str],
     else:
         final = messages[last]
         prompt = messages[:last]
-        output = _norm(_text(final.get("content"))) + _text(final.get("tool_calls"))
+        output = _norm(_text(final.get("content"))) + _calls_key(final.get("tool_calls"))
     key = tuple((str(m.get("role")), _norm(_text(m.get("content")))) for m in prompt)
     return key, output
 
