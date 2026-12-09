@@ -31,9 +31,12 @@ without a further call (not that it understood the result); `capable` means the 
 answers correctly, and binding the alias to this engine is the staging deployment's (FTF-1008)
 job.
 
-Not wired into a running caller yet (the ModelVersion capability record of FTF-1001 and the staging
-deployment of FTF-1008 are its consumers); disclosed in docs/spec-matrix.yaml. Real parser and
-template output on a GPU is proven against a simulated engine and owed on real hardware.
+FTF-1006-P2b wires the SERVING half into live serving: `ToolCallReadinessProbe` (chosen by the
+controller's `readiness_probe` in both placements whenever a tool-call parser is compiled in)
+runs `check_serving` -- an AUTO call first, then the forced call and the tool result -- and the
+deployment never reads ready while it fails. The two-target `check` (serving and LiteLLM) has no
+running caller yet; disclosed in docs/spec-matrix.yaml. Real parser and template output on a GPU
+is proven against a simulated engine and owed on real hardware.
 """
 
 from __future__ import annotations
