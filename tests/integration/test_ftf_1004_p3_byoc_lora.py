@@ -294,7 +294,7 @@ def positive(owner: Any, env: dict[str, str], ids: dict[str, Any]) -> None:
         len(answers) == 3 and len(set(answers.values())) == 3,
     )
     pod = p4i.pod_of(lease)
-    spec = json.loads(p4i.k("-n", p4i.NS, "get", "pod", pod, "-o", "json").stdout)["spec"]
+    spec = json.loads(p4i.k("-n", p4i.NS, "get", pod, "-o", "json").stdout)["spec"]
     claims = [v for v in spec["volumes"] if "persistentVolumeClaim" in v]
     check(
         "serve",
