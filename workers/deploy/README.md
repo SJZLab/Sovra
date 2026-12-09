@@ -59,3 +59,36 @@ Not proven for the pod either: equality with an approved reference output (FTF-1
 real adapter weights on a GPU node (owed:
 `uv run --no-sync python3 tests/integration/test_ftf_1004_p3_real_gpu_byoc.py`).
 
+## Tool calls on the serving controller (FTF-1006)
+
+A deployment serves tool calls only when its model version records an engine tool-call parser.
+Import weights validation writes that record (`model_versions.tool_call_parser`) from the
+version's verified chat template: a template that reads `tools` and carries the call markup of
+exactly one pinned parser (`hermes`, `llama3_json`, `mistral`) gets that parser, anything else
+gets none. The table is an inference from text, never the proof.
+
+`serving start` takes no tool option from the caller (`tool_call_parser`, `enable_auto_tool_choice`
+and `chat_template` in the configuration are refused). In both placements it:
+
+- compiles `--enable-auto-tool-choice --tool-call-parser <recorded>` into the signed
+  configuration only when the verified template still derives the recorded parser. A record the
+  files do not derive is `tool_parser_mismatch`: the local controller refuses before anything is
+  leased, recorded or launched; the BYOC controller cannot read the claim, so there the pod
+  refuses before the engine is launched;
+- checks the compiled parser against the pinned engine's own parser registry;
+- reads `ready` only after one tool-call round trip through the serving address: an automatic
+  call (the only one the engine's parser really has to parse), a forced call, and a tool result
+  the model answers. An engine that returns the call as text, truncates it, names another
+  function, breaks the argument schema or does not consume the result is never ready.
+
+A version with no recorded parser (also every version imported before the record existed) is
+served without tool calls; `serving status` says `"tool_calls": "not_served"` (`served` with a
+record, `unknown` when the version cannot be read).
+
+Not proven:
+
+- What the pinned engine's parser makes of a real model's output. CI uses a stand-in engine that
+  speaks the tool protocol and parses nothing. Owed on real hardware:
+  `uv run --no-sync python3 tests/integration/test_ftf_1006_p2b_real_gpu.py`.
+- The LiteLLM half of FTF-1006 (a tool call through the organization's LiteLLM route).
+- Existing versions are not re-validated to record their parser (follow-up FTF-1006-F1).
