@@ -177,6 +177,12 @@ def main() -> None:
         size == len(body) and sha == digest and took > 10,
     )
 
+    # leave nothing behind: both objects are 160 MiB
+    for key in (copy, target.object_key):
+        try:
+            plain.delete_object(bucket, key)
+        except s3.S3Error:
+            pass
     if booted:
         s3lab.compose("stop", "s3", check_exit=False)
     if FAILURES:
