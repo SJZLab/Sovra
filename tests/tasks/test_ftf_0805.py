@@ -2426,6 +2426,10 @@ def section_sv() -> None:
         other.update(parts)
         a["spec"].setdefault(where, []).append(other)
 
+    def key_moved(a: dict) -> None:
+        main_of(a)["env"].remove(SV_KEY)
+        extra(a, "containers", env=[SV_KEY])
+
     check(
         "SV1",
         f"a serving target with the declaration: the declared pod is ADMITTED ({_sv_judged(serving)})",
@@ -2464,7 +2468,7 @@ def section_sv() -> None:
     cases = [
         (
             "the key only in a second container",
-            lambda a: (main_of(a)["env"].remove(SV_KEY), extra(a, "containers", env=[SV_KEY])),
+            key_moved,
             SV_KEY_REFUSED,
         ),
         (
