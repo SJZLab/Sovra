@@ -238,11 +238,71 @@ def schema_suite() -> None:
     )
 
 
+class _Op:
+    """Records what a migration asks alembic's `op` to do."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+
+    def add_column(self, table: str, column: Any) -> None:
+        self.calls.append(("add_column", table, column.name, str(column.type), column.nullable))
+
+    def create_check_constraint(self, name: str, table: str, condition: str) -> None:
+        self.calls.append(("create_check", name, table, condition))
+
+    def execute(self, statement: str) -> None:
+        self.calls.append(("execute", statement))
+
+    def drop_constraint(self, name: str, table: str, type_: str) -> None:
+        self.calls.append(("drop_constraint", name, table, type_))
+
+    def drop_column(self, table: str, column: str) -> None:
+        self.calls.append(("drop_column", table, column))
+
+
+def migration_run_suite() -> None:
+    """The migration's own functions, run against a recording `op`."""
+    module = _load("m0062_for_1006p2a", "apps/api/alembic/versions/0062_tool_call_parser.py")
+    module.op = up = _Op()
+    module.upgrade()
+    check(
+        f"migration upgrade: one nullable varchar(32) column, then the CHECK of the pinned names ({up.calls})",
+        up.calls
+        == [
+            ("add_column", "model_versions", "tool_call_parser", "VARCHAR(32)", True),
+            (
+                "create_check",
+                "ck_model_versions_tool_call_parser",
+                "model_versions",
+                "tool_call_parser IS NULL OR tool_call_parser IN ('hermes', 'llama3_json', 'mistral')",
+            ),
+        ],
+    )
+    module.op = down = _Op()
+    module.downgrade()
+    kinds = [call[0] for call in down.calls]
+    statements = [call[1] for call in down.calls if call[0] == "execute"]
+    check(
+        f"migration downgrade: lift FORCE, refuse on a recorded parser, restore FORCE, then drop the CHECK and the column ({kinds})",
+        kinds == ["execute", "execute", "execute", "drop_constraint", "drop_column"]
+        and statements[0] == "ALTER TABLE model_versions NO FORCE ROW LEVEL SECURITY"
+        and "WHERE tool_call_parser IS NOT NULL" in statements[1]
+        and "RAISE EXCEPTION 'model_versions_tool_call_parser_present'" in statements[1]
+        and statements[2] == "ALTER TABLE model_versions FORCE ROW LEVEL SECURITY"
+        and down.calls[3:]
+        == [
+            ("drop_constraint", "ck_model_versions_tool_call_parser", "model_versions", "check"),
+            ("drop_column", "model_versions", "tool_call_parser"),
+        ],
+    )
+
+
 def main() -> None:
     infer_suite()
     writer_helper_suite()
     import_suite()
     schema_suite()
+    migration_run_suite()
     failures = FAILURES + [f for f in h3._failures if "1006" in f]
     if failures:
         print("\n".join(failures))
