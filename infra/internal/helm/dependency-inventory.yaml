@@ -394,10 +394,17 @@ entries:
         5xx, which the Factory's Argilla client reports as ArgillaUnavailableError, never success.
         No Factory review call queues a job, so the review queue keeps answering.
       recovery: >-
-        The Deployment recreates the pod; Argilla's server and worker reconnect. No operator step.
+        The Deployment recreates the pod; Argilla's server and worker reconnect. No operator step
+        brings the queue back (see data).
       data: >-
-        None durable by design (no persistence): jobs queued and not yet taken are lost with the
-        pod. Review data is in Argilla's PostgreSQL database and is kept.
+        None durable by design (no persistence): Argilla jobs queued and not yet taken by its worker
+        are LOST on a Redis restart. Argilla 2.8.0 queues three kinds (the dataset records-status
+        job a dataset update queues, Hugging Face Hub import and export, webhook notifications); its
+        rq retry (3 attempts) covers a job that fails while running, not one lost from Redis, and it
+        re-queues nothing at start. Nothing recovers a lost job automatically: the caller must issue
+        the same call again (another dataset update, another Hub request; a lost webhook event is
+        gone). No Factory review call queues one today. Follow-up FTF-R006-F3: re-drive or reconcile
+        lost review jobs. Review data is in Argilla's PostgreSQL database and is kept.
       proven_by: L21
     notes: >-
       FTF-R008-P2a2b. TLS only (the plaintext port is 0), the default user off, one argilla user;

@@ -7836,6 +7836,19 @@ def l21_pods(name: str) -> list[str]:
     ).stdout.split()
 
 
+def l21_pod_uids(name: str) -> list[str]:
+    """The uids of the component's pods now (a recovered component is served by a NEW pod)."""
+    return kube(
+        "get",
+        "pods",
+        "-l",
+        f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name={name}",
+        "-o",
+        "jsonpath={.items[*].metadata.uid}",
+        timeout=60,
+    ).stdout.split()
+
+
 def l21_down(kind: str, name: str) -> bool:
     """The pod is deleted by scaling its controller to zero, so it stays gone for the call (a plain
     pod delete races the controller's replacement); True once no pod of it is left."""
@@ -7888,6 +7901,9 @@ def availability_verdict(component: str, phases: dict[str, Any]) -> list[str]:
         )
     if pod.get("up") is not True:
         problems.append("the pod did not come back")
+    uid_before, uid_after = pod.get("uid_before") or [], pod.get("uid_after") or []
+    if not uid_before or len(uid_after) != 1 or set(uid_after) & set(uid_before):
+        problems.append(f"recovered by the same pod, or by none ({uid_before} -> {uid_after})")
     if after.get("read") != "ok":
         problems.append(
             f"after: the data written before the kill was not read back ({after.get('read')})"
@@ -7908,7 +7924,7 @@ def _l21_good(component: str) -> dict[str, Any]:
     typed = L21_TYPED_DOWN[component]
     phases: dict[str, Any] = {
         "write": {"write": "ok", "read": "ok"},
-        "pod": {"down": True, "up": True},
+        "pod": {"down": True, "up": True, "uid_before": ["uid-old"], "uid_after": ["uid-new"]},
         "down": {"read": typed},
         "after": {"read": "ok"},
     }
@@ -7968,6 +7984,21 @@ L21_FAULTS: list[tuple[str, str, Callable[[dict[str, Any]], None]]] = [
     ("argilla", "the pod never went away", lambda p: p["pod"].update(down=False)),
     ("redis", "the pod never came back", lambda p: p["pod"].update(up=False)),
     (
+        "openbao",
+        "the same pod uid accepted as recovered",
+        lambda p: p["pod"].update(uid_after=["uid-old"]),
+    ),
+    (
+        "temporal",
+        "no pod serving after the recovery",
+        lambda p: p["pod"].update(uid_after=[]),
+    ),
+    (
+        "argilla",
+        "the dependent call failing again after the recovery",
+        lambda p: p["after"].update(read="ArgillaUnavailableError"),
+    ),
+    (
         "redis",
         "the review queue's read fails while Redis is down",
         lambda p: p["down"].update(review_read="ArgillaUnavailableError"),
@@ -8023,13 +8054,19 @@ def _l21_cycle(
     """Write, take the pod down, call, bring it back (and `recover`: the operator's step), read."""
     kind, name = AVAILABILITY[component]
     phases: dict[str, Any] = {"write": write()}
+    before = l21_pod_uids(name)
     gone = l21_down(kind, name)
     phases["down"] = read("down")
     back = l21_up(kind, name, ready=recover is None)
     if recover is not None:
         phases["sealed"] = read("sealed")
         recover()
-    phases["pod"] = {"down": gone, "up": back}
+    phases["pod"] = {
+        "down": gone,
+        "up": back,
+        "uid_before": before,
+        "uid_after": l21_pod_uids(name),
+    }
     phases["after"] = read("after")
     return phases
 
@@ -8158,7 +8195,7 @@ def availability_live(
             "L21",
             f"{component} ({kind} {name}, one replica): data written, the pod deleted, the dependent call while it was gone ended {L21_TYPED_DOWN[component]!r} (never success), back"
             + (" (sealed until the operator's unseal)" if component == "openbao" else "")
-            + ", the data read back",
+            + ", a NEW pod (another uid) serving and the dependent call succeeding again, the data read back",
             not problems,
             problems,
         )

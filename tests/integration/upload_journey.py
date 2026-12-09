@@ -82,24 +82,46 @@ def _call(
         conn.close()
 
 
+def _text(body: Any) -> str:
+    if isinstance(body, bytes):
+        return body.decode("utf-8", "replace")
+    if isinstance(body, str):
+        return body
+    return json.dumps(body)
+
+
 def carries_url(body: Any) -> bool:
     """Whether an API answer carries a URL or a part grant (U-F2: a refusal never does)."""
-    if isinstance(body, bytes):
-        text = body.decode("utf-8", "replace")
-    elif isinstance(body, str):
-        text = body
-    else:
-        text = json.dumps(body)
+    text = _text(body)
     return any(mark in text for mark in ("http://", "https://", '"parts"', '"url"'))
 
 
-def refused_without_url(status: int, body: Any, expect: int, detail: str) -> bool:
-    """The API refused with exactly `expect` and `detail` and handed out no URL."""
+def leaks(body: Any, key_path: str, data: bytes) -> list[str]:
+    """What an API refusal discloses of A's upload: a URL, its object key (the path or the key
+    within the bucket), or its object data (any line of it). Empty for a clean refusal."""
+    text = _text(body)
+    found = ["a URL"] if carries_url(body) else []
+    key = key_path.strip("/")
+    in_bucket = key.partition("/")[2]
+    if key and (key in text or (in_bucket and in_bucket in text)):
+        found.append("the object key")
+    lines = [ln for ln in data.decode("utf-8", "replace").splitlines() if ln.strip()]
+    # As sent, or JSON-escaped inside an answer's string.
+    if any(ln in text or json.dumps(ln)[1:-1] in text for ln in lines):
+        found.append("the object data")
+    return found
+
+
+def refused_without_url(
+    status: int, body: Any, expect: int, detail: str, key_path: str = "", data: bytes = b""
+) -> bool:
+    """The API refused with exactly `expect` and `detail` and disclosed no URL, no object key and
+    no object data of A's upload."""
     return (
         status == expect
         and isinstance(body, dict)
         and body.get("detail") == detail
-        and not carries_url(body)
+        and not leaks(body, key_path, data)
     )
 
 
@@ -143,6 +165,7 @@ def foreign_steps(
     base_a = tenant.format(params["org"], params["project"])
     base_b = tenant.format(foreign["org"], foreign["project"])
     as_b = {"Cookie": foreign["cookie"], "Origin": origin, "Content-Type": "application/json"}
+    key_a = target.partition("?")[0]
 
     def b_call(path: str, payload: dict[str, Any]) -> tuple[int, Any]:
         status, _h, data = call(api, "POST", path, as_b, json.dumps(payload).encode())
@@ -178,14 +201,16 @@ def foreign_steps(
     ):
         status, body = b_call(f"{base_b}/{session}/{verb}", payload)
         step(
-            f"{verb} on A's upload with B's session, in B's tenant: 404 not_found, no URL",
-            refused_without_url(status, body, 404, "not_found"),
+            f"{verb} on A's upload with B's session, in B's tenant: 404 not_found,"
+            " no URL, object key or data",
+            refused_without_url(status, body, 404, "not_found", key_a, BODY),
             f"{status} {body}",
         )
         status, body = b_call(f"{base_a}/{session}/{verb}", payload)
         step(
-            f"{verb} on A's upload with B's session, on A's path: 403 role_not_authorized, no URL",
-            refused_without_url(status, body, 403, "role_not_authorized"),
+            f"{verb} on A's upload with B's session, on A's path: 403 role_not_authorized,"
+            " no URL, object key or data",
+            refused_without_url(status, body, 403, "role_not_authorized", key_a, BODY),
             f"{status} {body}",
         )
     # B's part, through B's own grant.

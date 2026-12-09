@@ -146,9 +146,17 @@ def ma1_inventory() -> None:
     )
     check(
         "MA1",
-        "OpenBao's recovery names the operator's unseal; Redis's data line states no persistence",
+        "OpenBao's recovery names the operator's unseal; Redis's data line states no persistence, that queued Argilla jobs are LOST, that nothing recovers them automatically, and FTF-R006-F3",
         "unseal" in lines.get("openbao", {}).get("recovery", "")
-        and "no persistence" in lines.get("redis", {}).get("data", ""),
+        and all(
+            s in " ".join(lines.get("redis", {}).get("data", "").split())
+            for s in (
+                "no persistence",
+                "are LOST on a Redis restart",
+                "Nothing recovers a lost job automatically",
+                "FTF-R006-F3",
+            )
+        ),
     )
     bad = copy.deepcopy(inv)
     next(e for e in bad["entries"] if e["id"] == "mlflow")["availability"].pop("recovery")
@@ -218,6 +226,17 @@ def ma2_l21_verdict() -> None:
             "MA2",
             f"Law 17: {component} answering success while its pod is gone is RED",
             bool(production.availability_verdict(component, good)),
+        )
+    for component in SINGLE_REPLICA:
+        same = production._l21_good(component)
+        same["pod"]["uid_after"] = list(same["pod"]["uid_before"])
+        again = production._l21_good(component)
+        again["after"]["read"] = production.L21_TYPED_DOWN[component]
+        check(
+            "MA2",
+            f"{component}: recovery needs a NEW pod (same uid RED) and the dependent call succeeding again (RED otherwise)",
+            bool(production.availability_verdict(component, same))
+            and bool(production.availability_verdict(component, again)),
         )
     source = Path(production.__file__).read_text(encoding="utf-8")
     run_live = source[source.index("def run_live() -> int:") :]
@@ -369,10 +388,15 @@ def _fake(faults: frozenset[str] = frozenset()) -> Any:
                     return as_json(404, {"detail": "not_found", **grant})
                 return as_json(404, {"detail": "not_found"})
             if path == f"{base_b}/sa/finalize":
+                if "key-in-404" in faults:
+                    return as_json(404, {"detail": "not_found", "object": KEY_A.split("/", 2)[2]})
                 return as_json(404, {"detail": "not_found"})
             if path == f"{base_a}/sa/finalize" and "foreign-finalize" in faults:
                 return as_json(201, {"verified_sha256": "f" * 64})
             if path.startswith(base_a + "/sa/"):
+                if "data-in-403" in faults:
+                    first = journey.BODY.decode().splitlines()[0]
+                    return as_json(403, {"detail": "role_not_authorized", "preview": first})
                 return as_json(403, {"detail": "role_not_authorized"})
             return as_json(500, {"detail": "unexpected"})
         if method == "PUT" and path == target_b:
@@ -419,6 +443,8 @@ def ma4_second_organisation() -> None:
         ("get-allowed", "A's presigned PUT URL serves a GET"),
         ("bare-403", "a 403 that is not the store's own signature or access refusal"),
         ("wrong-bytes", "B's finalized object is not B's bytes"),
+        ("key-in-404", "a 404 that names A's object key"),
+        ("data-in-403", "a 403 role_not_authorized that carries A's object data"),
     ):
         steps = _steps(_params(), frozenset({fault}))
         check(
@@ -433,6 +459,15 @@ def ma4_second_organisation() -> None:
         "fault 'no second organisation given to the journey' -> RED (U-F2)",
         list(missing) == ["U-F2: a second organization is seeded for the journey"]
         and not missing["U-F2: a second organization is seeded for the journey"][0],
+    )
+    check(
+        "MA4",
+        "a clean refusal discloses nothing; a URL, the object key (path or key in bucket) or a line of the data is named",
+        journey.leaks({"detail": "not_found"}, KEY_A, journey.BODY) == []
+        and journey.leaks({"x": "https://store/a"}, KEY_A, journey.BODY) == ["a URL"]
+        and journey.leaks({"x": KEY_A.split("/", 2)[2]}, KEY_A, journey.BODY) == ["the object key"]
+        and journey.leaks({"x": journey.BODY.decode().splitlines()[1]}, KEY_A, journey.BODY)
+        == ["the object data"],
     )
     check(
         "MA4",
