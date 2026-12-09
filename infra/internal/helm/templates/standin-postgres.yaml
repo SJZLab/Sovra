@@ -59,6 +59,7 @@ spec:
         sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" $name) }}
     spec:
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 70

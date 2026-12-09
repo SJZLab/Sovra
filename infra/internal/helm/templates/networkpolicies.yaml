@@ -20,6 +20,8 @@ Links (the compact placement's networks, as pod-to-pod rules):
   factory-migrate  -> postgres:5432
   factory-buckets  -> seaweedfs-factory:8333
   training-worker  -> postgres:5432, seaweedfs-factory:8333
+  evaluation-worker -> postgres:5432, seaweedfs-factory:8333 (FTF-R008-P2c-QW, its template)
+  orphan-sweeper   -> postgres:5432 (FTF-0809-P3: its own role only)
 Without the stand-ins, a store link's egress is an ipBlock of exactly provided.network; with them,
 the stand-ins are reached by pod label.
 */ -}}
@@ -89,6 +91,9 @@ the matching ingress rule on the component). */ -}}
       (dict "from" "factory-buckets" "to" "seaweedfs-factory" "port" $s3Port)
       (dict "from" "training-worker" "to" "postgres" "port" $pgPort)
       (dict "from" "training-worker" "to" "seaweedfs-factory" "port" $s3Port)
+      (dict "from" "evaluation-worker" "to" "postgres" "port" $pgPort)
+      (dict "from" "evaluation-worker" "to" "seaweedfs-factory" "port" $s3Port)
+      (dict "from" "orphan-sweeper" "to" "postgres" "port" $pgPort)
       (dict "from" "mlflow" "to" "postgres" "port" $pgPort)
       (dict "from" "mlflow" "to" "seaweedfs-mlflow" "port" $mlS3Port)
       (dict "from" "mlflow-bucket" "to" "seaweedfs-mlflow" "port" $mlS3Port)
