@@ -246,7 +246,9 @@ function submitFrontDoor(c: Case, values: Record<string, string>, lang?: "en" | 
   expect(f.querySelector('button[type="submit"]'), `/${c.slug}: no submit button`).toBeTruthy();
   expect(f.querySelectorAll("input").length, `/${c.slug}: input count`).toBe(c.params.length);
   for (const [name, label] of c.params) {
-    const input = within(f).getByLabelText(label) as HTMLInputElement;
+    // FTF-WEB-LOCALE: the door renders each field with the UX01 Field, which always marks a
+    // required field in its label, so the visible label is "<label> (required)".
+    const input = within(f).getByLabelText(`${label} (required)`) as HTMLInputElement;
     expect(input.name, `/${c.slug}: input named for "${label}"`).toBe(name);
     expect(input.required, `/${c.slug}: "${label}" must be required`).toBe(true);
     fireEvent.change(input, { target: { value: values[name] } });
@@ -342,7 +344,9 @@ test("[WIRE-FRONT-DOOR] / offers a form with every parameter for every journey",
     expect((form as HTMLFormElement).method).toBe("get");
     expect((form as HTMLFormElement).querySelector('button[type="submit"]')).toBeTruthy();
     for (const p of j.params) {
-      const input = within(form as HTMLElement).getByLabelText(p.label) as HTMLInputElement;
+      const input = within(form as HTMLElement).getByLabelText(
+        `${p.label} (required)`,
+      ) as HTMLInputElement;
       expect(input.name, `/${j.slug}: ${p.label}`).toBe(p.name);
     }
   }
@@ -516,6 +520,8 @@ test("[WIRE-LANG] the front door is English on <html>, also after an Arabic jour
   await openPage("dataset-source");
   expect(document.documentElement.lang).toBe("ar");
   cleanup();
+  // The real router has no `lang` at "/" after navigating back (FTF-WEB-LOCALE: the door reads it).
+  router.query = {};
   render(createElement(Home));
   expect(document.documentElement.lang).toBe("en");
   expect(document.documentElement.dir).toBe("ltr");
