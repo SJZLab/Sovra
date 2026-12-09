@@ -370,9 +370,13 @@ def _backend_state(backend: object) -> str | None:
 CODE_ROUTE_TARGET_MISMATCH: Final = "model_route_target_mismatch"
 # P3-F1: a model request of the run failed or was refused (Law 17): no case and no run passes
 CODE_MODEL_REQUEST_FAILED: Final = "model_request_failed"
-# FTF-0615 F2 (Law 17): PostgreSQL could not be reached (refused, dropped, gone mid-run) while
-# the suite was read, the route resolved or the run recorded: typed, blocked, nothing recorded.
-# Only a lost connection is this code; any other database error is not hidden behind it.
+# FTF-0615 F2 (Law 17): PostgreSQL could not be reached or could not serve the operation
+# (`OperationalError` / `InterfaceError`: refused, dropped or gone mid-run, and also what psycopg
+# maps there -- a serialization failure, a deadlock, a cancelled statement, a full disk) while the
+# suite was read, the route resolved or the run recorded: typed, blocked, never reported recorded.
+# A lost commit acknowledgement is blocked too (the run may be stored; a replay under the same
+# bridge run id is the store's idempotent path). Any other database error (an integrity error,
+# a programming error) is not hidden behind this code: it propagates.
 CODE_STORE_UNAVAILABLE: Final = "evaluation_store_unavailable"
 _STORE_DOWN: Final = (OperationalError, InterfaceError)
 

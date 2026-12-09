@@ -15,7 +15,8 @@ the pinned Inspect AI under the FTF-R004 bridge. Proves:
   b. LOOP STATE: an idempotent write repeated (one idempotency key) is refused as the loop at its
      FOURTH call, not its third: the first call changed the state and is never counted (the
      loop detector's `state_after == before` condition, which before this proof only the task
-     proof separated); the stored row is model_fail, loop_detected, 3 real calls;
+     proof separated); the stored row is model_fail, loop_detected, 4 real calls (the
+     reference call and the three writes that ran);
   c. LAW 17: PostgreSQL goes away mid-run (the worker reaches it through a local TCP proxy that
      a test adapter cuts during case c-02, after the suite was read): the worker exits 3 with a
      typed `evaluation_store_unavailable`, the run is never reported recorded, and nothing is
