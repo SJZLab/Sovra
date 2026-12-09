@@ -11511,21 +11511,28 @@ FTF-1002:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1002.py
 FTF-1003:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: vLLM serving controller
-  evidence_hash: ''
+  evidence_hash: e246a1962f8c2bec2bc437dc19f7301a004882e9
   implementation_state: IMPLEMENTED
   notes: >-
-    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0803, FTF-0804, FTF-1001,
-    FTF-1002. Slice P1 (PR #1191): the serving configuration compiler, default-deny guard and the
-    vllm==0.34.0 engine pin in its own lock, validated by the pinned release's own parser. Slice P2:
-    the serving_deployments record (migration 0055) and ServingController on the local NVIDIA
-    provider, called by `python -m workers.deploy serving start|status|stop|health`.
-    NOT COUNTED: BYOC Kubernetes serving and adapter serving (FTF-1003-P3), and the engine start and
-    inference on a real GPU (proven on a simulated GPU; owed on real hardware,
-    docs/certifications/gpu-owed.md).
-  proof_state: L1-PROVEN
+    CERTIFIED (L2) 2026-12-09, whole task, certifier session_01TEaAUyKM91Js4Fk17U4Hqk on tree
+    e246a196 (slices P1 PR #1191, P2 with F1 and F2, P3 with F1, P4 PR #1319). The pinned private
+    vLLM 0.34.0 is deployed from an approved, digest-verified artifact by `python -m workers.deploy
+    serving start|status|stop|health`: the serving configuration compiler and default-deny guard
+    (P1), the serving_deployments record with row-level security and a lifecycle that empties the
+    engine's whole process group (P2), the bounded front that answers typed codes under load and
+    sends admin and adapter-load paths to 404 (P3), and BYOC serving on a real Kubernetes cluster
+    where the controller's own pod is admitted by the real FTF-0805 admission through a strict
+    serving allowance, mounts the weights read-only, holds one Secret reference, and ends typed on
+    stop, flap, engine death, weights drift and deadline (P4). FTF-0805 and FTF-0804 requalified on
+    that allowance by their own certifier. Proven with the real engine on CPU and on a simulated GPU
+    count; counted under the owner's instruction of 2026-12-02, with the real-GPU row owed in
+    docs/certifications/gpu-owed.md (the engine serving inference on an NVIDIA GPU, locally and in a
+    BYOC GPU pod). Follow-ups FTF-1003-P4-A1 to A7. kind=retained_feature; requirements=AF-27;
+    scenarios=Q07, Q20; deps=FTF-0803, FTF-0804, FTF-1001, FTF-1002
+  proof_state: L2-CERTIFIED
   proving_symbol: ServingController
   proving_test: tests/tasks/test_ftf_1003_p2.py
 FTF-1004:
