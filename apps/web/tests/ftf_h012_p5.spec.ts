@@ -74,8 +74,14 @@ describe("V: the shared vectors", () => {
   test("there are valid and invalid vectors for every connector", () => {
     for (const connector of ["s3", "database", "rest"]) {
       const of = VECTORS.filter((v) => connectorOf(v.type) === connector);
-      expect(of.some((v) => v.valid), connector).toBe(true);
-      expect(of.some((v) => !v.valid), connector).toBe(true);
+      expect(
+        of.some((v) => v.valid),
+        connector,
+      ).toBe(true);
+      expect(
+        of.some((v) => !v.valid),
+        connector,
+      ).toBe(true);
     }
   });
   for (const v of VECTORS) {
@@ -216,9 +222,9 @@ describe("U: the rendered form", () => {
       const groups = Array.from(
         byTestId("dataset-source-type-select").querySelectorAll("optgroup"),
       );
-      expect(groups.map((g) => Array.from(g.querySelectorAll("option")).map((o) => o.value))).toEqual(
-        [[...INGESTION_TYPES], [...DIRECT_UPLOAD_TYPES]],
-      );
+      expect(
+        groups.map((g) => Array.from(g.querySelectorAll("option")).map((o) => o.value)),
+      ).toEqual([[...INGESTION_TYPES], [...DIRECT_UPLOAD_TYPES]]);
       expect(groups[0]!.label).toBe(
         locale === "ar" ? "مصادر يقرأ منها المصنع" : "Sources the Factory reads from",
       );
@@ -263,9 +269,7 @@ describe("U: the rendered form", () => {
     const { posts } = mount();
     await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
     fillBase("upload");
-    expect(screen.getByTestId("dataset-source-upload-note").textContent).toContain(
-      "Direct upload",
-    );
+    expect(screen.getByTestId("dataset-source-upload-note").textContent).toContain("Direct upload");
     expect(screen.queryByTestId("dataset-source-settings")).toBeNull();
     fireEvent.click(byTestId("dataset-source-review-button"));
     await waitFor(() => expect(screen.getByTestId("dataset-source-preview")).toBeTruthy());
@@ -324,7 +328,8 @@ describe("U: the rendered form", () => {
       expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
       // Every message is in the page's language.
       const arabic = /[؀-ۿ]/;
-      for (const [, text] of links) expect(arabic.test(text ?? ""), text ?? "").toBe(locale === "ar");
+      for (const [, text] of links)
+        expect(arabic.test(text ?? ""), text ?? "").toBe(locale === "ar");
     });
   }
 

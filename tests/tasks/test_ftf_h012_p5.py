@@ -7,9 +7,10 @@ G  `apps/web/components/dataset-factory/dataset_source_contract.gen.ts` is exact
    offers exactly the API's types and checks with the API's rules, or this fails.
 V  the shared vectors (packages/contracts/test-vectors/dataset-source-settings.json) through the
    API's REAL parsers: every body the form sends for a valid vector is accepted by its connector's
-   parser, every invalid vector's body is refused with a typed code. apps/web/tests/ftf_h012_p5.spec.ts
-   runs the same vectors through the form (valid: no problem and exactly that body; invalid: the
-   named field refused), so each vector is checked on both sides.
+   parser, every invalid vector's body is refused with a typed code.
+   apps/web/tests/ftf_h012_p5.spec.ts runs the same vectors through the form (valid: no problem
+   and exactly that body; invalid: the named field refused), so each vector is checked on both
+   sides.
 T  the types: every ingestion type has vectors, both valid and invalid; `upload` is the only type
    with no connector and the only one the form offers as direct upload.
 
@@ -59,7 +60,11 @@ def part_g() -> None:
     gen = _generator()
     rendered = gen.render()
     committed = gen.TARGET.read_text(encoding="utf-8")
-    check("G", "the committed contract is exactly what the API's constants generate", rendered == committed)
+    check(
+        "G",
+        "the committed contract is exactly what the API's constants generate",
+        rendered == committed,
+    )
     shipped = (
         set(source_s3.S3_SOURCE_TYPES)
         | set(source_postgres.POSTGRES_SOURCE_TYPES)
