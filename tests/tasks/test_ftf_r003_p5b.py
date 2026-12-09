@@ -44,6 +44,7 @@ Run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p5b.py
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import fcntl
 import hashlib
@@ -54,6 +55,7 @@ import os
 import sys
 import threading
 import time
+import unittest.mock
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -72,6 +74,7 @@ from workers.training import base_artifact_loading as bal  # noqa: E402
 from workers.training import training_data_mount as tdm  # noqa: E402
 from workers.training import training_job as tj  # noqa: E402
 from workers.training import training_job_prepare as tp  # noqa: E402
+from workers.training import worker_heartbeat as wh  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 
@@ -188,6 +191,77 @@ def refused_cleanly(
 
 
 # -- A: the happy path and its order ------------------------------------------------------------
+
+
+def _options(*path: str) -> set[str]:
+    parser = cli._parser()
+    for name in path:
+        parser = next(
+            a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
+        ).choices[name]
+    return {flag for action in parser._actions for flag in action.option_strings}
+
+
+def exact_suite() -> None:
+    """What `prepare` shares with the commands beside it, each matched exactly and in seconds:
+    the lease and first-beat codes are passed on as given, a lease already past its deadline is
+    lost before the wait, and the parser gives each command only its own flags."""
+    case = fix.build()
+    store = live.Store(facts=wh.HeartbeatRefused(" Lease_Not_Found"))
+    _, result = live.prepare_command(case, store=store, source=live.Source(case))
+    check(
+        f"X1 a lease refusal code is matched exactly, never folded ({result})",
+        result.get("code") == " Lease_Not_Found" and store.beats == [],
+    )
+    case = fix.build()
+    with unittest.mock.patch.object(
+        wh.Heartbeater, "beat", side_effect=wh.LeaseLost(" Worker_Mismatch")
+    ):
+        _, result = live.prepare_command(case, store=live.Store(), source=live.Source(case))
+    check(
+        f"X2 a lost-lease code on the first beat is matched exactly, never folded ({result})",
+        result.get("code") == " Worker_Mismatch",
+    )
+
+    waits: list[float | None] = []
+    beats: list[int] = []
+
+    class Process:
+        def wait(self, timeout: float | None = None) -> int:
+            waits.append(timeout)
+            return 0
+
+    def beat() -> bool:
+        beats.append(1)
+        return True
+
+    now = time.monotonic()
+    token = wh.RUN_HEARTBEAT.set((beat, 10.0, lambda: now - 1.0))
+    answered: object
+    try:
+        answered = sv.wait_beating(Process(), 1000.0, now)
+    except sv.AxolotlRunError as lost:
+        answered = lost.code
+    finally:
+        wh.RUN_HEARTBEAT.reset(token)
+    check(
+        "X3 a lease deadline already passed is lease_lost before any wait or beat "
+        f"({answered!r}, waits {waits}, beats {beats})",
+        answered == "lease_lost" and waits == [] and beats == [],
+    )
+
+    check(
+        "X4 `device-lease terminate` takes --holder-ref and `device-lease status` does not",
+        "--holder-ref" in _options("device-lease", "terminate")
+        and "--holder-ref" not in _options("device-lease", "status")
+        and "--lease-id" in _options("device-lease", "status"),
+    )
+    check(
+        "X5 `byoc-kubernetes logs` takes --limit-bytes; `status` and `cancel` do not",
+        "--limit-bytes" in _options("byoc-kubernetes", "logs")
+        and "--limit-bytes" not in _options("byoc-kubernetes", "status")
+        and "--limit-bytes" not in _options("byoc-kubernetes", "cancel"),
+    )
 
 
 def happy_suite() -> None:
@@ -1918,6 +1992,7 @@ def work_thread_suite() -> None:
 def main() -> None:
     logging.disable(logging.CRITICAL)
     work_thread_suite()
+    exact_suite()
     happy_suite()
     before_work_suite()
     source_suite()
