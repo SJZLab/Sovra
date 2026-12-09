@@ -86,14 +86,18 @@ class OpenBaoSecretSource:
 
     def deployment_key(self, reference: str, deployment_id: str) -> tuple[str, str]:
         """FTF-1006-P3a: a fresh key for ONE deployment, stored at
-        `<host reference path>/deployments/<deployment id>` (same mount and field). The key
-        reaches the engine only through its environment; it is never printed or recorded."""
+        `<host reference path>/deployments/<deployment id>` (same mount and field), after the
+        host reference itself is read. The key reaches the engine only through its environment;
+        it is never printed or recorded."""
         from packages.litellm_client.secret_manager_integration import (
             OpenBaoConfig,
             parse_secret_ref,
             store_secret_ref,
         )
 
+        # the host reference must still be readable (FTF-1003-P2-F1: a field OpenBao does not hold
+        # is BLOCKED `secret_unavailable` before anything is leased); its value is not used
+        self.resolve(reference)
         host = parse_secret_ref(reference)
         key = secrets.token_urlsafe(32)
         stored = store_secret_ref(
@@ -624,7 +628,13 @@ def _main(
     else:
         result = args.act(controller, project_id, deployment_id)
     answer = _answer(result, store, project_id)
-    if args.command == "stop" and isinstance(result, ServingOutcome) and result.ok:
+    if (
+        args.command == "stop"
+        and isinstance(result, ServingOutcome)
+        and result.deployment is not None
+        and result.deployment.state == "terminated"
+    ):
+        # whatever closed it (a clean stop, or a controller found gone): it serves nothing now
         answer["gateway"] = _unregister_after_stop(
             environ, organization_id, deployment_id, gateway_options
         )

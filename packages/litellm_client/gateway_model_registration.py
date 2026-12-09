@@ -140,25 +140,39 @@ def register_model(
     )
     try:
         status, _ = _call(base_url, _NEW, policy, management_key, body)
-        if status in (401, 403):
-            return GatewayAnswer("blocked", MANAGEMENT_KEY_REFUSED)
-        if status != 200:
-            return GatewayAnswer("failed", REGISTRATION_FAILED)
-        query = urlencode({"litellm_model_id": gateway_model_id})
-        status, info = _call(base_url, f"{_INFO}?{query}", policy, management_key)
     except OutboundPolicyError:
         return GatewayAnswer("blocked", GATEWAY_DESTINATION_DENIED)
     except OutboundGuardError:
         return GatewayAnswer("blocked", GATEWAY_UNAVAILABLE)
-    if status == 200 and _confirmed(
-        info,
-        alias=alias,
+    if status in (401, 403):
+        return GatewayAnswer("blocked", MANAGEMENT_KEY_REFUSED)
+    if status != 200:
+        return GatewayAnswer("failed", REGISTRATION_FAILED)
+    answer = GatewayAnswer("failed", REGISTRATION_UNVERIFIED)
+    try:
+        query = urlencode({"litellm_model_id": gateway_model_id})
+        status, info = _call(base_url, f"{_INFO}?{query}", policy, management_key)
+        if status == 200 and _confirmed(
+            info,
+            alias=alias,
+            gateway_model_id=gateway_model_id,
+            served_model_name=served_model_name,
+            api_base=api_base,
+        ):
+            return GatewayAnswer("registered")
+    except OutboundPolicyError:
+        answer = GatewayAnswer("blocked", GATEWAY_DESTINATION_DENIED)
+    except OutboundGuardError:
+        answer = GatewayAnswer("blocked", GATEWAY_UNAVAILABLE)
+    # the gateway accepted the model but did not read it back as given: remove it again (best
+    # effort), so no unconfirmed route stays behind the alias
+    unregister_model(
+        base_url=base_url,
+        management_key=management_key,
+        policy=policy,
         gateway_model_id=gateway_model_id,
-        served_model_name=served_model_name,
-        api_base=api_base,
-    ):
-        return GatewayAnswer("registered")
-    return GatewayAnswer("failed", REGISTRATION_UNVERIFIED)
+    )
+    return answer
 
 
 def unregister_model(

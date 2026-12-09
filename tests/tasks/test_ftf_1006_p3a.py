@@ -181,10 +181,12 @@ def test_register_refusals() -> None:
             and len(gateway.calls) == 1,
         )
     for status in (400, 404, 500, 302):
-        answer = do_register(Gateway((status, {})))
+        gateway = Gateway((status, {}))
+        answer = do_register(gateway)
         check(
-            f"any other /model/new answer ({status}) is failed gateway_registration_failed",
-            answer == gmr.GatewayAnswer("failed", "gateway_registration_failed"),
+            f"any other /model/new answer ({status}) is failed gateway_registration_failed, nothing read back or deleted",
+            answer == gmr.GatewayAnswer("failed", "gateway_registration_failed")
+            and len(gateway.calls) == 1,
         )
     for label, second in (
         ("another alias", (200, info(model_name="other"))),
@@ -199,10 +201,14 @@ def test_register_refusals() -> None:
         ("model_info not an object", (200, {"data": [{**info()["data"][0], "model_info": "x"}]})),
         ("an entry not an object", (200, {"data": ["x"]})),
     ):
-        answer = do_register(Gateway((200, {}), second))
+        gateway = Gateway((200, {}), second, (200, {}))
+        answer = do_register(gateway)
         check(
-            f"a read-back with {label} is failed gateway_registration_unverified, never registered",
-            answer == gmr.GatewayAnswer("failed", "gateway_registration_unverified"),
+            f"a read-back with {label} is failed gateway_registration_unverified, never registered, and the unconfirmed model is deleted again",
+            answer == gmr.GatewayAnswer("failed", "gateway_registration_unverified")
+            and len(gateway.calls) == 3
+            and gateway.calls[2]["url"] == "https://gw.example/model/delete"
+            and json.loads(gateway.calls[2]["body"]) == {"id": "sovra-abc"},
         )
     for exc, code in (
         (OutboundPolicyError("denied"), "gateway_destination_denied"),
@@ -212,10 +218,16 @@ def test_register_refusals() -> None:
             f"a {type(exc).__name__} on /model/new is blocked {code}",
             do_register(Gateway(exc)) == gmr.GatewayAnswer("blocked", code),
         )
+        gateway = Gateway((200, {}), exc, (200, {}))
         check(
-            f"a {type(exc).__name__} on the read-back is blocked {code}",
-            do_register(Gateway((200, {}), exc)) == gmr.GatewayAnswer("blocked", code),
+            f"a {type(exc).__name__} on the read-back is blocked {code}, and the model is deleted again",
+            do_register(gateway) == gmr.GatewayAnswer("blocked", code)
+            and len(gateway.calls) == 3
+            and gateway.calls[2]["url"] == "https://gw.example/model/delete",
         )
+        gateway = Gateway(exc)
+        do_register(gateway)
+        check(f"a {type(exc).__name__} on /model/new deletes nothing", len(gateway.calls) == 1)
 
 
 def test_unregister() -> None:
@@ -938,6 +950,66 @@ def test_stop_unregisters_best_effort() -> None:
         "a store failure after a stop is reported, never raised into the stop",
         answers == [{"status": "FAILED", "code": "gateway_unregister_failed"}],
     )
+
+
+def test_record_names_its_own_key() -> None:
+    """The deployment record takes only a reference to ITS OWN key (`create_deployment` refuses
+    anything else before touching the database)."""
+    from app.serving.serving_deployment_store import ServingDeploymentError, create_deployment
+
+    class Untouched:
+        def __getattr__(self, name: str) -> Any:
+            raise LookupError("the database was reached")
+
+    deployment = uuid.uuid4()
+    fields = {
+        "project_id": uuid.uuid4(),
+        "model_version_id": uuid.uuid4(),
+        "deployment_key": "d-1",
+        "serving_provider": "local_nvidia",
+        "serving_config_sha256": "0" * 64,
+        "weights_digest": "sha256:" + "0" * 64,
+        "vllm_version": "0.34.0",
+        "endpoint": "127.0.0.1:8000",
+        "health_endpoint": "127.0.0.1:8001",
+        "provider_ref": "lease",
+        "deployment_id": deployment,
+    }
+
+    def outcome(ref: object) -> str:
+        try:
+            create_deployment(Untouched(), Untouched(), Untouched(), engine_key_ref=ref, **fields)
+        except ServingDeploymentError as exc:
+            return str(exc)
+        except LookupError:
+            return "accepted"
+        return "accepted"
+
+    own = f"openbao://secret/sovra/serving/deployments/{deployment}/api-key"
+    for label, ref, expected in (
+        ("its own key's reference", own, "accepted"),
+        ("no reference (BYOC, older rows)", None, "accepted"),
+        (
+            "another deployment's key",
+            f"openbao://secret/sovra/serving/deployments/{uuid.uuid4()}/api-key",
+            "invalid_request",
+        ),
+        ("the host key's reference", "openbao://secret/sovra/serving/api-key", "invalid_request"),
+        ("a key VALUE", "sk-abcdef0123456789", "invalid_request"),
+        (
+            "a reference of another scheme",
+            f"vault://secret/deployments/{deployment}/api-key",
+            "invalid_request",
+        ),
+        (
+            "an upper-case id",
+            own.replace(str(deployment), str(deployment).upper()),
+            "invalid_request",
+        ),
+        ("a reference with a trailing segment", own + "/x", "invalid_request"),
+        ("a reference that is not text", 5, "invalid_request"),
+    ):
+        check(f"the record with {label}: {expected}", outcome(ref) == expected)
 
 
 def main() -> None:
