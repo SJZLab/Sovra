@@ -320,13 +320,23 @@ def test_enforced() -> None:
         f"on registry ({out!r}, {reached}, {events})",
         _refused(out)
         and reached == 0
-        and events == (("registry", "component_not_permitted_by_private_boundary"),),
+        # FTF-H027-P3c-2: first the load point's own event, then the caller's refusal.
+        and events
+        == (
+            ("unknown", "boundary_manifest_invalid"),
+            ("registry", "component_not_permitted_by_private_boundary"),
+        ),
     )
     out, reached, events = _probe("vllm", URL, "broken")
     check(
         cid,
         f"an unmapped kind with a broken boundary -> refused, event on unknown ({out!r}, {events})",
-        _refused(out) and events == (("unknown", "component_not_permitted_by_private_boundary"),),
+        _refused(out)
+        and events
+        == (
+            ("unknown", "boundary_manifest_invalid"),
+            ("unknown", "component_not_permitted_by_private_boundary"),
+        ),
     )
     # The decision follows the loaded boundary, not the variable: with the variable present but
     # the process's loaded boundary declaring the endpoint, http is admitted.
