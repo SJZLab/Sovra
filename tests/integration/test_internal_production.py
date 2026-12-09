@@ -110,7 +110,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import boundary_evidence_probe
+# The sibling module resolves from this file's own directory, whether this file runs as a
+# script or is loaded by path from another proof (tests/tasks/test_ftf_r008_p2c_s.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boundary_evidence_probe  # noqa: E402
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
