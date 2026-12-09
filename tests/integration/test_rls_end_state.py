@@ -346,6 +346,52 @@ FAULTS = [
         f"WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})) IS NOT NULL))",
         "{t}: policy {p} USING " + _EVERY_ROW,
     ),
+    # round 2: a quoted alias is a name; a quote inside a quoted identifier opens no literal;
+    # a migration's table named like the probe is not the probe; a lossy cast ties nothing
+    (
+        _EXTRA + f'USING ({_SUBJ} IS NOT NULL AND EXISTS (SELECT 1 FROM memberships "M2" '
+        f'WHERE ("M2".subject::text || {{t}}.{{c}}::text) = ({_SUBJ} || {{t}}.{{c}}::text)))',
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f'USING ({_SUBJ} IS NOT NULL AND EXISTS (SELECT 1 FROM memberships "M2" '
+        f'WHERE "M2".subject = {_SUBJ} OR {{t}}.{{c}} IS NULL))',
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND EXISTS (SELECT 1 FROM memberships m1, "
+        'memberships "M2" WHERE m1.organization_id::text = {t}.{c}::text AND '
+        f'(m1.subject::text || "M2".subject::text) = (m1.subject::text || {_SUBJ})))',
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND EXISTS (SELECT 1 FROM memberships "
+        'AS m(id, "o\'"), unnest(ARRAY[true, true]) AS v("\')") WHERE '
+        f'm.subject = {_SUBJ} AND ({{t}}.{{c}} = m."o\'" OR v."\')")))',
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        "CREATE SCHEMA end_state_atk; "
+        "CREATE TABLE end_state_atk.end_state_probe (organization_id uuid, subject text); "
+        "ALTER TABLE end_state_atk.end_state_probe ENABLE ROW LEVEL SECURITY; "
+        "ALTER TABLE end_state_atk.end_state_probe FORCE ROW LEVEL SECURITY; "
+        + _EXTRA
+        + f"USING ({_SUBJ} IS NOT NULL AND EXISTS (SELECT 1 FROM end_state_atk.end_state_probe e "
+        f"WHERE e.subject = {_SUBJ} AND {{t}}.{{c}} IS NOT NULL))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND "
+        '({c}::text)::"char" IN (SELECT (m.organization_id::text)::"char" FROM memberships m '
+        f"WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND "
+        "({c}::text)::varchar(1) IN (SELECT (m.organization_id::text)::varchar(1) "
+        f"FROM memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
     # -- built-in objects --
     (
         "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",

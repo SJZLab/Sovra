@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import re
 import sys
 from pathlib import Path
 
@@ -17,6 +18,15 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import ci_policy as cp  # noqa: E402
 import rls_end_state as es  # noqa: E402
+
+# The probe table's real name is random per run; the plans below are written with this one.
+PROBE = "end_state_probe"
+
+
+@pytest.fixture(autouse=True)
+def _probe_named_as_in_these_plans(monkeypatch):
+    monkeypatch.setattr(es, "_PROBE_TABLE", PROBE)
+
 
 TENANT = (
     "(organization_id = (NULLIF(current_setting('app.current_organization_id'::text, true), "
@@ -240,6 +250,12 @@ TIED = {
         set(),
         '"Data Sets"',
     ),
+    "an equality cast to character varying and to uuid": (
+        _TIED_HASH_JOIN.replace(
+            "(datasets.organization_id = m.organization_id)",
+            "((datasets.organization_id)::character varying = (m.organization_id)::uuid)",
+        ),
+    ),
     "an equality written IS NOT DISTINCT FROM, cast on both sides": (
         _TIED_HASH_JOIN.replace(
             "(datasets.organization_id = m.organization_id)",
@@ -295,6 +311,51 @@ UNTIED = {
     "a join condition naming only values": _JOINED.format(
         cond=f"Join Filter: ({_V_SUB} = {_V_SUB})"
     ).replace(f"        ->  {_MEMBER}", "        ->  Seq Scan on memberships m"),
+    # round 2: a quoted alias is a name like any other, and a join's own condition must tie
+    # every relation it names
+    "a join condition with an untied quoted alias": (
+        "Nested Loop Semi Join\n"
+        '  Join Filter: ((("M2".subject)::text || (datasets.id)::text) = '
+        f"({_V_SUB} || (datasets.id)::text))\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Materialize\n"
+        '        ->  Seq Scan on memberships "M2"'
+    ),
+    "an OR with an untied quoted alias": (
+        "Nested Loop Semi Join\n"
+        f'  Join Filter: ((("M2".subject)::text = {_V_SUB}) OR (datasets.id IS NULL))\n'
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Materialize\n"
+        '        ->  Seq Scan on memberships "M2"'
+    ),
+    "one tied relation, the value on an untied quoted one": (
+        "Hash Semi Join\n  Hash Cond: (datasets.organization_id = m1.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n        ->  Nested Loop\n"
+        '              Join Filter: (((m1.subject)::text || ("M2".subject)::text) = '
+        f"((m1.subject)::text || {_V_SUB}))\n"
+        "              ->  Seq Scan on memberships m1\n              ->  Materialize\n"
+        '                    ->  Seq Scan on memberships "M2"'
+    ),
+    "a quote inside a quoted identifier does not open a literal": (
+        "Nested Loop Semi Join\n"
+        """  Join Filter: ((m."o'" = datasets.organization_id) OR v."')")\n"""
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Materialize\n        ->  Nested Loop\n"
+        "              ->  Index Scan using ix on memberships m\n"
+        f"                    Index Cond: ((subject)::text = {_V_SUB})\n"
+        "              ->  Function Scan on unnest v"
+    ),
+    "an equality through a cast that can map many values to one": (
+        "Hash Semi Join\n  Hash Cond: ((((datasets.organization_id)::text)::character "
+        "varying(1))::text = (((m.organization_id)::text)::character varying(1))::text)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        f"        ->  {_MEMBER}"
+    ),
+    "an equality through a cast to boolean": _TIED_HASH_JOIN.replace(
+        "(datasets.organization_id = m.organization_id)",
+        "((datasets.organization_id)::boolean = (m.organization_id)::boolean)",
+    ),
+    "a value only inside a quoted identifier": _TIED_HASH_JOIN.replace(
+        f"Index Cond: (subject = {_V_SUB})",
+        'Index Cond: (subject = m."' + _V_SUB.strip("'").split("'")[0] + '")',
+    ),
     "the hashed SubPlan is under NOT": (_HASHED.format(test="(NOT (hashed SubPlan 2))"), {2}),
     "the hashed SubPlan is under IS NOT NULL": (
         _HASHED.format(test="((hashed SubPlan 2) IS NOT NULL)"),
@@ -401,6 +462,10 @@ def _test(left, right=_PARAM):
     return f"{{OPEXPR :opno 98 :opfuncid 67 :args ({left} {right}) :location -1}}"
 
 
+def _relabel(node):
+    return f"{{RELABELTYPE :arg {node} :resulttype 25 :resulttypmod -1 :resultcollid 100}}"
+
+
 def _io(node):
     return f"{{COERCEVIAIO :arg {node} :resulttype 25 :coerceformat 1 :location 5}}"
 
@@ -410,12 +475,31 @@ def _io(node):
     [
         (_subplan(_test(_VAR)), ["SubPlan 2"]),
         (_subplan(_test(_io(_VAR)), number=12), ["SubPlan 12"]),
-        (_subplan(_test(f"{{RELABELTYPE :arg {_VAR} :resulttype 25}}")), ["SubPlan 2"]),
+        (_subplan(_test(_relabel(_VAR))), ["SubPlan 2"]),
+        (_subplan(_test(_relabel(_io(_VAR)))), ["SubPlan 2"]),
+        (_subplan(_test(_VAR, _relabel(_PARAM))), ["SubPlan 2"]),
+        (_subplan(_test(_io(_VAR).replace(":resulttype 25 ", ":resulttype 1043 "))), ["SubPlan 2"]),
+        # a cast that can map many values to one does not tie: `::"char"`, `::varchar(1)`,
+        # an I/O coercion to another type, a relabel that sets a length
         (
-            _subplan(_test(f"{{FUNCEXPR :funcid 1 :funcformat 1 :args ({_VAR}) :location 3}}")),
-            ["SubPlan 2"],
+            _subplan(
+                _test(f"{{FUNCEXPR :funcid 1 :funcformat 1 :args ({_io(_VAR)}) :location 3}}")
+            ),
+            [],
         ),
-        (_subplan(_test(_VAR, f"{{RELABELTYPE :arg {_PARAM} :resulttype 25}}")), ["SubPlan 2"]),
+        (_subplan(_test(_io(_VAR).replace(":resulttype 25 ", ":resulttype 18 "))), []),
+        (_subplan(_test(_relabel(_VAR).replace(":resulttypmod -1 ", ":resulttypmod 5 "))), []),
+        (
+            _subplan(
+                _test(
+                    _io(_relabel(_VAR)).replace(
+                        " :resulttype 25 :coerceformat", " :resulttype 18 :coerceformat"
+                    )
+                )
+            ),
+            [],
+        ),
+        (_subplan(_test(f"{{COERCETODOMAIN :arg {_VAR} :resulttype 9 :resulttypmod -1 }}")), []),
         # a function of the column, a constant, or another level's column ties nothing
         (
             _subplan(
@@ -431,7 +515,7 @@ def _io(node):
         (_subplan(_test(_VAR), hashed="false"), []),
         (
             _subplan(_test(f"{{FUNCEXPR :funcid 1 :funcformat 2 :args ({_VAR}) :location 3}}")),
-            ["SubPlan 2"],
+            [],
         ),
         (_subplan(_test(_VAR)).replace(" ", "\n  "), ["SubPlan 2"]),
         (_subplan(_test(_VAR).replace("{OPEXPR ", "{SCALARARRAYOPEXPR ")), []),
@@ -483,18 +567,51 @@ def test_the_plan_is_read_node_by_node():
     ]
 
 
+@pytest.mark.parametrize(
+    "text,masked,literals",
+    [
+        ("(a = 'x') OR b", "(a = '') OR b", [["x"]]),
+        ("a <> 'it''s (x'", "a <> ''", [["it's (x"]]),
+        ('m."o\'" = d.id OR v."\')"', 'm."o\x03" = d.id OR v."\x03\x02"', [[]]),
+        ('"a""b c".x', '"a""b\x04c".x', [[]]),
+        ('"a.b,c:d(e"', '"a\x05b\x06c\x07d\x01e"', [[]]),
+        ("'x\ny' z\nw 'v'", "''\n z\nw ''", [["x\ny"], [], ["v"]]),
+        ('"x\ny" z', '"x\ny" z', [[], []]),
+        ("'open", "''", [["open"]]),
+    ],
+)
+def test_literals_and_quoted_identifiers_are_read_as_tokens(text, masked, literals):
+    assert es._mask(text) == (masked, literals)
+
+
+def test_the_probe_table_s_name_is_new_on_every_run(monkeypatch):
+    import importlib
+
+    names = {importlib.reload(es)._PROBE_TABLE for _ in range(2)}
+    assert len(names) == 2 and all(re.fullmatch(r"end_state_probe_[0-9a-f]{16}", n) for n in names)
+    # a table a migration made under the old fixed name is just another relation
+    monkeypatch.setattr(es, "_PROBE_TABLE", "end_state_probe_0123456789abcdef")
+    plan = (
+        "Nested Loop Semi Join\n  ->  Seq Scan on end_state_probe_0123456789abcdef datasets\n"
+        "        Filter: (id IS NOT NULL)\n  ->  Seq Scan on end_state_probe e\n"
+        f"        Filter: (subject = {_V_SUB})"
+    )
+    assert es._context_filters_rows(plan, "datasets") is False
+
+
 def test_the_parser_reads_the_probe_the_probe_query_plans():
-    assert es._PROBE_TABLE in inspect.getsource(es._probe_absent_context)
+    assert "pg_temp.{_PROBE_TABLE}" in inspect.getsource(es._probe_absent_context)
     plan = (
         'Seq Scan on "end state" "My Table"\n  ->  Index Scan using "a b" on "x y" "M z"\n'
         '  ->  Seq Scan on "x""y" "M""z"'
     )
     assert [(n["relation"], n["alias"]) for n in es._plan_nodes(plan)] == [
-        ('"end state"', '"My Table"'),
-        ('"x y"', '"M z"'),
+        ('"end\x04state"', '"My\x04Table"'),
+        ('"x\x04y"', '"M\x04z"'),
         ('"x""y"', '"M""z"'),
     ]
     assert es._node_after("x {a {b} c} d", "x") == "{a {b} c}"
+    assert es._node_after("x {a \\} {b} c} d", "x") == "{a \\} {b} c}"
     assert es._node_after("x {a", "x") is None and es._node_after("x", "y") is None
 
 
@@ -878,7 +995,7 @@ def test_the_catalog_queries_find_objects_by_oid_not_by_schema_name():
     assert "WHERE" not in es.SETTINGS_SQL
     # the probe table cannot be replaced through a search path, and the no-rows result is exact
     source = inspect.getsource(es._probe_absent_context)
-    assert source.count("pg_temp.end_state_probe") == 2 and " end_state_probe" not in source
+    assert source.count("pg_temp.{_PROBE_TABLE}") == 2 and "end_state_probe" not in source
     assert es._NO_ROWS_PLAN == "Result\n  One-Time Filter: false"
     for kind in ("pg_proc", "pg_operator", "pg_cast"):
         assert f"'{kind}'::regclass" in es.POLICIES_SQL
