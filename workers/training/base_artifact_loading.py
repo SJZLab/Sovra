@@ -238,14 +238,15 @@ def worker_artifact_policy(connection: PrivateS3ConnectionConfig) -> ConnectionP
         return default
     if boundary is None:
         return default
+    if connection.endpoint.scheme not in FETCH_SCHEMES:
+        # A store whose scheme is not exactly `http` or `https` (a `tcp` endpoint, another
+        # spelling): no HTTP(S) read is derived for it, whatever the boundary declares.
+        return default
     endpoint = classify_destination(
         boundary, BOUNDARY_SURFACE, f"{connection.endpoint.base_url}/"
     ).endpoint
     if endpoint is None:
         # Not declared on `training`: the default stands and a private address is refused.
-        return default
-    if endpoint.scheme not in FETCH_SCHEMES:
-        # Declared, but with a scheme that carries no HTTP(S) read (a `tcp` endpoint).
         return default
     return endpoint_connection_policy(endpoint)
 

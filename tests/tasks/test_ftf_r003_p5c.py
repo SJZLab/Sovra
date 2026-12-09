@@ -294,6 +294,11 @@ def policy_suite() -> None:
             boundary(training=[endpoint(scheme="tcp")]),
             connection(scheme="tcp"),
         ),
+        (
+            "P12b the store's scheme in another spelling (`HTTP`), the same store declared",
+            boundary(training=[endpoint()]),
+            connection(scheme="HTTP"),
+        ),
     ):
         with Enforced(loaded):
             got = bal.worker_artifact_policy(asked)
