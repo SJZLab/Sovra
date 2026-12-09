@@ -6269,6 +6269,10 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p1.py
       - name: Prove a run's numeric metrics on the real stores, bound to the current worker generation; stale and malformed writes refused, never changing the run (FTF-0711-P1)
         run: uv run --no-sync python3 tests/integration/test_ftf_0711_p1_metrics.py --object-store seaweedfs
+      - name: Prove a run's metrics per attempt while it runs, the end row inside the beating window and a partial checkpoint retried (FTF-0711-P2)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p2.py
+      - name: Prove metrics while the real trainer runs and a failed attempt then its retry of the same generation on the real stores (FTF-0711-P2)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0711_p2_attempts.py --object-store seaweedfs
 
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity
