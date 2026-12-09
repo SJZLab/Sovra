@@ -552,12 +552,14 @@ def _confirmed_tool_call_parser(recorded: str | None, directory: Path) -> str | 
     confirm is refused: the files are not the ones the record was made from."""
     if recorded is None:
         return None
-    if recorded not in TOOL_CALL_PARSERS:
-        raise _fail("serving_value_invalid", "tool_call_parser_not_pinned")
     derived = derive_tool_call_parser(directory)
-    if derived != recorded:
-        raise _fail("tool_parser_mismatch", "verified_template_does_not_derive_the_recorded_parser")
-    return derived
+    try:
+        # the derived parser, looked up by the record exactly as it is stored
+        return {derived: derived}[recorded]
+    except KeyError:
+        raise _fail(
+            "tool_parser_mismatch", "verified_template_does_not_derive_the_recorded_parser"
+        ) from None
 
 
 def _check_adapters(

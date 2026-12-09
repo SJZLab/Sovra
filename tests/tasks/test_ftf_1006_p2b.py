@@ -287,13 +287,19 @@ def compile_suite(fx: Any) -> None:
         "tool_parser_mismatch" in sc.VLLM_SERVING_ERROR_CODES
         and "tool_parser_mismatch" in sp.POD_OUTCOME_CODES,
     )
-    for bad in ("pythonic", "", "HERMES"):
-        for label, run in (("compile", compiled), ("plan", planned)):
-            got = refusal(lambda b=bad, r=run: r(model(fx, "c-hermes", HERMES, b)))
-            check(
-                f"{label}: a recorded parser {bad!r} that is not pinned is refused (got {got})",
-                got == ("serving_value_invalid", "tool_call_parser_not_pinned"),
-            )
+    for bad in ("pythonic", "", "HERMES", " hermes"):
+        # the file-free plan can only see that the name is not pinned; the verified compile sees
+        # that the files do not derive it (the record is compared exactly as stored)
+        got = refusal(lambda b=bad: planned(model(fx, "c-hermes", HERMES, b)))
+        check(
+            f"plan: a recorded parser {bad!r} that is not pinned is refused (got {got})",
+            got == ("serving_value_invalid", "tool_call_parser_not_pinned"),
+        )
+        got = refusal(lambda b=bad: compiled(model(fx, "c-hermes", HERMES, b)))
+        check(
+            f"compile: a recorded parser {bad!r} is not what the hermes template derives (got {got})",
+            got == mismatch,
+        )
     # nothing tool-related is accepted from the caller
     for key, value in (
         ("tool_call_parser", "hermes"),
