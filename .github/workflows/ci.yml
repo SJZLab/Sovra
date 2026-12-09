@@ -887,8 +887,8 @@ jobs:
         run: uv run python3 tests/security/secret_scanning.py
 
   mutation-gate:
-    # Law 1 made mechanical for relay submissions: every production function a
-    # `[relay]` PR changes (under product_truth_check.SOURCE_ROOTS) is broken one
+    # Law 1 made mechanical: every production function a pull request changes
+    # (under scripts/mutation_gate.py MUTATION_ROOTS) is broken one
     # small way at a time (scripts/mutation_gate.py, operators M1-M10) and the PR's
     # own tests/tasks tests are re-run, then the unchanged task proofs that reference
     # the mutated module; any mutant they all leave GREEN fails this job, and so does an
@@ -898,10 +898,13 @@ jobs:
     # services, so only tests/tasks/test_*.py (all no-DB by convention) are used.
     # Reviewed equivalent mutants: docs/certifications/mutation-allowlist.yaml.
     # Runs on EVERY pull request since 2026-12-09, whatever its title: until then the job was
-    # keyed on the `[relay]` title, so a pull request that changed production code under another
-    # title merged with no mutation run (found on PR #1355 before it merged). The job decides by
-    # the diff: with no production Python changed it has nothing to mutate and says so; with
-    # production Python changed and no task test to judge it, it fails.
+    # keyed on the `[relay]` title, so a pull request that changed product code under another
+    # title got no mutation run. The job decides by the diff (the select step): nothing to mutate
+    # is said and passes in seconds; product Python (apps/, workers/, packages/, evals/) changed
+    # with no task test to judge it fails, whatever the title. One class keeps its old treatment
+    # and says so in the log: scripts/ or infra/ Python changed under a non-relay title with no
+    # task test (a governance change to a gate script, judged by tests/unit and review).
+    # The dependency install runs only when there is something to mutate.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     continue-on-error: false
@@ -919,10 +922,6 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      - name: Install uv
-        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
-      - name: Install Python dependencies
-        run: uv sync --all-packages
       - name: Relay PRs may not edit the mutation allowlist (Control-plane file)
         if: startsWith(github.event.pull_request.title, '[relay]')
         env:
@@ -977,12 +976,22 @@ jobs:
               from scripts.mutation_gate import is_test_path, under_source_roots
               prod = [f for f in git("diff", "--name-only", "--diff-filter=AMR", f"{base}...HEAD").split()
                       if f.endswith(".py") and under_source_roots(f) and not is_test_path(f)]
-              if prod:
+              # Product code is judged whatever the title. scripts/ and infra/ under a non-relay
+              # title keep the treatment they had before this job ran on every pull request
+              # (a governance change to a gate script has its proofs in tests/unit, which this
+              # gate cannot run): skipped, and said here, never silently.
+              product = [f for f in prod if f.startswith(("apps/", "workers/", "packages/", "evals/"))]
+              relay = os.environ.get("PR_TITLE", "").strip().lower().startswith("[relay]")
+              if product or (prod and relay):
                   print("::error::mutation-gate: production Python changed but this PR has no tests/tasks/test_*.py or tests/reference/test_*.py "
                         "(changed, or tests/tasks/test_ftf_<id>.py for its task ID) to kill mutants with: "
                         + ", ".join(prod) + ". Add the task test that exercises this code.")
                   raise SystemExit(1)
-              print("mutation-gate: SKIPPED -- no production Python changed and no task tests; nothing to mutate.")
+              if prod:
+                  print("mutation-gate: SKIPPED -- only scripts/ or infra/ Python changed, under a non-relay title, with no task test: "
+                        + ", ".join(prod) + ". Judged by tests/unit and review, not by mutants.")
+              else:
+                  print("mutation-gate: SKIPPED -- no production Python changed and no task tests; nothing to mutate.")
               with out.open("a") as fh:
                   fh.write("skip=true\n")
           else:
@@ -1010,6 +1019,12 @@ jobs:
               with out.open("a") as fh:
                   fh.write(f"skip=false\nlist={lst}\nalso={also_lst}\n")
           PY
+      - name: Install uv
+        if: steps.select.outputs.skip == 'false'
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        if: steps.select.outputs.skip == 'false'
+        run: uv sync --all-packages
       - name: Install the optional axolotl extra when a selected test declares it (FTF-R003)
         # A task test that needs the pinned Axolotl release (workers/training's optional `axolotl`
         # extra) carries the line `# ci-extra: axolotl`; without the extra it is red on the
@@ -1043,7 +1058,11 @@ jobs:
             args+=(--also-test "uv run --no-sync python3 $t")
           done < "$ALSO_LIST"
           mkdir -p reports
+          # The allowlist is read from the BASE branch, never from the pull request: an entry
+          # counts only once it is on main, so no pull request can accept its own survivor.
+          git show "origin/${BASE_REF}:docs/certifications/mutation-allowlist.yaml" > "$RUNNER_TEMP/mutation-allowlist.yaml"
           uv run --no-sync python3 scripts/mutation_gate.py --base "origin/${BASE_REF}" "${args[@]}" \
+            --allowlist "$RUNNER_TEMP/mutation-allowlist.yaml" \
             --timeout 300 --max-mutants 200 --json reports/mutation-gate.json
       - name: Scan mutation report for secrets
         if: always() && steps.select.outputs.skip == 'false'
@@ -6628,8 +6647,9 @@ jobs:
     # THE result to read for "CI is green" (merge-on-green, certification, Control plane).
     # Fails on any failed or cancelled job, on any skipped job without a documented exemption
     # (scripts/ci_policy.py skip_exemption: *-integration on a tracker-only change set;
-    # relay-policy on non-[relay] PRs; mutation-gate only outside pull requests, where its own
-    # `if` skips it: on a pull request it always runs), and on any job missing from `needs`
+    # mutation-gate/relay-policy on non-[relay] PRs; since 2026-12-09 the workflow itself never
+    # skips mutation-gate on a pull request, so that exemption is only reached by the nightly
+    # and manual runs, and narrowing it in the script is owed), and on any job missing from `needs`
     # below (tests/unit/test_ci_policy.py also fails the gate if a job is left out). Writes an
     # evidence record bound to merge candidate, head, base, workflow hash, change-set hash,
     # runner image and every job result. Base-branch copy of the policy script.

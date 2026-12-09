@@ -35,7 +35,9 @@ header. The dispatcher does no repository work. Lane A stays the owner-created r
 CI the same way:
 - **One result: the `ci-verdict` check on the PR's current head SHA.** It is green only if every
   job passed, with documented exceptions only: `*-integration` jobs skipped on a tracker-only
-  change set, and `mutation-gate`/`relay-policy` skipped on non-`[relay]` PRs. A failed,
+  change set, and `relay-policy` skipped on non-`[relay]` PRs (`mutation-gate` runs on every
+  pull request since 2026-12-09 and decides by the diff; it is skipped only by the nightly and
+  manual runs). A failed,
   cancelled or unexplained skipped job, or a job missing from the verdict, makes it red. A single
   green job (including `gate`) is never "CI green". If a head has more than one `ci-verdict` run,
   the latest one counts.
