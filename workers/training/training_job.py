@@ -210,6 +210,12 @@ def _receipt(receipt: EngineRunReceipt) -> dict[str, Any]:
         "publication_sha256": receipt.publication_sha256,
         "publication_generation": receipt.publication_generation,
         "resumed_from_step": receipt.resumed_from_step,
+        # FTF-0713-P2: the checkpoint hash manifest's own sha256 (the publication's `manifest`,
+        # `checkpoint_manifest.manifest_sha256`) and the base model directory's manifest sha256
+        # the run checked before launch and after it: what a caller keeps to detect a publication
+        # whose manifest was rewritten together with its hash.
+        "manifest_sha256": receipt.manifest_sha256,
+        "base_manifest_sha256": receipt.base_manifest_sha256,
     }
 
 
