@@ -52,6 +52,7 @@ import inspect
 import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -287,6 +288,31 @@ def exact_suite() -> None:
         "X8 a lease deadline reached exactly now is lease_lost before any wait or beat "
         f"({answered!r}, waits {waits}, beats {beats})",
         answered == "lease_lost" and waits == [] and beats == [],
+    )
+
+    spent: list[float | None] = []
+
+    class Slow:
+        def wait(self, timeout: float | None = None) -> int:
+            spent.append(timeout)
+            if len(spent) == 1:
+                raise subprocess.TimeoutExpired("trainer", timeout or 0.0)
+            return 0
+
+    with unittest.mock.patch.object(sv.time, "monotonic", return_value=100.0):
+        token = wh.RUN_HEARTBEAT.set((beat, 10.0, lambda: 1000.0))
+        try:
+            answered = sv.wait_beating(Slow(), 0.0, 100.0)
+        except subprocess.TimeoutExpired:
+            answered = "timeout"
+        except sv.AxolotlRunError as lost:
+            answered = lost.code
+        finally:
+            wh.RUN_HEARTBEAT.reset(token)
+    check(
+        "X9 a wait that ends exactly at the wall-clock budget is the budget's timeout, with no "
+        f"beat and no second wait ({answered!r}, waits {spent}, beats {beats})",
+        answered == "timeout" and spent == [0.0] and beats == [],
     )
 
     check(
