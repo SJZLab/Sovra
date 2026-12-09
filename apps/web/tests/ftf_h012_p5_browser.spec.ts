@@ -130,6 +130,21 @@ const STATES: UiState[] = [
     ready: '[data-testid="dataset-source-preview-settings"]',
   },
   {
+    // The API's longest valid values, unbroken: the review wraps them (no sideways scroll).
+    id: "review with the longest values",
+    routes: [LIST_EMPTY],
+    steps: [
+      ...base("s3"),
+      ...s3,
+      { fill: ["dataset-source-setting-s3_endpoint", `https://${"s".repeat(60)}.example.com`] },
+      { fill: ["dataset-source-setting-s3_bucket", "a".repeat(63)] },
+      { fill: ["dataset-source-setting-s3_prefix", `exports/${"x".repeat(120)}/`] },
+      { fill: ["dataset-source-display-name-input", "N".repeat(200)] },
+      { click: "dataset-source-review-button" },
+    ],
+    ready: '[data-testid="dataset-source-preview-settings"]',
+  },
+  {
     id: "error on create",
     routes: [LIST_EMPTY, { method: "POST", path: SOURCES, status: 500, body: {} }],
     steps: [

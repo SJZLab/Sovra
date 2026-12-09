@@ -1559,9 +1559,7 @@ test("FTF-UX02 r2 pre-review r1 finding 5 (LABELS-ABOVE-FIELDS misclaimed): a cr
   await waitFor(() => expect(screen.getByTestId("dataset-source-form")).toBeTruthy());
   // FTF-H012-P5: the single free-text credential became each connector's own credential fields.
   fireEvent.change(screen.getByTestId("dataset-source-type-select"), { target: { value: "s3" } });
-  const label = document.querySelector(
-    'label[for="dataset-source-setting-s3_secret_access_key"]',
-  );
+  const label = document.querySelector('label[for="dataset-source-setting-s3_secret_access_key"]');
   expect(label?.textContent?.replace(/\s+/g, " ").trim()).toBe("Secret access key (required)");
 });
 

@@ -239,7 +239,20 @@ export function problemText(problem: Problem, locale: Locale): string {
   return t5(problem.key, locale, vars);
 }
 
-const trimmed = (v: string) => v.length > 0 && v === v.trim();
+// Python's `str.strip()` whitespace (the API compares `value != value.strip()`), which differs from
+// JavaScript's `trim()`: it includes \x1c-\x1f and \x85 and excludes U+FEFF.
+const PY_SPACE = new Set(
+  " \t\n\x0b\x0c\r\x1c\x1d\x1e\x1f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000",
+);
+const trimmed = (v: string) =>
+  v.length > 0 && !PY_SPACE.has(v[0]!) && !PY_SPACE.has(v[v.length - 1]!);
+
+/** The raw authority (between `scheme://` and the next `/`) and path, split as Python's
+ * `urlsplit` does -- never WHATWG `URL`'s normalised view (`https:///h` has a host there). */
+function rawParts(v: string): { authority: string; path: string } | null {
+  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]*)([^?#]*)/.exec(v);
+  return m ? { authority: m[1]!, path: m[2]! } : null;
+}
 
 /** A comma-separated list, each entry trimmed; an empty entry is kept (and refused). */
 export function splitList(v: string): string[] {
@@ -258,6 +271,9 @@ function hostLiteral(v: string): boolean {
 
 function s3Endpoint(v: string): boolean {
   if (!trimmed(v)) return false;
+  const raw = rawParts(v);
+  if (!raw || raw.authority === "" || raw.authority.includes("@")) return false;
+  if (raw.path !== "" && raw.path !== "/") return false;
   let url: URL;
   try {
     url = new URL(v);
@@ -280,6 +296,8 @@ function s3Endpoint(v: string): boolean {
 function restEndpoint(v: string): boolean {
   if (!v.startsWith("https://") || v.length > 2048 || CONTROL.test(v)) return false;
   if (v.includes("?") || v.includes("#") || v.includes(" ")) return false;
+  const raw = rawParts(v);
+  if (!raw || raw.authority === "" || raw.authority.includes("@")) return false;
   try {
     const url = new URL(v);
     return url.hostname !== "" && url.username === "" && url.password === "";
@@ -315,7 +333,10 @@ export function parseParams(v: string): [string, string][] | null {
 export function utcInstant(v: string): string | null {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(v)) return null;
   const instant = `${v.length === 16 ? `${v}:00` : v}Z`;
-  return Number.isNaN(Date.parse(instant)) ? null : instant;
+  const parsed = Date.parse(instant);
+  // A real calendar time only: V8 accepts 2026-02-30 and 24:00, Python's fromisoformat does not.
+  if (Number.isNaN(parsed)) return null;
+  return new Date(parsed).toISOString().slice(0, 19) === instant.slice(0, 19) ? instant : null;
 }
 
 /** The exported trace fields the schema must cover (the list, then the time field). */

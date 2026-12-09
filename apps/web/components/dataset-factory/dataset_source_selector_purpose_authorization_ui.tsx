@@ -456,7 +456,9 @@ function DatasetSourceSelectorInner({
   const settingsProblems = validateSettings(sourceType, settings);
   const shownProblems: Record<string, Problem> = Object.fromEntries(
     Object.entries(settingsProblems).filter(
-      ([key]) => reviewTried || left.has(key) || key.startsWith("filter") || key === "schema",
+      // Filter rows and the trace schema have no single field to leave: their problems show
+      // once Review was tried, never while they are being built (no premature alerts).
+      ([key]) => reviewTried || (left.has(key) && !key.startsWith("filter") && key !== "schema"),
     ),
   );
   const summary = reviewTried
@@ -769,7 +771,10 @@ function DatasetSourceSelectorInner({
         )}
 
         {formStep === "preview" && (
-          <div data-testid="dataset-source-preview">
+          // FTF-H012-P5 (pre-review r1, OVERFLOW-LONG-NAMES): every reviewed value wraps -- the
+          // API's longest valid names (a 63-character bucket, a 200-character display name) never
+          // push the page sideways (WCAG 1.4.10 reflow).
+          <div data-testid="dataset-source-preview" style={{ overflowWrap: "anywhere" }}>
             <p data-testid="dataset-source-preview-notice">{phrase("previewNotice", locale)}</p>
             <dl>
               <dt>{phrase("previewSourceTypeLabel", locale)}</dt>
@@ -804,7 +809,7 @@ function DatasetSourceSelectorInner({
                       {previewSettings(sourceType, settings).map(([label, value]) => (
                         <div key={label}>
                           <dt>{t5(label, locale)}</dt>
-                          <dd dir="ltr">
+                          <dd dir="ltr" style={{ overflowWrap: "anywhere" }}>
                             <bdi>{value}</bdi>
                           </dd>
                         </div>

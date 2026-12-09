@@ -319,6 +319,36 @@ describe("N: refusals", () => {
     });
     expect(start.status()).toBe(422);
     expect(await start.json()).toEqual({ detail: "source_config_invalid" });
+    // The same for the other two connectors: stored, then refused at the ingestion start.
+    for (const [type, field] of [
+      ["database", "db_host"],
+      ["api", "rest_endpoint"],
+    ] as const) {
+      const badOne = VECTORS.find((v) => !v.valid && v.type === type && v.field === field)!;
+      const forced = await context.request.post(sourcesPath(), {
+        data: {
+          source_type: type,
+          display_name: `p5-forced-${type}`,
+          allowed_purposes: ["training"],
+          security_classification: "internal",
+          ...buildSourceBody(type, {
+            ...initialSettings(),
+            values: { ...initialSettings().values, ...badOne.values },
+            filters: badOne.filters as never,
+            schema: badOne.schema,
+          }),
+        },
+      });
+      expect(forced.status(), type).toBe(201);
+      const forcedId = String(((await forced.json()) as { id: string }).id);
+      results.forced[type] = forcedId;
+      const refused = await context.request.post(`${sourcesPath()}/${forcedId}/ingestions`, {
+        headers: { "Idempotency-Key": `p5-forced-${type}-0001` },
+        data: { purpose: "training", dataset_name: "p5-forced" },
+      });
+      expect(refused.status(), type).toBe(422);
+      expect(await refused.json(), type).toEqual({ detail: "source_config_invalid" });
+    }
     const upload = await context.request.post(
       `${sourcesPath()}/${results.created.upload}/ingestions`,
       {

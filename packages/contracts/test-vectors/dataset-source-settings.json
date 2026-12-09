@@ -392,6 +392,173 @@
    "field": "s3_access_key_id"
   },
   {
+   "name": "s3: endpoint with a triple slash",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https:///s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https:///s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint path /.",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com/.",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com/.",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint path /%2e",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com/%2e",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com/%2e",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint with empty user info",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "http://@s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "http://@s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: prefix ending in a separator control",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/\u001c",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/\u001c"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_prefix"
+  },
+  {
+   "name": "s3: an access key starting with U+FEFF (not whitespace to the API)",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "﻿AKIA",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "﻿AKIA",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   }
+  },
+  {
    "name": "database: a complete grant with filters",
    "type": "database",
    "values": {
@@ -1458,6 +1625,84 @@
    "field": "rest_params"
   },
   {
+   "name": "api: endpoint with a triple slash",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https:///api.example.com/v1",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https:///api.example.com/v1",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_endpoint"
+  },
+  {
+   "name": "api: endpoint with empty user info",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://@api.example.com/v1",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://@api.example.com/v1",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_endpoint"
+  },
+  {
    "name": "agent_traces: a declared scope",
    "type": "agent_traces",
    "values": {
@@ -1937,6 +2182,172 @@
      "value": "Bearer t0ken"
     }
    }
+  },
+  {
+   "name": "agent_traces: February 30th",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2026-02-30T00:00",
+    "trace_end": "2026-12-01T00:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2026-02-30T00:00:00Z",
+      "end": "2026-12-01T00:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "trace_start"
+  },
+  {
+   "name": "agent_traces: hour 24",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2025-12-01T00:00",
+    "trace_end": "2026-01-01T24:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2025-12-01T00:00:00Z",
+      "end": "2026-01-01T24:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "trace_end"
   },
   {
    "name": "agent_traces: a time param that is the cursor param",

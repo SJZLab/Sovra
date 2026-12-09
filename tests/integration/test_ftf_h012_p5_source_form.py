@@ -322,6 +322,11 @@ def _run(migration_url: str, app_password: str) -> None:
     got = json.loads(results_path.read_text(encoding="utf-8"))
     vectors = json.loads(VECTORS.read_text(encoding="utf-8"))["vectors"]
 
+    shipped = {v["type"] for v in vectors}
+    check(
+        f"F1 the browser created one source of every offered type ({sorted(got['created'])})",
+        set(got["created"]) == shipped | {"upload"},
+    )
     # F1 / F2: each connection exactly as stored, settings and credential in OpenBao.
     rows = {str(r["id"]): r for r in connections(ids["p1"])}
     for source_type, connection_id in sorted(got["created"].items()):
