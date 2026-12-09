@@ -16,7 +16,8 @@ The worker reaches PostgreSQL through a local proxy that watches what the worker
      The commit did land: the run row exists, read through a separate owner connection BEFORE
      the retry (so this cannot pass on a commit that never reached the server). Attempt 2, the
      same bridge run id straight to PostgreSQL, exits 0 `recorded`, `replayed`, with that run's
-     id and its STORED status and outcomes; no row and no artifact object is added.
+     id and its STORED status and outcomes; no row and no artifact object is added. A retry
+     under the same id with other limits is another run: `evaluation_run_conflict`.
   b. CONTROL: the proxy drops the COMMIT itself (it never reaches PostgreSQL). Attempt 1 exits 3
      and nothing is stored; the retry runs the suite and records a NEW run (not a replay).
 
@@ -241,7 +242,9 @@ def main() -> None:
     target = urlsplit(app_url)
     target_addr = (target.hostname or "127.0.0.1", target.port or 5432)
 
-    def attempt(bridge: str, database_url: str) -> tuple[int, dict[str, Any] | None, str]:
+    def attempt(
+        bridge: str, database_url: str, max_steps: str = "6"
+    ) -> tuple[int, dict[str, Any] | None, str]:
         args = [
             "run-development-suite",
             "--organization-id", str(org1),
@@ -252,7 +255,7 @@ def main() -> None:
             "--expected-source-fingerprint", fingerprint,
             "--tenant-namespace", "tenant-a",
             "--bridge-run-id", bridge,
-            "--max-steps", "6",
+            "--max-steps", max_steps,
             "--case-seconds", "20",
             "--run-seconds", "120",
             "--allowed-tool", "search_records",
@@ -336,6 +339,17 @@ def main() -> None:
     check(
         f"a. ... and nothing was added: no row, no artifact object ({counts()} == {before}, {objects()} == {before_objects})",
         counts() == before and objects() == before_objects,
+    )
+
+    code, doc, err = attempt(bridge, app_url, max_steps="7")
+    check(
+        f"a. a retry under the same bridge run id with other limits is not the same run: exit 3, evaluation_run_conflict, nothing added ({code}, {doc and doc.get('code')})",
+        code == 3
+        and bool(doc)
+        and doc["code"] == "evaluation_run_conflict"
+        and doc["replayed"] is None
+        and counts() == before
+        and objects() == before_objects,
     )
 
     # ---- b. control: the COMMIT never reaches PostgreSQL ------------------------------------------

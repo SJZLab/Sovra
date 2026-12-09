@@ -121,6 +121,7 @@ the turns refused at its step limit; its stored termination counts `model_turn` 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import sys
 import threading
@@ -1195,6 +1196,17 @@ def _stray_threads(
     return stray
 
 
+# FTF-0615 F2-C: the limits the run ran under, stored with it (its compatibility tuple), so a
+# retry under the same bridge run id is the same run only under the same limits
+# (as the SHA-256 of their canonical document: bounded whatever the number of allowed tools)
+RUN_LIMITS_KEY: Final = "run_limits_sha256"
+
+
+def _limits_text(limits: RunLimits) -> str:
+    canonical = json.dumps(limits.document(), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _find_replay(
     request: JobRequest,
     open_session: SessionOpener,
@@ -1218,6 +1230,7 @@ def _find_replay(
                 "source_fingerprint": request.expected_source_fingerprint,
                 "model_route": None if route is None else route.alias,
                 "model_route_connection_id": None if route is None else str(route.connection_id),
+                RUN_LIMITS_KEY: _limits_text(request.limits),
             },
         )
 
@@ -1443,7 +1456,10 @@ def run_development_suite(
             baseline_catalog_entry_id=request.baseline_catalog_entry_id,
             case_artifacts=artifacts,
             artifact_bucket=storage.bucket,
-            model_evidence=_model_evidence(route, hook),
+            model_evidence={
+                **_model_evidence(route, hook),
+                RUN_LIMITS_KEY: _limits_text(request.limits),
+            },
             case_terminations=_case_terminations(case_set, limited),
         )
     except (ResultReaderError, BridgeError, EvaluationRunError) as exc:

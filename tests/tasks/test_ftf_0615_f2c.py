@@ -373,6 +373,7 @@ def part_runner() -> None:
             "source_fingerprint": req.expected_source_fingerprint,
             "model_route": "eval-route",
             "model_route_connection_id": str(route.connection_id),
+            jr.RUN_LIMITS_KEY: jr._limits_text(req.limits),
         },
     )
     check(
@@ -384,13 +385,72 @@ def part_runner() -> None:
             "source_fingerprint": p2.request().expected_source_fingerprint,
             "model_route": None,
             "model_route_connection_id": None,
+            jr.RUN_LIMITS_KEY: jr._limits_text(p2.request().limits),
         },
     )
+
+
+def part_limits() -> None:
+    """The limits a run ran under are part of its identity: stored with it, asked for on retry."""
+    base = p2.limits(max_steps=6)
+    check(
+        "LIMITS",
+        "the same limits give the same identity; each limit that differs gives another",
+        jr._limits_text(base) == jr._limits_text(p2.limits(max_steps=6))
+        and len(
+            {
+                jr._limits_text(x)
+                for x in (
+                    base,
+                    p2.limits(max_steps=7),
+                    p2.limits(max_steps=6, case_seconds=6.0),
+                    p2.limits(max_steps=6, run_seconds=61.0),
+                    p2.limits(
+                        max_steps=6, allowed_tools=frozenset({"search_records", "get_record"})
+                    ),
+                )
+            }
+        )
+        == 5,
+    )
+    check(
+        "LIMITS",
+        "the identity is a bounded sha256, whatever the number of allowed tools",
+        len(jr._limits_text(p2.limits(allowed_tools=frozenset(f"tool_{n}" for n in range(500)))))
+        == 64,
+    )
+    h = p2.Harness()
+    h.run(p2.request(limits=base))
+    stored = dict(h.sink[-1][0].compatibility_tuple) if h.sink else {}
+    check(
+        "LIMITS",
+        f"a recorded run stores its limits' identity ({stored.get(jr.RUN_LIMITS_KEY)})",
+        stored.get(jr.RUN_LIMITS_KEY) == jr._limits_text(base),
+    )
+    ident = {**IDENTITY, jr.RUN_LIMITS_KEY: jr._limits_text(base)}
+    with r5.sqlite_world() as w:
+        r5.record(w, r5.run_input(w))
+        check(
+            "LIMITS",
+            "a run recorded without a limits identity (before F2-C) is never replayed: conflict",
+            r5.code_of(lambda: _find(w, identity=ident)) == "evaluation_run_conflict",
+        )
+    with r5.sqlite_world() as w:
+        compat = (*r5.compat(), (jr.RUN_LIMITS_KEY, jr._limits_text(base)))
+        r5.record(w, r5.run_input(w, compatibility_tuple=tuple(sorted(compat))))
+        check("LIMITS", "the same limits -> replayed", _find(w, identity=ident) is not None)
+        other = {**IDENTITY, jr.RUN_LIMITS_KEY: jr._limits_text(p2.limits(max_steps=7))}
+        check(
+            "LIMITS",
+            "other limits under the same bridge run id -> evaluation_run_conflict",
+            r5.code_of(lambda: _find(w, identity=other)) == "evaluation_run_conflict",
+        )
 
 
 def main() -> None:
     part_store()
     part_runner()
+    part_limits()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

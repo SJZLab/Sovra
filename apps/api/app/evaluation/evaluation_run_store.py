@@ -882,8 +882,7 @@ def find_replayable_run(
         and existing.model_version_id == model_version_id
         and existing.baseline_catalog_entry_id == baseline_catalog_entry_id
         and all(stored.get(key) == value for key, value in identity.items())
-        and existing.suite_sha256
-        == _locked_hash(session, context, project_id, suite_id, purpose)
+        and existing.suite_sha256 == _locked_hash(session, context, project_id, suite_id, purpose)
     )
     if not same:
         raise _fail("evaluation_run_conflict")
