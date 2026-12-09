@@ -63,6 +63,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from fastapi import HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -230,7 +231,13 @@ def require_role(
             if body_tenant is not _NO_BODY_TENANT and body_tenant != organization_id:
                 raise HTTPException(status_code=403, detail="tenant_mismatch")
 
-        role = role_lookup(principal.issuer, principal.subject, organization_id)
+        # LOOP-0: the role lookup is a database query. This dependency is async (it awaits the
+        # body above), so the query runs in the threadpool, never on the event loop: a lookup held
+        # by the database (a lock, a slow statement) waits on its own thread while every other
+        # request is served. The organization is passed explicitly, never through a context var.
+        role = await run_in_threadpool(
+            role_lookup, principal.issuer, principal.subject, organization_id
+        )
         if role is None or role not in allowed:
             raise HTTPException(status_code=403, detail="role_not_authorized")
 
