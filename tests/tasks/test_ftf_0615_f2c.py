@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+# mypy: disable-error-code="assignment,method-assign,index,attr-defined,arg-type,name-defined,misc"
+# ruff: noqa: E501
+"""FTF-0615 F2-C -- a retry reports the run its lost acknowledgement already recorded.
+
+After `evaluation_store_unavailable` at record time the run may be stored (the commit landed, its
+acknowledgement was lost). A retry under the same bridge run id reports that run instead of
+running the suite again, and only if it is the same run:
+
+* STORE (`find_replayable_run`, on SQLite): no run -> None; the same run -> the verified row and
+  its case rows; a different suite, a changed suite hash (the suite locked again), another
+  purpose, another model version or a baseline instead, another adapter source fingerprint,
+  another model route or connection -> `evaluation_run_conflict`; a caller that may not record
+  -> `actor_not_permitted`; a malformed bridge run id -> `invalid_evaluation_run`; another
+  organization's or project's run is not found (None); a tampered row ->
+  `evaluation_run_integrity_failed`.
+* RUNNER (`run_development_suite`, the FTF-0614-P2 harness): a replay returns `recorded`,
+  `replayed`, the STORED run id, run status and case outcomes (never recomputed), and runs no
+  case, writes no artifact, records nothing; a conflict or a database that is down is blocked,
+  typed, and runs nothing; the lookup is asked only after every check a fresh run passes (a
+  refused suite read or adapter identity never reaches it), with the request's own identity;
+  no run recorded -> the run goes ahead as before.
+
+No database or object store is needed; the PostgreSQL + SeaweedFS lost-acknowledgement proof is
+tests/integration/test_ftf_0615_f2c_replay.py.
+
+Run: uv run python3 tests/tasks/test_ftf_0615_f2c.py
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import os
+import sys
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+from sqlalchemy import text  # noqa: E402
+from sqlalchemy.exc import OperationalError  # noqa: E402
+from workers.evaluation import gateway_route as gr  # noqa: E402
+from workers.evaluation import job_runner as jr  # noqa: E402
+
+from app.evaluation import evaluation_run_store as store  # noqa: E402
+from app.evaluation.evaluation_suite_crud import EvaluationSuiteNotFoundError  # noqa: E402
+
+CID = "FTF-0615-F2-C"
+FAILURES: list[str] = []
+CHECKS = [0]
+
+
+def check(area: str, description: str, condition: bool) -> None:
+    CHECKS[0] += 1
+    if not condition:
+        FAILURES.append(f"FAIL [{CID} {area}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            print(FAILURES[-1])
+            sys.exit(1)
+
+
+def _load(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    return module
+
+
+r5 = _load("ftf_r004_p5_task", ROOT / "tests" / "tasks" / "test_ftf_r004_p5.py")
+p2 = _load("ftf_0614_p2_task", ROOT / "tests" / "tasks" / "test_ftf_0614_p2.py")
+IDENTITY = {
+    "source_fingerprint": "sha256:abc",
+    "model_route": None,
+    "model_route_connection_id": None,
+}
+READER = store.EvaluationRunActor("user", "u-1", "viewer", "req-r")
+
+
+# ------------------------------------------------------------------------------------------ STORE
+
+
+def _find(w: Any, ctx: Any = None, **over: Any) -> Any:
+    values: dict[str, Any] = {
+        "actor": r5.WRITER,
+        "project_id": w.project,
+        "bridge_run_id": "run-1",
+        "suite_id": w.suite,
+        "purpose": "development",
+        "model_version_id": w.model_version,
+        "baseline_catalog_entry_id": None,
+        "identity": IDENTITY,
+    }
+    values.update(over)
+    return store.find_replayable_run(w.session, ctx or w.ctx, **values)
+
+
+def part_store() -> None:
+    with r5.sqlite_world() as w:
+        check("STORE", "no run recorded under the bridge run id -> None", _find(w) is None)
+        got = r5.record(w, r5.run_input(w))
+        found = _find(w)
+        check(
+            "STORE",
+            f"the same run -> its row and its case rows ({getattr(found, 'run', None) and found.run.id} == {got.run.id})",
+            found is not None
+            and found.run.id == got.run.id
+            and found.run.status == got.run.status
+            and len(found.cases) == len(w.cases),
+        )
+        other_suite = w.make_suite(w.project)
+        for label, over in (
+            ("another suite", {"suite_id": other_suite}),
+            ("another purpose", {"purpose": "runtime_probe"}),
+            ("another model version", {"model_version_id": w.other_project_version}),
+            (
+                "a baseline instead of the model version",
+                {"model_version_id": None, "baseline_catalog_entry_id": w.catalog},
+            ),
+            (
+                "another adapter source fingerprint",
+                {"identity": {**IDENTITY, "source_fingerprint": "sha256:other"}},
+            ),
+            (
+                "a model route the run did not use",
+                {"identity": {**IDENTITY, "model_route": "eval-route"}},
+            ),
+            (
+                "a route connection the run did not use",
+                {"identity": {**IDENTITY, "model_route_connection_id": str(uuid.uuid4())}},
+            ),
+        ):
+            check(
+                "STORE",
+                f"{label} -> evaluation_run_conflict ({r5.code_of(lambda over=over: _find(w, **over))})",
+                r5.code_of(lambda over=over: _find(w, **over)) == "evaluation_run_conflict",
+            )
+        check(
+            "STORE",
+            f"a caller that may not record -> actor_not_permitted ({r5.code_of(lambda: _find(w, actor=READER))})",
+            r5.code_of(lambda: _find(w, actor=READER)) == "actor_not_permitted",
+        )
+        for bad in ("", "a b", "x" * 129):
+            check(
+                "STORE",
+                f"a malformed bridge run id {bad[:8]!r} -> invalid_evaluation_run",
+                r5.code_of(lambda bad=bad: _find(w, bridge_run_id=bad)) == "invalid_evaluation_run",
+            )
+        check(
+            "STORE",
+            "another organization's caller finds nothing (None, never the run)",
+            r5.code_of(lambda: _find(w, ctx=w.ctx2)) is None and _find(w, ctx=w.ctx2) is None,
+        )
+        check(
+            "STORE",
+            "under another project nothing is found",
+            _find(w, project_id=w.other_project) is None,
+        )
+        check("STORE", "the same run is still found after all of that", _find(w) is not None)
+        # the suite locked again at another hash: the stored run is no longer this suite's
+        w.session.execute(
+            text("UPDATE evaluation_suite_sample_plans SET suite_sha256 = :h WHERE suite_id = :s"),
+            {"h": "b" * 64, "s": w.suite.hex},
+        )
+        check(
+            "STORE",
+            f"the suite locked again at another hash -> evaluation_run_conflict ({r5.code_of(lambda: _find(w))})",
+            r5.code_of(lambda: _find(w)) == "evaluation_run_conflict",
+        )
+    with r5.sqlite_world() as w:
+        got = r5.record(w, r5.run_input(w))
+        w.session.execute(
+            text("UPDATE evaluation_runs SET status = 'blocked' WHERE id = :i"),
+            {"i": got.run.id.hex},
+        )
+        w.session.expire_all()
+        check(
+            "STORE",
+            f"a tampered row -> evaluation_run_integrity_failed, never replayed ({r5.code_of(lambda: _find(w))})",
+            r5.code_of(lambda: _find(w)) == "evaluation_run_integrity_failed",
+        )
+
+
+# ----------------------------------------------------------------------------------------- RUNNER
+
+
+class Counting(p2.build_isolated_tool_backend_adapter().__class__):
+    invoked = 0
+
+    def invoke(self, request: Any) -> Any:
+        Counting.invoked += 1
+        return super().invoke(request)
+
+
+def _adapter() -> Any:
+    Counting.invoked = 0
+    return Counting(tool_environment=p2.build_isolated_tool_backend_adapter().tool_environment)
+
+
+def _stored(h: Any, status: str) -> Any:
+    run_id = uuid.uuid4()
+    cases = tuple(
+        SimpleNamespace(case_id=uuid.UUID(c.case_id), termination_reason=reason, status=cat)
+        for c, (reason, cat) in zip(
+            h.cs.cases,
+            (("loop_detected", "model_fail"), (None, "pass"), ("completed", "pass")),
+            strict=False,
+        )
+    )
+    return store.ReplayableRun(run=SimpleNamespace(id=run_id, status=status), cases=cases)
+
+
+def part_runner() -> None:
+    h = p2.Harness()
+    h.replay = _stored(h, "blocked")
+    result = h.run(adapter=_adapter())
+    keys = [c.case_key for c in h.cs.cases]
+    check(
+        "RUNNER",
+        f"a replay: recorded, replayed, the STORED run id and status (blocked, never a recomputed completed) ({result.status}, {result.replayed}, {result.run_status})",
+        result.status == "recorded"
+        and result.code is None
+        and result.replayed is True
+        and result.evaluation_run_id == h.replay.run.id
+        and result.run_status == "blocked",
+    )
+    check(
+        "RUNNER",
+        f"... with each case's STORED outcome: its termination reason, or its status where none ({dict(result.case_outcomes)})",
+        dict(result.case_outcomes)
+        == {keys[0]: "loop_detected", keys[1]: "pass", keys[2]: "completed"},
+    )
+    check(
+        "RUNNER",
+        f"... and nothing ran, was written or was recorded ({Counting.invoked} invoked, {len(h.s3.objects)} objects, {h.events})",
+        Counting.invoked == 0 and h.s3.objects == {} and h.sink == [] and "record" not in h.events,
+    )
+    check(
+        "RUNNER",
+        "the document says replayed (what the worker prints)",
+        result.document()["replayed"] is True
+        and result.document()["evaluation_run_id"] == str(h.replay.run.id),
+    )
+
+    for label, error, code in (
+        (
+            "a conflict",
+            store.EvaluationRunError("evaluation_run_conflict"),
+            "evaluation_run_conflict",
+        ),
+        (
+            "a tampered stored run",
+            store.EvaluationRunError("evaluation_run_integrity_failed"),
+            "evaluation_run_integrity_failed",
+        ),
+        (
+            "a caller that may not record",
+            store.EvaluationRunError("actor_not_permitted"),
+            "actor_not_permitted",
+        ),
+        (
+            "the database down",
+            OperationalError("SELECT", {}, Exception("refused")),
+            jr.CODE_STORE_UNAVAILABLE,
+        ),
+    ):
+        h = p2.Harness()
+
+        def raising(*_a: Any, error: BaseException = error, **_k: Any) -> Any:
+            raise error
+
+        h.replay = raising
+        try:
+            result = h.run(adapter=_adapter())
+        except Exception as exc:  # noqa: BLE001 -- an escaped exception fails the check by name
+            result = SimpleNamespace(
+                status=f"raised {type(exc).__name__}", code=None, replayed=None
+            )
+        check(
+            "RUNNER",
+            f"{label} at the lookup -> blocked {code}, nothing runs ({result.status}, {result.code}, {Counting.invoked} invoked)",
+            (result.status, result.code) == ("blocked", code)
+            and Counting.invoked == 0
+            and h.sink == [],
+        )
+
+    # the lookup is asked only after every check a fresh run passes
+    for label, harness, kwargs in (
+        (
+            "a suite that cannot be read",
+            p2.Harness(load_error=EvaluationSuiteNotFoundError()),
+            {},
+        ),
+        (
+            "an adapter whose identity differs",
+            p2.Harness(),
+            {"req": p2.request(expected_source_fingerprint="sha256:other")},
+        ),
+    ):
+        asked: list[int] = []
+        harness.replay = lambda *_a, asked=asked, **_k: asked.append(1)
+        try:
+            result = harness.run(kwargs.get("req"), adapter=_adapter())
+        except Exception as exc:  # noqa: BLE001
+            result = SimpleNamespace(status=f"raised {type(exc).__name__}", code=None)
+        check(
+            "RUNNER",
+            f"{label}: refused before the replay lookup is asked ({result.status}, {result.code}, asked {len(asked)})",
+            result.status == "blocked" and asked == [],
+        )
+
+    # no run recorded under the bridge run id: the run goes ahead as before
+    h = p2.Harness()
+    result = h.run(adapter=_adapter())
+    check(
+        "RUNNER",
+        f"no run recorded yet -> the suite runs and is recorded, not a replay ({result.status}, {result.replayed}, {Counting.invoked} invoked)",
+        result.status == "recorded"
+        and result.replayed is False
+        and Counting.invoked == 3
+        and len(h.sink) == 1,
+    )
+
+    # the lookup asks with the request's own identity
+    calls: list[dict[str, Any]] = []
+    saved_find = jr.find_replayable_run
+
+    def capture(session: Any, context: Any, **kwargs: Any) -> Any:
+        calls.append({"context": context, **kwargs})
+        return None
+
+    route = gr.GatewayRoute(
+        alias="eval-route",
+        scheme="https",
+        host="gateway.example",
+        port=443,
+        address="203.0.113.7",
+        base_path="",
+        connection_id=uuid.uuid4(),
+        credential="x",
+    )
+    req = p2.request(model_route="eval-route", gateway_connection_id=route.connection_id)
+
+    @contextlib.contextmanager
+    def opener() -> Any:
+        yield SimpleNamespace()
+
+    jr.find_replayable_run = capture
+    try:
+        got = jr._find_replay(req, opener, "ctx", route)
+        jr._find_replay(p2.request(), opener, "ctx", None)
+    finally:
+        jr.find_replayable_run = saved_find
+    first = calls[0] if calls else {}
+    check(
+        "RUNNER",
+        f"the lookup carries the request's project, bridge run id, suite, target, actor and identity ({ {k: v for k, v in first.items() if k != 'actor'} })",
+        got is None
+        and first.get("context") == "ctx"
+        and first.get("actor") == req.actor
+        and first.get("project_id") == req.project_id
+        and first.get("bridge_run_id") == req.bridge_run_id
+        and first.get("suite_id") == req.suite_id
+        and first.get("purpose") == "development"
+        and first.get("model_version_id") == req.model_version_id
+        and first.get("baseline_catalog_entry_id") == req.baseline_catalog_entry_id
+        and first.get("identity")
+        == {
+            "source_fingerprint": req.expected_source_fingerprint,
+            "model_route": "eval-route",
+            "model_route_connection_id": str(route.connection_id),
+        },
+    )
+    check(
+        "RUNNER",
+        "... and a model-less run asks with no route",
+        len(calls) == 2
+        and calls[1]["identity"]
+        == {
+            "source_fingerprint": p2.request().expected_source_fingerprint,
+            "model_route": None,
+            "model_route_connection_id": None,
+        },
+    )
+
+
+def main() -> None:
+    part_store()
+    part_runner()
+    if FAILURES:
+        for failure in FAILURES[:80]:
+            print(failure, file=sys.stderr)
+        print(f"{CID}: {len(FAILURES)} failure(s) of {CHECKS[0]} checks", file=sys.stderr)
+        sys.exit(1)
+    print(f"{CID} replay of a recorded run: all {CHECKS[0]} checks passed")
+
+
+if __name__ == "__main__":
+    main()
