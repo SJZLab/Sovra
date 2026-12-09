@@ -506,6 +506,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p1_f2.py
       - name: "FTF-R008-P2a negative-test proof (the chart's one-shot bucket and migrate entry points fail closed; no network beyond loopback required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2a.py
+      - name: "FTF-R008-P2c-S negative-test proof (the BYOC serving pod's PriorityClass from SOVRA_SERVING_BYOC_PRIORITY_CLASS only - on the dry-run, admitted and created pod, a system- or other class refused, Job template drift; no simulated GPU in product code; L20's verdicts and their faults; no cluster or DB required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2c_s.py
       - name: "FTF-R008-P2c-U negative-test proof (an undeclared upload endpoint refuses API start and presigning, typed; both placements' upload declarations; the upload identities in the s3_identity inventory; no network beyond loopback required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2c_u.py
       - name: FTF-1506 negative-test proof (Dependency scanning, no network required)
@@ -1189,6 +1191,53 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real migration + RLS tenant-isolation evidence against the live database
         run: uv run python3 tests/integration/test_organization_workspace_schema.py
+
+  rls-end-state-integration:
+    # Law 18 on the real end state (Control plane gate, 2026-12-09): `alembic upgrade head` on a
+    # real Postgres, then everything the migrations leave behind is judged from the catalog
+    # (tests/security/rls_end_state.py; its docstring is the rule list). Tables: row-level
+    # security enabled and forced, a policy, the migration role as owner, a row filter in the
+    # application role's own plan. Permissive policies: only the reviewed request-context
+    # settings, a column of the table, and no row admitted when the context is absent or empty.
+    # Roles: the application role is the only login role a migration makes, with no BYPASSRLS,
+    # membership, TRUNCATE or CREATE; no stored setting. No foreign table or server, rewrite
+    # rule, owner-rights view, LEAKPROOF or unreviewed SECURITY DEFINER function. It sees what
+    # the static scripts/data_exposure_check.py cannot: a LATER migration that replaces a policy
+    # with `USING (true)` or lifts FORCE. In every run the proof also opens each surface on the
+    # migrated database in a rolled-back transaction and requires it to be reported.
+    # Selected for every pull request that changes a migration (the proof names apps.api.alembic),
+    # apps/api/alembic.ini, packages/security/boundary_database.py (the connection arguments
+    # env.py uses), tests/security/rls_end_state.py or tests/integration/test_rls_end_state.py
+    # (named here so select_jobs sees them).
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' rls-end-state-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest FTF-0004/FTF-0102 already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_rls_end_state
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_rls_end_state"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_rls_end_state
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - name: Judge the row-level-security end state of the migrated database (Law 18)
+        run: uv run python3 tests/integration/test_rls_end_state.py
 
   audit-event-writer-integration:
     # FTF-0104: real Postgres append-only/tenant-isolation/transactional-
@@ -6818,6 +6867,7 @@ jobs:
       - byoc-serving-integration
       - byoc-lora-serving-integration
       - organization-workspace-schema-integration
+      - rls-end-state-integration
       - audit-event-writer-integration
       - auto-config-inputs-integration
       - tenant-isolation-query-guards-integration
