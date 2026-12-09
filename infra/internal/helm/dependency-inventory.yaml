@@ -390,9 +390,9 @@ entries:
     availability:
       replicas: 1
       failure_effect: >-
-        Argilla cannot queue a background job: a call that queues one (a dataset update) answers
-        5xx, which the Factory's Argilla client reports as ArgillaUnavailableError, never success.
-        No Factory review call queues a job, so the review queue keeps answering.
+        Argilla cannot queue or look up a background job: such a call (a dataset update, a job
+        lookup) answers 5xx, which the Factory's Argilla client reports as ArgillaUnavailableError,
+        never success. No Factory review call queues a job, so the review queue keeps answering.
       recovery: >-
         The Deployment recreates the pod; Argilla's server and worker reconnect. No operator step
         brings the queue back (see data).

@@ -769,6 +769,95 @@ def ma6_advisories() -> None:
     )
 
 
+# -- MA7: L21's Redis call, run as the API pod runs it, on scripted Argilla answers ---------------
+
+
+def _l21_redis(answer: Any, phase: str = "down") -> dict[str, Any]:
+    """L21's in-pod program for Redis (production.L21_API) with the Argilla client's transport
+    answering GET /jobs/{id} with `answer` (an exception to raise, or a body)."""
+    import packages.integrations.argilla.client as client_module
+
+    class Transport(client_module.ArgillaTransport):
+        def __init__(self) -> None:
+            pass
+
+        def call(self, method: str, path: str, **_: Any) -> dict[str, Any]:
+            if path.startswith("/jobs/"):
+                if isinstance(answer, Exception):
+                    raise answer
+                return dict(answer)
+            raise client_module.ArgillaUnavailableError("not scripted")
+
+    class Client:
+        def __init__(self, *_: Any, **__: Any) -> None:
+            self.transport = Transport()
+
+    real = client_module.ArgillaClient
+    params = {
+        "component": "redis",
+        "phase": phase,
+        "tag": "t",
+        "state": {"dataset": "d"},
+        "argilla_key": "k",
+        "mlflow_password": "p",
+    }
+    out = io.StringIO()
+    try:
+        client_module.ArgillaClient = Client  # type: ignore[misc,assignment]
+        with contextlib.redirect_stdout(out):
+            exec(compile(production.L21_API, "l21", "exec"), {"P": params})  # noqa: S102 -- the proof's own program
+    finally:
+        client_module.ArgillaClient = real  # type: ignore[misc]
+    line = next(ln for ln in out.getvalue().splitlines() if ln.startswith("L21="))
+    return dict(json.loads(line[4:]))
+
+
+def ma7_redis_call() -> None:
+    from packages.integrations.argilla import client as c
+
+    up = _l21_redis(c.ArgillaNotFoundError("Argilla returned HTTP 404: Job with id `x` not found"))
+    check(
+        "MA7",
+        "Redis up: Argilla's job lookup answers 'no such job' -> read ok",
+        up.get("read") == "ok",
+        up,
+    )
+    down = _l21_redis(c.ArgillaUnavailableError("Argilla returned HTTP 500"))
+    check(
+        "MA7",
+        "Redis down: 5xx -> ArgillaUnavailableError, its message recorded separately (the verdict keeps the class)",
+        down.get("read") == "ArgillaUnavailableError"
+        and down.get("read_detail") == "Argilla returned HTTP 500",
+        down,
+    )
+    for label, answer in (
+        (
+            "the boundary's refusal (what PATCH got in CI run 48378976305)",
+            c.ArgillaRejectedError(
+                "destination denied by policy: destination is outside the declared private boundary"
+            ),
+        ),
+        (
+            "a 404 for another reason",
+            c.ArgillaNotFoundError("Argilla returned HTTP 404: Dataset with id `d` not found"),
+        ),
+        ("a job that exists", {"id": "x", "status": "finished"}),
+    ):
+        got = _l21_redis(answer)
+        check("MA7", f"fault '{label}' -> not ok (RED)", got.get("read") != "ok", got)
+    capped = _l21_redis(c.ArgillaRejectedError("x" * 500))
+    check(
+        "MA7",
+        "a recorded message is capped at 200 characters",
+        len(capped.get("read_detail", "")) == 200,
+    )
+    check(
+        "MA7",
+        "L21 sends no PATCH (the private boundary's review surface refuses it)",
+        '"PATCH"' not in production.L21_API,
+    )
+
+
 def main() -> int:
     ma1_inventory()
     ma2_l21_verdict()
@@ -776,6 +865,7 @@ def main() -> int:
     ma4_second_organisation()
     ma5_browser()
     ma6_advisories()
+    ma7_redis_call()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{CID}: {len(FAILURES)} check(s) failed")

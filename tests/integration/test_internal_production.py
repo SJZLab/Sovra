@@ -87,7 +87,7 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       the API's client certificate and a write token (no Factory workflow runs on Temporal yet);
       the Factory's MLflow client (TrackingUnavailableError); its Argilla client and review-queue
       client (ArgillaUnavailableError: the workspace list; Argilla's record search and status for
-      OpenSearch; a dataset update, which queues a Redis job, for Redis, while the review queue's
+      OpenSearch; Argilla's job lookup, which reads Redis only, for Redis, while the review queue's
       own read keeps answering); the product's secret resolution for OpenBao (secret_backend_error),
       which comes back sealed until the operator's unseal, its recovery path. L21's verdict is
       self-tested statically, each fault shown RED.
@@ -7825,6 +7825,10 @@ def attempt(key, call):
         out[key] = call() or "ok"
     except Exception as e:
         out[key] = type(e).__name__
+        # The cause, for a failing run: an Argilla client's message is already scrubbed of the
+        # key; the verdict compares the class name only.
+        if type(e).__module__.startswith("packages.integrations"):
+            out[key + "_detail"] = str(e)[:200]
 if C == "mlflow":
     from packages.integrations.mlflow.client import MlflowClient
     c = MlflowClient("https://mlflow:5443", policy("mlflow-binding", 5443), basic=("sovra-factory", P["mlflow_password"]))
@@ -7836,7 +7840,8 @@ if C == "mlflow":
         return "ok" if info.get("experiment_id") == S["experiment"] else "mismatch"
     extra = {}
 else:
-    from packages.integrations.argilla.client import ArgillaClient
+    from packages.integrations.argilla.client import ArgillaClient, ArgillaNotFoundError
+    JOB = str(__import__("uuid").uuid5(__import__("uuid").NAMESPACE_URL, "sovra-l21-no-such-job-" + TAG))
     from packages.integrations.argilla.review_mapping import ArgillaReviewApi, review_record_payload
     a = ArgillaClient("https://argilla:6900", policy("argilla-binding", 6900), api_key=P["argilla_key"])
     review = ArgillaReviewApi(a.transport)
@@ -7869,8 +7874,17 @@ else:
         def write():
             dataset("rd", 1)
         def read():
-            # A dataset update makes Argilla queue a background job in Redis.
-            a.transport.call("PATCH", f"/datasets/{S['dataset']}", body={"guidelines": "l21 " + PHASE})
+            # Argilla's job lookup (GET /jobs/{id}) reads Redis only: for an id no job ever had,
+            # Redis answers "no such job" (404 "Job with id ... not found"); with Redis gone it is
+            # 5xx (ArgillaUnavailableError). Not a dataset update: PATCH is refused by the
+            # private boundary's review surface (GET/HEAD/POST/PUT/DELETE only), up or down.
+            try:
+                a.transport.call("GET", "/jobs/" + JOB)
+            except ArgillaNotFoundError as e:
+                if "Job with id" in str(e):
+                    return "ok"
+                raise
+            return "found:" + JOB
         def review_read():
             # The review queue's own read (Argilla's PostgreSQL only): it needs no Redis.
             return "records=" + str(len(review.list_records(S["dataset"])))
