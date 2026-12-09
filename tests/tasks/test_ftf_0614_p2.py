@@ -1153,6 +1153,14 @@ def part_h() -> None:
         h.categories() == dict.fromkeys(("c-01", "c-02", "c-03"), "pass"),
     )
     record, actor, bucket, context = h.sink[-1]
+    # FTF-0615 S3: the registered backend's calls and state are both observed, so every recorded
+    # case says why it ended, counted in real tool dispatches (one declared call each, no retry)
+    terminations = [c.termination for c in record.cases]
+    check(
+        "HAPPY",
+        f"every recorded case carries its termination: completed, active, 1 tool_dispatch, 0 retries ({terminations})",
+        terminations == [store.CaseTermination("completed", "active", 1, "tool_dispatch", 0)] * 3,
+    )
     check(
         "HAPPY",
         "recorded as the worker, development purpose, the pinned target, the configured bucket",

@@ -1,0 +1,176 @@
+{{- /*
+FTF-R008-P2c-QW -- the Factory's workers in the production placement.
+
+The training and evaluation workers are command-line jobs their supervisor starts (no daemon:
+workers/training, workers/evaluation), so the chart ships each as a PodTemplate: the exact pod a
+Job of that worker runs (identity, mounts, class, resources), never started by the chart. They are
+UNWIRED: no product code instantiates them yet; FTF-0801 (the Temporal worker and its job
+supervisor) will. The placement proof (L18) instantiates them as Jobs to show the API server
+admits them in the restricted namespace and counts them against their class quota.
+
+Every worker runs as the `sovra-worker` ServiceAccount (no token, no RBAC) with the Secret mounts
+of its compact-placement service: the sovra_app database role (shared with the API, as in the compact placement), the Factory object-store
+identity and, for evaluation, its SSE-C key; no other component's Secret.
+
+The orphan sweeper (FTF-0809-P3) is a Deployment: an independent periodic process. It shares the
+GPU nodes' selector with the training template, holds no device and has no host process view (no
+hostPID, FTF-0803), so its GPU-process check answers `host_process_view_unavailable`, never "no
+GPU" (FTF-0809-F2 adds the Kubernetes form of that check).
+*/ -}}
+{{- $root := . }}
+{{- $image := include "sovra.factoryImage" (dict "Values" .Values "image" "factory") }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sovra-worker
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "sovra-worker") | nindent 4 }}
+automountServiceAccountToken: false
+{{- range $kind := list "training" "evaluation" }}
+{{- $w := index $root.Values.workers $kind }}
+---
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: {{ printf "%s-worker" $kind }}
+  labels:
+    {{- include "sovra.labels" (dict "root" $root "name" (printf "%s-worker" $kind)) | nindent 4 }}
+template:
+  metadata:
+    labels:
+      {{- include "sovra.labels" (dict "root" $root "name" (printf "%s-worker" $kind)) | nindent 6 }}
+  spec:
+    serviceAccountName: sovra-worker
+    automountServiceAccountToken: false
+    priorityClassName: {{ include "sovra.priorityClass" (dict "root" $root "class" $kind) }}
+    restartPolicy: Never
+    {{- if eq $kind "training" }}
+    nodeSelector:
+      {{- toYaml $root.Values.gpuNode.nodeSelector | nindent 6 }}
+    {{- end }}
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      runAsGroup: 10001
+      fsGroup: 10001
+      seccompProfile: {type: RuntimeDefault}
+    containers:
+      # The supervisor gives the worker command as the container's args (worker.sh <kind> <command>).
+      - name: worker
+        image: {{ $image }}
+        imagePullPolicy: {{ $root.Values.images.pullPolicy }}
+        env:
+          - {name: SOVRA_FACTORY_ROLE, value: {{ $kind }}}
+          - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_app@%s:%v/factory" $root.Values.provided.postgres.host $root.Values.provided.postgres.port | quote }}}
+          {{- if eq $kind "training" }}
+          - {name: SOVRA_TRAINING_WORK_DIR, value: /var/lib/sovra/work}
+          - {name: SOVRA_TRAINING_OBJECT_STORE_BUCKET, value: sovra-training}
+          {{- else }}
+          - {name: SOVRA_EVALUATION_S3_ENDPOINT, value: {{ printf "https://%s:%v" $root.Values.provided.objectStore.factory.host $root.Values.provided.objectStore.factory.port | quote }}}
+          - {name: SOVRA_EVALUATION_S3_BUCKET, value: sovra-evaluation}
+          - {name: SOVRA_EVALUATION_S3_REGION, value: us-east-1}
+          {{- end }}
+          {{- include "sovra.pgEnv" $root | nindent 10 }}
+          {{- include "sovra.s3Env" $root | nindent 10 }}
+          {{- include "sovra.boundaryEnv" $root | nindent 10 }}
+        resources:
+          requests:
+            cpu: {{ $w.cpu | quote }}
+            memory: {{ $w.memory | quote }}
+            {{- if $w.gpu }}
+            nvidia.com/gpu: {{ $w.gpu | quote }}
+            {{- end }}
+          limits:
+            cpu: {{ $w.cpu | quote }}
+            memory: {{ $w.memory | quote }}
+            {{- if $w.gpu }}
+            nvidia.com/gpu: {{ $w.gpu | quote }}
+            {{- end }}
+        securityContext:
+          {{- include "sovra.containerSecurity" $root | nindent 10 }}
+        volumeMounts:
+          - {name: tmp, mountPath: /tmp}
+          - {name: work, mountPath: /var/lib/sovra/work}
+          - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+          - {name: boundary, mountPath: /etc/sovra/boundary, readOnly: true}
+          - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+    volumes:
+      - {name: tmp, emptyDir: {}}
+      - {name: work, emptyDir: {}}
+      {{- include "sovra.providedCaVolume" $root | nindent 6 }}
+      {{- include "sovra.boundaryVolume" $root | nindent 6 }}
+      {{- $items := list
+            (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app")
+            (dict "secret" "objectStoreFactory" "key" "access_key" "file" "sovra_s3_factory_access_key")
+            (dict "secret" "objectStoreFactory" "key" "secret_key" "file" "sovra_s3_factory_secret_key") }}
+      {{- if eq $kind "evaluation" }}
+      {{- $items = append $items (dict "secret" "evaluation" "key" "sse_c_key" "file" "sovra_evaluation_sse_c_key") }}
+      {{- end }}
+      {{- include "sovra.secretFiles" (dict "root" $root "items" $items) | nindent 6 }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orphan-sweeper
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "orphan-sweeper") | nindent 4 }}
+spec:
+  replicas: 1
+  # One sweeper at a time: the old one is gone before a new one starts.
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "orphan-sweeper") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "orphan-sweeper") | nindent 8 }}
+    spec:
+      serviceAccountName: sovra-worker
+      automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
+      nodeSelector:
+        {{- toYaml .Values.gpuNode.nodeSelector | nindent 8 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: sweeper
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          env:
+            - {name: SOVRA_FACTORY_ROLE, value: sweeper}
+            - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_app@%s:%v/factory" .Values.provided.postgres.host .Values.provided.postgres.port | quote }}}
+            - {name: SOVRA_SWEEP_ORGANIZATIONS, value: {{ .Values.sweeper.organizations | quote }}}
+            - {name: SOVRA_SWEEP_EVERY_SECONDS, value: {{ .Values.sweeper.everySeconds | quote }}}
+            - {name: SOVRA_SWEEP_LIVENESS_FILE, value: /run/sovra-sweeper/liveness.json}
+            # No host process view in a pod (no hostPID): said as such, never as "no GPU".
+            - {name: SOVRA_SWEEP_GPU_PROCESS_VIEW, value: unavailable}
+            {{- include "sovra.pgEnv" . | nindent 12 }}
+            {{- include "sovra.boundaryEnv" . | nindent 12 }}
+          # Ready while its last pass ended SWEPT recently (sweeper_health.py); a frozen or blocked
+          # sweeper is NotReady and says why in its probe output, it is not restarted for it.
+          readinessProbe:
+            exec:
+              command: [python, /srv/sovra/infra/internal/factory/sweeper_health.py]
+            periodSeconds: 15
+            timeoutSeconds: 5
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: liveness, mountPath: /run/sovra-sweeper}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: boundary, mountPath: /etc/sovra/boundary, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: liveness, emptyDir: {medium: Memory, sizeLimit: 64Ki}}
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.boundaryVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app"))) | nindent 8 }}

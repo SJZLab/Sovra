@@ -38,7 +38,8 @@ code=...)`, never a run and never a partial record:
        raised (the unauthorized attempt wins over `adapter_exception`); no later case runs
        (`halted_after_policy_violation`) and the run is refused (`tool_policy_violation`);
      - call `max_steps + 1` of a case -> refused (`max_steps`); the case is
-       `max_steps_exceeded` (`cancelled`), never a pass;
+       `max_steps_exceeded` (`error` / refusal -> `model_fail`, FTF-0615: a runaway is a
+       scored failure, never cancelled), never a pass;
      - a call after the case's deadline (a hung worker) -> refused (`case_deadline`);
      - a call no live case's worker made (a thread the adapter started, a case already judged)
        -> refused (`unattributed`) and the run is refused (`unattributed_tool_call`).
@@ -126,6 +127,7 @@ from app.auth.rbac_middleware import Role
 from app.db.tenant_context import TenantContext
 from app.evaluation.evaluation_run_store import (
     ArtifactReference,
+    CaseTermination,
     EvaluationRunActor,
     EvaluationRunError,
 )
@@ -180,6 +182,8 @@ from workers.evaluation.gateway_route import (
 )
 from workers.evaluation.loop_detector import (
     REPEAT_LIMIT,
+    TOOL_DETECTION_ACTIVE,
+    TOOL_DETECTION_CALLS_UNOBSERVED,
     TOOL_DETECTION_STATE_UNOBSERVABLE,
     ToolLoopDetector,
     call_key,
@@ -419,6 +423,18 @@ def _model_evidence(route: GatewayRoute | None, hook: BridgeHook) -> dict[str, s
     }
 
 
+def _case_terminations(
+    case_set: SuiteCaseSet, limited: LimitedRuntimeAdapter
+) -> dict[str, CaseTermination]:
+    """FTF-0615 S3: each case's termination, by its case id (what the recorder stores)."""
+    out: dict[str, CaseTermination] = {}
+    for case in case_set.cases:
+        termination = limited.case_termination(case.case_key)
+        if termination is not None:
+            out[case.case_id] = termination
+    return out
+
+
 def _jsonable(value: object) -> Any:
     if value is None or type(value) in (str, int, bool):
         return value
@@ -555,6 +571,8 @@ class LimitedRuntimeAdapter:
         self._case_lock = threading.Lock()
         self._case_by_thread: dict[int, _CaseTrace] = {}
         self.model_failures_outside_cases: list[str] = []
+        # FTF-0615 S3: tool loop detection for the run's backend, set when the run observes it
+        self._backend_observation = TOOL_DETECTION_CALLS_UNOBSERVED
 
     # -- delegated identity ------------------------------------------------------------------
 
@@ -582,8 +600,15 @@ class LimitedRuntimeAdapter:
         backend = getattr(self._inner, "tool_environment", None)
         original = getattr(backend, "dispatch", None)
         if backend is None or not callable(original):
+            self._backend_observation = TOOL_DETECTION_CALLS_UNOBSERVED
             yield False
             return
+        # FTF-0615 S3: what the runner can see of this backend, for the whole run
+        self._backend_observation = (
+            TOOL_DETECTION_ACTIVE
+            if _backend_state(backend) is not None
+            else TOOL_DETECTION_STATE_UNOBSERVABLE
+        )
         observer = _Observer()
         clock = self._clock
         limits = self._limits
@@ -967,9 +992,7 @@ class LimitedRuntimeAdapter:
             "elapsed_ms": trace.elapsed_ms,
             # FTF-0615: whether tool loop detection was active for this case, and its loops
             "loop_detection": {
-                "tool_repetition": trace.loops.detection
-                if trace.observed is not None
-                else TOOL_DETECTION_STATE_UNOBSERVABLE,
+                "tool_repetition": self._detection(trace),
                 "repeat_limit": REPEAT_LIMIT,
                 "tool_loops": trace.loops.loops,
                 "assistant_loops": trace.assistant_loops,
@@ -978,6 +1001,45 @@ class LimitedRuntimeAdapter:
             "token_usage": None,
         }
         return raw, step_trace
+
+    def case_termination(self, case_key: str) -> CaseTermination | None:
+        """FTF-0615 S3: why the case ended, as stored with its result; None for a case the
+        runner never saw."""
+        trace = self._traces.get(case_key)
+        if trace is None:
+            return None
+        detection = self._detection(trace)
+        # the runner's own constants: identity, never a string comparison that could be loosened
+        if detection is TOOL_DETECTION_CALLS_UNOBSERVED:
+            # the runner sees no call: the adapter's own reported calls (what its step-limit verdict
+            # was judged on), labelled as reported; retries are unknown, never a fabricated 0. A
+            # case invoked that returned no AdapterInvokeResult (it raised, hung, broke the
+            # contract) reported nothing: no count exists, so none is stored (NULL, never an
+            # invented 0); a case refused before invoke reported nothing either -- a true 0
+            invoked_without_result = trace.started is not None and trace.result is None
+            return CaseTermination(
+                reason=trace.outcome,
+                tool_loop_detection=detection,
+                steps_used=None if invoked_without_result else len(trace.reported_tools),
+                step_unit="reported_tool_call",
+                retries=None,
+            )
+        return CaseTermination(
+            reason=trace.outcome,
+            tool_loop_detection=detection,
+            steps_used=trace.dispatched,
+            # FTF-0615 S4 starts charging model turns; until then every case counts dispatches
+            step_unit="tool_dispatch",
+            retries=trace.loops.retries,
+        )
+
+    def _detection(self, trace: _CaseTrace) -> str:
+        """Tool loop detection for a case: the run's backend observation, never whether this case
+        started; a state that became unreadable during the case makes it state_unobservable."""
+        observation = self._backend_observation
+        if observation is TOOL_DETECTION_ACTIVE and trace.loops.unobservable:
+            return TOOL_DETECTION_STATE_UNOBSERVABLE
+        return observation
 
     def outcomes(self) -> dict[str, str]:
         return {key: trace.outcome for key, trace in self._traces.items()}
@@ -1187,6 +1249,7 @@ def run_development_suite(
             case_artifacts=artifacts,
             artifact_bucket=storage.bucket,
             model_evidence=_model_evidence(route, hook),
+            case_terminations=_case_terminations(case_set, limited),
         )
     except (ResultReaderError, BridgeError, EvaluationRunError) as exc:
         return JobResult(status="blocked", code=exc.code, case_outcomes=outcomes)

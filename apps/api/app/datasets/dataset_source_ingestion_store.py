@@ -60,6 +60,7 @@ __all__ = [
     "INGESTION_TTL",
     "LEASE_TTL",
     "DatasetSourceIngestion",
+    "IngestionCancelled",
     "IngestionKeyConflict",
     "IngestionStoreError",
     "claim_step",
@@ -68,10 +69,12 @@ __all__ = [
     "create_ingestion",
     "extract_object_key",
     "find_ingestion_by_key",
+    "finish_cancelled",
     "get_ingestion",
     "list_ingestions",
     "record_outcome",
     "release",
+    "request_cancel",
 ]
 
 INGESTION_TTL = timedelta(hours=24)  # Section 67.5: an unfinished upload expires after 24 h.
@@ -79,7 +82,7 @@ LEASE_TTL = timedelta(minutes=5)
 MAX_PAGE_SIZE = 200
 _KEY = re.compile(r"[A-Za-z0-9._:\-]{1,128}")
 _RESOURCE = "dataset_source_ingestion"
-_FINAL = frozenset({"completed", "failed"})
+_FINAL = frozenset({"completed", "failed", "cancelled"})
 _HELD_OUT = frozenset({HELD_OUT_PURPOSE})
 _JSON = JSON().with_variant(JSONB(), "postgresql")
 
@@ -90,6 +93,14 @@ class IngestionStoreError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+class IngestionCancelled(IngestionStoreError):
+    """FTF-H012-P4: a cancel was requested; the step holding the lease must end the ingestion
+    `cancelled` (`finish_cancelled`) instead of storing, releasing or completing it."""
+
+    def __init__(self) -> None:
+        super().__init__("ingestion_cancelled")
 
 
 class IngestionKeyConflict(IngestionStoreError):
@@ -140,6 +151,11 @@ class DatasetSourceIngestion(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # FTF-H012-P4 (0061): when a cancel was asked for; a `cancelled` row always has it, a
+    # `completed` row never does.
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         UniqueConstraint(
@@ -423,6 +439,19 @@ def claim_step(
         return row, None
     if row.lease_expires_at is not None and _aware(row.lease_expires_at) > now:
         raise IngestionStoreError("ingestion_in_progress")
+    if row.cancel_requested_at is not None:
+        # FTF-H012-P4: a cancel whose step died. The claim takes the lease only so the caller
+        # removes the extract and ends the row `cancelled` -- before any expiry or grant verdict.
+        token = uuid.uuid4()
+        row.lease_token = token
+        row.lease_expires_at = now + LEASE_TTL
+        row.updated_at = now
+        session.flush()
+        return row, token
+    not_before = row.watermark_json.get("not_before")
+    if isinstance(not_before, str) and now < datetime.fromisoformat(not_before):
+        # FTF-H012-P4: the source asked to be left alone until then; no step calls it before.
+        return row, None
     verdict = None
     if now >= _aware(row.expires_at):
         verdict = "ingestion_expired"
@@ -451,7 +480,11 @@ def _fenced(
     context: TenantContext,
     row_ids: tuple[uuid.UUID, uuid.UUID, uuid.UUID],
     token: uuid.UUID,
+    *,
+    cancelling: bool = False,
 ) -> DatasetSourceIngestion:
+    """The leased row, locked. A requested cancel refuses every write but the cancel itself
+    (`IngestionCancelled`): under this lock exactly one of completing and cancelling wins."""
     project_id, connection_id, ingestion_id = row_ids
     row = _fetch(
         session,
@@ -464,6 +497,8 @@ def _fenced(
     )
     if row.lease_token != token or row.status in _FINAL:
         raise IngestionStoreError("lease_lost")
+    if row.cancel_requested_at is not None and not cancelling:
+        raise IngestionCancelled()
     return row
 
 
@@ -489,14 +524,29 @@ def commit_progress(
 
 
 _PROGRESS_KEYS = ("position", "skip", "parts", "bytes_written", "done")
+# FTF-H012-P4: the longest a source's back-off may park an ingestion (the connector refuses a
+# longer one before it gets here); kept here too so a stored `not_before` is never further out.
+MAX_NOT_BEFORE = timedelta(minutes=15)
 
 
-def _stalled(current: dict, started: dict) -> dict:
+def _stalled(
+    current: dict, started: dict, now: datetime | None = None, retry_after: float | None = None
+) -> dict:
     same = all(current.get(key) == started.get(key) for key in _PROGRESS_KEYS)
-    count = int(current.get("stalled_steps", 0)) + 1 if same else 0
+    count = int(current.get("stalled_steps", 0))
+    if retry_after is None:
+        count = count + 1 if same else 0
+    elif not same:
+        count = 0
+    # A source's own back-off is not a stalled step: the count neither grows nor resets.
     watermark = {key: current[key] for key in _PROGRESS_KEYS}
+    if "duplicates_total" in current:  # an ended export's count survives a blocked finalize
+        watermark["duplicates_total"] = current["duplicates_total"]
     if count:
         watermark["stalled_steps"] = count
+    if retry_after is not None and now is not None:
+        wait = min(timedelta(seconds=max(0.0, retry_after)), MAX_NOT_BEFORE)
+        watermark["not_before"] = (now + wait).astimezone(UTC).isoformat()
     return watermark
 
 
@@ -511,6 +561,7 @@ def record_outcome(
     now: datetime,
     actor: UploadActor,
     stalled_from: dict | None = None,
+    retry_after: float | None = None,
 ) -> DatasetSourceIngestion:
     """Ends the step: `blocked` with `last_error` (resumable) or `failed` with `failure_code`
     (final), releasing the lease. Fenced by `token`.
@@ -520,7 +571,7 @@ def record_outcome(
     blocks on the same watermark are counted, never shown as progress."""
     row = _fenced(session, context, row_ids, token)
     if transient and stalled_from is not None:
-        row.watermark_json = _stalled(row.watermark_json, stalled_from)
+        row.watermark_json = _stalled(row.watermark_json, stalled_from, now, retry_after)
     _finish(row, now, failed=not transient, code=code)
     _audit(
         session,
@@ -618,5 +669,78 @@ def complete_ingestion(
         content_sha256=sha256,
         size_bytes=size_bytes,
     )
+    session.flush()
+    return row
+
+
+def request_cancel(
+    session: Session,
+    context: TenantContext,
+    *,
+    project_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    ingestion_id: uuid.UUID,
+    include_held_out: bool,
+    now: datetime,
+    actor: UploadActor,
+) -> tuple[DatasetSourceIngestion, bool]:
+    """FTF-H012-P4: asks for a cancel. Returns `(row, ended)`: `ended` when the row is now
+    `cancelled` (no step held it; the caller removes its partial extract), otherwise the step
+    holding the lease ends it at its next page or part boundary. A final row, or a second cancel,
+    is `ingestion_not_cancellable`; a row the caller may not see is `not_found`."""
+    row = _fetch(
+        session,
+        context,
+        project_id,
+        connection_id,
+        ingestion_id,
+        for_update=True,
+        include_held_out=include_held_out,
+    )
+    if row.status in _FINAL or row.cancel_requested_at is not None:
+        raise IngestionStoreError("ingestion_not_cancellable")
+    row.cancel_requested_at = now
+    row.updated_at = now
+    leased = row.lease_expires_at is not None and _aware(row.lease_expires_at) > now
+    if not leased:
+        _cancel(row, now)
+    _audit(
+        session,
+        context,
+        actor,
+        "dataset_source_ingestion.cancel"
+        if not leased
+        else "dataset_source_ingestion.cancel_request",
+        row,
+    )
+    session.flush()
+    return row, not leased
+
+
+def _cancel(row: DatasetSourceIngestion, now: datetime) -> None:
+    row.status = "cancelled"
+    row.last_error = None
+    row.lease_token = None
+    row.lease_expires_at = None
+    row.completed_at = None
+    row.updated_at = now
+
+
+def finish_cancelled(
+    session: Session,
+    context: TenantContext,
+    *,
+    row_ids: tuple[uuid.UUID, uuid.UUID, uuid.UUID],
+    token: uuid.UUID,
+    now: datetime,
+    actor: UploadActor,
+) -> DatasetSourceIngestion:
+    """Ends a leased ingestion whose cancel was requested: `cancelled`, nothing published. The
+    caller has removed its partial extract. Fenced by `token`."""
+    row = _fenced(session, context, row_ids, token, cancelling=True)
+    if row.cancel_requested_at is None:
+        raise IngestionStoreError("lease_lost")
+    _cancel(row, now)
+    _audit(session, context, actor, "dataset_source_ingestion.cancel", row)
     session.flush()
     return row

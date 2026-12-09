@@ -229,6 +229,8 @@ def trace(i: int) -> dict[str, Any]:
             {"role": "assistant", "content": f'جواب {i} — "مقتبس"'},
         ],
         "label": "good" if i % 3 else None,
+        # FTF-H012-P4: a trace carries its time, inside the grant's declared range (not exported).
+        "at": f"2026-11-{1 + i % 28:02d}T12:00:00Z",
         "customer_email": f"CANARY-EMAIL-{i}@example.com",
         "internal_score": i / 7,
     }
@@ -416,6 +418,22 @@ def _run(migration_url: str, app_password: str) -> None:
         def connect(
             config: dict[str, Any], *, source_type: str = "agent_traces", value: str | None = None
         ) -> str:
+            if source_type != "api" and "time_field" not in config:
+                # FTF-H012-P4: a trace grant declares its time scope and a schema of what it exports.
+                exported = config.get("fields") if isinstance(config.get("fields"), list) else []
+                config = {
+                    **config,
+                    "time_field": "at",
+                    "time_range": {"start": "2026-11-01T00:00:00Z", "end": "2026-12-01T00:00:00Z"},
+                    "time_params": {"start": "since", "end": "until"},
+                    "trace_schema": {
+                        **{
+                            f: ["string", "integer", "number", "boolean", "object", "array", "null"]
+                            for f in exported
+                        },
+                        "at": "string",
+                    },
+                }
             body = {
                 "source_type": source_type,
                 "display_name": f"rest-{uuid.uuid4().hex[:8]}",
@@ -570,8 +588,11 @@ def _run(migration_url: str, app_password: str) -> None:
         check(
             f"K3 real 429s past the retries block the step as source_rate_limited after Retry-After ({limited}, {sleeps})",
             (limited.get("status"), limited.get("last_error")) == ("blocked", "source_rate_limited")
-            and sleeps == [1.0, 1.0],
+            and sleeps == [1.0, 1.0]
+            and limited.get("not_before") is not None,
         )
+        # FTF-H012-P4: no step calls the source before the source's own back-off (`not_before`).
+        time.sleep(1.2)
         api.plan = ["500"]
         status, down = run(conn3, created["id"])
         check(

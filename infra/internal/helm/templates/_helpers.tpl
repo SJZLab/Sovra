@@ -14,7 +14,23 @@ app.kubernetes.io/name: {{ .name }}
 {{/* A Factory image built from this repository: repository:tag, the tag is required. */}}
 {{- define "sovra.factoryImage" -}}
 {{- $img := index .Values.images .image -}}
+{{- if $img.digest -}}
+{{- /* FTF-R008-P2c-QW: by digest (the provisioning admission requires it for worker pods). */ -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $img.digest) -}}
+{{- fail (printf "images.%s.digest must be sha256:<64 hex>" .image) -}}
+{{- end -}}
+{{- printf "%s@%s" $img.repository $img.digest -}}
+{{- else -}}
 {{- printf "%s:%s" $img.repository (required (printf "images.%s.tag must name the build" .image) $img.tag) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* FTF-R008-P2c-QW: the PriorityClass of a workload class (serving, control, evaluation, training). */}}
+{{- define "sovra.priorityClass" -}}
+{{- if not (has .class (list "serving" "control" "evaluation" "training")) -}}
+{{- fail (printf "unknown workload class %s" .class) -}}
+{{- end -}}
+{{- printf "%s-%s" .root.Release.Name .class -}}
 {{- end -}}
 
 {{/* The pod security context every workload runs with: non-root, no privilege escalation. */}}

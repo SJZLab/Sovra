@@ -63,6 +63,14 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       is dropped.
   L10 `helm upgrade` with every TLS Secret present keeps every certificate and checksum; with one
       deleted, the whole set is regenerated under a new CA and every TLS pod rolls.
+  L18 (FTF-R008-P2c-QW) in the namespace labelled restricted: a Job from each worker template
+      admitted, a privileged one refused (the server's message shown); past the training class
+      quota a training pod refused while the serving class admits one; an unclassed pod refused;
+      every Factory pod's imageID is the digest the chart was given; the sweeper on the GPU node,
+      Ready, answering host_process_view_unavailable.
+Static R14 (FTF-R008-P2c-QW): the workload classes, their quotas and the two refusing quotas,
+every pod in its class, the worker templates on sovra-worker passing FTF-0805's pod check with
+only their own Secrets, training and the sweeper on the GPU nodes.
 
 Run: python3 tests/integration/test_internal_production.py [--static-only]
 Without helm on PATH the static part cannot run: locally that is reported and the run fails
@@ -117,6 +125,25 @@ CALICO_MANIFEST_URL = (
 )
 # The probe image: the pinned Python base the compact placement already uses.
 PY = "python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72"
+# FTF-R008-P2c-QW: the static render's Factory digest (a fixed value: only its form is judged).
+STATIC_FACTORY_DIGEST = "sha256:" + "5" * 64
+PSA_ENFORCE = "pod-security.kubernetes.io/enforce"
+# The Factory image's digest as the kind nodes hold it (set by build_and_load, read with crictl
+# from every node: one true digest, the one a pod's status reports as its imageID).
+FACTORY_DIGEST = ""
+# Every pod the proof itself starts in the release namespace: restricted, and in the control class
+# (the class quotas refuse an unclassed pod).
+PROBE_POD_SPEC = {
+    "priorityClassName": f"{RELEASE}-control",
+    "automountServiceAccountToken": False,
+    "securityContext": {
+        "runAsNonRoot": True,
+        "runAsUser": 10001,
+        "runAsGroup": 10001,
+        "seccompProfile": {"type": "RuntimeDefault"},
+    },
+}
+PROBE_CONTAINER_SECURITY = {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
 BUILT = {
     "factory": "sovra-internal-factory-api",
     "web": "sovra-internal-factory-web",
@@ -145,6 +172,9 @@ LINKS = {
     ("factory-buckets", "seaweedfs-factory", 8333),
     ("training-worker", "postgres", 5432),
     ("training-worker", "seaweedfs-factory", 8333),
+    ("evaluation-worker", "postgres", 5432),
+    ("evaluation-worker", "seaweedfs-factory", 8333),
+    ("orphan-sweeper", "postgres", 5432),
     ("mlflow", "postgres", 5432),
     ("mlflow", "seaweedfs-mlflow", 8333),
     ("mlflow-bucket", "seaweedfs-mlflow", 8333),
@@ -182,6 +212,8 @@ PROVIDED_LINKS = {
             "factory-api",
             "factory-migrate",
             "training-worker",
+            "evaluation-worker",
+            "orphan-sweeper",
             "mlflow",
             "argilla",
             "argilla-worker",
@@ -202,7 +234,7 @@ PROVIDED_LINKS = {
     ),
     *(
         (src, "cidr:" + _P["network"], PROVIDED_S3_PORT)
-        for src in ("factory-api", "factory-buckets", "training-worker")
+        for src in ("factory-api", "factory-buckets", "training-worker", "evaluation-worker")
     ),
     (
         "factory-api",
@@ -232,7 +264,7 @@ FRONT_DOORS = {"factory-api": 8443, "factory-web": 3443}
 # as the collector observes it (`no_answer`: forwarding closed, the check passes; `answered`: open,
 # the check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
 EVIDENCE_DNS_FORWARDING = "answered"
-BOUNDARY_PROCESSES = {"factory-api", "training-worker"}
+BOUNDARY_PROCESSES = {"factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"}
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")
 
 Docs = list[dict[str, Any]]
@@ -261,6 +293,10 @@ def render_cmd(extra: list[str] | None, tag: str, values: Path) -> list[str]:
         str(values),
         "--set",
         f"images.factory.tag={tag}",
+        # FTF-R008-P2c-QW: the Factory image by digest, as CI installs it (the worker templates are
+        # judged by FTF-0805's pod check, which requires a digest).
+        "--set",
+        f"images.factory.digest={STATIC_FACTORY_DIGEST}",
         "--set",
         f"images.web.tag={tag}",
         "--set",
@@ -291,11 +327,15 @@ def by_kind(docs: Docs, kind: str) -> list[dict[str, Any]]:
 
 
 def workloads(docs: Docs) -> list[tuple[str, dict[str, Any]]]:
-    """(name label, pod spec) for every Deployment, StatefulSet and Job."""
+    """(name label, pod template) for every Deployment, StatefulSet and Job, and every PodTemplate
+    (FTF-R008-P2c-QW: the worker templates are judged by the same pod rules)."""
     found = []
     for d in docs:
         if d.get("kind") in ("Deployment", "StatefulSet", "Job"):
             tmpl = d["spec"]["template"]
+            found.append((tmpl["metadata"]["labels"]["app.kubernetes.io/name"], tmpl))
+        elif d.get("kind") == "PodTemplate":
+            tmpl = d["template"]
             found.append((tmpl["metadata"]["labels"]["app.kubernetes.io/name"], tmpl))
     return found
 
@@ -321,7 +361,8 @@ def check_rendered(docs: Docs) -> list[str]:
     for name, tmpl in pods:
         for c in tmpl["spec"]["containers"] + tmpl["spec"].get("initContainers", []):
             image = c["image"]
-            built = any(image.startswith(repo + ":") for repo in BUILT.values())
+            # The Factory's own images, by tag or (FTF-R008-P2c-QW) by the digest they were built as.
+            built = any(image.startswith((repo + ":", repo + "@")) for repo in BUILT.values())
             check(
                 "R01",
                 built or DIGEST.match(image),
@@ -407,7 +448,17 @@ def check_rendered(docs: Docs) -> list[str]:
                 f"{name}/{c['name']}: does not drop every capability",
             )
             resources = json.dumps(c.get("resources") or {})
-            check("R03", "nvidia.com/gpu" not in resources, f"{name}: a GPU outside P2c")
+            # FTF-R008-P2c-QW: only a training-class `training-worker` pod may hold a GPU, exactly
+            # one, its request equal to its limit (R14 requires it on the training template).
+            gpu = c.get("resources") or {}
+            gpu_ok = "nvidia.com/gpu" not in resources or (
+                name == "training-worker"
+                and tmpl["spec"].get("priorityClassName") == f"{RELEASE}-training"
+                and (gpu.get("requests") or {}).get("nvidia.com/gpu")
+                == (gpu.get("limits") or {}).get("nvidia.com/gpu")
+                == "1"
+            )
+            check("R03", gpu_ok, f"{name}: a GPU outside the training worker's one")
             text = json.dumps(c)
             check("R03", "docker.sock" not in text, f"{name}: names the Docker socket")
 
@@ -752,7 +803,13 @@ def check_rendered(docs: Docs) -> list[str]:
     # Control-plane condition (2026-12-03): every PostgreSQL client is verify-full with a root
     # certificate, wherever an sslmode could be set (PGSSLMODE, or a URL / argument naming one),
     # and every S3 client uses HTTPS with a CA bundle. Anything weaker is RED.
-    db_clients = {"factory-api", "factory-migrate", "training-worker"}
+    db_clients = {
+        "factory-api",
+        "factory-migrate",
+        "training-worker",
+        "evaluation-worker",
+        "orphan-sweeper",
+    }
     for name, c in containers.items():
         e = env_of(c)
         if name in db_clients or "PGSSLMODE" in e or "SOVRA_DATABASE_URL" in e:
@@ -858,6 +915,9 @@ def check_rendered(docs: Docs) -> list[str]:
                 ),
                 f"{name}: no TLS checksum annotation (it would not roll on rotation)",
             )
+
+    # R14 workload classes and the worker templates (FTF-R008-P2c-QW)
+    errors.extend(check_classes(docs))
 
     # R08 NetworkPolicy
     errors.extend(check_network_policies(docs))
@@ -1266,6 +1326,159 @@ def check_boundary(docs: Docs) -> list[str]:
         if name in BOUNDARY_PROCESSES:
             if e.get("SOVRA_PRIVATE_BOUNDARY") != "/etc/sovra/boundary/private_data_plane.yaml":
                 errors.append(f"R09: {name} does not run under the private boundary")
+    return errors
+
+
+CLASSES = ("serving", "control", "evaluation", "training")
+# The class each workload of the chart must run in; every other pod of the release is control.
+WORKLOAD_CLASS = {"training-worker": "training", "evaluation-worker": "evaluation"}
+# Each worker template's Secret files: its compact-placement service's own (FTF-R008-P2c-QW (4)).
+WORKER_SECRETS = {
+    "training-worker": {
+        ("database", "sovra_app"),
+        ("objectStoreFactory", "access_key"),
+        ("objectStoreFactory", "secret_key"),
+    },
+    "evaluation-worker": {
+        ("database", "sovra_app"),
+        ("objectStoreFactory", "access_key"),
+        ("objectStoreFactory", "secret_key"),
+        ("evaluation", "sse_c_key"),
+    },
+    "orphan-sweeper": {("database", "sovra_app")},
+}
+
+
+def secret_refs(spec: dict[str, Any]) -> set[tuple[str, str]]:
+    """Every (Secret, key) a pod spec can read: secret volumes and projected secret sources (their
+    items, or "*" for the whole Secret when they list none), env secretKeyRef and envFrom secretRef
+    ("*") of every container and init container."""
+    refs: set[tuple[str, str]] = set()
+
+    def add(name: object, items: object) -> None:
+        keys = [
+            i.get("key") for i in (items if isinstance(items, list) else []) if isinstance(i, dict)
+        ]
+        for key in keys or ["*"]:
+            refs.add((str(name), str(key)))
+
+    for v in spec.get("volumes") or []:
+        if "secret" in v:
+            add((v["secret"] or {}).get("secretName"), (v["secret"] or {}).get("items"))
+        for src in (v.get("projected") or {}).get("sources") or []:
+            if "secret" in src:
+                add((src["secret"] or {}).get("name"), (src["secret"] or {}).get("items"))
+    for c in [*(spec.get("containers") or []), *(spec.get("initContainers") or [])]:
+        for e in c.get("env") or []:
+            ref = (e.get("valueFrom") or {}).get("secretKeyRef")
+            if ref:
+                refs.add((str(ref.get("name")), str(ref.get("key"))))
+        for e in c.get("envFrom") or []:
+            if "secretRef" in e:
+                refs.add((str((e["secretRef"] or {}).get("name")), "*"))
+    return refs
+
+
+def ftf0805_pod_findings(tmpl: dict[str, Any], gpu: int) -> list[str]:
+    """FTF-0805's own pod-security check (`_check_pod_spec`, imported unchanged) on a worker
+    template's pod. Its storage-shape part (`_check_storage_pod`, the BYOC job's I/O) is not
+    applied: a Factory worker holds a database role, a BYOC job never does (Control-plane ruling,
+    2026-12-08 19:33Z); those findings (control `object_storage`) are dropped, nothing else."""
+    from datetime import UTC, datetime
+
+    from workers.training import provisioning_security_policies as psp
+
+    image = tmpl["spec"]["containers"][0]["image"]
+    try:
+        target = psp.ProvisioningTarget(
+            namespace=NAMESPACE,
+            service_account="sovra-worker",
+            job_labels=dict(tmpl["metadata"]["labels"]),
+            job_image=image,
+            probe_image=image,
+            allowed_egress=psp.Endpoint("postgres", 5432),
+            denied_egress=psp.Endpoint("192.0.2.1", 443),
+            gpu_count=gpu,
+        )
+    except ValueError as exc:
+        return [f"target: {exc}"]
+    run = psp._Run(lambda *a, **k: None, target, lambda: datetime.now(UTC))  # type: ignore[arg-type]
+    psp._check_pod_spec(run, {"spec": tmpl["spec"]}, {"automountServiceAccountToken": False})
+    return [f"{f.code}:{f.detail}" for f in run.findings if f.control != "object_storage"]
+
+
+def check_classes(docs: Docs) -> list[str]:
+    """R14 (FTF-R008-P2c-QW): one PriorityClass per workload class, ordered serving > control >
+    evaluation > training, training never preempting; a ResourceQuota per class scoped by it, and
+    two that admit nothing (no class, any other class); every pod of the chart in its class; the
+    worker templates on the sovra-worker ServiceAccount (no token, no RBAC), passing FTF-0805's pod
+    check, mounting only their own Secrets; training and the sweeper on the GPU nodes."""
+    errors = []
+    name = {c: f"{RELEASE}-{c}" for c in CLASSES}
+    pcs = {d["metadata"]["name"]: d for d in by_kind(docs, "PriorityClass")}
+    if set(pcs) != set(name.values()):
+        return [f"R14: PriorityClasses {sorted(pcs)}, not {sorted(name.values())}"]
+    value = {c: pcs[name[c]].get("value", 0) for c in CLASSES}
+    if not value["serving"] > value["control"] > value["evaluation"] > value["training"]:
+        errors.append(f"R14: class priorities out of order {value}")
+    if pcs[name["training"]].get("preemptionPolicy") != "Never":
+        errors.append("R14: training may preempt another pod")
+    if any(d.get("globalDefault") for d in pcs.values()):
+        errors.append("R14: a class is the cluster's global default")
+    quotas = {}
+    for q in by_kind(docs, "ResourceQuota"):
+        exprs = ((q["spec"].get("scopeSelector") or {}).get("matchExpressions")) or []
+        key = tuple((e["scopeName"], e["operator"], tuple(e.get("values") or ())) for e in exprs)
+        quotas[key] = q["spec"].get("hard") or {}
+    for c in CLASSES:
+        hard = quotas.get((("PriorityClass", "In", (name[c],)),))
+        if not hard or "pods" not in hard:
+            errors.append(f"R14: no pod quota for class {c}")
+    if quotas.get((("PriorityClass", "DoesNotExist", ()),)) != {"pods": "0"}:
+        errors.append("R14: a pod with no PriorityClass is not refused (no pods: 0 quota)")
+    other = (("PriorityClass", "NotIn", tuple(name[c] for c in CLASSES)),)
+    if quotas.get(other) != {"pods": "0"}:
+        errors.append("R14: a pod of another PriorityClass is not refused (no pods: 0 quota)")
+    if len(quotas) != len(CLASSES) + 2:
+        errors.append(f"R14: {len(quotas)} quotas, not one per class plus the two refusals")
+    for wl, tmpl in workloads(docs):
+        want = name[WORKLOAD_CLASS.get(wl, "control")]
+        if tmpl["spec"].get("priorityClassName") != want:
+            errors.append(
+                f"R14: {wl} is not in its class ({tmpl['spec'].get('priorityClassName')})"
+            )
+    templates = {d["metadata"]["name"]: d["template"] for d in by_kind(docs, "PodTemplate")}
+    if set(templates) != {"training-worker", "evaluation-worker"}:
+        return errors + [f"R14: worker templates {sorted(templates)}"]
+    accounts = {d["metadata"]["name"]: d for d in by_kind(docs, "ServiceAccount")}
+    if (accounts.get("sovra-worker") or {}).get("automountServiceAccountToken") is not False:
+        errors.append("R14: the sovra-worker ServiceAccount mounts a token")
+    for d in docs:
+        if d.get("kind") in ("Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"):
+            errors.append(f"R14: the chart grants RBAC ({d['kind']} {d['metadata']['name']})")
+    sweeper = dict(workloads(docs)).get("orphan-sweeper")
+    gpu_nodes = {"sovra.dev/gpu-node": "true"}
+    for wl, tmpl in [*templates.items(), ("orphan-sweeper", sweeper or {"spec": {}})]:
+        spec = tmpl["spec"]
+        if spec.get("serviceAccountName") != "sovra-worker":
+            errors.append(f"R14: {wl} does not run as sovra-worker")
+        # Every Secret the pod can read, in any form; a CA certificate (ca.crt) is not a credential.
+        mounted = {ref for ref in secret_refs(spec) if ref[1] != "ca.crt"}
+        values = {
+            **yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))["secrets"],
+            **(yaml.safe_load(VALUES.read_text(encoding="utf-8")).get("secrets") or {}),
+        }
+        want_mounts = {(values[s], k) for s, k in WORKER_SECRETS[wl]}
+        if mounted != want_mounts:
+            errors.append(f"R14: {wl} mounts Secrets {sorted(mounted)}, not {sorted(want_mounts)}")
+        if wl in ("training-worker", "orphan-sweeper") and spec.get("nodeSelector") != gpu_nodes:
+            errors.append(f"R14: {wl} is not on the GPU nodes ({spec.get('nodeSelector')})")
+    for wl, tmpl in templates.items():
+        found = ftf0805_pod_findings(tmpl, 1 if wl == "training-worker" else 0)
+        if found:
+            errors.append(f"R14: FTF-0805's pod check refuses {wl}: {found}")
+        if tmpl["spec"].get("restartPolicy") != "Never":
+            errors.append(f"R14: {wl} restarts its pod (a job runs once)")
     return errors
 
 
@@ -1697,6 +1910,16 @@ def _temporal_client_ca_is_server_ca(docs: Docs) -> None:
         if d["metadata"].get("labels", {}).get("sovra.dev/temporal-tls") == "server"
     )
     server["data"]["client-ca.crt"] = server["data"]["ca.crt"]
+
+
+def _template(docs: Docs, name: str) -> dict[str, Any]:
+    return next(
+        d["template"]["spec"] for d in by_kind(docs, "PodTemplate") if d["metadata"]["name"] == name
+    )
+
+
+def _quota(docs: Docs, suffix: str) -> dict[str, Any]:
+    return next(d for d in by_kind(docs, "ResourceQuota") if d["metadata"]["name"].endswith(suffix))
 
 
 def _os_secret(docs: Docs, part: str) -> dict[str, Any]:
@@ -2211,6 +2434,141 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
             "-opensearch-start",
             'argilla_hash=$(hash "$argilla_pw")',
             'argilla_hash=$(hash "$(cat "/run/secrets/sovra_opensearch_argilla")")',
+        ),
+    ),
+    (
+        "R04",
+        "OpenSearch's security admin without its key-removing trap (F1f)",
+        lambda d: _script(d, "-opensearch-start", """\ttrap 'rm -rf "$S"' EXIT\n""", ""),
+    ),
+    (
+        "R14",
+        "a workload with no PriorityClass",
+        lambda d: _first(d, "Deployment", "mlflow")["spec"]["template"]["spec"].pop(
+            "priorityClassName"
+        ),
+    ),
+    (
+        "R14",
+        "the training template in the control class",
+        lambda d: _template(d, "training-worker").update(priorityClassName=f"{RELEASE}-control"),
+    ),
+    (
+        "R14",
+        "unclassed pods admitted (no pods: 0 quota)",
+        lambda d: d.remove(_quota(d, "-class-none")),
+    ),
+    (
+        "R14",
+        "pods of another class admitted",
+        lambda d: _quota(d, "-class-other")["spec"].update(hard={"pods": "5"}),
+    ),
+    (
+        "R14",
+        "training allowed to preempt",
+        lambda d: next(
+            x for x in by_kind(d, "PriorityClass") if x["metadata"]["name"].endswith("-training")
+        ).update(preemptionPolicy="PreemptLowerPriority"),
+    ),
+    (
+        "R14",
+        "training above serving",
+        lambda d: next(
+            x for x in by_kind(d, "PriorityClass") if x["metadata"]["name"].endswith("-training")
+        ).update(value=2000000),
+    ),
+    (
+        "R14",
+        "no quota for the training class",
+        lambda d: d.remove(_quota(d, "-class-training")),
+    ),
+    (
+        "R14",
+        "a worker template on the default ServiceAccount",
+        lambda d: _template(d, "evaluation-worker").pop("serviceAccountName"),
+    ),
+    (
+        "R14",
+        "a worker template mounting the API's Secret",
+        lambda d: _template(d, "training-worker")["volumes"][-1]["projected"]["sources"].append(
+            {"secret": {"name": "sovra-api", "items": [{"key": "oidc_client_secret", "path": "x"}]}}
+        ),
+    ),
+    (
+        "R14",
+        "a worker template with a plain secret volume of the API's Secret",
+        lambda d: _template(d, "training-worker")["volumes"].append(
+            {"name": "api", "secret": {"secretName": "sovra-api"}}
+        ),
+    ),
+    (
+        "R14",
+        "a worker template reading the API's Secret through secretKeyRef",
+        lambda d: _template(d, "evaluation-worker")["containers"][0]["env"].append(
+            {
+                "name": "X",
+                "valueFrom": {"secretKeyRef": {"name": "sovra-api", "key": "oidc_client_secret"}},
+            }
+        ),
+    ),
+    (
+        "R14",
+        "the sweeper with every database role through envFrom",
+        lambda d: _first(d, "Deployment", "orphan-sweeper")["spec"]["template"]["spec"][
+            "containers"
+        ][0].update(envFrom=[{"secretRef": {"name": "sovra-database"}}]),
+    ),
+    (
+        "R14",
+        "a worker template projecting a whole Secret (no items)",
+        lambda d: _template(d, "training-worker")["volumes"][-1]["projected"]["sources"].append(
+            {"secret": {"name": "sovra-database"}}
+        ),
+    ),
+    (
+        "R14",
+        "the sweeper with another component's database role",
+        lambda d: _first(d, "Deployment", "orphan-sweeper")["spec"]["template"]["spec"]["volumes"][
+            -1
+        ]["projected"]["sources"][0]["secret"]["items"][0].update(key="temporal"),
+    ),
+    (
+        "R14",
+        "a privileged worker template (FTF-0805's pod check)",
+        lambda d: _template(d, "training-worker")["containers"][0]["securityContext"].update(
+            privileged=True
+        ),
+    ),
+    (
+        "R14",
+        "a worker template image by tag (FTF-0805's pod check)",
+        lambda d: _template(d, "evaluation-worker")["containers"][0].update(
+            image=f"{BUILT['factory']}:render-check"
+        ),
+    ),
+    (
+        "R14",
+        "the training template without its GPU limit (FTF-0805's pod check)",
+        lambda d: _template(d, "training-worker")["containers"][0]["resources"]["limits"].pop(
+            "nvidia.com/gpu"
+        ),
+    ),
+    (
+        "R14",
+        "the sweeper off the GPU nodes",
+        lambda d: _first(d, "Deployment", "orphan-sweeper")["spec"]["template"]["spec"].pop(
+            "nodeSelector"
+        ),
+    ),
+    (
+        "R14",
+        "the chart granting the worker account RBAC",
+        lambda d: d.append(
+            {
+                "kind": "RoleBinding",
+                "metadata": {"name": "sovra-worker-edit"},
+                "subjects": [{"kind": "ServiceAccount", "name": "sovra-worker"}],
+            }
         ),
     ),
     (
@@ -2803,12 +3161,42 @@ def exec_py(target: str, code: str, timeout: float = 120) -> str:
     return (out.stdout + out.stderr).strip()
 
 
+def probe_overrides(name: str, run_args: list[str]) -> list[str]:
+    """`run_args` with one strategic --overrides that adds PROBE_POD_SPEC and the restricted
+    container settings to whatever override the caller gave (FTF-R008-P2c-QW)."""
+    given: dict[str, Any] = {}
+    rest = []
+    for a in run_args:
+        if a.startswith("--overrides="):
+            given = json.loads(a.split("=", 1)[1])
+        else:
+            rest.append(a)
+    spec = given.setdefault("spec", {})
+    for key, value in PROBE_POD_SPEC.items():
+        if isinstance(value, dict):
+            spec[key] = {**value, **(spec.get(key) or {})}
+        else:
+            spec.setdefault(key, value)
+    containers = spec.get("containers") or [{"name": name}]
+    for c in containers:
+        c["securityContext"] = {**PROBE_CONTAINER_SECURITY, **(c.get("securityContext") or {})}
+    spec["containers"] = containers
+    # The flags go before `--`: what follows it is the container's command.
+    cut = rest.index("--") if "--" in rest else len(rest)
+    return [
+        *rest[:cut],
+        f"--overrides={json.dumps(given)}",
+        "--override-type=strategic",
+        *rest[cut:],
+    ]
+
+
 def run_to_end(name: str, run_args: list[str]) -> tuple[str, str]:
     """`kubectl run <name> <run_args>` (no attach), wait until the pod has finished, and return
     (its phase, its logs). An attached `run -i` loses the output of a pod that exits before the
     attach (a fast refusal), so the logs are read once it has ended."""
     kube("delete", "pod", name, "--ignore-not-found", "--wait=true", timeout=120)
-    kube("run", name, "--restart=Never", *run_args, timeout=120)
+    kube("run", name, "--restart=Never", *probe_overrides(name, run_args), timeout=120)
     phase = ""
     deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
@@ -2835,7 +3223,8 @@ def create_cluster() -> None:
         "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n"
         "networking:\n  disableDefaultCNI: true\nnodes:\n"
         f"  - role: control-plane\n    image: {NODE_IMAGE}\n"
-        f"  - role: worker\n    image: {NODE_IMAGE}\n"
+        # FTF-R008-P2c-QW: one worker carries the GPU nodes' label (gpuNode.nodeSelector).
+        f'  - role: worker\n    image: {NODE_IMAGE}\n    labels:\n      sovra.dev/gpu-node: "true"\n'
         f"  - role: worker\n    image: {NODE_IMAGE}\n"
     )
     path = Path(tempfile.gettempdir()) / f"kind-{CLUSTER}.yaml"
@@ -2899,6 +3288,53 @@ def build_and_load(tag: str) -> None:
         if out.returncode != 0:
             raise SystemExit(out.stderr[-3000:])
         run(["kind", "load", "docker-image", image, "--name", CLUSTER], timeout=900, check=True)
+        if key == "factory":
+            global FACTORY_DIGEST
+            FACTORY_DIGEST = node_digest(image)
+
+
+def node_digest(image: str) -> str:
+    """The digest every kind node holds `image` under (crictl's repoDigests): one value on all
+    nodes, or the run stops (never a string that only matches the pattern)."""
+    nodes = run(["kind", "get", "nodes", "--name", CLUSTER], timeout=60).stdout.split()
+    found = set()
+    for node in nodes:
+        out = run(["docker", "exec", node, "crictl", "inspecti", "-o", "json", image], timeout=60)
+        try:
+            digests = json.loads(out.stdout)["status"]["repoDigests"]
+        except (ValueError, KeyError, TypeError):
+            digests = []
+        found |= {d.split("@", 1)[1] for d in digests if "@sha256:" in d}
+    if len(found) != 1 or not nodes:
+        raise SystemExit(f"no single node digest for {image}: {sorted(found)} on {nodes}")
+    digest = found.pop()
+    # A loaded image is named by its tag only: give it its digest reference too (the same content,
+    # the manifest the node runs), so a pod naming repo@digest finds it, and check each node does.
+    repo = image.rsplit(":", 1)[0]
+    for node in nodes:
+        run(
+            [
+                "docker",
+                "exec",
+                node,
+                "ctr",
+                "-n",
+                "k8s.io",
+                "images",
+                "tag",
+                "--force",
+                f"docker.io/library/{image}",
+                f"docker.io/library/{repo}@{digest}",
+            ],
+            timeout=60,
+        )
+        seen = run(
+            ["docker", "exec", node, "crictl", "inspecti", "-o", "json", f"{repo}@{digest}"],
+            timeout=60,
+        )
+        if seen.returncode != 0:
+            raise SystemExit(f"{node} does not resolve {repo}@{digest}: {seen.stderr[-300:]}")
+    return digest
 
 
 def create_secrets() -> dict[str, dict[str, str]]:
@@ -2933,6 +3369,21 @@ def create_secrets() -> dict[str, dict[str, str]]:
         "sovra-evaluation": {"sse_c_key": base64.b64encode(secrets.token_bytes(32)).decode()},
     }
     run(["kubectl", "--context", f"kind-{CLUSTER}", "create", "namespace", NAMESPACE], check=True)
+    # FTF-R008-P2c-QW: the release namespace enforces the restricted Pod Security Standard before
+    # anything is installed: every pod of the chart (third-party ones included) must meet it.
+    run(
+        [
+            "kubectl",
+            "--context",
+            f"kind-{CLUSTER}",
+            "label",
+            "namespace",
+            NAMESPACE,
+            f"{PSA_ENFORCE}=restricted",
+            f"{PSA_ENFORCE}-version=latest",
+        ],
+        check=True,
+    )
     for name, data in values.items():
         manifest = {
             "apiVersion": "v1",
@@ -2958,9 +3409,17 @@ metadata:
   name: {STUB}
   labels: {{app: {STUB}}}
 spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile: {{type: RuntimeDefault}}
   containers:
     - name: listen
       image: {PY}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {{drop: [ALL]}}
       command:
         - python3
         - -c
@@ -3020,6 +3479,7 @@ def helm(action: str, tag: str, extra: list[str]) -> None:
             str(VALUES),
             "--set",
             f"images.factory.tag={tag}",
+            *(["--set", f"images.factory.digest={FACTORY_DIGEST}"] if FACTORY_DIGEST else []),
             "--set",
             f"images.web.tag={tag}",
             "--set",
@@ -3930,6 +4390,33 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             inp='path "identity/oidc/token/temporal-*" { capabilities = ["read"] }',
         ),
     ]
+    # F1g: the `temporal` key is dedicated to Temporal's roles: its allowed client IDs are exactly
+    # theirs (README step 2), so a role on that key that is not one of them mints nothing.
+    client_ids = []
+    for name, _, _ in TEMPORAL_ROLES:
+        cid = bao("read", "-field=client_id", f"identity/oidc/role/temporal-{name}", token=root)
+        steps.append(cid)
+        client_ids.append(cid.stdout.strip())
+    steps.append(
+        bao(
+            "write",
+            "identity/oidc/key/temporal",
+            "allowed_client_ids=" + ",".join(client_ids),
+            "rotation_period=24h",
+            "verification_ttl=24h",
+            token=root,
+        )
+    )
+    steps.append(
+        bao(
+            "write",
+            "identity/oidc/role/temporal-intruder",
+            "key=temporal",
+            "ttl=10m",
+            "template=" + json.dumps({"permissions": ["sovra:admin"]}),
+            token=root,
+        )
+    )
     minter_pw = "Aa1-" + secrets.token_hex(12)
     steps.append(
         # Every password reaches bao on stdin (`password=-`), never on its command line.
@@ -3952,7 +4439,19 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             token=login.stdout.strip(),
         )
         tokens[name] = minted.stdout.strip()
+    intruder = bao(
+        "read", "-field=token", "identity/oidc/token/temporal-intruder", token=login.stdout.strip()
+    )
     failed = [x.stderr[-300:] for x in [*steps, login] if x.returncode != 0]
+    print(
+        f"info L15 OpenBao on a role outside the key's client IDs: {intruder.stderr.strip()[-300:]}"
+    )
+    live_check(
+        "L15",
+        "the `temporal` key is dedicated: a role on it outside its allowed client IDs mints no token",
+        intruder.returncode != 0 and intruder.stdout.count(".") != 2 and all(c for c in client_ids),
+        {"intruder": (intruder.stdout + intruder.stderr)[-300:], "client_ids": len(client_ids)},
+    )
     live_check(
         "L15",
         "the operator's steps in OpenBao: an OIDC key, a role per caller and role, an entity that reads Temporal tokens",
@@ -4859,6 +5358,250 @@ def tls_upgrade(tag: str, extra: list[str], creds: dict[str, dict[str, str]]) ->
     )
 
 
+def job_from_template(template: str, job: str, args: list[str], mutate: Any = None) -> None:
+    """A Job whose pod is the chart's PodTemplate `template` as it is in the cluster (FTF-0801's
+    supervisor will do the same), with the worker command as its args."""
+    obj = json.loads(kube("get", "podtemplate", template, "-o", "json").stdout or "{}")
+    pod = obj["template"]
+    pod["spec"]["containers"][0]["args"] = args
+    if mutate:
+        mutate(pod["spec"])
+    manifest = {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {"name": job, "labels": {"sovra.dev/probe": "classes"}},
+        "spec": {"backoffLimit": 0, "template": pod},
+    }
+    kube("delete", "job", job, "--ignore-not-found", "--wait=true", timeout=120)
+    kube("apply", "-f", "-", inp=json.dumps(manifest))
+
+
+def job_outcome(job: str, seconds: int = 120) -> tuple[str, str]:
+    """('created', pod name) once the Job's pod exists, or ('refused', the API server's message
+    from the Job's FailedCreate event); ('none', '') if neither happened in time."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        pods = kube(
+            "get", "pods", "-l", f"job-name={job}", "-o", "jsonpath={.items[*].metadata.name}"
+        )
+        if pods.stdout.strip():
+            return "created", pods.stdout.split()[0]
+        ev = kube(
+            "get",
+            "events",
+            "--field-selector",
+            f"involvedObject.name={job},reason=FailedCreate",
+            "-o",
+            'jsonpath={range .items[*]}{.message}{"\\n"}{end}',
+        )
+        if ev.stdout.strip():
+            return "refused", ev.stdout.strip().splitlines()[-1]
+        time.sleep(3)
+    return "none", ""
+
+
+def classes_live() -> None:
+    """L18 (FTF-R008-P2c-QW): in the namespace labelled restricted, the API server admits a Job
+    from each worker template and refuses one with a restricted rule broken (its message shown);
+    a second training Job past the training class quota is refused while the serving class still
+    admits a pod, and an unclassed pod is refused; the Factory image is the digest the chart was
+    given (each pod's imageID); the sweeper runs on the GPU node and says why its GPU-process
+    check cannot run (no host process view)."""
+    ns = json.loads(
+        run(
+            ["kubectl", "--context", f"kind-{CLUSTER}", "get", "namespace", NAMESPACE, "-o", "json"]
+        ).stdout
+        or "{}"
+    )
+    live_check(
+        "L18",
+        "the release namespace enforces the restricted Pod Security Standard",
+        (ns.get("metadata", {}).get("labels") or {}).get(PSA_ENFORCE) == "restricted",
+        ns.get("metadata", {}).get("labels"),
+    )
+    job_from_template("evaluation-worker", "classes-evaluation", ["--help"])
+    job_from_template("training-worker", "classes-training-1", ["--help"])
+    ev_state, ev_pod = job_outcome("classes-evaluation")
+    tr_state, tr_pod = job_outcome("classes-training-1")
+    live_check(
+        "L18",
+        "the API server admits a Job from each worker template (restricted namespace, its class)",
+        ev_state == "created" and tr_state == "created",
+        {"evaluation": [ev_state, ev_pod], "training": [tr_state, tr_pod]},
+    )
+
+    def privileged(spec: dict[str, Any]) -> None:
+        spec["containers"][0]["securityContext"]["privileged"] = True
+        spec["containers"][0]["securityContext"].pop("allowPrivilegeEscalation", None)
+
+    job_from_template("evaluation-worker", "classes-privileged", ["--help"], privileged)
+    state, message = job_outcome("classes-privileged")
+    print(f"info L18 the API server on a privileged worker pod: {message}")
+    live_check(
+        "L18",
+        "a worker Job with a restricted rule broken (privileged) is refused by the API server",
+        state == "refused" and "violates PodSecurity" in message and "privileged" in message,
+        [state, message],
+    )
+    # The training class holds one pod in CI (classes.quotas.training.pods: 1); the first training
+    # Job's pod waits for a GPU and keeps its place.
+    job_from_template("training-worker", "classes-training-2", ["--help"])
+    state, message = job_outcome("classes-training-2")
+    print(f"info L18 the API server on a training pod past its class quota: {message}")
+    serving = kube(
+        "run",
+        "classes-serving",
+        f"--image={PY}",
+        "--restart=Never",
+        *probe_overrides(
+            "classes-serving",
+            [
+                "--overrides=" + json.dumps({"spec": {"priorityClassName": f"{RELEASE}-serving"}}),
+                "--command",
+                "--",
+                "sleep",
+                "30",
+            ],
+        ),
+    )
+    unclassed_spec = {k: v for k, v in PROBE_POD_SPEC.items() if k != "priorityClassName"}
+    unclassed = kube(
+        "apply",
+        "-f",
+        "-",
+        inp=json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "classes-unclassed"},
+                "spec": {
+                    **unclassed_spec,
+                    "containers": [
+                        {
+                            "name": "c",
+                            "image": PY,
+                            "command": ["sleep", "30"],
+                            "securityContext": PROBE_CONTAINER_SECURITY,
+                        }
+                    ],
+                },
+            }
+        ),
+    )
+    live_check(
+        "L18",
+        "past the training class quota a training pod is refused, while the serving class still admits one",
+        state == "refused"
+        and "exceeded quota" in message
+        and f"{RELEASE}-class-training" in message
+        and serving.returncode == 0,
+        {"training": [state, message], "serving": serving.stdout + serving.stderr},
+    )
+    print(f"info L18 the API server on a pod with no class: {unclassed.stderr.strip()}")
+    live_check(
+        "L18",
+        "a pod with no PriorityClass is refused (default deny)",
+        unclassed.returncode != 0
+        and "exceeded quota" in unclassed.stderr
+        # Both refusing quotas (no class: DoesNotExist; NotIn the four classes, which also matches
+        # a pod with no class) admit nothing; the server names whichever it checked first.
+        and any(f"{RELEASE}-class-{q}" in unclassed.stderr for q in ("none", "other")),
+        unclassed.stdout + unclassed.stderr,
+    )
+    # The digest the chart was given is the image the pods run.
+    ids = {}
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        for label, sel in (
+            (
+                "factory-api",
+                f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=factory-api",
+            ),
+            (
+                "orphan-sweeper",
+                f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=orphan-sweeper",
+            ),
+            ("evaluation-job", "job-name=classes-evaluation"),
+        ):
+            out = kube(
+                "get",
+                "pods",
+                "-l",
+                sel,
+                "-o",
+                "jsonpath={.items[0].status.containerStatuses[0].imageID}",
+            )
+            ids[label] = out.stdout.strip()
+        if all(ids.values()):
+            break
+        time.sleep(5)
+    live_check(
+        "L18",
+        "every Factory pod runs the image by the digest the chart was given (pod status imageID)",
+        bool(FACTORY_DIGEST) and all(i.endswith("@" + FACTORY_DIGEST) for i in ids.values()),
+        {"given": FACTORY_DIGEST, "imageID": ids},
+    )
+    sweeper_pod = json.loads(
+        kube(
+            "get",
+            "pods",
+            "-l",
+            f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=orphan-sweeper",
+            "-o",
+            "json",
+        ).stdout
+        or "{}"
+    ).get("items", [{}])[0]
+    node = (sweeper_pod.get("spec") or {}).get("nodeName", "")
+    node_labels = (
+        json.loads(
+            run(
+                [
+                    "kubectl",
+                    "--context",
+                    f"kind-{CLUSTER}",
+                    "get",
+                    "node",
+                    node or "none",
+                    "-o",
+                    "json",
+                ]
+            ).stdout
+            or "{}"
+        )
+        .get("metadata", {})
+        .get("labels", {})
+    )
+    logs = kube("logs", "deploy/orphan-sweeper", "--tail=40").stdout
+    live_check(
+        "L18",
+        "the sweeper runs on the GPU node, is Ready, and says its GPU-process check has no host process view (not 'no GPU')",
+        node_labels.get("sovra.dev/gpu-node") == "true"
+        and all(
+            c.get("ready")
+            for c in (sweeper_pod.get("status") or {}).get("containerStatuses") or [{}]
+        )
+        and "host_process_view_unavailable" in logs
+        and "BLOCKED_EXTERNAL" not in logs,
+        {"node": node, "labels": node_labels, "logs": logs[-600:]},
+    )
+    for job in (
+        "classes-evaluation",
+        "classes-training-1",
+        "classes-training-2",
+        "classes-privileged",
+    ):
+        kube("delete", "job", job, "--ignore-not-found", "--wait=false")
+    kube(
+        "delete",
+        "pod",
+        "classes-serving",
+        "classes-unclassed",
+        "--ignore-not-found",
+        "--wait=false",
+    )
+
+
 def run_live() -> int:
     tag = os.environ.setdefault(
         "SOVRA_TAG", "proof-" + hashlib.sha256(str(time.time()).encode()).hexdigest()[:12]
@@ -4872,6 +5615,7 @@ def run_live() -> int:
         live(creds)
         provided_links()
         mlflow_live(creds)
+        classes_live()
         argilla_live(creds)
         temporal_live()
         argv_live()

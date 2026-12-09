@@ -690,7 +690,7 @@ def _load_probe(
     if spec is None or not (spec.runnable or spec.collectible):
         return probe_id, {**entry, "status": "unexpected", "reasons": ["not a runnable probe"]}
     # FTF-H027-P3c-2: evidence from another boundary is a failed probe, never a passed one.
-    unbound = _boundary_binding_reasons(body.get("subject")) if probe_id == BOUNDARY_PROBE else []
+    unbound = _boundary_binding_reasons(body.get("subject")) if spec.collectible else []
     if spec.policy_modules and pol != policy_digest(probe_id, root):
         reasons.append("evidence policy digest differs from the current policy modules")
     config = (

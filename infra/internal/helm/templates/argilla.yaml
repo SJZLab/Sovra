@@ -67,6 +67,7 @@ spec:
         sovra.dev/opensearch-users-checksum: {{ include "sovra.secretChecksum" (dict "root" $ "secret" "opensearch") }}
     spec:
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
