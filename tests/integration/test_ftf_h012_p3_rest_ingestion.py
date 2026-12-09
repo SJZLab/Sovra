@@ -427,7 +427,10 @@ def _run(migration_url: str, app_password: str) -> None:
                     "time_range": {"start": "2026-11-01T00:00:00Z", "end": "2026-12-01T00:00:00Z"},
                     "time_params": {"start": "since", "end": "until"},
                     "trace_schema": {
-                        **{f: ["string", "integer", "number", "boolean", "object", "array", "null"] for f in exported},
+                        **{
+                            f: ["string", "integer", "number", "boolean", "object", "array", "null"]
+                            for f in exported
+                        },
                         "at": "string",
                     },
                 }
