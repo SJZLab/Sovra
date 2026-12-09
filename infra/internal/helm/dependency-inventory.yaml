@@ -64,6 +64,16 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (creates the sovra-training and sovra-evaluation buckets and exits)
     license: proprietary
+  - id: upload-bucket
+    kind: one_shot_job
+    owner: factory
+    provision: deployed
+    placement: not_applicable
+    workloads: [upload-bucket]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (writes the upload store's CORS rule, reads it back and exits)
+    license: proprietary
   - id: training-worker
     kind: factory_process
     owner: factory
@@ -146,6 +156,23 @@ entries:
     notes: >-
       The Factory's identity only, S3 over HTTPS. Replication and failover are owed on the
       organisation's infrastructure.
+  - id: object-store-upload
+    kind: object_store
+    owner: factory
+    provision: provided
+    declared_by: [provided.objectStore.upload.host, provided.objectStore.upload.port, provided.objectStore.upload.network, provided.objectStore.upload.caSecret]
+    placement: isolated
+    ha_owner: organisation
+    auth: {method: s3_signature, principals: [upload-api], tls: true}
+    backup: organisation (replicated object store)
+    license: Apache-2.0
+    notes: >-
+      FTF-R008-P2c-U: the dataset upload store browsers PUT presigned parts to, the organisation's
+      own S3 service (never deployed by this chart, never the Factory's store): only the bucket
+      sovra-uploads, the API's identity read, list and write on it only, unsigned requests
+      refused, CORS answered by upload-bucket for settings.publicWebOrigin only. Declared on the
+      boundary's `data` surface; the API's egress to it is an ipBlock of its own network. The kind
+      proof stands it in with a SeaweedFS pod outside the release, labelled provided-stand-in.
   - id: identity-provider
     kind: identity_provider
     owner: platform
