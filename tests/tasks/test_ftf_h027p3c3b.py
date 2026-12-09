@@ -14,6 +14,9 @@ Control-plane ruling (2026-12-09): agreement, never a widening.
   certificate for both names from the proof's own CA; the chart evidence pins neither as
   unreached any more, and nothing but OpenBao at L05.
 - MAP: the data-flow map routes the preview (call site and flow F06) on `source`.
+- COMPACT (ruling, option A): the compact manifest declares nothing on `secrets` (no Factory
+  process calls OpenBao there), the compact evidence pins nothing unreached, and the API does not
+  join the `secrets` network (OpenBao's init stays reachable from OpenBao alone; FTF-0803 D198).
 
 Static plus one in-process call; every fault (FAULTS) is applied to a copy of the text in memory
 and must be reported; nothing on disk is changed.
@@ -24,6 +27,7 @@ Run directly: uv run python3 tests/tasks/test_ftf_h027p3c3b.py
 from __future__ import annotations
 
 import ast
+import json
 import re
 import sys
 from pathlib import Path
@@ -38,6 +42,9 @@ BOUNDARY_TEMPLATE = ROOT / "infra/internal/helm/templates/boundary.yaml"
 PRODUCTION = ROOT / "tests/integration/test_internal_production.py"
 MAP = ROOT / "docs/operations/data_flow_diagrams.md"
 SWEEP = ROOT / "tests/tasks/test_ftf_h027_p4c_b.py"
+COMPACT_MANIFEST = ROOT / "infra/internal/boundary.json"
+PLACEMENT = ROOT / "tests/integration/test_internal_placement.py"
+COMPOSE = ROOT / "infra/internal/compose.yaml"
 
 FAILURES: list[str] = []
 
@@ -52,6 +59,13 @@ def _literal(text: str, name: str) -> Any:
     for node in ast.parse(text).body:
         if isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == name for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+            and node.value is not None
         ):
             return ast.literal_eval(node.value)
     return None
@@ -122,8 +136,32 @@ def sweep_problems(text: str) -> list[str]:
     return [] if text.count(row) == 1 else ["the sweep's S3/MinIO row is not on `source`"]
 
 
+def compact_problems(manifest: str, placement: str, compose: str) -> list[str]:
+    import yaml
+
+    found: list[str] = []
+    try:
+        declared = json.loads(manifest)["surfaces"]["secrets"]
+    except (ValueError, KeyError, TypeError):
+        declared = None
+    if declared != []:
+        found.append(f"the compact manifest declares {declared!r} on `secrets`")
+    if _literal(placement, "EVIDENCE_UNREACHED") != {}:
+        found.append(f"the compact evidence pins {_literal(placement, 'EVIDENCE_UNREACHED')}")
+    services = yaml.safe_load(compose)["services"]
+    on_secrets = sorted(
+        n for n, svc in services.items() if "secrets" in (svc.get("networks") or [])
+    )
+    if on_secrets != ["openbao"]:
+        found.append(f"the `secrets` network holds {on_secrets}")
+    if "SOVRA_OPENBAO_ADDR" in compose:
+        found.append("a compact service is given an OpenBao address")
+    return found
+
+
 def problems(texts: dict[str, str]) -> list[str]:
     return [
+        *compact_problems(texts["manifest"], texts["placement"], texts["compose"]),
         *preview_problems(texts["preview"]),
         *chart_problems(texts["chart"]),
         *standin_problems(texts["production"]),
@@ -133,6 +171,32 @@ def problems(texts: dict[str, str]) -> list[str]:
 
 
 FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "manifest",
+        "OpenBao declared on `secrets` again",
+        r'"secrets": \[\],',
+        '"secrets": [{"name": "openbao", "scheme": "http", "host": "openbao", "port": 8200,'
+        ' "network": "10.231.4.0/24"}],',
+    ),
+    (
+        "placement",
+        "the compact evidence pins OpenBao unreached again",
+        r"EVIDENCE_UNREACHED: dict\[str, dict\[str, str\]\] = \{\}",
+        'EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:name_not_resolved"}}',
+    ),
+    (
+        "compose",
+        "the API joins the `secrets` network",
+        r"networks: \[edge, data, control, upload\]",
+        "networks: [edge, data, control, upload, secrets]",
+    ),
+    (
+        "compose",
+        "the API given an OpenBao address",
+        r"      SOVRA_UPLOAD_CA_FILE: /etc/sovra/upload-ca/ca\.pem\n",
+        "      SOVRA_UPLOAD_CA_FILE: /etc/sovra/upload-ca/ca.pem\n"
+        "      SOVRA_OPENBAO_ADDR: http://openbao:8200\n",
+    ),
     (
         "preview",
         "the preview on `preview` again",
@@ -212,11 +276,11 @@ def called_surface() -> list[str]:
         seen.append(surface)
         return None
 
-    preview.guarded_fetch_in_boundary = recorder  # type: ignore[assignment]
+    preview.guarded_fetch_in_boundary = recorder
     try:
         preview.preview_fetch("https://source.example.internal/bucket", object())  # type: ignore[arg-type]
     finally:
-        preview.guarded_fetch_in_boundary = real  # type: ignore[assignment]
+        preview.guarded_fetch_in_boundary = real
     return seen
 
 
@@ -227,6 +291,9 @@ def main() -> int:
         "production": PRODUCTION.read_text(encoding="utf-8"),
         "map": MAP.read_text(encoding="utf-8"),
         "sweep": SWEEP.read_text(encoding="utf-8"),
+        "manifest": COMPACT_MANIFEST.read_text(encoding="utf-8"),
+        "placement": PLACEMENT.read_text(encoding="utf-8"),
+        "compose": COMPOSE.read_text(encoding="utf-8"),
     }
     seen = called_surface()
     check(
@@ -242,6 +309,10 @@ def main() -> int:
         ("FTF-H027P3C3B-CHART", chart_problems(texts["chart"])),
         ("FTF-H027P3C3B-STANDIN", standin_problems(texts["production"])),
         ("FTF-H027P3C3B-MAP", map_problems(texts["map"])),
+        (
+            "FTF-H027P3C3B-COMPACT",
+            compact_problems(texts["manifest"], texts["placement"], texts["compose"]),
+        ),
     ):
         check(cid, f"as ruled ({found})", not found)
     for which, description, pattern, replacement in FAULTS:

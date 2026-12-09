@@ -212,11 +212,12 @@ BROWSER_REFUSAL_TEXT = "the browser origin is not permitted by the private bound
 # check fails and the zero-egress probe reads failed). Pinned as observed, never softened.
 # Observed in CI on this placement (PR #1345, first run): the embedded resolver forwards the name.
 EVIDENCE_DNS_FORWARDING = "answered"
-# A declared destination no Factory process is wired to reach here (manifest versus wiring): the
-# committed manifest declares OpenBao on the `secrets` network, but only OpenBao itself joins
-# that network and the compose file gives the API no OpenBao address, so the name does not
-# resolve from the API. The collector records the cause class; the check fails and the probe
-# reads failed. Pinned as observed in CI (PR #1345), never softened.
+# FTF-H027-P3c-3b (Control-plane ruling, option A): no destination is pinned unreached here. The
+# committed manifest declared OpenBao on `secrets` while no Factory process was wired to it (the
+# collector recorded `unreachable:name_not_resolved`, PR #1345); the manifest now declares nothing
+# on `secrets`, so the manifest equals the wiring and `secrets_routed` reads none_declared. The API
+# does not join the `secrets` network (OpenBao's init stays reachable from OpenBao alone, FTF-0803
+# D198).
 # The collector runs with the trust the API process runs with. The API's start script
 # (infra/internal/factory/api.sh) adds the upload store's CA to the system bundle and exports it
 # as SSL_CERT_FILE; a one-off container started with another entrypoint skips that script, so the
@@ -226,7 +227,7 @@ EVIDENCE_WITH_API_TRUST = (
     '"$SOVRA_UPLOAD_CA_FILE" > /tmp/sovra-ca-bundle.crt && '
     'SSL_CERT_FILE=/tmp/sovra-ca-bundle.crt exec python -c "$1"'
 )
-EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:name_not_resolved"}}
+EVIDENCE_UNREACHED: dict[str, dict[str, str]] = {}
 UPLOAD_REFUSAL_TEXT = "the upload endpoint is not permitted by the private boundary"
 # FTF-R008-P2c-U: the front doors and each one's publishing network (its only members).
 FRONT_DOORS = ("factory-api", "factory-web", "seaweedfs-upload")

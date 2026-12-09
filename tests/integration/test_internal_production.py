@@ -3946,7 +3946,7 @@ def proof_ca(ca: Path) -> None:
         ],
         check=True,
         timeout=120,
-        cwd=ca,
+        cwd=str(ca),
     )
 
 
@@ -3964,7 +3964,7 @@ def proof_cert(ca: Path, stem: str, cn: str, sans: list[str]) -> None:
         ["x509", "-req", "-in", f"{stem}.csr", "-CA", "ca.pem", "-CAkey", "ca.key"]
         + ["-CAcreateserial", "-days", "2", "-extfile", f"{stem}.ext", "-out", f"{stem}.pem"],
     ):
-        run(["openssl", *args], check=True, timeout=120, cwd=ca)
+        run(["openssl", *args], check=True, timeout=120, cwd=str(ca))
 
 
 def start_upload_store(ca: Path) -> str:
