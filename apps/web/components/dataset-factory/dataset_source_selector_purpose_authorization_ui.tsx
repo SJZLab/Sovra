@@ -88,7 +88,9 @@ import {
   type SettingsState,
 } from "./dataset_source_config";
 import { SOURCE_TYPES } from "./dataset_source_contract.gen";
+import { DatasetSourceIngestionPanel } from "./dataset_source_ingestion_panel_ui";
 import { DatasetSourceSettings, settingId } from "./dataset_source_settings_ui";
+import { t6 } from "./strings_h012_p6";
 import { t5 } from "./strings_h012_p5";
 
 // FTF-H012-P5: the API's own `ALLOWED_SOURCE_TYPES`, generated from
@@ -896,6 +898,20 @@ function DatasetSourceSelectorInner({
             <p role="alert" data-testid="dataset-source-authorization-error">
               {authorizeMessage}
             </p>
+          )}
+          {/* FTF-H012-P6: imports from the selected source (never from a direct upload). */}
+          {connectorOf(selectedConnection.source_type) !== null ? (
+            <DatasetSourceIngestionPanel
+              key={selectedConnection.id}
+              apiBaseUrl={apiBaseUrl}
+              organizationId={organizationId}
+              projectId={projectId}
+              connectionId={selectedConnection.id}
+              allowedPurposes={selectedConnection.allowed_purposes}
+              locale={locale}
+            />
+          ) : (
+            <p data-testid="ingestion-upload-note">{t6("uploadNote", locale)}</p>
           )}
         </section>
       )}
