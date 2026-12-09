@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+# ci-extra: axolotl
+"""FTF-0715-P1 -- the final adapter package: built and validated from a training publication.
+
+Run: `uv run --no-sync python3 tests/tasks/test_ftf_0715_p1.py` (needs the `axolotl` extra: the
+publication is written by the real supervisor on a compiled FTF-R003 fixture job with a stand-in
+trainer; tests/integration/test_ftf_0715_p1_real_run.py packages a real CPU training run).
+
+- A (`checkpoint_manifest.published_artifact`): the artifact's files are read only from a manifest
+  that is present, whole, unedited, the publication's own, free of held-out roles and recording
+  the artifact as adapter-only.
+- P (`final_adapter_packaging.build_adapter_package`, the package): the five actual files, the
+  base references, tokenizer revision, chat template digest, inherited license id, the publication
+  and its checkpoint manifest, `full_resume_eligible: false`, a canonical self-hash, and the
+  FTF-0304 digest that `app.artifacts.local_artifact_resolver` gives a materialised copy.
+- N (refusals, typed): an absent file, an unresolved base revision, a file changed / added after
+  publication, a symbolic link, a checkpoint offered as the artifact, a tampered / absent / partial
+  manifest, a held-out role, another training config's publication, a base or chat template that
+  is not the published / verified one.
+"""
+
+from __future__ import annotations
+
+import copy
+import functools
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location(
+    "ftf_r003_p3_task", ROOT / "tests" / "tasks" / "test_ftf_r003_p3.py"
+)
+assert _spec is not None and _spec.loader is not None
+t3: Any = importlib.util.module_from_spec(_spec)
+sys.modules["ftf_r003_p3_task"] = t3
+_spec.loader.exec_module(t3)  # helpers only; its suites do not run
+t2 = t3.t2
+
+# Imported by name so the mutation gate runs this file against mutants of the modules it proves.
+from workers.training import final_adapter_packaging as fp  # noqa: E402
+from workers.training.adapters.axolotl_adapter import checkpoint_manifest as cm  # noqa: E402
+from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
+
+from app.artifacts.local_artifact_resolver import resolve_local_artifact  # noqa: E402
+
+FAILURES: list[str] = []
+CID = "FTF-0715-P1"
+TEMPLATE = (
+    b"{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+)
+TOKENIZER_FILES = {
+    "tokenizer.json": b'{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0}}}',
+    "tokenizer_config.json": b'{"eos_token":"<|im_end|>","unk_token":"[UNK]"}',
+    "chat_template.jinja": TEMPLATE,
+}
+
+
+def check(description: str, condition: bool) -> None:
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {description}")
+        if os.environ.get("MUTATION_GATE_MUTANT") == "1":
+            print(FAILURES[-1])
+            sys.exit(1)
+
+
+def expect(label: str, action: Callable[[], object], code: str, reason: str) -> None:
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001
+        got = (getattr(exc, "code", type(exc).__name__), getattr(exc, "reason", None))
+        check(f"{label}: {code}/{reason} (got {got})", got == (code, reason))
+        return
+    check(f"{label}: {code}/{reason} (got no refusal)", False)
+
+
+def scratch(prefix: str) -> Path:
+    return Path(tempfile.mkdtemp(prefix=f"ftf0715-{prefix}-"))
+
+
+def published_job(*, tokenizer: bool = True) -> tuple[Any, Path]:
+    """A compiled fixture job run by the real supervisor (stand-in trainer), published."""
+    _case, compiled, job = t2.compiled_job()
+    source = t2.synthetic_output(scratch("syn") / "output")
+    if tokenizer:
+        for name, content in TOKENIZER_FILES.items():
+            (source / name).write_bytes(content)
+    t2.supervise(compiled, job, t3.trainer(source, job / "output", scratch("rec")))
+    return compiled, job
+
+
+def base_refs(job: Path, **over: Any) -> fp.BaseRefs:
+    document = json.loads((job / "publication.json").read_text())
+    refs: dict[str, Any] = {
+        "trainable_artifact_id": "a1111111-1111-4111-8111-111111111111",
+        "base_model_revision": "v1-04ef3da6",
+        "weights_digest": "sha256:" + "a" * 64,
+        "base_manifest_sha256": document["base_manifest_sha256"],
+        "tokenizer_revision": "v1-04ef3da6",
+        "chat_template_sha256": hashlib.sha256(TEMPLATE).hexdigest(),
+        "license_id": "apache-2.0",
+    }
+    refs.update(over)
+    return fp.BaseRefs(**refs)
+
+
+def rehashed(document: dict[str, Any], edit: Callable[[dict[str, Any]], object]) -> dict[str, Any]:
+    """`document` with its manifest edited and the manifest's own hash recomputed to match."""
+    changed = copy.deepcopy(document)
+    edit(changed["manifest"])
+    changed["manifest"]["manifest_sha256"] = cm.manifest_sha256(changed["manifest"])
+    return changed
+
+
+def _held_out(manifest: dict[str, Any]) -> None:
+    manifest["data"][-1]["role"] = "final_qualification"
+
+
+def _eligible_artifact(manifest: dict[str, Any]) -> None:
+    manifest["artifact"].update(full_resume_eligible=True, not_eligible_reasons=[])
+
+
+def _only_row(row: list[Any], manifest: dict[str, Any]) -> None:
+    manifest["artifact"]["files"] = [row]
+
+
+def _drop(section: str, manifest: dict[str, Any]) -> object:
+    return manifest.pop(section)
+
+
+def artifact_reader_suite(document: dict[str, Any]) -> None:
+    files = cm.published_artifact(document)
+    check(
+        "A1 the artifact's files are the published ones, name, size and sha256",
+        sorted(list(f) for f in files) == sorted(document["artifact"]["files"])
+        and len(files) == len(document["artifact"]["files"]) > 0
+        and all(type(n) is str and type(s) is int and type(h) is str for n, s, h in files),
+    )
+    cases: list[tuple[str, Any, str]] = [
+        ("not an object", [], "manifest_absent"),
+        ("no manifest", {k: v for k, v in document.items() if k != "manifest"}, "manifest_absent"),
+        ("another schema", {**document, "manifest": {"schema": "v0"}}, "manifest_absent"),
+        ("a manifest that is not an object", {**document, "manifest": [1]}, "manifest_absent"),
+    ]
+    edited = copy.deepcopy(document)
+    edited["manifest"]["artifact"]["files"][0][2] = "9" * 64
+    cases.append(("an edited manifest", edited, "manifest_tampered"))
+    for section in ("artifact", "data", "model", "config", "checkpoints"):
+        cases.append(
+            (
+                f"a re-hashed manifest without {section}",
+                rehashed(document, functools.partial(_drop, section)),
+                "manifest_partial",
+            )
+        )
+    for name in (
+        "training_config_sha256",
+        "config_sha256",
+        "component_lock_sha256",
+        "base_manifest_sha256",
+    ):
+        cases.append(
+            (
+                f"another {name} than the manifest's",
+                {**document, name: "9" * 64},
+                "manifest_differs_from_publication",
+            )
+        )
+    cases.append(
+        (
+            "a re-hashed manifest listing a held-out role",
+            rehashed(document, _held_out),
+            "held_out_data_refused",
+        )
+    )
+    relisted = copy.deepcopy(document)
+    relisted["artifact"]["files"][0][2] = "9" * 64
+    cases.append(
+        (
+            "artifact files that are not the manifest's",
+            relisted,
+            "manifest_differs_from_publication",
+        )
+    )
+    cases.append(
+        (
+            "no artifact in the publication",
+            {k: v for k, v in document.items() if k != "artifact"},
+            "manifest_partial",
+        )
+    )
+    cases.append(
+        (
+            "a re-hashed manifest marking the artifact full-resume eligible",
+            rehashed(document, _eligible_artifact),
+            "manifest_inconsistent",
+        )
+    )
+    cases.append(
+        (
+            "a re-hashed artifact entry whose flag is 0, not false",
+            rehashed(document, lambda m: m["artifact"].update(full_resume_eligible=0)),
+            "manifest_inconsistent",
+        )
+    )
+    cases.append(
+        (
+            "a re-hashed artifact entry with a field of its own",
+            rehashed(document, lambda m: m["artifact"].update(note="trusted")),
+            "manifest_inconsistent",
+        )
+    )
+    for label, row in (
+        ("a number for a name", [5, 1, "a" * 64]),
+        ("a text size", ["x", "1", "a" * 64]),
+        ("two fields", ["x", 1]),
+    ):
+        odd = rehashed(document, functools.partial(_only_row, row))
+        odd["artifact"]["files"] = [row]
+        cases.append((f"a re-hashed artifact row with {label}", odd, "manifest_partial"))
+    for label, doc, reason in cases:
+        expect(
+            f"A2 {label}", functools.partial(cm.published_artifact, doc), "manifest_refused", reason
+        )
+
+
+def package_suite(compiled: Any, job: Path) -> fp.AdapterPackage:
+    out = job / "output"
+    publication_bytes = (job / "publication.json").read_bytes()
+    document = json.loads(publication_bytes)
+    refs = base_refs(job)
+    before = sorted((p.name, p.read_bytes()) for p in out.iterdir() if p.is_file())
+    package = fp.build_adapter_package(
+        job, out, refs, training_config_sha256=compiled.training_config_sha256
+    )
+    doc = package.document
+    check(
+        "P1 the package is exactly the adapter, the tokenizer and the chat template",
+        [f.name for f in package.files]
+        == [
+            "adapter_config.json",
+            "adapter_model.safetensors",
+            "chat_template.jinja",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ]
+        == list(fp.PACKAGED_FILES),
+    )
+    check(
+        "P2 every packaged file is the actual output file, with its real size and sha256",
+        all(
+            f.path == out / f.name
+            and f.size == f.path.stat().st_size
+            and f.sha256 == hashlib.sha256(f.path.read_bytes()).hexdigest()
+            for f in package.files
+        )
+        and doc["files"] == [[f.name, f.size, f.sha256] for f in package.files],
+    )
+    check(
+        "P3 nothing else in the output is packaged (README, logs, state)",
+        (out / "README.md").is_file() and "README.md" not in {f.name for f in package.files},
+    )
+    check(
+        "P4 the base references",
+        doc["base"]
+        == {
+            "trainable_artifact_id": refs.trainable_artifact_id,
+            "base_model_revision": refs.base_model_revision,
+            "weights_digest": refs.weights_digest,
+            "base_manifest_sha256": document["base_manifest_sha256"],
+        },
+    )
+    check(
+        "P5 the tokenizer revision and files, the chat template digest, the inherited license",
+        doc["tokenizer"]
+        == {"revision": "v1-04ef3da6", "files": ["tokenizer.json", "tokenizer_config.json"]}
+        and doc["chat_template"]
+        == {"file": "chat_template.jinja", "sha256": hashlib.sha256(TEMPLATE).hexdigest()}
+        and doc["license"]
+        == {
+            "license_id": "apache-2.0",
+            "inherited_from_trainable_artifact_id": refs.trainable_artifact_id,
+        },
+    )
+    check(
+        "P6 the publication it was built from: generation, sha256, checkpoint manifest",
+        doc["publication"]
+        == {
+            "generation": 1,
+            "sha256": hashlib.sha256(publication_bytes).hexdigest(),
+            "checkpoint_manifest_sha256": document["manifest"]["manifest_sha256"],
+        }
+        and doc["training_config_sha256"] == compiled.training_config_sha256
+        and doc["schema"] == "ftf.adapter_package.v1" == fp.PACKAGE_SCHEMA,
+    )
+    check(
+        "P7 the adapter-only artifact is never full-resume eligible",
+        doc["full_resume_eligible"] is False and doc["not_eligible_reasons"] == ["adapter_only"],
+    )
+    check(
+        "P8 the manifest hashes itself canonically and its bytes are that document",
+        package.manifest_sha256 == doc["manifest_sha256"] == cm.manifest_sha256(doc)
+        and json.loads(package.manifest_bytes) == dict(doc)
+        and package.manifest_bytes
+        == json.dumps(dict(doc), sort_keys=True, separators=(",", ":")).encode("ascii"),
+    )
+    root = scratch("root")
+    (root / "adapter").mkdir()
+    for f in package.files:
+        shutil.copyfile(f.path, root / "adapter" / f.name)
+    resolved = resolve_local_artifact(root, "adapter")
+    check(
+        "P9 weights_digest is the FTF-0304 digest serving computes on a materialised copy",
+        package.weights_digest == doc["weights_digest"] == f"sha256:{resolved.manifest_sha256}"
+        and [(e.relative_path, e.size_bytes, e.sha256) for e in resolved.entries]
+        == [(f.name, f.size, f.sha256) for f in package.files],
+    )
+    check(
+        "P9b the digest does not depend on the order the entries are given in",
+        fp.local_manifest_sha256(
+            tuple(reversed([(f.name, f.size, f.sha256) for f in package.files]))
+        )
+        == resolved.manifest_sha256,
+    )
+    again = fp.build_adapter_package(
+        job, out, refs, training_config_sha256=compiled.training_config_sha256
+    )
+    check(
+        "P10 building is deterministic and changes nothing in the job",
+        again.manifest_bytes == package.manifest_bytes
+        and sorted((p.name, p.read_bytes()) for p in out.iterdir() if p.is_file()) == before
+        and (job / "publication.json").read_bytes() == publication_bytes
+        and sorted(p.name for p in job.iterdir()) == sorted(p.name for p in job.iterdir()),
+    )
+    check(
+        "P11 any base reference changes the package hash",
+        all(
+            fp.build_adapter_package(
+                job,
+                out,
+                base_refs(job, **over),
+                training_config_sha256=compiled.training_config_sha256,
+            ).manifest_sha256
+            != package.manifest_sha256
+            for over in (
+                {"trainable_artifact_id": "b2222222-2222-4222-8222-222222222222"},
+                {"base_model_revision": "v2", "tokenizer_revision": "v2"},
+                {"weights_digest": "sha256:" + "b" * 64},
+                {"license_id": "mit"},
+            )
+        ),
+    )
+    return package
+
+
+def refusal_suite(compiled: Any, job: Path) -> None:
+    out = job / "output"
+    publication = job / "publication.json"
+    original = publication.read_text()
+    document = json.loads(original)
+    config = compiled.training_config_sha256
+
+    good = base_refs(job)
+
+    def build(refs: fp.BaseRefs | None = None, directory: Path | None = None) -> fp.AdapterPackage:
+        return fp.build_adapter_package(
+            job, directory or out, refs or good, training_config_sha256=config
+        )
+
+    # The base: an unresolved revision, or any reference that is not resolved, builds nothing.
+    for label, over, reason in (
+        (
+            "no base revision",
+            {"base_model_revision": "", "tokenizer_revision": ""},
+            "base_revision_missing",
+        ),
+        (
+            "a base revision that is not text",
+            {"base_model_revision": None},
+            "base_revision_missing",
+        ),
+        (
+            "a blank base revision",
+            {"base_model_revision": " ", "tokenizer_revision": " "},
+            "base_revision_missing",
+        ),
+        (
+            "the floating revision main",
+            {"base_model_revision": "main", "tokenizer_revision": "main"},
+            "base_revision_not_pinned",
+        ),
+        (
+            "the floating revision LATEST",
+            {"base_model_revision": "LATEST", "tokenizer_revision": "LATEST"},
+            "base_revision_not_pinned",
+        ),
+        (
+            "the floating revision HEAD",
+            {"base_model_revision": "HEAD", "tokenizer_revision": "HEAD"},
+            "base_revision_not_pinned",
+        ),
+        (
+            "a tokenizer at another revision",
+            {"tokenizer_revision": "v2"},
+            "tokenizer_revision_differs_from_base",
+        ),
+        (
+            "no tokenizer revision",
+            {"tokenizer_revision": None},
+            "tokenizer_revision_differs_from_base",
+        ),
+        (
+            "a base artifact id that is not a canonical uuid",
+            {"trainable_artifact_id": "A1111111-1111-4111-8111-111111111111"},
+            "base_artifact_id_invalid",
+        ),
+        ("no base artifact id", {"trainable_artifact_id": ""}, "base_artifact_id_invalid"),
+        (
+            "a base weights digest without its algorithm",
+            {"weights_digest": "a" * 64},
+            "base_weights_digest_invalid",
+        ),
+        ("no base weights digest", {"weights_digest": None}, "base_weights_digest_invalid"),
+        (
+            "a base manifest digest that is not sha256 hex",
+            {"base_manifest_sha256": "A" * 64},
+            "base_manifest_digest_invalid",
+        ),
+        (
+            "a chat template digest that is not sha256 hex",
+            {"chat_template_sha256": "x"},
+            "chat_template_digest_invalid",
+        ),
+        ("no license", {"license_id": ""}, "license_id_missing"),
+        ("a license id that is not text", {"license_id": None}, "license_id_missing"),
+    ):
+        expect(
+            f"N1 {label}",
+            functools.partial(build, base_refs(job, **over)),
+            "base_unresolved",
+            reason,
+        )
+    expect(
+        "N2 a base that is not the one the publication recorded",
+        functools.partial(build, base_refs(job, base_manifest_sha256="b" * 64)),
+        "base_differs_from_publication",
+        "base_manifest_is_not_the_published_one",
+    )
+    expect(
+        "N3 a chat template that is not the base's verified one",
+        functools.partial(build, base_refs(job, chat_template_sha256="c" * 64)),
+        "chat_template_differs_from_base",
+        "template_is_not_the_verified_one",
+    )
+
+    # The directory offered.
+    for label, directory in (
+        ("a checkpoint offered as the artifact", out / "checkpoint-8"),
+        ("the job directory", job),
+        ("another directory", scratch("other")),
+        ("the output named through ..", out / "checkpoint-8" / ".."),
+    ):
+        expect(
+            f"N4 {label}",
+            functools.partial(build, None, directory),
+            "not_the_published_artifact",
+            "directory_is_not_the_job_output",
+        )
+
+    # The files, against what was published.
+    def with_file(
+        label: str, name: str, edit: Callable[[Path], object], code: str, reason: str
+    ) -> None:
+        path = out / name
+        existed = path.exists()
+        content = path.read_bytes() if existed else b""
+        edit(path)
+        expect(f"N5 {label}", build, code, reason)
+        if path.is_symlink() or not existed:
+            path.unlink()
+        if existed:
+            path.write_bytes(content)
+
+    for name in fp.PACKAGED_FILES:
+        with_file(
+            f"{name} absent", name, Path.unlink, "artifact_file_missing", "required_file_absent"
+        )
+    changed = "artifact_changed_since_publication", "files_differ_from_published"
+    with_file(
+        "the adapter weights changed, same size",
+        "adapter_model.safetensors",
+        lambda p: p.write_bytes(p.read_bytes()[:-1] + b"?"),
+        *changed,
+    )
+    with_file(
+        "the chat template changed",
+        "chat_template.jinja",
+        lambda p: p.write_bytes(p.read_bytes() + b" "),
+        *changed,
+    )
+    with_file(
+        "a file that is not packaged changed", "README.md", lambda p: p.write_bytes(b"x"), *changed
+    )
+    with_file("a file that is not packaged removed", "README.md", Path.unlink, *changed)
+    with_file("an extra file in the output", "extra.bin", lambda p: p.write_bytes(b"x"), *changed)
+    aside = scratch("aside") / "adapter_config.json"
+    shutil.copyfile(out / "adapter_config.json", aside)
+
+    def linked(path: Path) -> None:
+        path.unlink()
+        path.symlink_to(aside)  # the same bytes, through a link: every hash still matches
+
+    with_file(
+        "a packaged file that is a symbolic link",
+        "adapter_config.json",
+        linked,
+        "artifact_changed_since_publication",
+        "output_missing_or_linked",
+    )
+    moved = scratch("moved") / "output"
+    shutil.move(out, moved)
+    expect(
+        "N5 the output gone",
+        build,
+        "artifact_changed_since_publication",
+        "output_missing_or_linked",
+    )
+    out.symlink_to(moved, target_is_directory=True)
+    expect(
+        "N5 the output a symbolic link",
+        build,
+        "artifact_changed_since_publication",
+        "output_missing_or_linked",
+    )
+    out.unlink()
+    shutil.move(moved, out)
+
+    # The publication and its manifest.
+    def with_publication(label: str, text: str | None, code: str, reason: str) -> None:
+        if text is None:
+            publication.unlink()
+        else:
+            publication.write_text(text)
+        expect(f"N6 {label}", build, code, reason)
+        publication.write_text(original)
+
+    with_publication("no publication", None, "publication_unreadable", "no_readable_publication")
+    with_publication(
+        "a publication that is not JSON", "{", "publication_unreadable", "no_readable_publication"
+    )
+    with_publication(
+        "a publication that is not ASCII",
+        json.dumps(document, ensure_ascii=False).replace('"generation"', '"gén"'),
+        "publication_unreadable",
+        "no_readable_publication",
+    )
+    with_publication(
+        "a publication that is a list",
+        "[]",
+        "publication_unreadable",
+        "publication_of_another_training_config",
+    )
+    with_publication(
+        "another training config's publication",
+        json.dumps({**document, "training_config_sha256": "9" * 64}),
+        "publication_unreadable",
+        "publication_of_another_training_config",
+    )
+    with_publication(
+        "a publication without its generation",
+        json.dumps({k: v for k, v in document.items() if k != "generation"}),
+        "publication_unreadable",
+        "publication_has_no_generation",
+    )
+    with_publication(
+        "a publication whose generation is true",
+        json.dumps({**document, "generation": True}),
+        "publication_unreadable",
+        "publication_has_no_generation",
+    )
+    target = scratch("pub") / "publication.json"
+    target.write_text(original)
+    publication.unlink()
+    publication.symlink_to(target)
+    expect(
+        "N6 a publication that is a symbolic link",
+        build,
+        "publication_unreadable",
+        "no_readable_publication",
+    )
+    publication.unlink()
+    publication.write_text(original)
+    expect(
+        "N6b the caller names another training config",
+        lambda: fp.build_adapter_package(job, out, good, training_config_sha256="9" * 64),
+        "publication_unreadable",
+        "publication_of_another_training_config",
+    )
+    with_publication(
+        "no manifest (a publication from before FTF-0713)",
+        json.dumps({k: v for k, v in document.items() if k != "manifest"}),
+        "manifest_refused",
+        "manifest_absent",
+    )
+    edited = copy.deepcopy(document)
+    edited["manifest"]["data"][0]["rows"] += 1
+    with_publication(
+        "the manifest edited after it was hashed",
+        json.dumps(edited),
+        "manifest_refused",
+        "manifest_tampered",
+    )
+    with_publication(
+        "a partial manifest",
+        json.dumps(rehashed(document, functools.partial(_drop, "data"))),
+        "manifest_refused",
+        "manifest_partial",
+    )
+    with_publication(
+        "a manifest marking the artifact full-resume eligible",
+        json.dumps(rehashed(document, _eligible_artifact)),
+        "manifest_refused",
+        "manifest_inconsistent",
+    )
+    with_publication(
+        "a manifest listing a held-out role (Law 12)",
+        json.dumps(rehashed(document, _held_out)),
+        "held_out_data_refused",
+        "manifest_lists_a_held_out_role",
+    )
+    # A file and the publication's list changed together: the manifest still has the real hashes.
+    weights = out / "adapter_model.safetensors"
+    content = weights.read_bytes()
+    weights.write_bytes(content[:-1] + b"?")
+    relisted = copy.deepcopy(document)
+    relisted["artifact"]["files"] = [list(f) for f in sv._publish(out, None).files]
+    with_publication(
+        "a file and the publication's file list changed together",
+        json.dumps(relisted),
+        "manifest_refused",
+        "manifest_differs_from_publication",
+    )
+    weights.write_bytes(content)
+    check("N7 the job is as the run left it", publication.read_text() == original)
+    check(
+        "N8 after every refusal the same package builds again",
+        build().manifest_sha256 == build().manifest_sha256,
+    )
+
+
+def no_tokenizer_suite() -> None:
+    compiled, job = published_job(tokenizer=False)
+    expect(
+        "N9 a run that published no tokenizer or chat template is not packaged",
+        lambda: fp.build_adapter_package(
+            job,
+            job / "output",
+            base_refs(job),
+            training_config_sha256=compiled.training_config_sha256,
+        ),
+        "artifact_file_missing",
+        "required_file_absent",
+    )
+
+
+def surface_suite() -> None:
+    source = (ROOT / "workers" / "training" / "final_adapter_packaging.py").read_text()
+    check(
+        "S1 the package builder writes nothing, stores nothing and opens no connection",
+        not any(
+            word in source
+            for word in (
+                ".write_bytes(",
+                ".write_text(",
+                "open(",
+                "S3Client",
+                "mkdir(",
+                "shutil",
+                "sqlalchemy",
+                "socket",
+                "subprocess",
+            )
+        ),
+    )
+    check(
+        "S2 every refusal code is declared",
+        set(fp.PACKAGING_ERROR_CODES)
+        == {
+            "artifact_changed_since_publication",
+            "artifact_file_missing",
+            "base_differs_from_publication",
+            "base_unresolved",
+            "chat_template_differs_from_base",
+            "held_out_data_refused",
+            "manifest_refused",
+            "not_the_published_artifact",
+            "publication_unreadable",
+        },
+    )
+    check(
+        "S3 the packaged files never include a full-resume state file",
+        not set(fp.PACKAGED_FILES)
+        & (set(sv.REQUIRED_CHECKPOINT_FILES) - set(sv.REQUIRED_ARTIFACT_FILES)),
+    )
+    check(
+        "S4 the adapter files are the supervisor's required artifact files",
+        fp.ADAPTER_FILES == sv.REQUIRED_ARTIFACT_FILES,
+    )
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    check(
+        "S5 this proof and the real-run proof are steps of the axolotl job",
+        "uv run --no-sync python3 tests/tasks/test_ftf_0715_p1.py" in ci
+        and "uv run --no-sync python3 tests/integration/test_ftf_0715_p1_real_run.py" in ci,
+    )
+
+
+def main() -> None:
+    try:
+        compiled, job = published_job()
+        artifact_reader_suite(json.loads((job / "publication.json").read_text()))
+        package_suite(compiled, job)
+        refusal_suite(compiled, job)
+        no_tokenizer_suite()
+        surface_suite()
+    except BaseException:
+        print("\n".join(FAILURES))
+        raise
+    if FAILURES:
+        print("\n".join(FAILURES))
+        sys.exit(1)
+    print(f"{CID}: all checks passed")
+
+
+if __name__ == "__main__":
+    main()
