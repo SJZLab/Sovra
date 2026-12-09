@@ -76,6 +76,17 @@ export function isFinal(view: Pick<IngestionView, "status">): boolean {
   return FINAL.has(view.status);
 }
 
+/** A stable name for the state shown (for styling hooks and tests; the words are below). */
+export function stateKey(view: IngestionView, running: boolean, now: Date = new Date()): string {
+  if (isFinal(view)) return view.status;
+  if (running) return "running";
+  if (view.cancel_requested) return "cancelling";
+  if (view.status === "blocked") {
+    return view.not_before && Date.parse(view.not_before) > now.getTime() ? "waiting" : "blocked";
+  }
+  return "in_progress";
+}
+
 /** The section 72.2 state word for what the API reported (`running`: a step is in flight). */
 export function stateText(
   view: IngestionView,
@@ -285,12 +296,13 @@ export function DatasetSourceIngestionPanel({
     return () => clearTimeout(timer);
   }, [driving, current?.id, current?.status, current?.not_before, steps]);
 
-  // Watch: an unfinished import this panel is not driving is re-read on a bounded interval.
+  // Watch: an unfinished import this panel is not driving is re-read on a bounded interval --
+  // except while the user is deciding on a cancel (the screen never changes under that decision).
   useEffect(() => {
-    if (driving || !current || isFinal(current)) return;
+    if (driving || confirmingCancel || !current || isFinal(current)) return;
     const timer = setInterval(() => void reread(current.id), pollMs);
     return () => clearInterval(timer);
-  }, [driving, current?.id, current?.status, pollMs, reread]);
+  }, [driving, confirmingCancel, current?.id, current?.status, pollMs, reread]);
 
   async function start(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -432,11 +444,19 @@ export function DatasetSourceIngestionPanel({
             {t6("detailHeading", locale, { name: "" })}
             <bdi>{current.dataset_name}</bdi>
           </h4>
-          <dl>
-            <dt>{t6("state", locale)}</dt>
-            <dd role="status" aria-live="polite" data-testid="ingestion-state">
+          {/* The live state: its own status line (a role on a <dd> would break the list). */}
+          <p>
+            {t6("state", locale)}:{" "}
+            <span
+              role="status"
+              aria-live="polite"
+              data-testid="ingestion-state"
+              data-state={stateKey(current, stepping)}
+            >
               {stateText(current, stepping, locale)}
-            </dd>
+            </span>
+          </p>
+          <dl>
             <dt>{t6("partsStored", locale)}</dt>
             <dd data-testid="ingestion-parts">{formatNumber(current.parts_stored, locale)}</dd>
             <dt>{t6("bytesWritten", locale)}</dt>

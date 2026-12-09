@@ -233,11 +233,13 @@ describe("J: journeys", () => {
     await page.getByTestId("ingestion-pause").click();
     const stale = await importId(context, connection, "p6-stale");
     results.stale.ingestion = stale;
+    // The user opens the cancel decision (the panel stops re-reading while it is open); another
+    // actor cancels the import first; the user then confirms on the now-stale view.
+    await page.getByTestId("ingestion-cancel").click();
     const elsewhere = await context.request.post(
       `${sourcesPath()}/${connection}/ingestions/${stale}/cancel`,
     );
     expect(elsewhere.status()).toBe(200);
-    await page.getByTestId("ingestion-cancel").click();
     await page.getByTestId("ingestion-cancel-confirm-button").click();
     await expect
       .poll(() => page.getByTestId("ingestion-message").textContent())

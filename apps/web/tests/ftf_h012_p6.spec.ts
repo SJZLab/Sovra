@@ -383,6 +383,26 @@ describe("watch and cancel", () => {
     expect(screen.getByTestId("ingestion-paused")).toBeTruthy();
   });
 
+  test("while the cancel decision is open the panel does not re-read (the screen stays still)", async () => {
+    let reads = 0;
+    server({
+      list: () => ({ status: 200, body: { items: [view()] } }),
+      read: () => {
+        reads += 1;
+        return { status: 200, body: view() };
+      },
+    });
+    mount();
+    await waitFor(() => expect(screen.getByTestId(`ingestion-item-${ING}`)).toBeTruthy());
+    fireEvent.click(byId(`ingestion-item-${ING}`));
+    fireEvent.click(byId("ingestion-cancel"));
+    const before = reads;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(reads).toBe(before);
+    fireEvent.click(byId("ingestion-cancel-keep"));
+    await waitFor(() => expect(reads).toBeGreaterThan(before));
+  });
+
   test("cancel asks first; Keep importing sends nothing; the confirmed cancel ends it", async () => {
     const { calls } = server({
       list: () => ({ status: 200, body: { items: [view()] } }),
