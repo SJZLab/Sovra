@@ -1,0 +1,3283 @@
+{
+ "_comment": "FTF-H012-P5: the source form's settings, checked by the web form (apps/web/tests/ftf_h012_p5.spec.ts) and by the API's parsers (tests/tasks/test_ftf_h012_p5.py). valid: the form accepts the values and sends exactly body, and the parser accepts body; not valid: the form refuses `field`, and the parser refuses body.",
+ "vectors": [
+  {
+   "name": "s3: a complete grant",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   }
+  },
+  {
+   "name": "minio: a complete grant on http with a port",
+   "type": "minio",
+   "values": {
+    "s3_endpoint": "http://minio.internal:9000",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "endpoint": "http://minio.internal:9000",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   }
+  },
+  {
+   "name": "s3: endpoint with a path",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com/bucket",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com/bucket",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint with a query",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com?x=1",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com?x=1",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint with user info",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://u:p@s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://u:p@s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint ftp",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "ftp://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "ftp://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint port 0",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com:0",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com:0",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: uppercase bucket",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "Tickets",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "Tickets",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_bucket"
+  },
+  {
+   "name": "s3: two-letter bucket",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "ab",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "ab",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_bucket"
+  },
+  {
+   "name": "s3: region with a space",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu west",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu west",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_region"
+  },
+  {
+   "name": "s3: prefix from the root",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "/exports",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "/exports"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_prefix"
+  },
+  {
+   "name": "s3: traversing prefix",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "a/../b",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "a/../b"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_prefix"
+  },
+  {
+   "name": "s3: prefix with a trailing space",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/ ",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/ "
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_prefix"
+  },
+  {
+   "name": "s3: access key with a leading space",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": " AKIA",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": " AKIA",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_access_key_id"
+  },
+  {
+   "name": "s3: endpoint with a triple slash",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https:///s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https:///s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint path /.",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com/.",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com/.",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint path /%2e",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com/%2e",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com/%2e",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: endpoint with empty user info",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "http://@s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "http://@s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_endpoint"
+  },
+  {
+   "name": "s3: prefix ending in a separator control",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/\u001c",
+    "s3_access_key_id": "AKIAEXAMPLE",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/\u001c"
+    },
+    "credential": {
+     "access_key_id": "AKIAEXAMPLE",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   },
+   "field": "s3_prefix"
+  },
+  {
+   "name": "s3: an access key starting with U+FEFF (not whitespace to the API)",
+   "type": "s3",
+   "values": {
+    "s3_endpoint": "https://s3.example.com",
+    "s3_region": "eu-west-1",
+    "s3_bucket": "tickets-bucket",
+    "s3_prefix": "exports/2026/",
+    "s3_access_key_id": "﻿AKIA",
+    "s3_secret_access_key": "wJalr/EXAMPLEKEY"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://s3.example.com",
+     "region": "eu-west-1",
+     "bucket": "tickets-bucket",
+     "prefix": "exports/2026/"
+    },
+    "credential": {
+     "access_key_id": "﻿AKIA",
+     "secret_access_key": "wJalr/EXAMPLEKEY"
+    }
+   }
+  },
+  {
+   "name": "database: a complete grant with filters",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [
+    {
+     "column": "subject",
+     "op": "ne",
+     "valueType": "text",
+     "value": "spam"
+    },
+    {
+     "column": "id",
+     "op": "gt",
+     "valueType": "integer",
+     "value": "100"
+    },
+    {
+     "column": "body",
+     "op": "eq",
+     "valueType": "boolean",
+     "value": "true"
+    }
+   ],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [
+      {
+       "column": "subject",
+       "op": "ne",
+       "value": "spam"
+      },
+      {
+       "column": "id",
+       "op": "gt",
+       "value": 100
+      },
+      {
+       "column": "body",
+       "op": "eq",
+       "value": true
+      }
+     ],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: an IPv6 host and require",
+   "type": "database",
+   "values": {
+    "db_host": "fd00::5",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "fd00::5",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: host with a scheme",
+   "type": "database",
+   "values": {
+    "db_host": "postgres://db",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "postgres://db",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: port 0",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "0",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 0,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_port"
+  },
+  {
+   "name": "database: port above 65535",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "65536",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 65536,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_port"
+  },
+  {
+   "name": "database: schema with a dash",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "my-schema",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 5432,
+     "database": "support",
+     "schema": "my-schema",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_schema"
+  },
+  {
+   "name": "database: duplicate columns",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, id",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "id"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_columns"
+  },
+  {
+   "name": "database: an empty column",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, , body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_columns"
+  },
+  {
+   "name": "database: username starting with a digit",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "9reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "9reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_username"
+  },
+  {
+   "name": "database: database with a space",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "5432",
+    "db_database": "sup port",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 5432,
+     "database": "sup port",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_database"
+  },
+  {
+   "name": "database: a filter on a column not exported",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [
+    {
+     "column": "secret",
+     "op": "eq",
+     "valueType": "text",
+     "value": "x"
+    }
+   ],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [
+      {
+       "column": "secret",
+       "op": "eq",
+       "value": "x"
+      }
+     ],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "filter-0-column"
+  },
+  {
+   "name": "database: a text filter over 1024 characters",
+   "type": "database",
+   "values": {
+    "db_host": "db.internal.example",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "verify-full",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [
+    {
+     "column": "id",
+     "op": "eq",
+     "valueType": "text",
+     "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   ],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "db.internal.example",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [
+      {
+       "column": "id",
+       "op": "eq",
+       "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+     ],
+     "sslmode": "verify-full"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "filter-0-value"
+  },
+  {
+   "name": "api: whole records",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   }
+  },
+  {
+   "name": "api: chosen fields, a record key and fixed params",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "tenant=acme\nformat=json",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, label",
+    "rest_record_key": "id",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {
+      "tenant": "acme",
+      "format": "json"
+     },
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": null,
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "label"
+     ],
+     "record_key": "id"
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   }
+  },
+  {
+   "name": "api: plain http endpoint",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "http://api.example.com/v1",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "http://api.example.com/v1",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_endpoint"
+  },
+  {
+   "name": "api: endpoint with a query",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1?x=1",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1?x=1",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_endpoint"
+  },
+  {
+   "name": "api: cursor param also a fixed param",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "tenant=acme",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "tenant",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {
+      "tenant": "acme"
+     },
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "tenant",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_cursor_param"
+  },
+  {
+   "name": "api: page size 0",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "0",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 0,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_page_size"
+  },
+  {
+   "name": "api: page size above the maximum",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "1001",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 1001,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_page_size"
+  },
+  {
+   "name": "api: a reserved header",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "Cookie",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "Cookie",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_version_header"
+  },
+  {
+   "name": "api: a proxy header",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Proxy-Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Proxy-Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_auth_header"
+  },
+  {
+   "name": "api: the same header twice",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "etag",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "etag",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_auth_header"
+  },
+  {
+   "name": "api: a field with a dot",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "data.items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "data.items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_records_field"
+  },
+  {
+   "name": "api: an auth value outside latin-1",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer ✓"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer ✓"
+    }
+   },
+   "field": "rest_auth_value"
+  },
+  {
+   "name": "api: a param name with a space",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "my param=1",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {
+      "my param": "1"
+     },
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_params"
+  },
+  {
+   "name": "api: endpoint with a triple slash",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https:///api.example.com/v1",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https:///api.example.com/v1",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_endpoint"
+  },
+  {
+   "name": "api: endpoint with empty user info",
+   "type": "api",
+   "values": {
+    "rest_endpoint": "https://@api.example.com/v1",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://@api.example.com/v1",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_endpoint"
+  },
+  {
+   "name": "agent_traces: a declared scope",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2026-11-01T00:00",
+    "trace_end": "2026-12-01T00:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2026-11-01T00:00:00Z",
+      "end": "2026-12-01T00:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   }
+  },
+  {
+   "name": "production_conversations: a declared scope",
+   "type": "production_conversations",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2026-11-01T00:00",
+    "trace_end": "2026-12-01T00:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2026-11-01T00:00:00Z",
+      "end": "2026-12-01T00:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   }
+  },
+  {
+   "name": "agent_traces: no fields",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2026-11-01T00:00",
+    "trace_end": "2026-12-01T00:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": null,
+     "time_field": "at",
+     "time_range": {
+      "start": "2026-11-01T00:00:00Z",
+      "end": "2026-12-01T00:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "rest_fields"
+  },
+  {
+   "name": "agent_traces: a range that ends first",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2026-12-02T00:00",
+    "trace_end": "2026-12-01T00:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2026-12-02T00:00:00Z",
+      "end": "2026-12-01T00:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "trace_end"
+  },
+  {
+   "name": "agent_traces: a range over 366 days",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2025-01-01T00:00",
+    "trace_end": "2026-01-03T00:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2025-01-01T00:00:00Z",
+      "end": "2026-01-03T00:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "trace_end"
+  },
+  {
+   "name": "agent_traces: exactly 366 days",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2025-01-01T00:00",
+    "trace_end": "2026-01-02T00:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2025-01-01T00:00:00Z",
+      "end": "2026-01-02T00:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   }
+  },
+  {
+   "name": "agent_traces: February 30th",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2026-02-30T00:00",
+    "trace_end": "2026-12-01T00:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2026-02-30T00:00:00Z",
+      "end": "2026-12-01T00:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "trace_start"
+  },
+  {
+   "name": "agent_traces: hour 24",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2025-12-01T00:00",
+    "trace_end": "2026-01-01T24:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2025-12-01T00:00:00Z",
+      "end": "2026-01-01T24:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "trace_end"
+  },
+  {
+   "name": "agent_traces: a time param that is the cursor param",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2026-11-01T00:00",
+    "trace_end": "2026-12-01T00:00",
+    "trace_start_param": "after",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ],
+    "label": [
+     "null",
+     "string"
+    ]
+   },
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2026-11-01T00:00:00Z",
+      "end": "2026-12-01T00:00:00Z"
+     },
+     "time_params": {
+      "start": "after",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [
+       "null",
+       "string"
+      ],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "trace_start_param"
+  },
+  {
+   "name": "agent_traces: a field with no type",
+   "type": "agent_traces",
+   "values": {
+    "rest_endpoint": "https://api.example.com/v1/records",
+    "rest_params": "",
+    "rest_records_field": "items",
+    "rest_cursor_field": "next",
+    "rest_cursor_param": "after",
+    "rest_page_size_param": "limit",
+    "rest_page_size": "100",
+    "rest_version_header": "ETag",
+    "rest_auth_header": "Authorization",
+    "rest_fields": "id, messages, label",
+    "rest_record_key": "",
+    "rest_auth_value": "Bearer t0ken",
+    "trace_time_field": "at",
+    "trace_start": "2026-11-01T00:00",
+    "trace_end": "2026-12-01T00:00",
+    "trace_start_param": "since",
+    "trace_end_param": "until"
+   },
+   "filters": [],
+   "schema": {
+    "id": [
+     "string"
+    ],
+    "messages": [
+     "array"
+    ]
+   },
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "endpoint": "https://api.example.com/v1/records",
+     "params": {},
+     "records_field": "items",
+     "cursor_field": "next",
+     "cursor_param": "after",
+     "page_size_param": "limit",
+     "page_size": 100,
+     "version_header": "ETag",
+     "auth_header": "Authorization",
+     "fields": [
+      "id",
+      "messages",
+      "label"
+     ],
+     "time_field": "at",
+     "time_range": {
+      "start": "2026-11-01T00:00:00Z",
+      "end": "2026-12-01T00:00:00Z"
+     },
+     "time_params": {
+      "start": "since",
+      "end": "until"
+     },
+     "trace_schema": {
+      "id": [
+       "string"
+      ],
+      "messages": [
+       "array"
+      ],
+      "label": [],
+      "at": [
+       "string"
+      ]
+     }
+    },
+    "credential": {
+     "value": "Bearer t0ken"
+    }
+   },
+   "field": "schema"
+  },
+  {
+   "name": "database: IPv6 host '::1' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "::1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '::' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "::",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '1:2:3:4:5:6:7:8' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1:2:3:4:5:6:7:8",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "1:2:3:4:5:6:7:8",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '[fd00::5]' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "[fd00::5]",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "[fd00::5]",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host 'fe80::1%eth0' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "fe80::1%eth0",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "fe80::1%eth0",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '::ffff:192.0.2.1' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::ffff:192.0.2.1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "::ffff:192.0.2.1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '64:ff9b::192.0.2.33' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "64:ff9b::192.0.2.33",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "64:ff9b::192.0.2.33",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host '1::' accepted (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1::",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": true,
+   "body": {
+    "connection_config": {
+     "host": "1::",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   }
+  },
+  {
+   "name": "database: IPv6 host ':::' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": ":::",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": ":::",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '1::2::3' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1::2::3",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "1::2::3",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '1:2:3:4:5:6:7:8:9' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1:2:3:4:5:6:7:8:9",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "1:2:3:4:5:6:7:8:9",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '12345::1' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "12345::1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "12345::1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '::ffff:192.0.2.256' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::ffff:192.0.2.256",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "::ffff:192.0.2.256",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '::ffff:192.0.02.1' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "::ffff:192.0.02.1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "::ffff:192.0.02.1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host 'fe80::1%' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "fe80::1%",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "fe80::1%",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host ':1:2:3:4:5:6:7' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": ":1:2:3:4:5:6:7",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": ":1:2:3:4:5:6:7",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '1:2:3:4:5:6:7:' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1:2:3:4:5:6:7:",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "1:2:3:4:5:6:7:",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host '1:2:3:4:5:6:7' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "1:2:3:4:5:6:7",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "1:2:3:4:5:6:7",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  },
+  {
+   "name": "database: IPv6 host 'g::1' refused (P5-F2)",
+   "type": "database",
+   "values": {
+    "db_host": "g::1",
+    "db_port": "5432",
+    "db_database": "support",
+    "db_schema": "public",
+    "db_table": "tickets",
+    "db_columns": "id, subject, body",
+    "db_key_column": "id",
+    "db_sslmode": "require",
+    "db_username": "reader",
+    "db_password": "pa ss!"
+   },
+   "filters": [],
+   "schema": {},
+   "valid": false,
+   "body": {
+    "connection_config": {
+     "host": "g::1",
+     "port": 5432,
+     "database": "support",
+     "schema": "public",
+     "table": "tickets",
+     "columns": [
+      "id",
+      "subject",
+      "body"
+     ],
+     "key_column": "id",
+     "filters": [],
+     "sslmode": "require"
+    },
+    "credential": {
+     "username": "reader",
+     "password": "pa ss!"
+    }
+   },
+   "field": "db_host"
+  }
+ ]
+}

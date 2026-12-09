@@ -27,7 +27,6 @@ import importlib.util
 import os
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -390,9 +389,12 @@ def part_runner() -> None:
         runtime: Any = None
 
         def invoke(self, request: Any) -> Any:
-            trace = self.runtime._case_by_thread[threading.get_ident()]
-            trace.assistant_loops = 1  # what the model hook records for a repeated answer
-            raise RuntimeError("assistant loop refused")
+            # what the model hook reports for each answered request, on this (the case's)
+            # thread: the identical answer three times is the loop, which this adapter lets out
+            for _ in range(3):
+                if self.runtime.record_model_response("the same answer"):
+                    raise RuntimeError("assistant loop refused")
+            return t15.Unobserved.invoke(self, request)
 
     looping = _UnobservedLoopRaises()
     w = jr.LimitedRuntimeAdapter(looping, p2.limits())

@@ -120,12 +120,14 @@ __all__ = [
     "EngineProbe",
     "HttpEngineProbe",
     "ProbeResult",
+    "ADAPTER_VERSIONS_KEY",
     "ServingController",
     "ServingHealth",
     "ServingOutcome",
     "ServingSettings",
     "ServingStatus",
     "engine_environment",
+    "resolve_adapter_versions",
 ]
 
 PROVIDER: Final = "local_nvidia"
@@ -730,6 +732,44 @@ class EngineGroup:
         return cls(cast(int, pid), cast(int, start))
 
 
+def resolve_adapter_versions(
+    store: ServingStore, project_id: uuid.UUID, serving: Mapping[str, object]
+) -> dict[str, ApprovedAdapter] | ServingOutcome:
+    """FTF-1004: each requested adapter route name resolved to an APPROVED adapter version of
+    this organization and project, by version id only (never a path, never a name alone).
+    Anything that is not such a version is one answer, `adapter_not_approved`, given before
+    any file is looked at. Shared by the local and the Kubernetes serving controllers."""
+    from app.serving.serving_deployment_store import ServingDeploymentError
+
+    names = serving.get("adapters", [])
+    versions = serving.get(ADAPTER_VERSIONS_KEY, {})
+    if (
+        type(names) is not list
+        or len(names) > _MAX_ADAPTERS
+        or not all(type(name) is str for name in names)
+        or type(versions) is not dict
+        or set(versions) != set(names)
+        or len(set(names)) != len(names)
+    ):
+        # every requested route names its version, and no version is named for another route
+        return ServingOutcome("REFUSED", "adapter_not_approved")
+    resolved: dict[str, ApprovedAdapter] = {}
+    for name in names:
+        try:
+            version_id = uuid.UUID(versions[name]) if type(versions[name]) is str else None
+        except ValueError:
+            version_id = None
+        if version_id is None or str(version_id) != versions[name]:
+            return ServingOutcome("REFUSED", "adapter_not_approved")
+        try:
+            resolved[name] = store.approve_adapter(project_id, version_id)
+        except ServingDeploymentError as exc:
+            return ServingOutcome("REFUSED", exc.code)
+        except StoreUnavailable:
+            return ServingOutcome("BLOCKED", "store_unavailable", blocked_external=True)
+    return resolved
+
+
 class ServingController:
     def __init__(
         self,
@@ -934,39 +974,7 @@ class ServingController:
     def _approve_adapters(
         self, project_id: uuid.UUID, serving: Mapping[str, object]
     ) -> dict[str, ApprovedAdapter] | ServingOutcome:
-        """FTF-1004: each requested adapter route name resolved to an APPROVED adapter version of
-        this organization and project, by version id only (never a path, never a name alone).
-        Anything that is not such a version is one answer, `adapter_not_approved`, given before
-        any file is looked at."""
-        from app.serving.serving_deployment_store import ServingDeploymentError
-
-        names = serving.get("adapters", [])
-        versions = serving.get(ADAPTER_VERSIONS_KEY, {})
-        if (
-            type(names) is not list
-            or len(names) > _MAX_ADAPTERS
-            or not all(type(name) is str for name in names)
-            or type(versions) is not dict
-            or set(versions) != set(names)
-            or len(set(names)) != len(names)
-        ):
-            # every requested route names its version, and no version is named for another route
-            return ServingOutcome("REFUSED", "adapter_not_approved")
-        resolved: dict[str, ApprovedAdapter] = {}
-        for name in names:
-            try:
-                version_id = uuid.UUID(versions[name]) if type(versions[name]) is str else None
-            except ValueError:
-                version_id = None
-            if version_id is None or str(version_id) != versions[name]:
-                return ServingOutcome("REFUSED", "adapter_not_approved")
-            try:
-                resolved[name] = self._store.approve_adapter(project_id, version_id)
-            except ServingDeploymentError as exc:
-                return ServingOutcome("REFUSED", exc.code)
-            except StoreUnavailable:
-                return ServingOutcome("BLOCKED", "store_unavailable", blocked_external=True)
-        return resolved
+        return resolve_adapter_versions(self._store, project_id, serving)
 
     def _compile(
         self,

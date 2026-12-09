@@ -64,6 +64,7 @@ __all__ = [
     "PublishedManifest",
     "build_manifest",
     "manifest_sha256",
+    "published_artifact",
     "resume_eligibility",
 ]
 
@@ -207,9 +208,8 @@ def build_manifest(
     return PublishedManifest(document=MappingProxyType(document), sha256=digest)
 
 
-def _judge(
-    publication: Mapping[str, Any], manifest: Mapping[str, Any], step: int
-) -> tuple[str, ...]:
+def _not_whole(publication: Mapping[str, Any], manifest: Mapping[str, Any]) -> tuple[str, ...]:
+    """Why the manifest is not the whole, unedited manifest of this publication (else `()`)."""
     if manifest.get("manifest_sha256") != manifest_sha256(manifest):
         return ("manifest_tampered",)
     if set(manifest) != _SECTIONS:
@@ -217,6 +217,15 @@ def _judge(
     identities = {**manifest["model"], **manifest["config"]}
     if any(publication.get(name) != identities[name] for name in _PUBLICATION_IDENTITIES):
         return ("manifest_differs_from_publication",)
+    return ()
+
+
+def _judge(
+    publication: Mapping[str, Any], manifest: Mapping[str, Any], step: int
+) -> tuple[str, ...]:
+    refusal = _not_whole(publication, manifest)
+    if refusal:
+        return refusal
     entries = [entry for entry in manifest["checkpoints"] if entry["step"] == step]
     if len(entries) != 1:
         return ("checkpoint_not_in_manifest",)
@@ -242,3 +251,48 @@ def resume_eligibility(publication: Mapping[str, Any], step: int) -> tuple[bool,
     except (AttributeError, KeyError, TypeError, ValueError):
         reasons = ("manifest_partial",)
     return not reasons, reasons
+
+
+def _artifact_refusal(publication: Mapping[str, Any], manifest: Mapping[str, Any]) -> str | None:
+    refusal = _not_whole(publication, manifest)
+    if refusal:
+        return refusal[0]
+    if any(item["role"] not in _ALLOWED_ROLES for item in manifest["data"]):
+        raise ManifestError("held_out_data_refused", "manifest_lists_a_held_out_role")
+    entry = manifest["artifact"]
+    if sorted(list(f) for f in publication["artifact"]["files"]) != entry["files"]:
+        return "manifest_differs_from_publication"
+    adapter_only = {
+        "files": entry["files"],
+        "full_resume_eligible": False,
+        "not_eligible_reasons": ["adapter_only"],
+    }
+    if entry != adapter_only or type(entry["full_resume_eligible"]) is not bool:
+        return "manifest_inconsistent"
+    return None
+
+
+def _row(name: object, size: object, sha: object) -> tuple[str, int, str]:
+    if type(name) is not str or type(size) is not int or type(sha) is not str:
+        raise TypeError
+    return name, size, sha
+
+
+def published_artifact(publication: object) -> tuple[tuple[str, int, str], ...]:
+    """The final artifact's files (name, size, sha256) as the publication's manifest vouches for
+    them (FTF-0715-P1, for packaging): the manifest is present, whole, unedited and the
+    publication's own (the reasons of `resume_eligibility`), it lists only train and validation
+    data, its artifact files are the publication's, and the artifact is recorded adapter-only and
+    never full-resume eligible. Anything else raises `ManifestError`: `held_out_data_refused` for
+    a held-out role (Law 12), else code `manifest_refused` with that reason."""
+    manifest = publication.get("manifest") if isinstance(publication, Mapping) else None
+    if not isinstance(manifest, Mapping) or manifest.get("schema") != MANIFEST_SCHEMA:
+        raise ManifestError("manifest_refused", "manifest_absent")
+    try:
+        refusal = _artifact_refusal(publication, manifest)  # type: ignore[arg-type]
+        files = tuple(_row(*row) for row in manifest["artifact"]["files"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        refusal, files = "manifest_partial", ()
+    if refusal is not None:
+        raise ManifestError("manifest_refused", refusal)
+    return files

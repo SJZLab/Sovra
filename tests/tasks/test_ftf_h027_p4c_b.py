@@ -884,18 +884,19 @@ def test_training_job_prepare() -> None:
             device="cpu",
         )
         # No `fetch=`: prepare_job's own default is under test.
-        return _outcome(
-            lambda: tp.prepare_job(
-                request,
-                server_key=live.KEY,
-                store=live.Store(),
-                source=Source,
-                connection=lambda: connection,
-                leased_device_uuid=lambda: live.DEVICE_UUID,
-                profiles=lambda: None,
-                policy=POLICY,
+        with live.bounded("prepare_job"):
+            return _outcome(
+                lambda: tp.prepare_job(
+                    request,
+                    server_key=live.KEY,
+                    store=live.Store(),
+                    source=Source,
+                    connection=lambda: connection,
+                    leased_device_uuid=lambda: live.DEVICE_UUID,
+                    profiles=lambda: None,
+                    policy=POLICY,
+                )
             )
-        )
 
     def command(endpoint: dict[str, Any]) -> tuple[int, dict[str, Any], list[Any]]:
         """`training-job prepare` through `main`, every seam but the fetch standing in:
@@ -940,7 +941,8 @@ def test_training_job_prepare() -> None:
         try:
             for name, value in patches.items():
                 setattr(cli, name, value)
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            guard = live.bounded("training-job prepare")
+            with guard, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = cli.main(argv, env=env)
         finally:
             for name, value in saved.items():

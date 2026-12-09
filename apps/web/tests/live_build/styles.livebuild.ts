@@ -40,6 +40,11 @@ import {
   resetUx07Mappings,
   ux07,
 } from "../support/ux07_stub";
+
+// FTF-H012-P5-F2: what this job exercises, in the dotted form scripts/ci_policy.py `select_jobs`
+// reads: the whole production build of apps/web (the built-web URL scan,
+// tests/tasks/test_ftf_h027_p3c1a.py, scans every page). Any change under apps/web selects the job.
+export const EXERCISES = ["apps.web"];
 import { t04a03 } from "../../components/target-application/strings_04a03";
 import { t04a04 } from "../../components/target-application/strings_04a04";
 import { t04a18 } from "../../components/target-application/strings_04a18";

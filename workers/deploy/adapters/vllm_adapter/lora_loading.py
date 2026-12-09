@@ -208,7 +208,8 @@ def verify_lora_loading(
         # of another scope handed in: the set served is exactly the set requested and approved
         raise _fail("adapter_not_approved", "adapter_set_differs_from_approved")
     versions = [ref.model_version_id for ref in in_scope]
-    locations = [(str(ref.approved_root), ref.source_uri) for ref in in_scope]
+    # compared in normal form: `adapters/x` and `adapters/./x` are one location
+    locations = [str(ref.approved_root / ref.source_uri) for ref in in_scope]
     if len(set(versions)) != len(versions) or len(set(locations)) != len(locations):
         # two route names for one version or one directory: one set of weights under two names
         raise _fail("adapter_not_approved", "adapter_served_under_two_names")
