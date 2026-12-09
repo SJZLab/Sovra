@@ -11,12 +11,16 @@ into real SeaweedFS and PostgreSQL).
   `additional_special_tokens`) must be base tokens (`tokenizer_differs_from_base`).
 - F: the base facts `prepare` records (`ftf.base_facts.v1`): built from the verified base and the
   license acceptance, read back only whole (`base_unresolved`).
+- R: `training-job prepare` records them in the compiled job's manifest, under the inputs digest
+  `run` verifies: the verified base's own facts and the artifact row's license and acceptance; an
+  edited record is `inputs_tampered`; the compile refuses facts of another base.
 """
 
 from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import importlib.util
 import json
 import os
@@ -34,8 +38,13 @@ p1: Any = importlib.util.module_from_spec(_spec)
 sys.modules["ftf_0715_p1_task"] = p1
 _spec.loader.exec_module(p1)  # helpers only; its suites do not run
 
+sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+import ftf_r003_live as live  # noqa: E402
+
 # Imported by name so the mutation gate runs this file against mutants of the modules it proves.
 from workers.training import final_adapter_packaging as fp  # noqa: E402
+from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
+from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 
 CID = "FTF-0715-P3"
 FAILURES: list[str] = []
@@ -300,9 +309,104 @@ def facts_suite() -> None:
     )
 
 
+def record_suite() -> None:
+    """R: prepare records the verified base's facts under the inputs digest."""
+    case = p1.t2.fix.build()
+    job, digest = live.prepare(case)
+    manifest_path = job / "axolotl" / "compiled.json"
+    manifest = json.loads(manifest_path.read_text())
+    facts = manifest.get("base_facts")
+    artifact = case.artifact
+    tokenizer_files = [
+        [name, hashlib.sha256((job / "base" / name).read_bytes()).hexdigest()]
+        for name in fp.TOKENIZER_FILES
+    ]
+    check(
+        f"R1 the compiled manifest records the base facts prepare verified ({facts})",
+        facts
+        == {
+            "schema": fp.BASE_FACTS_SCHEMA,
+            "trainable_artifact_id": str(artifact.id),
+            "base_model_revision": artifact.base_model_revision,
+            "weights_digest": artifact.weights_digest,
+            "base_manifest_sha256": sv.base_manifest_sha256(job / "base"),
+            "tokenizer_revision": case.config.doc["tokenizer"]["revision"],
+            "chat_template_sha256": hashlib.sha256(
+                json.loads((job / "base" / "tokenizer_config.json").read_text())[
+                    "chat_template"
+                ].encode()
+            ).hexdigest(),
+            "license_id": artifact.license_id,
+            "tokenizer_files": tokenizer_files,
+            "license_acceptance": {
+                "accepted_by": str(artifact.license_accepted_by),
+                "accepted_at": artifact.license_accepted_at.isoformat(),
+            },
+        },
+    )
+    loaded = cc.load_compiled_inputs(job, digest)
+    check(
+        "R2 the run reads them back with the job, the same base manifest the run requires",
+        loaded.base_facts == facts
+        and fp.base_refs_from_facts(loaded.base_facts).base_manifest_sha256
+        == loaded.base_manifest_sha256,
+    )
+    original = manifest_path.read_bytes()
+    for label, change in (
+        ("another license", {"license_id": "mit"}),
+        ("another revision", {"base_model_revision": "v9-04ef3da6"}),
+        ("no acceptance", {"license_acceptance": None}),
+    ):
+        edited = {**manifest, "base_facts": {**facts, **change}}
+        manifest_path.write_text(json.dumps(edited, sort_keys=True, separators=(",", ":")) + "\n")
+        expect(
+            f"R3 a compiled manifest whose base facts record {label}",
+            functools.partial(cc.load_compiled_inputs, job, digest),
+            "inputs_tampered",
+            "manifest_differs_from_recorded_digest",
+        )
+        code, result = live.run_command(job, digest, store=live.Store())
+        check(
+            f"R4 `training-job run` on it is refused before anything runs ({code} {result})",
+            result.get("status") == "BLOCKED" and result.get("code") == "inputs_tampered",
+        )
+    manifest_path.write_bytes(original)
+    check("R5 restored, it loads again", cc.load_compiled_inputs(job, digest).base_facts == facts)
+    from workers.training.training_job_preparation import prepare_training_job
+
+    other = p1.t2.fix.build()
+    prepared = prepare_training_job(
+        other.config,
+        other.artifact,
+        connection=p1.t2.fix.fx.CONNECTION,
+        workspace_root=other.root,
+        mount_datasets=p1.t2.fix.mount,
+        training_conversations=lambda _m: other.train,
+        fetch=other.store.fetch,
+    )
+    expect(
+        "R6 the compile refuses base facts that record another base's manifest",
+        lambda: cc.compile_axolotl_inputs(
+            other.config,
+            job_directory=prepared.job_directory,
+            base_directory=prepared.base.directory,
+            renderer=prepared.chat_renderer,
+            splits=other.splits(),
+            base_facts={**facts, "base_manifest_sha256": "f" * 64},
+        ),
+        "base_facts_not_this_base",
+        "base_facts_record_another_base_manifest",
+    )
+    check(
+        "R7 ...and leaves no compiled directory",
+        not (prepared.job_directory / "axolotl").exists(),
+    )
+
+
 def main() -> None:
     special_token_suite()
     facts_suite()
+    record_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)
