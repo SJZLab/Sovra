@@ -858,6 +858,57 @@ def ma7_redis_call() -> None:
     )
 
 
+# -- MA8: round 6 -- Argilla's bounded Redis client; L16's rollout precondition -------------------
+
+
+def ma8_round6() -> None:
+    missed, out = _quiet(production.argilla_redis_bounds_selftest)
+    print(out, end="")
+    check(
+        "MA8",
+        "R16: the chart's Argilla server bounds its Redis calls (connect, command, health check) and its worker keeps rq's own socket timeout; each fault RED",
+        missed == 0 and out.count("-> RED (R16)") >= 3,
+        missed,
+    )
+    rendered = [f for f in production.FAULTS if f[0] == "R16"]
+    check(
+        "MA8",
+        f"R16's Argilla faults are in the render's fault list ({len(rendered)})",
+        len(rendered) >= 3,
+    )
+    missed, out = _quiet(production.rollout_settled_selftest)
+    print(out, end="")
+    check(
+        "MA8",
+        "L16's precondition: settled only with every pod of the current revision, Ready, none terminating; each fault RED",
+        missed == 0 and out.count("-> RED") >= 5,
+        missed,
+    )
+    source = Path(production.__file__).read_text(encoding="utf-8")
+    rotation = source[source.index("def opensearch_rotation(") :]
+    rotation = rotation[: rotation.index("\ndef ")]
+    check(
+        "MA8",
+        "L16 asserts the rollout precondition before the Argilla status call, and that call keeps its error's message",
+        rotation.index('wait_settled("argilla", 600)') < rotation.index("_argilla_status_code(")
+        and '"search=error:" + type(e).__name__ + ":" + str(e)[:200]' in source,
+    )
+    phases = production._l21_good("redis")
+    phases["after_seconds"] = production.L21_AFTER_BOUND_S + 0.5
+    check(
+        "MA8",
+        "L21: a dependent call answering only past its bound after the recovery is RED",
+        bool(production.availability_verdict("redis", phases)),
+    )
+    inv = yaml.safe_load(PRODUCTION_INVENTORY.read_text(encoding="utf-8"))
+    redis = next(e for e in inv["entries"] if e["id"] == "redis")["availability"]
+    check(
+        "MA8",
+        "the Redis line says why the review read hung (one uvicorn process, synchronous Redis calls) and that the chart bounds it",
+        "synchronously" in redis["failure_effect"] and "5 s" in redis["failure_effect"],
+    )
+
+
 def main() -> int:
     ma1_inventory()
     ma2_l21_verdict()
@@ -866,6 +917,7 @@ def main() -> int:
     ma5_browser()
     ma6_advisories()
     ma7_redis_call()
+    ma8_round6()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{CID}: {len(FAILURES)} check(s) failed")

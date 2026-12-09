@@ -697,6 +697,8 @@ def check_rendered(docs: Docs) -> list[str]:
         and "ARGILLA_ELASTICSEARCH_SSL_VERIFY=true" in ag_start,
         "Argilla does not reach Redis and OpenSearch over verified TLS",
     )
+    for finding in argilla_redis_bounds(ag_start):
+        check("R16", False, finding)
     t_start = script("-temporal-start")
     t_schema = script("-temporal-start", "schema.sh")
     t_env = env_of(containers.get("temporal") or {})
@@ -1646,6 +1648,36 @@ def check_classes(docs: Docs) -> list[str]:
         if tmpl["spec"].get("restartPolicy") != "Never":
             errors.append(f"R14: {wl} restarts its pod (a job runs once)")
     return errors
+
+
+# FTF-R008-P2c-MA (R16): Argilla's Redis client bounds, per role (files/argilla/start.sh).
+SERVER_REDIS_BOUNDS = ("socket_connect_timeout=5", "socket_timeout=5", "health_check_interval=10")
+WORKER_REDIS_BOUNDS = ("socket_connect_timeout=5", "health_check_interval=10")
+
+
+def argilla_redis_bounds(start: str) -> list[str]:
+    """R16: the server's Redis URL carries a connect and a command timeout and a health check
+    (Argilla calls Redis synchronously in its single event loop: an unbounded call blocks every
+    request); the worker's carries the connect bound and the health check but NO socket timeout
+    (rq sets its own above its blocking dequeue; a short one stops the worker)."""
+
+    def role(name: str) -> str:
+        m = re.search(rf"^{name}\)\n(.*?)^\t;;", start, re.M | re.S)
+        return m.group(1) if m else ""
+
+    found = []
+    server, worker = role("server"), role("worker")
+    redis_lines = {
+        r: [ln for ln in body.splitlines() if "ARGILLA_REDIS_URL=" in ln]
+        for r, body in (("server", server), ("worker", worker))
+    }
+    for name, want in (("server", SERVER_REDIS_BOUNDS), ("worker", WORKER_REDIS_BOUNDS)):
+        lines = redis_lines[name]
+        if len(lines) != 1 or not all(b in lines[0] for b in want):
+            found.append(f"R16: Argilla's {name} Redis URL is not bounded ({want})")
+    if any("socket_timeout" in ln for ln in redis_lines["worker"]):
+        found.append("R16: Argilla's worker Redis URL sets socket_timeout (rq's own must stand)")
+    return found
 
 
 def check_inventory(docs: Docs, inv: dict[str, Any]) -> list[str]:
@@ -2692,6 +2724,28 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         ),
     ),
     (
+        "R16",
+        "Argilla's server reaching Redis with no command timeout",
+        lambda d: _script(d, "-argilla-start", "&socket_timeout=5&health", "&health"),
+    ),
+    (
+        "R16",
+        "Argilla's server reaching Redis with no health check",
+        lambda d: _script(
+            d, "-argilla-start", "socket_timeout=5&health_check_interval=10", "socket_timeout=5"
+        ),
+    ),
+    (
+        "R16",
+        "Argilla's worker given a 5 s socket timeout (it stops rq's blocking dequeue)",
+        lambda d: _script(
+            d,
+            "-argilla-start",
+            '\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&health_check_interval=10"',
+            '\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"',
+        ),
+    ),
+    (
         "R04",
         "Temporal reaching PostgreSQL without host verification",
         lambda d: _script(
@@ -3418,6 +3472,35 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
 ]
 
 
+def argilla_redis_bounds_selftest() -> int:
+    """Static (no helm): R16's Argilla Redis bounds hold on the chart's start script, and each
+    fault on its text reddens it."""
+    text = (CHART / "files/argilla/start.sh").read_text(encoding="utf-8")
+    missed = 0
+    found = argilla_redis_bounds(text)
+    print(
+        f"{'ok  ' if not found else 'FAIL'} R16 Argilla's Redis client is bounded per role {found}"
+    )
+    missed += 1 if found else 0
+    for label, old, new in (
+        ("no command timeout on the server", "&socket_timeout=5&health", "&health"),
+        (
+            "no connect timeout on the server",
+            'server)\n\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&',
+            'server)\n\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&',
+        ),
+        (
+            "a socket timeout on the worker",
+            '&socket_connect_timeout=5&health_check_interval=10"\n\texec python -m argilla_server worker',
+            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\texec python -m argilla_server worker',
+        ),
+    ):
+        hit = old in text and bool(argilla_redis_bounds(text.replace(old, new)))
+        print(f"ok   fault '{label}' -> RED (R16)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
+
+
 def run_static() -> int:
     inventory_text = yaml.safe_load(INVENTORY.read_text(encoding="utf-8"))
     selftest_missed = (
@@ -3427,6 +3510,8 @@ def run_static() -> int:
         + availability_faults_missed(availability_docs(inventory_text), inventory_text)
         + availability_selftest()
         + bounded_poll_selftest()
+        + rollout_settled_selftest()
+        + argilla_redis_bounds_selftest()
     )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
@@ -5741,8 +5826,113 @@ try:
     s = ArgillaClient("https://argilla:6900", policy, api_key={key!r}).get_status()
     print("search=" + str((s.get("search_engine") or {{}}).get("version", {{}}).get("distribution", "")))
 except Exception as e:
-    print("search=error:" + type(e).__name__)
+    print("search=error:" + type(e).__name__ + ":" + str(e)[:200])
 """
+
+
+def rollout_settled(
+    deployment: dict[str, Any], replica_sets: list[dict[str, Any]], pods: list[dict[str, Any]]
+) -> tuple[bool, list[str]]:
+    """Whether a Deployment's pods are exactly its current revision's: as many as it asks for, each
+    of the current ReplicaSet's pod-template-hash, Ready and not terminating. Returns the verdict
+    and a listing (name, hash, ready, terminating, restarts) for the record."""
+    revision = (deployment.get("metadata", {}).get("annotations") or {}).get(
+        "deployment.kubernetes.io/revision"
+    )
+    current = next(
+        (
+            (rs["metadata"].get("labels") or {}).get("pod-template-hash")
+            for rs in replica_sets
+            if (rs["metadata"].get("annotations") or {}).get("deployment.kubernetes.io/revision")
+            == revision
+        ),
+        None,
+    )
+    listing, good = [], 0
+    for pod in pods:
+        statuses = pod.get("status", {}).get("containerStatuses") or []
+        ready = bool(statuses) and all(s.get("ready") for s in statuses)
+        hash_ = (pod["metadata"].get("labels") or {}).get("pod-template-hash")
+        terminating = bool(pod["metadata"].get("deletionTimestamp"))
+        restarts = sum(int(s.get("restartCount", 0)) for s in statuses)
+        listing.append(
+            f"{pod['metadata']['name']} hash={hash_} ready={ready} terminating={terminating} restarts={restarts}"
+        )
+        good += int(hash_ == current and current is not None and ready and not terminating)
+    want = int(deployment.get("spec", {}).get("replicas", 1))
+    return good == want == len(pods), listing
+
+
+def wait_settled(name: str, seconds: int) -> tuple[bool, list[str]]:
+    """Poll (bounded) until the release's Deployment `name` is rollout_settled."""
+    selector = f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name={name}"
+    deadline = time.monotonic() + seconds
+    settled = False
+    listing: list[str] = []
+    while True:
+        deployment = json.loads(kube("get", "deployment", name, "-o", "json").stdout or "{}")
+        sets = json.loads(kube("get", "rs", "-l", selector, "-o", "json").stdout or "{}")
+        pods = json.loads(kube("get", "pods", "-l", selector, "-o", "json").stdout or "{}")
+        settled, listing = rollout_settled(
+            deployment, sets.get("items") or [], pods.get("items") or []
+        )
+        if settled or time.monotonic() > deadline:
+            return settled, listing
+        time.sleep(5)
+
+
+def rollout_settled_selftest() -> int:
+    """Static: one Ready pod of the current revision is settled; an old-revision pod still
+    serving, a terminating pod, a pod not Ready and no pod at all are not."""
+
+    def pod(name: str, hash_: str, ready: bool = True, terminating: bool = False) -> dict[str, Any]:
+        meta: dict[str, Any] = {"name": name, "labels": {"pod-template-hash": hash_}}
+        if terminating:
+            meta["deletionTimestamp"] = "2026-12-09T21:00:00Z"
+        return {
+            "metadata": meta,
+            "status": {"containerStatuses": [{"ready": ready, "restartCount": 0}]},
+        }
+
+    deployment = {
+        "metadata": {"annotations": {"deployment.kubernetes.io/revision": "3"}},
+        "spec": {"replicas": 1},
+    }
+    sets = [
+        {
+            "metadata": {
+                "labels": {"pod-template-hash": "old"},
+                "annotations": {"deployment.kubernetes.io/revision": "2"},
+            }
+        },
+        {
+            "metadata": {
+                "labels": {"pod-template-hash": "new"},
+                "annotations": {"deployment.kubernetes.io/revision": "3"},
+            }
+        },
+    ]
+    missed = 0
+    for label, pods, want in (
+        ("one Ready pod of the current revision: settled", [pod("a", "new")], True),
+        (
+            "fault 'an old-revision pod still serving beside it' -> RED",
+            [pod("a", "new"), pod("b", "old")],
+            False,
+        ),
+        (
+            "fault 'an old pod terminating' -> RED",
+            [pod("a", "new"), pod("b", "old", terminating=True)],
+            False,
+        ),
+        ("fault 'the current pod not Ready' -> RED", [pod("a", "new", ready=False)], False),
+        ("fault 'only the old revision' -> RED", [pod("b", "old")], False),
+        ("fault 'no pod' -> RED", [], False),
+    ):
+        ok = rollout_settled(deployment, sets, pods)[0] is want
+        print(f"{'ok  ' if ok else 'FAIL'} L16 rollout settled: {label}")
+        missed += 0 if ok else 1
+    return missed
 
 
 def opensearch_rotation(tag: str, extra: list[str], creds: dict[str, dict[str, str]]) -> None:
@@ -5767,6 +5957,17 @@ def opensearch_rotation(tag: str, extra: list[str], creds: dict[str, dict[str, s
     helm("upgrade", tag, extra)
     kube("rollout", "status", "statefulset/opensearch", "--timeout=600s", timeout=660)
     kube("rollout", "status", "deployment/argilla", "--timeout=600s", timeout=660)
+    # FTF-R008-P2c-MA: the precondition the status call relies on, asserted: every Argilla server
+    # pod is of the Deployment's current ReplicaSet (started with the new password), Ready and not
+    # terminating, so the Service can send the call to no pod still holding the old password.
+    ready, pods = wait_settled("argilla", 600)
+    print(f"info L16 Argilla's pods after the rotation: {pods}", flush=True)
+    live_check(
+        "L16",
+        "precondition: Argilla's rollout is complete (only current-revision pods, Ready, none terminating)",
+        ready,
+        pods,
+    )
     out = exec_py(
         "argilla",
         f"""
@@ -7806,6 +8007,9 @@ L21_TYPED_DOWN = {
 }
 # The whole loop's bound (six components, OpenSearch's restart the longest).
 L21_BOUND_S = 1800
+# The dependent call after the recovery answers within this (the client's own deadline is 10 s;
+# the probe's exec and imports add the rest).
+L21_AFTER_BOUND_S = 60
 L21_TOKEN_SECRET = "l21-temporal-token"
 
 # Run in the API pod (its image, network, boundary and trust bundle) on stdin, after a line that
@@ -8083,6 +8287,13 @@ def availability_verdict(component: str, phases: dict[str, Any]) -> list[str]:
     uid_before, uid_after = pod.get("uid_before") or [], pod.get("uid_after") or []
     if not uid_before or len(uid_after) != 1 or set(uid_after) & set(uid_before):
         problems.append(f"recovered by the same pod, or by none ({uid_before} -> {uid_after})")
+    if (
+        not isinstance(phases.get("after_seconds"), int | float)
+        or phases["after_seconds"] > L21_AFTER_BOUND_S
+    ):
+        problems.append(
+            f"after: the dependent call did not answer within {L21_AFTER_BOUND_S}s ({phases.get('after_seconds')})"
+        )
     if after.get("read") != "ok":
         problems.append(
             f"after: the data written before the kill was not read back ({after.get('read')})"
@@ -8108,6 +8319,7 @@ def _l21_good(component: str) -> dict[str, Any]:
     phases: dict[str, Any] = {
         "write": {"write": "ok", "read": "ok"},
         "pod": {"down": True, "up": True, "uid_before": ["uid-old"], "uid_after": ["uid-new"]},
+        "after_seconds": 4.2,
         "down": {"read": typed},
         "after": {"read": "ok"},
     }
@@ -8124,6 +8336,11 @@ def _l21_good(component: str) -> dict[str, Any]:
 
 # L21's own faults: (component, label, mutation of a good result).
 L21_FAULTS: list[tuple[str, str, Callable[[dict[str, Any]], None]]] = [
+    (
+        "redis",
+        "the job lookup answering only past the bound after Redis returned",
+        lambda p: p.update(after_seconds=L21_AFTER_BOUND_S + 1),
+    ),
     (
         "openbao",
         "back but not shown sealed (a pod not listening yet refuses the same way)",
@@ -8334,7 +8551,9 @@ def _l21_cycle(
         "uid_before": before,
         "uid_after": l21_pod_uids(name),
     }
+    started = time.monotonic()
     phases["after"] = read("after")
+    phases["after_seconds"] = round(time.monotonic() - started, 1)
     return phases
 
 

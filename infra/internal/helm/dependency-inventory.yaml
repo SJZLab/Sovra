@@ -393,9 +393,17 @@ entries:
         Argilla cannot queue or look up a background job: such a call (a dataset update, a job
         lookup) answers 5xx, which the Factory's Argilla client reports as ArgillaUnavailableError,
         never success. No Factory review call queues a job, so the review queue keeps answering.
+        Argilla 2.8.0 serves from one uvicorn process and calls Redis synchronously inside its
+        async handlers: an unbounded Redis call blocks every request, the review queue's included
+        (CI run 48397332202: with Redis gone the review read timed out, and a pooled connection to
+        the deleted pod kept the job lookup hanging after Redis returned). The chart bounds the
+        server's Redis client (5 s connect and command timeouts, a health check before reusing an
+        idle connection): while Redis is down a Redis call blocks the server for at most 5 s and
+        the review queue keeps answering (L21).
       recovery: >-
-        The Deployment recreates the pod; Argilla's server and worker reconnect. No operator step
-        brings the queue back (see data).
+        The Deployment recreates the pod; Argilla's server and worker reconnect on their next call
+        (the health check drops a connection to the old pod), with no operator step and no Argilla
+        restart. No operator step brings the queue back (see data).
       data: >-
         None durable by design (no persistence): Argilla jobs queued and not yet taken by its worker
         are LOST on a Redis restart. Argilla 2.8.0 queues three kinds (the dataset records-status
