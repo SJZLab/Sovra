@@ -28,7 +28,7 @@ from `require_role` only in answering 404 instead of 403 for no membership.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -62,11 +62,13 @@ def _member_of_path_organization(
     *,
     principal_resolver: PrincipalResolver,
     role_lookup: RoleLookup,
-) -> Callable[[Request], Awaitable[AuthorizedContext]]:
+) -> Callable[[Request], AuthorizedContext]:
     allowed = _ALL_ROLES
     resolve_organization_id = organization_id_from_path()
 
-    async def _dependency(request: Request) -> AuthorizedContext:
+    # LOOP-0: a plain `def` (it awaits nothing): FastAPI runs it in the threadpool, so its role
+    # lookup -- a database query -- never runs on the event loop.
+    def _dependency(request: Request) -> AuthorizedContext:
         principal = principal_resolver(request)
         if principal is None:
             raise HTTPException(status_code=401, detail="not_authenticated")

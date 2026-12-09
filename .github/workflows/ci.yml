@@ -439,6 +439,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p5.py
       - name: FTF-H012-P6 negative-test proof (every typed code the ingestion API answers or records -- refusals, source verdicts, runner outcomes, claim verdicts, finalize verdicts -- worded in the panel's tables in English and Arabic; the panel's state words exactly the statuses the database admits; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p6.py
+      - name: LOOP-0 negative-test proof (every dependency reachable from a route walked and classified, none blocking the event loop; the real require_role and my-role guard on a real uvicorn loop with one organization's role lookup held -- other requests answered within the bound, RED with the lookup on the loop; tenant context explicit on the threadpool; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_loop_0.py
       - name: FTF-0206 negative-test proof (`/model_group/info` enrichment, no DB required)
         # Same watchdog finding as FTF-0205 above -- this is the FTF-0206
         # half of that gap, now closeable since this task's test file
@@ -592,6 +594,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615.py
       - name: FTF-0615-S3 negative-test proof (stored case termination -- closed reason set, runaway only model_fail, retries <= steps, all-or-none, hashed document keeps older runs, engine-evidence view and 06 contract, runner -> recorder terminations, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_s3.py
+      - name: FTF-0615-S4 negative-test proof (max steps over model turns -- turn max_steps + 1 refused before it is sent, call bound kept for a model-driven case, the stored unit of each ending, turn bound only where calls are not seen, a pass admits only completed, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0615_s4.py
       - name: FTF-0517 negative-test proof (Group-aware split engine, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0517.py
       - name: FTF-0518 negative-test proof (Split leakage detector, no DB required)
@@ -668,6 +672,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1005.py
       - name: FTF-1006 negative-test proof (Tool-call compatibility validation -- a structured call with the advertised name and schema-exact arguments through the engine and the LiteLLM route; text-JSON impersonation, wrong parser, truncation and an unconsumed tool result fail; simulated engine and gateway, no GPU)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006.py
+      - name: FTF-1006-P2a negative-test proof (the engine tool-call parser as a recorded fact of a model version -- inferred from the verified chat template by import weights validation and written with chat_template_sha256; unknown or ambiguous markup and adapters record NULL; ORM CHECK and migration 0062 name exactly the pinned parsers; no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p2a.py
       - name: FTF-1206 negative-test proof (Organization gateway policy control -- no widening, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1206.py
       - name: FTF-1206A negative-test proof (Organization gateway policy persistence -- RLS/GRANT migration shape + fault injection, no DB required)
@@ -889,8 +895,8 @@ jobs:
         run: uv run python3 tests/security/secret_scanning.py
 
   mutation-gate:
-    # Law 1 made mechanical for relay submissions: every production function a
-    # `[relay]` PR changes (under product_truth_check.SOURCE_ROOTS) is broken one
+    # Law 1 made mechanical: every production function a pull request changes
+    # (under scripts/mutation_gate.py MUTATION_ROOTS) is broken one
     # small way at a time (scripts/mutation_gate.py, operators M1-M10) and the PR's
     # own tests/tasks tests are re-run, then the unchanged task proofs that reference
     # the mutated module; any mutant they all leave GREEN fails this job, and so does an
@@ -899,7 +905,21 @@ jobs:
     # instead of one returned round at a time. Unit tests only for now: no
     # services, so only tests/tasks/test_*.py (all no-DB by convention) are used.
     # Reviewed equivalent mutants: docs/certifications/mutation-allowlist.yaml.
-    if: github.event_name == 'pull_request' && startsWith(github.event.pull_request.title, '[relay]')
+    # Runs on EVERY pull request since 2026-12-09, whatever its title: until then the job was
+    # keyed on the `[relay]` title, so a pull request that changed product code under another
+    # title got no mutation run. The job decides by the diff (the select step): nothing to mutate
+    # is said and passes without installing anything; production Python changed with no task
+    # test to judge it fails, whatever the title. One class is exempt and named in the log: a
+    # `scripts/<name>.py` that has its own `tests/unit/test_<name>.py`, changed under a non-relay
+    # title with no task test (a governance change to a gate script; this gate cannot run
+    # pytest files). That unit test file must already be on the base branch: one added by the
+    # same pull request does not count. The task-id lookup runs first and the exemption applies
+    # only when it finds no task test: a title or branch that names an FTF id selects that id's
+    # task tests, and they then judge every mutant.
+    # A selected test that calls pnpm gets the web toolchain (2026-12-09: without it such a
+    # proof was red on the unmutated tree and the job failed before any mutant ran). No browser
+    # is installed here: a task test that runs the real-Chromium specs is still red at baseline.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     continue-on-error: false
     # 120 since 2026-12-09 (was 90): a run of the full 200-mutant selection with 198 killed and none
@@ -916,11 +936,8 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      - name: Install uv
-        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
-      - name: Install Python dependencies
-        run: uv sync --all-packages
       - name: Relay PRs may not edit the mutation allowlist (Control-plane file)
+        if: startsWith(github.event.pull_request.title, '[relay]')
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: |
@@ -973,12 +990,25 @@ jobs:
               from scripts.mutation_gate import is_test_path, under_source_roots
               prod = [f for f in git("diff", "--name-only", "--diff-filter=AMR", f"{base}...HEAD").split()
                       if f.endswith(".py") and under_source_roots(f) and not is_test_path(f)]
-              if prod:
+              # Production code is judged whatever the title. The one exemption: a gate script
+              # scripts/<name>.py whose proofs are tests/unit/test_<name>.py (pytest files this
+              # gate cannot run), under a non-relay title: skipped, and said here, never silently.
+              def on_base(path):
+                  return subprocess.run(["git", "cat-file", "-e", f"{base}:{path}"], capture_output=True).returncode == 0
+              exempt = [f for f in prod if f.startswith("scripts/") and "/" not in f[len("scripts/"):]
+                        and on_base("tests/unit/test_" + pathlib.Path(f).name)]
+              judged = [f for f in prod if f not in exempt]
+              relay = os.environ.get("PR_TITLE", "").strip().lower().startswith("[relay]")
+              if judged or (prod and relay):
                   print("::error::mutation-gate: production Python changed but this PR has no tests/tasks/test_*.py or tests/reference/test_*.py "
                         "(changed, or tests/tasks/test_ftf_<id>.py for its task ID) to kill mutants with: "
                         + ", ".join(prod) + ". Add the task test that exercises this code.")
                   raise SystemExit(1)
-              print("mutation-gate: SKIPPED -- no production Python changed and no task tests; nothing to mutate.")
+              if prod:
+                  print("mutation-gate: SKIPPED -- only gate scripts changed, under a non-relay title, with no task test: "
+                        + ", ".join(prod) + ". Each has its own tests/unit/test_<name>.py on the base branch; judged there and by review, not by mutants.")
+              else:
+                  print("mutation-gate: SKIPPED -- no production Python changed and no task tests; nothing to mutate.")
               with out.open("a") as fh:
                   fh.write("skip=true\n")
           else:
@@ -1001,11 +1031,25 @@ jobs:
               also_lst = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mutation-also-tests.txt"
               also_lst.write_text("".join(f + "\n" for f in also))
               lst.write_text("\n".join(tests) + "\n")
+              if not prod:
+                  # Task tests were found (changed, or by an FTF id) but no production Python
+                  # changed: the gate itself would say "nothing to mutate". Say it here, before
+                  # anything is installed.
+                  print("mutation-gate: SKIPPED -- no production Python changed; nothing to mutate.")
+                  with out.open("a") as fh:
+                      fh.write("skip=true\n")
+                  raise SystemExit(0)
               print("Tests the mutants must be killed by:\n" + "\n".join(tests))
               print("Unchanged proofs that reference a changed module (--also-test):\n" + ("\n".join(also) or "(none)"))
               with out.open("a") as fh:
                   fh.write(f"skip=false\nlist={lst}\nalso={also_lst}\n")
           PY
+      - name: Install uv
+        if: steps.select.outputs.skip == 'false'
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        if: steps.select.outputs.skip == 'false'
+        run: uv sync --all-packages
       - name: Install the optional axolotl extra when a selected test declares it (FTF-R003)
         # A task test that needs the pinned Axolotl release (workers/training's optional `axolotl`
         # extra) carries the line `# ci-extra: axolotl`; without the extra it is red on the
@@ -1023,6 +1067,35 @@ jobs:
           if [ "$needs_extra" = true ]; then
             uv sync --all-packages --frozen --extra axolotl
           fi
+      - name: Decide whether a selected test needs the web toolchain
+        # A task test that runs the web test runner calls pnpm. Without the toolchain it is red
+        # on the unmutated tree and the gate stops before any mutant (PR #1355, 2026-12-09).
+        id: web
+        if: steps.select.outputs.skip == 'false'
+        env:
+          TEST_LIST: ${{ steps.select.outputs.list }}
+          ALSO_LIST: ${{ steps.select.outputs.also }}
+        run: |
+          set -euo pipefail
+          needs=false
+          while IFS= read -r t; do
+            if grep -q '"pnpm"' "$t"; then needs=true; fi
+          done < <(cat "$TEST_LIST" "$ALSO_LIST")
+          echo "needs=$needs" >> "$GITHUB_OUTPUT"
+      - name: Set up pnpm (a selected test calls it)
+        if: steps.select.outputs.skip == 'false' && steps.web.outputs.needs == 'true'
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 9.0.0
+      - name: Set up Node (a selected test calls pnpm)
+        if: steps.select.outputs.skip == 'false' && steps.web.outputs.needs == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - name: Install JS/TS dev dependencies (a selected test calls pnpm)
+        if: steps.select.outputs.skip == 'false' && steps.web.outputs.needs == 'true'
+        run: pnpm install --frozen-lockfile
       - name: Mutation gate (every surviving mutant fails the job)
         if: steps.select.outputs.skip == 'false'
         env:
@@ -1039,7 +1112,11 @@ jobs:
             args+=(--also-test "uv run --no-sync python3 $t")
           done < "$ALSO_LIST"
           mkdir -p reports
+          # The allowlist is read from the BASE branch, never from the pull request: an entry
+          # counts only once it is on main, so no pull request can accept its own survivor.
+          git show "origin/${BASE_REF}:docs/certifications/mutation-allowlist.yaml" > "$RUNNER_TEMP/mutation-allowlist.yaml"
           uv run --no-sync python3 scripts/mutation_gate.py --base "origin/${BASE_REF}" "${args[@]}" \
+            --allowlist "$RUNNER_TEMP/mutation-allowlist.yaml" \
             --timeout 300 --max-mutants 200 --json reports/mutation-gate.json
       - name: Scan mutation report for secrets
         if: always() && steps.select.outputs.skip == 'false'
@@ -1306,6 +1383,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real full six-role, two-tenant RBAC/IDOR evidence against the live database
         run: uv run python3 tests/integration/test_ftf_0106_rbac_idor_security.py
+      - name: LOOP-0 role lookups off the event loop on the real server process (PostgreSQL holds the lookup; the loop still answers; authorization unchanged; the thread pool at 40 held lookups reported)
+        run: uv run python3 tests/integration/test_loop_0_role_lookup_off_loop.py
 
   litellm-connection-crud-integration:
     # FTF-0201: real Postgres LiteLLM connection CRUD evidence -- two real
@@ -2486,6 +2565,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real ModelVersion schema/API evidence against the live database
         run: uv run python3 tests/integration/test_ftf_1001_model_version_schema_api.py
+      - name: FTF-1006-P2a -- model_versions.tool_call_parser (migration 0062) on the live database, as sovra_app with row-level security on
+        run: uv run python3 tests/integration/test_ftf_1006_p2a_tool_call_parser.py
 
   api-load-test-integration:
     # FTF-1401: real Postgres + real uvicorn API load-test evidence. Seeds
@@ -6673,7 +6754,9 @@ jobs:
     # THE result to read for "CI is green" (merge-on-green, certification, Control plane).
     # Fails on any failed or cancelled job, on any skipped job without a documented exemption
     # (scripts/ci_policy.py skip_exemption: *-integration on a tracker-only change set;
-    # mutation-gate/relay-policy on non-[relay] PRs), and on any job missing from `needs`
+    # mutation-gate/relay-policy on non-[relay] PRs; since 2026-12-09 the workflow itself never
+    # skips mutation-gate on a pull request, so that exemption is only reached by the nightly
+    # and manual runs, and narrowing it in the script is owed), and on any job missing from `needs`
     # below (tests/unit/test_ci_policy.py also fails the gate if a job is left out). Writes an
     # evidence record bound to merge candidate, head, base, workflow hash, change-set hash,
     # runner image and every job result. Base-branch copy of the policy script.
