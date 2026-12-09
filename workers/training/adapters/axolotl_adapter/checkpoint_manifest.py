@@ -182,7 +182,11 @@ def build_manifest(
 
 
 def resume_eligibility(publication: Mapping[str, Any], step: int) -> tuple[bool, tuple[str, ...]]:
-    """Whether the published `checkpoint-<step>` may claim an exact resume, and why not."""
+    """Whether the published `checkpoint-<step>` may claim an exact resume, and why not. The
+    missing-file reasons are re-derived from the published file names, never only read from the
+    manifest's own flag."""
+    if not isinstance(publication, Mapping):
+        return False, ("manifest_absent",)
     manifest = publication.get("manifest")
     if not isinstance(manifest, Mapping) or manifest.get("schema") != MANIFEST_SCHEMA:
         return False, ("manifest_absent",)
@@ -198,6 +202,9 @@ def resume_eligibility(publication: Mapping[str, Any], step: int) -> tuple[bool,
             continue
         if sorted(published.get(step, [])) != entry.get("files"):
             return False, ("manifest_differs_from_publication",)
-        reasons = tuple(entry.get("not_eligible_reasons", ()))
+        missing = _RESUME_FILES.keys() - {f[0] for f in published[step]}
+        reasons = tuple(
+            sorted(set(entry.get("not_eligible_reasons", ())) | {_RESUME_FILES[n] for n in missing})
+        )
         return entry.get("full_resume_eligible") is True and not reasons, reasons
     return False, ("checkpoint_not_in_manifest",)

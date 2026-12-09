@@ -314,6 +314,24 @@ def reader_suite() -> None:
             f"R7 a consistently hashed entry whose flag is {label} is not eligible",
             cm.resume_eligibility(rehashed, 4)[0] is False,
         )
+    forged_adapter_only = copy.deepcopy(lacking)
+    forged_adapter_only["manifest"]["checkpoints"][0]["full_resume_eligible"] = True
+    forged_adapter_only["manifest"]["checkpoints"][0]["not_eligible_reasons"] = []
+    forged_adapter_only["manifest"]["manifest_sha256"] = cm.manifest_sha256(
+        forged_adapter_only["manifest"]
+    )
+    verdict = cm.resume_eligibility(forged_adapter_only, 4)
+    check(
+        "R8 a re-hashed manifest claiming an adapter-only checkpoint is eligible is not: the "
+        f"reasons are re-derived from the published files (got {verdict})",
+        verdict[0] is False
+        and {"optimizer_state_missing", "rng_state_missing", "scheduler_state_missing"}
+        <= set(verdict[1]),
+    )
+    check(
+        "R9 a publication that is not an object is not eligible, never an error",
+        cm.resume_eligibility([], 4) == (False, ("manifest_absent",)),  # type: ignore[arg-type]
+    )
     check(
         "R6 a step the manifest does not list",
         cm.resume_eligibility(good, 8) == (False, ("checkpoint_not_in_manifest",)),
@@ -350,6 +368,17 @@ def supervisor_suite() -> None:
         and manifest["model"]["base_manifest_sha256"] == receipt.base_manifest_sha256
         and manifest["model"]["component_lock_sha256"] == receipt.component_lock_sha256
         and [d["sha256"] for d in manifest["data"]] == [d.sha256 for d in compiled.datasets],
+    )
+    check(
+        "S4b the model identity carries the run's dependency tuple",
+        bool(receipt.dependency_tuple)
+        and manifest["model"]["dependency_tuple"] == dict(receipt.dependency_tuple),
+    )
+    check(
+        "S4c the artifact listing is the published adapter, file for file",
+        bool(receipt.artifact.files)
+        and manifest["artifact"]["files"] == sorted(list(f) for f in receipt.artifact.files)
+        and manifest["artifact"]["files"] == sorted(document["artifact"]["files"]),
     )
     check(
         "S5 the run's checkpoints are eligible for a full resume",
