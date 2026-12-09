@@ -69,6 +69,7 @@ from packages.litellm_client.secret_manager_integration import (
 )
 
 from app.artifacts.local_artifact_resolver import resolve_local_artifact
+from app.model_versions.tool_call_parser import TOOL_CALL_PARSERS, infer_tool_call_parser
 
 __all__ = [
     "API_KEY_ENVIRONMENT_VARIABLE",
@@ -161,7 +162,7 @@ VLLM_SERVING_ERROR_CODES: Final = (
     "serving_flag_not_allowed",
     "serving_value_invalid",
     "telemetry_refused",
-    "tool_parser_unknown",
+    "tool_parser_mismatch",
     "unsafe_weight_format",
     "vllm_config_drifted",
     "vllm_config_rejected",
@@ -209,6 +210,9 @@ class VerifiedArtifactRef:
     approved_root: Path
     source_uri: str
     registry_weights_digest: str
+    # FTF-1006-P2: the engine tool-call parser RECORDED on the approved model version by import
+    # validation (None: the version is served without tool calls). Never a caller's value.
+    tool_call_parser: str | None = None
 
 
 @dataclass(frozen=True)
@@ -534,17 +538,23 @@ def _chat_template(directory: Path) -> str | None:
 
 
 def derive_tool_call_parser(directory: Path) -> str | None:
-    """FTF-1006-P2: the engine tool-call parser for the chat template of a VERIFIED model
-    directory, or None when the template renders no tools (the deployment then serves no tool
-    calls). A template that renders tools must carry the call markup of exactly one pinned
-    parser; anything else is refused before a launch, never guessed."""
-    template = _chat_template(directory)
-    if template is None or _RENDERS_TOOLS.search(template) is None:
+    """FTF-1006-P2: the engine tool-call parser the chat template of a VERIFIED model directory
+    calls for, by the same pinned inference import validation recorded it with, or None."""
+    return infer_tool_call_parser(_chat_template(directory))
+
+
+def _confirmed_tool_call_parser(recorded: str | None, directory: Path) -> str | None:
+    """The parser a deployment is compiled with: the model version's RECORDED parser, and only
+    when the verified files still derive the same one. No record means no tool calls, whatever
+    the files say (a version imported before the record existed). A record the files do not
+    confirm is refused: the files are not the ones the record was made from."""
+    if recorded is None:
         return None
-    parsers = [parser for markup, parser in TOOL_CALL_MARKUP if markup in template]
-    if len(parsers) != 1:
-        raise _fail("tool_parser_unknown", "template_tool_markup_matches_no_single_pinned_parser")
-    return parsers[0]
+    if recorded not in TOOL_CALL_PARSERS:
+        raise _fail("serving_value_invalid", "tool_call_parser_not_pinned")
+    if derive_tool_call_parser(directory) != recorded:
+        raise _fail("tool_parser_mismatch", "verified_template_does_not_derive_the_recorded_parser")
+    return recorded
 
 
 def _check_adapters(
@@ -577,17 +587,10 @@ def _check_adapters(
 
 # -- argv ----------------------------------------------------------------------------------------
 
-# FTF-1006-P2: the engine tool-call parsers a deployment can be started with (names of the pinned
-# release, which re-checks them with its own serve parser in `validate_with_pinned_vllm`).
-TOOL_CALL_PARSERS: Final = ("hermes", "llama3_json", "mistral")
-# The call markup a chat template renders -> the parser that reads that markup back. A template is
-# tool-capable when it reads the `tools` variable at all.
-TOOL_CALL_MARKUP: Final = (
-    ("<tool_call>", "hermes"),
-    ("<|python_tag|>", "llama3_json"),
-    ("[TOOL_CALLS]", "mistral"),
-)
-_RENDERS_TOOLS: Final = re.compile(r"\btools\b")
+# FTF-1006-P2: the engine tool-call parsers a deployment can be started with are the pinned table's
+# (app/model_versions/tool_call_parser.py: the names import validation records). The pinned
+# release re-checks the compiled name against its own parser registry in
+# `validate_with_pinned_vllm`.
 
 # Options the compiler emits, with the value check the guard re-applies. Flags take no value.
 _FLAGS: Final = frozenset(
@@ -752,13 +755,14 @@ def compile_serving_inputs(
     adapters: Sequence[ApprovedAdapterRef] = (),
 ) -> CompiledServingInputs:
     """Compiles one approved serving configuration into vLLM process inputs (see module doc).
-    FTF-1006-P2: the tool-call parser is derived here from the verified template; no caller
-    supplies one."""
+    FTF-1006-P2: the approved version's RECORDED tool-call parser (`artifact.tool_call_parser`;
+    the request refuses every tool key) is compiled in only when the verified template derives
+    the same one."""
     config = _checked_config(request, declaration, artifact)
     model_path = _verified_directory(artifact, declaration)
     _check_model_directory(model_path)
     resolved_adapters = _check_adapters(config, artifact, adapters, declaration)
-    parser = derive_tool_call_parser(model_path)
+    parser = _confirmed_tool_call_parser(artifact.tool_call_parser, model_path)
     return _assemble(config, declaration, artifact, model_path, resolved_adapters, parser)
 
 
@@ -768,7 +772,6 @@ def plan_serving_inputs(
     declaration: ServingDeclaration,
     artifact: VerifiedArtifactRef,
     adapters: Sequence[ApprovedAdapterRef] = (),
-    tool_call_parser: str | None = None,
 ) -> CompiledServingInputs:
     """FTF-1003-P4: for a controller that cannot read the artifact (it sits on a cluster volume):
     every check that needs no file, and the exact identity -- `serving_config_sha256` -- that the
@@ -805,7 +808,9 @@ def plan_serving_inputs(
         if not _DIGEST.fullmatch(ref.registry_weights_digest):
             raise _fail("artifact_digest_mismatch", "registry_digest_malformed")
         resolved.append((ref.name, _planned_directory(ref), ref.registry_weights_digest))
-    return _assemble(config, declaration, artifact, model_path, resolved, tool_call_parser)
+    # FTF-1006-P2: the recorded parser is planned as it stands; the pod confirms it against the
+    # verified template (`compile_serving_inputs`) or refuses
+    return _assemble(config, declaration, artifact, model_path, resolved, artifact.tool_call_parser)
 
 
 def _planned_directory(ref: VerifiedArtifactRef | ApprovedAdapterRef) -> Path:

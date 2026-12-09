@@ -106,6 +106,7 @@ class SqlServingStore:
                 model_version_id=str(approved.version.id),
                 weights_digest=str(approved.version.weights_digest),
                 source_uri=approved.artifact.source_uri,
+                tool_call_parser=approved.version.tool_call_parser,
             )
 
     def approve_adapter(

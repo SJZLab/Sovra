@@ -177,6 +177,8 @@ class ApprovedVersion:
     model_version_id: str
     weights_digest: str
     source_uri: str
+    # FTF-1006-P2: the tool-call parser recorded on the version (None: no tool calls served)
+    tool_call_parser: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1060,6 +1062,7 @@ class ServingController:
             approved_root=roots[0],
             source_uri=approved.source_uri,
             registry_weights_digest=approved.weights_digest,
+            tool_call_parser=approved.tool_call_parser,
         )
         declaration = self._settings.declaration()
 
