@@ -1,18 +1,34 @@
 #!/usr/bin/env python3
-"""FTF-H012-P4-F1 -- no `async def` route handler without an `await`.
+"""FTF-H012-P4-F1 -- every `async def` route handler is listed, with a class its body matches.
 
 The API runs one uvicorn process with one event loop (infra/internal/factory/api.sh). An
-`async def` handler runs ON that loop, so if it awaits nothing it does all of its work there:
-every synchronous database query, network read or secret fetch inside it stalls every other
-request in the process until it returns. FastAPI runs a plain `def` handler in its threadpool
-instead. A handler that only does blocking work must therefore be `def` (or hand its blocking
-work to `run_in_threadpool`).
+`async def` handler runs ON that loop: any synchronous database query, network read or secret
+fetch inside it -- before or after an `await` -- stalls every other request in the process
+until it returns. FastAPI runs a plain `def` handler in its threadpool instead.
 
-The check walks every route that the REAL `app.main.create_app()` registers (descending
-through FastAPI's lazily-included routers) and fails on an `async def` endpoint whose own body
-contains no `await`, `async for` or `async with`. Only `EXCEPTIONS` may hold one: each entry
-names its module and handler and gives its reason. An entry that no longer matches a
-handler fails too, so the list only ever shrinks.
+The check walks every route the REAL `app.main.create_app()` registers (descending through
+FastAPI's lazily-included routers; the number of routes walked is pinned, so a walk that loses
+routes fails) and fails on:
+
+* an `async def` handler that is not in `ASYNC_HANDLERS` (a new one is RED at once);
+* a listed handler that is gone or no longer `async def` (the list only shrinks);
+* a listed handler whose class does not match what `classify` reads from its body;
+* a handler in `NO_BLOCKING_MODULES` listed as anything but `truly_async`.
+
+Classes (`classify`, from the handler's own body; a nested function's body is not its own):
+
+* `no_await_db` -- awaits nothing; synchronous database work on the loop.
+* `no_await_net` -- awaits nothing; also a synchronous network, secret-manager or object-store
+  call (a call named in `NET_CALLS`) on the loop.
+* `awaits_then_blocks` -- awaits (typically the request body), and also makes a blocking call
+  (database or `NET_CALLS`) that is not awaited.
+* `truly_async` -- awaits, and every blocking step it makes is awaited (e.g. handed to
+  `run_in_threadpool`).
+
+A body that matches none of these (it awaits nothing and makes no recognised blocking call)
+classifies as `unknown`, which no entry may carry: the rule is extended, never bypassed.
+docs/implementation/async-handler-inventory.md lists each entry with what it blocks on and
+the worst case. The control plane slices the fixes; a fixed handler leaves this list.
 
 Run directly: python3 tests/security/async_handler_check.py
 """
@@ -30,67 +46,159 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
 
-# Await-less `async def` handlers that already existed on main when this check landed
-# (707b6f471). Each is the control plane's to slice. Fixing one means deleting its line here
-# (a stale line fails the check). The ingestion module is never on this list.
-_SLICED = (
-    "synchronous database or provider work on the event loop; existed before this check, "
-    "sliced by the control plane (FTF-H012-P4-F1 report)"
-)
-EXCEPTIONS: dict[tuple[str, str], str] = {
-    (module, handler): _SLICED
-    for module, handlers in {
-        "app/artifacts/artifact_routes.py": (
-            "accept", "archive", "get_one", "list_all", "ready", "revoke",
-        ),
-        "app/auth/my_role_routes.py": ("my_role",),
-        "app/budget/budget_policy_routes.py": ("get_one", "history"),
-        "app/component_bindings/component_binding_routes.py": (
-            "component_status", "get_one", "list_all", "validate",
-        ),
-        "app/costs/cost_profile_routes.py": ("get_one", "list_one", "search", "verify"),
-        "app/datasets/dataset_mapping_routes.py": ("list_mappings", "read_mapping"),
-        "app/datasets/dataset_quality_routes.py": (
-            "read_issue", "read_issues", "read_report", "read_resolutions",
-        ),
-        "app/datasets/dataset_routes.py": ("get_one", "list_all"),
-        "app/datasets/dataset_source_connection_routes.py": ("get_one", "list_all", "revoke"),
-        "app/datasets/dataset_split_manifest_routes.py": ("list_manifests", "read_manifest"),
-        "app/datasets/direct_object_storage_upload_routes.py": ("read_one", "read_parts"),
-        "app/evaluation/evaluation_case_routes.py": ("get_one", "list_page"),
-        "app/evaluation/evaluation_run_routes.py": ("get_engine_evidence",),
-        "app/evaluation/evaluation_suite_routes.py": ("get_one", "list_all"),
-        "app/litellm/connection_routes.py": (
-            "get_one", "list_all", "models", "registration_capability", "revoke", "validate",
-        ),
-        "app/litellm/model_capability_routes.py": ("read_capabilities",),
-        "app/litellm/model_catalog_mapping_routes.py": ("read_changes", "read_mapping"),
-        "app/litellm/model_catalog_routes.py": ("catalog",),
-        "app/model_versions/model_import_routes.py": ("get_one", "list_all"),
-        "app/model_versions/model_role_routes.py": ("actions", "list_assignments"),
-        "app/model_versions/model_version_routes.py": ("get_one", "list_all"),
-        "app/projects/project_routes.py": ("archive", "get_one", "list_all"),
-        "app/reviews/review_export_routes.py": ("get_export", "list_exports"),
-        "app/reviews/review_queue_routes.py": (
-            "get_queue", "list_items", "list_queues", "reconcile", "sync_reviewers",
-        ),
-        "app/target_connectors/agent_manifest_routes.py": ("get_one", "list_all"),
-        "app/target_connectors/discovered_agent_candidate_routes.py": ("get_one", "list_all"),
-        "app/target_connectors/discovered_agent_candidate_selection_routes.py": ("select",),
-        "app/target_connectors/manifest_evidence_routes.py": ("get_one", "list_all"),
-        "app/target_connectors/target_application_connection_routes.py": (
-            "get_one", "list_all", "revoke",
-        ),
-        "app/target_connectors/target_source_snapshot_routes.py": ("get_one", "list_all"),
-        "app/tools/critical_behavior_requirement_routes.py": ("list_requirements",),
-        "app/tools/tool_definition_routes.py": ("get_one", "list_all"),
-        "app/training/training_experiment_routes.py": ("get_experiment", "list_experiments"),
-    }.items()
-    for handler in handlers
-}  # fmt: skip
+# Routes create_app() registers. A change is a reviewed edit here, never a silent loss.
+EXPECTED_ROUTES = 150
 
-# Modules whose handlers may never be excepted (fixed in FTF-H012-P4-F1).
-NEVER_EXCEPTED = frozenset({"app/datasets/dataset_source_ingestion_routes.py"})
+CLASSES = frozenset({"no_await_db", "no_await_net", "awaits_then_blocks", "truly_async"})
+
+# Synchronous calls that open a database session: the app's session entry points, and the
+# upload routes' `load` closure (which opens one).
+DB_CALLS = frozenset(
+    {"tenant_scoped_session_for", "execute_tenant_scoped", "create_upload_session", "load"}
+)
+# Calls that reach the network, a secret manager or the object store (each traced in
+# docs/implementation/async-handler-inventory.md).
+NET_CALLS = frozenset(
+    {
+        "validate_connection",
+        "discover_models",
+        "secret_manager_config_factory",
+        "build_access_snapshot",
+        "discovery_function",
+        "probe_lookup",
+        "probe_functions[probe_type]",
+        "verify_cost_profile",
+        "_storage",
+        "review_probe",
+        "verify_and_complete",
+        "validate_component_binding",
+        "select_discovered_agent_candidate",
+        "create_target_source_snapshot",
+        "capture_and_create_github_source_snapshot",
+        "create_discovered_agent_candidate",
+        "storage_factory",
+        "run_ingestion_step",
+        "start_ingestion",
+    }
+)
+
+# Modules whose handlers may only be `truly_async` (fixed in FTF-H012-P4-F1).
+NO_BLOCKING_MODULES = frozenset({"app/datasets/dataset_source_ingestion_routes.py"})
+
+_DB, _NET, _AWB, _OK = "no_await_db", "no_await_net", "awaits_then_blocks", "truly_async"
+
+# Every async handler on main when this check landed (707b6f471) except the four ingestion
+# handlers FTF-H012-P4-F1 made `def`. (module, handler) -> class.
+ASYNC_HANDLERS: dict[tuple[str, str], str] = {
+    (module, handler): cls
+    for module, entries in {
+        "app/artifacts/artifact_routes.py": {
+            "accept": _DB, "archive": _DB, "create": _AWB, "get_one": _DB, "list_all": _DB,
+            "ready": _DB, "revoke": _DB, "update": _AWB,
+        },
+        "app/auth/my_role_routes.py": {"my_role": _DB},
+        "app/budget/budget_policy_routes.py": {
+            "create": _AWB, "get_one": _DB, "history": _DB, "release": _AWB, "reserve": _AWB,
+            "revise": _AWB,
+        },
+        "app/component_bindings/component_binding_routes.py": {
+            "component_status": _DB, "create": _AWB, "get_one": _DB, "list_all": _DB,
+            "update": _AWB, "validate": _NET,
+        },
+        "app/costs/cost_profile_routes.py": {
+            "create": _AWB, "get_one": _DB, "list_one": _DB, "search": _DB, "verify": _NET,
+        },
+        "app/datasets/dataset_mapping_routes.py": {
+            "approve": _AWB, "list_mappings": _DB, "preview": _AWB, "probe": _AWB,
+            "propose": _AWB, "read_mapping": _DB, "reject": _AWB, "worksheets": _AWB,
+        },
+        "app/datasets/dataset_quality_routes.py": {
+            "read_issue": _DB, "read_issues": _DB, "read_report": _DB, "read_resolutions": _DB,
+            "resolve": _AWB,
+        },
+        "app/datasets/dataset_routes.py": {"get_one": _DB, "list_all": _DB},
+        "app/datasets/dataset_source_connection_routes.py": {
+            "authorize": _AWB, "create": _AWB, "get_one": _DB, "list_all": _DB, "revoke": _DB,
+            "update": _AWB,
+        },
+        "app/datasets/dataset_source_ingestion_routes.py": {"create": _OK},
+        "app/datasets/dataset_split_manifest_routes.py": {
+            "approve": _AWB, "list_manifests": _DB, "read_manifest": _DB, "reject": _AWB,
+        },
+        "app/datasets/direct_object_storage_upload_routes.py": {
+            "create": _AWB, "finalize": _AWB, "part_urls": _AWB, "read_one": _DB,
+            "read_parts": _NET,
+        },
+        "app/evaluation/evaluation_case_routes.py": {
+            "get_one": _DB, "import_batch": _AWB, "list_page": _DB, "patch_one": _AWB,
+        },
+        "app/evaluation/evaluation_run_routes.py": {"get_engine_evidence": _DB},
+        "app/evaluation/evaluation_suite_routes.py": {
+            "create": _AWB, "get_one": _DB, "list_all": _DB, "lock_endpoint": _AWB,
+            "update": _AWB,
+        },
+        "app/litellm/connection_routes.py": {
+            "create": _AWB, "get_one": _DB, "list_all": _DB, "models": _NET,
+            "registration_capability": _NET, "revoke": _DB, "update": _AWB, "validate": _NET,
+        },
+        "app/litellm/model_capability_routes.py": {"read_capabilities": _NET},
+        "app/litellm/model_catalog_mapping_routes.py": {
+            "read_changes": _DB, "read_mapping": _DB, "write_mapping": _AWB,
+        },
+        "app/litellm/model_catalog_routes.py": {"catalog": _NET, "probe": _AWB},
+        "app/model_versions/model_import_routes.py": {
+            "enqueue": _AWB, "get_one": _DB, "list_all": _DB,
+        },
+        "app/model_versions/model_role_routes.py": {
+            "actions": _DB, "assign": _AWB, "list_assignments": _DB, "revoke": _AWB,
+        },
+        "app/model_versions/model_version_routes.py": {
+            "create": _AWB, "get_one": _DB, "list_all": _DB,
+        },
+        "app/projects/project_routes.py": {
+            "archive": _DB, "create": _AWB, "get_one": _DB, "list_all": _DB, "ui_state": _AWB,
+            "update": _AWB,
+        },
+        "app/reviews/review_export_routes.py": {
+            "create_export": _AWB, "get_export": _DB, "list_exports": _DB,
+        },
+        "app/reviews/review_queue_routes.py": {
+            "create_queue": _AWB, "get_queue": _DB, "list_items": _DB, "list_queues": _DB,
+            "reconcile": _DB, "respond": _AWB, "sync_reviewers": _DB,
+        },
+        "app/target_connectors/agent_manifest_routes.py": {
+            "create": _AWB, "get_one": _DB, "list_all": _DB, "lock_endpoint": _AWB,
+            "submit_for_review_endpoint": _AWB, "update_content": _AWB,
+        },
+        "app/target_connectors/discovered_agent_candidate_routes.py": {
+            "create": _AWB, "get_one": _DB, "list_all": _DB,
+        },
+        "app/target_connectors/discovered_agent_candidate_selection_routes.py": {"select": _NET},
+        "app/target_connectors/github_branch_ref_routes.py": {
+            "list_branches_endpoint": _AWB, "resolve_ref_endpoint": _AWB,
+        },
+        "app/target_connectors/github_repository_listing_routes.py": {"list_repositories": _AWB},
+        "app/target_connectors/github_source_snapshot_routes.py": {"capture": _AWB},
+        "app/target_connectors/manifest_evidence_routes.py": {
+            "create": _AWB, "get_one": _DB, "list_all": _DB,
+        },
+        "app/target_connectors/target_application_connection_routes.py": {
+            "create": _AWB, "get_one": _DB, "list_all": _DB, "revoke": _DB, "update": _AWB,
+        },
+        "app/target_connectors/target_source_snapshot_routes.py": {
+            "create": _AWB, "get_one": _DB, "list_all": _DB,
+        },
+        "app/tools/critical_behavior_requirement_routes.py": {"list_requirements": _DB},
+        "app/tools/tool_definition_routes.py": {
+            "create": _AWB, "edit": _AWB, "get_one": _DB, "list_all": _DB,
+        },
+        "app/training/training_estimate_routes.py": {"estimate": _AWB},
+        "app/training/training_experiment_routes.py": {
+            "create_experiment": _AWB, "get_experiment": _DB, "list_experiments": _DB,
+        },
+    }.items()
+    for handler, cls in entries.items()
+}  # fmt: skip
 
 
 def _module_of(fn: Callable[..., Any]) -> str:
@@ -101,23 +209,36 @@ def _module_of(fn: Callable[..., Any]) -> str:
         return source.as_posix()
 
 
-def awaits_nothing(fn: Callable[..., Any]) -> bool:
-    """True for an `async def` whose own body has no await / async for / async with.
+def _own(node: ast.AST) -> Iterable[ast.AST]:
+    """The nodes of a function's own body: a nested function never runs on its frame."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            continue
+        yield child
+        yield from _own(child)
 
-    A nested function's awaits do not count: they never run on the handler's own frame."""
+
+def classify(fn: Callable[..., Any]) -> str | None:
+    """The class of an `async def` handler's body (None for a plain `def`); `unknown` when it
+    matches no class."""
     if not inspect.iscoroutinefunction(fn):
-        return False
-    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-    handler = tree.body[0]
+        return None
+    handler = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+    nodes = list(_own(handler))
+    awaited = {id(n.value) for n in nodes if isinstance(n, ast.Await)}
+    awaits = any(isinstance(n, ast.Await | ast.AsyncFor | ast.AsyncWith) for n in nodes)
+    called = {
+        ast.unparse(n.func) for n in nodes if isinstance(n, ast.Call) and id(n) not in awaited
+    }
+    net = bool(called & NET_CALLS)
+    blocking = net or bool(called & DB_CALLS)
+    if not awaits:
+        return _NET if net else (_DB if blocking else "unknown")
+    return _AWB if blocking else _OK
 
-    def own(node: ast.AST) -> Iterable[ast.AST]:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
-                continue
-            yield child
-            yield from own(child)
 
-    return not any(isinstance(n, ast.Await | ast.AsyncFor | ast.AsyncWith) for n in own(handler))
+def awaits_nothing(fn: Callable[..., Any]) -> bool:
+    return classify(fn) in (_DB, _NET, "unknown")
 
 
 def routes_of(app: Any) -> list[Any]:
@@ -139,66 +260,65 @@ def routes_of(app: Any) -> list[Any]:
     return found
 
 
-def blocking_handlers(app: Any) -> set[tuple[str, str]]:
-    """(module, handler) of every await-less `async def` endpoint the app registers."""
-    return {
-        (_module_of(route.endpoint), route.endpoint.__name__)
-        for route in routes_of(app)
-        if awaits_nothing(route.endpoint)
-    }
+def async_handlers(app: Any) -> dict[tuple[str, str], str]:
+    """(module, handler) -> class, for every `async def` endpoint the app registers."""
+    found: dict[tuple[str, str], str] = {}
+    for route in routes_of(app):
+        cls = classify(route.endpoint)
+        if cls is not None:
+            found[(_module_of(route.endpoint), route.endpoint.__name__)] = cls
+    return found
 
 
 def violations(
-    app: Any, exceptions: dict[tuple[str, str], str] = EXCEPTIONS
+    app: Any,
+    listed: dict[tuple[str, str], str] = ASYNC_HANDLERS,
+    expected_routes: int | None = EXPECTED_ROUTES,
 ) -> tuple[int, list[str]]:
-    """(routes inspected, problems): an unexcepted await-less async handler, a stale or
-    unreasoned exception, or an exception in a module that may never have one."""
-    routes = routes_of(app)
-    found = blocking_handlers(app)
-    problems = [
-        f"{module}: `async def {handler}` awaits nothing -- make it `def` or move its "
-        "blocking work to run_in_threadpool"
-        for module, handler in sorted(found - set(exceptions))
-    ]
+    """(routes walked, problems)."""
+    routes = len(routes_of(app))
+    found = async_handlers(app)
+    problems = []
+    if expected_routes is not None and routes != expected_routes:
+        problems.append(f"walked {routes} routes, expected {expected_routes}")
+    for (module, handler), cls in sorted(found.items()):
+        entry = listed.get((module, handler))
+        if entry is None:
+            problems.append(
+                f"{module}: `async def {handler}` ({cls}) is not listed -- make it `def`, or move "
+                "its blocking work to run_in_threadpool and list it truly_async"
+            )
+        elif entry not in CLASSES:
+            problems.append(f"{module}: `{handler}` listed with an unknown class {entry!r}")
+        elif entry != cls:
+            problems.append(f"{module}: `{handler}` listed {entry}, its body is {cls}")
+        if entry is not None and module in NO_BLOCKING_MODULES and entry != _OK:
+            problems.append(f"{module}: `{handler}` may only be truly_async")
     problems += [
-        f"{module}: exception for `{handler}` matches no await-less async handler -- delete it"
-        for module, handler in sorted(set(exceptions) - found)
+        f"{module}: `{handler}` is listed but is no longer an async handler -- delete its line"
+        for module, handler in sorted(set(listed) - set(found))
     ]
-    problems += [
-        f"{module}: exception for `{handler}` gives no reason"
-        for (module, handler), reason in sorted(exceptions.items())
-        if not reason.strip()
-    ]
-    problems += [
-        f"{module}: `{handler}` may never be excepted"
-        for module, handler in sorted(exceptions)
-        if module in NEVER_EXCEPTED
-    ]
-    return len(routes), problems
+    return routes, problems
 
 
 def _real_app() -> Any:
-    sys.path.insert(0, str(ROOT))
-    sys.path.insert(0, str(API_ROOT))
-    sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+    for path in (ROOT, API_ROOT, ROOT / "tests" / "tasks"):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
     import test_ftf_0103a as t0103a
 
     return t0103a._build_real_app()
 
 
 def main() -> int:
-    inspected, problems = violations(_real_app())
-    if inspected < 100:
-        problems.append(f"only {inspected} routes found: the route walk is broken")
+    routes, problems = violations(_real_app())
     if problems:
-        print(f"async handler check: {len(problems)} problem(s) over {inspected} routes")
+        print(f"async handler check: {len(problems)} problem(s) over {routes} routes")
         for problem in problems:
             print("  FAIL " + problem)
         return 1
-    print(
-        f"async handler check: {inspected} routes, no unexcepted await-less async handler "
-        f"({len(EXCEPTIONS)} excepted, sliced)"
-    )
+    counts = {c: sum(v == c for v in ASYNC_HANDLERS.values()) for c in sorted(CLASSES)}
+    print(f"async handler check: {routes} routes, {len(ASYNC_HANDLERS)} async handlers {counts}")
     return 0
 
 

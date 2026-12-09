@@ -926,6 +926,10 @@ def _end_cancelled(
 
 # SQLSTATE of a CHECK constraint, and of the ingestion guard trigger (migrations 0050, 0061).
 CHECK_VIOLATION = "23514"
+# The refusals that mean "this row is already final" (migration 0061).
+FINAL_ROW_REFUSALS = frozenset(
+    {"tr_dataset_source_ingestions_update_guard_final", "ck_dataset_source_ingestions_cancel"}
+)
 
 
 def cancel_ingestion(
@@ -944,9 +948,10 @@ def cancel_ingestion(
     row for this caller) or `ingestion_not_cancellable` (final, or already cancelled).
 
     The row lock in `store.request_cancel` decides the race with a completing step. Should the
-    database still refuse the write -- `ck_dataset_source_ingestions_cancel` or the final-state
-    trigger, both SQLSTATE 23514 -- the row was already final: the same typed refusal, never an
-    untyped error (FTF-H012-P4-F1)."""
+    database still refuse the write because the row is already final -- the final-state trigger
+    or `ck_dataset_source_ingestions_cancel`, SQLSTATE 23514 with one of `FINAL_ROW_REFUSALS` --
+    it is the same typed refusal, never an untyped error (FTF-H012-P4-F1). Any other refusal
+    (the frozen-column guard, another CHECK) propagates: it is a bug, not a race."""
     try:
         with tenant_scoped_session_for(session_factory, context) as session:
             row, ended = store.request_cancel(
@@ -964,8 +969,12 @@ def cancel_ingestion(
             expires_at = store._aware(row.expires_at)
             content_type, encoding = row.extract_content_type, row.extract_encoding
     except IntegrityError as exc:
-        if getattr(exc.orig, "sqlstate", None) != CHECK_VIOLATION:
-            raise
+        diag = getattr(exc.orig, "diag", None)
+        if (
+            getattr(exc.orig, "sqlstate", None) != CHECK_VIOLATION
+            or getattr(diag, "constraint_name", None) not in FINAL_ROW_REFUSALS
+        ):
+            raise  # any other refusal is a bug to see, never a lost race
         raise store.IngestionStoreError("ingestion_not_cancellable") from exc
     if ended and runtime is not None:
         try:

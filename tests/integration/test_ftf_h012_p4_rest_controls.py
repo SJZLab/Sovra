@@ -26,10 +26,14 @@ L4  the completion race on PostgreSQL row locks, both orders: cancel before the 
     `completed` with its dataset, the cancel 409
 L9  the same race as two live PostgreSQL transactions, one holding the row uncommitted while the
     other acts (FTF-H012-P4-F1): completion holds / cancel arrives (the cancel waits, 409);
-    the same without the cancel's row lock (the CHECK fires; still the typed 409, no 500);
+    the same without the cancel's row lock (the final-state trigger refuses; still the typed
+    409, no 500);
     cancel holds / completion arrives (completion waits, ends cancelled, no dataset);
     record_outcome holds / cancel arrives (blocked: the cancel waits, then ends it at once;
     failed: 409); cancel holds / the step fails (record_outcome waits, ends cancelled)
+L10 tenant context and row-level security hold on the threadpool: two organizations' list and
+    read requests, interleaved on 16 threads while a step runs, each see only their own
+    ingestion; the other's is 404
 L5  de-duplication across 1-part steps on a declared record key: the Dataset is every distinct
     record once, in order (an independent rendering), `duplicates_dropped` exact; the same key
     with other content (in a later step) -> `failed` / `source_changed`, nothing stored
@@ -850,11 +854,38 @@ def _run(migration_url: str, app_password: str) -> None:
         def release_after(go: threading.Event, seconds: float = HOLD_S) -> None:
             threading.Timer(seconds, go.set).start()
 
+        def watch_locks() -> tuple[threading.Event, list[int]]:
+            """Polls pg_locks (readable by every role) for a row-lock request not yet granted
+            while an order runs: the proof that one transaction really waited on the
+            other, not merely that a thread was slow."""
+            stop, seen = threading.Event(), []
+            query = text(
+                # A row-lock wait is a wait on the holder's transaction id (`database` is NULL).
+                "SELECT count(*) FROM pg_locks "
+                "WHERE NOT granted AND locktype IN ('transactionid', 'tuple')"
+            )
+
+            def poll() -> None:
+                with owner_engine.connect() as conn:
+                    while not stop.is_set():
+                        waiting = conn.execute(query).scalar_one()
+                        conn.rollback()
+                        if waiting:
+                            seen.append(waiting)
+                        stop.wait(0.02)
+
+            threading.Thread(target=poll, daemon=True).start()
+            return stop, seen
+
+        joining: list[Any] = []
+        lock_waits: dict[str, list[int]] = {}
+
         # (a) completion holds the row, the cancel arrives: the cancel waits, then 409.
         ra = connect(grant("small"))
         status, created = start(ra, "l9-key-0001")
         ing_a = created["id"]
         count = datasets()
+        stop, lock_waits["a"] = watch_locks()
         held, go, restore = holding("complete_ingestion")
         try:
             runner, ran_a = background(lambda: run(ra, ing_a))
@@ -868,6 +899,7 @@ def _run(migration_url: str, app_password: str) -> None:
         finally:
             go.set()
             restore()
+            stop.set()
         check(
             f"L9a completion holds, cancel arrives: the cancel waited on the lock ({waiting}), "
             f"then 409 ingestion_not_cancellable ({cancelled_a[0][0] if cancelled_a else None}); "
@@ -884,13 +916,14 @@ def _run(migration_url: str, app_password: str) -> None:
         )
 
         # (a') the same race with the cancel's row lock taken away in-process: the database's own
-        # ck_dataset_source_ingestions_cancel fires on the completed row, and the route still
+        # final-state trigger refuses the write on the completed row, and the route still
         # answers its typed 409 -- never a 500.
         rb = connect(grant("small"))
         status, created = start(rb, "l9-key-0002")
         ing_b = created["id"]
         count = datasets()
         saved_fetch = store._fetch
+        stop, lock_waits["a'"] = watch_locks()
         held, go, restore = holding("complete_ingestion")
         try:
             runner, ran_b = background(lambda: run(rb, ing_b))
@@ -904,8 +937,9 @@ def _run(migration_url: str, app_password: str) -> None:
             go.set()
             store._fetch = saved_fetch
             restore()
+            stop.set()
         check(
-            f"L9a' without the cancel's row lock the CHECK fires on the completed row and the route "
+            f"L9a' without the cancel's row lock the final-state trigger refuses the write on the completed row and the route "
             f"answers 409 ingestion_not_cancellable, not a 500 ({cancelled_b[0][0] if cancelled_b else None})",
             got
             and cancelled_b
@@ -921,6 +955,7 @@ def _run(migration_url: str, app_password: str) -> None:
         status, created = start(rc, "l9-key-0003")
         ing_c = created["id"]
         count = datasets()
+        stop, lock_waits["b"] = watch_locks()
         held, go, restore = holding("request_cancel")
         saved_finalize = service._finalize
         cancelled_c: list[Any] = []
@@ -929,8 +964,8 @@ def _run(migration_url: str, app_password: str) -> None:
 
         def finalize_then_hold(*a: Any, **k: Any) -> Any:
             result = saved_finalize(*a, **k)
-            _, out = background(lambda: cancel(rc, ing_c))
-            cancelled_c.append(out)
+            joining.append(background(lambda: cancel(rc, ing_c)))
+            cancelled_c.append(joining[-1][1])
             held.wait(IN_FLIGHT_S)
             release_after(go)
             return result
@@ -951,7 +986,9 @@ def _run(migration_url: str, app_password: str) -> None:
             service._finalize = saved_finalize
             store.complete_ingestion = saved_complete
             restore()
-        time.sleep(0.2)
+            stop.set()
+        for pending, _ in joining:
+            pending.join(IN_FLIGHT_S)
         answer_c = cancelled_c[0][0][0] if cancelled_c and cancelled_c[0] else None
         check(
             f"L9b cancel holds, completion arrives: the completion waited on the lock "
@@ -977,6 +1014,7 @@ def _run(migration_url: str, app_password: str) -> None:
         status, created = start(rd, "l9-key-0004")
         ing_d = created["id"]
         api.plan = [(503, {})]
+        stop, lock_waits["c"] = watch_locks()
         held, go, restore = holding("record_outcome")
         try:
             runner, ran_d = background(lambda: run(rd, ing_d))
@@ -991,6 +1029,7 @@ def _run(migration_url: str, app_password: str) -> None:
             go.set()
             api.plan = []
             restore()
+            stop.set()
         answer_d = cancelled_d[0][0] if cancelled_d else None
         check(
             f"L9c record_outcome holds, cancel arrives: the cancel waited ({waiting}), then "
@@ -1011,6 +1050,7 @@ def _run(migration_url: str, app_password: str) -> None:
         status, created = start(re_, "l9-key-0005")
         ing_e = created["id"]
         api.plan = [(404, {})]
+        stop, lock_waits["c'"] = watch_locks()
         held, go, restore = holding("record_outcome")
         try:
             runner, ran_e = background(lambda: run(re_, ing_e))
@@ -1023,6 +1063,7 @@ def _run(migration_url: str, app_password: str) -> None:
             go.set()
             api.plan = []
             restore()
+            stop.set()
         check(
             f"L9c' a failed outcome holds, cancel arrives: 409 ingestion_not_cancellable "
             f"({cancelled_e[0][0] if cancelled_e else None}), the row stays failed",
@@ -1038,6 +1079,7 @@ def _run(migration_url: str, app_password: str) -> None:
         rf = connect(grant("big"))
         status, created = start(rf, "l9-key-0006")
         ing_f = created["id"]
+        stop, lock_waits["d"] = watch_locks()
         held, go, restore = holding("request_cancel")
         cancelled_f: list[Any] = []
         outcome_wait: list[float] = []
@@ -1045,8 +1087,8 @@ def _run(migration_url: str, app_password: str) -> None:
 
         def cancel_then_fail(name: str, offset: int) -> None:
             if name == "big" and offset == 0 and not cancelled_f:
-                _, out = background(lambda: cancel(rf, ing_f))
-                cancelled_f.append(out)
+                joining.append(background(lambda: cancel(rf, ing_f)))
+                cancelled_f.append(joining[-1][1])
                 held.wait(IN_FLIGHT_S)
                 api.plan = [(404, {})]  # the next page: the collection is gone
 
@@ -1068,7 +1110,9 @@ def _run(migration_url: str, app_password: str) -> None:
             api.plan = []
             store.record_outcome = saved_outcome
             restore()
-        time.sleep(0.2)
+            stop.set()
+        for pending, _ in joining:
+            pending.join(IN_FLIGHT_S)
         answer_f = cancelled_f[0][0][0] if cancelled_f and cancelled_f[0] else None
         check(
             f"L9d cancel holds, the step fails: record_outcome waited "
@@ -1082,6 +1126,81 @@ def _run(migration_url: str, app_password: str) -> None:
             and ran_f.get("status") == "cancelled"
             and row(ing_f)["status"] == "cancelled"
             and nothing_stored(ing_f),
+        )
+
+        check(
+            f"L9 every order really waited on a PostgreSQL row lock (ungranted locks seen in "
+            f"pg_locks: { {k: bool(v) for k, v in lock_waits.items()} })",
+            len(lock_waits) == 6 and all(lock_waits.values()),
+        )
+
+        # ---- L10: tenant context and RLS hold on the threadpool (FTF-H012-P4-F1) -------------------
+        # The ingestion handlers now run on FastAPI's threadpool. Two organizations' requests,
+        # interleaved on many threads while a step runs, each see only their own rows.
+        from concurrent.futures import ThreadPoolExecutor
+
+        org2_admin = "user-org2-admin"
+        status, made = route(
+            "POST",
+            sources("org2", p2_id),
+            {
+                "source_type": "agent_traces",
+                "display_name": f"rest-{uuid.uuid4().hex[:8]}",
+                "allowed_purposes": ["training"],
+                "security_classification": "internal",
+                "connection_config": grant("small"),
+                "credential": json.dumps({"value": f"Bearer {token}"}),
+            },
+            org2_admin,
+        )
+        check(f"fixture: org2 connection created ({status})", status == 201)
+        conn2 = made["id"]
+        status, made2 = route(
+            "POST",
+            f"{sources('org2', p2_id)}/{conn2}/ingestions",
+            {"purpose": "training", "dataset_name": "rest-p4-org2"},
+            org2_admin,
+            "l10-key-0002",
+        )
+        conn1 = connect(grant("small"))
+        status1, made1 = start(conn1, "l10-key-0001")
+        check(
+            f"fixture: one ingestion per organization ({status1}, {status})",
+            (status1, status) == (201, 201),
+        )
+        own = {
+            "org1": (admin, p1_id, conn1, made1["id"]),
+            "org2": (org2_admin, p2_id, conn2, made2["id"]),
+        }
+        busy = connect(grant("big"))
+        status, busy_made = start(busy, "l10-key-0003")
+
+        def probe(label: str) -> list[str]:
+            principal, project, conn, ing = own[label]
+            other = own["org2" if label == "org1" else "org1"][3]
+            base = f"{sources(label, project)}/{conn}/ingestions"
+            problems = []
+            status, listed = route("GET", base, None, principal)
+            ids = {i["id"] for i in listed.get("items", [])} if status == 200 else set()
+            if status != 200 or ids != {ing}:
+                problems.append(f"{label} list {status} {sorted(ids)}")
+            status, one = route("GET", f"{base}/{ing}", None, principal)
+            if status != 200 or one.get("id") != ing:
+                problems.append(f"{label} read own {status}")
+            status, foreign = route("GET", f"{base}/{other}", None, principal)
+            if (status, foreign) != (404, {"detail": "not_found"}):
+                problems.append(f"{label} read other organization's {status}")
+            return problems
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            stepping = pool.submit(run, busy, busy_made["id"])
+            futures = [pool.submit(probe, "org1" if i % 2 else "org2") for i in range(48)]
+            found = [p for f in futures for p in f.result(timeout=120)]
+            stepped = stepping.result(timeout=300)
+        check(
+            f"L10 48 interleaved requests from two organizations on the threadpool while a step "
+            f"runs ({stepped[0]}): each sees only its own ingestion, the other's is 404 ({found[:3]})",
+            found == [] and stepped[0] == 200,
         )
 
         # ---- L5: de-duplication across steps -----------------------------------------------------

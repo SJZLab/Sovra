@@ -1695,49 +1695,58 @@ def part_f() -> None:
     import threading
 
     from fastapi import APIRouter, FastAPI, Request
+    from fastapi.concurrency import run_in_threadpool
     from sqlalchemy.exc import IntegrityError
+
+    from app.db.tenant_context import tenant_scoped_session_for
+
+    def secret_manager_config_factory() -> None:
+        return None
 
     # F1: the security-suite check, on the real app and on a demo app.
     sys.path.insert(0, str(ROOT / "tests" / "security"))
     import async_handler_check as ahc
 
-    inspected, problems = ahc.violations(ahc._real_app())
+    real = ahc._real_app()
+    walked, problems = ahc.violations(real)
     check(
         "F",
-        f"the real app: {inspected} routes, no unexcepted await-less async handler {problems[:3]}",
-        inspected >= 100 and problems == [],
+        f"the real app: {walked} routes walked (pinned {ahc.EXPECTED_ROUTES}), every async "
+        f"handler listed with the class its body has {problems[:3]}",
+        walked == ahc.EXPECTED_ROUTES == 150 and problems == [] and len(ahc.ASYNC_HANDLERS) == 141,
     )
-    check(
-        "F",
-        "no ingestion handler is excepted, and every excepted handler names its reason",
-        not [m for m, _ in ahc.EXCEPTIONS if m in ahc.NEVER_EXCEPTED]
-        and all(reason.strip() for reason in ahc.EXCEPTIONS.values()),
-    )
-    ingestion = [
-        r.endpoint
-        for r in ahc.routes_of(ahc._real_app())
+    ingestion = {
+        r.endpoint.__name__: ahc.classify(r.endpoint)
+        for r in ahc.routes_of(real)
         if ahc._module_of(r.endpoint) == "app/datasets/dataset_source_ingestion_routes.py"
-    ]
+    }
     check(
         "F",
-        f"the five ingestion handlers: only `create` is async, and it awaits "
-        f"({sorted((f.__name__, asyncio.iscoroutinefunction(f)) for f in ingestion)})",
-        sorted((f.__name__, asyncio.iscoroutinefunction(f)) for f in ingestion)
-        == [
-            ("cancel", False),
-            ("create", True),
-            ("list_all", False),
-            ("read_one", False),
-            ("run", False),
-        ]
-        and not any(ahc.awaits_nothing(f) for f in ingestion),
+        f"the five ingestion handlers: four plain def, create truly_async ({ingestion})",
+        ingestion
+        == {
+            "cancel": None,
+            "create": "truly_async",
+            "list_all": None,
+            "read_one": None,
+            "run": None,
+        },
+    )
+    included_only = sum(1 for r in real.routes if type(r).__name__ == "_IncludedRouter")
+    flat = [r for r in real.routes if type(r).__name__ == "APIRoute"]
+    check(
+        "F",
+        f"the walk descends into included routers: {included_only} of them, {len(flat)} routes "
+        f"at the top level, {walked} walked",
+        included_only > 10 and walked > len(flat) + 100,
     )
 
     demo = FastAPI()
 
     @demo.get("/a")
     async def awaitless() -> dict[str, Any]:
-        return {}
+        with tenant_scoped_session_for(None, None):  # type: ignore[arg-type]
+            return {}
 
     @demo.get("/b")
     def plain() -> dict[str, Any]:
@@ -1746,59 +1755,78 @@ def part_f() -> None:
     @demo.get("/c")
     async def awaiting(request: Request) -> dict[str, Any]:
         await request.body()
+        await run_in_threadpool(lambda: tenant_scoped_session_for(None, None))  # type: ignore[arg-type]
         return {}
 
     @demo.get("/d")
-    async def nested() -> dict[str, Any]:
+    async def nested(request: Request) -> dict[str, Any]:
         async def inner() -> None:
             await asyncio.sleep(0)
 
         del inner
-        return {}
+        return {"open": secret_manager_config_factory()}
 
     @demo.get("/e")
-    async def iterating(request: Request) -> dict[str, Any]:
+    async def then_blocks(request: Request) -> dict[str, Any]:
         async for _ in request.stream():
             break
+        tenant_scoped_session_for(None, None)  # type: ignore[arg-type]
         return {}
 
     sub = APIRouter()
 
     @sub.get("/f")
     async def included() -> dict[str, Any]:
-        return {}
+        return {"x": 1}
 
     demo.include_router(sub, prefix="/x")
     here = ahc._module_of(awaitless)
-    found = ahc.blocking_handlers(demo)
+    found = ahc.async_handlers(demo)
+    want = {
+        (here, "awaitless"): "no_await_db",
+        (here, "awaiting"): "truly_async",
+        (here, "nested"): "no_await_net",
+        (here, "then_blocks"): "awaits_then_blocks",
+        (here, "included"): "unknown",
+    }
     check(
         "F",
-        f"the check flags an await-less async handler, one whose only await is in a nested "
-        f"function, and one in an included router; never a def or one that awaits "
-        f"({sorted(found)})",
-        found == {(here, "awaitless"), (here, "nested"), (here, "included")},
+        f"classify: db, net (an await only in a nested function does not count), awaits then "
+        f"blocks, truly async, unknown; an included router's handler is found; a def is not "
+        f"({sorted(found.items())})",
+        found == want,
     )
-    _, unexcepted = ahc.violations(demo, {})
-    reasoned = {(here, n): "why" for n in ("awaitless", "nested", "included")}
-    _, clean = ahc.violations(demo, reasoned)
-    _, stale = ahc.violations(demo, {**reasoned, (here, "gone"): "why"})
-    _, unreasoned = ahc.violations(demo, {**reasoned, (here, "nested"): " "})
-    _, forbidden = ahc.violations(
-        demo, {**reasoned, ("app/datasets/dataset_source_ingestion_routes.py", "run"): "why"}
+    listed = {k: v for k, v in want.items() if v != "unknown"}
+    _, unknown_only = ahc.violations(demo, listed, None)
+    _, new = ahc.violations(demo, {k: v for k, v in listed.items() if k[1] != "awaitless"}, None)
+    _, reclassified = ahc.violations(demo, {**listed, (here, "nested"): "no_await_db"}, None)
+    _, stale = ahc.violations(demo, {**listed, (here, "plain"): "no_await_db"}, None)
+    _, bogus = ahc.violations(demo, {**listed, (here, "included"): "unknown"}, None)
+    count, miscounted = ahc.violations(demo, listed, 99)
+    check(
+        "F",
+        f"each fault is RED: an unlisted (new) handler, a silently reclassified one, a stale "
+        f"line, an invented class, a route count that moved ({unknown_only}, {new}, "
+        f"{reclassified}, {stale}, {bogus}, {miscounted})",
+        len(unknown_only) == 1
+        and "`async def included` (unknown) is not listed" in unknown_only[0]
+        and any("`async def awaitless` (no_await_db) is not listed" in p for p in new)
+        and any("`nested` listed no_await_db, its body is no_await_net" in p for p in reclassified)
+        and any("`plain` is listed but is no longer an async handler" in p for p in stale)
+        and any("unknown class 'unknown'" in p for p in bogus)
+        and any(f"walked {count} routes, expected 99" in p for p in miscounted),
+    )
+    _, blocking = ahc.violations(
+        real,
+        {
+            **ahc.ASYNC_HANDLERS,
+            ("app/datasets/dataset_source_ingestion_routes.py", "create"): "awaits_then_blocks",
+        },
     )
     check(
         "F",
-        f"each unexcepted one fails; a reasoned exception clears it; a stale, unreasoned or "
-        f"ingestion exception fails ({len(unexcepted)}, {clean}, {len(stale)}, "
-        f"{len(unreasoned)}, {len(forbidden)})",
-        len(unexcepted) == 3
-        and all("awaits nothing" in p for p in unexcepted)
-        and clean == []
-        and len(stale) == 1
-        and "gone" in stale[0]
-        and "matches no" in stale[0]
-        and unreasoned == [f"{here}: exception for `nested` gives no reason"]
-        and any("may never be excepted" in p for p in forbidden),
+        f"an ingestion handler may only be truly_async ({blocking})",
+        any("may only be truly_async" in p for p in blocking),
     )
 
     # F2: on one event loop, a /run (and a create) in flight never stops another request.
@@ -1916,11 +1944,24 @@ def part_f() -> None:
         thread.join(10)
 
     # F3: a CHECK or trigger refusal on the cancel's write is the typed refusal, never a 500.
+    class _Diag:
+        def __init__(self, constraint: str | None) -> None:
+            self.constraint_name = constraint
+
     class _PgError(Exception):
-        def __init__(self, sqlstate: str) -> None:
+        def __init__(self, sqlstate: str, constraint: str | None) -> None:
             super().__init__(sqlstate)
             self.sqlstate = sqlstate
+            self.diag = _Diag(constraint)
 
+    cases = {
+        "final trigger": ("23514", "tr_dataset_source_ingestions_update_guard_final"),
+        "cancel CHECK": ("23514", "ck_dataset_source_ingestions_cancel"),
+        "frozen-column guard": ("23514", "tr_dataset_source_ingestions_update_guard_frozen"),
+        "status CHECK": ("23514", "ck_dataset_source_ingestions_status"),
+        "no constraint name": ("23514", None),
+        "a unique violation": ("23505", "ck_dataset_source_ingestions_cancel"),
+    }
     with h1_world() as w:
         w.source = Paged(n=10, page=5)
         cid = rest_connect(w, {**p3.CONFIG, "fields": None})
@@ -1928,24 +1969,28 @@ def part_f() -> None:
         saved_request = store.request_cancel
         got: dict[str, Any] = {}
         try:
-            for state in ("23514", "23505"):
+            for label, (state, constraint) in cases.items():
 
-                def refused(*a: Any, state: str = state, **k: Any) -> Any:
-                    raise IntegrityError("UPDATE", {}, _PgError(state))
+                def refused(
+                    *a: Any, state: str = state, constraint: Any = constraint, **k: Any
+                ) -> Any:
+                    raise IntegrityError("UPDATE", {}, _PgError(state, constraint))
 
                 store.request_cancel = refused
-                got[state] = cancel(w, cid, view["id"])
+                got[label] = cancel(w, cid, view["id"])
         finally:
             store.request_cancel = saved_request
-        check(
-            "F",
-            f"a check violation (CHECK or the final-state trigger, 23514) on the cancel's write "
-            f"is ingestion_not_cancellable; any other integrity error is not swallowed ({got})",
-            got["23514"] == "ingestion_not_cancellable"
-            and str(got["23505"]).startswith("IntegrityError: (")
-            and "23505" in str(got["23505"])
-            and service.CHECK_VIOLATION == "23514",
-        )
+    typed = {k for k, v in got.items() if v == "ingestion_not_cancellable"}
+    raised = {k for k, v in got.items() if str(v).startswith("IntegrityError: (")}
+    check(
+        "F",
+        f"only the already-final refusals (the final-state trigger, the cancel CHECK) on the "
+        f"cancel's write are ingestion_not_cancellable; every other integrity error propagates "
+        f"(typed {sorted(typed)}, raised {sorted(raised)})",
+        typed == {"final trigger", "cancel CHECK"}
+        and raised == set(cases) - typed
+        and service.CHECK_VIOLATION == "23514",
+    )
 
     # F4: the deadline and body budget each default-budget caller reaches the transport with.
     import inspect
