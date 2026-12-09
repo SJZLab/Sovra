@@ -468,6 +468,26 @@ def verify_suite() -> None:
             f"{label}: artifact_location_denied, no request, nothing written ({code} {STORE.requests})",
             code == "artifact_location_denied" and STORE.requests == [] and files == [],
         )
+    # a caller's explicit policy is never replaced by the derived one: it can only tighten
+    STORE.serve(case.store)
+    target = Path(tempfile.mkdtemp(prefix="ftf-r003-p5c-")) / "base"
+    explicit: str | None = None
+    with Enforced(boundary(training=[endpoint()])):
+        try:
+            bal.verify_base_artifact(
+                case.artifact,
+                connection=connection(),
+                directory=target,
+                policy=default_private_s3_resolver_policy(),
+            )
+        except bal.BaseArtifactLoadError as refused:
+            explicit = refused.code
+    shutil.rmtree(target.parent, ignore_errors=True)
+    check(
+        f"V3b an explicit https-only policy with the store declared on training: still refused, "
+        f"no request ({explicit} {STORE.requests})",
+        explicit == "artifact_location_denied" and STORE.requests == [],
+    )
     for module, name in (
         (preflight_calibration_recording, "run_preflight_calibration"),
         (auto_input_recording, "record_artifact_inputs"),

@@ -18,14 +18,23 @@ application role, `SOVRA_UPLOAD_S3_*`, `SOVRA_STORAGE_S3_*`, `SOVRA_TRAINING_WOR
 
 Where the bytes live. `--object-store seaweedfs` (the CI job `training-prepare-integration`): the
 dataset bytes are in the live SeaweedFS bucket and the command reads them with the upload-store
-client it builds itself from the upload-store settings `SOVRA_UPLOAD_S3_*`, the names the API uses, separate from the artifact store's `SOVRA_STORAGE_S3_*` (no seam). Without the flag (a machine with no
-object store): the dataset bytes are in the P5a storage stand-in behind a read-only client (the
-windowed read only: a prepare that needed a write could not make one), handed to the REAL `SqlJobSource`
-the command would build. In both, the base artifact is fetched from the FTF-0706 store stand-in at
-the entry point's `ARTIFACT_FETCH` seam and the job identity key is the secret manager's, swapped
-(as tests/integration/test_ftf_r003_p4_lease.py does): a worker command has no way yet to name a
-connection policy for a private object-store endpoint (disclosed; the real SeaweedFS base load is
-tests/integration/test_ftf_0706_base_artifact_loading_s3.py).
+client it builds itself from the upload-store settings `SOVRA_UPLOAD_S3_*`, the names the API
+uses, separate from the artifact store's `SOVRA_STORAGE_S3_*` (no seam). Without the flag (a
+machine with no object store): the dataset bytes are in the P5a storage stand-in behind a
+read-only client (the windowed read only: a prepare that needed a write could not make one),
+handed to the REAL `SqlJobSource`
+the command would build.
+
+The base artifact (FTF-R003-P5c): no fetch is substituted. Every command runs inside an enforced
+private boundary loaded from a manifest FILE (`SOVRA_PRIVATE_BOUNDARY`), as a deployed placement
+has, declaring the platform database (and, with a live object store, the upload store) on `data`
+and the artifact store on `training`; the command fetches the base with its own production fetch
+under the policy it derives from that declaration. With `--object-store seaweedfs` the artifact is
+in a real versioned SeaweedFS bucket; without it, in the FTF-0706 fixture store behind a real
+loopback HTTP server. L6: with the artifact store not declared on `training`, or with no boundary
+at all, prepare is BLOCKED `artifact_location_denied` and not one request reaches the store. The
+job identity key is the secret manager's, swapped (as tests/integration/test_ftf_r003_p4_lease.py
+does).
 
   - L1 prepare: PREPARED; `data/` holds exactly the locked manifest's train / validation records
     (the reader's canonical messages, in row order); the first beat is a real row binding the
@@ -50,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import importlib.util
 import io
@@ -205,6 +215,10 @@ class LiveBucketStore:
         return version
 
 
+def _literal(host: str) -> str:
+    return "127.0.0.1" if host == "localhost" else host
+
+
 def _network_of(host: str) -> str:
     """The network a declared endpoint's address must lie in: the address itself for a literal,
     loopback for a local name (the CI services are published on localhost)."""
@@ -219,7 +233,9 @@ class Live:
 
     def __init__(self, env: Any, app_url: str, object_store: str) -> None:
         self.env = env
-        self.app_url = app_url
+        # as the worker is configured: the database by its literal address (see `_literal`)
+        url = make_url(app_url)
+        self.app_url = url.set(host=_literal(str(url.host))).render_as_string(hide_password=False)
         self.object_store = object_store
         self.proof = p5a.Proof(env)
         self.proof.seed()
@@ -244,7 +260,7 @@ class Live:
         self.artifact_endpoint, artifact_credentials = self._publish_artifact()
         self.environ = {
             **{k: v for k, v in os.environ.items() if not k.startswith("SOVRA_")},
-            "SOVRA_DATABASE_URL": app_url,
+            "SOVRA_DATABASE_URL": self.app_url,
             "SOVRA_HEARTBEAT_INTERVAL_SECONDS": "5",
             "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "60",
             "SOVRA_TRAINING_WORK_DIR": str(self.work),
@@ -267,6 +283,9 @@ class Live:
         files = fix.model_files()
         if self.object_store == "seaweedfs":
             endpoint, credentials = s3_fixture()
+            # The boundary pins a name only when EVERY address it resolves to is in the declared
+            # network, and `localhost` is also ::1: the worker is configured with the literal.
+            endpoint = dataclasses.replace(endpoint, host=_literal(endpoint.host))
             client = S3Client(endpoint, credentials)
             try:
                 client.create_bucket(auto.t6.BUCKET)
