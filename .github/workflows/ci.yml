@@ -6265,6 +6265,10 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0713_p2.py
       - name: Prove the checkpoint hash manifest through training-job run on the real stores, the resume after a kill at checkpoint 4 and the eligibility refusals (FTF-0713-P2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0713_p2_run.py --object-store seaweedfs
+      - name: Prove the numeric metric store, its generation fence and the write in training-job run (FTF-0711-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p1.py
+      - name: Prove a run's numeric metrics on the real stores, bound to the current worker generation; stale and malformed writes refused, never changing the run (FTF-0711-P1)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0711_p1_metrics.py --object-store seaweedfs
 
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity
