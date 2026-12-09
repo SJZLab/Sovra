@@ -19,7 +19,9 @@ spec:
         {{- include "sovra.labels" (dict "root" . "name" "training-worker") | nindent 8 }}
     spec:
       restartPolicy: Never
+      serviceAccountName: sovra-worker
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "training") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

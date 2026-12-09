@@ -43,6 +43,7 @@ spec:
     spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -107,6 +108,7 @@ spec:
         checksum/start: {{ .Files.Get "files/temporal/start.sh" | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

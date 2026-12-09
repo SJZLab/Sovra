@@ -978,7 +978,9 @@ class LocalSweepResult:
     alerts_undelivered: int
     # FTF-0809-P3: the host's GPU compute processes against the swept organizations' leases.
     # `not_run` (no probe given, or no organization), `checked`, `BLOCKED_EXTERNAL` (no NVIDIA
-    # tool on this host: nothing to read, said as such), `inventory_unreadable` or
+    # tool on this host: nothing to read, said as such), `host_process_view_unavailable` (the
+    # placement gives no host process view: a pod without hostPID; FTF-R008-P2c-QW),
+    # `inventory_unreadable` or
     # `lease_store_unavailable` (either: nothing attributed, the pass is BLOCKED).
     gpu_check: str = "not_run"
     unattributed_devices: int = 0
@@ -1082,6 +1084,16 @@ def liveness_healthy(text: str, now: float, every: float) -> bool:
 class GpuProcessesAbsent(Exception):
     """FTF-0809-P3: this host has no NVIDIA tool to list GPU compute processes with (not an
     unreadable inventory: there is nothing to read here)."""
+
+
+class HostProcessViewUnavailable(Exception):
+    """FTF-R008-P2c-QW: this placement gives the sweeper no view of the host's processes (a
+    Kubernetes pod without hostPID, FTF-0803), so GPU processes cannot be attributed here. Not
+    "no GPU present" and not an unreadable inventory: the check cannot run in this placement."""
+
+
+# FTF-R008-P2c-QW: the GPU check's answer when the placement gives no host process view.
+HOST_PROCESS_VIEW_UNAVAILABLE: Final = "host_process_view_unavailable"
 
 
 async def sweep_local(
@@ -1219,6 +1231,8 @@ async def _gpu_check(
         running = await asyncio.to_thread(gpu_devices)
     except GpuProcessesAbsent:
         return GPU_NOT_PRESENT, 0, False
+    except HostProcessViewUnavailable:
+        return HOST_PROCESS_VIEW_UNAVAILABLE, 0, False
     except Exception:  # noqa: BLE001 -- an unreadable process list is never "no processes"
         await alert("inventory_unreadable")
         return "inventory_unreadable", 0, True

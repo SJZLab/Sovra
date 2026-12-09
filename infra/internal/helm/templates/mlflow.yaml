@@ -35,6 +35,7 @@ spec:
     spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
@@ -92,6 +93,7 @@ spec:
         sovra.dev/tls-checksum: {{ include "sovra.tls.checksum" (dict "root" . "service" "mlflow") }}
     spec:
       automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534

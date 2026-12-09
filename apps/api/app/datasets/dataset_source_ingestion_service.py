@@ -29,6 +29,11 @@ source byte is omitted from or duplicated in the extract.
 - Outcomes are never converted (Law 17): an outage is `blocked` with its code and resumable; a
   verdict (source drift, a revoked grant, a refused object) is `failed` with its code, and the
   partial extract is removed best-effort.
+- FTF-H012-P4: `cancel_ingestion` asks for a cancel. An ingestion no step holds ends `cancelled`
+  at once; a running step ends it at its next page boundary (a REST source asks before every
+  page) or part commit, whichever comes first: the partial extract is removed and nothing is
+  published. Under the row lock exactly one of `completed` and `cancelled` wins. A source's
+  back-off past the step's own wait ends the step `blocked` with `not_before` in the watermark.
 """
 
 from __future__ import annotations
@@ -96,7 +101,9 @@ from app.datasets.source_postgres import (
 )
 from app.datasets.source_rest import (
     REST_SOURCE_TYPES,
+    IngestionCancelledAtPage,
     RestSourceGrant,
+    duplicates_dropped,
     parse_rest_source_grant,
     rest_extract_chunks,
     rest_policy,
@@ -119,6 +126,7 @@ from app.services.storage_semantics_client import S3Error
 __all__ = [
     "PRIVATE_NETWORKS_ENV",
     "IngestionRuntime",
+    "cancel_ingestion",
     "ingestion_view",
     "parse_private_networks",
     "run_ingestion_step",
@@ -176,7 +184,7 @@ class IngestionRuntime:
 
     def step_clock(self) -> StepClock:
         """The time budget of one pin or one step, started now."""
-        return StepClock(self.step_budget_s)
+        return StepClock(self.step_budget_s, sleep=self.sleep)
 
     def transport(self, grant: S3SourceGrant, clock: StepClock | None = None) -> SourceTransport:
         return SourceTransport(
@@ -217,6 +225,13 @@ def ingestion_view(row: store.DatasetSourceIngestion) -> dict[str, object]:
         # FTF-H012-P3-F1: steps in a row that ended blocked and stored nothing (0 once a part
         # is stored), so a source too slow to ingest never reads as progress.
         "stalled_steps": watermark.get("stalled_steps", 0),
+        # FTF-H012-P4: the source's back-off (no step calls it before), a requested cancel, and
+        # the exact duplicates a REST export dropped on its declared record key.
+        "not_before": watermark.get("not_before"),
+        "cancel_requested": row.cancel_requested_at is not None,
+        "duplicates_dropped": watermark.get(
+            "duplicates_total", duplicates_dropped(watermark["position"])
+        ),
         "content_sha256": row.content_sha256,
         "dataset_id": str(row.dataset_id) if row.dataset_id else None,
         "dataset_version": row.dataset_version,
@@ -317,8 +332,9 @@ def _rest(grant: _Grant, runtime: IngestionRuntime) -> RestSourceGrant:
 
 def _pin_rest(grant: _Grant, encoding: str, runtime: IngestionRuntime) -> store.SnapshotRecord:
     rest = _rest(grant, runtime)
+    step = runtime.step_clock()
     pinned = snapshot_rest_source(
-        rest, runtime.rest_transport(rest), sleep=runtime.sleep, clock=runtime.clock
+        rest, runtime.rest_transport(rest, step), clock=runtime.clock, step=step
     )
     # The extract is JSON written by this module: UTF-8.
     if encoding != "utf-8":
@@ -451,6 +467,7 @@ class _Plan:
     encoding: str
     part_size: int
     expires_at: datetime
+    cancel_requested: bool = False
 
 
 def _storage(call: Callable[[], object], operation: str) -> object:
@@ -607,7 +624,11 @@ def _claim(
         view = ingestion_view(row)
         if token is None:
             return None, view
-        grant = _connection(session, context, project_id, connection_id, row.purpose)
+        if row.cancel_requested_at is not None:
+            # Ending a cancel reads no source: no grant check (a revoked grant cannot block it).
+            grant = _Grant(row.source_type, None, None)
+        else:
+            grant = _connection(session, context, project_id, connection_id, row.purpose)
         return (
             _Plan(
                 ids=ids,
@@ -623,29 +644,48 @@ def _claim(
                 encoding=row.extract_encoding,
                 part_size=row.part_size_bytes,
                 expires_at=store._aware(row.expires_at),
+                cancel_requested=row.cancel_requested_at is not None,
             ),
             view,
         )
 
 
 Chunks = Callable[[object], Iterator[ExtractChunk]]
+Cancelled = Callable[[], bool]
 
 
 def _rest_reader(
-    plan: _Plan, runtime: IngestionRuntime, step: StepClock
+    plan: _Plan,
+    runtime: IngestionRuntime,
+    step: StepClock,
+    cancelled: Cancelled,
+    summary: dict[str, int] | None = None,
 ) -> tuple[Chunks, ExtractVerifier | None]:
     rest = _rest(plan.grant, runtime)
     pin = rest_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
     rest_transport = runtime.rest_transport(rest, step)
 
     def pages(position: object) -> Iterator[ExtractChunk]:
-        return rest_extract_chunks(rest, pin, rest_transport, position, sleep=runtime.sleep)
+        return rest_extract_chunks(
+            rest,
+            pin,
+            rest_transport,
+            position,
+            step=step,
+            cancelled=cancelled,
+            clock=runtime.clock,
+            on_end=lambda dropped: None if summary is None else summary.update(dropped=dropped),
+        )
 
     return pages, None
 
 
 def _database_reader(
-    plan: _Plan, runtime: IngestionRuntime, step: StepClock
+    plan: _Plan,
+    runtime: IngestionRuntime,
+    step: StepClock,
+    cancelled: Cancelled,
+    summary: dict[str, int] | None = None,
 ) -> tuple[Chunks, ExtractVerifier | None]:
     database, address = _database(plan.grant.config_ref, plan.grant.credential_ref, runtime)
     pinned = postgres_snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
@@ -659,7 +699,11 @@ def _database_reader(
 
 
 def _s3_reader(
-    plan: _Plan, runtime: IngestionRuntime, step: StepClock
+    plan: _Plan,
+    runtime: IngestionRuntime,
+    step: StepClock,
+    cancelled: Cancelled,
+    summary: dict[str, int] | None = None,
 ) -> tuple[Chunks, ExtractVerifier | None]:
     grant = _grant(plan.grant.config_ref, plan.grant.credential_ref, runtime)
     snapshot = snapshot_from_json(plan.snapshot_json, plan.snapshot_sha256, plan.captured_at)
@@ -672,7 +716,11 @@ def _s3_reader(
 
 
 _READERS: dict[
-    str, Callable[[_Plan, IngestionRuntime, StepClock], tuple[Chunks, ExtractVerifier | None]]
+    str,
+    Callable[
+        [_Plan, IngestionRuntime, StepClock, Cancelled, dict[str, int] | None],
+        tuple[Chunks, ExtractVerifier | None],
+    ],
 ] = {
     "s3": _s3_reader,
     "database": _database_reader,
@@ -681,10 +729,36 @@ _READERS: dict[
 
 
 def _reader(
-    plan: _Plan, runtime: IngestionRuntime, step: StepClock
+    plan: _Plan,
+    runtime: IngestionRuntime,
+    step: StepClock,
+    cancelled: Cancelled,
+    summary: dict[str, int] | None = None,
 ) -> tuple[Chunks, ExtractVerifier | None]:
-    """How this step reads the source, and how the stored extract is checked at the end."""
-    return _READERS[_kind(plan.grant.source_type)](plan, runtime, step)
+    """How this step reads the source, and how the stored extract is checked at the end;
+    `summary` receives what a connector reports when its export ends."""
+    return _READERS[_kind(plan.grant.source_type)](plan, runtime, step, cancelled, summary)
+
+
+def _cancel_requested(
+    session_factory: SessionFactory, context: TenantContext, ids: tuple[uuid.UUID, ...]
+) -> Cancelled:
+    """Asks the row, at a page boundary, whether a cancel was requested since the claim."""
+
+    def asked() -> bool:
+        project_id, connection_id, ingestion_id = ids
+        with tenant_scoped_session_for(session_factory, context) as session:
+            row = store.get_ingestion(
+                session,
+                context,
+                project_id=project_id,
+                connection_id=connection_id,
+                ingestion_id=ingestion_id,
+                include_held_out=True,
+            )
+            return row.cancel_requested_at is not None
+
+    return asked
 
 
 def _advance(
@@ -694,8 +768,14 @@ def _advance(
     runtime: IngestionRuntime,
     actor: UploadActor,
 ) -> dict[str, object]:
+    if getattr(plan, "cancel_requested", False):
+        # A cancel asked for while no step held the lease after all (it expired): end it now.
+        raise store.IngestionCancelled()
     step = runtime.step_clock()
-    chunks_from, verifier = _reader(plan, runtime, step)
+    summary: dict[str, int] = {}
+    chunks_from, verifier = _reader(
+        plan, runtime, step, _cancel_requested(session_factory, context, plan.ids), summary
+    )
     progress = ExtractProgress.from_json(plan.watermark)
     client, bucket = runtime.storage.client(), runtime.storage.bucket
     if not progress.done:
@@ -713,6 +793,8 @@ def _advance(
         )
 
     def commit(current: ExtractProgress) -> None:
+        if current.done and "dropped" in summary:
+            current.duplicates_total = summary["dropped"]
         with tenant_scoped_session_for(session_factory, context) as session:
             store.commit_progress(
                 session,
@@ -772,10 +854,13 @@ def run_ingestion_step(
     plan, view = _claim(session_factory, context, ids, include_held_out, runtime, actor)
     if plan is None:
         return view
+    retry_after: float | None = None
     try:
         return _advance(session_factory, context, plan, runtime, actor)
+    except (store.IngestionCancelled, IngestionCancelledAtPage):
+        return _end_cancelled(session_factory, context, plan, runtime, actor)
     except SourceIngestionError as exc:
-        code, transient = exc.code, exc.transient
+        code, transient, retry_after = exc.code, exc.transient, exc.retry_after
     except UploadStorageUnavailableError:
         code, transient = "storage_unavailable", True
     except UploadRejection as exc:
@@ -793,16 +878,94 @@ def run_ingestion_step(
             abort_upload(runtime.storage.client(), runtime.storage, _target(plan, 1, "0" * 64))
         except UploadStorageUnavailableError:
             pass  # the 24 h sweeper removes what is left (Section 67.5)
+    try:
+        with tenant_scoped_session_for(session_factory, context) as session:
+            row = store.record_outcome(
+                session,
+                context,
+                row_ids=plan.ids,
+                token=plan.token,
+                code=code,
+                transient=transient,
+                now=runtime.clock(),
+                actor=actor,
+                stalled_from=plan.watermark,
+                retry_after=retry_after,
+            )
+            return ingestion_view(row)
+    except store.IngestionCancelled:
+        # A cancel requested while this step ran wins over the step's own outcome: the row ends
+        # `cancelled` now, never left leased (FTF-H012-P4 review r1).
+        return _end_cancelled(session_factory, context, plan, runtime, actor)
+
+
+def _remove_extract(runtime: IngestionRuntime, plan_key: _Plan) -> None:
+    try:
+        abort_upload(runtime.storage.client(), runtime.storage, _target(plan_key, 1, "0" * 64))
+    except UploadStorageUnavailableError:
+        pass  # the 24 h sweeper removes what is left (Section 67.5); nothing is published
+
+
+def _end_cancelled(
+    session_factory: SessionFactory,
+    context: TenantContext,
+    plan: _Plan,
+    runtime: IngestionRuntime,
+    actor: UploadActor,
+) -> dict[str, object]:
+    """A requested cancel reached this step: remove the partial (or just completed) extract,
+    then end the ingestion `cancelled`. No Dataset version exists for it."""
+    _remove_extract(runtime, plan)
     with tenant_scoped_session_for(session_factory, context) as session:
-        row = store.record_outcome(
-            session,
-            context,
-            row_ids=plan.ids,
-            token=plan.token,
-            code=code,
-            transient=transient,
-            now=runtime.clock(),
-            actor=actor,
-            stalled_from=plan.watermark,
+        row = store.finish_cancelled(
+            session, context, row_ids=plan.ids, token=plan.token, now=runtime.clock(), actor=actor
         )
         return ingestion_view(row)
+
+
+def cancel_ingestion(
+    session_factory: SessionFactory,
+    context: TenantContext,
+    *,
+    project_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    ingestion_id: uuid.UUID,
+    include_held_out: bool,
+    runtime: IngestionRuntime | None,
+    actor: UploadActor,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """FTF-H012-P4: cancels an ingestion. Raises `store.IngestionStoreError`: `not_found` (no such
+    row for this caller) or `ingestion_not_cancellable` (final, or already cancelled)."""
+    with tenant_scoped_session_for(session_factory, context) as session:
+        row, ended = store.request_cancel(
+            session,
+            context,
+            project_id=project_id,
+            connection_id=connection_id,
+            ingestion_id=ingestion_id,
+            include_held_out=include_held_out,
+            now=now or datetime.now(UTC),
+            actor=actor,
+        )
+        view = ingestion_view(row)
+        key = store.extract_object_key(row)
+        expires_at = store._aware(row.expires_at)
+        content_type, encoding = row.extract_content_type, row.extract_encoding
+    if ended and runtime is not None:
+        try:
+            abort_upload(
+                runtime.storage.client(),
+                runtime.storage,
+                UploadTarget(
+                    object_key=key,
+                    declared_size_bytes=1,
+                    declared_sha256="0" * 64,
+                    declared_content_type=content_type,
+                    expires_at=expires_at,
+                    declared_encoding=encoding,
+                ),
+            )
+        except UploadStorageUnavailableError:
+            pass  # the 24 h sweeper removes what is left; nothing was published
+    return view

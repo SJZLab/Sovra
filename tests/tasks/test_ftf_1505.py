@@ -79,6 +79,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -976,8 +977,25 @@ def test_corrupt_deflated_member_is_blocking_and_later_members_still_scanned() -
         zf.writestr("a.txt", "".join(_secrets.choice("abcdefgh") for _ in range(4000)))
         zf.writestr("b.txt", seed + "\n")
     data = bytearray(buf.getvalue())
-    idx = data.find(b"a.txt") + len("a.txt") + 10
-    data[idx] ^= 0xFF
+    # The first byte of a.txt's deflate stream gets the reserved block type (BTYPE 3), which
+    # every inflater refuses with `zlib.error` whatever the member holds. Flipping an arbitrary
+    # byte of the stream did that only most of the time: about once in two thousand runs the
+    # random content still inflated and failed its CRC instead (`BadZipFile`, which the round-3
+    # except tuple catches), and the fault below was then not reproduced (red in CI 2026-12-09).
+    idx = data.find(b"a.txt") + len("a.txt")
+    data[idx] |= 0x07
+    corrupt_error = None
+    try:
+        with zipfile.ZipFile(io.BytesIO(bytes(data))) as corrupt, corrupt.open("a.txt") as member:
+            member.read()
+    except Exception as exc:  # noqa: BLE001 -- the kind of error is what is being pinned
+        corrupt_error = type(exc)
+    check(
+        "FTF-1505-ARCHIVE",
+        f"fixture: the corrupt member raises zlib.error, the error the round-3 tuple missed "
+        f"(got {corrupt_error})",
+        corrupt_error is zlib.error,
+    )
     results = ss._scan_content_and_members(
         "x.zip", bytes(data), include_canary=False, content_truncated=False
     )

@@ -46,3 +46,12 @@ boundary:
   cluster: sovra-production-proof
   region: local
   operatorIdentities: [ci-operator]
+
+# FTF-R008-P2c-QW: one training pod in CI, so L18 can show the next one refused by its class
+# quota; the sweeper sweeps one organization (it has no rows: every pass is SWEPT and the sweeper
+# Ready; with none, every pass is BLOCKED, as the README says).
+classes:
+  quotas:
+    training: {pods: "1"}
+sweeper:
+  organizations: 00000000-0000-4000-8000-00000000c0de

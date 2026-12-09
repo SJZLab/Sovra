@@ -20,9 +20,10 @@ issues only Temporal's server certificate (its frontend, its internal frontend a
 and Temporal's client CA issues only the Factory API's client certificate. The frontend accepts a
 client certificate from the client CA only, so no other certificate is ever accepted there.
 
-OpenSearch's admin certificate (FTF-R008-P2b): one client certificate under the placement CA with
-the subject CN=sovra-opensearch-admin and no name, the only admin DN OpenSearch accepts; it is
-mounted only in OpenSearch's security-admin container.
+OpenSearch (FTF-R008-P2b) has its own CA, in the same all-or-nothing set: it issues only the
+node's certificate (CN=opensearch, its own names) and the admin client certificate (subject
+CN=sovra-opensearch-admin, no name, the only admin DN OpenSearch accepts), which is mounted only in
+OpenSearch's security-admin container. The node trusts that CA alone, never the placement CA.
 */}}
 
 {{/* Every service that terminates TLS: tls.services, plus the provided stand-ins when enabled. */}}
