@@ -11,7 +11,10 @@ this order and a reader trusts only the last step:
 A crash or a refusal at any point leaves shards without a manifest: no reader finds a checkpoint.
 `read_checkpoint` re-verifies the signature, the completeness flag, the run, the epoch floor and
 EVERY shard's length and digest, and returns the shard bytes; any failure is one typed
-`CheckpointRefused` and never a partial result. An existing shard key is never overwritten.
+`CheckpointRefused` and never a partial result (a store error is `store_unavailable`). A
+publication refuses to write over an existing key; that check is best effort, not race-safe
+(P3's adapter needs a conditional put). The reader takes the prefix, not a free-form key; P2 must
+also compare the manifest sha256 held by the DB pointer, since the signature does not bind location.
 
 Scope: this module is the protocol over the `ObjectStore` port. The database pointer with its
 generation, the late-worker fence and the S3 adapter are later slices of FTF-0712 (P2, P3).
@@ -25,6 +28,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Protocol
 
 __all__ = [
@@ -145,6 +149,8 @@ def publish_checkpoint(
         if not isinstance(data, bytes):
             raise CheckpointPublishError("checkpoint_input_invalid")
     names = sorted(shards)
+    if len({n.lower() for n in names}) != len(names):
+        raise CheckpointPublishError("checkpoint_input_invalid")
     # Immutable keys: a second publication never overwrites an existing shard or manifest.
     for name in names:
         if store.head(_shard_key(prefix, name)) is not None:
@@ -241,10 +247,23 @@ def _shape(doc: Mapping[str, Any]) -> list[dict[str, Any]]:
     return shards
 
 
+def _fetch(store: ObjectStore, key: str) -> bytes | None:
+    """One store read as an immutable copy; a store failure or a non-bytes answer is typed."""
+    try:
+        data = store.get(key)
+    except Exception as exc:
+        raise CheckpointRefused("store_unavailable") from exc
+    if data is None:
+        return None
+    if not isinstance(data, bytes | bytearray):
+        raise CheckpointRefused("store_unavailable")
+    return bytes(data)
+
+
 def read_checkpoint(
     *,
     store: ObjectStore,
-    manifest_key: str,
+    prefix: str,
     run_id: str,
     min_epoch: int,
     signing_key: bytes,
@@ -252,7 +271,11 @@ def read_checkpoint(
     """Return a checkpoint only if its signed complete manifest and every shard verify."""
     if not _valid_key(signing_key):
         raise CheckpointRefused("signing_key_invalid")
-    raw = store.get(manifest_key)
+    if not isinstance(prefix, str) or not _PREFIX.fullmatch(prefix) or ".." in prefix.split("/"):
+        raise CheckpointRefused("prefix_invalid")
+    if not _is_int(min_epoch):
+        raise CheckpointRefused("min_epoch_invalid")
+    raw = _fetch(store, _manifest_key(prefix))
     if raw is None:
         raise CheckpointRefused("manifest_missing")
     doc = _parse(raw)
@@ -267,10 +290,9 @@ def read_checkpoint(
         raise CheckpointRefused("manifest_run_mismatch")
     if doc["epoch"] < min_epoch:
         raise CheckpointRefused("manifest_stale_epoch")
-    prefix = manifest_key.rsplit("/manifest.json", 1)[0]
     verified: dict[str, bytes] = {}
     for entry in shards:
-        data = store.get(_shard_key(prefix, entry["name"]))
+        data = _fetch(store, _shard_key(prefix, entry["name"]))
         if data is None:
             raise CheckpointRefused("shard_missing")
         if len(data) != entry["size"]:
@@ -279,5 +301,8 @@ def read_checkpoint(
             raise CheckpointRefused("shard_digest_mismatch")
         verified[entry["name"]] = data
     return ResumableCheckpoint(
-        run_id=doc["run_id"], step=doc["step"], epoch=doc["epoch"], shards=verified
+        run_id=doc["run_id"],
+        step=doc["step"],
+        epoch=doc["epoch"],
+        shards=MappingProxyType(verified),
     )

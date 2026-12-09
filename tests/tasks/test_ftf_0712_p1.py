@@ -131,7 +131,7 @@ def publish_refusal(fn: Callable[[], object]) -> str | None:
 def read(store: MemoryStore, manifest_key: str, **overrides: object) -> ResumableCheckpoint:
     args: dict[str, object] = {
         "store": store,
-        "manifest_key": manifest_key,
+        "prefix": manifest_key.removesuffix("/manifest.json"),
         "run_id": "run-1",
         "min_epoch": 3,
         "signing_key": KEY,
@@ -257,6 +257,69 @@ def suite_e() -> None:
     del doc["step"]
     store.objects[mkey] = resign(doc)
     check("E16", refusal(lambda: read(store, mkey)) == "manifest_malformed", "missing key")
+
+
+class RaisingStore(MemoryStore):
+    def get(self, key: str) -> bytes | None:
+        raise RuntimeError("boom")
+
+
+class OddStore(MemoryStore):
+    def get(self, key: str) -> bytes | None:
+        return memoryview(self.objects[key])
+
+
+class MutableStore(MemoryStore):
+    def get(self, key: str) -> bytes | None:
+        data = self.objects.get(key)
+        return None if data is None else bytearray(data)
+
+
+def suite_f() -> None:
+    store = MemoryStore()
+    mkey = publish(store).manifest_key
+    raising = RaisingStore()
+    raising.objects = store.objects
+    check("F1", refusal(lambda: read(raising, mkey)) == "store_unavailable", "store error typed")
+    odd = OddStore()
+    odd.objects = store.objects
+    check("F2", refusal(lambda: read(odd, mkey)) == "store_unavailable", "non-bytes typed")
+    for cid, bad in (("F3", None), ("F4", "0"), ("F5", -5), ("F6", True), ("F7", 1.5)):
+        code = refusal(functools.partial(read, store, mkey, min_epoch=bad))
+        check(cid, code == "min_epoch_invalid", f"{bad!r}: {code}")
+    check(
+        "F8",
+        refusal(
+            functools.partial(
+                read_checkpoint,
+                store=store,
+                prefix="a/../b",
+                run_id="run-1",
+                min_epoch=0,
+                signing_key=KEY,
+            )
+        )
+        == "prefix_invalid",
+        "prefix",
+    )  # noqa: E501
+    # a manifest copied to another prefix is not found there; shards are not borrowed
+    store.objects["runs/r2/manifest.json"] = store.objects[mkey]
+    check("F9", refusal(lambda: read(store, "runs/r2/manifest.json")) == "shard_missing", "copied")
+    # a returned bytearray is snapshotted: later mutation of the store's buffer changes nothing
+    mutable = MutableStore()
+    mutable.objects = store.objects
+    got = read(mutable, mkey)
+    check("F10", all(type(v) is bytes for v in got.shards.values()), "shards are bytes")
+    try:
+        got.shards["x"] = b""  # type: ignore[index]
+        check("F11", False, "shards mapping is read-only")
+    except TypeError:
+        pass
+    store2 = MemoryStore()
+    code = publish_refusal(
+        functools.partial(publish, store2, shards={"A.bin": b"1", "a.bin": b"2"})
+    )
+    check("F12", code == "checkpoint_input_invalid" and not store2.puts, f"{code}")
 
 
 def suite_b() -> None:
@@ -451,6 +514,7 @@ def main() -> None:
     suite_c()
     suite_d()
     suite_e()
+    suite_f()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} FTF-0712-P1 check(s) failed")
