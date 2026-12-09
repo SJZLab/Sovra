@@ -648,6 +648,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p2.py
       - name: FTF-1004 negative-test proof (LoRA loading -- wrong rank/base/template, tokenizer additions and cross-tenant adapters refused before launch; readiness needs each adapter route answering with the approved output; simulated engine, no GPU)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1004.py
+      - name: FTF-1004-P2 negative-test proof (LoRA adapters on the live serving controller -- each adapter route resolved by an approved version id of the same organization and project and never by a path, one answer for a missing, unapproved, revoked or other-project adapter before anything is leased or launched; base digest, rank, template and tokenizer facts from the verified files; every adapter re-hashed immediately before launch; each route compiled to its own version's directory; readiness needs every adapter listed under the base and answering differently from the base and from each other; stand-in engine, no DB required; the real PostgreSQL half is the lora-serving-integration job)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1004_p2.py
       - name: FTF-1003-P3 negative-test proof (vLLM serving bounds -- waiting-queue bound, the bounded front's allow-list, request bytes, output cap, deadline, disconnect, thread bound and fail-closed port, content-free evidence events; stand-in engine, no GPU or DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p3.py
       - name: FTF-1003-P4 negative-test proof (BYOC serving pieces -- ClusterIP-only Service and declared-client policies with exposure re-checks, the read-only claim and secretKeyRef key, plan/compile parity, the production pod runner's typed outcomes; no cluster required)
@@ -3824,6 +3826,46 @@ jobs:
       - name: Prove the serving endpoint key resolved from live OpenBao on the live path (FTF-1003-P2-F1)
         run: uv run --no-sync python3 tests/integration/test_ftf_1003_p2f1_openbao_key.py
 
+  lora-serving-integration:
+    # FTF-1004-P2: LoRA adapters served by the real serving controller entry, the adapter approval
+    # gate read from real Postgres 16 as `sovra_app` (row-level security on): one answer for a
+    # missing, other-project, other-organization, unassigned, revoked or unvalidated adapter; two
+    # adapters ready through the real adapter probe, each route its own version's files; wrong
+    # rank, wrong base, wrong template, a cross-tenant and a drifted adapter end with no record
+    # and no lease. The compiled --lora-modules arguments go through the pinned release's own
+    # parser (the engine environment is installed); the engine that answers is the stand-in
+    # (it applies no weights): adapters on a GPU are owed on real hardware
+    # (tests/integration/test_ftf_1004_p2_real_gpu.py, docs/certifications/gpu-owed.md).
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' lora-serving-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (workspace)
+        run: uv sync --all-packages --frozen
+      - name: Install the pinned vLLM engine environment (its own lock)
+        run: uv sync --project workers/deploy/vllm_engine --frozen
+      - name: Start Postgres for the serving record and the adapter gate (same pinned digest as the other integration jobs)
+        run: |
+          docker run -d --name ftf1004-postgres -p 5432:5432 \
+            -e POSTGRES_USER=sovra_migrate -e POSTGRES_PASSWORD=sovra_migrate_ci_only -e POSTGRES_DB=sovra_ftf1004 \
+            postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
+          for _ in $(seq 1 30); do
+            docker exec ftf1004-postgres pg_isready -U sovra_migrate -d sovra_ftf1004 && break
+            sleep 2
+          done
+          docker exec ftf1004-postgres pg_isready -U sovra_migrate -d sovra_ftf1004
+          echo "SOVRA_DATABASE_URL=postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1004" >> "$GITHUB_ENV"
+          echo "SOVRA_APP_DB_PASSWORD=sovra_app_ci_only" >> "$GITHUB_ENV"
+      - name: Prove LoRA adapter serving on live Postgres through the real controller entry (FTF-1004-P2)
+        run: uv run --no-sync python3 tests/integration/test_ftf_1004_p2_lora_serving.py
+
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live
     # SeaweedFS S3-API container -- a real versioned bucket, a small real
@@ -6467,6 +6509,7 @@ jobs:
       - axolotl-training-adapter-integration
       - axolotl-network-denied-training-integration
       - vllm-serving-adapter-integration
+      - lora-serving-integration
       - base-artifact-loading-integration
       - base-model-revision-digest-resolver-integration
       - database-api-trace-source-integration
