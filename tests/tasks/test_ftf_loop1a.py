@@ -12,12 +12,24 @@ S  tests/security/async_handler_check.py on the real app: 150 routes, 131 async 
    pinned handler made `async def` again, or no longer served, is refused; the handler list
    holds no `no_await_net` entry.
 
+R  the three LiteLLM connection handlers made `def` (`validate`, `models`,
+   `registration_capability`) keep their contract, through FastAPI's TestClient with the
+   connection read and the network call replaced: an unknown connection is 404, a revoked one
+   409 (only the exact status `revoked`), an active one 200 with the network result serialized;
+   the network call never runs for a refused connection.
+L  the model catalog's locks (the one shared mutable state a converted handler reaches): no
+   lock in apps/api/app/litellm/model_catalog_routes.py is held across a database or network
+   call -- every `with <lock>:` body is read, and a call there to a database, secret-manager,
+   gateway or access-guard function is refused; on a demo source such a call is found.
+
 The behaviour on a real server and PostgreSQL, one handler per peer kind with the peer held at
-the transport boundary, is tests/integration/test_ftf_loop1a_off_loop.py.
+the transport boundary, and the catalog under concurrent requests, is
+tests/integration/test_ftf_loop1a_off_loop.py.
 """
 
 from __future__ import annotations
 
+import ast
 import inspect
 import sys
 from pathlib import Path
@@ -103,8 +115,168 @@ def part_s() -> None:
     )
 
 
+# Calls that reach the database or the network from the catalog route (besides the check's own
+# DB_CALLS and NET_CALLS): none may run while a lock is held.
+BLOCKING_UNDER_LOCK = (
+    ahc.DB_CALLS
+    | ahc.NET_CALLS
+    | {
+        "discover_models",
+        "enrich_visible_models",
+        "enrich_visible_model_groups",
+        "get_connection",
+        "get_project",
+        "require_model_access",
+        "secret_manager_config_factory",
+        "validation_policy_factory",
+    }
+)
+
+
+def calls_under_locks(source: str) -> list[tuple[str, str]]:
+    """(lock, call) for every call made inside a `with <something named *lock*>:` body."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.With):
+            continue
+        locks = [ast.unparse(i.context_expr) for i in node.items]
+        if not any("lock" in name.lower() for name in locks):
+            continue
+        for stmt in node.body:
+            for inner in ast.walk(stmt):
+                if isinstance(inner, ast.Call):
+                    found.append((locks[0], ast.unparse(inner.func)))
+    return found
+
+
+def part_l() -> None:
+    path = ROOT / "apps/api/app/litellm/model_catalog_routes.py"
+    found = calls_under_locks(path.read_text(encoding="utf-8"))
+    blocking = [(lock, call) for lock, call in found if call.split(".")[-1] in BLOCKING_UNDER_LOCK]
+    locks = sorted({lock for lock, _ in found})
+    check(
+        "L",
+        f"the catalog's locks ({locks}) guard only in-memory work: {len(found)} calls under them, "
+        f"none to the database or the network {blocking}",
+        len(locks) >= 3 and found and blocking == [],
+    )
+    demo = (
+        "def f():\n"
+        "    with pair_lock:\n"
+        "        result = discover_models(base_url=b)\n"
+        "        snapshot = detector.record(catalog, result)\n"
+        "    with _registry_lock:\n"
+        "        with tenant_scoped_session_for(factory, ctx) as s:\n"
+        "            pass\n"
+    )
+    demo_found = [c for _, c in calls_under_locks(demo) if c.split(".")[-1] in BLOCKING_UNDER_LOCK]
+    check(
+        "L",
+        f"a network or database call inside a lock is found ({demo_found})",
+        demo_found == ["discover_models", "tenant_scoped_session_for"],
+    )
+
+
+def part_r() -> None:
+    import contextlib
+    import uuid
+
+    from fastapi.testclient import TestClient
+
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+    from app.litellm import connection_routes as cr
+    from app.litellm.connection_crud import ConnectionNotFoundError
+
+    org = uuid.UUID("aaaaaaaa-0000-0000-0000-00000000000a")
+    rows = {
+        uuid.UUID(int=1): ("active", "https://gw.example", "openbao://secret/a/k"),
+        uuid.UUID(int=2): ("revoked", "https://gw.example", "openbao://secret/a/k"),
+        uuid.UUID(int=3): ("REVOKED", "https://gw.example", "openbao://secret/a/k"),
+    }
+    dialed: list[str] = []
+
+    class Row:
+        def __init__(self, status: str, base_url: str, secret_ref: str) -> None:
+            self.status, self.base_url, self.secret_ref = status, base_url, secret_ref
+
+    def get_connection(_session: Any, _ctx: Any, connection_id: uuid.UUID) -> Row:
+        if connection_id not in rows:
+            raise ConnectionNotFoundError("no such connection")
+        return Row(*rows[connection_id])
+
+    @contextlib.contextmanager
+    def session_for(_factory: Any, _ctx: Any) -> Any:
+        yield object()
+
+    def dial(name: str) -> Any:
+        def call(**kwargs: Any) -> str:
+            dialed.append(f"{name}:{kwargs['base_url']}")
+            return name
+
+        return call
+
+    replaced = {
+        "get_connection": get_connection,
+        "tenant_scoped_session_for": session_for,
+        "validate_connection": dial("validate"),
+        "discover_models": dial("models"),
+        "detect_registration_capability": dial("registration"),
+        "_serialize_validation": lambda r: {"result": r},
+        "_serialize_discovery": lambda r: {"result": r},
+        "_serialize_capability": lambda r: {"result": r},
+    }
+    saved = {name: getattr(cr, name) for name in replaced}
+    for name, value in replaced.items():
+        setattr(cr, name, value)
+    try:
+        app = FastAPI()
+        app.include_router(
+            cr.build_litellm_connection_router(
+                lambda: None,  # type: ignore[arg-type,return-value]
+                principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                secret_manager_config_factory=lambda: None,
+            )
+        )
+        client = TestClient(app)
+        base = f"/api/v1/organizations/{org}/connections/litellm"
+        for method, suffix, name in (
+            ("POST", "validate", "validate"),
+            ("GET", "models", "models"),
+            ("GET", "registration-capability", "registration"),
+        ):
+            answers = {}
+            for key, connection in (
+                ("missing", uuid.UUID(int=9)),
+                ("revoked", uuid.UUID(int=2)),
+                ("REVOKED", uuid.UUID(int=3)),
+                ("active", uuid.UUID(int=1)),
+            ):
+                dialed.clear()
+                r = client.request(method, f"{base}/{connection}/{suffix}")
+                answers[key] = (r.status_code, r.json(), list(dialed))
+            check(
+                "R",
+                f"{name}: unknown 404, revoked 409 without dialing, an unknown status dialed "
+                f"(only `revoked` is refused), active 200 with the result ({answers})",
+                answers["missing"][0] == 404
+                and answers["missing"][1] == {"detail": "not_found"}
+                and answers["missing"][2] == []
+                and answers["revoked"][0] == 409
+                and "revoked" in str(answers["revoked"][1]["detail"])
+                and answers["revoked"][2] == []
+                and answers["REVOKED"][0] == 200
+                and answers["active"] == (200, {"result": name}, [f"{name}:https://gw.example"]),
+            )
+    finally:
+        for name, value in saved.items():
+            setattr(cr, name, value)
+
+
 def main() -> int:
     part_s()
+    part_r()
+    part_l()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

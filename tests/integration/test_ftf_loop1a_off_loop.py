@@ -16,6 +16,17 @@ P4 object store: upload `read_parts` -- the S3 ListMultipartUploads request is h
 P5 Argilla: review queue `list_items` -- the Argilla scope's credential read is held (the
    handler's first network call; an IP-literal endpoint makes no DNS lookup).
 
+C  the model catalog's shared in-memory state (FTF-LOOP1A's one shared-state finding): `catalog`
+   keeps a per-connection last-known-good catalog and anomaly detector for the router's life.
+   On a worker thread, two requests can update one at once, so a per-router lock guards
+   get-or-create and a per-connection lock guards every in-memory read and write -- never a
+   network or database call. C1: 8 threads x 25 catalog GETs on one connection, against a gateway
+   whose model list alternates between two overlapping 2,000-model sets, with a 1 us switch
+   interval: every answer 200 (without the per-connection lock: "dictionary changed size during
+   iteration", 500s). C2: the gateway holds one connection's discovery; while it waits, a second
+   GET on the SAME connection and one on ANOTHER connection are answered within the bound (a lock
+   held across the network call would make them wait).
+
 For each: the held request is seen reaching its peer (the held server accepted its connection),
 and while it waits, the other organization's guarded request is answered within IN_FLIGHT_S; once
 the peer is released the held request is answered too (a typed failure, never a hang). With the
@@ -49,6 +60,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 from fastapi import FastAPI, Request  # noqa: E402
+from packages.litellm_client.catalog_anomaly_detector import (  # noqa: E402
+    CatalogAnomalyDetector,
+)
 from packages.litellm_client.secret_manager_integration import OpenBaoConfig  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
@@ -76,7 +90,9 @@ from app.datasets.direct_object_storage_upload_routes import (  # noqa: E402
     build_direct_upload_router,
 )
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
+from app.litellm import model_catalog_routes  # noqa: E402
 from app.litellm.connection_routes import build_litellm_connection_router  # noqa: E402
+from app.litellm.model_catalog_routes import build_model_catalog_router  # noqa: E402
 from app.projects.project_schema import Project  # noqa: E402
 from app.reviews.review_queue_routes import build_review_queue_router  # noqa: E402
 from app.services.storage_semantics_client import S3Credentials, S3Endpoint  # noqa: E402
@@ -170,6 +186,81 @@ class KeyValueStore(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+class CatalogGateway(BaseHTTPRequestHandler):
+    """A local LiteLLM gateway for C: /v1/models alternates between two overlapping 2,000-model
+    sets (every discovery adds and removes entries); with `hold_next` set, the next /v1/models
+    request waits until `release` is set."""
+
+    calls = 0
+    size = 2000
+    # C1: when set, /v1/models answers are gathered and released together, `barrier.parties` at a
+    # time, so that many catalog requests record their discovery at the same instant.
+    barrier: threading.Barrier | None = None
+    hold_next = threading.Event()
+    release = threading.Event()
+    held = threading.Event()
+    lock = threading.Lock()
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        cls = CatalogGateway
+        if self.path == "/v1/models":
+            with cls.lock:
+                cls.calls += 1
+                n = cls.calls
+                hold = cls.hold_next.is_set()
+                if hold:
+                    cls.hold_next.clear()
+            if hold:
+                cls.held.set()
+                cls.release.wait(30)
+            start = 0 if n % 2 else cls.size // 2
+            payload: dict[str, object] = {
+                "data": [{"id": f"m{i}"} for i in range(start, start + cls.size)]
+            }
+            if cls.barrier is not None:
+                try:
+                    cls.barrier.wait(30)
+                except threading.BrokenBarrierError:
+                    pass
+            self._json(200, payload)
+        elif self.path in ("/model/info", "/model_group/info"):
+            self._json(200, {"data": []})
+        else:
+            self._json(404, {})
+
+    def _json(self, status: int, payload: dict[str, object]) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class OverlapDetector(CatalogAnomalyDetector):
+    """The real anomaly detector, observed: it counts how many `record` calls run at once on one
+    catalog (the most seen is kept), and pauses inside each to widen any race window. With the
+    per-connection lock the most seen is 1; without it, simultaneous requests overlap."""
+
+    gate = threading.Lock()
+    active: dict[int, int] = {}
+    most = 0
+
+    def record(self, catalog: Any, result: Any, *, now: Any = None) -> Any:
+        cls = OverlapDetector
+        with cls.gate:
+            cls.active[id(catalog)] = cls.active.get(id(catalog), 0) + 1
+            cls.most = max(cls.most, cls.active[id(catalog)])
+        try:
+            time.sleep(0.05)
+            return super().record(catalog, result, now=now)
+        finally:
+            with cls.gate:
+                cls.active[id(catalog)] -= 1
 
 
 def principal_from_header(request: Request) -> AuthenticatedPrincipal | None:
@@ -279,6 +370,20 @@ def _run(migration_url: str, app_url: str) -> None:
             secret_manager_config_factory=litellm_secrets,
             validation_policy_factory=lambda: loopback_policy("l1a-gateway", {"https"}),
             capability_policy_factory=lambda: loopback_policy("l1a-gateway", {"https"}),
+            **common,
+        )
+    )
+    # C: the router builds its detectors from this module global when a connection is first seen.
+    model_catalog_routes.CatalogAnomalyDetector = OverlapDetector  # type: ignore[misc]
+    gateway = ThreadingHTTPServer(("127.0.0.1", 0), CatalogGateway)
+    threading.Thread(target=gateway.serve_forever, daemon=True).start()
+    app.include_router(
+        build_model_catalog_router(
+            factory,
+            secret_manager_config_factory=lambda: OpenBaoConfig(
+                address=f"http://127.0.0.1:{kv_port}", token=SECRET_TOKEN
+            ),
+            validation_policy_factory=lambda: loopback_policy("l1a-catalog", {"http", "https"}),
             **common,
         )
     )
@@ -407,6 +512,7 @@ def _run(migration_url: str, app_url: str) -> None:
             "GET",
             f"/api/v1/organizations/{org_a}/projects/{project_a}/reviews/{ids['queue']}/items",
         )
+        _catalog_concurrency(port, base, org_a, admin_a, gateway.server_address[1], owner)
         # The other organization sees none of organization A's records (authorization unchanged).
         status, body, _ = request(
             port, "GET", connections.format(org_b), subject=admin_b, timeout=10
@@ -427,6 +533,112 @@ def _run(migration_url: str, app_url: str) -> None:
     for peer in peers.values():
         peer.close()
     del project_b
+
+
+def _catalog_concurrency(
+    port: int, base: str, org: uuid.UUID, admin: str, gw_port: int, owner: Any
+) -> None:
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+
+    connections = f"/api/v1/organizations/{org}/connections/litellm"
+    ids = []
+    for name in ("l1a-catalog-x", "l1a-catalog-y"):
+        body = json.dumps(
+            {
+                "name": name,
+                "base_url": f"https://127.0.0.1:{gw_port}",
+                "secret_ref": "openbao://secret/litellm/orga/api_key",
+            }
+        ).encode()
+        req = urllib.request.Request(
+            base + connections,
+            data=body,
+            method="POST",
+            headers={"Content-Type": "application/json", "X-Subject": admin},
+        )
+        with urllib.request.urlopen(req, timeout=10) as answer:
+            ids.append(json.loads(answer.read())["id"])
+    x, y = ids
+    # Test seeding: the create route admits https only; the local gateway speaks plain http, so
+    # the two rows are pointed at it directly (the catalog's injected policy admits http here).
+    with owner.begin() as conn:
+        conn.execute(
+            text("UPDATE litellm_connections SET base_url = :u WHERE id = ANY(:ids)"),
+            {"u": f"http://127.0.0.1:{gw_port}", "ids": [uuid.UUID(i) for i in ids]},
+        )
+    warm = request(port, "GET", f"{connections}/{x}/catalog", subject=admin, timeout=30)
+    check(
+        f"C the catalog of a connection on the local gateway answers ({warm[0]}, "
+        f"{len(warm[1].get('entries', [])) if isinstance(warm[1], dict) else warm[1]} entries)",
+        warm[0] == 200 and isinstance(warm[1], dict) and len(warm[1]["entries"]) >= 2000,
+    )
+    # C1: concurrent GETs on one connection: every round, 8 discoveries are answered at the same
+    # instant (a barrier at the gateway), alternating between two model sets, so 8 threads reach
+    # the same catalog and detector together; the observed detector counts overlapping updates.
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    OverlapDetector.most = 0
+    answers: list[Any] = []
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            for _ in range(10):
+                CatalogGateway.barrier = threading.Barrier(8)
+                answers += list(
+                    pool.map(
+                        lambda _: request(
+                            port, "GET", f"{connections}/{x}/catalog", subject=admin, timeout=90
+                        )[0],
+                        range(8),
+                    )
+                )
+    finally:
+        CatalogGateway.barrier = None
+        sys.setswitchinterval(previous)
+    counts: dict[Any, int] = {}
+    for status in answers:
+        counts[status] = counts.get(status, 0) + 1
+    check(
+        f"C1 10 rounds of 8 catalog GETs on one connection released at once by the gateway "
+        f"(2,000 models alternating, 1 us switch interval): every one answered 200 ({counts}), "
+        f"and never more than one update of the connection's catalog at a time "
+        f"(most at once: {OverlapDetector.most})",
+        counts == {200: 80} and OverlapDetector.most == 1,
+    )
+    # C2: one connection's discovery held at the gateway; the lock is not held across it.
+    CatalogGateway.release.clear()
+    CatalogGateway.held.clear()
+    CatalogGateway.hold_next.set()
+    first: list[tuple[Any, Any, float]] = []
+    sender = threading.Thread(
+        target=lambda: first.append(
+            request(port, "GET", f"{connections}/{x}/catalog", subject=admin, timeout=60)
+        )
+    )
+    sender.start()
+    held = CatalogGateway.held.wait(15)
+    same = request(
+        port, "GET", f"{connections}/{x}/catalog", subject=admin, timeout=IN_FLIGHT_S * 2
+    )
+    other = request(
+        port, "GET", f"{connections}/{y}/catalog", subject=admin, timeout=IN_FLIGHT_S * 2
+    )
+    CatalogGateway.release.set()
+    sender.join(60)
+    check(
+        f"C2 while one catalog GET waits on the gateway ({held}), a second GET on the same "
+        f"connection is answered {same[0]} in {same[2]:.2f} s and one on another connection "
+        f"{other[0]} in {other[2]:.2f} s (bound {IN_FLIGHT_S * 2} s): no lock across the call",
+        held
+        and same[0] == 200
+        and same[2] < IN_FLIGHT_S * 2
+        and other[0] == 200
+        and other[2] < IN_FLIGHT_S * 2,
+    )
+    check(
+        f"C2 the held GET is answered once the gateway answers ({first[0][0] if first else None})",
+        bool(first) and first[0][0] == 200,
+    )
 
 
 def _seed(
