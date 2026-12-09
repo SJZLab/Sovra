@@ -66,17 +66,26 @@ export const MH012P6 = {
     ar: "متوقف مؤقتًا. لا يُقرأ شيء حتى تتابع.",
   },
   cancel: { en: "Cancel import", ar: "إلغاء الاستيراد" },
+  cancelTitle: { en: "Cancel this import?", ar: "هل تريد إلغاء هذا الاستيراد؟" },
   cancelConfirmText: {
-    en: "Cancel this import? Everything read so far is discarded and no dataset version is created.",
-    ar: "هل تريد إلغاء هذا الاستيراد؟ يُتجاهل كل ما قُرئ حتى الآن ولا يُنشأ أي إصدار لمجموعة البيانات.",
+    en: "Everything read so far is discarded and no dataset version is created.",
+    ar: "يُتجاهل كل ما قُرئ حتى الآن ولا يُنشأ أي إصدار لمجموعة البيانات.",
+  },
+  nameTooLong: {
+    en: "Dataset name must be at most {max} characters.",
+    ar: "يجب ألا يزيد اسم مجموعة البيانات على {max} حرفًا.",
   },
   cancelConfirm: { en: "Yes, cancel the import", ar: "نعم، ألغِ الاستيراد" },
-  cancelKeep: { en: "Keep importing", ar: "متابعة الاستيراد" },
+  cancelKeep: { en: "Keep importing", ar: "إبقاء الاستيراد" },
   anotherStep: {
     en: "Another step of this import is running elsewhere; this page will check again.",
     ar: "تعمل خطوة أخرى من هذا الاستيراد في مكان آخر؛ ستتحقق هذه الصفحة مجددًا.",
   },
   retry: { en: "Try again", ar: "إعادة المحاولة" },
+  blockedStopped: {
+    en: "The import stopped because the source could not be read. Choose Continue import to try again.",
+    ar: "توقف الاستيراد لأنه تعذرت قراءة المصدر. اختر «متابعة الاستيراد» للمحاولة مرة أخرى.",
+  },
 } satisfies Record<string, Msg>;
 
 export type MH012P6Key = keyof typeof MH012P6;
@@ -137,6 +146,14 @@ export const INGESTION_CODES: Readonly<Record<string, Msg>> = {
   ingestion_in_progress: {
     en: "Another step of this import is running; this page will check again.",
     ar: "تعمل خطوة أخرى من هذا الاستيراد؛ ستتحقق هذه الصفحة مجددًا.",
+  },
+  idempotency_key_conflict: {
+    en: "Another page started this import at the same moment. Open it from the list below.",
+    ar: "بدأت صفحة أخرى هذا الاستيراد في اللحظة نفسها. افتحه من القائمة أدناه.",
+  },
+  ingestion_cancelled: {
+    en: "This import was cancelled; nothing from it was published.",
+    ar: "أُلغي هذا الاستيراد؛ ولم يُنشر أي شيء منه.",
   },
   ingestion_not_cancellable: {
     en: "This import has already finished or is already being cancelled, so it cannot be cancelled.",

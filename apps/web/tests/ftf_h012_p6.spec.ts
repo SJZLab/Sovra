@@ -21,7 +21,8 @@ import {
   DatasetSourceSelectorPurposeAuthorizationUi,
   datasetSourceConnectionsUrl,
 } from "../components/dataset-factory/dataset_source_selector_purpose_authorization_ui";
-import { INGESTION_CODES, codeText } from "../components/dataset-factory/strings_h012_p6";
+import { INGESTION_CODES, MH012P6, codeText } from "../components/dataset-factory/strings_h012_p6";
+import { phrase } from "../components/ui/phrases";
 
 const API = "https://api.example";
 const ORG = "11111111-1111-1111-1111-111111111111";
@@ -101,7 +102,7 @@ function server(routes: {
   return { calls };
 }
 
-function mount(locale: "en" | "ar" = "en", purposes = ["training"]) {
+function mount(locale: "en" | "ar" = "en", purposes = ["training"], stepGapMs = 5) {
   render(
     createElement(DatasetSourceIngestionPanel, {
       apiBaseUrl: API,
@@ -110,7 +111,7 @@ function mount(locale: "en" | "ar" = "en", purposes = ["training"]) {
       connectionId: CONN,
       allowedPurposes: purposes,
       locale,
-      stepGapMs: 5,
+      stepGapMs,
       pollMs: 20,
     }),
   );
@@ -131,6 +132,28 @@ async function startImport(name = "tickets") {
 }
 
 describe("start", () => {
+  test("the name is sent trimmed; a name over the API's limit is refused here, nothing sent", async () => {
+    const { calls } = server({
+      list: () => ({ status: 200, body: { items: [] } }),
+      create: () => ({ status: 201, body: view({ status: "completed", dataset_id: "d" }) }),
+    });
+    mount();
+    await waitFor(() => expect(screen.getByTestId("ingestion-list-empty")).toBeTruthy());
+    fireEvent.change(byId("ingestion-dataset-name"), { target: { value: "x".repeat(201) } });
+    fireEvent.click(byId("ingestion-start"));
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Dataset name must be at most 200 characters."),
+    );
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(0);
+    fireEvent.change(byId("ingestion-dataset-name"), { target: { value: "  tickets " } });
+    fireEvent.click(byId("ingestion-start"));
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST")).toHaveLength(1));
+    expect(calls.find((c) => c.method === "POST")!.body).toEqual({
+      purpose: "training",
+      dataset_name: "tickets",
+    });
+  });
+
   test("a name and a purpose are required; nothing is sent until both are given", async () => {
     const { calls } = server({ list: () => ({ status: 200, body: { items: [] } }) });
     mount("en", ["training", "validation"]);
@@ -321,14 +344,20 @@ describe("drive", () => {
               body: view({ status: "completed", dataset_id: "d", dataset_version: 1 }),
             },
     });
-    mount();
+    mount("en", ["training"], 300);
     await startImport();
+    // Said while the other step runs (the gap is long enough to read it) ...
     await waitFor(() =>
-      expect(screen.getByTestId("ingestion-state").textContent).toBe("Completed"),
+      expect(screen.getByTestId("ingestion-message").textContent).toBe(
+        "Another step of this import is running elsewhere; this page will check again.",
+      ),
     );
-    expect(screen.getByTestId("ingestion-message").textContent).toBe(
-      "Another step of this import is running elsewhere; this page will check again.",
+    await waitFor(
+      () => expect(screen.getByTestId("ingestion-state").textContent).toBe("Completed"),
+      { timeout: 3000 },
     );
+    // ... and gone once this panel's own step has gone through: never a stale message.
+    expect(screen.queryByTestId("ingestion-message")).toBeNull();
     expect(calls.some((c) => c.url === `${BASE}/${ING}` && c.method === "GET")).toBe(true);
   });
 
@@ -377,6 +406,75 @@ describe("drive", () => {
     await new Promise((r) => setTimeout(r, 40));
     expect(runs(calls)).toHaveLength(1);
     expect(screen.queryByTestId("ingestion-cancel")).toBeNull();
+  });
+
+  test("a transient block with no time from the source is retried only by Continue, never on a timer", async () => {
+    const { calls } = server({
+      list: () => ({ status: 200, body: { items: [] } }),
+      create: () => ({ status: 201, body: view() }),
+      read: () => ({
+        status: 200,
+        body: view({ status: "blocked", last_error: "source_unavailable" }),
+      }),
+      run: () => ({
+        status: 200,
+        body: view({ status: "blocked", last_error: "source_unavailable", stalled_steps: 1 }),
+      }),
+    });
+    mount();
+    await startImport();
+    await waitFor(() =>
+      expect(screen.getByTestId("ingestion-message").textContent).toBe(
+        "The import stopped because the source could not be read. Choose Continue import to try again.",
+      ),
+    );
+    expect(screen.getByTestId("ingestion-state").textContent).toBe(
+      `Blocked — ${codeText("source_unavailable", "en")}`,
+    );
+    // 40 step gaps later: still the one step (a tight loop would have made dozens).
+    await new Promise((r) => setTimeout(r, 200));
+    expect(runs(calls)).toHaveLength(1);
+    fireEvent.click(byId("ingestion-continue"));
+    await waitFor(() => expect(runs(calls)).toHaveLength(2));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(runs(calls)).toHaveLength(2);
+    expect(screen.getByTestId("ingestion-continue")).toBeTruthy();
+  });
+
+  test("a source that names a time is retried at that time and no sooner, each time (bounded call rate)", async () => {
+    const waits: number[] = [];
+    const { calls } = server({
+      list: () => ({ status: 200, body: { items: [] } }),
+      create: () => ({ status: 201, body: view() }),
+      run: (n) => {
+        if (n >= 2) {
+          return {
+            status: 200,
+            body: view({ status: "completed", dataset_id: "d", dataset_version: 1 }),
+          };
+        }
+        const at = Date.now() + 150;
+        waits.push(at);
+        return {
+          status: 200,
+          body: view({
+            status: "blocked",
+            last_error: "source_rate_limited",
+            not_before: new Date(at).toISOString(),
+          }),
+        };
+      },
+    });
+    mount();
+    await startImport();
+    await waitFor(
+      () => expect(screen.getByTestId("ingestion-state").textContent).toBe("Completed"),
+      { timeout: 3000 },
+    );
+    const at = runs(calls).map((c) => c.at);
+    expect(at).toHaveLength(3);
+    expect(at[1]!).toBeGreaterThanOrEqual(waits[0]!);
+    expect(at[2]!).toBeGreaterThanOrEqual(waits[1]!);
   });
 });
 
@@ -478,6 +576,84 @@ describe("watch and cancel", () => {
     });
   }
 
+  test("a cancel answered 200 with something that is not an import is said, and the API re-read", async () => {
+    const { calls } = server({
+      list: () => ({ status: 200, body: { items: [view()] } }),
+      read: () => ({ status: 200, body: view({ status: "cancelled", cancel_requested: true }) }),
+      cancel: () => ({ status: 200, body: {} }),
+    });
+    mount();
+    await waitFor(() => expect(screen.getByTestId(`ingestion-item-${ING}`)).toBeTruthy());
+    fireEvent.click(byId(`ingestion-item-${ING}`));
+    fireEvent.click(byId("ingestion-cancel"));
+    fireEvent.click(byId("ingestion-cancel-confirm-button"));
+    await waitFor(() =>
+      expect(screen.getByTestId("ingestion-message").textContent).toBe(
+        phrase("responseMalformedRetryable", "en"),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("ingestion-state").textContent).toBe("Cancelled"),
+    );
+    expect(calls.some((c) => c.url === `${BASE}/${ING}` && c.method === "GET")).toBe(true);
+  });
+
+  test("a re-read answered 200 with something that is not an import is said, never silent", async () => {
+    server({
+      list: () => ({ status: 200, body: { items: [view()] } }),
+      read: () => ({ status: 200, body: { status: "x" } }),
+    });
+    mount();
+    await waitFor(() => expect(screen.getByTestId(`ingestion-item-${ING}`)).toBeTruthy());
+    fireEvent.click(byId(`ingestion-item-${ING}`));
+    await waitFor(() =>
+      expect(screen.getByTestId("ingestion-message").textContent).toBe(
+        phrase("responseMalformedRetryable", "en"),
+      ),
+    );
+    expect(screen.getByTestId("ingestion-state").textContent).toBe("In progress");
+  });
+
+  for (const status of [403, 404]) {
+    test(`a re-read refused ${status} is said once and the watch stops asking`, async () => {
+      let reads = 0;
+      server({
+        list: () => ({ status: 200, body: { items: [view()] } }),
+        read: () => {
+          reads += 1;
+          return { status, body: { detail: status === 404 ? "not_found" : "role_not_authorized" } };
+        },
+      });
+      mount();
+      await waitFor(() => expect(screen.getByTestId(`ingestion-item-${ING}`)).toBeTruthy());
+      fireEvent.click(byId(`ingestion-item-${ING}`));
+      await waitFor(() => expect(reads).toBe(1));
+      expect(screen.getByTestId("ingestion-message").textContent).not.toBe("");
+      await new Promise((r) => setTimeout(r, 120)); // six intervals
+      expect(reads).toBe(1);
+    });
+  }
+
+  test("no step runs while the cancel decision is open; Keep importing lets the steps go on", async () => {
+    let n = 0;
+    const { calls } = server({
+      list: () => ({ status: 200, body: { items: [] } }),
+      create: () => ({ status: 201, body: view() }),
+      run: () => ({ status: 200, body: view({ parts_stored: ++n }) }),
+    });
+    mount();
+    await startImport();
+    await waitFor(() => expect(runs(calls).length).toBeGreaterThan(0));
+    fireEvent.click(byId("ingestion-cancel"));
+    await new Promise((r) => setTimeout(r, 20)); // a step already sent may finish
+    const open = runs(calls).length;
+    await new Promise((r) => setTimeout(r, 100)); // twenty step gaps
+    expect(runs(calls).length).toBe(open);
+    fireEvent.click(byId("ingestion-cancel-keep"));
+    await waitFor(() => expect(runs(calls).length).toBeGreaterThan(open));
+    fireEvent.click(byId("ingestion-pause"));
+  });
+
   test("a list refused by the role shows the permission sentence and a retry", async () => {
     server({ list: () => ({ status: 403, body: { detail: "role_not_authorized" } }) });
     mount();
@@ -491,6 +667,11 @@ describe("watch and cancel", () => {
 });
 
 describe("words", () => {
+  test("in Arabic, Keep importing and Continue import are two different labels", () => {
+    expect(MH012P6.cancelKeep.ar).not.toBe(MH012P6.continue.ar);
+    expect(MH012P6.cancelKeep.en).not.toBe(MH012P6.continue.en);
+  });
+
   test("every typed code has a sentence in both languages; the Arabic is Arabic", () => {
     for (const [code, msg] of Object.entries(INGESTION_CODES)) {
       expect(msg.en.length, code).toBeGreaterThan(10);

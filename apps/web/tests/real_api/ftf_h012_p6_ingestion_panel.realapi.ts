@@ -9,13 +9,19 @@
 // them in the environment and afterwards checks the database and the object store independently;
 // not part of the default vitest include.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { chromium, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type Route,
+} from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 
-import { codeText } from "../../components/dataset-factory/strings_h012_p6";
+import { codeText, t6 } from "../../components/dataset-factory/strings_h012_p6";
 import { browserLaunchOptions } from "../support/browser_launch";
 
 function required(name: string): string {
@@ -35,6 +41,8 @@ const COOKIES = JSON.parse(required("P6_COOKIES")) as Record<
 >;
 const S3_SOURCE = JSON.parse(required("P6_S3")) as Record<string, string>;
 const RESULTS = required("P6_RESULTS");
+const RELAY_ENDPOINT = required("P6_RELAY_ENDPOINT");
+const SOURCE_DOWN = required("P6_SOURCE_DOWN");
 const APP_DIR = resolve(__dirname, "../..");
 const NEXT_BIN = resolve(APP_DIR, "node_modules/next/dist/bin/next");
 const STEP_TIMEOUT = 120_000;
@@ -44,6 +52,9 @@ const results = {
   cancel: { ingestion: "" },
   stale: { ingestion: "" },
   failed: { ingestion: "" },
+  two: { ingestion: "" },
+  reopen: { ingestion: "" },
+  transient: { ingestion: "" },
 };
 
 let web: ChildProcess | undefined;
@@ -128,13 +139,14 @@ async function createS3Source(
   name: string,
   prefix: string,
   purposes: string[] = ["training"],
+  endpoint: string = S3_SOURCE.endpoint!,
 ): Promise<string> {
   await page.getByTestId("dataset-source-type-select").selectOption("s3");
   await page.getByTestId("dataset-source-display-name-input").fill(name);
   for (const p of purposes) await page.getByTestId(`dataset-source-purpose-${p}`).check();
   await page.getByTestId("dataset-source-security-classification-select").selectOption("internal");
   for (const [key, value] of Object.entries({
-    s3_endpoint: S3_SOURCE.endpoint!,
+    s3_endpoint: endpoint,
     s3_region: S3_SOURCE.region!,
     s3_bucket: S3_SOURCE.bucket!,
     s3_prefix: prefix,
@@ -165,6 +177,18 @@ async function startFromPanel(page: Page, name: string, purpose = "training") {
 }
 
 const stateOf = (page: Page) => page.getByTestId("ingestion-state").textContent();
+
+async function messageOf(page: Page): Promise<string | null> {
+  const message = page.getByTestId("ingestion-message");
+  return (await message.count()) ? await message.textContent() : null;
+}
+
+/** Opens an existing import on a fresh page from "/": the source, then the import in the list. */
+async function openImport(page: Page, connection: string, ingestion: string) {
+  await openSourceScreen(page);
+  await page.getByTestId(`dataset-source-option-${connection}`).click();
+  await page.getByTestId(`ingestion-item-${ingestion}`).click();
+}
 
 /** The id of the panel's current import, read from its list (the API's own record). */
 async function importId(context: BrowserContext, connection: string, name: string) {
@@ -253,6 +277,9 @@ describe("J: journeys", () => {
     const page = await context.newPage();
     await openSourceScreen(page);
     const connection = await createS3Source(page, context, "p6-failed", "fake/");
+    // The reason is a sentence in both languages, never the raw code.
+    expect(codeText("content_type_mismatch", "en")).not.toBe("content_type_mismatch");
+    expect(codeText("content_type_mismatch", "ar")).not.toBe("content_type_mismatch");
     await startFromPanel(page, "p6-failed");
     await expect
       .poll(() => stateOf(page), { timeout: STEP_TIMEOUT })
@@ -271,6 +298,129 @@ describe("J: journeys", () => {
     await expect
       .poll(() => ar.getByTestId(`ingestion-item-state-${results.failed.ingestion}`).textContent())
       .toBe(`فشل — ${codeText("content_type_mismatch", "ar")}`);
+    await context.close();
+  });
+});
+
+describe("J: concurrency, reopening and outages (control-plane rulings a-c)", () => {
+  test("J4 two panels drive the same import at once: the refused step is said in words; nothing lost or doubled", async () => {
+    const a = await as("admin");
+    const pageA = await a.newPage();
+    await openSourceScreen(pageA);
+    const connection = await createS3Source(pageA, a, "p6-two", "big/");
+    // The first step from each panel is held until both are waiting, then both go at once.
+    let release!: () => void;
+    const together = new Promise<void>((r) => (release = r));
+    let waiting = 0;
+    let holding = true;
+    const hold = async (route: Route) => {
+      if (holding) {
+        waiting += 1;
+        if (waiting === 2) {
+          holding = false;
+          release();
+        }
+        await together;
+      }
+      await route.continue();
+    };
+    await pageA.route("**/ingestions/*/run", hold);
+    await startFromPanel(pageA, "p6-two");
+    const ingestion = await importId(a, connection, "p6-two");
+    results.two.ingestion = ingestion;
+    const b = await as("admin");
+    const pageB = await b.newPage();
+    await pageB.route("**/ingestions/*/run", hold);
+    await openImport(pageB, connection, ingestion);
+    await pageB.getByTestId("ingestion-continue").click();
+    const refused = t6("anotherStep", "en");
+    await expect
+      .poll(async () => [await messageOf(pageA), await messageOf(pageB)], {
+        timeout: STEP_TIMEOUT,
+        interval: 50,
+      })
+      .toContain(refused);
+    await expect.poll(() => stateOf(pageA), { timeout: STEP_TIMEOUT }).toBe("Completed");
+    await expect.poll(() => stateOf(pageB), { timeout: STEP_TIMEOUT }).toBe("Completed");
+    expect(await pageA.getByTestId("ingestion-parts").textContent()).toBe("3");
+    expect(await pageB.getByTestId("ingestion-parts").textContent()).toBe("3");
+    await a.close();
+    await b.close();
+  });
+
+  test("J5 the page closed mid-import and opened again: the stored state, then Continue to the exact result", async () => {
+    const context = await as("admin");
+    const page = await context.newPage();
+    await openSourceScreen(page);
+    const connection = await createS3Source(page, context, "p6-reopen", "big/");
+    await startFromPanel(page, "p6-reopen");
+    await expect
+      .poll(() => page.getByTestId("ingestion-parts").textContent(), { timeout: STEP_TIMEOUT })
+      .toBe("1");
+    const ingestion = await importId(context, connection, "p6-reopen");
+    results.reopen.ingestion = ingestion;
+    await page.close();
+    const again = await context.newPage();
+    await openImport(again, connection, ingestion);
+    // What the panel shows is what the API has stored.
+    const stored = (await (
+      await context.request.get(`${sourcesPath()}/${connection}/ingestions/${ingestion}`)
+    ).json()) as { parts_stored: number; status: string };
+    expect(stored.status).not.toBe("completed");
+    await expect
+      .poll(() => again.getByTestId("ingestion-parts").textContent())
+      .toBe(String(stored.parts_stored));
+    expect(await again.getByTestId("ingestion-paused").isVisible()).toBe(true);
+    await again.getByTestId("ingestion-continue").click();
+    await expect.poll(() => stateOf(again), { timeout: STEP_TIMEOUT }).toBe("Completed");
+    expect(await again.getByTestId("ingestion-parts").textContent()).toBe("3");
+    await context.close();
+  });
+
+  test("J6 a transient outage mid-step: Blocked in words, no step on a timer; the source back and Continue completes it", async () => {
+    const context = await as("admin");
+    const page = await context.newPage();
+    await openSourceScreen(page);
+    const connection = await createS3Source(
+      page,
+      context,
+      "p6-transient",
+      "train/",
+      ["training"],
+      RELAY_ENDPOINT,
+    );
+    const runs: number[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "POST" && r.url().endsWith("/run")) runs.push(Date.now());
+    });
+    // The import starts with the source up (its snapshot is taken); its first step is held until
+    // the source is switched off, so the step meets a real outage.
+    let goOn!: () => void;
+    const off = new Promise<void>((r) => (goOn = r));
+    await page.route("**/ingestions/*/run", async (route) => {
+      await off;
+      await route.continue();
+    });
+    await startFromPanel(page, "p6-transient");
+    results.transient.ingestion = await importId(context, connection, "p6-transient");
+    writeFileSync(SOURCE_DOWN, "down");
+    goOn();
+    await expect
+      .poll(() => stateOf(page), { timeout: STEP_TIMEOUT })
+      .toBe(`Blocked — ${codeText("source_unavailable", "en")}`);
+    expect(await messageOf(page)).toBe(t6("blockedStopped", "en"));
+    // A quiet interval: no step on any timer (a loop would have made several in 8 s).
+    const seen = runs.length;
+    await page.waitForTimeout(8_000);
+    expect(runs.length).toBe(seen);
+    expect(seen).toBe(1);
+    rmSync(SOURCE_DOWN, { force: true });
+    await page.getByTestId("ingestion-continue").click();
+    await expect.poll(() => stateOf(page), { timeout: STEP_TIMEOUT }).toBe("Completed");
+    // After Continue the steps run again, one at a time, at least the step gap apart.
+    expect(runs.length).toBeGreaterThanOrEqual(2);
+    for (let i = 2; i < runs.length; i++)
+      expect(runs[i]! - runs[i - 1]!).toBeGreaterThanOrEqual(900);
     await context.close();
   });
 });
@@ -337,6 +487,13 @@ describe("N: refusals", () => {
     expect(await page.getByTestId("ingestion-panel").count()).toBe(0);
     await admin.close();
     const other = await as("org2admin");
+    // In the browser: this organization's source screen, opened from "/" by the other
+    // organization's admin, lists nothing and offers no panel.
+    const otherPage = await other.newPage();
+    await openSourceScreen(otherPage, IDS.org1, IDS.p1);
+    await otherPage.getByTestId("dataset-source-list-error").waitFor({ timeout: 30_000 });
+    expect(await otherPage.getByTestId("ingestion-panel").count()).toBe(0);
+    expect(await otherPage.getByTestId(`dataset-source-option-${id}`).count()).toBe(0);
     const read = await other.request.get(
       `${sourcesPath()}/${id}/ingestions/${results.journey.ingestion}`,
     );

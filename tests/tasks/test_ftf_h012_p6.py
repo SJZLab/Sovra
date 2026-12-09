@@ -34,6 +34,9 @@ RAISED = re.compile(r"(?:SourceIngestionError|IngestionStoreError)\(\s*\"([a-z_]
 DETAIL = re.compile(r"detail=\"([a-z_]+)\"")
 OUTCOME = re.compile(r"code, transient = \"([a-z_]+)\"")
 VERDICT = re.compile(r"verdict = \"([a-z_]+)\"")
+# The ingestion routes' code -> HTTP status table, and error classes that name their own code.
+STATUS_MAP = re.compile(r"^\s+\"([a-z_]+)\": [1-5]\d\d,$", re.M)
+OWN_CODE = re.compile(r"super\(\).__init__\(\"([a-z_]+)\"\)")
 REJECT = re.compile(r"_reject\(client, settings, target, \"([a-z_]+)\"\)")
 ENTRY = re.compile(r"^  ([a-z_]+): \{", re.M)
 WITH_AR = re.compile(r"^  ([a-z_]+): \{\s*en: \"[^\"]+\",\s*ar: \"[^\"]*[؀-ۿ][^\"]*\"", re.M)
@@ -68,7 +71,7 @@ def api_codes() -> dict[str, set[str]]:
         "dataset_source_ingestion_store.py",
     ):
         text = (DATASETS / name).read_text(encoding="utf-8")
-        for pattern in (DETAIL, OUTCOME, VERDICT):
+        for pattern in (DETAIL, OUTCOME, VERDICT, STATUS_MAP, OWN_CODE):
             for code in pattern.findall(text):
                 add(code, name)
     upload = (DATASETS / "direct_object_storage_upload.py").read_text(encoding="utf-8")

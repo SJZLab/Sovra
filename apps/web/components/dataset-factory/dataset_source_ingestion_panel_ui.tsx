@@ -15,7 +15,7 @@
 // refusal and failure is the API's typed code, shown as a sentence in the page's language.
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { Button, Field, PendingView, rbacText } from "../ui";
+import { Button, Dialog, Field, PendingView, rbacText } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 import { codeText, t6 } from "./strings_h012_p6";
 import { t5 } from "./strings_h012_p5";
@@ -150,6 +150,10 @@ const newKey = () =>
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
+// The API's own limit on a dataset name (apps/api/app/datasets/dataset_upload_store.py).
+export const DATASET_NAME_MAX_LENGTH = 200;
+const NOT_BEFORE_MARGIN_MS = 100;
+
 const blockLabel = { display: "block", marginBlockEnd: "var(--space-1)" } as const;
 const stack = { display: "grid", gap: "var(--space-3)", marginBlock: "var(--space-3)" } as const;
 
@@ -188,6 +192,12 @@ export function DatasetSourceIngestionPanel({
   const [startKey, setStartKey] = useState(newKey);
   const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  // A re-read refused (403/404) stops the watch: the same refusal is not asked again every 5 s.
+  const [watchRefused, setWatchRefused] = useState(false);
+  // Focus after the cancel decision: back to its opener when kept, to the state when it is done.
+  const cancelOpener = useRef<HTMLButtonElement | null>(null);
+  const detailHeading = useRef<HTMLHeadingElement | null>(null);
+  const cancelDone = useRef(false);
 
   const call = useCallback(
     async (url: string, init?: RequestInit): Promise<Response | null> => {
@@ -202,6 +212,7 @@ export function DatasetSourceIngestionPanel({
   );
 
   const seen = (view: IngestionView) => {
+    setWatchRefused(false);
     setCurrent(view);
     setLastUpdated(new Date().toISOString());
   };
@@ -233,19 +244,29 @@ export function DatasetSourceIngestionPanel({
       const response = await call(`${base}/${id}`);
       if (!alive.current || !response) return;
       if (!response.ok) {
-        setMessage(await refusalText(response, locale));
+        const text = await refusalText(response, locale);
+        if (!alive.current) return;
+        setMessage(text);
+        if (response.status === 403 || response.status === 404) setWatchRefused(true);
         return;
       }
       const body = await response.json().catch(() => null);
-      if (alive.current && isView(body)) seen(body);
+      if (!alive.current) return;
+      // A 200 that is not an import is said, never passed over in silence (Law 17).
+      if (isView(body)) seen(body);
+      else setMessage(phrase("responseMalformedRetryable", locale));
     },
     [base, call, locale],
   );
 
   // Drive: one step through the run route, a bounded gap, never before `not_before`.
   useEffect(() => {
-    if (!driving || !current || isFinal(current)) return;
-    const waitUntil = current.not_before ? Date.parse(current.not_before) - Date.now() : 0;
+    // No step while the user decides on a cancel: the import does not move under that decision.
+    if (!driving || confirmingCancel || !current || isFinal(current)) return;
+    // A timer can fire a little early; a margin keeps the step after `not_before`, never at it.
+    const waitUntil = current.not_before
+      ? Date.parse(current.not_before) - Date.now() + NOT_BEFORE_MARGIN_MS
+      : 0;
     const timer = setTimeout(
       async () => {
         setStepping(true);
@@ -265,10 +286,16 @@ export function DatasetSourceIngestionPanel({
             return;
           }
           seen(body);
+          setMessage(null);
           setSteps((n) => n + 1);
           if (isFinal(body)) {
             setDriving(false);
             void loadList();
+          } else if (body.status === "blocked" && !body.not_before) {
+            // A transient block with no time from the source: never retried on a timer. Only the
+            // user's Continue tries again (a source that names a time is retried at that time).
+            setMessage(t6("blockedStopped", locale));
+            setDriving(false);
           }
           return;
         }
@@ -294,26 +321,31 @@ export function DatasetSourceIngestionPanel({
       Math.max(stepGapMs, waitUntil),
     );
     return () => clearTimeout(timer);
-  }, [driving, current?.id, current?.status, current?.not_before, steps]);
+  }, [driving, confirmingCancel, current?.id, current?.status, current?.not_before, steps]);
 
   // Watch: an unfinished import this panel is not driving is re-read on a bounded interval --
   // except while the user is deciding on a cancel (the screen never changes under that decision).
   useEffect(() => {
-    if (driving || confirmingCancel || !current || isFinal(current)) return;
-    const timer = setInterval(() => void reread(current.id), pollMs);
+    if (driving || confirmingCancel || watchRefused || !current || isFinal(current)) return;
+    const timer = setInterval(() => {
+      // A hidden tab is not re-read; the next interval after it is shown again catches up.
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void reread(current.id);
+    }, pollMs);
     return () => clearInterval(timer);
-  }, [driving, confirmingCancel, current?.id, current?.status, pollMs, reread]);
+  }, [driving, confirmingCancel, watchRefused, current?.id, current?.status, pollMs, reread]);
 
   async function start(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setStartTried(true);
-    if (!name.trim() || !purpose) return;
+    const datasetName = name.trim();
+    if (!datasetName || datasetName.length > DATASET_NAME_MAX_LENGTH || !purpose) return;
     setStarting(true);
     setMessage(null);
     const response = await call(base, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Idempotency-Key": startKey },
-      body: JSON.stringify({ purpose, dataset_name: name }),
+      body: JSON.stringify({ purpose, dataset_name: datasetName }),
     });
     if (!alive.current) return;
     setStarting(false);
@@ -344,6 +376,7 @@ export function DatasetSourceIngestionPanel({
     const response = await call(`${base}/${current.id}/cancel`, { method: "POST" });
     if (!alive.current) return;
     setCancelling(false);
+    cancelDone.current = true;
     setConfirmingCancel(false);
     if (!response) return;
     if (!response.ok) {
@@ -353,14 +386,23 @@ export function DatasetSourceIngestionPanel({
     }
     const body = await response.json().catch(() => null);
     if (!alive.current) return;
-    if (isView(body)) seen(body);
+    if (isView(body)) {
+      seen(body);
+    } else {
+      // The cancel's answer is unreadable: say so and read what the API now holds.
+      setMessage(phrase("responseMalformedRetryable", locale));
+      await reread(current.id);
+    }
     void loadList();
   }
 
-  const nameError =
-    startTried && !name.trim()
+  const nameError = !startTried
+    ? undefined
+    : !name.trim()
       ? t5("errRequired", locale, { field: t6("datasetName", locale) })
-      : undefined;
+      : name.trim().length > DATASET_NAME_MAX_LENGTH
+        ? t6("nameTooLong", locale, { max: DATASET_NAME_MAX_LENGTH })
+        : undefined;
   const purposeError =
     startTried && !purpose
       ? t5("errRequired", locale, { field: t6("purpose", locale) })
@@ -440,7 +482,7 @@ export function DatasetSourceIngestionPanel({
 
       {current ? (
         <div data-testid="ingestion-detail" style={{ ...stack, overflowWrap: "anywhere" }}>
-          <h4>
+          <h4 ref={detailHeading} tabIndex={-1} data-testid="ingestion-detail-heading">
             {t6("detailHeading", locale, { name: "" })}
             <bdi>{current.dataset_name}</bdi>
           </h4>
@@ -530,11 +572,15 @@ export function DatasetSourceIngestionPanel({
                   {t6("continue", locale)}
                 </Button>
               )}
-              {!current.cancel_requested && !confirmingCancel ? (
+              {!current.cancel_requested ? (
                 <Button
                   variant="danger"
                   data-testid="ingestion-cancel"
-                  onClick={() => setConfirmingCancel(true)}
+                  onClick={(event) => {
+                    cancelOpener.current = event.currentTarget;
+                    cancelDone.current = false;
+                    setConfirmingCancel(true);
+                  }}
                 >
                   {t6("cancel", locale)}
                 </Button>
@@ -544,32 +590,40 @@ export function DatasetSourceIngestionPanel({
           {!driving && !isFinal(current) ? (
             <p data-testid="ingestion-paused">{t6("paused", locale)}</p>
           ) : null}
-          {confirmingCancel && !isFinal(current) ? (
-            <div
-              data-testid="ingestion-cancel-confirm"
-              role="group"
-              aria-labelledby="ingestion-cancel-text"
-            >
-              <p id="ingestion-cancel-text">{t6("cancelConfirmText", locale)}</p>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
-                <Button
-                  variant="danger"
-                  data-testid="ingestion-cancel-confirm-button"
-                  busy={cancelling}
-                  onClick={() => void cancel()}
-                >
-                  {t6("cancelConfirm", locale)}
-                </Button>
-                <Button
-                  variant="secondary"
-                  data-testid="ingestion-cancel-keep"
-                  onClick={() => setConfirmingCancel(false)}
-                >
-                  {t6("cancelKeep", locale)}
-                </Button>
-              </div>
+          <Dialog
+            open={confirmingCancel && !isFinal(current)}
+            onOpenChange={(open) => {
+              if (!open) setConfirmingCancel(false);
+            }}
+            title={t6("cancelTitle", locale)}
+            description={t6("cancelConfirmText", locale)}
+            locale={locale}
+            role="alertdialog"
+            data-testid="ingestion-cancel-confirm"
+            restoreFocusTo={() =>
+              cancelDone.current || !cancelOpener.current?.isConnected
+                ? detailHeading.current
+                : cancelOpener.current
+            }
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)" }}>
+              <Button
+                variant="danger"
+                data-testid="ingestion-cancel-confirm-button"
+                busy={cancelling}
+                onClick={() => void cancel()}
+              >
+                {t6("cancelConfirm", locale)}
+              </Button>
+              <Button
+                variant="secondary"
+                data-testid="ingestion-cancel-keep"
+                onClick={() => setConfirmingCancel(false)}
+              >
+                {t6("cancelKeep", locale)}
+              </Button>
             </div>
-          ) : null}
+          </Dialog>
         </div>
       ) : null}
 

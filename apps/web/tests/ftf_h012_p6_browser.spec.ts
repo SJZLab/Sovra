@@ -76,6 +76,8 @@ interface UiState {
   routes: Route[];
   steps?: Step[];
   ready: string;
+  /** A modal is open: Tab must stay inside it (its trap), so the page-wide tab order is not walked. */
+  modal?: boolean;
 }
 
 const EMPTY: Route = { method: "GET", path: BASE, body: { items: [] } };
@@ -161,6 +163,7 @@ const STATES: UiState[] = [
     routes: [one({}), { method: "GET", path: `${BASE}/${ING}`, pending: true }],
     steps: [{ click: `ingestion-item-${ING}` }, { click: "ingestion-cancel" }],
     ready: '[data-testid="ingestion-cancel-confirm"]',
+    modal: true,
   },
   {
     id: "past imports of every state",
@@ -180,6 +183,69 @@ const STATES: UiState[] = [
       },
     ],
     ready: '[data-testid="ingestion-list"]',
+  },
+  {
+    id: "cancelled detail",
+    routes: [one({ status: "cancelled", cancel_requested: true })],
+    steps: [{ click: `ingestion-item-${ING}` }],
+    ready: '[data-state="cancelled"]',
+  },
+  {
+    id: "cancelling",
+    routes: [
+      one({ cancel_requested: true }),
+      { method: "GET", path: `${BASE}/${ING}`, pending: true },
+    ],
+    steps: [{ click: `ingestion-item-${ING}` }],
+    ready: '[data-state="cancelling"]',
+  },
+  {
+    id: "blocked with no time from the source",
+    routes: [
+      one({ status: "blocked", last_error: "source_unavailable", stalled_steps: 2 }),
+      { method: "GET", path: `${BASE}/${ING}`, pending: true },
+    ],
+    steps: [{ click: `ingestion-item-${ING}` }],
+    ready: '[data-state="blocked"]',
+  },
+  {
+    id: "start refused by the role",
+    routes: [
+      EMPTY,
+      { method: "POST", path: BASE, status: 403, body: { detail: "purpose_forbidden" } },
+    ],
+    steps: START,
+    ready: '[data-testid="ingestion-message"]',
+  },
+  {
+    id: "start lost to the network",
+    routes: [EMPTY, { method: "POST", path: BASE, reject: true }],
+    steps: START,
+    ready: '[data-testid="ingestion-message"]',
+  },
+  {
+    id: "list answered 200 but not JSON",
+    routes: [{ method: "GET", path: BASE, notJson: true }],
+    ready: '[data-testid="ingestion-list-error"]',
+  },
+  {
+    id: "list answered 200 with a null item",
+    routes: [{ method: "GET", path: BASE, body: { items: [null] } }],
+    ready: '[data-testid="ingestion-list-error"]',
+  },
+  {
+    id: "cancel answered 200 with {}",
+    routes: [
+      one({}),
+      { method: "GET", path: `${BASE}/${ING}`, pending: true },
+      { method: "POST", path: `${BASE}/${ING}/cancel`, body: {} },
+    ],
+    steps: [
+      { click: `ingestion-item-${ING}` },
+      { click: "ingestion-cancel" },
+      { click: "ingestion-cancel-confirm-button" },
+    ],
+    ready: '[data-testid="ingestion-message"]',
   },
   {
     id: "permission denied",
@@ -274,8 +340,20 @@ describe.concurrent(
               const problems: string[] = [];
               problems.push(...(await axeProblems(page)));
               problems.push(...(await rtlProblems(page, "ingestion-panel", locale)));
-              const keyboard = await keyboardProblems(page, false);
-              problems.push(...keyboard.problems);
+              if (state.modal) {
+                // Six Tabs never leave the dialog, and each lands on one of its buttons.
+                for (let i = 0; i < 6; i++) {
+                  await page.keyboard.press("Tab");
+                  const where = await page.evaluate(() => {
+                    const el = document.activeElement as HTMLElement | null;
+                    return el?.closest('[role="alertdialog"]') ? el.tagName : `OUT:${el?.tagName}`;
+                  });
+                  if (where !== "BUTTON") problems.push(`modal: Tab ${i} landed on ${where}`);
+                }
+              } else {
+                const keyboard = await keyboardProblems(page, false);
+                problems.push(...keyboard.problems);
+              }
               problems.push(...(await overflowProblems(page)));
               problems.push(...(await regionScrollProblems(page)));
               expect(problems, problems.join("\n")).toEqual([]);
@@ -288,3 +366,57 @@ describe.concurrent(
     }
   },
 );
+
+describe("[H012-P6-FOCUS] the cancel decision is the shared dialog: focus in, Escape, focus back", () => {
+  const active = (page: Page) =>
+    page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      return {
+        tag: el?.tagName ?? "",
+        testId: el?.getAttribute("data-testid") ?? "",
+        inDialog: Boolean(el?.closest('[role="alertdialog"]')),
+      };
+    });
+
+  for (const locale of ["en", "ar"] as Locale[]) {
+    test(`${locale}: open -> focus inside; Escape and Keep -> back on Cancel; confirm -> the import's heading, never <body>`, async () => {
+      const page = await openState(
+        {
+          id: "focus",
+          routes: [
+            one({}),
+            { method: "GET", path: `${BASE}/${ING}`, pending: true },
+            {
+              method: "POST",
+              path: `${BASE}/${ING}/cancel`,
+              body: view({ status: "cancelled", cancel_requested: true }),
+            },
+          ],
+          steps: [{ click: `ingestion-item-${ING}` }],
+          ready: '[data-testid="ingestion-cancel"]',
+        },
+        locale,
+        "light",
+      );
+      try {
+        await page.getByTestId("ingestion-cancel").focus();
+        await page.keyboard.press("Enter");
+        await page.waitForSelector('[role="alertdialog"]');
+        await expect.poll(async () => (await active(page)).inDialog).toBe(true);
+        await page.keyboard.press("Escape");
+        await page.waitForSelector('[role="alertdialog"]', { state: "detached" });
+        await expect.poll(async () => (await active(page)).testId).toBe("ingestion-cancel");
+        await page.keyboard.press("Enter");
+        await page.getByTestId("ingestion-cancel-keep").click();
+        await page.waitForSelector('[role="alertdialog"]', { state: "detached" });
+        await expect.poll(async () => (await active(page)).testId).toBe("ingestion-cancel");
+        await page.keyboard.press("Enter");
+        await page.getByTestId("ingestion-cancel-confirm-button").click();
+        await page.waitForSelector('[data-state="cancelled"]');
+        await expect.poll(async () => (await active(page)).testId).toBe("ingestion-detail-heading");
+      } finally {
+        await page.close();
+      }
+    }, 60_000);
+  }
+});

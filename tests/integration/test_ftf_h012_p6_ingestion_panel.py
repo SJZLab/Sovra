@@ -17,14 +17,23 @@ J2  cancel: a three-step import paused after its first part, cancelled from the 
     confirm step -> Cancelled, nothing published; a cancel confirmed on a view another actor has
     already ended -> the typed 409 shown as text, the state re-read
 J3  failure: a source whose .jsonl key holds CSV -> Failed with the typed reason in words
+J4  two panels (two browser contexts) drive the same three-step import at once: their first steps
+    are released together, one is refused 409 and says so in words, both carry on from the state
+    the API returns to Completed; no part is lost or stored twice
+J5  the page closed in the middle of an import and opened again from "/": the panel shows the
+    stored state, and Continue resumes from the watermark to the exact result
+J6  a transient outage: the source (behind a relay this file can switch off) cannot be read during
+    a step -> Blocked with the typed reason, no further step on any timer (the call count is
+    asserted over a quiet interval); the source back and Continue -> Completed, the exact bytes
 N1  an ml_engineer starting a held-out import: the typed 403 shown, nothing started
 N2  a viewer: no source list, no panel; the ingestion routes forced -> 403
 N3  another organization: its admin forced onto this organization's import -> 403/404, and this
     organization's admin on the other organization's project sees no source and no panel
 
 Afterwards this file checks independently of the browser: the ingestion rows (statuses, failure
-code, cancel), the completed dataset's stored bytes equal to the source object, no dataset for
-the cancelled or failed import, and no ingestion row in the other organization.
+code, cancel), each completed dataset's stored bytes equal to its source object and its import
+holding exactly the expected parts, no dataset for the cancelled or failed import, and no
+ingestion row in the other organization.
 
 Requires what test_ftf_h012_p5_source_form.py requires.
 Run: python3 tests/integration/test_ftf_h012_p6_ingestion_panel.py
@@ -41,6 +50,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -117,6 +127,54 @@ def cookie(subject: str) -> str:
         KEY, subject=subject, issuer=ISSUER, email=None
     )
     return token
+
+
+def switchable_relay(host: str, port: int, down: Path) -> tuple[int, socket.socket]:
+    """A plain TCP relay to the object store that refuses (closes) every connection, and cuts any
+    open one, while the file `down` exists: a real outage of the source in the middle of an import,
+    switched by the browser spec. Nothing about the S3 protocol is touched."""
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(64)
+
+    def pump(src: socket.socket, dst: socket.socket) -> None:
+        try:
+            while not down.exists():
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                s.close()
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            if down.exists():
+                conn.close()
+                continue
+            try:
+                upstream = socket.create_connection((host, port), timeout=10)
+            except OSError:
+                conn.close()
+                continue
+            upstream.settimeout(None)
+            threading.Thread(target=pump, args=(conn, upstream), daemon=True).start()
+            threading.Thread(target=pump, args=(upstream, conn), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return int(server.getsockname()[1]), server
 
 
 def source_jsonl(count: int = 40, pad: int = 0) -> bytes:
@@ -272,6 +330,8 @@ def _run(migration_url: str, app_password: str) -> None:
         )
     )
     results_path = Path(tempfile.mkdtemp(prefix="h012p6-")) / "results.json"
+    down_flag = results_path.parent / "source-down"
+    relay_port, relay = switchable_relay(endpoint.host, endpoint.port, down_flag)
 
     # FORCE RLS hides every tenant's rows from the owner: read as sovra_app, scoped to the tenant.
     def scoped(org: str) -> Any:
@@ -319,6 +379,8 @@ def _run(migration_url: str, app_password: str) -> None:
                 }
             ),
             "P6_RESULTS": str(results_path),
+            "P6_RELAY_ENDPOINT": f"{endpoint.scheme}://127.0.0.1:{relay_port}",
+            "P6_SOURCE_DOWN": str(down_flag),
         }
         run = subprocess.run(
             ["pnpm", "exec", "vitest", "run", "-c", "vitest.real-api.config.ts", SPEC],
@@ -331,6 +393,7 @@ def _run(migration_url: str, app_password: str) -> None:
         print(run.stdout[-8000:])
         print(run.stderr[-3000:])
         check(f"the browser spec passed ({SPEC})", run.returncode == 0)
+    relay.close()
     if not results_path.exists():
         check("the browser spec wrote its results", False)
         return
@@ -344,20 +407,53 @@ def _run(migration_url: str, app_password: str) -> None:
         f"J1 the composed import is completed ({journey})",
         journey is not None and journey["status"] == "completed",
     )
-    if journey and journey["dataset_id"]:
+
+    def stored_bytes(dataset_id: str) -> tuple[int, bytes]:
         with scoped(ids["org1"]) as session:
             dataset = session.execute(
                 text(
                     "SELECT d.version, u.object_key FROM datasets d "
                     "JOIN dataset_upload_sessions u ON u.id = d.upload_session_id WHERE d.id = :d"
                 ),
-                {"d": journey["dataset_id"]},
+                {"d": dataset_id},
             ).one()
         stored, _headers = client.get_object(factory_bucket, dataset[1])
+        return int(dataset[0]), stored
+
+    def same(a: bytes, b: bytes) -> bool:
+        return hashlib.sha256(a).hexdigest() == hashlib.sha256(b).hexdigest()
+
+    if journey and journey["dataset_id"]:
+        version, stored = stored_bytes(str(journey["dataset_id"]))
         check(
             "J1 the dataset version's stored bytes are exactly the source object's",
-            dataset[0] == 1
-            and hashlib.sha256(stored).hexdigest() == hashlib.sha256(data).hexdigest(),
+            version == 1 and same(stored, data),
+        )
+    # J4-J6: completed, exactly the expected parts, the stored bytes exactly the source's.
+    for key, source, parts in (("two", big, 3), ("reopen", big, 3), ("transient", data, 1)):
+        ing_id = got[key]["ingestion"]
+        row = ingestion("org1", ing_id) if ing_id else None
+        check(
+            f"{key}: the import is completed ({row})",
+            row is not None and row["status"] == "completed" and row["dataset_id"] is not None,
+        )
+        if not (row and row["dataset_id"]):
+            continue
+        with scoped(ids["org1"]) as session:
+            watermark = session.execute(
+                text("SELECT watermark_json FROM dataset_source_ingestions WHERE id = :i"),
+                {"i": ing_id},
+            ).scalar_one()
+        stored_parts = len(watermark.get("parts", [])) if isinstance(watermark, dict) else -1
+        check(
+            f"{key}: exactly {parts} part(s) stored, none lost or stored twice ({stored_parts})",
+            stored_parts == parts,
+        )
+        version, stored = stored_bytes(str(row["dataset_id"]))
+        check(
+            f"{key}: the dataset's stored bytes are exactly the source object's "
+            f"({len(stored)} of {len(source)})",
+            version == 1 and same(stored, source),
         )
     # J2: cancelled with a requested cancel and no dataset; the stale-view cancel left it so.
     for key in ("cancel", "stale"):
@@ -380,9 +476,9 @@ def _run(migration_url: str, app_password: str) -> None:
     )
     # N1-N3: nothing started by a refused actor; nothing in the other organization.
     check(
-        f"N1/N2 project p1 holds exactly the four imports the journeys started "
+        f"N1/N2 project p1 holds exactly the seven imports the journeys started "
         f"({ingestion_count('org1')})",
-        ingestion_count("org1") == 4,
+        ingestion_count("org1") == 7,
     )
     check("N3 no import exists in the other organization", ingestion_count("org2") == 0)
 

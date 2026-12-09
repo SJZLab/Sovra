@@ -18,6 +18,8 @@ export interface Route {
   pending?: boolean;
   /** Rejects like a network failure. */
   reject?: boolean;
+  /** Answers with a body that is not JSON (its parse throws). */
+  notJson?: boolean;
 }
 
 function stubFetch(routes: Route[]): void {
@@ -32,7 +34,10 @@ function stubFetch(routes: Route[]): void {
       return Promise.resolve({
         ok: status >= 200 && status < 300,
         status,
-        json: async () => route.body,
+        json: async () => {
+          if (route.notJson) throw new SyntaxError("Unexpected token < in JSON");
+          return route.body;
+        },
       } as Response);
     }
     return Promise.resolve({
