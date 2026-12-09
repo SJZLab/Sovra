@@ -1830,7 +1830,7 @@ def test_cause(tmp: Path) -> None:
             surface: pbe._dial(surface, scheme, lost, SERVICE)
             for surface, scheme in (("gateway", "http"), ("data", "http"), ("history", "tcp"))
         }
-        routed = pbe._routed_check("gateway", pb.runtime_private_boundary())
+        routed = pbe._routed_check("gateway", pbe._runtime())
     check(
         cid,
         f"a declared name that does not resolve is that class on each kind of function "
