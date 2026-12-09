@@ -48,8 +48,8 @@ key. When the self-lookup names no user, the module now reads the calling key's 
 classification is unchanged: only `proxy_admin` is capable. The master key has no key record
 (404), so it stays MALFORMED_RESPONSE and can never be a management binding (README).
 
-Never mutates gateway state: `GET /user/info` is a read-only introspection
-call. This module deliberately does not probe `POST /model/new` (the real
+Never mutates gateway state: `GET /user/info` and `GET /key/info` are read-only introspection
+calls. This module deliberately does not probe `POST /model/new` (the real
 registration endpoint) directly, since dry-running it would either require
 inventing a nonexistent "dry run" flag or genuinely registering a
 throwaway model -- neither is a safe, side-effect-free capability probe,
@@ -245,6 +245,16 @@ def _get_json(
         return response.status, None
 
 
+def _destination_denied(checked_at: datetime) -> RegistrationCapabilityResult:
+    """The policy refusal of a follow-up lookup: the same typed edge and constant."""
+    return RegistrationCapabilityResult(
+        _at_contract_edge(_InternalOutcome.DESTINATION_DENIED),
+        None,
+        REFUSED_BY_POLICY_DETAIL,
+        checked_at,
+    )
+
+
 def _role_of_calling_user(
     base_url: str,
     policy: ConnectionPolicy,
@@ -294,12 +304,7 @@ def _role_of_calling_user(
             checked_at,
         )
     except OutboundPolicyError:
-        return RegistrationCapabilityResult(
-            _at_contract_edge(_InternalOutcome.DESTINATION_DENIED),
-            None,
-            REFUSED_BY_POLICY_DETAIL,
-            checked_at,
-        )
+        return _destination_denied(checked_at)
     if status in (401, 403):
         return RegistrationCapabilityResult(
             RegistrationCapabilityState.FORBIDDEN,

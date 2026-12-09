@@ -75,6 +75,14 @@ def _proxy_database(admin_dsn: str, name: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, f"/{name}", "", ""))
 
 
+def _drop_database(admin_dsn: str, name: str) -> None:
+    import psycopg
+
+    plain = admin_dsn.replace("postgresql+psycopg://", "postgresql://")
+    with contextlib.suppress(psycopg.Error), psycopg.connect(plain, autocommit=True) as conn:
+        conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
 def _bundle(ca: Path, directory: Path) -> Path:
     """The system trust store plus this run's CA (only this process trusts it)."""
     system = Path(ssl.get_default_verify_paths().cafile or "/etc/ssl/certs/ca-certificates.crt")
@@ -144,63 +152,64 @@ def running_proxy(directory: Path, admin_dsn: str) -> Iterator[Proxy]:
     (directory / "config.yaml").write_text(CONFIG)
     port = free_port()
     master_key = "sk-" + secrets.token_urlsafe(24)
-    database = _proxy_database(admin_dsn, f"litellm_{secrets.token_hex(4)}")
+    database_name = f"litellm_{secrets.token_hex(4)}"
+    database = _proxy_database(admin_dsn, database_name)
     env = {"LITELLM_MASTER_KEY": master_key, "DATABASE_URL": database, "STORE_MODEL_IN_DB": "True"}
     args = ["--port", str(port), "--host", "127.0.0.1", "--num_workers", "1"]
     log = open(directory / "proxy.log", "wb")  # noqa: SIM115 -- closed in finally
     name = f"sovra-litellm-{secrets.token_hex(4)}"
-    if image:
-        command = [
-            "docker", "run", "-d", "--name", name, "--network", "host",
-            "-v", f"{directory}:/run/proof:ro",
-            *(item for key in env for item in ("-e", key)),
-            image, "--config", "/run/proof/config.yaml", *args,
-            "--ssl_keyfile_path", f"/run/proof/tls/{tls['key'].name}",
-            "--ssl_certfile_path", f"/run/proof/tls/{tls['cert'].name}",
-        ]  # fmt: skip
-        subprocess.run(command, env={**os.environ, **env}, check=True, stdout=log, stderr=log)
-        process = None
-    else:
-        # the PyPI proxy does not create its own tables on a fresh database (the image does):
-        # apply the release's own Prisma schema first
-        bindir = Path(binary).parent
-        locate = "import litellm, os; print(os.path.dirname(litellm.__file__))"
-        package = subprocess.run(
-            [str(bindir / "python"), "-c", locate], capture_output=True, text=True, check=True
-        ).stdout.strip()
-        schema = str(Path(package) / "proxy" / "schema.prisma")
-        subprocess.run(
-            [str(bindir / "prisma"), "db", "push", "--skip-generate", "--accept-data-loss",
-             "--schema", schema],
-            env={
-                "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
-                "HOME": os.environ.get("HOME", str(directory)),
-                "DATABASE_URL": database,
-            },
-            check=True, stdout=log, stderr=log, cwd=str(directory),
-        )  # fmt: skip
-        process = subprocess.Popen(  # noqa: S603 -- the harness's own launcher
-            [
-                binary,
-                "--config",
-                str(directory / "config.yaml"),
-                *args,
-                "--ssl_keyfile_path",
-                str(tls["key"]),
-                "--ssl_certfile_path",
-                str(tls["cert"]),
-            ],  # fmt: skip
-            cwd=str(directory),
-            env={
-                "PATH": os.environ.get("PATH", ""),
-                "HOME": os.environ.get("HOME", str(directory)),
-                **env,
-            },
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+    process: subprocess.Popen[bytes] | None = None
     proxy = Proxy(f"https://127.0.0.1:{port}", master_key, _bundle(tls["ca"], directory), port)
     try:
+        if image:
+            command = [
+                "docker", "run", "-d", "--name", name, "--network", "host",
+                "-v", f"{directory}:/run/proof:ro",
+                *(item for key in env for item in ("-e", key)),
+                image, "--config", "/run/proof/config.yaml", *args,
+                "--ssl_keyfile_path", f"/run/proof/tls/{tls['key'].name}",
+                "--ssl_certfile_path", f"/run/proof/tls/{tls['cert'].name}",
+            ]  # fmt: skip
+            subprocess.run(command, env={**os.environ, **env}, check=True, stdout=log, stderr=log)
+        else:
+            # the PyPI proxy does not create its own tables on a fresh database (the image does):
+            # apply the release's own Prisma schema first
+            bindir = Path(binary).parent
+            locate = "import litellm, os; print(os.path.dirname(litellm.__file__))"
+            package = subprocess.run(
+                [str(bindir / "python"), "-c", locate], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            schema = str(Path(package) / "proxy" / "schema.prisma")
+            subprocess.run(
+                [str(bindir / "prisma"), "db", "push", "--skip-generate", "--accept-data-loss",
+                 "--schema", schema],
+                env={
+                    "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "HOME": os.environ.get("HOME", str(directory)),
+                    "DATABASE_URL": database,
+                },
+                check=True, stdout=log, stderr=log, cwd=str(directory),
+            )  # fmt: skip
+            process = subprocess.Popen(  # noqa: S603 -- the harness's own launcher
+                [
+                    binary,
+                    "--config",
+                    str(directory / "config.yaml"),
+                    *args,
+                    "--ssl_keyfile_path",
+                    str(tls["key"]),
+                    "--ssl_certfile_path",
+                    str(tls["cert"]),
+                ],  # fmt: skip
+                cwd=str(directory),
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "HOME": os.environ.get("HOME", str(directory)),
+                    **env,
+                },
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
         deadline = time.monotonic() + STARTUP_TIMEOUT_S
         while time.monotonic() < deadline:
             if process is not None and process.poll() is not None:
@@ -226,6 +235,7 @@ def running_proxy(directory: Path, admin_dsn: str) -> Iterator[Proxy]:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
         log.close()
         shutil.rmtree(directory / "tls", ignore_errors=True)
+        _drop_database(admin_dsn, database_name)
 
 
 def log_tail(directory: Path, lines: int = 40) -> str:

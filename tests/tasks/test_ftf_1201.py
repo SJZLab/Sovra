@@ -594,6 +594,7 @@ def _real_gateway(
         b'{"user_id":"sovra-mgmt","user_info":{"user_id":"sovra-mgmt","user_role":"proxy_admin"}}',
     ),
     self_lookup: bytes = _REAL_SELF_LOOKUP_NO_USER,
+    user_path: str = "/user/info?user_id=sovra-mgmt",
     seen: list[str] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class _Real(BaseHTTPRequestHandler):
@@ -615,7 +616,7 @@ def _real_gateway(
                 self._respond(200, self_lookup)
             elif self.path == "/key/info":
                 self._respond(*key_info)
-            elif self.path == "/user/info?user_id=sovra-mgmt":
+            elif self.path == user_path:
                 self._respond(*user_record)
             else:
                 self._respond(404, b"")
@@ -711,6 +712,52 @@ def test_real_shapes_never_invent_capability() -> None:
             malformed,
         ),
         ("the user record is missing", {"user_record": (404, b"{}")}, malformed),
+        (
+            "a 404 that still carries the admin record",
+            {
+                "user_record": (
+                    404,
+                    b'{"user_info":{"user_id":"sovra-mgmt","user_role":"proxy_admin"}}',
+                )
+            },
+            malformed,
+        ),
+        (
+            "a numeric user id",
+            {
+                "key_info": (200, b'{"key":"h","info":{"user_id":7}}'),
+                "user_path": "/user/info?user_id=7",
+                "user_record": (200, b'{"user_info":{"user_id":7,"user_role":"proxy_admin"}}'),
+            },
+            malformed,
+        ),
+        (
+            "a user id with query characters is sent encoded",
+            {
+                "key_info": (200, b'{"key":"h","info":{"user_id":"a&user_id=b#c"}}'),
+                "user_path": "/user/info?user_id=a%26user_id%3Db%23c",
+                "user_record": (
+                    200,
+                    b'{"user_info":{"user_id":"a&user_id=b#c","user_role":"proxy_admin"}}',
+                ),
+            },
+            RegistrationCapabilityState.MANAGEMENT_CAPABLE,
+        ),
+        (
+            "the looked-up role must be exactly proxy_admin",
+            {
+                "user_record": (
+                    200,
+                    b'{"user_info":{"user_id":"sovra-mgmt","user_role":" PROXY_ADMIN "}}',
+                )
+            },
+            RegistrationCapabilityState.INFERENCE_ONLY,
+        ),
+        (
+            "a self-lookup whose user_info is not null is not followed",
+            {"self_lookup": b'{"user_id":null,"user_info":"x"}'},
+            malformed,
+        ),
         (
             "the user lookup is refused",
             {"user_record": (403, b"{}")},
