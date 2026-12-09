@@ -201,7 +201,9 @@ def build_model_capability_router(
     )
 
     @router.get(_CAPABILITIES_PATH)
-    async def read_capabilities(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def read_capabilities(
         request: Request,
         organization_id: uuid.UUID,
         connection_id: uuid.UUID,

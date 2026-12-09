@@ -315,7 +315,9 @@ def build_model_catalog_router(
         return pair
 
     @router.get(_CATALOG_PATH)
-    async def catalog(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def catalog(
         organization_id: uuid.UUID,
         connection_id: uuid.UUID,
         request: Request,

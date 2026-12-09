@@ -358,7 +358,9 @@ def build_litellm_connection_router(
         return JSONResponse(body, status_code=200)
 
     @router.post(_VALIDATE_PATH)
-    async def validate(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def validate(
         organization_id: uuid.UUID,
         connection_id: uuid.UUID,
         ctx: AuthorizedContext = admin_dependency,
@@ -392,7 +394,9 @@ def build_litellm_connection_router(
         return JSONResponse(_serialize_validation(result), status_code=200)
 
     @router.get(_MODELS_PATH)
-    async def models(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def models(
         organization_id: uuid.UUID,
         connection_id: uuid.UUID,
         ctx: AuthorizedContext = admin_dependency,
@@ -424,7 +428,9 @@ def build_litellm_connection_router(
         return JSONResponse(_serialize_discovery(result), status_code=200)
 
     @router.get(_REGISTRATION_CAPABILITY_PATH)
-    async def registration_capability(
+    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
+    # never run on the event loop.
+    def registration_capability(
         organization_id: uuid.UUID,
         connection_id: uuid.UUID,
         ctx: AuthorizedContext = admin_dependency,
