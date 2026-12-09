@@ -350,8 +350,11 @@ These are the limits of this map. They are not claims about the product.
     load-back) run in an offline environment built from nothing; FTF-R003-P3 also proves the
     whole run inside a network namespace with only loopback. Since FTF-R003-P4 the worker's
     `training-job run` starts that supervisor on a compiled job, after the lease and heartbeat
-    checks over F17; it opens no other connection. The `kubectl` binary is covered
-    separately, as a cluster client.
+    checks over F17; it opens no other connection. Since FTF-R003-P5b `training-job prepare`
+    produces that compiled job: it reads the experiment, artifact, split manifest and dataset
+    rows over F17, the dataset bytes from the upload store's bucket and the base artifact from
+    the artifact bucket (the worker's object-store flows), and beats over F17 from the mount on.
+    The `kubectl` binary is covered separately, as a cluster client.
   - **Code that is not Python.** `apps/web` reaches the API only through the browser (F01).
   - **Subprocesses that open their own sockets.**
   - **Calls a third-party library makes on its own.** The Inspect runtime guard (C-EVAL-01) and
@@ -514,7 +517,7 @@ entry_points:
   - {module: workers.deploy.__main__, commands: [pod, serving, start], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
-  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
+  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, prepare, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}

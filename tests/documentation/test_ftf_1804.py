@@ -298,6 +298,7 @@ LOCAL_MODULES: Mapping[str, str] = {
             "decimal",
             "enum",
             "errno",
+            "fcntl",
             "fnmatch",
             "fractions",
             "functools",
