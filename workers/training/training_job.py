@@ -172,16 +172,14 @@ class PackagerUnconfigured:
 
 
 class JobPackager(Protocol):
-    """FTF-0715-P3: the final adapter package of a job (`job_packaging.StoragePackager`). Each
-    method raises `PackagingRefused` after recording the refusal."""
+    """FTF-0715-P3: the final adapter package of a job (`job_packaging.StoragePackager`): `check`
+    reads back the base facts the job recorded, whole; `package` builds, stores and registers the
+    published adapter and returns the registered version. Each raises `PackagingRefused` after
+    recording the refusal."""
 
-    def check(self, job: CompiledJob, request: JobRequest) -> None:
-        """The base facts the job recorded read back whole."""
-        ...
+    def check(self, job: CompiledJob, request: JobRequest) -> None: ...
 
-    def package(self, job: CompiledJob, request: JobRequest) -> Mapping[str, Any]:
-        """Build, store and register the published adapter; the registered version."""
-        ...
+    def package(self, job: CompiledJob, request: JobRequest) -> Mapping[str, Any]: ...
 
 
 class LeaseFactsPort(Protocol):
