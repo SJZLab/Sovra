@@ -1698,7 +1698,10 @@ def part_f() -> None:
     from fastapi.concurrency import run_in_threadpool
     from sqlalchemy.exc import IntegrityError
 
-    from app.db.tenant_context import tenant_scoped_session_for
+    def tenant_scoped_session_for() -> contextlib.nullcontext[None]:
+        """A typed stand-in: the classifier reads call names, so the demo handlers below only
+        need a call named like the app's session entry point, never a real session."""
+        return contextlib.nullcontext()
 
     def secret_manager_config_factory() -> str:
         return "a stand-in named like a NET_CALLS entry"
@@ -1745,7 +1748,7 @@ def part_f() -> None:
 
     @demo.get("/a")
     async def awaitless() -> dict[str, Any]:
-        with tenant_scoped_session_for(None, None):
+        with tenant_scoped_session_for():
             return {}
 
     @demo.get("/b")
@@ -1755,7 +1758,7 @@ def part_f() -> None:
     @demo.get("/c")
     async def awaiting(request: Request) -> dict[str, Any]:
         await request.body()
-        await run_in_threadpool(lambda: tenant_scoped_session_for(None, None))
+        await run_in_threadpool(lambda: tenant_scoped_session_for())
         return {}
 
     @demo.get("/d")
@@ -1770,7 +1773,7 @@ def part_f() -> None:
     async def then_blocks(request: Request) -> dict[str, Any]:
         async for _ in request.stream():
             break
-        tenant_scoped_session_for(None, None)
+        tenant_scoped_session_for()
         return {}
 
     sub = APIRouter()
