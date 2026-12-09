@@ -140,7 +140,7 @@ def publish_checkpoint(
     ):
         raise CheckpointPublishError("checkpoint_input_invalid")
     for name, data in shards.items():
-        if not isinstance(name, str) or not _NAME.fullmatch(name) or name == "..":
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise CheckpointPublishError("checkpoint_input_invalid")
         if not isinstance(data, bytes):
             raise CheckpointPublishError("checkpoint_input_invalid")
@@ -192,11 +192,9 @@ def publish_checkpoint(
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate key")
-        out[key] = value
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
     return out
 
 

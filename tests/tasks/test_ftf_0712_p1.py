@@ -218,6 +218,10 @@ def suite_e() -> None:
         store = MemoryStore()
         code = publish_refusal(functools.partial(publish, store, shards={bad: b"x"}))
         check(cid, code == "checkpoint_input_invalid" and not store.puts, f"{bad!r}: {code}")
+    # A non-string shard name is refused, not coerced.
+    store = MemoryStore()
+    code = publish_refusal(functools.partial(publish, store, shards={5: b"x"}))
+    check("E17", code == "checkpoint_input_invalid" and not store.puts, f"{code}")
     # Immutability, one rule at a time: shards without a manifest (a crashed first try), and a
     # manifest over other shards.
     store = MemoryStore()
