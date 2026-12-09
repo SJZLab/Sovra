@@ -18,8 +18,8 @@ export const MH012P5 = {
   // S3 / MinIO
   s3Endpoint: { en: "Endpoint URL", ar: "عنوان نقطة الاتصال (URL)" },
   s3EndpointHelp: {
-    en: "The storage service's address, for example https://s3.eu-west-1.amazonaws.com. No path.",
-    ar: "عنوان خدمة التخزين، مثل https://s3.eu-west-1.amazonaws.com، دون مسار.",
+    en: "The storage service's address: https, then its host, such as s3.eu-west-1.amazonaws.com. No path.",
+    ar: "عنوان خدمة التخزين: https ثم المضيف، مثل s3.eu-west-1.amazonaws.com، دون مسار.",
   },
   s3Region: { en: "Region", ar: "المنطقة" },
   s3Bucket: { en: "Bucket", ar: "الحاوية (Bucket)" },
@@ -75,8 +75,8 @@ export const MH012P5 = {
   // REST / traces
   restEndpoint: { en: "Endpoint URL (https)", ar: "عنوان نقطة الاتصال (https)" },
   restEndpointHelp: {
-    en: "The list endpoint, for example https://api.example.com/v1/records. No query string.",
-    ar: "نقطة اتصال القائمة، مثل https://api.example.com/v1/records، دون سلسلة استعلام.",
+    en: "The list endpoint: https, a host such as api.example.com and a path such as /v1/records. No query string.",
+    ar: "نقطة اتصال القائمة: https ثم مضيف مثل api.example.com ومسار مثل /v1/records، دون سلسلة استعلام.",
   },
   restParams: { en: "Fixed query parameters", ar: "معاملات استعلام ثابتة" },
   restParamsHelp: {
