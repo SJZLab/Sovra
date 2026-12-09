@@ -90,6 +90,14 @@ from app.projects.project_routes import build_project_router  # noqa: E402
 from app.projects.project_schema import Project  # noqa: E402
 
 CID = "FTF-H010-P5-UI-F"
+
+# CI-SELECT-1: what this job's UI run exercises, in the dotted form scripts/ci_policy.py
+# `select_jobs` reads, so that a change to a shared web module (components/ui, a strings table, a
+# sibling the component imports) selects this job, not only a change to import_model_wizard_ui
+# itself. The run renders the real component (jsdom, not the Next pages), so pages and lib are not
+# named. The selector's module regex stops at a hyphen, so a component under a hyphenated package
+# cannot be named more narrowly than apps.web.components.
+EXERCISES = ("apps.web.components",)
 FAILURES: list[str] = []
 HERE = Path(__file__).resolve().parent
 _ISSUER = "https://issuer.example"

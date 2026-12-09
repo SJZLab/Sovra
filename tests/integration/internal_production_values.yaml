@@ -21,6 +21,15 @@ provided:
     host: sovra-litellm-stub
     port: 4000
     network: 10.244.0.0/16
+  # FTF-R008-P2c-U: the dataset upload store is the organisation's; the proof stands it in with one
+  # SeaweedFS pod outside the release, labelled provided-stand-in (a headless Service, so the name
+  # resolves to its pod address), its certificate from the proof's own CA (Secret sovra-upload-ca).
+  objectStore:
+    upload:
+      host: sovra-upload-store
+      port: 8333
+      network: 10.244.0.0/16
+      caSecret: sovra-upload-ca
   # FTF-H027-P3c-1a: the origin browsers call the API from (settings.publicWebOrigin), declared on
   # the boundary's `browser` surface; the web Service resolves in the cluster's Service network.
   browserOrigin:

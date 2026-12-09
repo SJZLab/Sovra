@@ -43,6 +43,19 @@ What is **not** proven:
   owed: `uv run --no-sync python3 tests/integration/test_ftf_1004_p2_real_gpu.py`.
 - On the local provider the engine runs as the controller's own OS user, so the adapter
   directory is not read-only to it by the operating system; what is launched is what was hashed
-  immediately before. Adapters on a customer Kubernetes namespace (a read-only claim) are a
-  later slice (FTF-1004-P3): there a request with adapters is refused.
+  immediately before.
+
+### On a customer Kubernetes namespace (FTF-1004-P3)
+
+With `SOVRA_SERVING_PROVIDER=byoc_kubernetes` the same configuration serves adapters from the
+serving pod. The adapters lie on the one declared weights claim, each at its approved version's
+recorded location under the mount, so the pod is the same pod as without adapters: the claim is
+mounted read-only (that mount is the control; the pod also re-hashes every adapter immediately
+before the engine is launched), and job admission is unchanged. The controller plans the adapters
+without reading files; the pod verifies them and refuses to serve when its verified compile is
+not the planned one. An adapter that is not approved creates no Job.
+
+Not proven for the pod either: equality with an approved reference output (FTF-1004-F1), and
+real adapter weights on a GPU node (owed:
+`uv run --no-sync python3 tests/integration/test_ftf_1004_p3_real_gpu_byoc.py`).
 

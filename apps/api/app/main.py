@@ -156,6 +156,7 @@ from app.datasets.dataset_source_connection_routes import (
 )
 from app.datasets.dataset_source_ingestion_routes import build_dataset_source_ingestion_router
 from app.datasets.dataset_split_manifest_routes import build_dataset_split_manifest_router
+from app.datasets.direct_object_storage_upload import require_upload_endpoint_in_boundary
 from app.datasets.direct_object_storage_upload_routes import build_direct_upload_router
 from app.evaluation.evaluation_case_routes import build_evaluation_case_router
 from app.evaluation.evaluation_run_routes import build_evaluation_run_router
@@ -228,6 +229,9 @@ def create_app() -> FastAPI:
     require_gateway_in_boundary(os.environ.get("SOVRA_LITELLM_GATEWAY_URL"), boundary)
     # FTF-H027-P3c-1a: and the one browser origin it admits must be declared on `browser`.
     require_browser_origin_in_boundary(settings.allowed_origin, boundary)
+    # FTF-R008-P2c-U: and the upload store browsers are handed presigned URLs for must be declared
+    # on `data` (the surface the API's own calls to it use), or the API does not start.
+    require_upload_endpoint_in_boundary(os.environ.get("SOVRA_UPLOAD_S3_ENDPOINT"), boundary)
     app_settings = Settings.from_env()
 
     # See module docstring: resolving `*_secret_ref` to a real value is a

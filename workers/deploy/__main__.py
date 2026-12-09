@@ -208,6 +208,7 @@ def _byoc(
     organization_id: uuid.UUID,
     project_id: uuid.UUID,
     store: Any,
+    controller_options: Mapping[str, Any] | None = None,
 ) -> int:
     """FTF-1003-P4: `serving start|status|stop` on the operator's Kubernetes namespace
     (SOVRA_SERVING_PROVIDER=byoc_kubernetes). The cluster access, the job identity key and the
@@ -264,7 +265,9 @@ def _byoc(
         store=store,
         provider=provider,
         namespace=namespace,
-        pod_entry=POD_ENTRY,
+        # the pod's command is the production entry; only a proof's harness passes another (a
+        # test image holds no pinned engine), never the command line or the environment
+        pod_entry=tuple((controller_options or {}).get("pod_entry", POD_ENTRY)),
         emit=_print,
     )
     result: ServingOutcome | ServingStatus
@@ -343,7 +346,7 @@ def _main(
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
         if environ.get("SOVRA_SERVING_PROVIDER", "local_nvidia") == "byoc_kubernetes":
-            return _byoc(args, environ, organization_id, project_id, store)
+            return _byoc(args, environ, organization_id, project_id, store, controller_options)
         settings = ServingSettings.from_environment(environ)
         request_id = f"serving-{uuid.uuid4()}"
         if store is None:

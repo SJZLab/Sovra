@@ -46,6 +46,22 @@ provided:
     mlflow:
       host: seaweedfs-mlflow
       port: 8333
+    # FTF-R008-P2c-U: the dataset upload store, the one store browsers reach (they PUT the parts
+    # of a presigned URL to it; the API never proxies object bytes). The organisation's own S3
+    # service, never deployed by this chart and never the Factory's store: it holds only the
+    # bucket sovra-uploads (created by the operator) and the API's identity there
+    # (secrets.objectStoreUpload) may read, list and write that bucket only. Browsers and the API
+    # use the same name (the presigned URL's host is signed), over HTTPS on `port`. Declared on
+    # the boundary's `data` surface with its own `network` (the CIDR its host resolves in, the
+    # API's egress ipBlock); the API refuses to start with an upload endpoint the boundary does
+    # not declare. `caSecret`: a Secret (key ca.crt) holding the CA that signed its certificate,
+    # often the organisation's browser-facing PKI; empty: provided.caSecret's CA. The web image is
+    # built with NEXT_PUBLIC_UPLOAD_ORIGIN=https://<host>:<port> (README.md).
+    upload:
+      host: ""
+      port: 443
+      network: ""
+      caSecret: ""
   # The organisation's identity provider (its token and JWKS endpoints, called by the API) and
   # LiteLLM gateway, declared on the boundary's `identity` and `gateway` surfaces. They must be
   # inside the boundary: settings.oidc.tokenEndpoint / jwksUri and settings.litellm.gatewayUrl
@@ -97,6 +113,9 @@ secrets:
   objectStoreFactory: sovra-object-store-factory
   # keys: access_key, secret_key (MLflow's own object-store identity)
   objectStoreMlflow: sovra-object-store-mlflow
+  # keys: api_access_key, api_secret_key (FTF-R008-P2c-U: the API's identity on the upload store:
+  # read, list and write on sovra-uploads only)
+  objectStoreUpload: sovra-object-store-upload
   # keys: admin_password, factory_password, flask_secret_key, kek_passphrase
   mlflow: sovra-mlflow
   # key: token -- the API's scoped OpenBao token, created by the operator AFTER initialising and

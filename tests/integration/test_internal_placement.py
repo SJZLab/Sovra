@@ -143,6 +143,9 @@ SOURCES = {
     "factory_api": INTERNAL / "factory/api.sh",
     "factory_worker": INTERNAL / "factory/worker.sh",
     "factory_sweeper": INTERNAL / "factory/sweeper.sh",
+    "factory_upload_bucket": INTERNAL / "factory/upload_bucket.py",
+    "boundary": INTERNAL / "boundary.json",
+    "upload_identities": INTERNAL / "seaweedfs/upload-s3-identity.json",
     "vllm": INTERNAL / "vllm/start.sh",
     "route_policy": INTERNAL / "mlflow/gate/route-policy.json",
     "gate_entry_points": INTERNAL / "mlflow/gate/sovra_mlflow_gate-1.0.dist-info/entry_points.txt",
@@ -212,6 +215,21 @@ EVIDENCE_DNS_FORWARDING = "answered"
 # resolve from the API. The collector records the cause class; the check fails and the probe
 # reads failed. Pinned as observed in CI (PR #1345), never softened.
 EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:name_not_resolved"}}
+UPLOAD_REFUSAL_TEXT = "the upload endpoint is not permitted by the private boundary"
+# FTF-R008-P2c-U: the front doors and each one's publishing network (its only members).
+FRONT_DOORS = ("factory-api", "factory-web", "seaweedfs-upload")
+PUBLISHING_NETWORKS = {
+    "edge": frozenset({"factory-api", "factory-web"}),
+    "upload-edge": frozenset({"seaweedfs-upload"}),
+}
+UPLOAD_EDGE = {"driver_opts": {"com.docker.network.bridge.enable_ip_masquerade": "false"}}
+UPLOAD_ORIGIN = "https://seaweedfs-upload:8333"
+UPLOAD_BUCKET = "sovra-uploads"
+UPLOAD_SUBNET = "10.231.5.0/24"
+UPLOAD_API_SECRETS = frozenset({"sovra_s3_upload_api_access_key", "sovra_s3_upload_api_secret_key"})
+UPLOAD_READER_SECRETS = frozenset(
+    {"sovra_s3_upload_reader_access_key", "sovra_s3_upload_reader_secret_key"}
+)
 
 Texts = dict[str, str]
 
@@ -455,14 +473,14 @@ def check_static(t: Texts) -> list[str]:
     doors = {e["id"]: e for e in deployed if e.get("front_door")}
     check(
         "S08",
-        set(doors) == {"factory-api", "factory-web"},
-        f"the declared front doors are {sorted(doors)}, not exactly factory-api and factory-web",
+        set(doors) == set(FRONT_DOORS),
+        f"the declared front doors are {sorted(doors)}, not exactly {sorted(FRONT_DOORS)}",
     )
     front = {s: e["front_door"] for e in doors.values() for s in e["compose_services"]}
     for name, net in (compose.get("networks") or {}).items():
         check(
             "S08",
-            (net or {}).get("internal") is True or name == "edge",
+            (net or {}).get("internal") is True or name in PUBLISHING_NETWORKS,
             f"network {name} is not internal",
         )
     check(
@@ -470,10 +488,17 @@ def check_static(t: Texts) -> list[str]:
         not (compose.get("networks") or {}).get("edge"),
         "the edge network sets options (it must be a plain bridge)",
     )
+    # FTF-R008-P2c-U: the upload store's publishing network masquerades nothing (no egress) and
+    # sets nothing else.
+    check(
+        "S08",
+        (compose.get("networks") or {}).get("upload-edge") == UPLOAD_EDGE,
+        f"the upload-edge network is not exactly {UPLOAD_EDGE} (the upload store would have egress)",
+    )
     # FTF-R008-P1-F1: `internal` still gives the host an address on the bridge; every internal
     # network is also gateway-isolated (no host address) and has no IPv6.
     for name, net in (compose.get("networks") or {}).items():
-        if name == "edge":
+        if name in PUBLISHING_NETWORKS:
             continue
         check(
             "S08",
@@ -483,12 +508,12 @@ def check_static(t: Texts) -> list[str]:
             f"network {name} is not gateway-isolated without IPv6 (the host could reach its members)",
         )
     for name, svc in services.items():
-        on_edge = "edge" in (svc.get("networks") or [])
-        check(
-            "S08",
-            on_edge == (name in front),
-            f"{name}: edge membership differs from the front door",
-        )
+        for net, members in PUBLISHING_NETWORKS.items():
+            check(
+                "S08",
+                (net in (svc.get("networks") or [])) == (name in members and name in front),
+                f"{name}: {net} membership differs from the front door",
+            )
         door = front.get(name)
         want = (
             [f"${{{door['bind_setting']}:-{door['bind_default']}}}:{door['port']}:{door['port']}"]
@@ -675,10 +700,13 @@ def check_static(t: Texts) -> list[str]:
         "OpenSearch HTTP TLS or anonymous access",
     )
     check("S10", "user default off" in t["redis"], "Redis default user is on")
+    # FTF-R008-P2c-U: every `weed server` the script can run (the upload store's included).
+    weeds = re.findall(r"weed server (.*)$", t["seaweedfs"], re.M)
     check(
         "S10",
-        "-ip=127.0.0.1 -ip.bind=127.0.0.1" in t["seaweedfs"]
-        and "-s3.ip.bind=0.0.0.0" in t["seaweedfs"],
+        len(weeds) == 2
+        and all(w.startswith("-dir=/data -ip=127.0.0.1 -ip.bind=127.0.0.1 ") for w in weeds)
+        and t["seaweedfs"].count("-s3.ip.bind=0.0.0.0") == 2,
         "SeaweedFS master, volume or filer listens beyond loopback",
     )
     check(
@@ -696,7 +724,7 @@ def check_static(t: Texts) -> list[str]:
     )
     check(
         "S10",
-        owners == sorted(set(owners)) and set(owners) == {"mlflow", "factory"},
+        owners == sorted(set(owners)) and set(owners) == {"mlflow", "factory", "upload"},
         f"each storage owner needs its own SeaweedFS instance: {owners}",
     )
     acl = re.findall(r"^user argilla .*$", t["redis"], re.M)
@@ -968,7 +996,193 @@ def check_static(t: Texts) -> list[str]:
         is not None,
         f"SOVRA_TRAINING_WORK_DIR {work_dir!r} is not created for uid {uid} in the Factory image",
     )
+    check_upload_store(t, compose, check)
     return errors
+
+
+def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., None]) -> None:
+    """S19 (FTF-R008-P2c-U): the dataset upload store, the third front door (Control-plane
+    conditions 1, 2, 5 and 8)."""
+    services: dict[str, Any] = compose.get("services") or {}
+    store = services.get("seaweedfs-upload") or {}
+    api = services.get("factory-api") or {}
+    job = services.get("upload-bucket") or {}
+    web_args = ((services.get("factory-web") or {}).get("build") or {}).get("args") or {}
+    api_env = api.get("environment") or {}
+    job_env = job.get("environment") or {}
+    # (1) its own instance, only its own two identities' secrets, on `upload` and `upload-edge`.
+    check(
+        "S19",
+        store.get("command") == ["upload"]
+        and store.get("entrypoint") == ["/bin/sh", "/etc/sovra/start.sh"]
+        and {str(x) for x in store.get("secrets") or []}
+        == UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS
+        and sorted(store.get("networks") or []) == ["upload", "upload-edge"],
+        "seaweedfs-upload is not its own instance with only the upload identities, on upload and upload-edge",
+    )
+    holders = {
+        name: {str(x) for x in (svc or {}).get("secrets") or []}
+        & (UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS)
+        for name, svc in services.items()
+    }
+    check(
+        "S19",
+        {n: h for n, h in holders.items() if h}
+        == {
+            "seaweedfs-upload": UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS,
+            "factory-api": UPLOAD_API_SECRETS,
+            "upload-bucket": UPLOAD_API_SECRETS,
+        },
+        f"an upload identity's secret is held beyond the store, the API and its CORS job: {sorted(n for n, h in holders.items() if h)}",
+    )
+    on_upload = sorted(
+        n for n, svc in services.items() if "upload" in ((svc or {}).get("networks") or [])
+    )
+    check(
+        "S19",
+        on_upload == ["factory-api", "seaweedfs-upload", "upload-bucket"],
+        f"the upload network's members are {on_upload}, not the API, its CORS job and the store",
+    )
+    # The identities are the committed declaration scripts/data_exposure_check.py inventories:
+    # exactly upload-api (read, write, list) and upload-reader (read, list) on sovra-uploads, each
+    # with credentials (never anonymous), no Admin; start.sh fills in each key from its secret.
+    seaweed = t["seaweedfs"]
+    try:
+        declared_ids = json.loads(t["upload_identities"])["identities"]
+    except (ValueError, KeyError, TypeError):
+        declared_ids = []
+    check(
+        "S19",
+        [(i.get("name"), i.get("actions")) for i in declared_ids]
+        == [
+            ("upload-api", ["Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"]),
+            ("upload-reader", ["Read:sovra-uploads", "List:sovra-uploads"]),
+        ]
+        and all(
+            i.get("credentials")
+            == [
+                {
+                    "accessKey": f"@UPLOAD_{i['name'][7:].upper()}_ACCESS_KEY@",
+                    "secretKey": f"@UPLOAD_{i['name'][7:].upper()}_SECRET_KEY@",
+                }
+            ]
+            for i in declared_ids
+        ),
+        "the upload store's identities are not exactly upload-api (read, write, list) and upload-reader (read, list) on sovra-uploads",
+    )
+    fills = re.findall(r"identities=\$\{identities//(@UPLOAD_[A-Z_]+@)/\$(\w+)\}", seaweed)
+    check(
+        "S19",
+        'upload) buckets="sovra-uploads" ;;' in seaweed
+        and "identities=$(cat /etc/sovra/upload-s3-identity.json)\n" in seaweed
+        and fills
+        == [
+            ("@UPLOAD_API_ACCESS_KEY@", "api_access"),
+            ("@UPLOAD_API_SECRET_KEY@", "api_key"),
+            ("@UPLOAD_READER_ACCESS_KEY@", "reader_access"),
+            ("@UPLOAD_READER_SECRET_KEY@", "reader_key"),
+        ]
+        and "*@UPLOAD_*) echo" in seaweed
+        and "./seaweedfs/upload-s3-identity.json:/etc/sovra/upload-s3-identity.json:ro"
+        in (store.get("volumes") or []),
+        "the upload store does not load exactly its declared identities",
+    )
+    upload_run = seaweed[seaweed.find('if [ "$owner" = upload ]; then', seaweed.find("cd /tmp")) :]
+    check(
+        "S19",
+        '-s3.cert.file="$cert" -s3.key.file="$pkey"' in upload_run.split("&\n", 1)[0]
+        and "-master.volumeSizeLimitMB=512 -volume.max=32 &" in upload_run
+        and 'echo "s3.bucket.create -name ${buckets}" | weed shell -master=127.0.0.1:9333'
+        in upload_run,
+        "the upload store does not serve TLS only, bound its size, or create its own bucket",
+    )
+    check(
+        "S19",
+        "for owner in mlflow factory upload; do" in t["script:seaweedfs/tls.sh"]
+        and "cp /tmp/ca.pem /tls/upload-ca/ca.pem" in t["script:seaweedfs/tls.sh"],
+        "the upload store's certificate or its clients' CA copy is not issued",
+    )
+    # The clients' CA volume (mounted into the API and the CORS job) holds the CA certificate and
+    # nothing else: tls.sh's only statements that name it are the guard, the copy and the mode.
+    upload_ca_lines = [
+        ln.strip()
+        for ln in t["script:seaweedfs/tls.sh"].splitlines()
+        if "upload-ca" in ln and not ln.lstrip().startswith("#")
+    ]
+    check(
+        "S19",
+        upload_ca_lines
+        == [
+            "[ -s /tls/upload-ca/ca.pem ]; then",
+            "cp /tmp/ca.pem /tls/upload-ca/ca.pem",
+            "chmod 644 /tls/upload-ca/ca.pem",
+        ],
+        f"tls.sh writes more than the CA certificate into the clients' CA volume: {upload_ca_lines}",
+    )
+    check(
+        "S19",
+        "infra/internal/factory/upload_bucket.py" in t.get("dockerfile:factory", "")
+        and job.get("build") == (services.get("factory-buckets") or {}).get("build"),
+        "the Factory image does not carry the CORS job's script",
+    )
+    # (2)/(5) one origin: the API's endpoint, the web UI's upload origin and the CORS job's.
+    check(
+        "S19",
+        api_env.get("SOVRA_UPLOAD_S3_ENDPOINT") == UPLOAD_ORIGIN
+        and api_env.get("SOVRA_UPLOAD_S3_BUCKET") == UPLOAD_BUCKET
+        and web_args.get("NEXT_PUBLIC_UPLOAD_ORIGIN") == UPLOAD_ORIGIN
+        and job_env.get("SOVRA_UPLOAD_S3_ENDPOINT") == UPLOAD_ORIGIN
+        and job_env.get("SOVRA_UPLOAD_S3_BUCKET") == UPLOAD_BUCKET,
+        "the API's upload endpoint, the web UI's upload origin and the CORS job's are not one origin",
+    )
+    check(
+        "S19",
+        job_env.get("SOVRA_UPLOAD_ALLOWED_ORIGIN") == api_env.get("SOVRA_OIDC_ALLOWED_ORIGIN")
+        and job.get("environment", {}).get("SOVRA_FACTORY_ROLE") == "upload-bucket"
+        and '"AllowedMethods": ["PUT"],' in t["factory_upload_bucket"]
+        and '"AllowedOrigins": [origin],' in t["factory_upload_bucket"]
+        and "if stripped != [rule]:" in t["factory_upload_bucket"],
+        "the upload store's CORS rule is not exactly PUT from the web front door's origin, read back",
+    )
+    check(
+        "S19",
+        "SOVRA_UPLOAD_S3_ACCESS_KEY=$(secret sovra_s3_upload_api_access_key)\n" in t["factory_api"]
+        and "SOVRA_UPLOAD_S3_SECRET_KEY=$(secret sovra_s3_upload_api_secret_key)\n"
+        in t["factory_api"]
+        and "reader" not in t["factory_api"],
+        "the API does not read exactly the upload-api identity from its secrets",
+    )
+    # (5) the boundary declares the store on `data`, on the upload network only.
+    try:
+        boundary = json.loads(t["boundary"])
+        surfaces = boundary["surfaces"]
+    except (ValueError, KeyError, TypeError):
+        surfaces = {}
+    declared = [
+        (surface, e)
+        for surface, entries in surfaces.items()
+        for e in entries
+        if e.get("host") == "seaweedfs-upload"
+    ]
+    subnet = (((compose.get("networks") or {}).get("upload") or {}).get("ipam") or {}).get("config")
+    check(
+        "S19",
+        declared
+        == [
+            (
+                "data",
+                {
+                    "name": "upload-store",
+                    "scheme": "https",
+                    "host": "seaweedfs-upload",
+                    "port": 8333,
+                    "network": UPLOAD_SUBNET,
+                },
+            )
+        ]
+        and subnet == [{"subnet": UPLOAD_SUBNET}],
+        f"the boundary does not declare the upload store on data alone, on its network: {declared}",
+    )
 
 
 # -- faults --------------------------------------------------------------------------------------
@@ -1601,8 +1815,8 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "the API holds the migration owner's secret",
         _sub(
             "compose",
-            "    secrets: [sovra_db_sovra_app, sovra_oidc_client_secret, sovra_session_signing_key]",
-            "    secrets: [sovra_db_sovra_app, sovra_db_factory_migrate, sovra_oidc_client_secret, sovra_session_signing_key]",
+            "      - sovra_db_sovra_app\n      - sovra_oidc_client_secret\n",
+            "      - sovra_db_sovra_app\n      - sovra_db_factory_migrate\n      - sovra_oidc_client_secret\n",
         ),
         "S09",
     ),
@@ -1731,6 +1945,172 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
             "declared_by: [SOVRA_LITELLM_GATEWAY_URL, SOVRA_LITELLM_CONTROL_PLANE_URL]",
         ),
         "S11",
+    ),
+    # FTF-R008-P2c-U: the upload store (S19) and its publishing network (S08).
+    (
+        "the upload store's API identity given Admin",
+        _sub(
+            "upload_identities",
+            '"actions": ["Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"]',
+            '"actions": ["Admin:sovra-uploads", "Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"]',
+        ),
+        "S19",
+    ),
+    (
+        "the upload store's reader identity may write",
+        _sub(
+            "upload_identities",
+            '"actions": ["Read:sovra-uploads", "List:sovra-uploads"]',
+            '"actions": ["Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"]',
+        ),
+        "S19",
+    ),
+    (
+        "the upload store's API identity on every sovra-* bucket",
+        _sub(
+            "upload_identities",
+            '"actions": ["Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"]',
+            '"actions": ["Read:sovra-*", "Write:sovra-*", "List:sovra-*"]',
+        ),
+        "S19",
+    ),
+    (
+        "the upload store loads a key its declaration does not name",
+        _sub(
+            "seaweedfs",
+            "identities=${identities//@UPLOAD_READER_SECRET_KEY@/$reader_key}",
+            "identities=${identities//@UPLOAD_READER_SECRET_KEY@/$api_key}",
+        ),
+        "S19",
+    ),
+    (
+        "the upload store's identities written by start.sh, not its declaration",
+        _sub(
+            "seaweedfs",
+            "identities=$(cat /etc/sovra/upload-s3-identity.json)",
+            "identities=$(cat /tmp/upload-s3-identity.json)",
+        ),
+        "S19",
+    ),
+    (
+        "the upload store holds every sovra-* bucket",
+        _sub("seaweedfs", 'upload) buckets="sovra-uploads" ;;', 'upload) buckets="sovra-*" ;;'),
+        "S19",
+    ),
+    (
+        "a Factory identity accepted at the upload door",
+        _sub(
+            "compose",
+            "      - sovra_s3_upload_reader_secret_key\n    volumes:\n      - ./seaweedfs/start.sh",
+            "      - sovra_s3_upload_reader_secret_key\n      - sovra_s3_factory_access_key\n    volumes:\n      - ./seaweedfs/start.sh",
+        ),
+        "S19",
+    ),
+    (
+        "the API given the upload reader's key",
+        _sub(
+            "compose",
+            "      - sovra_s3_upload_api_secret_key\n    depends_on:\n      factory-migrate:",
+            "      - sovra_s3_upload_api_secret_key\n      - sovra_s3_upload_reader_secret_key\n    depends_on:\n      factory-migrate:",
+        ),
+        "S19",
+    ),
+    (
+        "the upload store serves plain HTTP",
+        _sub("seaweedfs", '\t\t-s3.cert.file="$cert" -s3.key.file="$pkey" \\\n', ""),
+        "S19",
+    ),
+    (
+        "the CA's private key copied into the clients' CA volume",
+        _sub(
+            "script:seaweedfs/tls.sh",
+            "cp /tmp/ca.pem /tls/upload-ca/ca.pem\n",
+            "cp /tmp/ca.pem /tls/upload-ca/ca.pem\ncp /tmp/ca.key /tls/upload-ca/ca.key\n",
+        ),
+        "S19",
+    ),
+    (
+        "the upload store's size is unbounded",
+        _sub(
+            "seaweedfs",
+            "-master.volumeSizeLimitMB=512 -volume.max=32 &",
+            "-master.volumeSizeLimitMB=512 &",
+        ),
+        "S19",
+    ),
+    (
+        "the upload store gets egress (its publishing network masquerades)",
+        _sub(
+            "compose",
+            '  upload-edge: {driver_opts: {com.docker.network.bridge.enable_ip_masquerade: "false"}}',
+            "  upload-edge: {}",
+        ),
+        "S08",
+    ),
+    (
+        "the upload store published from the API and web front doors' network",
+        _sub("compose", "    networks: [upload, upload-edge]", "    networks: [upload, edge]"),
+        "S08",
+    ),
+    (
+        "a worker joins the upload network",
+        _re("compose", r"(  training-worker:.*?    networks: \[data, control)\]", r"\1, upload]"),
+        "S19",
+    ),
+    (
+        "the web UI's upload origin is not the API's upload endpoint",
+        _sub(
+            "compose",
+            "NEXT_PUBLIC_UPLOAD_ORIGIN: https://seaweedfs-upload:8333",
+            "NEXT_PUBLIC_UPLOAD_ORIGIN: https://seaweedfs-upload:443",
+        ),
+        "S19",
+    ),
+    (
+        "the upload store's CORS rule answers every origin",
+        _sub("factory_upload_bucket", '"AllowedOrigins": [origin],', '"AllowedOrigins": ["*"],'),
+        "S19",
+    ),
+    (
+        "the upload store's CORS rule allows GET",
+        _sub(
+            "factory_upload_bucket",
+            '"AllowedMethods": ["PUT"],',
+            '"AllowedMethods": ["PUT", "GET"],',
+        ),
+        "S19",
+    ),
+    (
+        "the upload store's CORS rule answers another origin than the API's",
+        _sub(
+            "compose",
+            "      SOVRA_UPLOAD_ALLOWED_ORIGIN: ${SOVRA_PUBLIC_WEB_ORIGIN:?set the web UI origin browsers use}",
+            "      SOVRA_UPLOAD_ALLOWED_ORIGIN: ${SOVRA_PUBLIC_UPLOAD_CORS_ORIGIN:?}",
+        ),
+        "S19",
+    ),
+    (
+        "the boundary does not declare the upload store",
+        _re("boundary", r',\n      \{"name": "upload-store"[^\n]*\}', ""),
+        "S19",
+    ),
+    (
+        "the boundary declares the upload store on training too",
+        _sub(
+            "boundary",
+            '    "training": [\n',
+            '    "training": [\n      {"name": "upload-store", "scheme": "https", "host": "seaweedfs-upload", "port": 8333, "network": "10.231.5.0/24"},\n',
+        ),
+        "S19",
+    ),
+    (
+        "the API reads the upload key from another secret",
+        _sub(
+            "factory_api",
+            "SOVRA_UPLOAD_S3_ACCESS_KEY=$(secret sovra_s3_upload_api_access_key)",
+            "SOVRA_UPLOAD_S3_ACCESS_KEY=$(secret sovra_s3_upload_reader_access_key)",
+        ),
+        "S19",
     ),
 ]
 
@@ -2063,7 +2443,7 @@ def container_addresses(cid: str) -> dict[str, str]:
 
 def network_options(env: dict[str, str]) -> dict[str, tuple[object, object, object]]:
     found = {}
-    for n in ("edge", "data", "control", "review", "secrets"):
+    for n in ("edge", "data", "control", "review", "secrets", "upload"):
         out = sh(["docker", "network", "inspect", f"{PROJECT}_{n}"])
         info = (json.loads(out.stdout or "[]") or [{}])[0]
         found[f"{PROJECT}_{n}"] = (
@@ -2072,6 +2452,24 @@ def network_options(env: dict[str, str]) -> dict[str, tuple[object, object, obje
             info.get("EnableIPv6"),
         )
     return found
+
+
+def refuses_without_client_cert(ip: str, port: int) -> bool:
+    """A TLS client with no certificate gets no gRPC answer (mutual TLS required)."""
+    import socket
+    import ssl
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_alpn_protocols(["h2"])
+    try:
+        with socket.create_connection((ip, port), timeout=3) as raw:
+            with ctx.wrap_socket(raw) as conn:
+                conn.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                return conn.recv(64) == b""
+    except (ssl.SSLError, OSError):
+        return True
 
 
 def isolation_control() -> tuple[bool | None, bool | None]:
@@ -2955,8 +3353,10 @@ EOF""",
     got = sorted((p.get("URL"), p.get("PublishedPort"), p.get("TargetPort")) for p in published)
     live_check(
         "P09",
-        "only the front door publishes, each its own port, on the host's loopback",
-        ps.returncode == 0 and got == [("127.0.0.1", 3000, 3000), ("127.0.0.1", 8080, 8080)],
+        "only the front doors publish, each its own port, on the host's loopback",
+        ps.returncode == 0
+        and got
+        == [("127.0.0.1", 3000, 3000), ("127.0.0.1", 8080, 8080), ("127.0.0.1", 8333, 8333)],
         published,
     )
 
@@ -2976,13 +3376,21 @@ EOF""",
     except OSError:
         host_ip = ""
     store_ports = (5432, 8333, 18333, 9333, 8888, 8200, 5000, 6379, 9200, 9300, 6900, 7233)
+    # FTF-R008-P2c-U: the upload store's 8333 on the loopback is the third front door itself.
     open_on_host = [
-        (a, p_) for a in ("127.0.0.1", host_ip) if a for p_ in store_ports if host_open(a, p_)
+        (a, p_)
+        for a in ("127.0.0.1", host_ip)
+        if a
+        for p_ in store_ports
+        if (a, p_) != ("127.0.0.1", 8333) and host_open(a, p_)
     ]
     live_check(
         "P09",
         "no store port answers on the host's loopback or address; the front doors do",
-        not open_on_host and host_open("127.0.0.1", 8080) and host_open("127.0.0.1", 3000),
+        not open_on_host
+        and host_open("127.0.0.1", 8080)
+        and host_open("127.0.0.1", 3000)
+        and host_open("127.0.0.1", 8333),
         (host_ip, open_on_host),
     )
 
@@ -3002,8 +3410,11 @@ EOF""",
         if e.get("front_door")
         for svc in e["compose_services"]
     }
-    listened, reached, probed, door_reached = {}, [], 0, []
+    listened, reached, probed, door_reached, mtls = {}, [], 0, [], []
     running = running_containers(env)
+    door_net = {
+        svc: f"{PROJECT}_{net}" for net, members in PUBLISHING_NETWORKS.items() for svc in members
+    }
     for svc, cid in running.items():
         ports = container_listeners(cid)
         listened[svc] = ports
@@ -3011,9 +3422,14 @@ EOF""",
             for port in ports:
                 probed += 1
                 answered = host_open(ip, port)
-                if net == f"{PROJECT}_edge" and door_port.get(svc) == port:
+                if net == door_net.get(svc) and door_port.get(svc) == port:
                     if answered:
                         door_reached.append(svc)
+                elif (svc, port) == ("seaweedfs-upload", 18333) and net == door_net[svc]:
+                    # Stated (FTF-R008-P2c-U): SeaweedFS binds its S3 gRPC service with the S3
+                    # gateway, so the host reaches it on the publishing network; it requires the
+                    # deployment's client certificate, shown here.
+                    mtls.append((ip, port, answered, refuses_without_client_cert(ip, port)))
                 elif answered:
                     reached.append(f"{svc} {net} {ip}:{port}")
     compose_doc = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
@@ -3042,13 +3458,20 @@ EOF""",
         probed > 0 and not reached,
         reached,
     )
+    live_check(
+        "P09",
+        "the upload store's gRPC port on its publishing network refuses a client without the "
+        "deployment's certificate",
+        len(mtls) == 1 and all(refused for _ip, _p, _a, refused in mtls),
+        mtls,
+    )
     nets = network_options(env)
     live_check(
         "P09",
-        "data, control, review and secrets: internal, gateway isolated, no IPv6",
+        "data, control, review, secrets and upload: internal, gateway isolated, no IPv6",
         all(
             nets.get(f"{PROJECT}_{n}") == (True, "isolated", False)
-            for n in ("data", "control", "review", "secrets")
+            for n in ("data", "control", "review", "secrets", "upload")
         ),
         nets,
     )
@@ -3295,6 +3718,287 @@ EOF""",
     # P13 (FTF-R008-P2a2b-F1) no start step passes a secret on a command line.
     argv_live_checks(env)
 
+    # P14 (FTF-R008-P2c-U) the dataset upload journey through the front doors, and the upload
+    # store's refusals; P15 its CSP, CORS rule and egress.
+    upload_live_checks(env, secrets_env)
+
+
+def _upload_ca(env: dict[str, str], directory: Path) -> Path:
+    """The placement CA certificate the browser trusts for the upload store (public, no key)."""
+    out = sh(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{PROJECT}_seaweedfs_upload_ca:/ca:ro",
+            PY,
+            "cat",
+            "/ca/ca.pem",
+        ],
+        env=env,
+        timeout=120,
+    )
+    path = directory / "upload-ca.pem"
+    path.write_text(out.stdout, encoding="utf-8")
+    return path
+
+
+def _connects(env: dict[str, str], service: str, host: str, port: int) -> bool | None:
+    """Whether a TCP connection from `service`'s own network namespace reaches host:port."""
+    cid = running_containers(env).get(service)
+    if not cid:
+        return None
+    code = (
+        "import socket,sys\n"
+        "try:\n"
+        f" socket.create_connection(({host!r}, {port}), timeout=5).close(); print('reached')\n"
+        "except OSError as e:\n print('refused', type(e).__name__)\n"
+    )
+    out = sh(
+        ["docker", "run", "--rm", "-i", "--network", f"container:{cid}", PY, "python", "-"],
+        env=env,
+        timeout=120,
+        inp=code,
+    )
+    return "reached" in out.stdout
+
+
+def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None:
+    """P14/P15 (FTF-R008-P2c-U): a browser's real resumable upload, from the host, through the API
+    front door and the upload store's front door (the placement CA, the one name both sign),
+    ends as a stored object whose verified sha256 is the bytes' own; the store answers only the
+    web origin's CORS preflight, refuses every unsigned verb, holds each identity to its scope
+    and accepts no Factory identity; the web UI's policy names exactly that origin; the store
+    has no egress."""
+    import uuid
+
+    import upload_journey
+
+    ids = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
+    subject = "upload-journey-" + ids["org"][:8]
+    seeded = compose(
+        env,
+        "exec",
+        "-T",
+        "-u",
+        "postgres",
+        "postgres",
+        "psql",
+        "-d",
+        "factory",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-Atc",
+        upload_journey.seed_sql(
+            org=ids["org"],
+            workspace=ids["workspace"],
+            project=ids["project"],
+            connection=ids["connection"],
+            issuer=SETTINGS["SOVRA_OIDC_ISSUER"],
+            subject=subject,
+        ),
+    )
+    live_check("P14", "the upload tenant is seeded", seeded.returncode == 0, seeded.stderr[-600:])
+    with tempfile.TemporaryDirectory() as tmp:
+        params = {
+            "repo": str(ROOT),
+            "api": {"scheme": "http", "host": "127.0.0.1", "port": 8080},
+            "store": {
+                "name": "seaweedfs-upload",
+                "port": 8333,
+                "dial": "127.0.0.1",
+                "cafile": str(_upload_ca(env, Path(tmp))),
+            },
+            "origin": SETTINGS["SOVRA_PUBLIC_WEB_ORIGIN"],
+            "other_origin": "http://127.0.0.1:3001",
+            "cookie": upload_journey.session_cookie(
+                str(ROOT),
+                secrets_env["SOVRA_SESSION_SIGNING_KEY"].encode("utf-8"),
+                issuer=SETTINGS["SOVRA_OIDC_ISSUER"],
+                subject=subject,
+            ),
+            "org": ids["org"],
+            "project": ids["project"],
+            "connection": ids["connection"],
+            "bucket": UPLOAD_BUCKET,
+            "api_keys": [
+                secrets_env["SOVRA_S3_UPLOAD_API_ACCESS_KEY"],
+                secrets_env["SOVRA_S3_UPLOAD_API_SECRET_KEY"],
+            ],
+            "reader_keys": [
+                secrets_env["SOVRA_S3_UPLOAD_READER_ACCESS_KEY"],
+                secrets_env["SOVRA_S3_UPLOAD_READER_SECRET_KEY"],
+            ],
+            "factory_keys": [
+                secrets_env["SOVRA_S3_FACTORY_ACCESS_KEY"],
+                secrets_env["SOVRA_S3_FACTORY_SECRET_KEY"],
+            ],
+        }
+        try:
+            steps = upload_journey.run_journey(params)["steps"]
+        except Exception as exc:  # noqa: BLE001 -- a journey that cannot run is RED
+            steps = {"the journey runs": [False, f"{type(exc).__name__}: {exc}"]}
+    live_check("P14", "the upload journey ran every step", len(steps) >= 30, sorted(steps))
+    for name, (ok, detail) in steps.items():
+        live_check("P14", name, ok, detail)
+    # P15 the web UI's Content-Security-Policy names the upload origin, the one the store answers.
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:3000/", timeout=10) as resp:
+            csp = resp.headers.get("Content-Security-Policy", "")
+    except OSError as exc:
+        csp = f"error {type(exc).__name__}"
+    connect = next((d for d in csp.split("; ") if d.startswith("connect-src ")), "")
+    live_check(
+        "P15",
+        "the web UI's connect-src is exactly itself, the API and the upload store's origin",
+        connect == f"connect-src 'self' {SETTINGS['SOVRA_PUBLIC_API_URL']} {UPLOAD_ORIGIN}",
+        csp,
+    )
+    # P15 the clients' CA volume (mounted into the API and the CORS job) holds only the CA
+    # certificate: no key reaches them.
+    listing = sh(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{PROJECT}_seaweedfs_upload_ca:/ca:ro",
+            PY,
+            "ls",
+            "-A",
+            "/ca",
+        ],
+        env=env,
+        timeout=120,
+    )
+    live_check(
+        "P15",
+        "the upload CA volume holds exactly ca.pem (no key)",
+        listing.returncode == 0 and listing.stdout.split() == ["ca.pem"],
+        listing.stdout + listing.stderr[-300:],
+    )
+    # P15 the CORS job ran with the API's identity and exited 0 (the API depends on it).
+    job = compose(env, "ps", "-a", "--format", "json", "upload-bucket")
+    live_check(
+        "P15",
+        "upload-bucket wrote and read back the CORS rule (exit 0)",
+        '"ExitCode":0' in job.stdout.replace(" ", ""),
+        job.stdout[-400:],
+    )
+    cors_restore_live_checks(env)
+    # P15 no egress from the upload store; the same probe from the web front door (on `edge`)
+    # reaches the same outside address, so the probe can fail.
+    outside = ("1.1.1.1", 443)
+    control = _connects(env, "factory-web", *outside)
+    store = _connects(env, "seaweedfs-upload", *outside)
+    live_check(
+        "P15",
+        "the upload store reaches no outside address; the web front door does (control)",
+        control is True and store is False,
+        {"factory-web": control, "seaweedfs-upload": store},
+    )
+    net = sh(
+        ["docker", "network", "inspect", f"{PROJECT}_upload-edge", "--format", "{{json .Options}}"],
+        env=env,
+    )
+    live_check(
+        "P15",
+        "upload-edge masquerades nothing",
+        '"com.docker.network.bridge.enable_ip_masquerade":"false"' in net.stdout,
+        net.stdout,
+    )
+
+
+# Run inside a one-off upload-bucket container (its network, its CA, its two secret files): the
+# API's own upload identity widens the bucket's CORS rule to every origin and GET, the stated
+# limit (SeaweedFS lets any identity that may write the bucket replace its CORS rule). The keys
+# are read from the secret files, never from a command line; nothing is printed but a marker.
+_WIDEN_CORS = r"""
+import os
+from pathlib import Path
+import boto3
+from botocore.config import Config
+key = lambda n: Path("/run/secrets", n).read_text(encoding="utf-8").strip()
+s3 = boto3.client(
+    "s3",
+    endpoint_url=os.environ["SOVRA_UPLOAD_S3_ENDPOINT"],
+    region_name="us-east-1",
+    aws_access_key_id=key("sovra_s3_upload_api_access_key"),
+    aws_secret_access_key=key("sovra_s3_upload_api_secret_key"),
+    config=Config(s3={"addressing_style": "path"}),
+)
+s3.put_bucket_cors(
+    Bucket=os.environ["SOVRA_UPLOAD_S3_BUCKET"],
+    CORSConfiguration={"CORSRules": [{
+        "AllowedOrigins": ["*"], "AllowedMethods": ["GET", "PUT"], "AllowedHeaders": ["*"],
+    }]},
+)
+print("widened")
+"""
+
+
+def cors_restore_live_checks(env: dict[str, str]) -> None:
+    """P15 (FTF-R008-P2c-U, Control-plane ruling (2)): CORS is defence in depth, not the access
+    control (a presigned URL carries its own authorisation), and its stated limit is that the
+    API's identity can rewrite the rule. The control is that upload-bucket rewrites the rule and
+    reads it back on every start: widen it live with that identity (another origin's preflight is
+    then granted, so the check can fail), rerun the job, and the other origin is refused again
+    while the web origin is still answered."""
+    import upload_journey
+
+    origin = SETTINGS["SOVRA_PUBLIC_WEB_ORIGIN"]
+    other = "http://127.0.0.1:3001"
+    path = f"/{UPLOAD_BUCKET}/cors-restore-probe"
+    with tempfile.TemporaryDirectory() as tmp:
+        store = {
+            "name": "seaweedfs-upload",
+            "port": 8333,
+            "dial": "127.0.0.1",
+            "cafile": str(_upload_ca(env, Path(tmp))),
+        }
+
+        def granted(who: str) -> tuple[bool, str]:
+            try:
+                s, h, _ = upload_journey._call(
+                    store, "OPTIONS", path, {"Origin": who, "Access-Control-Request-Method": "PUT"}
+                )
+            except OSError as exc:
+                return False, f"error {type(exc).__name__}"
+            allow = h.get("access-control-allow-origin")
+            return s == 200 and allow in (who, "*"), f"{s} {allow}"
+
+        base = ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), "run", "--rm", "--no-deps"]
+        widen = sh(
+            [*base, "-T", "--entrypoint", "python", "upload-bucket", "-"], env=env, inp=_WIDEN_CORS
+        )
+        live_check(
+            "P15",
+            "the API's upload identity can widen the CORS rule (the stated limit, reproduced)",
+            widen.returncode == 0 and "widened" in widen.stdout,
+            (widen.stdout + widen.stderr)[-600:],
+        )
+        widened = granted(other)
+        live_check(
+            "P15", "after widening, another origin's preflight is granted", widened[0], widened[1]
+        )
+        rerun = sh([*base, "-T", "upload-bucket"], env=env)
+        live_check(
+            "P15",
+            "upload-bucket rerun rewrites and reads back the rule (exit 0)",
+            rerun.returncode == 0,
+            (rerun.stdout + rerun.stderr)[-600:],
+        )
+        after_other, after_web = granted(other), granted(origin)
+        live_check(
+            "P15",
+            "after the rerun, another origin is refused again and the web origin is answered",
+            not after_other[0] and after_web[0],
+            {"other": after_other[1], "web": after_web[1]},
+        )
+
 
 # A sampler in the same container as the start step: every process's command line, read over and
 # over until the step ends, is compared with every mounted secret's value (fixed strings, from a
@@ -3337,6 +4041,15 @@ ARGV_STEPS = (
     ("opensearch", _still_running("sh /etc/sovra/start.sh", 40), ()),
     ("argilla-server", _still_running("bash /etc/sovra/start.sh server", 90), ()),
     ("mlflow", _still_running("sh /opt/mlflow/entrypoint.sh", 60), ()),
+    # FTF-R008-P2c-U: the upload store fills both identities' keys into its identity file; on a
+    # data directory of its own, never the running store's volume.
+    (
+        "seaweedfs-upload",
+        _still_running("sh /etc/sovra/start.sh upload", 40),
+        ("-v", "/tmp/sovra-argv-upload-data:/data"),
+    ),
+    # FTF-R008-P2c-U: the API reads its upload identity's keys (api.sh) as it starts.
+    ("factory-api", _still_running("sh /srv/sovra/infra/internal/factory/run.sh", 40), ()),
     (
         "postgres",
         _still_running("docker-entrypoint.sh postgres -c hba_file=/etc/sovra/pg_hba.conf", 60),
@@ -3366,7 +4079,8 @@ def argv_sample(env: dict[str, str], service: str, step: str, opts: tuple[str, .
 
 def argv_live_checks(env: dict[str, str]) -> None:
     """P13: during each changed start step (PostgreSQL's role init, the Temporal schema tool,
-    OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding) no process's
+    OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding, the upload
+    store's identity fill and the API's upload keys, FTF-R008-P2c-U) no process's
     command line holds a mounted secret's value; a step that does put one there is caught."""
     control = argv_sample(
         env,
@@ -3766,6 +4480,14 @@ def boundary_live_checks(env: dict[str, str]) -> None:
         no_browser_path = Path(tmp) / "no-browser.json"
         no_browser_path.write_text(json.dumps(no_browser), encoding="utf-8")
         no_browser_path.chmod(0o644)
+        # FTF-R008-P2c-U: the operator's manifest without the upload store on `data`.
+        no_upload = json.loads(write_operator_manifest(Path(tmp)).read_text(encoding="utf-8"))
+        no_upload["surfaces"]["data"] = [
+            e for e in no_upload["surfaces"]["data"] if e["host"] != "seaweedfs-upload"
+        ]
+        no_upload_path = Path(tmp) / "no-upload.json"
+        no_upload_path.write_text(json.dumps(no_upload), encoding="utf-8")
+        no_upload_path.chmod(0o644)
         for label, manifest, reason in (
             (
                 "the committed manifest alone",
@@ -3774,6 +4496,7 @@ def boundary_live_checks(env: dict[str, str]) -> None:
             ),
             ("no gateway declared", no_gateway_path, GATEWAY_REFUSAL_TEXT),
             ("no browser origin declared", no_browser_path, BROWSER_REFUSAL_TEXT),
+            ("no upload store declared", no_upload_path, UPLOAD_REFUSAL_TEXT),
         ):
             code, text = run_api_start(env, manifest)
             live_check(
@@ -3960,7 +4683,13 @@ def run_live() -> int:
             (
                 "factory-web",
                 "infra/internal/web/Dockerfile",
-                ["--build-arg", f"NEXT_PUBLIC_API_BASE_URL={SETTINGS['SOVRA_PUBLIC_API_URL']}"],
+                [
+                    "--build-arg",
+                    f"NEXT_PUBLIC_API_BASE_URL={SETTINGS['SOVRA_PUBLIC_API_URL']}",
+                    # FTF-R008-P2c-U: the compose file's own value (S19 pins them equal).
+                    "--build-arg",
+                    f"NEXT_PUBLIC_UPLOAD_ORIGIN={UPLOAD_ORIGIN}",
+                ],
             ),
         ):
             print(f"+ docker build {name}", flush=True)
@@ -3986,6 +4715,7 @@ def run_live() -> int:
         for name in (
             "factory-migrate",
             "factory-buckets",
+            "upload-bucket",
             "training-worker",
             "evaluation-worker",
             "orphan-sweeper",

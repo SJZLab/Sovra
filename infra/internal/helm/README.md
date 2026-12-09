@@ -215,10 +215,10 @@ FTF-R008-P2c-QW. Every pod of the release runs in one of four classes, each a Pr
 
 The web image carries its `Content-Security-Policy` from its build (see `infra/internal/README.md`,
 "The web UI's Content-Security-Policy"). Build it with `--build-arg NEXT_PUBLIC_API_BASE_URL=` set to
-`settings.publicApiUrl` and, when dataset upload is configured, `--build-arg NEXT_PUBLIC_UPLOAD_ORIGIN=`
-set to exactly the origin of the API's `SOVRA_UPLOAD_S3_ENDPOINT` (one bare origin, no wildcard). The
-chart has no default for it: without it the browser refuses a direct upload to the object store and
-reports a `connect-src` violation.
+`settings.publicApiUrl` and `--build-arg NEXT_PUBLIC_UPLOAD_ORIGIN=https://<host>:<port>` with the
+`host` and `port` of `provided.objectStore.upload` (the API's `SOVRA_UPLOAD_S3_ENDPOINT`; one bare
+origin, a default port left out, no wildcard). The chart cannot set a build argument: without it the
+browser refuses a direct upload to the store and reports a `connect-src` violation.
 
 ## Evidence that the boundary holds in this deployment (FTF-H027-P3c-2)
 
@@ -233,3 +233,31 @@ kubectl exec deploy/factory-api -- python -m app.services.private_boundary_evide
 See `infra/internal/README.md`, "Evidence that the boundary holds in this deployment", for what the
 28 checks are and how the report reads them. A resolver that answers for an undeclared public name
 fails `dns_forwarding_closed`; the chart does not close it for you.
+
+## The dataset upload store (FTF-R008-P2c-U)
+
+Browsers PUT dataset parts straight to object storage with presigned URLs; the API never proxies
+object bytes. The upload store is `provided.objectStore.upload`, the organisation's own S3 service,
+declared like the other provided stores and **never deployed by this chart** (and never the
+Factory's own store):
+
+- `host` and `port`: the one name browsers and the API both use over HTTPS (a presigned URL signs
+  its host). `network`: the CIDR that name resolves in (the boundary's `data` endpoint and the API's
+  egress ipBlock; it may not overlap the cluster's networks). `caSecret`: a Secret (key `ca.crt`)
+  with the CA that signed its certificate; empty uses `provided.caSecret`.
+- The operator creates the bucket `sovra-uploads` and one identity for the API that may read, list
+  and write that bucket only (no Admin, no other bucket), and puts its keys in the Secret
+  `secrets.objectStoreUpload` (`api_access_key`, `api_secret_key`). Unsigned requests must be
+  refused for every verb. A read-only identity on the same bucket is declared for the training
+  mount (FTF-R003-P5b) when it is wired.
+- The Job `upload-bucket` writes the bucket's CORS rule (PUT from `settings.publicWebOrigin` only,
+  no wildcard) with the API's identity on every install and upgrade, and reads it back.
+- The API refuses to start with an upload endpoint the boundary does not declare
+  (`upload_endpoint_not_permitted_by_private_boundary`) and refuses to sign a part URL for an
+  undeclared host. A part URL lives at most 300 seconds and binds one key, PUT and one part.
+- The kind proof stands the store in with one SeaweedFS pod outside the release, labelled
+  `provided-stand-in` and created by the proof, never by the chart.
+
+**Abandoned uploads.** The upload sweeper is not deployed yet: an upload abandoned without finalize
+keeps its parts until the API aborts it on expiry or a lifecycle rule on the organisation's store
+does. Its size is bounded only by that store's quota on the bucket; set one.

@@ -60,6 +60,7 @@ from packages.litellm_client.secret_manager_integration import (
     resolve_secret_ref,
 )
 from packages.security.privacy_boundary import PrivateBoundary, runtime_private_boundary
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.datasets import dataset_source_ingestion_store as store
@@ -923,6 +924,14 @@ def _end_cancelled(
         return ingestion_view(row)
 
 
+# SQLSTATE of a CHECK constraint, and of the ingestion guard trigger (migrations 0050, 0061).
+CHECK_VIOLATION = "23514"
+# The refusals that mean "this row is already final" (migration 0061).
+FINAL_ROW_REFUSALS = frozenset(
+    {"tr_dataset_source_ingestions_update_guard_final", "ck_dataset_source_ingestions_cancel"}
+)
+
+
 def cancel_ingestion(
     session_factory: SessionFactory,
     context: TenantContext,
@@ -936,22 +945,37 @@ def cancel_ingestion(
     now: datetime | None = None,
 ) -> dict[str, object]:
     """FTF-H012-P4: cancels an ingestion. Raises `store.IngestionStoreError`: `not_found` (no such
-    row for this caller) or `ingestion_not_cancellable` (final, or already cancelled)."""
-    with tenant_scoped_session_for(session_factory, context) as session:
-        row, ended = store.request_cancel(
-            session,
-            context,
-            project_id=project_id,
-            connection_id=connection_id,
-            ingestion_id=ingestion_id,
-            include_held_out=include_held_out,
-            now=now or datetime.now(UTC),
-            actor=actor,
-        )
-        view = ingestion_view(row)
-        key = store.extract_object_key(row)
-        expires_at = store._aware(row.expires_at)
-        content_type, encoding = row.extract_content_type, row.extract_encoding
+    row for this caller) or `ingestion_not_cancellable` (final, or already cancelled).
+
+    The row lock in `store.request_cancel` decides the race with a completing step. Should the
+    database still refuse the write because the row is already final -- the final-state trigger
+    or `ck_dataset_source_ingestions_cancel`, SQLSTATE 23514 with one of `FINAL_ROW_REFUSALS` --
+    it is the same typed refusal, never an untyped error (FTF-H012-P4-F1). Any other refusal
+    (the frozen-column guard, another CHECK) propagates: it is a bug, not a race."""
+    try:
+        with tenant_scoped_session_for(session_factory, context) as session:
+            row, ended = store.request_cancel(
+                session,
+                context,
+                project_id=project_id,
+                connection_id=connection_id,
+                ingestion_id=ingestion_id,
+                include_held_out=include_held_out,
+                now=now or datetime.now(UTC),
+                actor=actor,
+            )
+            view = ingestion_view(row)
+            key = store.extract_object_key(row)
+            expires_at = store._aware(row.expires_at)
+            content_type, encoding = row.extract_content_type, row.extract_encoding
+    except IntegrityError as exc:
+        diag = getattr(exc.orig, "diag", None)
+        if (
+            getattr(exc.orig, "sqlstate", None) != CHECK_VIOLATION
+            or getattr(diag, "constraint_name", None) not in FINAL_ROW_REFUSALS
+        ):
+            raise  # any other refusal is a bug to see, never a lost race
+        raise store.IngestionStoreError("ingestion_not_cancellable") from exc
     if ended and runtime is not None:
         try:
             abort_upload(
