@@ -28,7 +28,7 @@ PROTOCOL only. What the pinned engine's real parser and a real template produce 
 evidence (owed).
 """
 
-# mypy: disable-error-code="no-untyped-call,no-any-return"
+# mypy: disable-error-code="no-untyped-call,no-any-return,assignment,unused-ignore,attr-defined"
 # ruff: noqa: E501
 from __future__ import annotations
 
@@ -360,6 +360,48 @@ def compile_suite(fx: Any) -> None:
         "plan: a record the files will not confirm is still planned (the plan reads no file); only the verified compile can refuse it",
         planned(wrong).tool_call_parser == "hermes"
         and refusal(lambda: compiled(wrong)) == mismatch,
+    )
+
+
+def registry_suite(fx: Any) -> None:
+    """`validate_with_pinned_vllm` against a stand-in interpreter that replays probe output: the
+    compiled parser must be in the pinned engine's own registry. (The real engine environment
+    answers this in the integration proof.)"""
+    p1 = p2.p1
+    tools = compiled(model(fx, "r-hermes", HERMES, "hermes"))
+
+    def validate(built: Any, **probe: Any) -> Any:
+        stand_in = p1.StandIn(fx.base, json.dumps(p1.good_probe(built, **probe)) + "\n")
+        return sc.validate_with_pinned_vllm(built, engine_python=stand_in.path)
+
+    accepted = validate(tools, tool_parsers=["hermes", "mistral"])
+    check(
+        f"registry: a compiled parser the engine registers is accepted; the registry is returned ({accepted.tool_parsers})",
+        accepted.tool_parsers == ("hermes", "mistral")
+        and accepted.namespace["tool_call_parser"] == "hermes",
+    )
+    unknown = ("vllm_config_rejected", "tool_call_parser_not_registered_in_pinned_engine")
+    for label, probe in (
+        ("a registry without the compiled parser", {"tool_parsers": ["mistral", "llama3_json"]}),
+        ("an empty registry", {"tool_parsers": []}),
+        ("no registry in the answer", {}),
+        ("a registry that is not a list", {"tool_parsers": "hermes"}),
+        ("a registry with a value that is not a name", {"tool_parsers": ["hermes", 7]}),
+    ):
+        got = refusal(lambda pr=probe: validate(tools, **pr))
+        check(f"registry: {label} is refused {unknown} (got {got})", got == unknown)
+    plain = validate(compiled(fx))
+    check(
+        "registry: a configuration without a parser needs no registry (the certified probe answer still passes)",
+        plain.tool_parsers == (),
+    )
+    probe_source = (
+        ROOT / "workers/deploy/adapters/vllm_adapter/engine_parser_probe.py"
+    ).read_text()
+    check(
+        "registry: the probe that runs inside the engine environment reports that release's own registry",
+        'result["tool_parsers"] = sorted(ToolParserManager.list_registered())' in probe_source
+        and "from vllm.tool_parsers import ToolParserManager" in probe_source,
     )
 
 
@@ -958,6 +1000,7 @@ def main() -> None:
     try:
         derive_suite(fx)
         compile_suite(fx)
+        registry_suite(fx)
         plan_text_suite(fx)
         probe_suite()
         library_suite()
