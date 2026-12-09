@@ -554,9 +554,10 @@ def _confirmed_tool_call_parser(recorded: str | None, directory: Path) -> str | 
         return None
     if recorded not in TOOL_CALL_PARSERS:
         raise _fail("serving_value_invalid", "tool_call_parser_not_pinned")
-    if derive_tool_call_parser(directory) != recorded:
+    derived = derive_tool_call_parser(directory)
+    if derived != recorded:
         raise _fail("tool_parser_mismatch", "verified_template_does_not_derive_the_recorded_parser")
-    return recorded
+    return derived
 
 
 def _check_adapters(

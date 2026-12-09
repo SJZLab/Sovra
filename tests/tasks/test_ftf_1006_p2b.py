@@ -390,6 +390,13 @@ def registry_suite(fx: Any) -> None:
     ):
         got = refusal(lambda pr=probe: validate(tools, **pr))
         check(f"registry: {label} is refused {unknown} (got {got})", got == unknown)
+    # the name is compared as it is compiled, never normalized towards a registry entry
+    shouted = dataclasses.replace(tools, tool_call_parser="Hermes ")
+    got = refusal(lambda: validate(shouted, tool_parsers=["hermes"]))
+    check(
+        f"registry: a name that only resembles a registered one is refused (got {got})",
+        got == unknown,
+    )
     plain = validate(compiled(fx))
     check(
         "registry: a configuration without a parser needs no registry (the certified probe answer still passes)",
