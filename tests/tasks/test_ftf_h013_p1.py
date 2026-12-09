@@ -453,6 +453,20 @@ def test_boundaries_and_normalisation() -> None:
         "ß host is not folded onto ss",
         40 in positions(sharp, "malicious_tool_arguments"),
     )
+    # a URL with no host at all is not an allowed URL
+    nohost = detect_poisoning(benign_corpus() + [tool_rec('{"u": "https:///x"}')], policy=pol)
+    check(
+        "H013-P1-A",
+        "a URL without a host is flagged",
+        40 in positions(nohost, "malicious_tool_arguments"),
+    )
+    # an unparseable URL (bad IPv6 literal) is flagged, not skipped
+    badurl = detect_poisoning(benign_corpus() + [tool_rec('{"u": "http://[::1/x"}')], policy=pol)
+    check(
+        "H013-P1-A",
+        "an unparseable URL is flagged",
+        40 in positions(badurl, "malicious_tool_arguments"),
+    )
     # tool arguments given as a mapping rather than a JSON string
     mapped = tool_rec("{}")
     mapped["messages"][1]["tool_calls"][0]["function"]["arguments"] = {"q": "x; rm -rf /"}  # type: ignore[index]
