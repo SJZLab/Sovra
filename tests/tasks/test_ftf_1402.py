@@ -241,6 +241,15 @@ def part_negatives() -> None:
             f"a count-only upload ({label}) through the real parser does not satisfy validation ({problems[:2]})",
             problems != [],
         )
+        # The SHA-256 check is not what rejects it: with the genuine object hash forced in,
+        # the count or the content digest still fails.
+        forged = dataclasses.replace(got, object_sha256=want.sha256)
+        forged_problems = perf.validate_import(want, forged)
+        check(
+            "NEGATIVE",
+            f"... and still fails with the genuine object SHA-256 forced in ({forged_problems[:2]})",
+            forged_problems != [] and not any("sha256" in p for p in forged_problems),
+        )
 
     def counting_parser(raw: bytes) -> Iterator[Mapping[str, Any]]:
         for _ in raw.splitlines():
