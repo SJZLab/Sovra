@@ -4608,6 +4608,11 @@ DNS_OWN_NAMES = {
     "evaluation-worker": ("postgres", "seaweedfs-factory"),
     "orphan-sweeper": ("postgres",),
 }
+# FTF-H027-P3c-3c: a reused engine that joins internal networks only and sets no resolver option
+# (MLflow: `data` and `control`). Docker's embedded resolver has no route out of an internal
+# network, so the public name gets no answer there too; this row shows it live instead of resting
+# on the engine version alone.
+DNS_ENGINE_NAMES = {"mlflow": ("postgres",)}
 _DNS_PROBE_PY = """
 import socket, sys
 for name in sys.argv[1:]:
@@ -4637,7 +4642,7 @@ def _dns_answers(stdout: str) -> dict[str, str]:
 def dns_live_checks(env: dict[str, str]) -> None:
     """FTF-H027-P3c-3a: inside every Factory service the placement's own names resolve and a
     public name gets no answer."""
-    for service, own in DNS_OWN_NAMES.items():
+    for service, own in {**DNS_OWN_NAMES, **DNS_ENGINE_NAMES}.items():
         names = [*own, DNS_PUBLIC_NAME]
         probe = (
             ["node", "-e", _DNS_PROBE_NODE]

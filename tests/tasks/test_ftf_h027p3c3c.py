@@ -11,6 +11,11 @@ Criteria:
      API base and the upload origin alike.
   A3 the upload origin must be https in every placement: both shipped placements' upload stores
      serve TLS only.
+- FTF-H027P3C3C-DNSADV (P3c-3a's certified advisories): the chart's resolver address check is one
+  anchored alternation (IPv4 octets 0-255, IPv6 with two or more colons), applied here to the
+  template's own pattern; the render refusals include near-miss host names and addresses; PB10
+  asks MLflow (a reused engine on internal networks only, no resolver option) as well; the
+  runbook states the engine version the loopback resolver relies on.
 - FTF-H027P3C3C-TABLE: the closure table (docs/certifications/ftf-h027-closure.md) names every
   slice, every manifest destination per placement, and every open item with its follow-up id.
 
@@ -33,6 +38,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 CSP = ROOT / "apps" / "web" / "csp.mjs"
 TABLE = ROOT / "docs" / "certifications" / "ftf-h027-closure.md"
+HELPERS = ROOT / "infra" / "internal" / "helm" / "templates" / "_helpers.tpl"
+PRODUCTION = ROOT / "tests" / "integration" / "test_internal_production.py"
+PLACEMENT = ROOT / "tests" / "integration" / "test_internal_placement.py"
+RUNBOOK = ROOT / "infra" / "internal" / "README.md"
+ADDRESSES = ("10.96.0.53", "0.0.0.0", "255.255.255.255", "fd00::53", "::1", "2001:db8::1:53")
+NOT_ADDRESSES = (
+    "dns10.0.0.1",
+    "10.0.0.1.attacker.example",
+    "999.1.1.1",
+    "256.0.0.1",
+    ":",
+    "dns.corp.internal",
+    "10.0.0.1:53",
+    "10.0.0",
+    "host::1",
+    "::1 10.0.0.1",
+)
 
 SLICES = (
     "P1",
@@ -165,6 +187,60 @@ CSP_FAULTS: list[tuple[str, str, str]] = [
 ]
 
 
+def dns_problems(helpers: str, production: str, placement: str, runbook: str) -> list[str]:
+    found: list[str] = []
+    octet = re.search(r'\{\{- \$octet := "([^"]+)" -\}\}\n\{\{- \$ip := printf', helpers)
+    shape = re.search(r'\{\{- \$ip := printf "([^"]+)" \$octet \$octet -\}\}', helpers)
+    if not octet or not shape or "regexMatch $ip (toString .)" not in helpers:
+        return ["the resolver address check is not the one anchored pattern"]
+    pattern = shape.group(1).replace("\\\\", "\\") % (octet.group(1), octet.group(1))
+    try:
+        compiled = re.compile(pattern)
+    except re.error as exc:
+        return [f"the resolver address pattern does not compile: {exc}"]
+    found += [f"{a!r} refused" for a in ADDRESSES if not compiled.search(a)]
+    found += [f"{a!r} admitted" for a in NOT_ADDRESSES if compiled.search(a)]
+    cases = '        for value in ("dns10.0.0.1", "10.0.0.1.attacker.example", "999.1.1.1", ":")\n'
+    if production.count(cases) != 1:
+        found.append("the render refusals lack the near-miss resolver values")
+    if 'DNS_ENGINE_NAMES = {"mlflow": ("postgres",)}' not in placement or (
+        "for service, own in {**DNS_OWN_NAMES, **DNS_ENGINE_NAMES}.items():" not in placement
+    ):
+        found.append("PB10 does not ask MLflow")
+    if (
+        "- **Engine version.** The loopback resolver relies on Docker Engine 28.0 or later"
+        not in runbook
+    ):
+        found.append("the runbook does not state the engine version")
+    return found
+
+
+DNS_FAULTS: list[tuple[str, str, str, str]] = [
+    ("helpers", "the alternation anchored on one side only", r'printf "\^\(%s', 'printf "(^%s'),
+    (
+        "helpers",
+        "any octet of three digits",
+        r"\$octet \$octet -\}\}",
+        '"[0-9]{1,3}" "[0-9]{1,3}" -}}',
+    ),
+    ("helpers", "an IPv6 address with one colon", r"\{2,7\}\)\$", "{1,7})$"),
+    (
+        "helpers",
+        "the check not applied",
+        r"regexMatch \$ip \(toString \.\)",
+        'regexMatch ".*" (toString .)',
+    ),
+    ("production", "a near-miss render case dropped", r'"999\.1\.1\.1", ":"\)', '"999.1.1.1")'),
+    (
+        "placement",
+        "MLflow not asked",
+        r"\{\*\*DNS_OWN_NAMES, \*\*DNS_ENGINE_NAMES\}",
+        "DNS_OWN_NAMES",
+    ),
+    ("runbook", "the engine version unstated", r"- \*\*Engine version\.\*\*", "- Version."),
+]
+
+
 def table_problems(text: str) -> list[str]:
     found: list[str] = []
     rows = [line for line in text.splitlines() if line.startswith("| ")]
@@ -213,6 +289,22 @@ TABLE_FAULTS: list[tuple[str, str, str]] = [
 
 
 def main() -> int:
+    dns = {
+        "helpers": HELPERS.read_text(encoding="utf-8"),
+        "production": PRODUCTION.read_text(encoding="utf-8"),
+        "placement": PLACEMENT.read_text(encoding="utf-8"),
+        "runbook": RUNBOOK.read_text(encoding="utf-8"),
+    }
+    found = dns_problems(**dns)
+    check("FTF-H027P3C3C-DNSADV", f"P3c-3a's advisories folded ({found})", not found)
+    for which, description, pattern, replacement in DNS_FAULTS:
+        mutated, count = re.subn(pattern, replacement, dns[which])
+        reported = dns_problems(**{**dns, which: mutated}) if count == 1 else []
+        check(
+            "FTF-H027P3C3C-FAULT",
+            f"fault -> RED: {description} ({count} match; {reported[:1]})",
+            count == 1 and bool(reported),
+        )
     table = TABLE.read_text(encoding="utf-8")
     found = table_problems(table)
     check("FTF-H027P3C3C-TABLE", f"the closure table is complete ({found})", not found)
@@ -242,7 +334,7 @@ def main() -> int:
         print("\n".join(FAILURES))
         print(f"FTF-H027-P3c-3c: {len(FAILURES)} failure(s)")
         return 1
-    total = len(CSP_FAULTS) + len(TABLE_FAULTS)
+    total = len(CSP_FAULTS) + len(DNS_FAULTS) + len(TABLE_FAULTS)
     print(f"FTF-H027-P3c-3c: all checks passed ({total} faults RED)")
     return 0
 

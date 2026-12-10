@@ -219,6 +219,8 @@ CI_PROVIDED_LINKS = {
     ("factory-api", "cidr:10.244.0.0/16", 8333),
     ("upload-bucket", "cidr:10.244.0.0/16", 8333),
 }
+# The render refusal of a resolver that is not an IP address (FTF-H027-P3c-3a, -3c).
+NOT_AN_IP = "clusterDns.nameservers must be IP addresses"
 # R12: the production shape renders no stand-in, so every link is an ipBlock of a declared network.
 # Derived from that values file (its store ports are deliberately not the defaults).
 _P = yaml.safe_load(VALUES_PROVIDED.read_text(encoding="utf-8"))["provided"]
@@ -1872,6 +1874,15 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         "a resolver named by host name",
         ["--set", "clusterDns.nameservers={dns.corp.internal}"],
         "clusterDns.nameservers must be IP addresses",
+    ),
+    # FTF-H027-P3c-3c: near-misses of an address, each refused at render.
+    *(
+        (
+            f"a resolver given as {value!r}",
+            ["--set", f"clusterDns.nameservers={{{value}}}"],
+            NOT_AN_IP,
+        )
+        for value in ("dns10.0.0.1", "10.0.0.1.attacker.example", "999.1.1.1", ":")
     ),
     (
         "no DNS pod selector",

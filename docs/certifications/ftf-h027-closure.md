@@ -94,6 +94,11 @@ For each, whether the Release 1 product exercises the surface today (Control pla
   - A1: the credentials check is kept and pinned on the API base. The API base is compiled into the client bundle as written and the parsed origin drops credentials, so this is the only check that sees them. On the upload origin, the bare-origin comparison also refuses them, which is why the earlier fault stayed GREEN.
   - A2: a trailing-dot host is refused for both settings, because a browser treats it as a separate origin.
   - A3: the upload origin must be https in every placement. Both shipped placements' upload stores serve TLS only; the compact API base may still be http behind the organisation's terminator.
+- **P3c-3a advisories** (proven by tests/tasks/test_ftf_h027p3c3c.py, criterion DNSADV):
+  - The chart's resolver address check is now one anchored alternation: IPv4 octets 0-255, or IPv6 with two or more colons. Near-miss host names and addresses are refused at render (R12).
+  - PB10 also asks MLflow, a reused engine on internal networks only with no resolver option.
+  - The runbook states the Docker Engine version the loopback resolver relies on.
+  - `orphan-sweeper` was already a PB10 row.
 - **F1 (upload journey):** the composed upload journey in the placement proofs is a standard-library emulation of the browser's requests, not a real browser. A real-browser upload under the shipped CSP is FTF-R008-P2c-MA (assigned, QUEUE.md:160; not yet on main). The composed upload-to-prepare journey belongs to FTF-0801 (follow-up FTF-0801-R008, ledger L12949).
 - **F2 (`data` is a shared surface):** the upload store is declared on `data`, the surface the API's own storage calls use. At application level, any process whose boundary declares it and that dials on `data` could reach the upload store. Only the network level restricts it to the API: in compose, only `factory-api` and the one-shot `upload-bucket` join the `upload` network besides the store itself; in the chart, only `factory-api` and the `upload-bucket` job have an egress NetworkPolicy to the upload store (helm/templates/networkpolicies.yaml:183-200). This is stated, not closed. Closing it at application level needs a surface of its own (follow-up FTF-H027-F12).
 
