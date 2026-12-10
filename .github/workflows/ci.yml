@@ -362,6 +362,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1001.py
       - name: FTF-1401 negative-test proof (API load-test measurement/aggregation catches real defects, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1401.py
+      - name: FTF-1402 negative-test proof (the million-record import's logic -- Q28 envelope constants, a streamed deterministic generator, the real importer satisfies validation while count-only uploads, a line-counting parser and a dropped/reordered record do not, every envelope and scale bound breaks above it, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1402.py
       - name: FTF-1702 negative-test proof (Tool environment catches real defects, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/reference/test_ftf_1702.py
       - name: FTF-1706 negative-test proof (Candidate discovery catches real defects, no DB required)
@@ -2750,6 +2752,68 @@ jobs:
         run: uv sync --all-packages
       - name: Run the real API load test against the live database and report p50/p95/p99/errors/backpressure
         run: uv run python3 tests/performance/api_load_test.py
+
+  dataset-million-import-performance-integration:
+    # FTF-1402 (Q28, Sections 49-50): exactly 1,000,000 records (~2.4 GB) through the real upload
+    # routes (presigned parts, interrupted and resumed), finalize and the reader's full
+    # parse/schema/hash in a worker subprocess, inside the declared envelope (<= 45 min import,
+    # <= 6 GiB worker RSS, the API's peak bounded and not growing with N), compared with a 100k run
+    # (peaks within 128 MiB, time <= 12x), with the count-only-upload negatives; then part B,
+    # `training-job prepare` over a split manifest of 100k records (the largest N the split
+    # leakage scan allows today, FTF-0513-F1). Raw measurements: the uploaded JSON artifact.
+    # Selected on a PR that changes what it measures:
+    #   apps/api/app/datasets/direct_object_storage_upload.py
+    #   apps/api/app/datasets/direct_object_storage_upload_routes.py
+    #   apps/api/app/datasets/dataset_upload_store.py
+    #   apps/api/app/datasets/dataset_record_reader.py
+    #   apps/api/app/datasets/dataset_object_source.py
+    #   apps/api/app/services/storage_semantics_client.py
+    #   workers/data/import_common.py
+    #   workers/data/jsonl_importer.py
+    #   workers/data/dataset_mapping_review.py
+    #   workers/training/training_data_mount.py
+    #   tests/performance/dataset_million_record_import_test.py
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' dataset-million-import-performance-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf1402
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf1402"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1402
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies with the axolotl extra (part B compiles the prepared job)
+        run: uv sync --all-packages --frozen --extra axolotl
+      - name: Import exactly 1,000,000 records within the Q28 envelope (100k comparison)
+        run: uv run --no-sync python3 tests/performance/dataset_million_record_import_test.py --records 1000000 --compare 100000 --json reports/ftf-1402-import.json
+      - name: Part B -- training-job prepare over a 100k-record split manifest
+        run: uv run --no-sync python3 tests/performance/dataset_million_record_import_test.py --records 0 --chain 100000 --json reports/ftf-1402-chain.json
+      - name: Upload the raw measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ftf-1402-measurements
+          path: reports/ftf-1402-*.json
+          if-no-files-found: warn
 
   dataset-source-connection-integration:
     # FTF-0500: real Postgres + real OpenBao DatasetSourceConnection
@@ -7093,6 +7157,7 @@ jobs:
       - tenant-isolation-suite-integration
       - model-version-schema-api-integration
       - api-load-test-integration
+      - dataset-million-import-performance-integration
       - dataset-source-connection-integration
       - dataset-source-ingestion-integration
       - dataset-postgres-ingestion-integration
