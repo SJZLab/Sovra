@@ -9,7 +9,8 @@ Control-plane ruling (2026-12-09): agreement, never a widening.
   boundary is recorded. The routed/refused pair on a real boundary (declared on `source`: reached;
   nothing declared, or declared only on `data`: the module's typed refusal with no request) is
   the certified sweep tests/tasks/test_ftf_h027_p4c_b.py, whose S3/MinIO row now names `source`.
-- CHART: the chart's manifest declares nothing on `preview` (the API's own Service had no caller).
+- CHART: the chart's manifest and the local-stack manifest (infra/policies/private_data_plane.yaml)
+  declare nothing on `preview` (the API's own address had no caller); the data-flow map follows.
 - STANDIN: CI's identity-provider and gateway stand-ins are TLS peers that answer HTTP, with a
   certificate for both names from the proof's own CA; the chart evidence pins neither as
   unreached any more, and nothing but OpenBao at L05.
@@ -43,6 +44,7 @@ PRODUCTION = ROOT / "tests/integration/test_internal_production.py"
 MAP = ROOT / "docs/operations/data_flow_diagrams.md"
 SWEEP = ROOT / "tests/tasks/test_ftf_h027_p4c_b.py"
 COMPACT_MANIFEST = ROOT / "infra/internal/boundary.json"
+LOCAL_STACK = ROOT / "infra/policies/private_data_plane.yaml"
 PLACEMENT = ROOT / "tests/integration/test_internal_placement.py"
 COMPOSE = ROOT / "infra/internal/compose.yaml"
 
@@ -79,6 +81,19 @@ def preview_problems(text: str) -> list[str]:
         found.append("the preview still names `preview`")
     if text.count("guarded_fetch_in_boundary(url, policy, surface=SOURCE_SURFACE, **kwargs)") != 1:
         found.append("preview_fetch does not hand the boundary SOURCE_SURFACE")
+    return found
+
+
+def local_problems(text: str, map_text: str) -> list[str]:
+    import yaml
+
+    found: list[str] = []
+    if (yaml.safe_load(text).get("surfaces") or {}).get("preview") != []:
+        found.append("the local-stack manifest declares something on `preview`")
+    if not re.search(r"^  preview: \{[^}]*endpoints: \[\]\}$", map_text, re.M):
+        found.append("the map's `preview` surface lists endpoints")
+    if "The API is declared on the `preview` surface" in map_text:
+        found.append("the map still says the API is declared on `preview`")
     return found
 
 
@@ -164,6 +179,7 @@ def problems(texts: dict[str, str]) -> list[str]:
         *compact_problems(texts["manifest"], texts["placement"], texts["compose"]),
         *preview_problems(texts["preview"]),
         *chart_problems(texts["chart"]),
+        *local_problems(texts["local"], texts["map"]),
         *standin_problems(texts["production"]),
         *map_problems(texts["map"]),
         *sweep_problems(texts["sweep"]),
@@ -171,6 +187,21 @@ def problems(texts: dict[str, str]) -> list[str]:
 
 
 FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "local",
+        "the local stack declares the API on `preview` again",
+        r"  preview: \[\]\n",
+        "  preview:\n    - {name: api, scheme: http, host: 127.0.0.1, port: 8080,"
+        " network: 127.0.0.1/32}\n",
+    ),
+    (
+        "map",
+        "the map lists the API on `preview` again",
+        r"preview: \{category: data, effect_surface: data, crosses: content, trust_boundary: TB1, "
+        r"endpoints: \[\]\}",
+        "preview: {category: data, effect_surface: data, crosses: content, trust_boundary: TB1,"
+        " endpoints: [api]}",
+    ),
     (
         "manifest",
         "OpenBao declared on `secrets` again",
@@ -292,6 +323,7 @@ def main() -> int:
         "map": MAP.read_text(encoding="utf-8"),
         "sweep": SWEEP.read_text(encoding="utf-8"),
         "manifest": COMPACT_MANIFEST.read_text(encoding="utf-8"),
+        "local": LOCAL_STACK.read_text(encoding="utf-8"),
         "placement": PLACEMENT.read_text(encoding="utf-8"),
         "compose": COMPOSE.read_text(encoding="utf-8"),
     }
@@ -306,7 +338,10 @@ def main() -> int:
             "FTF-H027P3C3B-PREVIEW",
             preview_problems(texts["preview"]) + sweep_problems(texts["sweep"]),
         ),
-        ("FTF-H027P3C3B-CHART", chart_problems(texts["chart"])),
+        (
+            "FTF-H027P3C3B-CHART",
+            chart_problems(texts["chart"]) + local_problems(texts["local"], texts["map"]),
+        ),
         ("FTF-H027P3C3B-STANDIN", standin_problems(texts["production"])),
         ("FTF-H027P3C3B-MAP", map_problems(texts["map"])),
         (

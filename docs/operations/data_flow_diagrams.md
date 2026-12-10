@@ -73,10 +73,10 @@ A call site's `route` is computed from the transports it uses:
 
 The map is written for the committed manifest: boundary `sovra-local-stack`, profile `zero_egress`.
 
-- **Declared endpoints.** The API is declared on the `preview` surface. Object
+- **Declared endpoints.** Object
   storage is declared on `data`, `training` and `registry`, Postgres on `data`, and Temporal on
   `history`.
-- **Empty surfaces.** `source`, `embedding`, `judge`, `telemetry`, `identity` and `gateway` declare
+- **Empty surfaces.** `source`, `preview` (FTF-H027-P3c-3b: nothing dials it), `embedding`, `judge`, `telemetry`, `identity` and `gateway` declare
   nothing. Under this profile every call on those surfaces is refused before a socket opens.
 - **Browser origins (FTF-H027-P3c-1a).** `browser` lists the origins a browser may call the API from
   (exactly `SOVRA_OIDC_ALLOWED_ORIGIN`); it is ingress, never dialled. This manifest declares none,
@@ -441,10 +441,10 @@ profile:
   manifest: infra/policies/private_data_plane.yaml
   boundary_id: sovra-local-stack
   profile: zero_egress
-  digest: b79611fb603826458d27ed42bd92b4d8be5e5e3933ff59840254ea13b8e52c39
+  digest: 925f6dd53c40ed206a3d2e3aedca5dad113ab1364f592a945829793f91799245
 surfaces:
   source: {category: source, effect_surface: source, crosses: content, trust_boundary: TB3, endpoints: []}
-  preview: {category: data, effect_surface: data, crosses: content, trust_boundary: TB1, endpoints: [api]}
+  preview: {category: data, effect_surface: data, crosses: content, trust_boundary: TB1, endpoints: []}
   data: {category: data, effect_surface: data, crosses: content, trust_boundary: TB3, endpoints: [object-store, postgres]}
   embedding: {category: model, effect_surface: model, crosses: content, trust_boundary: TB4, endpoints: []}
   training: {category: model, effect_surface: model, crosses: content, trust_boundary: TB3, endpoints: [object-store]}
