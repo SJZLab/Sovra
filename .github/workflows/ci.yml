@@ -515,7 +515,7 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p1_f2.py
       - name: "FTF-R008-P2a negative-test proof (the chart's one-shot bucket and migrate entry points fail closed; no network beyond loopback required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2a.py
-      - name: "FTF-R008-P2c-MA negative-test proof (availability lines and R16, L21's kill-and-recover verdict - never success while down, data read back; the compact envelope (S20) and P16's comparison; U-F2's second organization against vulnerable API and store answers; L22's browser-under-CSP verdict; each with its faults; no cluster, Docker, browser or DB required)"
+      - name: "FTF-R008-P2c-MA negative-test proof (availability lines and R16, L23's kill-and-recover verdict - never success while down, data read back; the compact envelope (S20) and P16's comparison; U-F2's second organization against vulnerable API and store answers; L22's browser-under-CSP verdict; each with its faults; no cluster, Docker, browser or DB required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2c_ma.py
       - name: "FTF-R008-P2c-S negative-test proof (the BYOC serving pod's PriorityClass from SOVRA_SERVING_BYOC_PRIORITY_CLASS only - on the dry-run, admitted and created pod, a system- or other class refused, Job template drift; no simulated GPU in product code; L20's verdicts and their faults; no cluster or DB required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2c_s.py

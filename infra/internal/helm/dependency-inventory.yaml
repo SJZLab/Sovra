@@ -219,7 +219,7 @@ entries:
       data: >-
         Experiments, runs and model versions are in its PostgreSQL databases and its object store
         (provided), not in the pod: a pod loss keeps them.
-      proven_by: L21
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2a. The compact placement's image: MLflow 3.18.0 behind the deployment's
       default-deny gate (sovra-gate), built-in authentication, the AI Gateway off with its key
@@ -249,7 +249,7 @@ entries:
       data: >-
         Workspaces, datasets, records and responses are in its PostgreSQL database (provided): a pod
         loss keeps them.
-      proven_by: L21
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2b. The server and its background worker, one replica each, no availability
       claim: while it is down the review queue is unavailable. HTTPS at the pod (argilla:6900), reached only by the Factory API;
@@ -278,7 +278,7 @@ entries:
       data: >-
         Namespaces and workflow histories are in its PostgreSQL databases temporal and
         temporal_visibility (provided): a pod loss keeps them.
-      proven_by: L21
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2b. Deployed and reachable only with the Factory API's client certificate, but no
       Factory workflow runs on it yet (the Factory has no Temporal client in this release); the
@@ -313,7 +313,7 @@ entries:
       data: >-
         Secrets, policies, tokens and the OIDC keys are in raft on the pod's own volume
         (volumeClaimTemplates): a pod loss keeps them; losing the volume needs the raft snapshot.
-      proven_by: L21
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2a. Server mode only, raft on its own volume, TLS at the pod. Starts sealed and
       uninitialised; the chart never initialises or unseals it and stores no unseal key or root
@@ -370,7 +370,7 @@ entries:
       data: >-
         Argilla's indices are on the pod's own volume (volumeClaimTemplates): a pod loss keeps them;
         losing the volume means Argilla rebuilds them from PostgreSQL.
-      proven_by: L21
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2b. One node on its own volume (opensearch.storage, 5Gi; heap opensearch.heap,
       512m), no availability claim. Security plugin on, no demo configuration, TLS on HTTP and
@@ -399,7 +399,7 @@ entries:
         the deleted pod kept the job lookup hanging after Redis returned). The chart bounds the
         server's Redis client (5 s connect and command timeouts, a health check before reusing an
         idle connection): while Redis is down a Redis call blocks the server for at most 5 s and
-        the review queue keeps answering (L21).
+        the review queue keeps answering (L23).
       recovery: >-
         The Deployment recreates the pod; Argilla's server and worker reconnect on their next call
         (the health check drops a connection to the old pod), with no operator step and no Argilla
@@ -413,7 +413,7 @@ entries:
         the same call again (another dataset update, another Hub request; a lost webhook event is
         gone). No Factory review call queues one today. Follow-up FTF-R006-F3: re-drive or reconcile
         lost review jobs. Review data is in Argilla's PostgreSQL database and is kept.
-      proven_by: L21
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2b. TLS only (the plaintext port is 0), the default user off, one argilla user;
       reached only by the Argilla server and worker.

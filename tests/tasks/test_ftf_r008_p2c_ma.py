@@ -6,15 +6,15 @@ the shipped Content-Security-Policy. What this proof pins, with no cluster and n
 
 MA1 the production inventory (infra/internal/helm/dependency-inventory.yaml): every component the
     chart runs as one replica (Temporal, MLflow, Argilla, OpenSearch, Redis, OpenBao) has an
-    `availability` line (failure effect, recovery path, where its data lives, proven by L21),
+    `availability` line (failure effect, recovery path, where its data lives, proven by L23),
     schema-valid; R16 (tests/integration/test_internal_production.py) holds on the inventory's own
     shape and each of its faults reddens it. The chart README keeps the single-replica statement.
-MA2 L21's verdict: a recovered component holds; a success, a raw error or a refusal while it is
+MA2 L23's verdict: a recovered component holds; a success, a raw error or a refusal while it is
     down, data missing after it returns, a pod that never went or never came back, and OpenBao
-    answering while sealed are each RED. Each typed result L21 expects is the product client's own:
+    answering while sealed are each RED. Each typed result L23 expects is the product client's own:
     TrackingUnavailableError (MLflow client), ArgillaUnavailableError (Argilla client, which the
     review routes return as 503 argilla_unavailable), secret_backend_error (the secret resolver's
-    typed state). run_live runs L21 before L10's regenerate.
+    typed state). run_live runs L23 before L10's regenerate.
 MA3 the compact placement's envelope (infra/internal/dependency-inventory.yaml): one per long-running
     service compose starts on a CPU host, on the entry that runs it (S20, its faults RED); P16's
     comparison fails closed (a value over its ceiling, a service or metric not measured) and reads
@@ -134,13 +134,13 @@ def ma1_inventory() -> None:
     )
     check(
         "MA1",
-        "each line: one replica, a failure effect, a recovery path, where its data lives, proven by L21",
+        "each line: one replica, a failure effect, a recovery path, where its data lives, proven by L23",
         all(
             line["replicas"] == 1
             and line["failure_effect"].strip()
             and line["recovery"].strip()
             and line["data"].strip()
-            and line["proven_by"] == "L21"
+            and line["proven_by"] == "L23"
             for line in lines.values()
         ),
     )
@@ -167,7 +167,7 @@ def ma1_inventory() -> None:
     )
     check(
         "MA1",
-        "L21 takes down exactly these components, in its order (Temporal first, OpenBao last)",
+        "L23 takes down exactly these components, in its order (Temporal first, OpenBao last)",
         tuple(production.AVAILABILITY) == SINGLE_REPLICA,
         tuple(production.AVAILABILITY),
     )
@@ -186,8 +186,8 @@ def ma1_inventory() -> None:
     readme = CHART_README.read_text(encoding="utf-8")
     check(
         "MA1",
-        "the chart README's Limits keep the single-replica statement and name L21",
-        "Single replicas, no availability claim" in readme and "L21" in readme,
+        "the chart README's Limits keep the single-replica statement and name L23",
+        "Single replicas, no availability claim" in readme and "L23" in readme,
     )
 
 
@@ -199,10 +199,10 @@ def ma2_l21_verdict() -> None:
     from packages.integrations.mlflow.client import TrackingUnavailableError
     from packages.litellm_client.connection_validation import InferenceCheckState
 
-    typed = production.L21_TYPED_DOWN
+    typed = production.L23_TYPED_DOWN
     check(
         "MA2",
-        "the typed results L21 expects are the product clients' own (MLflow, Argilla, the secret resolver)",
+        "the typed results L23 expects are the product clients' own (MLflow, Argilla, the secret resolver)",
         typed["mlflow"] == TrackingUnavailableError.__name__
         and {typed[c] for c in ("argilla", "opensearch", "redis")}
         == {ArgillaUnavailableError.__name__}
@@ -212,11 +212,11 @@ def ma2_l21_verdict() -> None:
     )
     missed, out = _quiet(production.availability_selftest)
     print(out, end="")
-    reds = out.count("-> RED (L21)")
+    reds = out.count("-> RED (L23)")
     check(
         "MA2",
-        f"L21's verdict: every recovered component holds and each of its {reds} faults reddens it",
-        missed == 0 and reds >= len(production.L21_FAULTS) >= 15,
+        f"L23's verdict: every recovered component holds and each of its {reds} faults reddens it",
+        missed == 0 and reds >= len(production.L23_FAULTS) >= 15,
         missed,
     )
     for component in SINGLE_REPLICA:
@@ -231,7 +231,7 @@ def ma2_l21_verdict() -> None:
         same = production._l21_good(component)
         same["pod"]["uid_after"] = list(same["pod"]["uid_before"])
         again = production._l21_good(component)
-        again["after"]["read"] = production.L21_TYPED_DOWN[component]
+        again["after"]["read"] = production.L23_TYPED_DOWN[component]
         check(
             "MA2",
             f"{component}: recovery needs a NEW pod (same uid RED) and the dependent call succeeding again (RED otherwise)",
@@ -252,7 +252,7 @@ def ma2_l21_verdict() -> None:
     run_live = source[source.index("def run_live() -> int:") :]
     check(
         "MA2",
-        "run_live runs L21 after L15/L16 and before L10's regenerate",
+        "run_live runs L23 after L15/L16 and before L10's regenerate",
         run_live.index("opensearch_rotation(")
         < run_live.index("availability_live(root, unseal_key, creds)")
         < run_live.index("tls_upgrade("),
@@ -696,7 +696,7 @@ def ma6_advisories() -> None:
     )
     check(
         "MA6",
-        "L21 OpenBao: ok only with match=True; the typed refusal only with the resolver's detail",
+        "L23 OpenBao: ok only with match=True; the typed refusal only with the resolver's detail",
         production.openbao_read("state=ok\nmatch=True") == "ok"
         and production.openbao_read("state=ok\nmatch=False") != "ok"
         and production.openbao_read(
@@ -708,7 +708,7 @@ def ma6_advisories() -> None:
     )
     check(
         "MA6",
-        "L21 Temporal: down only 'failed reaching server' (no workflow), after only the workflow RUNNING",
+        "L23 Temporal: down only 'failed reaching server' (no workflow), after only the workflow RUNNING",
         production.temporal_read({"unreachable": "1", "found": "0"}) == "failed reaching server"
         and production.temporal_read({"unreachable": "0", "found": "1", "running": "0"}) != "ok"
         and production.temporal_read({"unreachable": "0", "found": "1", "running": "1"}) == "ok"
@@ -723,30 +723,30 @@ def ma6_advisories() -> None:
         phases["pod"].update(pod)
         check(
             "MA6",
-            f"L21 uid check: {label} -> RED",
+            f"L23 uid check: {label} -> RED",
             bool(production.availability_verdict("mlflow", phases)),
         )
     phases = production._l21_good("openbao")
     phases["sealed"]["health"] = "health=501"
     check(
         "MA6",
-        "L21 OpenBao: a refusal not shown sealed (sys/health 503) -> RED",
+        "L23 OpenBao: a refusal not shown sealed (sys/health 503) -> RED",
         bool(production.availability_verdict("openbao", phases)),
     )
     phases = production._l21_good("redis")
     phases["after"]["review_read"] = "records=0"
     check(
         "MA6",
-        "L21 Redis: the review records missing after it returned -> RED",
+        "L23 Redis: the review records missing after it returned -> RED",
         bool(production.availability_verdict("redis", phases)),
     )
     source = Path(production.__file__).read_text(encoding="utf-8")
     cycle = source[source.index("def _l21_cycle(") : source.index("def _l21_secret_write(")]
     check(
         "MA6",
-        "L21 scales each component back to one in a finally after taking it down",
+        "L23 scales each component back to one in a finally after taking it down",
         re.search(
-            r"gone = l21_down\(kind, name\)\n.*?try:\n.*?finally:\n[^\n]*\n\s+back = l21_up\(kind, name",
+            r"gone = l23_down\(kind, name\)\n.*?try:\n.*?finally:\n[^\n]*\n\s+back = l23_up\(kind, name",
             cycle,
             re.S,
         )
@@ -755,10 +755,10 @@ def ma6_advisories() -> None:
     loop = source[source.index("def availability_live(") : source.index("def run_live() -> int:")]
     check(
         "MA6",
-        "L21's bound is enforced before each component (past it, none runs and each fails)",
-        "if l21_past_bound(time.monotonic() - began):" in loop
-        and not production.l21_past_bound(production.L21_BOUND_S)
-        and production.l21_past_bound(production.L21_BOUND_S + 0.1),
+        "L23's bound is enforced before each component (past it, none runs and each fails)",
+        "if l23_past_bound(time.monotonic() - began):" in loop
+        and not production.l23_past_bound(production.L23_BOUND_S)
+        and production.l23_past_bound(production.L23_BOUND_S + 0.1),
     )
     check(
         "MA6",
@@ -769,11 +769,11 @@ def ma6_advisories() -> None:
     )
 
 
-# -- MA7: L21's Redis call, run as the API pod runs it, on scripted Argilla answers ---------------
+# -- MA7: L23's Redis call, run as the API pod runs it, on scripted Argilla answers ---------------
 
 
 def _l21_redis(answer: Any, phase: str = "down") -> dict[str, Any]:
-    """L21's in-pod program for Redis (production.L21_API) with the Argilla client's transport
+    """L23's in-pod program for Redis (production.L23_API) with the Argilla client's transport
     answering GET /jobs/{id} with `answer` (an exception to raise, or a body)."""
     import packages.integrations.argilla.client as client_module
 
@@ -805,10 +805,10 @@ def _l21_redis(answer: Any, phase: str = "down") -> dict[str, Any]:
     try:
         client_module.ArgillaClient = Client  # type: ignore[misc,assignment]
         with contextlib.redirect_stdout(out):
-            exec(compile(production.L21_API, "l21", "exec"), {"P": params})  # noqa: S102 -- the proof's own program
+            exec(compile(production.L23_API, "l23", "exec"), {"P": params})  # noqa: S102 -- the proof's own program
     finally:
         client_module.ArgillaClient = real  # type: ignore[misc]
-    line = next(ln for ln in out.getvalue().splitlines() if ln.startswith("L21="))
+    line = next(ln for ln in out.getvalue().splitlines() if ln.startswith("L23="))
     return dict(json.loads(line[4:]))
 
 
@@ -853,8 +853,8 @@ def ma7_redis_call() -> None:
     )
     check(
         "MA7",
-        "L21 sends no PATCH (the private boundary's review surface refuses it)",
-        '"PATCH"' not in production.L21_API,
+        "L23 sends no PATCH (the private boundary's review surface refuses it)",
+        '"PATCH"' not in production.L23_API,
     )
 
 
@@ -894,10 +894,10 @@ def ma8_round6() -> None:
         and '"search=error:" + type(e).__name__ + ":" + str(e)[:200]' in source,
     )
     phases = production._l21_good("redis")
-    phases["after_seconds"] = production.L21_AFTER_BOUND_S + 0.5
+    phases["after_seconds"] = production.L23_AFTER_BOUND_S + 0.5
     check(
         "MA8",
-        "L21: a dependent call answering only past its bound after the recovery is RED",
+        "L23: a dependent call answering only past its bound after the recovery is RED",
         bool(production.availability_verdict("redis", phases)),
     )
     inv = yaml.safe_load(PRODUCTION_INVENTORY.read_text(encoding="utf-8"))

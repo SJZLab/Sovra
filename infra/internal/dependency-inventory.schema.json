@@ -151,9 +151,9 @@
             "failure_effect": {"type": "string", "minLength": 20, "description": "What stops while it is down, and the typed answer a caller gets (never success, Law 17)."},
             "recovery": {"type": "string", "minLength": 20, "description": "How it comes back, and any operator step that recovery needs."},
             "data": {"type": "string", "minLength": 10, "description": "Where its data lives and what a pod loss keeps or loses."},
-            "proven_by": {"const": "L21", "description": "The live kill-and-recover check (tests/integration/test_internal_production.py)."}
+            "proven_by": {"const": "L23", "description": "The live kill-and-recover check (tests/integration/test_internal_production.py)."}
           },
-          "description": "INTERNAL_PRODUCTION (FTF-R008-P2c-MA): a single-replica component the chart deploys makes no availability claim; this records the effect of losing its pod and the recovery path, proven live by L21."
+          "description": "INTERNAL_PRODUCTION (FTF-R008-P2c-MA): a single-replica component the chart deploys makes no availability claim; this records the effect of losing its pod and the recovery path, proven live by L23."
         },
         "envelope": {
           "type": "object",
