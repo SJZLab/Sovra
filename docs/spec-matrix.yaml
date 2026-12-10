@@ -11774,25 +11774,35 @@ FTF-1108:
   proving_symbol: ''
   proving_test: ''
 FTF-1201:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: LiteLLM registration capability detection
-  evidence_hash: ''
+  evidence_hash: 624524e3e7be1c20786967cffec5a08de2327541
   implementation_state: IMPLEMENTED
   notes: >-
-    CERTIFICATION WITHDRAWN 2026-12-09 by the Control plane (finding 2026-12-09 15:55Z, measured
-    against a real pinned LiteLLM 1.81.12 proxy): detect_registration_capability reads GET
-    /user/info without a user_id, and a real proxy_admin management key gets no role in that answer,
-    so every real management key reads malformed_response. Fail-closed, but the task's live clause
-    (report a key that can register routes as capable) was never met against a real gateway: its
-    proofs used a hand-written gateway. Restored only by FTF-1201-F1 (the pinned real proxy in CI
-    and a live proof), judged by an independent certifier. Earlier notes: kind=retained_feature;
-    requirements=CAP-02; scenarios=Q21, Q22; deps=FTF-0203, FTF-0202, FTF-0103 (all CERTIFIED,
-    confirmed before relying on them). Path refined from the task packet's own hyphenated
-    packages/litellm-client/... to the real, already-established packages/litellm_client/ package
-    directory (same disclosed refinement FTF-0202 already established -- hyphens are not a valid
-    Python package segment). Freezes the shared phase-12 contract pair
-    (packages/contracts/openapi/12-interface.yaml,
+    RESTORED 2026-12-09: CERTIFIED again (whole task) by session_01TEaAUw4h2EW6HYJZYfJAt7 on
+    624524e3 after FTF-1201-F1 (PR #1379) and FTF-1201-F1b (PR #1386). Detection now reads the
+    calling user's role through /user/info with the key's own user id, and counts a proxy_admin as
+    capable only when the key's own allowed routes (from /key/info, matched as LiteLLM 1.81.12's
+    RouteChecks does) reach both /model/new and /model/delete; every restricted, expired, blocked,
+    deleted, master, viewer or internal key reads not capable, and a stopped or dropping gateway
+    reads unavailable. Proven against a real pinned LiteLLM proxy (digest-pinned image in CI job
+    litellm-real-proxy-integration, 29 of 29), each capable or refused key paired with a real
+    registration attempt (200 or 403); the certifier's 14 extra key variants gave no false capable.
+    Stated limit: a key restricted to registration routes only cannot read its own role and reads
+    forbidden (conservative, never false capable). History: CERTIFICATION WITHDRAWN 2026-12-09 by
+    the Control plane (finding 2026-12-09 15:55Z, measured against a real pinned LiteLLM 1.81.12
+    proxy): detect_registration_capability reads GET /user/info without a user_id, and a real
+    proxy_admin management key gets no role in that answer, so every real management key reads
+    malformed_response. Fail-closed, but the task's live clause (report a key that can register
+    routes as capable) was never met against a real gateway: its proofs used a hand-written gateway.
+    Restored only by FTF-1201-F1 (the pinned real proxy in CI and a live proof), judged by an
+    independent certifier. Earlier notes: kind=retained_feature; requirements=CAP-02; scenarios=Q21,
+    Q22; deps=FTF-0203, FTF-0202, FTF-0103 (all CERTIFIED, confirmed before relying on them). Path
+    refined from the task packet's own hyphenated packages/litellm-client/... to the real,
+    already-established packages/litellm_client/ package directory (same disclosed refinement
+    FTF-0202 already established -- hyphens are not a valid Python package segment). Freezes the
+    shared phase-12 contract pair (packages/contracts/openapi/12-interface.yaml,
     packages/contracts/jsonschema/12-domain.schema.json, contract_owner FTF-1201, sole claim on
     contracts:12 -- no other task in docs/TASK_INDEX.md references phase 12) declaring only the one
     real route this task actually wires in, per Law 11.
@@ -11840,9 +11850,9 @@ FTF-1201:
     Postgres service, same pinned image digest every other integration job in this file already
     uses). Not self-certified (Law 4) -- independent Control-plane L2 review and a real CI run on
     the opened PR are required before certification.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: detect_registration_capability
-  proving_test: tests/tasks/test_ftf_1201.py
+  proving_test: tests/tasks/test_ftf_1201.py, tests/integration/test_ftf_1201_registration_capability.py, tests/integration/test_ftf_1201_f1_real_litellm.py
 FTF-1202:
   certification_state: NONE
   criticality: MUST

@@ -382,14 +382,30 @@ class FakeS3:
         obj = self.objects.get(key)
         if obj is None:
             return h._error(404, "NoSuchKey")
+        body_ = obj["body"]
+        # FTF-0501-F4: what the windowed reader (`stream_object_windows`) needs of a real S3:
+        # an ETag, a Content-Range with the total size, If-Match, 416 for a window of nothing
+        etag = '"' + hashlib.md5(body_).hexdigest() + '"'  # noqa: S324 -- an ETag, not security
+        if_match = h.headers.get("If-Match")
+        if if_match is not None and if_match != etag:
+            return h._error(412, "PreconditionFailed")
         spec = h.headers.get("Range")
         if spec:
             first_text, _, last_text = spec.removeprefix("bytes=").partition("-")
-            first, last = int(first_text), min(int(last_text), len(obj["body"]) - 1)
+            first = int(first_text)
+            if first >= len(body_):
+                return h._send(416, b"", {"Content-Range": f"bytes */{len(body_)}", "ETag": etag})
+            last = min(int(last_text), len(body_) - 1)
             return h._send(
-                206, obj["body"][first : last + 1], {"Content-Type": obj["content_type"]}
+                206,
+                body_[first : last + 1],
+                {
+                    "Content-Type": obj["content_type"],
+                    "Content-Range": f"bytes {first}-{last}/{len(body_)}",
+                    "ETag": etag,
+                },
             )
-        h._send(200, obj["body"], {"Content-Type": obj["content_type"]})
+        h._send(200, body_, {"Content-Type": obj["content_type"], "ETag": etag})
 
     # -- test helpers -----------------------------------------------------------
 
@@ -3216,6 +3232,10 @@ def _client_with(fake: FakeS3, **overrides: Any) -> s3.S3Client:
     client = fake.settings().client()
     for name, fn in overrides.items():
         setattr(client, name, fn)
+        if name == "stream_object":
+            # FTF-0501-F4: finalize reads through `stream_object_windows`; a fault injected on
+            # the object read stays on the read finalize makes
+            client.stream_object_windows = lambda bucket, key, _fn=fn, **_kw: _fn(bucket, key)  # type: ignore[method-assign]
     return client
 
 

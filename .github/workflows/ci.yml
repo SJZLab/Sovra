@@ -719,6 +719,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0501.py
       - name: FTF-0501-F2 negative-test proof (declared text encoding -- sniff table, whole-object decode at finalize wherever the bad byte falls, create route and store, migration 0032 SQL + CHECK shape, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0501_f2.py
+      - name: FTF-0501-F4 negative-test proof (upload finalize and the ingestion finalize hash read whole objects in ETag-pinned Range windows through a server that cuts long responses; a change between windows is verification_mismatch / extract_mismatch; no production single-GET whole-object read remains, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0501_f4.py
       - name: FTF-0516-P1 negative-test proof (dataset quality issues -- migration SQL + RLS/GRANT/CHECK shape + fault injection, store on SQLite with the real detectors and engine, five routes, contract, mounted app, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0516_p1.py
       - name: FTF-0103A negative-test proof (live session principal + Membership -- every /api/v1 route wired to the real resolver/role lookup, fail-closed resolver, no DB required)
@@ -5034,6 +5036,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real upload routes against PostgreSQL 16 and SeaweedFS
         run: uv run python3 tests/integration/test_ftf_0501_routes_postgres_s3.py
+      - name: Prove finalize and the ingestion hash read in windows past SeaweedFS's per-response limit (FTF-0501-F4)
+        run: uv run python3 tests/integration/test_ftf_0501_f4_windowed_finalize.py
       - name: Prove the abandoned-upload sweeper against PostgreSQL 16 and SeaweedFS
         # FTF-0501 round 3: SeaweedFS lists no Initiated, so age comes from the session's
         # expires_at (read as sovra_app); paging past 1000 uploads; exit codes through main().
