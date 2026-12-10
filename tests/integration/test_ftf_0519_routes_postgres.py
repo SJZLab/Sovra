@@ -40,13 +40,17 @@ Run: python3 tests/integration/test_ftf_0519_routes_postgres.py
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import contextlib
 import hashlib
 import http.client
 import json
+import os
+import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -55,6 +59,11 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+
+SCAN_WORK_DIR = Path(  # FTF-0513-F1: the split leakage scan's private work directory
+    tempfile.mkdtemp(prefix="ftf-0519-scan-", dir=os.environ.get("RUNNER_TEMP") or Path.home())
+)
+atexit.register(shutil.rmtree, SCAN_WORK_DIR, True)
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -1313,6 +1322,7 @@ def section_refusals(
                 development_dataset_id=None,
                 prior_sources=(),
                 route=ROUTE,
+                work_dir=SCAN_WORK_DIR,
                 normalization_version="text-normalization-v1",
                 tokenizer_identity=None,
                 actor=env.admin,

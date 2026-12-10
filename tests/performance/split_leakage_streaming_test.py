@@ -68,10 +68,25 @@ def equivalence(work: Path) -> dict[str, Any]:
     )
     out["ftf_0518"] = {"calls": comparator.calls, "differences": comparator.differences}
 
-    # FTF-0519-P1 imports `detect_split_leakage` by name, as does the store it drives, so the
-    # comparator is installed before either is imported.
-    comparator = proof.Comparator(work)
-    sl.detect_split_leakage = comparator  # type: ignore[assignment]
+    # FTF-0519-P1 drives the store, which runs the streaming scan (imported by name), so the
+    # comparison wraps that entry point before the store is imported: every store scan is also
+    # run in memory.
+    calls, differences = 0, []
+    streaming = ss.detect_split_leakage_streaming
+
+    def compared(manifest: Any, records: Any, **kwargs: Any) -> sl.LeakageReport:
+        nonlocal calls
+        listed = list(records)
+        got = streaming(manifest, iter(listed), **kwargs)
+        kwargs.pop("work_dir")
+        kwargs.pop("processes", None)
+        want = proof._IN_MEMORY(manifest, listed, **kwargs)
+        calls += 1
+        if sl.report_body(want) != sl.report_body(got) or want.report_sha256 != got.report_sha256:
+            differences.append(f"{proof.summary(('report', (sl.report_body(want), '')))}")
+        return got
+
+    ss.detect_split_leakage_streaming = compared  # type: ignore[assignment]
     try:
         import test_ftf_0519_p1 as t19  # noqa: PLC0415
 
@@ -81,14 +96,14 @@ def equivalence(work: Path) -> dict[str, Any]:
         except SystemExit as exc:
             passed = exc.code in (0, None)
     finally:
-        sl.detect_split_leakage = proof._IN_MEMORY
+        ss.detect_split_leakage_streaming = streaming
     check("EQUAL-0519", "the FTF-0519-P1 proof passes under comparison", passed)
     check(
         "EQUAL-0519",
-        f"{comparator.calls} FTF-0519 scans, streaming == in-memory ({comparator.differences[:3]})",
-        comparator.calls >= 5 and not comparator.differences,
+        f"{calls} FTF-0519 store scans, streaming == in-memory ({differences[:3]})",
+        calls >= 5 and not differences,
     )
-    out["ftf_0519_p1"] = {"calls": comparator.calls, "differences": comparator.differences}
+    out["ftf_0519_p1"] = {"calls": calls, "differences": differences}
     check("EQUAL", "no work directory is left behind", not any(work.iterdir()))
     return out
 

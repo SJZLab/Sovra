@@ -14,8 +14,10 @@ Rules enforced here, on top of the database's own:
   `held_out_evaluation` / `candidate_development` source to its evaluation role from
   `datasets.purpose` (never from the caller), and refuses `baseline_only`. It then runs
   `allocate_splits`, checks every placed role's purpose against the source connection
-  (`authorize_dataset_source_purpose`, `purpose_not_authorized`) and runs `detect_split_leakage`
-  itself on that exact manifest: it accepts no caller-supplied report. Prior campaigns must be
+  (`authorize_dataset_source_purpose`, `purpose_not_authorized`) and runs the split leakage scan
+  itself on that exact manifest: it accepts no caller-supplied report. The scan is FTF-0513-F1's
+  `detect_split_leakage_streaming` (the report `detect_split_leakage` would return, with bounded
+  memory), working in a private directory inside the caller's `work_dir`. Prior campaigns must be
   supplied for every locked manifest of the project and must match the stored record ids and
   hashes exactly (`prior_sources_incomplete`). A manifest above `MAX_MANIFEST_RECORDS` is refused
   (`manifest_too_large`), never truncated. A three-split input is refused
@@ -47,6 +49,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import (
@@ -113,9 +116,9 @@ from workers.data.split_leakage_detector import (
     apply_leakage_reviews,
     assert_leakage_clear,
     compute_report_sha256,
-    detect_split_leakage,
     report_body,
 )
+from workers.data.streaming_split_leakage import detect_split_leakage_streaming
 
 from app.auth.audit_event_writer import write_audit_event
 from app.auth.organization_workspace_schema import Base
@@ -859,6 +862,8 @@ def _freeze_proposal(
     migrated_from_legacy_sha256: str | None,
     audit_action: str,
     now: datetime,
+    work_dir: Path,
+    scan_processes: int,
 ) -> DatasetSplitManifest:
     manifest = proposal.manifest
     role_of = {record_id: role for record_id, role, _ in manifest.assignments}
@@ -874,9 +879,9 @@ def _freeze_proposal(
         )
     _check_prior_sources(session, context, project_id, prior_sources)
     try:
-        report = detect_split_leakage(
+        report = detect_split_leakage_streaming(
             manifest,
-            [
+            (
                 LeakageRecord(
                     record_id=_record_id(p.dataset.id, r.batch_position),
                     content=r.content,
@@ -886,9 +891,11 @@ def _freeze_proposal(
                 )
                 for p in proposal.prepared
                 for r in p.records
-            ],
+            ),
             prior_sources=tuple(prior_sources),
             route=route,
+            work_dir=work_dir,
+            processes=scan_processes,
         )
     except LeakageEngineError:
         raise SplitManifestError("invalid_request") from None
@@ -1103,6 +1110,8 @@ def propose_split_manifest(
     normalization_version: str,
     tokenizer_identity: str | None,
     actor: SplitActor,
+    work_dir: Path,
+    scan_processes: int = 1,
     now: datetime | None = None,
 ) -> DatasetSplitManifest:
     """Builds and stores a `proposed` manifest. Raises `SplitManifestError`; on any raise nothing
@@ -1154,6 +1163,8 @@ def propose_split_manifest(
         migrated_from_legacy_sha256=None,
         audit_action="dataset_split_manifest.proposed",
         now=now or _now(),
+        work_dir=work_dir,
+        scan_processes=scan_processes,
     )
 
 
@@ -1171,6 +1182,8 @@ def migrate_legacy_split_manifest(
     normalization_version: str,
     tokenizer_identity: str | None,
     actor: SplitActor,
+    work_dir: Path,
+    scan_processes: int = 1,
     now: datetime | None = None,
 ) -> DatasetSplitManifest:
     """The explicit path for a three-split manifest. `heldout_test` becomes
@@ -1234,6 +1247,8 @@ def migrate_legacy_split_manifest(
         migrated_from_legacy_sha256=legacy.legacy_sha256,
         audit_action="dataset_split_manifest.legacy_migrated",
         now=now or _now(),
+        work_dir=work_dir,
+        scan_processes=scan_processes,
     )
 
 

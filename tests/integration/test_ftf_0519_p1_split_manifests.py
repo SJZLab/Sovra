@@ -33,17 +33,25 @@ Run: python3 tests/integration/test_ftf_0519_p1_split_manifests.py
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+SCAN_WORK_DIR = Path(  # FTF-0513-F1: the split leakage scan's private work directory
+    tempfile.mkdtemp(prefix="ftf-0519-scan-", dir=os.environ.get("RUNNER_TEMP") or Path.home())
+)
+atexit.register(shutil.rmtree, SCAN_WORK_DIR, True)
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
@@ -447,6 +455,7 @@ class Env:
                 sources=sources if sources is not None else [self.source(d) for d in datasets],
                 prior_sources=prior,
                 route=route,
+                work_dir=SCAN_WORK_DIR,
                 normalization_version=normalization,
                 tokenizer_identity=tokenizer,
                 actor=actor or self.admin,
@@ -1792,6 +1801,7 @@ def section_legacy(env: Env) -> None:
                 development_dataset_id=development.id if development is not None else None,
                 prior_sources=(),
                 route=ROUTE,
+                work_dir=SCAN_WORK_DIR,
                 normalization_version="text-normalization-v1",
                 tokenizer_identity=None,
                 actor=env.admin,

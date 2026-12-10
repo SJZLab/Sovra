@@ -30,19 +30,27 @@ Run directly: python3 tests/tasks/test_ftf_0519_p1.py
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+SCAN_WORK_DIR = Path(  # FTF-0513-F1: the split leakage scan's private work directory
+    tempfile.mkdtemp(prefix="ftf-0519-scan-", dir=os.environ.get("RUNNER_TEMP") or Path.home())
+)
+atexit.register(shutil.rmtree, SCAN_WORK_DIR, True)
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -1710,7 +1718,7 @@ class World:
         if "force_name" in over:
             kwargs["name"] = over.pop("force_name")
         kwargs.update(over)
-        return store.propose_split_manifest(self.session, _CTX, **kwargs)
+        return store.propose_split_manifest(self.session, _CTX, work_dir=SCAN_WORK_DIR, **kwargs)
 
     def approve(self, manifest: Any, **over: Any) -> store.DatasetSplitManifest:
         kwargs: dict[str, Any] = {
@@ -3526,7 +3534,9 @@ def s_legacy(world: World) -> None:
             "now": _NOW,
         }
         kwargs.update(over)
-        return store.migrate_legacy_split_manifest(world.session, _CTX, **kwargs)
+        return store.migrate_legacy_split_manifest(
+            world.session, _CTX, work_dir=SCAN_WORK_DIR, **kwargs
+        )
 
     pinned_legacy = ism.LegacyThreeSplitManifest(
         "s",
