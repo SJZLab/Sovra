@@ -32,6 +32,45 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 CSP = ROOT / "apps" / "web" / "csp.mjs"
+TABLE = ROOT / "docs" / "certifications" / "ftf-h027-closure.md"
+
+SLICES = (
+    "P1",
+    "P2",
+    "P3a",
+    "P3b",
+    "P3c-1a",
+    "P3c-1b",
+    "P3c-2",
+    "P3c-3a",
+    "P3c-3b",
+    "P3c-3c",
+    "P4a",
+    "P4b",
+    "P4c-A (gateway)",
+    "P4c-1",
+    "P4c-B",
+    "P4c-B2",
+    "P4c-B3",
+    "P4c-C (+F1)",
+)
+SURFACES = (
+    "source",
+    "preview",
+    "data",
+    "training",
+    "embedding",
+    "judge",
+    "registry",
+    "history",
+    "browser",
+    "telemetry",
+    "identity",
+    "gateway",
+    "secrets",
+    "review",
+)
+FOLLOW_UPS = tuple(f"FTF-H027-F{n}" for n in range(4, 13))
 
 FAILURES: list[str] = []
 
@@ -126,7 +165,65 @@ CSP_FAULTS: list[tuple[str, str, str]] = [
 ]
 
 
+def table_problems(text: str) -> list[str]:
+    found: list[str] = []
+    rows = [line for line in text.splitlines() if line.startswith("| ")]
+    for slice_id in SLICES:
+        if not any(line.startswith(f"| {slice_id} |") for line in rows):
+            found.append(f"slice {slice_id} has no row")
+    for n in range(1, 24):
+        if sum(1 for line in rows if line.startswith(f"| C{n} |")) != 1:
+            found.append(f"clause C{n} has no single row")
+    for line in rows:
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) >= 3 and re.fullmatch(r"C\d+", cells[0]):
+            status = cells[2]
+            if status.startswith(("OPEN", "PARTIAL")) and not re.search(r"F\d+", status):
+                found.append(f"{cells[0]} is {status!r} with no follow-up id")
+            if not status.startswith(("PROVEN", "OPEN", "PARTIAL")):
+                found.append(f"{cells[0]} has no status")
+    for follow_up in FOLLOW_UPS:
+        if follow_up not in text:
+            found.append(f"{follow_up} is not named")
+    for n in range(4, 12):
+        if not any(line.startswith(f"| FTF-H027-F{n} |") for line in rows):
+            found.append(f"FTF-H027-F{n} has no exercise row")
+    for surface in SURFACES:
+        if f"`{surface}`" not in text:
+            found.append(f"surface {surface} is not covered")
+    for placement in ("| compact |", "| chart |", "| local stack |"):
+        if not any(line.startswith(placement) for line in rows):
+            found.append(f"placement {placement} has no row")
+    for advisory in ("A1:", "A2:", "A3:", "**F1 (upload journey):**", "**F2 (`data` is a shared"):
+        if advisory not in text:
+            found.append(f"advisory {advisory} is not stated")
+    return found
+
+
+TABLE_FAULTS: list[tuple[str, str, str]] = [
+    ("a slice row deleted", r"(?m)^\| P4c-1 \|.*\n", ""),
+    ("a clause row deleted", r"(?m)^\| C11 \|.*\n", ""),
+    ("an open clause without its follow-up", r"\| OPEN as F4 \|", "| OPEN |"),
+    ("a partial clause without its follow-up", r"\| PARTIAL, OPEN as F8 \|", "| PARTIAL |"),
+    ("an open item's exercise row deleted", r"(?m)^\| FTF-H027-F10 \|.*\n", ""),
+    ("a placement row deleted", r"(?m)^\| chart \|.*\n", ""),
+    ("the F2 statement deleted", r"- \*\*F2 \(`data` is a shared surface\):\*\*", "- F2"),
+    ("a clause row with no status", r"\| C2 \| (.*?) \| PROVEN \|", r"| C2 | \1 | see P1 |"),
+]
+
+
 def main() -> int:
+    table = TABLE.read_text(encoding="utf-8")
+    found = table_problems(table)
+    check("FTF-H027P3C3C-TABLE", f"the closure table is complete ({found})", not found)
+    for description, pattern, replacement in TABLE_FAULTS:
+        mutated, count = re.subn(pattern, replacement, table)
+        reported = table_problems(mutated) if count == 1 else []
+        check(
+            "FTF-H027P3C3C-FAULT",
+            f"fault -> RED: {description} ({count} match; {reported[:1]})",
+            count == 1 and bool(reported),
+        )
     found = csp_problems(CSP)
     check("FTF-H027P3C3C-CSP", f"A1-A3 refused, plain settings admitted ({found})", not found)
     text = CSP.read_text(encoding="utf-8")
@@ -145,7 +242,8 @@ def main() -> int:
         print("\n".join(FAILURES))
         print(f"FTF-H027-P3c-3c: {len(FAILURES)} failure(s)")
         return 1
-    print(f"FTF-H027-P3c-3c: all checks passed ({len(CSP_FAULTS)} faults RED)")
+    total = len(CSP_FAULTS) + len(TABLE_FAULTS)
+    print(f"FTF-H027-P3c-3c: all checks passed ({total} faults RED)")
     return 0
 
 
