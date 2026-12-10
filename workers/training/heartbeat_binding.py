@@ -164,9 +164,11 @@ class SqlHeartbeatStore:
         holder_ref: str,
         fencing_epoch: int,
         publication_generation: int,
+        attempt_id: uuid.UUID,
         train: Sequence[tuple[int, float, float, float, float, int]],
         evals: Sequence[tuple[int, float]],
         memory: Sequence[tuple[int, int]],
+        end_step: int | None = None,
     ) -> int:
         """FTF-0711-P1: one completed run's numbers for one publication generation, written as
         `sovra_app` under the lease the run held (`app.training.run_metrics_store`). `train` is
@@ -183,6 +185,8 @@ class SqlHeartbeatStore:
                 holder_ref=holder_ref,
                 fencing_epoch=fencing_epoch,
                 publication_generation=publication_generation,
+                attempt_id=attempt_id,
+                end_step=end_step,
                 train=[TrainMetric(*point) for point in train],
                 evals=[EvalMetric(*point) for point in evals],
                 memory=[MemoryMetric(*point) for point in memory],

@@ -160,7 +160,8 @@ class Store:
         if not hasattr(self, "metrics_written"):
             self.metrics_written: list[tuple[uuid.UUID, dict[str, Any]]] = []
         self.metrics_written.append((lease_id, written))
-        return len(written["train"]) + len(written["evals"]) + len(written["memory"])
+        end = 1 if written.get("end_step") is not None else 0
+        return len(written["train"]) + len(written["evals"]) + len(written["memory"]) + end
 
     def beat(self, token: str) -> Any:
         message = verify_heartbeat(token, KEY)
