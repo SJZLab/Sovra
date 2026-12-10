@@ -31,9 +31,19 @@ code and nothing launched:
      (`resume_axolotl_run`); none runs the job (`supervise_axolotl_run`), inside
      `worker_heartbeat.beating`: every supervised child's process group is recorded for the lease
      before it may start (FTF-0802-F1's trainer store; an unrecorded child never starts), beats
-     on the interval, and a lost lease kills it (`lease_lost`).
+     on the interval, and a lost lease kills it (`lease_lost`);
+  7. FTF-0715-P3, the final adapter package: before anything runs, the job's packager must be
+     configured (`adapter_package_storage_unconfigured`, BLOCKED, nothing launched) and, after
+     the first beat, the base facts `prepare` recorded must read back whole (else FAILED
+     `artifact_validation_failed`, nothing launched); once the publication is complete (a run
+     that just finished, or `ALREADY_PUBLISHED`) one `finishing` beat must be accepted
+     (`lease_lost`) and the packager builds, stores and registers the candidate adapter version,
+     which the outcome reports (`version`). A package that cannot be built, stored or registered
+     ends FAILED `artifact_validation_failed` with the packager's own code as the reason (and its
+     audit event) -- never COMPLETED without a version. Packaging the same publication again is
+     the same version, nothing new written.
 
-  7. FTF-0711-P1: a COMPLETED run's numeric metrics -- the trainer's per-step series and
+  8. FTF-0711-P1: a COMPLETED run's numeric metrics -- the trainer's per-step series and
      evaluations as FTF-0708-P1's strict parser accepted them, and the preflight step's peak
      memory per device -- are written as `sovra_app` (`training_run_metrics`, migration 0065)
      under the lease the run held, at its holder and fencing epoch, for the run's publication
@@ -68,6 +78,7 @@ from typing import Any, Final, Protocol
 from workers.training import worker_heartbeat as wh
 from workers.training.adapters.axolotl_adapter.config_compiler import (
     AxolotlConfigError,
+    CompiledJob,
     load_compiled_inputs,
 )
 from workers.training.adapters.axolotl_adapter.supervisor import (
@@ -117,12 +128,15 @@ class JobRequest:
 @dataclass(frozen=True)
 class JobOutcome:
     """What the command prints: `COMPLETED` (exit 0), `ALREADY_PUBLISHED` (exit 0, nothing run),
-    `BLOCKED` (exit 3, nothing launched) or `FAILED` (exit 3, the run failed or lost its lease)."""
+    `BLOCKED` (exit 3, nothing launched) or `FAILED` (exit 3, the run failed or lost its lease,
+    or its adapter package was refused). `version` is the registered candidate adapter version
+    (FTF-0715-P3) of a COMPLETED / ALREADY_PUBLISHED job."""
 
     status: str
     code: str | None = None
     reason: str | None = None
     receipt: Mapping[str, Any] | None = None
+    version: Mapping[str, Any] | None = None
     # FTF-0711-P1: what became of the run's numeric metrics (a COMPLETED run only): RECORDED with
     # the number of points and the generation, or REFUSED / FAILED with a code. It never changes
     # `status`, `code` or `receipt`.
@@ -134,6 +148,38 @@ class JobOutcome:
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
+
+
+ARTIFACT_VALIDATION_FAILED: Final = "artifact_validation_failed"
+
+
+class PackagingRefused(Exception):
+    """The job's adapter package was not built, stored or registered: the packager's own stable
+    code and reason (its audit event already written)."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(f"{code}: {reason}")
+        self.code = code
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class PackagerUnconfigured:
+    """The worker has no package storage to give the run (`adapter_package_storage_unconfigured`
+    with this reason): the run never starts."""
+
+    reason: str
+
+
+class JobPackager(Protocol):
+    """FTF-0715-P3: the final adapter package of a job (`job_packaging.StoragePackager`): `check`
+    reads back the base facts the job recorded, whole; `package` builds, stores and registers the
+    published adapter and returns the registered version. Each raises `PackagingRefused` after
+    recording the refusal."""
+
+    def check(self, job: CompiledJob, request: JobRequest) -> None: ...
+
+    def package(self, job: CompiledJob, request: JobRequest) -> Mapping[str, Any]: ...
 
 
 class LeaseFactsPort(Protocol):
@@ -298,6 +344,7 @@ def run_compiled_job(
     leased_device_uuid: Callable[[], str | None],
     profiles: Callable[[], HardwareProfiles | None],
     interpreter: str,
+    packager: JobPackager | PackagerUnconfigured,
 ) -> JobOutcome:
     """Runs one compiled job under its lease; see the module docstring. Every refusal that needs
     no lease (the device, the inputs and their owner, CPU eligibility) comes first, then the
@@ -335,6 +382,8 @@ def run_compiled_job(
         return _blocked("key_not_configured")
     if store is None:
         return _blocked("heartbeat_store_not_configured")
+    if isinstance(packager, PackagerUnconfigured):
+        return _blocked("adapter_package_storage_unconfigured", packager.reason)
     facts = _lease_facts(request, store)
     if isinstance(facts, JobOutcome):
         return facts
@@ -368,11 +417,21 @@ def run_compiled_job(
     beater = _first_beat(request, store, server_key, facts)
     if isinstance(beater, JobOutcome):
         return beater
+    try:
+        packager.check(job, request)
+    except PackagingRefused as refused:
+        return _validation_failed(refused)
     if state is not None and state.complete:
-        return JobOutcome(
-            status="ALREADY_PUBLISHED",
-            code="publication_complete",
-            receipt={"publication_generation": state.generation},
+        return _packaged(
+            JobOutcome(
+                status="ALREADY_PUBLISHED",
+                code="publication_complete",
+                receipt={"publication_generation": state.generation},
+            ),
+            beater,
+            packager,
+            job,
+            request,
         )
     try:
         # FTF-0802-F1: every supervised child's process group is recorded for the lease (holder,
@@ -408,11 +467,50 @@ def run_compiled_job(
     except (AxolotlRunError, AxolotlConfigError) as failed:
         status = "BLOCKED" if failed.state == "blocked" else "FAILED"
         return JobOutcome(status=status, code=failed.code, reason=failed.reason)
-    return JobOutcome(
+    # FTF-0711-P1 then FTF-0715-P3: the metrics write first (it never changes the status), then
+    # the adapter package; a refused package is FAILED and still reports the metrics written.
+    completed = JobOutcome(
         status="COMPLETED",
         receipt=_receipt(receipt),
         metrics=_record_metrics(request, store, facts, receipt),
     )
+    return _packaged(completed, beater, packager, job, request)
+
+
+def _validation_failed(
+    refused: PackagingRefused, metrics: Mapping[str, Any] | None = None
+) -> JobOutcome:
+    return JobOutcome(
+        status="FAILED", code=ARTIFACT_VALIDATION_FAILED, reason=refused.code, metrics=metrics
+    )
+
+
+def _packaged(
+    published: JobOutcome,
+    beater: wh.Heartbeater,
+    packager: JobPackager,
+    job: CompiledJob,
+    request: JobRequest,
+) -> JobOutcome:
+    """The published job's adapter package registered (FTF-0715-P3): `published` with the version,
+    or FAILED. A worker whose `finishing` beat is not accepted registers nothing (`lease_lost`:
+    the caller retries, and a complete publication is packaged then)."""
+    try:
+        accepted = beater.beat("finishing").status == "ACCEPTED"
+    except wh.LeaseLost:
+        accepted = False
+    if not accepted:
+        return JobOutcome(
+            status="FAILED",
+            code="lease_lost",
+            reason="lease_unconfirmed_before_packaging",
+            metrics=published.metrics,
+        )
+    try:
+        version = packager.package(job, request)
+    except PackagingRefused as refused:
+        return _validation_failed(refused, published.metrics)
+    return dataclasses.replace(published, version=dict(version))
 
 
 # Device index of the CPU child's peak resident set (`run_metrics_store.CPU_DEVICE_INDEX`).

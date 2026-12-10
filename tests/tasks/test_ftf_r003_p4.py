@@ -187,6 +187,22 @@ class Profiles:
         return self.gpu
 
 
+class RecordingPackager:
+    """The run's final adapter packager (FTF-0715-P3, `training_job.JobPackager`) where this proof
+    is about the lease and the run: it records each call and registers nothing. The package
+    itself is FTF-0715-P3's proof (tests/tasks/test_ftf_0715_p3.py)."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def check(self, job: Any, request: Any) -> None:
+        self.calls.append("check")
+
+    def package(self, job: Any, request: Any) -> dict[str, Any]:
+        self.calls.append("package")
+        return {"model_version_id": "recorded-by-the-packager-double"}
+
+
 def run_command(
     job: Path,
     digest: str,
@@ -219,6 +235,8 @@ def run_command(
         "LEASE_STORE": lambda environ, org: lease_rows,
         "HARDWARE_PROFILES": lambda environ, org: profiles,
         "TRAINING_INTERPRETER": lambda: interpreter,
+        # FTF-0715-P3: the run's adapter packager; the package itself is FTF-0715-P3's proof.
+        "ADAPTER_PACKAGER": lambda environ: RecordingPackager(),
     }
     saved = {name: getattr(cli, name) for name in patches}
     out, err = io.StringIO(), io.StringIO()
@@ -692,8 +710,10 @@ def run_suite() -> None:
         == (ORG, PROJECT, JOB, LEASE, "local_nvidia", HOLDER, 7, WORKER, "starting"),
     )
     check(
-        "the first beat is the run's own (`starting`), then `running` while the children run",
-        all(b.last_state == "running" for b in store.beats[1:]),
+        "the first beat is the run's own (`starting`), then `running` while the children run, "
+        "then one `finishing` before the adapter package (FTF-0715-P3)",
+        all(b.last_state == "running" for b in store.beats[1:-1])
+        and store.beats[-1].last_state == "finishing",
     )
     check(
         "each beat has a new sequence number",
@@ -713,8 +733,9 @@ def run_suite() -> None:
     check("...nothing launched", len(launches(record)) == 1)
     check("...the publication is untouched", t2.sha(publication) == before)
     check(
-        "...one beat proved the lease is this project's, and none after it",
-        store.beats[-1].last_state == "starting",
+        "...one beat proved the lease is this project's, then one `finishing` before its "
+        "adapter package is registered (FTF-0715-P3), and none after them",
+        [b.last_state for b in store.beats[-2:]] == ["starting", "finishing"],
     )
 
     # Killed after checkpoint 4: the later published files are gone; the command resumes.
@@ -852,6 +873,7 @@ def edges_suite() -> None:
             leased_device_uuid=lambda: None,
             profiles=lambda: None,
             interpreter="/nonexistent",
+            packager=RecordingPackager(),
         )
 
     for device in ("CPU", "cuda ", "tpu", ""):
@@ -870,6 +892,7 @@ def edges_suite() -> None:
                 ),
                 server_key=KEY, store=ready, leased_device_uuid=lambda: None,
                 profiles=lambda: None, interpreter="/nonexistent",
+                packager=RecordingPackager(),
             )  # fmt: skip
         check(
             f"a run refusal of state {state!r} is {status} with its code and reason",

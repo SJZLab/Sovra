@@ -651,7 +651,8 @@ def part_d_wiring() -> None:
             and same.get("status") == "COMPLETED"
             and set(same.get("receipt", {})) == set(receipt)
             and same.get("receipt", {}).get("global_step") == receipt.get("global_step")
-            and set(same) == {"status", "receipt"},
+            # FTF-0715-P3: a COMPLETED run also reports its registered adapter version.
+            and set(same) == {"status", "receipt", "version"},
         )
 
     class Faulty(p4.Store):

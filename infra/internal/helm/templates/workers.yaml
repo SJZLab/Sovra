@@ -107,6 +107,9 @@ template:
       {{- if eq $kind "evaluation" }}
       {{- $items = append $items (dict "secret" "evaluation" "key" "sse_c_key" "file" "sovra_evaluation_sse_c_key") }}
       {{- end }}
+      {{- if eq $kind "training" }}
+      {{- $items = append $items (dict "secret" "adapterPackage" "key" "sse_c_key" "file" "sovra_adapter_package_sse_c_key") }}
+      {{- end }}
       {{- include "sovra.secretFiles" (dict "root" $root "items" $items) | nindent 6 }}
 {{- end }}
 ---

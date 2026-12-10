@@ -4767,6 +4767,9 @@ def run_live() -> int:
     secrets_env = {name: "Aa1-" + secrets.token_hex(16) for name in SECRET_VARS}
     # The evaluation artifacts' SSE-C key is base64 of 32 bytes (case_artifact_writer.py).
     secrets_env["SOVRA_EVALUATION_SSE_C_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode()
+    secrets_env["SOVRA_ADAPTER_PACKAGE_SSE_C_KEY"] = base64.b64encode(
+        secrets.token_bytes(32)
+    ).decode()
     env = {**os.environ, **secrets_env, **SETTINGS}
     build_args = []
     ca = os.environ.get("SOVRA_BUILD_CA")

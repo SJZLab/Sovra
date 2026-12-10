@@ -439,6 +439,9 @@ def configured_case(base: dict[str, str]) -> None:
 def main() -> int:
     secrets_env = {name: "Aa1-" + secrets.token_hex(16) for name in pl.SECRET_VARS}
     secrets_env["SOVRA_EVALUATION_SSE_C_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode()
+    secrets_env["SOVRA_ADAPTER_PACKAGE_SSE_C_KEY"] = base64.b64encode(
+        secrets.token_bytes(32)
+    ).decode()
     base = {
         **os.environ,
         **secrets_env,

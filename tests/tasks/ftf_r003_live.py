@@ -233,13 +233,36 @@ def _command(
     return code, (json.loads(text) if text else {"stderr": err.getvalue()})
 
 
-def _seams(store: Any, key: Any, profiles: Any, device_uuid: str | None) -> dict[str, Any]:
+class RecordingPackager:
+    """The run's final adapter packager (`training_job.JobPackager`) where a proof is about the
+    lease and the run, not the package: it records each call and registers nothing. The package
+    itself (the base facts, the store, the registry) is FTF-0715-P3's: tests/tasks/
+    test_ftf_0715_p3.py and tests/integration/test_ftf_0715_p3_real_run.py use the real one."""
+
+    VERSION: dict[str, Any] = {"model_version_id": "recorded-by-the-packager-double"}
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Path]] = []
+
+    def check(self, job: Any, request: Any) -> None:
+        self.calls.append(("check", request.job_directory))
+
+    def package(self, job: Any, request: Any) -> dict[str, Any]:
+        self.calls.append(("package", request.job_directory))
+        return dict(self.VERSION)
+
+
+def _seams(
+    store: Any, key: Any, profiles: Any, device_uuid: str | None, packager: Any = None
+) -> dict[str, Any]:
     lease_rows = SimpleNamespace(get=lambda _id: SimpleNamespace(device_uuid=device_uuid))
+    chosen = RecordingPackager() if packager is None else packager
     return {
         "BYOC_IDENTITY_KEY": lambda environ: key,
         "HEARTBEAT_STORE": lambda environ, org, server_key: store,
         "LEASE_STORE": lambda environ, org: lease_rows,
         "HARDWARE_PROFILES": lambda environ, org: profiles,
+        "ADAPTER_PACKAGER": lambda environ: chosen,
     }
 
 
@@ -298,9 +321,11 @@ def run_command(
     device: str = "cpu",
     profiles: Any = None,
     device_uuid: str | None = DEVICE_UUID,
+    packager: Any = None,
     **over: str,
 ) -> tuple[int, dict[str, Any]]:
-    """`training-job run` on a prepared job directory and its inputs digest."""
+    """`training-job run` on a prepared job directory and its inputs digest (`packager`: the
+    run's packager, a `RecordingPackager` unless given)."""
     flags = {
         "--job-directory": str(job),
         "--inputs-sha256": digest,
@@ -314,7 +339,7 @@ def run_command(
     }
     flags.update({f"--{k.replace('_', '-')}": v for k, v in over.items()})
     argv = ["training-job", "run"] + [x for pair in flags.items() for x in pair]
-    patches = _seams(store, key, profiles, device_uuid)
+    patches = _seams(store, key, profiles, device_uuid, packager)
     patches["TRAINING_INTERPRETER"] = lambda: interpreter
     return _command(argv, patches, {})
 
@@ -403,6 +428,7 @@ __all__ = [
     "PROJECT",
     "WORKER",
     "Profiles",
+    "RecordingPackager",
     "Refused",
     "Source",
     "Store",

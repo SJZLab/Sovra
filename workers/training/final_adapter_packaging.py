@@ -37,11 +37,14 @@ re-hashed now:
 8. the tokenizer the trainer saved is recorded by its own digests as an observation, and must
    assign every token the id the base assigns it and add no token id of its own; every token its
    `tokenizer_config.json` declares in `added_tokens_decoder` must be a base token with its base
-   id (`tokenizer_differs_from_base`): a token the trainer added means resized embeddings, which
-   serving on the base tokenizer cannot represent.
+   id, and every special token it names (`bos_token` ... `mask_token`,
+   `additional_special_tokens`) must be a base token (`tokenizer_differs_from_base`): a token the
+   trainer added means resized embeddings, which serving on the base tokenizer cannot represent.
 
-The base facts are typed inputs in this slice (`BaseRefs`); FTF-0715-P3 persists them at prepare
-time and binds them by hash into what the publication vouches for.
+The base facts (`BaseRefs`) are what `prepare` verified and recorded (FTF-0715-P3): `base_facts`
+builds that record (`ftf.base_facts.v1`) and `base_refs_from_facts` reads it back. `prepare`
+writes it into the compiled job's manifest, under the inputs digest `run` verifies, so packaging
+never re-resolves the base; an absent or partial record is `base_unresolved`.
 
 The manifest (`ftf.adapter_package.v1`) records the files, the base references, the tokenizer
 revision, the chat template digest, the license id inherited from the base artifact, the
@@ -84,6 +87,7 @@ from workers.training.adapters.axolotl_adapter.supervisor import (
 
 __all__ = [
     "ADAPTER_FILES",
+    "BASE_FACTS_SCHEMA",
     "CHAT_TEMPLATE_FILE",
     "PACKAGED_FILES",
     "PACKAGE_SCHEMA",
@@ -93,6 +97,9 @@ __all__ = [
     "BaseRefs",
     "PackagedFile",
     "PackagingError",
+    "SPECIAL_TOKEN_FIELDS",
+    "base_facts",
+    "base_refs_from_facts",
     "build_adapter_package",
     "local_manifest_sha256",
 ]
@@ -120,6 +127,17 @@ _UUID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 _REVISION: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 _LICENSE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}")
 _DECIMAL: Final = re.compile(r"0|[1-9][0-9]{0,9}")
+# The special tokens a Hugging Face `tokenizer_config.json` names by text (besides the list
+# `additional_special_tokens`): a fast tokenizer adds any of them its vocabulary lacks on load.
+SPECIAL_TOKEN_FIELDS: Final = (
+    "bos_token",
+    "eos_token",
+    "unk_token",
+    "sep_token",
+    "pad_token",
+    "cls_token",
+    "mask_token",
+)
 
 
 class PackagingError(Exception):
@@ -212,6 +230,67 @@ def _check_base(base: BaseRefs) -> None:
         raise _unresolved("base_tokenizer_digests_invalid")
 
 
+BASE_FACTS_SCHEMA: Final = "ftf.base_facts.v1"
+_FACT_FIELDS: Final = (
+    "trainable_artifact_id",
+    "base_model_revision",
+    "weights_digest",
+    "base_manifest_sha256",
+    "tokenizer_revision",
+    "chat_template_sha256",
+    "license_id",
+)
+_FACT_KEYS: Final = frozenset({"schema", *_FACT_FIELDS, "tokenizer_files", "license_acceptance"})
+
+
+def base_refs_from_facts(facts: object) -> BaseRefs:
+    """The `BaseRefs` a recorded `ftf.base_facts.v1` document holds, every value checked. An
+    absent record is `base_unresolved`/`base_facts_missing`; one with a key missing, added or of
+    the wrong shape is `base_unresolved`/`base_facts_incomplete`; the license acceptance the
+    organization gave at prepare must be there (`base_license_acceptance_missing`)."""
+    if facts is None:
+        raise _unresolved("base_facts_missing")
+    if (
+        type(facts) is not dict
+        or set(facts) != _FACT_KEYS
+        or facts["schema"] != BASE_FACTS_SCHEMA
+        or type(facts["tokenizer_files"]) is not list
+        or not all(type(row) is list and len(row) == 2 for row in facts["tokenizer_files"])
+    ):
+        raise _unresolved("base_facts_incomplete")
+    acceptance = facts["license_acceptance"]
+    if (
+        type(acceptance) is not dict
+        or set(acceptance) != {"accepted_by", "accepted_at"}
+        or not all(type(v) is str and v for v in acceptance.values())
+    ):
+        raise _unresolved("base_license_acceptance_missing")
+    refs = BaseRefs(
+        **{name: facts[name] for name in _FACT_FIELDS},
+        tokenizer_files=tuple((row[0], row[1]) for row in facts["tokenizer_files"]),
+    )
+    _check_base(refs)
+    return refs
+
+
+def base_facts(
+    base: BaseRefs, *, license_accepted_by: str, license_accepted_at: str
+) -> dict[str, Any]:
+    """The `ftf.base_facts.v1` record of `base` and the organization's license acceptance (who
+    and when, as the artifact row holds them), checked as `base_refs_from_facts` reads it."""
+    facts: dict[str, Any] = {
+        "schema": BASE_FACTS_SCHEMA,
+        **{name: getattr(base, name) for name in _FACT_FIELDS},
+        "tokenizer_files": [list(row) for row in base.tokenizer_files],
+        "license_acceptance": {
+            "accepted_by": license_accepted_by,
+            "accepted_at": license_accepted_at,
+        },
+    }
+    base_refs_from_facts(facts)
+    return facts
+
+
 def _differs(reason: str) -> PackagingError:
     return PackagingError("tokenizer_differs_from_base", reason)
 
@@ -240,29 +319,49 @@ def _token_ids(body: bytes) -> dict[str, int]:
     return ids
 
 
-def _declared_ids(config_body: bytes) -> dict[str, int]:
-    """Every token the trainer's `tokenizer_config.json` declares in `added_tokens_decoder`, with
-    its id. A document it cannot read that way raises `ValueError`."""
+def _token_text(value: object) -> str:
+    """A special token as `tokenizer_config.json` names it: its text, or an `AddedToken` object
+    with a text `content`. Anything else raises `ValueError`."""
+    if type(value) is dict:
+        value = value.get("content")
+    if type(value) is not str:
+        raise ValueError
+    return value
+
+
+def _config_tokens(config_body: bytes) -> tuple[dict[str, int], list[str]]:
+    """What the trainer's `tokenizer_config.json` declares: every `added_tokens_decoder` token
+    with its id, and the text of every special token it names (`bos_token` ... and
+    `additional_special_tokens`). A document it cannot read that way raises `ValueError`."""
     document = json.loads(config_body.decode("utf-8"))
     declared = document.get("added_tokens_decoder")
-    if declared is None:
-        return {}
     ids: dict[str, int] = {}
-    for key, entry in declared.items():
+    for key, entry in ({} if declared is None else declared).items():
         content = entry["content"]
         if _DECIMAL.fullmatch(key) is None or type(content) is not str or content in ids:
             raise ValueError
         ids[content] = int(key)
-    return ids
+    named: list[str] = []
+    for field in SPECIAL_TOKEN_FIELDS:
+        value = document.get(field)
+        if value is not None:
+            named.append(_token_text(value))
+    extra = document.get("additional_special_tokens")
+    if extra is not None:
+        if type(extra) is not list:
+            raise ValueError
+        named += [_token_text(value) for value in extra]
+    return ids, named
 
 
 def _check_trainer_tokenizer(base_body: bytes, trainer_body: bytes, config_body: bytes) -> None:
     """The tokenizer the trainer saved assigns every base token its base id and adds no id; every
-    added token its `tokenizer_config.json` declares is a base token with its base id."""
+    added token its `tokenizer_config.json` declares is a base token with its base id, and every
+    special token it names is a base token."""
     try:
         base_ids = _token_ids(base_body)
         trainer_ids = _token_ids(trainer_body)
-        declared = _declared_ids(config_body)
+        declared, named = _config_tokens(config_body)
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
         raise _differs("tokenizer_vocabulary_unreadable") from None
     known = set(base_ids.values())
@@ -270,6 +369,8 @@ def _check_trainer_tokenizer(base_body: bytes, trainer_body: bytes, config_body:
         raise _differs("trainer_tokenizer_adds_a_token_id")
     if trainer_ids != base_ids or any(base_ids.get(t) != i for t, i in declared.items()):
         raise _differs("trainer_tokenizer_remaps_a_token")
+    if any(text not in base_ids for text in named):
+        raise _differs("trainer_tokenizer_names_a_token_the_base_lacks")
 
 
 def _base_tokenizer(

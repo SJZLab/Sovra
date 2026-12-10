@@ -2096,6 +2096,18 @@ HARDWARE_PROFILES: Callable[[Mapping[str, str], uuid.UUID], Any] = _sql_hardware
 TRAINING_INTERPRETER: Callable[[], str] = lambda: sys.executable  # noqa: E731
 
 
+def _adapter_packager(environ: Mapping[str, str]) -> Any:
+    """FTF-0715-P3: the run's final adapter packager (`job_packaging`), or why it has none."""
+    _api_on_path()
+    from workers.training.job_packaging import packager_from_environment
+
+    return packager_from_environment(environ, request_id=f"training-job-run-{uuid.uuid4()}")
+
+
+# The package store and registry; the task test swaps it for a double.
+ADAPTER_PACKAGER: Callable[[Mapping[str, str]], Any] = _adapter_packager
+
+
 def _training_job_run(
     args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
 ) -> int:
@@ -2140,6 +2152,7 @@ def _training_job_run(
         leased_device_uuid=leased_device_uuid,
         profiles=lambda: HARDWARE_PROFILES(environ, org),
         interpreter=TRAINING_INTERPRETER(),
+        packager=ADAPTER_PACKAGER(environ),
     )
     print(json.dumps(outcome.to_dict(), sort_keys=True))
     return EXIT_SUPPORTED if outcome.ok else EXIT_BLOCKED
