@@ -173,7 +173,12 @@ def test_register_confirmed() -> None:
 
 def test_register_read_back_is_exact() -> None:
     """The read-back compares the id and api base exactly as given (no case folding)."""
-    reg = {**REG, "gateway_model_id": "Sovra-ABC", "api_base": "http://Engine.Internal:8000/v1"}
+    reg = {
+        **REG,
+        "alias": "Acme/Candidate",
+        "gateway_model_id": "Sovra-ABC",
+        "api_base": "http://Engine.Internal:8000/v1",
+    }
     entry = {
         "model_name": reg["alias"],
         "litellm_params": {"model": "openai/served-base", "api_base": reg["api_base"]},
@@ -1499,7 +1504,10 @@ def test_binding_store() -> None:
             and org_used == org
             and params.get("organization_id_1") == org
             and params.get("deployment_id_1") == DEPLOYMENT
-            and sorted(params.get("state_1") or []) == ["registered", "unregister_failed"],
+            and sorted(params.get("state_1") or []) == ["registered", "unregister_failed"]
+            and "gateway_alias_bindings.organization_id = " in str(statement)
+            and "gateway_alias_bindings.deployment_id = " in str(statement)
+            and "!=" not in str(statement),
         )
 
 
@@ -1797,6 +1805,11 @@ def test_stop_closes_bindings_only_when_terminated() -> None:
     for label, result, expected in (
         ("a clean stop (TERMINATED)", ServingOutcome("TERMINATED", None, Row("terminated")), True),
         (
+            "a record state that is not exactly terminated",
+            ServingOutcome("TERMINATED", None, Row("Terminated")),
+            False,
+        ),
+        (
             "a lost controller's stop (FAILED controller_lost, record terminated)",
             ServingOutcome("FAILED", "controller_lost", Row("terminated")),
             True,
@@ -1813,6 +1826,289 @@ def test_stop_closes_bindings_only_when_terminated() -> None:
             f"{label}: gateway bindings unregistered = {expected}",
             cli._closed_by_stop(result) is expected,
         )
+
+
+# -- migration 0066, as alembic renders it offline ---------------------------------------------
+
+
+def _alembic_sql(action: str, revisions: str) -> str:
+    import os
+    import subprocess
+
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+        cwd=str(ROOT / "apps" / "api"),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost/z"},
+    )
+    check(
+        f"alembic {action} {revisions} --sql renders ({result.stderr[-200:]})",
+        result.returncode == 0,
+    )
+    return result.stdout
+
+
+def test_migration_0066_offline() -> None:
+    up = _alembic_sql("upgrade", "0065_training_run_metrics:0066_gateway_alias_bindings")
+    down = _alembic_sql("downgrade", "0066_gateway_alias_bindings:0065_training_run_metrics")
+    check(
+        "0066 adds the deployment's engine key reference and makes it immutable in the lifecycle trigger",
+        "ALTER TABLE serving_deployments ADD COLUMN engine_key_ref VARCHAR(512);" in up
+        and "OR NEW.engine_key_ref IS DISTINCT FROM OLD.engine_key_ref OR NOT ((OLD.state = NEW.state"
+        in up,
+    )
+    check(
+        "0066 adds the nullable management reference and the (organization_id, id) key the bindings point at",
+        "ALTER TABLE litellm_connections ADD COLUMN management_secret_ref VARCHAR(512);" in up
+        and "ADD CONSTRAINT uq_litellm_connections_org_id UNIQUE (organization_id, id)" in up,
+    )
+    check(
+        "the binding table: composite foreign keys to the deployment and connection of the SAME organization",
+        "CREATE TABLE gateway_alias_bindings" in up
+        and "FOREIGN KEY(organization_id, deployment_id) REFERENCES serving_deployments (organization_id, id) ON DELETE RESTRICT"
+        in up
+        and "FOREIGN KEY(organization_id, connection_id) REFERENCES litellm_connections (organization_id, id) ON DELETE RESTRICT"
+        in up,
+    )
+    check(
+        "the binding table's states, alias form and failure-code rule",
+        "state IN ('registering', 'registered', 'failed', 'blocked', 'unregistered', 'unregister_failed')"
+        in up
+        and "alias ~ '^[a-z0-9][a-z0-9._/-]{0,127}$'" in up
+        and "(state IN ('failed', 'blocked', 'unregister_failed')) = (failure_code IS NOT NULL)"
+        in up,
+    )
+    check(
+        "at most one live binding per deployment and connection, and per alias and connection",
+        "CREATE UNIQUE INDEX uq_gateway_alias_bindings_live_deployment ON gateway_alias_bindings (deployment_id, connection_id) WHERE state IN ('registering', 'registered')"
+        in up
+        and "CREATE UNIQUE INDEX uq_gateway_alias_bindings_live_alias ON gateway_alias_bindings (connection_id, alias) WHERE state IN ('registering', 'registered')"
+        in up,
+    )
+    check(
+        "the guard trigger: no delete, identity immutable, only the allowed transitions, registered needs its model id",
+        "CREATE TRIGGER gateway_alias_bindings_guard BEFORE UPDATE OR DELETE ON gateway_alias_bindings"
+        in up
+        and "RAISE EXCEPTION 'gateway_alias_binding_immutable'" in up
+        and "OR (NEW.state = 'registered' AND NEW.gateway_model_id IS NULL)" in up
+        and "(OLD.state = 'registering' AND NEW.state IN ('registered', 'failed', 'blocked'))"
+        in up,
+    )
+    check(
+        "Law 18: ENABLE + FORCE row-level security and the tenant_isolation policy",
+        "ALTER TABLE gateway_alias_bindings ENABLE ROW LEVEL SECURITY;" in up
+        and "ALTER TABLE gateway_alias_bindings FORCE ROW LEVEL SECURITY;" in up
+        and "CREATE POLICY tenant_isolation ON gateway_alias_bindings FOR ALL USING (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid) WITH CHECK (organization_id = NULLIF(current_setting('app.current_organization_id', true), '')::uuid);"
+        in up,
+    )
+    check(
+        "the app role may read, insert and update only the outcome columns, never delete",
+        'GRANT SELECT, INSERT ON gateway_alias_bindings TO "sovra_app";' in up
+        and 'GRANT UPDATE (state, failure_code, gateway_model_id, updated_at) ON gateway_alias_bindings TO "sovra_app";'
+        in up
+        and "DELETE" not in up.split("GRANT", 1)[1].split(";")[0],
+    )
+    check(
+        "downgrade refuses while a binding is live, then removes everything and restores 0055's lifecycle",
+        "RAISE EXCEPTION 'gateway_alias_bindings_live'" in down
+        and "DROP TABLE gateway_alias_bindings;" in down
+        and "ALTER TABLE litellm_connections DROP CONSTRAINT uq_litellm_connections_org_id;" in down
+        and "ALTER TABLE litellm_connections DROP COLUMN management_secret_ref;" in down
+        and "ALTER TABLE serving_deployments DROP COLUMN engine_key_ref;" in down
+        and "engine_key_ref IS DISTINCT FROM" not in down
+        and "CREATE OR REPLACE FUNCTION serving_deployments_lifecycle()" in down
+        and down.index("RAISE EXCEPTION 'gateway_alias_bindings_live'")
+        < down.index("DROP TABLE gateway_alias_bindings;"),
+    )
+
+
+def test_connection_edits_more() -> None:
+    from app.litellm import connection_crud as crud
+    from app.litellm.connection_schema import LiteLLMConnection, LiteLLMConnectionValidationError
+
+    try:
+        LiteLLMConnection(name="", base_url="https://gw.example", secret_ref="openbao://kv/a/key")
+        built = True
+    except (LiteLLMConnectionValidationError, ValueError):
+        built = False
+    check("a connection is never built with an empty name", not built)
+    odd = LiteLLMConnection(
+        name="gw", base_url="https://gw.example", secret_ref="openbao://kv/a/key", status="active"
+    )
+    odd.status = "REVOKED"
+    try:
+        crud.apply_edits(
+            odd,
+            name=None,
+            base_url=None,
+            secret_ref=None,
+            management_secret_ref="openbao://kv/m/key",
+        )
+        edited = True
+    except crud.ConnectionStateError:
+        edited = False
+    check("only the exact revoked state closes a connection to edits", edited)
+
+    row = LiteLLMConnection(
+        name="gw", base_url="https://gw.example", secret_ref="openbao://kv/a/key", status="active"
+    )
+    audits: list[dict[str, Any]] = []
+    saved = (crud._fetch_or_raise, crud.write_audit_event)
+    crud._fetch_or_raise = lambda session, context, connection_id: row
+    crud.write_audit_event = lambda session, **f: audits.append(f)
+    try:
+        from app.db.tenant_context import TenantContext
+
+        org = uuid.uuid4()
+        actor = crud.ActorInfo(actor_type="user", actor_id="u-1", request_id="r-1")
+        got = crud.update_connection(
+            "s",
+            TenantContext(organization_id=org),
+            CONNECTION,
+            management_secret_ref="openbao://kv/m/key",
+            actor=actor,
+        )
+        check(
+            "update_connection sets the management reference on the row it returns, audited as an update",
+            got is row
+            and row.management_secret_ref == "openbao://kv/m/key"
+            and [a["action"] for a in audits] == ["litellm_connection.update"]
+            and audits[0]["resource_id"] == str(row.id),
+        )
+    finally:
+        crud._fetch_or_raise, crud.write_audit_event = saved
+
+
+def test_route_refusals() -> None:
+    import contextlib as _contextlib
+    import datetime as _dt
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+    from app.litellm import connection_routes as routes
+    from app.litellm.connection_crud import ConnectionNotFoundError, ConnectionStateError
+
+    org = uuid.uuid4()
+    admin = AuthenticatedPrincipal(issuer="https://issuer", subject="admin")
+    now = _dt.datetime.now(_dt.UTC)
+
+    class Row:
+        id, organization_id, name, base_url, status = (
+            uuid.uuid4(),
+            org,
+            "gw",
+            "https://gw.example",
+            "active",
+        )
+        created_at = updated_at = now
+        revoked_at = None
+
+    outcome: list[Any] = [Row()]
+
+    def update_connection(session: Any, context: Any, connection_id: Any, **fields: Any) -> Any:
+        if isinstance(outcome[0], Exception):
+            raise outcome[0]
+        return outcome[0]
+
+    @_contextlib.contextmanager
+    def session_for(factory: Any, context: Any) -> Any:
+        yield object()
+
+    saved = (routes.update_connection, routes.tenant_scoped_session_for)
+    routes.update_connection, routes.tenant_scoped_session_for = update_connection, session_for
+    try:
+        app = FastAPI()
+        app.include_router(
+            routes.build_litellm_connection_router(
+                lambda: None,
+                principal_resolver=lambda r: admin,
+                role_lookup=lambda i, s, o: Role.ORGANIZATION_ADMIN if o == org else None,
+            )
+        )
+        client = TestClient(app)
+        path = f"/api/v1/organizations/{org}/connections/litellm/{uuid.uuid4()}"
+        body = {"management_secret_ref": "openbao://kv/m/key"}
+        r = client.patch(path, json=body)
+        doc = r.json() if r.status_code == 200 else {}
+        check(
+            f"a successful PATCH answers the connection document (200, no secret reference) ({r.status_code})",
+            r.status_code == 200
+            and doc.get("id") == str(Row.id)
+            and doc.get("name") == "gw"
+            and doc.get("status") == "active",
+        )
+        for exc, status in (
+            (ConnectionNotFoundError("x"), 404),
+            (ConnectionStateError("revoked"), 409),
+        ):
+            outcome[0] = exc
+            r = client.patch(path, json=body)
+            check(
+                f"{type(exc).__name__} on PATCH is {status} ({r.status_code})",
+                r.status_code == status,
+            )
+    finally:
+        routes.update_connection, routes.tenant_scoped_session_for = saved
+
+
+def test_gateway_ports() -> None:
+    from packages.litellm_client import gateway_model_registration as gmr_mod
+    from packages.litellm_client import litellm_registration_capability_detection as det
+
+    seen: list[tuple[str, Any]] = []
+
+    class State:
+        value = "management_capable"
+
+    class Result:
+        state = State()
+
+    saved = (det.detect_registration_capability, gmr_mod.register_model, gmr_mod.unregister_model)
+    det.detect_registration_capability = lambda **kw: seen.append(("detect", kw)) or Result()
+    gmr_mod.register_model = lambda **kw: seen.append(("register", kw)) or "registered-answer"
+    gmr_mod.unregister_model = lambda **kw: seen.append(("unregister", kw)) or "unregistered-answer"
+    try:
+        env = {"SOVRA_OPENBAO_ADDR": "https://bao.example", "SOVRA_OPENBAO_TOKEN": "t"}
+        given = ConnectionPolicy(name="given", allowed_schemes=frozenset({"https"}))
+        store, resolve, detect, register, unregister = cli._gateway_ports(
+            env, uuid.uuid4(), "the-store", given
+        )
+        check("the injected store is used", store == "the-store")
+        check(
+            "detect answers the capability state's value",
+            detect("https://gw.example", "openbao://kv/m/key") == "management_capable",
+        )
+        check(
+            "detect asks FTF-1201's check with the connection's base url, the management reference and the given policy",
+            seen[-1][0] == "detect"
+            and seen[-1][1]["base_url"] == "https://gw.example"
+            and seen[-1][1]["secret_ref"] == "openbao://kv/m/key"
+            and seen[-1][1]["policy"] is given,
+        )
+        check(
+            "register passes everything through under the given policy",
+            register(alias="a") == "registered-answer"
+            and seen[-1] == ("register", {"policy": given, "alias": "a"}),
+        )
+        check(
+            "unregister passes everything through under the given policy",
+            unregister(gateway_model_id="m") == "unregistered-answer"
+            and seen[-1] == ("unregister", {"policy": given, "gateway_model_id": "m"}),
+        )
+        _, _, _, register, _ = cli._gateway_ports(env, uuid.uuid4(), "the-store", None)
+        register(alias="a")
+        policy = seen[-1][1]["policy"]
+        check(
+            "without a given policy: the https-only registration policy, no private allowlist",
+            policy.name == "litellm-model-registration"
+            and policy.allowed_schemes == frozenset({"https"})
+            and not policy.explicit_private_allowlist,
+        )
+    finally:
+        det.detect_registration_capability, gmr_mod.register_model, gmr_mod.unregister_model = saved
 
 
 def main() -> None:

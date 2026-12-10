@@ -173,9 +173,9 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--config", required=True)
     start.add_argument("--min-free-storage-gb", type=int, default=50)
     register = serving.add_parser("register")
-    register.set_defaults(starting=False, act=None, gateway="register")
+    register.set_defaults(starting=False, act=None, gateway=True, registering=True)
     unregister = serving.add_parser("unregister")
-    unregister.set_defaults(starting=False, act=None, gateway="unregister")
+    unregister.set_defaults(starting=False, act=None, gateway=True, registering=False)
     for sub in (register, unregister):
         sub.add_argument("--organization-id", required=True)
         sub.add_argument("--project-id", required=True)
@@ -422,7 +422,7 @@ def _gateway_command(
     gateway_register = options.get("gateway_register", gateway_register)
     gateway_unregister = options.get("gateway_unregister", gateway_unregister)
     try:
-        if args.gateway == "register":
+        if args.registering:
             outcome = gateway_registration.register(
                 store=store,
                 resolve=resolve,
