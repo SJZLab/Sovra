@@ -54,6 +54,16 @@ fewer than two API or web replicas are set, when a third-party image is not pinn
 `temporal.numHistoryShards` is not a whole number of at least 1, or when
 `providedStandIn.enabled` is set with `settings.environment: production`.
 
+### The resolver the organisation provides (FTF-H027-P3c-3a)
+
+The cluster's resolver belongs to the organisation, so the chart cannot close DNS forwarding by itself. It makes the resolver a provided and required property:
+
+- **`clusterDns.nameservers`** (required, IP addresses): the resolver every pod of the release uses. Each pod gets `dnsPolicy: None` with exactly these servers, the release's own search domains and `ndots:5`. The chart does not render without it and never falls back to the cluster's default resolver.
+- **`clusterDns.namespace`, `clusterDns.podLabels`**: the pods of that resolver. The NetworkPolicy allows DNS (port 53) to them only.
+- **What the organisation must provide:** a resolver at those addresses that answers the cluster's own names (`<service>.<namespace>.svc.<clusterDomain>`) and forwards no public name. A stock cluster DNS that forwards to an upstream does not meet this. The identity provider and the model gateway must be resolvable by it, or named by address.
+- **What the chart cannot check at render time:** that the resolver really forwards nothing. That is measured in the deployment: the per-deployment evidence's `dns_forwarding_closed` check fails when a public name is answered.
+- **In CI** the kind cluster's own CoreDNS image runs as a second, non-forwarding instance outside the release (`tests/integration/test_internal_production.py`, L21): a release pod resolves the cluster's names and gets no answer for `example.com`; a pod outside the release, on the cluster's default resolver, is answered.
+
 ## MLflow
 
 MLflow (FTF-R008-P2a2a) is the compact placement's image: MLflow 3.18.0 behind the deployment's default-deny gate, with its built-in authentication and the AI Gateway off. Here it serves TLS at the pod on `mlflow:5443`, and only the Factory API may reach it.
