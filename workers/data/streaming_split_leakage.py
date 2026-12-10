@@ -1,0 +1,665 @@
+"""Streaming split leakage scan (FTF-0513-F1; FINE_TUNING_FACTORY_RELEASE_1.md Sections 10, 49-50).
+
+`detect_split_leakage` (FTF-0518) and `detect_near_duplicates` (FTF-0513) hold every record's
+content and features in memory: about 27 ms and 200 KiB per record, so a 1,000,000-record split
+needs about 7.5 h and 200 GiB. `detect_split_leakage_streaming` returns the same `LeakageReport`
+(the same findings, issues, status, reason and `report_sha256`) from one pass over an iterable of
+`LeakageRecord`, with memory that does not grow with the records' content:
+
+  Pass 1  every record is analysed once (in `processes` worker processes when > 1) with the
+          detectors' own per-record functions: FTF-0511's hash check, FTF-0512's
+          `compute_normalized_text_hash`, FTF-0513's `_extract_features`. What the later passes
+          need is written to an on-disk SQLite database: the hashes, the linkage keys and the 16
+          LSH band keys, each in a table whose primary key is (key, position), so every later
+          read is already in the order the in-memory scan uses and no query sorts. The four
+          feature parts FTF-0513 scores pairs with go to a spill file.
+  Pass 2  the hash and group methods walk those tables key by key and feed FTF-0518's own
+          `_bucket_pairs` and `_Collector`, in the in-memory scan's order.
+  Pass 3  the LSH buckets are walked in sorted key order with the in-memory scan's per-record
+          partner cap; every candidate pair is scored with FTF-0513's own `_pair_scores` from
+          features rebuilt by `_features_from_parts` (a bounded cache of them), and FTF-0518's
+          thresholds and dispositions are applied as `detect_split_leakage` applies them.
+
+What stays in memory: the manifest the caller already holds, one 4-byte partner counter per
+record, the current hash/LSH bucket and a bounded feature cache. Nothing else is O(records).
+
+Signature: the LSH bands come from FTF-0513's own `_minhash_signature`, so the candidate set,
+and with it the report, is the in-memory scan's by construction. (A one-permutation MinHash, about
+20x cheaper, was tried first and dropped: on the seeded planted corpus it missed 4 of 153
+findings, token-reordered pairs whose character-shingle Jaccard is about 0.4, where LSH candidacy
+is a draw.) The signature dominates the cost; `processes` spreads pass 1 over CPUs.
+
+Disk: the database and the spill file live in a directory created 0700 (`tempfile.mkdtemp`)
+inside the caller's own `work_dir`, which must be a private directory (not world-writable, not
+the shared system temp directory). The spill file is unlinked as soon as it is opened, so it
+never outlives the process. The directory is removed in `finally`; one left by a killed process
+(its name carries the pid) is removed by the next scan in the same `work_dir`. SQLite keeps its
+own temporary structures in memory (`temp_store=MEMORY`), and no query needs one. Nothing is
+logged: no content, no record id.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import multiprocessing
+import os
+import shutil
+import sqlite3
+import stat
+import tempfile
+from array import array
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from pathlib import Path
+from typing import Final
+
+from workers.data import near_duplicate_detector as nd
+from workers.data import split_leakage_detector as sl
+from workers.data.exact_duplicate_detector import _is_valid_sha256_hex, detect_exact_duplicates
+from workers.data.group_aware_split_engine import ROLES, SplitEngineError, SplitManifest
+from workers.data.group_aware_split_engine import verify_manifest as _verify_manifest
+from workers.data.near_duplicate_detector import (
+    DEFAULT_THRESHOLDS,
+    NearDuplicateDetectionError,
+    NearDuplicateThresholds,
+)
+from workers.data.normalized_duplicate_detector import (
+    NormalizedDuplicateDetectionError,
+    compute_normalized_text_hash,
+)
+
+__all__ = ["detect_split_leakage_streaming"]
+
+_DIR_PREFIX: Final = "split-leakage-"
+_BATCH: Final = 512
+_FEATURE_CACHE: Final = 64  # one record's features hold ~2,000 shingles (~150 KB)
+_PLACEHOLDER: Final = sl.LeakageRecord(
+    record_id="placeholder",
+    content={},
+    record_sha256="0" * 64,
+    normalized_sha256="0" * 64,
+)
+_ROLE_INDEX: Final = {role: index for index, role in enumerate(ROLES)}
+
+
+# ---------------------------------------------------------------------------- pass 1 (per record)
+
+
+@dataclass(frozen=True)
+class _Analysis:
+    """What the later passes need from one record. No content."""
+
+    exact_codes: tuple[str, ...]
+    raw_valid: bool
+    normalized_valid: bool
+    text_hash: str | None
+    near_valid: bool
+    bands: tuple[str, ...]
+    parts: bytes | None
+
+
+def _analyse(
+    content: Mapping[str, object], record_sha256: str, normalized_sha256: str
+) -> _Analysis:
+    """One record through the three detectors' own per-record steps. The purpose is a closed
+    role mapping, so it is always valid here, as it is in `detect_split_leakage`."""
+    exact = detect_exact_duplicates(
+        [
+            {
+                "record_sha256": record_sha256,
+                "normalized_sha256": normalized_sha256,
+                "purpose": "training",
+            }
+        ]
+    )
+    try:
+        text_hash: str | None = compute_normalized_text_hash(content)
+    except NormalizedDuplicateDetectionError:
+        text_hash = None
+    try:
+        features = nd._extract_features(content)
+    except NearDuplicateDetectionError:
+        return _Analysis(
+            exact_codes=tuple(issue.code for issue in exact.issues),
+            raw_valid=_is_valid_sha256_hex(record_sha256),
+            normalized_valid=_is_valid_sha256_hex(normalized_sha256),
+            text_hash=text_hash,
+            near_valid=False,
+            bands=(),
+            parts=None,
+        )
+    parts = json.dumps(
+        [
+            features.normalized_text,
+            features.user_goal,
+            list(features.tool_sequence),
+            features.output_template,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return _Analysis(
+        exact_codes=tuple(issue.code for issue in exact.issues),
+        raw_valid=_is_valid_sha256_hex(record_sha256),
+        normalized_valid=_is_valid_sha256_hex(normalized_sha256),
+        text_hash=text_hash,
+        near_valid=True,
+        bands=nd._lsh_bucket_keys(nd._minhash_signature(features.shingles)),
+        parts=parts,
+    )
+
+
+def _analyse_batch(
+    batch: Sequence[tuple[Mapping[str, object], str, str]],
+) -> list[_Analysis]:
+    return [_analyse(content, raw, normalized) for content, raw, normalized in batch]
+
+
+# ---------------------------------------------------------------------------- the work directory
+
+
+def _private_dir(work_dir: Path) -> Path:
+    """A fresh 0700 directory inside `work_dir`, after removing any this function left behind
+    in a process that no longer exists (a scan that was killed)."""
+    if not isinstance(work_dir, Path):
+        raise sl.LeakageEngineError("work_dir must be a pathlib.Path")
+    try:
+        info = work_dir.stat()
+    except OSError:
+        raise sl.LeakageEngineError("work_dir must be an existing directory") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise sl.LeakageEngineError("work_dir must be an existing directory")
+    if info.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
+        raise sl.LeakageEngineError("work_dir must not be group- or world-writable")
+    if work_dir.resolve() == Path(tempfile.gettempdir()).resolve():
+        raise sl.LeakageEngineError("work_dir must not be the shared temporary directory")
+    for stale in work_dir.glob(f"{_DIR_PREFIX}*"):
+        owner = stale.name.removeprefix(_DIR_PREFIX).split("-", 1)[0]
+        if owner.isdigit() and int(owner) != os.getpid() and not _alive(int(owner)):
+            shutil.rmtree(stale, ignore_errors=True)
+    return Path(tempfile.mkdtemp(prefix=f"{_DIR_PREFIX}{os.getpid()}-", dir=work_dir))
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+# ---------------------------------------------------------------------------- the scan
+
+
+_SCHEMA: Final = (
+    "CREATE TABLE ranked (role_index INTEGER NOT NULL, rid TEXT NOT NULL, grp TEXT NOT NULL,"
+    " PRIMARY KEY (role_index, rid)) WITHOUT ROWID",
+    "CREATE TABLE assign (rid TEXT PRIMARY KEY, pos INTEGER NOT NULL, role TEXT NOT NULL,"
+    " grp TEXT NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE rec (pos INTEGER PRIMARY KEY, rid TEXT NOT NULL, role TEXT NOT NULL,"
+    " label TEXT, near INTEGER NOT NULL, off INTEGER, len INTEGER)",
+    "CREATE TABLE issue (pos INTEGER NOT NULL, code TEXT NOT NULL, PRIMARY KEY (pos, code))"
+    " WITHOUT ROWID",
+    "CREATE TABLE near_issue (pos INTEGER PRIMARY KEY)",
+    "CREATE TABLE h_raw (k TEXT NOT NULL, pos INTEGER NOT NULL, PRIMARY KEY (k, pos))"
+    " WITHOUT ROWID",
+    "CREATE TABLE h_norm (k TEXT NOT NULL, pos INTEGER NOT NULL, PRIMARY KEY (k, pos))"
+    " WITHOUT ROWID",
+    "CREATE TABLE h_text (k TEXT NOT NULL, pos INTEGER NOT NULL, PRIMARY KEY (k, pos))"
+    " WITHOUT ROWID",
+    "CREATE TABLE h_group (k TEXT NOT NULL, pos INTEGER NOT NULL, PRIMARY KEY (k, pos))"
+    " WITHOUT ROWID",
+    "CREATE TABLE band (k TEXT NOT NULL, pos INTEGER NOT NULL, PRIMARY KEY (k, pos))"
+    " WITHOUT ROWID",
+    "CREATE TABLE pair (a INTEGER NOT NULL, b INTEGER NOT NULL, PRIMARY KEY (a, b))"
+    " WITHOUT ROWID",
+)
+
+
+class _Mismatch(Exception):
+    """The streamed record set is not the manifest's."""
+
+
+class _Scan:
+    def __init__(self, directory: Path) -> None:
+        self.db = sqlite3.connect(directory / "scan.sqlite3", isolation_level=None)
+        for pragma in (
+            "PRAGMA journal_mode=OFF",
+            "PRAGMA synchronous=OFF",
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA cache_size=-16384",  # 16 MiB of pages, whatever the size
+        ):
+            self.db.execute(pragma)
+        for statement in _SCHEMA:
+            self.db.execute(statement)
+        spill = directory / "features.bin"
+        self.spill_fd = os.open(spill, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        os.unlink(spill)  # anonymous from here on: gone with the process, killed or not
+        self.spill_end = 0
+
+    def close(self) -> None:
+        try:
+            self.db.close()
+        finally:
+            os.close(self.spill_fd)
+
+    def keyed(self, table: str, rows: Iterable[tuple[str, int]]) -> None:
+        self.db.executemany(f"INSERT OR IGNORE INTO {table} (k, pos) VALUES (?, ?)", rows)  # noqa: S608 -- closed table names
+
+    def store(
+        self,
+        pos: int,
+        analysis: _Analysis,
+        *,
+        rid: str,
+        role: str,
+        label: str | None,
+        raw: str,
+        normalized: str,
+        keys: Iterable[str],
+    ) -> None:
+        off = length = None
+        if analysis.parts is not None:
+            off, length = self.spill_end, len(analysis.parts)
+            os.pwrite(self.spill_fd, analysis.parts, off)
+            self.spill_end += length
+        try:
+            self.db.execute(
+                "INSERT INTO rec (pos, rid, role, label, near, off, len) VALUES (?,?,?,?,?,?,?)",
+                (pos, rid, role, label, int(analysis.near_valid), off, length),
+            )
+        except sqlite3.IntegrityError:
+            raise _Mismatch from None
+        self.db.executemany(
+            "INSERT OR IGNORE INTO issue (pos, code) VALUES (?, ?)",
+            [(pos, code) for code in analysis.exact_codes],
+        )
+        if analysis.raw_valid:
+            self.keyed("h_raw", [(raw, pos)])
+        if analysis.normalized_valid:
+            self.keyed("h_norm", [(normalized, pos)])
+        if analysis.text_hash is None:
+            self.db.execute(
+                "INSERT OR IGNORE INTO issue (pos, code) VALUES (?, ?)", (pos, "unknown_content")
+            )
+        else:
+            self.keyed("h_text", [(analysis.text_hash, pos)])
+        if not analysis.near_valid:
+            self.db.execute("INSERT OR IGNORE INTO near_issue (pos) VALUES (?)", (pos,))
+        self.keyed("h_group", [(key, pos) for key in keys])
+        self.keyed("band", [(key, pos) for key in analysis.bands])
+
+    def parts(self, pos: int) -> tuple[str, str, tuple[str, ...], str]:
+        row = self.db.execute("SELECT off, len FROM rec WHERE pos = ?", (pos,)).fetchone()
+        text, goal, tools, template = json.loads(os.pread(self.spill_fd, row[1], row[0]))
+        return text, goal, tuple(tools), template
+
+    def entry(self, pos: int) -> sl._Entry:
+        rid, role, label = self.db.execute(
+            "SELECT rid, role, label FROM rec WHERE pos = ?", (pos,)
+        ).fetchone()
+        return sl._Entry(pos, rid, role, label, _PLACEHOLDER, frozenset())
+
+    def groups(self, table: str) -> Iterator[list[int]]:
+        """Each key's positions, keys in sorted order, positions ascending; singletons skipped."""
+        current: str | None = None
+        members: list[int] = []
+        for key, pos in self.db.execute(f"SELECT k, pos FROM {table} ORDER BY k, pos"):  # noqa: S608 -- closed table names
+            if key != current:
+                if len(members) > 1:
+                    yield members
+                current, members = key, []
+            members.append(pos)
+        if len(members) > 1:
+            yield members
+
+
+def _analysed(
+    pending: Iterable[
+        tuple[
+            tuple[int, str, str, str | None, str, str, tuple[str, ...]],
+            tuple[Mapping[str, object], str, str],
+        ]
+    ],
+    processes: int,
+) -> Iterator[tuple[tuple[int, str, str, str | None, str, str, tuple[str, ...]], _Analysis]]:
+    """`pending` analysed in order, in `processes` workers when > 1 (at most 2 x processes
+    batches in flight, so memory stays bounded)."""
+    batch: list[
+        tuple[
+            tuple[int, str, str, str | None, str, str, tuple[str, ...]],
+            tuple[Mapping[str, object], str, str],
+        ]
+    ] = []
+    if processes <= 1:
+        for meta, work in pending:
+            yield meta, _analyse(*work)
+        return
+    context = multiprocessing.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(processes, mp_context=context) as pool:
+        flight: list[
+            tuple[
+                list[tuple[int, str, str, str | None, str, str, tuple[str, ...]]],
+                concurrent.futures.Future[list[_Analysis]],
+            ]
+        ] = []
+
+        def submit() -> None:
+            metas = [meta for meta, _ in batch]
+            flight.append((metas, pool.submit(_analyse_batch, [w for _, w in batch])))
+            batch.clear()
+
+        for item in pending:
+            batch.append(item)
+            if len(batch) >= _BATCH:
+                submit()
+                while len(flight) >= 2 * processes:
+                    metas, future = flight.pop(0)
+                    yield from zip(metas, future.result(), strict=True)
+        if batch:
+            submit()
+        for metas, future in flight:
+            yield from zip(metas, future.result(), strict=True)
+
+
+def detect_split_leakage_streaming(
+    manifest: SplitManifest,
+    records: Iterable[sl.LeakageRecord],
+    *,
+    prior_sources: Sequence[sl.PriorQualificationSource] = (),
+    route: sl.EmbeddingRoute,
+    work_dir: Path,
+    thresholds: NearDuplicateThresholds = DEFAULT_THRESHOLDS,
+    max_semantic_partners: int = sl.DEFAULT_MAX_SEMANTIC_PARTNERS,
+    max_findings: int = sl.DEFAULT_MAX_FINDINGS,
+    processes: int = 1,
+) -> sl.LeakageReport:
+    """`detect_split_leakage` over a stream of records, one pass, bounded memory. The same
+    report, the same `LeakageEngineError` for malformed arguments (a non-`LeakageRecord` in the
+    stream or an empty stream included)."""
+    sl._validate_arguments(
+        (_PLACEHOLDER,), prior_sources, route, thresholds, max_semantic_partners, max_findings
+    )
+    if type(processes) is not int or not 1 <= processes <= 64:
+        raise sl.LeakageEngineError("processes must be an integer between 1 and 64")
+    directory = _private_dir(work_dir)
+    try:
+        return _scan(
+            directory,
+            manifest,
+            records,
+            prior_sources,
+            route,
+            thresholds,
+            max_semantic_partners,
+            max_findings,
+            processes,
+        )
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _scan(
+    directory: Path,
+    manifest: SplitManifest,
+    records: Iterable[sl.LeakageRecord],
+    prior_sources: Sequence[sl.PriorQualificationSource],
+    route: sl.EmbeddingRoute,
+    thresholds: NearDuplicateThresholds,
+    max_semantic_partners: int,
+    max_findings: int,
+    processes: int,
+) -> sl.LeakageReport:
+    try:
+        _verify_manifest(manifest)
+        manifest_ok = True
+    except SplitEngineError:
+        manifest_ok = False
+    scan = _Scan(directory)
+    try:
+        assigned = 0
+        if manifest_ok:
+            # Positions are the in-memory scan's: current records by (role order, record id).
+            # `ranked` keeps them in that order as they are inserted, so nothing is sorted here.
+            scan.db.executemany(
+                "INSERT OR IGNORE INTO ranked (role_index, rid, grp) VALUES (?, ?, ?)",
+                ((_ROLE_INDEX[role], rid, group) for rid, role, group in manifest.assignments),
+            )
+            scan.db.executemany(
+                "INSERT INTO assign (rid, pos, role, grp) VALUES (?, ?, ?, ?)",
+                (
+                    (rid, pos, ROLES[role_index], group)
+                    for pos, (role_index, rid, group) in enumerate(
+                        scan.db.execute(
+                            "SELECT role_index, rid, grp FROM ranked ORDER BY role_index, rid"
+                        )
+                    )
+                ),
+            )
+            scan.db.execute("DELETE FROM ranked")
+            assigned = len(manifest.assignments)
+        mismatch = False
+        streamed = 0
+
+        def pending() -> (
+            Iterator[
+                tuple[
+                    tuple[int, str, str, str | None, str, str, tuple[str, ...]],
+                    tuple[Mapping[str, object], str, str],
+                ]
+            ]
+        ):
+            nonlocal mismatch, streamed
+            for item in records:
+                if not isinstance(item, sl.LeakageRecord):
+                    raise sl.LeakageEngineError(
+                        "records must be a non-empty list or tuple of LeakageRecord"
+                    )
+                streamed += 1
+                if not manifest_ok or mismatch:
+                    continue
+                row = scan.db.execute(
+                    "SELECT pos, role, grp FROM assign WHERE rid = ?", (item.record_id,)
+                ).fetchone()
+                if row is None:
+                    mismatch = True
+                    continue
+                keys = (row[2], *item.group_keys)
+                yield (
+                    (
+                        row[0],
+                        item.record_id,
+                        row[1],
+                        None,
+                        item.record_sha256,
+                        item.normalized_sha256,
+                        keys,
+                    ),
+                    (item.content, item.record_sha256, item.normalized_sha256),
+                )
+            if streamed == 0:
+                raise sl.LeakageEngineError(
+                    "records must be a non-empty list or tuple of LeakageRecord"
+                )
+            if mismatch or not manifest_ok:
+                return
+            position = assigned
+            for source in sorted(prior_sources, key=lambda s: s.label):
+                for prior in sorted(source.records, key=lambda r: r.record_id):
+                    yield (
+                        (
+                            position,
+                            prior.record_id,
+                            source.role,
+                            source.label,
+                            prior.record_sha256,
+                            prior.normalized_sha256,
+                            prior.group_keys,
+                        ),
+                        (prior.content, prior.record_sha256, prior.normalized_sha256),
+                    )
+                    position += 1
+
+        for meta, analysis in _analysed(pending(), processes):
+            if mismatch:
+                continue  # the rest is still read: a malformed later item raises, as in memory
+            pos, rid, role, label, raw, normalized, keys = meta
+            try:
+                scan.store(
+                    pos,
+                    analysis,
+                    rid=rid,
+                    role=role,
+                    label=label,
+                    raw=raw,
+                    normalized=normalized,
+                    keys=keys,
+                )
+            except _Mismatch:
+                mismatch = True
+        if not manifest_ok:
+            return sl._failed("manifest_invalid")
+        current = scan.db.execute("SELECT count(*) FROM rec WHERE label IS NULL").fetchone()[0]
+        if mismatch or current != assigned or streamed != assigned:
+            return sl._failed("record_set_mismatch")
+        return _findings(scan, route, thresholds, max_semantic_partners, max_findings)
+    finally:
+        scan.close()
+
+
+def _findings(
+    scan: _Scan,
+    route: sl.EmbeddingRoute,
+    thresholds: NearDuplicateThresholds,
+    max_semantic_partners: int,
+    max_findings: int,
+) -> sl.LeakageReport:
+    collector = sl._Collector(max_findings)
+    issues: set[sl.LeakageIssue] = set()
+    for pos, code in scan.db.execute("SELECT pos, code FROM issue ORDER BY pos, code"):
+        entry = scan.entry(pos)
+        issues.add(
+            sl.LeakageIssue(
+                code=sl._ISSUE_BY_DETECTOR_CODE.get(code, "invalid_record"),
+                record_id=entry.record_id,
+                source_label=entry.label,
+            )
+        )
+
+    for method, table in (
+        ("exact_raw", "h_raw"),
+        ("canonical_normalized", "h_norm"),
+        ("text_normalized", "h_text"),
+        ("group", "h_group"),
+    ):
+        for members in scan.groups(table):
+            for a, b in sl._bucket_pairs([scan.entry(pos) for pos in members]):
+                if not collector.add(method, a, b):
+                    break
+
+    route_code = sl._route_code(route)
+    saturated = False
+    if route_code is None:
+        for (pos,) in scan.db.execute("SELECT pos FROM near_issue ORDER BY pos"):
+            entry = scan.entry(pos)
+            issues.add(
+                sl.LeakageIssue(
+                    code=sl._ISSUE_BY_DETECTOR_CODE["unknown_content"],
+                    record_id=entry.record_id,
+                    source_label=entry.label,
+                )
+            )
+        saturated = _semantic(scan, collector, thresholds, max_semantic_partners)
+
+    findings = tuple(sorted(collector.items.values(), key=lambda f: f.finding_id))
+    issue_list = tuple(sorted(issues, key=repr))
+    semantic_ran = route_code is None and not saturated
+    reason: str | None = None
+    if issue_list:
+        reason = "invalid_input"
+    elif route_code is not None:
+        reason = route_code
+    elif saturated:
+        reason = "semantic_scan_saturated"
+    elif collector.full:
+        reason = "finding_limit_exceeded"
+    run = (*sl.HASH_METHODS, *(sl.SEMANTIC_METHODS if semantic_ran else ()))
+    not_run = () if semantic_ran else sl.SEMANTIC_METHODS
+    report = sl.LeakageReport(
+        status="clear",
+        reason_code=reason,
+        findings=findings,
+        issues=issue_list,
+        methods_run=run,
+        methods_not_run=not_run,
+    )
+    return sl._sealed(replace(report, status=sl._derived_status(report)))
+
+
+def _semantic(
+    scan: _Scan,
+    collector: sl._Collector,
+    thresholds: NearDuplicateThresholds,
+    cap: int,
+) -> bool:
+    """FTF-0513's candidate generation (sorted bucket keys, positions ascending, a pair once,
+    no record past `cap` partners) and FTF-0518's scoring of every candidate. Returns whether a
+    record reached `cap` (the scan is then saturated, as in `detect_split_leakage`)."""
+    total = scan.db.execute("SELECT coalesce(max(pos) + 1, 0) FROM rec").fetchone()[0]
+    partners = array("I", bytes(4 * total))
+    add_pair = "INSERT OR IGNORE INTO pair (a, b) VALUES (?, ?)"
+    for members in scan.groups("band"):
+        # A record at the cap takes no new partner, so it is dropped from the walk; the pairs
+        # left are the in-memory scan's, in its order.
+        alive = members
+        index = 0
+        while index < len(alive):
+            a = alive[index]
+            if partners[a] < cap:
+                for b in alive[index + 1 :]:
+                    if partners[b] >= cap:
+                        continue
+                    if scan.db.execute(add_pair, (a, b)).rowcount == 1:
+                        partners[a] += 1
+                        partners[b] += 1
+                        if partners[a] >= cap:
+                            break
+            index += 1
+            if index % 256 == 0:
+                alive = alive[:index] + [p for p in alive[index:] if partners[p] < cap]
+
+    @lru_cache(maxsize=_FEATURE_CACHE)
+    def features(pos: int) -> tuple[nd._ConversationFeatures, tuple[float, ...]]:
+        built = nd._features_from_parts(*scan.parts(pos))
+        return built, nd._hashing_embedding(built.tokens)
+
+    cursor = scan.db.execute("SELECT a, b FROM pair ORDER BY a, b")
+    while chunk := cursor.fetchmany(4096):
+        for position_a, position_b in chunk:
+            features_a, embedding_a = features(position_a)
+            features_b, embedding_b = features(position_b)
+            char, token, cosine, structural = nd._pair_scores(
+                features_a, embedding_a, features_b, embedding_b
+            )
+            entry_a, entry_b = scan.entry(position_a), scan.entry(position_b)
+            scores = tuple(
+                sorted(
+                    (
+                        ("char_ngram_similarity", float(char)),
+                        ("embedding_cosine_similarity", float(cosine)),
+                        ("structural_match", 1.0 if structural else 0.0),
+                        ("token_jaccard_similarity", float(token)),
+                    )
+                )
+            )
+            by_name = dict(scores)
+            for method, score_name, threshold_name in sl._SEMANTIC_THRESHOLD_FIELDS:
+                if by_name[score_name] >= getattr(thresholds, threshold_name):
+                    collector.add(method, entry_a, entry_b, scores)
+            if structural:
+                collector.add("agent_trace_structural", entry_a, entry_b, scores)
+    return any(count >= cap for count in partners)

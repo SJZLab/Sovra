@@ -103,6 +103,7 @@ import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from operator import methodcaller
 
 __all__ = [
     "SUPPORTED_PURPOSES",
@@ -135,6 +136,8 @@ _MINHASH_FUNCTIONS = 32
 _LSH_BANDS = 16
 _LSH_ROWS_PER_BAND = _MINHASH_FUNCTIONS // _LSH_BANDS
 _EMBEDDING_DIMENSIONS = 256
+_MINHASH_SALTS = tuple(salt.to_bytes(4, "big") for salt in range(_MINHASH_FUNCTIONS))
+_DIGEST = methodcaller("digest")
 
 
 class NearDuplicateDetectionError(ValueError):
@@ -250,17 +253,17 @@ def _minhash_signature(shingles: frozenset[str]) -> tuple[int, ...]:
     of raising."""
     if not shingles:
         return tuple(0 for _ in range(_MINHASH_FUNCTIONS))
-    signature: list[int] = []
-    for salt in range(_MINHASH_FUNCTIONS):
-        salt_bytes = salt.to_bytes(4, "big")
-        min_value = min(
-            int.from_bytes(
-                hashlib.blake2b(salt_bytes + shingle.encode("utf-8")).digest()[:8], "big"
-            )
-            for shingle in shingles
+    # Each value is min over shingles of int(first 8 bytes of BLAKE2b(salt || shingle)). The
+    # smallest full digest (bytes compare lexicographically) has the smallest 8-byte prefix, so
+    # taking `min` over the digests and converting once gives the same value with the loop in C
+    # (FTF-0513-F1: about a third faster, bit-identical, proven in tests/tasks/test_ftf_0513_f1.py).
+    encoded = [shingle.encode("utf-8") for shingle in shingles]
+    return tuple(
+        int.from_bytes(
+            min(map(_DIGEST, map(hashlib.blake2b, map(salt.__add__, encoded))))[:8], "big"
         )
-        signature.append(min_value)
-    return tuple(signature)
+        for salt in _MINHASH_SALTS
+    )
 
 
 def _lsh_bucket_keys(signature: tuple[int, ...]) -> tuple[str, ...]:
@@ -408,13 +411,48 @@ def _extract_features(content: object) -> _ConversationFeatures:
     user_goal = _WHITESPACE_PATTERN.sub(" ", " ".join(user_goal_parts).lower()).strip()
     output_template = _output_template(" ".join(last_assistant_text_parts))
 
+    return _features_from_parts(normalized_text, user_goal, tuple(tool_sequence), output_template)
+
+
+def _features_from_parts(
+    normalized_text: str, user_goal: str, tool_sequence: tuple[str, ...], output_template: str
+) -> _ConversationFeatures:
+    """The features of one record from its four extracted parts. `_extract_features` ends here,
+    and FTF-0513-F1's streaming scan rebuilds a record's features from the same four parts it
+    spilled to disk, so both paths derive tokens and shingles with this one function."""
     return _ConversationFeatures(
         normalized_text=normalized_text,
         tokens=_tokenize_words(normalized_text),
         shingles=_char_ngrams(normalized_text),
         user_goal=user_goal,
-        tool_sequence=tuple(tool_sequence),
+        tool_sequence=tool_sequence,
         output_template=output_template,
+    )
+
+
+def _pair_scores(
+    features_a: _ConversationFeatures,
+    embedding_a: tuple[float, ...],
+    features_b: _ConversationFeatures,
+    embedding_b: tuple[float, ...],
+) -> tuple[float, float, float, bool]:
+    """Methods 4-7 for one candidate pair: character n-gram Jaccard, token Jaccard, embedding
+    cosine and the agent-trace structural match. `detect_near_duplicates` and FTF-0513-F1's
+    streaming scan both score every pair with this one function."""
+    character_ngram_similarity = _jaccard(features_a.shingles, features_b.shingles)
+    token_jaccard_similarity = _jaccard(frozenset(features_a.tokens), frozenset(features_b.tokens))
+    embedding_cosine_similarity = _cosine_similarity(embedding_a, embedding_b)
+    structural_match = (
+        features_a.tool_sequence == features_b.tool_sequence
+        and features_a.user_goal == features_b.user_goal
+        and features_a.output_template == features_b.output_template
+        and bool(features_a.tool_sequence or features_a.user_goal)
+    )
+    return (
+        character_ngram_similarity,
+        token_jaccard_similarity,
+        embedding_cosine_similarity,
+        structural_match,
     )
 
 
@@ -544,17 +582,12 @@ def detect_near_duplicates(
         item_a = valid[position_a]
         item_b = valid[position_b]
 
-        character_ngram_similarity = _jaccard(item_a.features.shingles, item_b.features.shingles)
-        token_jaccard_similarity = _jaccard(
-            frozenset(item_a.features.tokens), frozenset(item_b.features.tokens)
-        )
-        embedding_cosine_similarity = _cosine_similarity(item_a.embedding, item_b.embedding)
-        structural_match = (
-            item_a.features.tool_sequence == item_b.features.tool_sequence
-            and item_a.features.user_goal == item_b.features.user_goal
-            and item_a.features.output_template == item_b.features.output_template
-            and bool(item_a.features.tool_sequence or item_a.features.user_goal)
-        )
+        (
+            character_ngram_similarity,
+            token_jaccard_similarity,
+            embedding_cosine_similarity,
+            structural_match,
+        ) = _pair_scores(item_a.features, item_a.embedding, item_b.features, item_b.embedding)
 
         flagged_methods: set[str] = set()
         if character_ngram_similarity >= thresholds.character_ngram_similarity:
