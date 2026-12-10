@@ -1047,6 +1047,7 @@ INTERNAL_KEYS: dict[tuple[str, str], frozenset[str]] = {
         {
             "command",
             "depends_on",
+            "dns",
             "entrypoint",
             "healthcheck",
             "image",
@@ -1106,13 +1107,13 @@ INTERNAL_KEYS: dict[tuple[str, str], frozenset[str]] = {
         {"depends_on", "entrypoint", "healthcheck", "image", "networks", "secrets", "volumes"}
     ),
     (INTERNAL_COMPOSE, "factory-migrate"): frozenset(
-        {"build", "depends_on", "environment", "networks", "restart", "secrets"}
+        {"build", "depends_on", "dns", "environment", "networks", "restart", "secrets"}
     ),
     (INTERNAL_COMPOSE, "factory-buckets"): frozenset(
-        {"build", "depends_on", "environment", "networks", "restart", "secrets"}
+        {"build", "depends_on", "dns", "environment", "networks", "restart", "secrets"}
     ),
     (INTERNAL_COMPOSE, "upload-bucket"): frozenset(
-        {"build", "depends_on", "environment", "networks", "restart", "secrets", "volumes"}
+        {"build", "depends_on", "dns", "environment", "networks", "restart", "secrets", "volumes"}
     ),
     (INTERNAL_COMPOSE, "vllm"): frozenset(
         {
@@ -1134,6 +1135,7 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
         {
             "build",
             "depends_on",
+            "dns",
             "environment",
             "healthcheck",
             "networks",
@@ -1144,13 +1146,33 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
         }
     ),
     (INTERNAL_COMPOSE, "factory-web"): frozenset(
-        {"build", "healthcheck", "networks", "ports", "user"}
+        {"build", "dns", "healthcheck", "networks", "ports", "user"}
     ),
     (INTERNAL_COMPOSE, "training-worker"): frozenset(
-        {"build", "environment", "networks", "profiles", "restart", "secrets", "user", "volumes"}
+        {
+            "build",
+            "dns",
+            "environment",
+            "networks",
+            "profiles",
+            "restart",
+            "secrets",
+            "user",
+            "volumes",
+        }
     ),
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset(
-        {"build", "environment", "networks", "profiles", "restart", "secrets", "user", "volumes"}
+        {
+            "build",
+            "dns",
+            "environment",
+            "networks",
+            "profiles",
+            "restart",
+            "secrets",
+            "user",
+            "volumes",
+        }
     ),
     # FTF-0809-P3 (Control-plane ruling 2026-12-02): plain keys only -- no profile, no device, no
     # pid; `tmpfs` holds only the liveness file, at exactly ORPHAN_SWEEPER_TMPFS.
@@ -1158,6 +1180,7 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
         {
             "build",
             "depends_on",
+            "dns",
             "environment",
             "healthcheck",
             "networks",
@@ -1169,6 +1192,23 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
         }
     ),
 }
+# FTF-H027-P3c-3a (Control-plane ruling 2026-12-09): the services built from the Factory's own
+# images, and the one reused engine on a network that is not internal (the upload store's front
+# door), forward no name -- `dns` is exactly their own loopback; no other service sets it.
+INTERNAL_DNS = ["127.0.0.1"]
+INTERNAL_DNS_SERVICES = frozenset(
+    {
+        "factory-api",
+        "factory-web",
+        "factory-migrate",
+        "factory-buckets",
+        "training-worker",
+        "evaluation-worker",
+        "orphan-sweeper",
+        "upload-bucket",
+        "seaweedfs-upload",
+    }
+)
 ORPHAN_SWEEPER_TMPFS = ["/run/sovra-sweeper:size=64k,mode=0700,uid=10001,gid=10001"]
 INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "postgres"): frozenset({"data"}),
@@ -1584,7 +1624,7 @@ ALLOWED_TOP_RAW[INTERNAL_COMPOSE] = {
 }
 # files whose services are held to INTERNAL_SERVICE_NETWORKS instead of the default network
 ENUMERATED_NETWORK_FILES = frozenset({INTERNAL_COMPOSE})
-PRODUCT_EXTRA_KEYS = frozenset({"secrets", "profiles", "tmpfs"})
+PRODUCT_EXTRA_KEYS = frozenset({"secrets", "profiles", "tmpfs", "dns"})
 VLLM = (INTERNAL_COMPOSE, "vllm")
 # An environment key that names a credential; a *_SECRET_REF is a reference, never the value.
 _CREDENTIAL_ENV = re.compile(r"PASS|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE|CREDENTIAL", re.I)
@@ -1621,6 +1661,9 @@ def internal_network_violations(rel: str, name: str, keys: dict[str, Any]) -> li
     for net, members in FRONT_DOOR_NETWORKS.items():
         if names is not None and (net in names) != (name in members):
             found.append(f"{name}: {net} membership differs from the front doors {sorted(members)}")
+    dns = INTERNAL_DNS if rel == INTERNAL_COMPOSE and name in INTERNAL_DNS_SERVICES else None
+    if keys.get("dns") != dns:
+        found.append(f"{name}: dns {keys.get('dns')!r} is not {dns!r}")
     return found
 
 
@@ -2537,6 +2580,20 @@ def part_d_isolation() -> None:
                 volumes=[{"type": "bind", "source": "./boundary.json", "target": "/etc/x"}]
             ),
         ),
+    ]
+    # FTF-H027-P3c-3a: the Factory services' resolver option, by exact value.
+    p1b_faults += [
+        ("D-P3c3a-1", lambda c: c["services"]["factory-api"].pop("dns")),
+        ("D-P3c3a-2", lambda c: c["services"]["factory-web"].update(dns=["1.1.1.1"])),
+        (
+            "D-P3c3a-3",
+            lambda c: c["services"]["training-worker"].update(dns=["127.0.0.1", "10.0.0.2"]),
+        ),
+        ("D-P3c3a-4", lambda c: c["services"]["factory-migrate"].pop("dns")),
+        ("D-P3c3a-5", lambda c: c["services"]["mlflow"].update(dns=["127.0.0.1"])),
+        ("D-P3c3a-6", lambda c: c["services"]["orphan-sweeper"].update(dns="127.0.0.1")),
+        ("D-P3c3a-7", lambda c: c["services"]["seaweedfs-upload"].pop("dns")),
+        ("D-P3c3a-8", lambda c: c["services"]["upload-bucket"].update(dns=["8.8.8.8"])),
     ]
     for tag, mutate in p1b_faults:
         faulty = copy.deepcopy(internal_doc)
