@@ -220,8 +220,11 @@ def planted_corpus(
     rng = random.Random(seed)
     placed: list[tuple[sl.LeakageRecord, str, tuple[str, ...]]] = []
     roles = ("train", "validation", "development_eval", "final_qualification")
-    for i in range(total):
-        words = " ".join(sentence(rng, rng.randrange(20, 90)))
+    for i in range(total):  # background: unrelated records of varying length
+        words = " ".join(
+            hashlib.sha256(b"%d-%d-%d" % (seed, i, j)).hexdigest()[:8]
+            for j in range(rng.randrange(20, 90))
+        )
         placed.append((t18.synthetic_record(i, words), rng.choice(roles), (f"g{i}",)))
     expected: set[frozenset[str]] = set()
     for p in range(planted):
