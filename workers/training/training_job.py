@@ -43,7 +43,7 @@ code and nothing launched:
      audit event) -- never COMPLETED without a version. Packaging the same publication again is
      the same version, nothing new written.
 
-  7. FTF-0711-P1: a COMPLETED run's numeric metrics -- the trainer's per-step series and
+  8. FTF-0711-P1: a COMPLETED run's numeric metrics -- the trainer's per-step series and
      evaluations as FTF-0708-P1's strict parser accepted them, and the preflight step's peak
      memory per device -- are written as `sovra_app` (`training_run_metrics`, migration 0065)
      under the lease the run held, at its holder and fencing epoch, for the run's publication

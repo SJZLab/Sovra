@@ -794,6 +794,12 @@ def _refused(
         ),
     )
     check(f"{label}: launched {launched} trainer(s) ({_launches(job)})", _launches(job) == launched)
+    metrics = result.get("metrics")
+    check(
+        f"{label}: the metrics a finished run wrote are still reported, none for a run that never "
+        f"started (FTF-0711-P1: {metrics})",
+        (metrics or {}).get("status") == "RECORDED" if launched else metrics is None,
+    )
 
 
 def _refusal_cases(world: World, base_id: uuid.UUID) -> None:
@@ -843,6 +849,7 @@ def _refusal_cases(world: World, base_id: uuid.UUID) -> None:
         code == cli.EXIT_BLOCKED
         and (result.get("status"), result.get("code"), result.get("reason"))
         == ("FAILED", "lease_lost", "lease_unconfirmed_before_packaging")
+        and (result.get("metrics") or {}).get("status") == "RECORDED"
         and world.rows() == rows,
     )
     _outage_cases(world, base_id)
