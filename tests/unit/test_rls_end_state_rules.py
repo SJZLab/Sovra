@@ -179,6 +179,22 @@ TIED = {
         {2},
     ),
     # GOV-F2: every OR branch restricts
+    "a column equal to the value, the literal cast and parenthesised": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((subject)::text = ({_V_SUB})::text)"
+    ),
+    "the value on the left of the equality": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ({_V_SUB} IS NOT DISTINCT FROM subject)"
+    ),
+    "the table's own filter under an anti join": (
+        "Hash Anti Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n"
+        f"        Filter: (organization_id = {_V_ORG})\n"
+        f"  ->  Hash\n        ->  {_MEMBER}"
+    ),
+    "the second values restrict as the first do": (
+        "Seq Scan on end_state_probe datasets\n  Filter: ((subject)::text = "
+        f"{es.SECOND_VALUES['app.current_subject']})"
+    ),
     "every branch of an OR names a value": (
         f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
         f"((id)::text = {_V_SUB}))"
@@ -187,7 +203,10 @@ TIED = {
         f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
         "(SubPlan 1))\n  SubPlan 1\n    ->  Index Scan using ix on memberships m\n"
         "          Index Cond: ((organization_id = datasets.organization_id) AND "
-        f"(subject = {_V_SUB}))"
+        f"(subject = {_V_SUB}))",
+        set(),
+        "datasets",
+        {1},
     ),
     "an AND that holds an OR whose branches all restrict": (
         "Seq Scan on end_state_probe datasets\n  Filter: ((id IS NOT NULL) AND "
@@ -282,6 +301,61 @@ TIED = {
 }
 # A value named only where nothing ties it to the probed rows: it gates nothing per row.
 UNTIED = {
+    # GOV-F9: rows under an anti join are the ones that do NOT match
+    "an anti join on the membership": (
+        "Hash Anti Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        f"        ->  {_MEMBER}"
+    ),
+    "a semi join nested under an anti join": (
+        "Nested Loop Anti Join\n  ->  Seq Scan on end_state_probe datasets\n"
+        "  ->  Hash Semi Join\n        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on x y\n        ->  Hash\n"
+        f"              ->  {_MEMBER}"
+    ),
+    "a correlated SubPlan inside an anti join": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
+        "    ->  Merge Anti Join\n          ->  Index Scan using ix on memberships m\n"
+        "                Index Cond: ((organization_id = datasets.organization_id) AND "
+        f"(subject = {_V_SUB}))",
+        set(),
+        "datasets",
+        {1},
+    ),
+    # GOV-F10: a bare SubPlan the planner's tree does not show as an EXISTS (a scalar one)
+    "a correlated scalar SubPlan": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        "(SubPlan 1))\n  SubPlan 1\n    ->  Index Scan using ix on memberships m\n"
+        "          Index Cond: ((organization_id = datasets.organization_id) AND "
+        f"(subject = {_V_SUB}))"
+    ),
+    # GOV-F11: a branch that names the value without comparing a column with it
+    "a value concatenated, not compared": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        f"((name || {_V_ORG}) <> ''::text))"
+    ),
+    "a column not equal to the value": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id)::text <> {_V_ORG})"
+    ),
+    "a whole OR wrapped in IS TRUE": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: (((organization_id = {_V_ORG}) OR "
+        "(id IS NOT NULL)) IS TRUE)"
+    ),
+    "an anti join's own condition naming the value": (
+        f"Nested Loop Anti Join\n  Join Filter: (datasets.organization_id = {_V_ORG})\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Seq Scan on memberships m"
+    ),
+    "an anti join inside a hashed SubPlan": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (hashed SubPlan 2)\n  SubPlan 2\n"
+        "    ->  Hash Anti Join\n          ->  Seq Scan on x y\n          ->  Hash\n"
+        "                ->  Index Scan using ix on memberships m\n"
+        f"                      Index Cond: (subject = {_V_SUB})",
+        {2},
+    ),
+    "a value compared with two literals in one term": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id)::text = "
+        f"COALESCE({_V_ORG}, 'x'::text))"
+    ),
     # an InitPlan, even one that is "no rows", gates the scan once: never a row filter
     "an OR branch that is an InitPlan false whatever the row": (
         f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $0)\n"
@@ -515,8 +589,13 @@ UNTIED = {
 
 def _judge(case):
     case = case if isinstance(case, tuple) else (case,)
-    plan, ties, alias = case + (set(), "datasets")[len(case) - 1 :]
-    return es._context_filters_rows(plan, alias, frozenset(f"SubPlan {n}" for n in ties))
+    plan, ties, alias, exists = case + (set(), "datasets", set())[len(case) - 1 :]
+    return es._context_filters_rows(
+        plan,
+        alias,
+        frozenset(f"SubPlan {n}" for n in ties),
+        frozenset(f"SubPlan {n}" for n in exists),
+    )
 
 
 @pytest.mark.parametrize("case", TIED.values(), ids=list(TIED))
@@ -608,6 +687,50 @@ def _io(node):
 )
 def test_the_planner_tree_shows_which_hashed_subplans_test_a_column_of_the_row(tree, tied):
     assert es.hashed_ties("{PLANNEDSTMT :subplans (" + tree + ")}") == tied
+
+
+@pytest.mark.parametrize(
+    "tree,found",
+    [
+        (_subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 0 "), ["SubPlan 2"]),
+        (
+            _subplan(_test(_VAR), number=12).replace(":subLinkType 2 ", ":subLinkType 0 "),
+            ["SubPlan 12"],
+        ),
+        (
+            _subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 0 ").replace(" ", "\n "),
+            ["SubPlan 2"],
+        ),
+        (_subplan(_test(_VAR)), []),  # ANY: the hashed path judges it
+        (  # one scalar SubPlan, one EXISTS: only the EXISTS
+            _subplan(_test(_VAR), number=1).replace(":subLinkType 2 ", ":subLinkType 4 ")
+            + " "
+            + _subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 0 "),
+            ["SubPlan 2"],
+        ),
+        (_subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 4 "), []),  # scalar
+        (_subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 1 "), []),  # ALL
+        ("{SEQSCAN :plan_node_id 0}", []),
+    ],
+)
+def test_the_planner_tree_shows_which_subplans_are_exists_tests(tree, found):
+    assert es.exists_subplans("{PLANNEDSTMT :subplans (" + tree + ")}") == found
+
+
+def test_the_nodes_under_an_anti_join_are_marked():
+    plan = (
+        "Hash Join\n  ->  Hash Anti Join\n        ->  Seq Scan on end_state_probe datasets\n"
+        "        ->  Hash\n              ->  Seq Scan on memberships m\n"
+        "  ->  Seq Scan on organizations o"
+    )
+    assert [(n["alias"], n["anti"]) for n in es._plan_nodes(plan)] == [
+        (None, False),
+        (None, True),
+        ("datasets", True),
+        (None, True),
+        ("m", True),
+        ("o", False),
+    ]
 
 
 def test_the_policy_s_own_alias_names_the_table_in_its_plan():
@@ -1005,6 +1128,14 @@ NARROWING = [
         plan="Index Scan using x on end_state_probe datasets\n  Index Cond: (organization_id = "
         f"({es.PRESENT_VALUES['app.current_organization_id']})::uuid)"
     ),
+    # a correlated SubPlan the planner's tree shows is an EXISTS
+    lambda s: _p(s)["partial_context"][4].update(
+        plan="Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
+        "    ->  Index Scan using ix on memberships m\n"
+        "          Index Cond: ((organization_id = datasets.organization_id) AND "
+        f"(subject = {_V_SUB}))",
+        exists=["SubPlan 1"],
+    ),
     # a hashed SubPlan the planner's tree shows testing a column of the row
     lambda s: _p(s)["partial_context"][4].update(
         plan=_HASHED.format(test="(hashed SubPlan 2)"), ties=["SubPlan 2"]
@@ -1064,11 +1195,20 @@ def test_the_sets_that_widen_the_rule_are_as_reviewed():
     assert es.APP_ROLE == "sovra_app"
     assert es.REVIEWED_LOGIN_ROLES == frozenset({"sovra_app"})
     assert es.ABSENT_CONTEXT == (("absent", "NULL::text"), ("empty", "''::text"))
-    assert set(es.PRESENT_VALUES) == es.REVIEWED_SETTINGS
-    # every combination with at least one setting set and at least one absent, once each
+    assert set(es.PRESENT_VALUES) == set(es.SECOND_VALUES) == es.REVIEWED_SETTINGS
+    # every combination with at least one setting set, once with each set of values
     combos = es.partial_contexts()
-    assert len(combos) == 2 ** len(es.REVIEWED_SETTINGS) - 1
-    assert len({frozenset(v) for _, v in combos}) == len(combos)
+    assert len(combos) == 2 * (2 ** len(es.REVIEWED_SETTINGS) - 1)
+    assert len({frozenset(v.items()) for _, v in combos}) == len(combos)
+    assert len({label for label, _ in combos}) == len(combos)
+    for _, values in combos:
+        assert set(values.values()) <= set(es.PRESENT_VALUES.values()) or set(
+            values.values()
+        ) <= set(es.SECOND_VALUES.values())
+    # the second values differ in shape where the type allows: a subject or issuer is not a UUID
+    for setting in ("app.current_subject", "app.current_issuer"):
+        first, second = es.PRESENT_VALUES[setting], es.SECOND_VALUES[setting]
+        assert len(first) != len(second) and "-" not in second
     assert all(0 < len(v) for _, v in combos)
     assert any(len(v) == len(es.REVIEWED_SETTINGS) for _, v in combos)  # all of them set
 
