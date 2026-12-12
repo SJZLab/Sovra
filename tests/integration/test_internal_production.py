@@ -298,20 +298,15 @@ EVIDENCE_DNS_FORWARDING = "no_answer"
 # Declared destinations the collector does not reach from the API pod at L05, with the cause
 # class it records, as observed in CI on this placement (PR #1345). Each fails its check and the
 # probe reads failed. Pinned as observed, never softened; each is explained:
-# - preview `api` (timed_out): the manifest declares the API's own Service, and the chart's
-#   NetworkPolicy gives the API pod no egress to itself (default deny drops it).
-# - identity `identity-provider`, gateway `litellm` (tls_other): provided hosts; CI deploys a TCP
-#   stub for each (L09) that accepts the connection, reads the client's first bytes and closes
-#   without answering, so the TLS handshake ends at end-of-stream (a close before the read
-#   would sometimes be a reset instead).
 # - secrets `openbao` (timed_out): at L05 OpenBao is uninitialised and NotReady by design, and
 #   its Service publishes no NotReady pod, so nothing answers behind the Service address (the
 #   timeout is what CI observed; which component drops the dial was not established). L12
 #   shows the same check reach it once unsealed.
+# Since FTF-H027-P3c-3b no other destination is pinned: `preview` declares nothing (the API's own
+# Service was a declaration with no caller), and the identity provider and gateway stand-ins are
+# TLS peers that answer HTTP with a certificate the API trusts (STUB_MANIFEST), so both are
+# reached. They were `unreachable:tls_other` against the plain TCP stub before.
 EVIDENCE_UNREACHED = {
-    "preview_routed": {"api": "unreachable:timed_out"},
-    "identity_routed": {"identity-provider": "unreachable:tls_other"},
-    "gateway_routed": {"litellm": "unreachable:tls_other"},
     "secrets_routed": {"openbao": "unreachable:timed_out"},
 }
 # The collector's own routed check for `secrets`, run inside the API pod.
@@ -3817,9 +3812,15 @@ def create_secrets() -> dict[str, dict[str, str]]:
 
 
 STUB = "sovra-provided-stub"
-# One TCP listener outside the release standing in for the organisation's identity provider (9443)
-# and LiteLLM gateway (4000); 9444 is a port the API's egress must NOT reach. Headless Services, so
-# the names resolve to the pod's own address (the network the chart is installed with).
+STUB_TLS_SECRET = "sovra-provided-stub-tls"
+# One pod outside the release standing in for the organisation's identity provider (9443) and
+# LiteLLM gateway (4000); 9444 is a port the API's egress must NOT reach. Headless Services, so the
+# names resolve to the pod's own address (the network the chart is installed with).
+# FTF-H027-P3c-3b: 9443 and 4000 are real TLS peers that answer HTTP (404 to every request), with a
+# certificate for both names from the proof's own CA (proof_ca: the one CA standing in for the
+# organisation's PKI, which also signs the upload store). The API pod trusts that CA through its
+# trust bundle (the upload store's CA mount), so the per-deployment evidence's identity and gateway
+# routed checks reach a peer that completes the handshake and answers. 9444 stays a plain listener.
 STUB_MANIFEST = f"""
 apiVersion: v1
 kind: Pod
@@ -3838,26 +3839,35 @@ spec:
       securityContext:
         allowPrivilegeEscalation: false
         capabilities: {{drop: [ALL]}}
+      volumeMounts:
+        - {{name: tls, mountPath: /etc/stub-tls, readOnly: true}}
       command:
         - python3
         - -c
         - |
-          import socket, threading
-          def serve(port):
+          import http.server, socket, ssl, threading
+          class Answer(http.server.BaseHTTPRequestHandler):
+              def _answer(self):
+                  self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+              do_GET = do_POST = do_HEAD = _answer
+              def log_message(self, *args):
+                  pass
+          def tls(port):
+              server = http.server.ThreadingHTTPServer(("0.0.0.0", port), Answer)
+              ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              ctx.load_cert_chain("/etc/stub-tls/tls.crt", "/etc/stub-tls/tls.key")
+              server.socket = ctx.wrap_socket(server.socket, server_side=True)
+              server.serve_forever()
+          def plain(port):
               s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
               s.bind(("0.0.0.0", port)); s.listen(16)
               while True:
-                  c, _ = s.accept()
-                  # Read what the client sends first, then close: a TLS client always sees its
-                  # handshake end (never a reset from unread bytes), a plain dial sees a close.
-                  try:
-                      c.settimeout(2); c.recv(65536)
-                  except OSError:
-                      pass
-                  c.close()
-          for port in (4000, 9444):
-              threading.Thread(target=serve, args=(port,), daemon=True).start()
-          serve(9443)
+                  c, _ = s.accept(); c.close()
+          threading.Thread(target=tls, args=(4000,), daemon=True).start()
+          threading.Thread(target=plain, args=(9444,), daemon=True).start()
+          tls(9443)
+  volumes:
+    - {{name: tls, secret: {{secretName: {STUB_TLS_SECRET}}}}}
 ---
 apiVersion: v1
 kind: Service
@@ -4019,8 +4029,20 @@ def dns_live() -> None:
     )
 
 
-def start_stub() -> str:
-    """Start the identity-provider / gateway stub; return the /32 the chart is installed with."""
+def start_stub(ca: Path) -> str:
+    """Start the identity-provider / gateway stub, its certificate from the proof CA in `ca`;
+    return the /32 the chart is installed with."""
+    proof_cert(ca, "stub", "sovra-provided-stub", ["DNS:sovra-idp-stub", "DNS:sovra-litellm-stub"])
+    out = kube(
+        "create",
+        "secret",
+        "tls",
+        STUB_TLS_SECRET,
+        f"--cert={ca / 'stub.pem'}",
+        f"--key={ca / 'stub.key'}",
+    )
+    if out.returncode != 0:
+        raise SystemExit(f"stub secret: {out.stderr[-500:]}")
     out = kube("apply", "-f", "-", inp=STUB_MANIFEST, timeout=120)
     if out.returncode != 0:
         raise SystemExit(f"stub apply failed: {out.stderr[-1000:]}")
@@ -4103,81 +4125,77 @@ spec:
 """
 
 
-def start_upload_store() -> str:
-    """Start the upload store's stand-in; return the /32 the chart is installed with."""
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp)
-        (d / "node.ext").write_text(
-            "basicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-            "extendedKeyUsage=serverAuth,clientAuth\n"
-            f"subjectAltName=DNS:{UPLOAD_STORE},DNS:localhost,IP:127.0.0.1\n",
-            encoding="utf-8",
-        )
-        for args in (
+def proof_ca(ca: Path) -> None:
+    """The proof's own CA in `ca` (ca.pem, ca.key), standing in for the organisation's PKI: it
+    signs the upload store's certificate and (FTF-H027-P3c-3b) the identity-provider / gateway
+    stand-in's. Its key never leaves the runner's temporary directory."""
+    run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:3072",
+            "-nodes",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=sovra-upload-proof-ca",
+            "-addext",
+            "basicConstraints=critical,CA:true",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True,
+        timeout=120,
+        cwd=str(ca),
+    )
+
+
+def proof_cert(ca: Path, stem: str, cn: str, sans: list[str]) -> None:
+    """A server certificate `<stem>.pem` / `<stem>.key` from the proof CA, for exactly `sans`."""
+    (ca / f"{stem}.ext").write_text(
+        "basicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth,clientAuth\n"
+        f"subjectAltName={','.join(sans)}\n",
+        encoding="utf-8",
+    )
+    for args in (
+        ["req", "-newkey", "rsa:3072", "-nodes", "-keyout", f"{stem}.key"]
+        + ["-out", f"{stem}.csr", "-subj", f"/CN={cn}"],
+        ["x509", "-req", "-in", f"{stem}.csr", "-CA", "ca.pem", "-CAkey", "ca.key"]
+        + ["-CAcreateserial", "-days", "2", "-extfile", f"{stem}.ext", "-out", f"{stem}.pem"],
+    ):
+        run(["openssl", *args], check=True, timeout=120, cwd=str(ca))
+
+
+def start_upload_store(ca: Path) -> str:
+    """Start the upload store's stand-in, its certificate from the proof CA in `ca`; return the
+    /32 the chart is installed with."""
+    proof_cert(
+        ca,
+        "node",
+        "sovra-seaweedfs-upload",
+        [f"DNS:{UPLOAD_STORE}", "DNS:localhost", "IP:127.0.0.1"],
+    )
+    for name, files in (
+        (UPLOAD_CA_SECRET, [f"ca.crt={ca / 'ca.pem'}"]),
+        (
+            UPLOAD_TLS_SECRET,
             [
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:3072",
-                "-nodes",
-                "-keyout",
-                "ca.key",
-                "-out",
-                "ca.pem",
-                "-days",
-                "2",
-                "-subj",
-                "/CN=sovra-upload-proof-ca",
-                "-addext",
-                "basicConstraints=critical,CA:true",
-                "-addext",
-                "keyUsage=critical,keyCertSign,cRLSign",
+                f"node.pem={ca / 'node.pem'}",
+                f"node.key={ca / 'node.key'}",
+                f"ca.pem={ca / 'ca.pem'}",
             ],
-            [
-                "req",
-                "-newkey",
-                "rsa:3072",
-                "-nodes",
-                "-keyout",
-                "node.key",
-                "-out",
-                "node.csr",
-                "-subj",
-                "/CN=sovra-seaweedfs-upload",
-            ],
-            [
-                "x509",
-                "-req",
-                "-in",
-                "node.csr",
-                "-CA",
-                "ca.pem",
-                "-CAkey",
-                "ca.key",
-                "-CAcreateserial",
-                "-days",
-                "2",
-                "-extfile",
-                "node.ext",
-                "-out",
-                "node.pem",
-            ],
-        ):
-            run(["openssl", *args], check=True, timeout=120, cwd=tmp)
-        for name, files in (
-            (UPLOAD_CA_SECRET, [f"ca.crt={d / 'ca.pem'}"]),
-            (
-                UPLOAD_TLS_SECRET,
-                [
-                    f"node.pem={d / 'node.pem'}",
-                    f"node.key={d / 'node.key'}",
-                    f"ca.pem={d / 'ca.pem'}",
-                ],
-            ),
-        ):
-            out = kube("create", "secret", "generic", name, *(f"--from-file={f}" for f in files))
-            if out.returncode != 0:
-                raise SystemExit(f"upload store secret {name}: {out.stderr[-500:]}")
+        ),
+    ):
+        out = kube("create", "secret", "generic", name, *(f"--from-file={f}" for f in files))
+        if out.returncode != 0:
+            raise SystemExit(f"upload store secret {name}: {out.stderr[-500:]}")
     out = kube(
         "create",
         "configmap",
@@ -7745,7 +7763,10 @@ def run_live() -> int:
         build_and_load(tag)
         creds = create_secrets()
         start_dns_stand_in()
-        extra = stub_values(start_stub(), start_upload_store())
+        with tempfile.TemporaryDirectory() as ca_dir:
+            ca = Path(ca_dir)
+            proof_ca(ca)
+            extra = stub_values(start_stub(ca), start_upload_store(ca))
         install(tag, extra)
         live(creds)
         upload_live(creds, tag)

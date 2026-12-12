@@ -62,7 +62,7 @@ The placement runs with the private boundary enforced. `boundary.json` is the co
 | `registry` | `mlflow:5000` | `data` + `control` (10.231.0.0/23) |
 | `history` | `temporal:7233` (tcp) | `data` + `control` |
 | `review` | `argilla-server:6900` | `data` + `review` + `control` (10.231.0.0/22) |
-| `secrets` | `openbao:8200` | `secrets` (10.231.4.0/24) |
+| `secrets` | none (FTF-H027-P3c-3b): no Factory process calls OpenBao in this placement, and none joins its network | |
 
 **Which processes enforce it.** These services read the manifest at `/etc/sovra/boundary.json` (`SOVRA_PRIVATE_BOUNDARY`): `factory-api`, `training-worker`, `evaluation-worker` and `orphan-sweeper`. The manifest is mounted read-only from `${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}`.
 

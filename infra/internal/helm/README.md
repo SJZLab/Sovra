@@ -40,7 +40,7 @@ NetworkPolicies allow exactly those links:
 | `provided.identityProvider` (`host`, `port`, `network`) | `identity` | the API only, an ipBlock of its network on its port |
 | `provided.modelGateway` (`host`, `port`, `network`) | `gateway` | the API only, an ipBlock of its network on its port |
 | `provided.browserOrigin` (`scheme`, `host`, `port`, `network`) | `browser`: the origin browsers call the API from, exactly `settings.publicWebOrigin` (FTF-H027-P3c-1a); left empty, the API refuses to start | none: an origin, never dialled |
-| `clusterServiceNetwork` | `preview` (the API itself); `registry` (MLflow, `mlflow:5443`); `secrets` (OpenBao, `openbao:8200`); `review` (Argilla, `argilla:6900`); `history` (Temporal, `temporal:7233`) | the API only, to MLflow, OpenBao, Argilla and Temporal by pod label |
+| `clusterServiceNetwork` | `registry` (MLflow, `mlflow:5443`); `secrets` (OpenBao, `openbao:8200`); `review` (Argilla, `argilla:6900`); `history` (Temporal, `temporal:7233`) | the API only, to MLflow, OpenBao, Argilla and Temporal by pod label |
 | `clusterPodNetwork` | none | none; required without the stand-ins, when no provided network (stores, identity provider, gateway) may overlap it or `clusterServiceNetwork` |
 
 `provided.network` must be the network the stores' addresses are actually in: an egress ipBlock

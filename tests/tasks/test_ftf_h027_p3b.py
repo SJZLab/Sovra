@@ -97,7 +97,8 @@ EXPECTED: dict[str, set[tuple[str, str, str, int, str]]] = {
     "training": {("object-store", "http", "seaweedfs-factory", 8333, "10.231.0.0/24")},
     "registry": {("mlflow", "http", "mlflow", 5000, "10.231.0.0/23")},
     "history": {("temporal", "tcp", "temporal", 7233, "10.231.0.0/23")},
-    "secrets": {("openbao", "http", "openbao", 8200, "10.231.4.0/24")},
+    # FTF-H027-P3c-3b (ruling, option A): nothing on `secrets` -- no Factory process calls OpenBao
+    # in this placement, and the API stays off its network (FTF-0803 D198).
     "review": {("argilla", "http", "argilla-server", 6900, "10.231.0.0/22")},
     # FTF-H027-P3c-1a: `browser` is the origin browsers call the API from (the compose file's
     # default front door), not a placement service; tests/tasks/test_ftf_h027_p3c1a.py pins it.
@@ -169,6 +170,11 @@ def test_manifest() -> None:
         cid,
         "identity and gateway are empty: the operator declares their own",
         doc["surfaces"]["identity"] == [] and doc["surfaces"]["gateway"] == [],
+    )
+    check(
+        cid,
+        "secrets is empty: no Factory process calls OpenBao in this placement (FTF-H027-P3c-3b)",
+        doc["surfaces"]["secrets"] == [],
     )
     compose = _compose()
     services = compose["services"]

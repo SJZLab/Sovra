@@ -35,8 +35,9 @@ threat_model_exclusions:
   - ciphertext_only_capture
 surfaces:
   source: []
-  preview:
-    - {name: api, scheme: http, host: 127.0.0.1, port: 8080, network: 127.0.0.1/32}
+  # FTF-H027-P3c-3b: nothing dials the API through the boundary (the one preview caller reads the
+  # customer's source, on `source`), so `preview` declares nothing.
+  preview: []
   data:
     - {name: object-store, scheme: http, host: 127.0.0.1, port: 8333, network: 127.0.0.1/32}
     - {name: postgres, scheme: tcp, host: 127.0.0.1, port: 5432, network: 127.0.0.1/32}
