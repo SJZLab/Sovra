@@ -176,7 +176,11 @@ def register(
     )
     del engine_key, management_key
     if answer.state != "registered":
-        return refused(answer.state.upper(), answer.code)
+        # only the gateway client's typed answers are recorded as given; anything else is a
+        # failure with a code, never a state taken from the answer
+        if answer.state == "blocked" and answer.code:
+            return refused("BLOCKED", answer.code)
+        return refused("FAILED", answer.code or "gateway_registration_failed")
     store.finish(binding, observed="registering", state="registered", gateway_model_id=model_id)
     return RegistrationOutcome("REGISTERED", None, str(binding), alias, model_id)
 

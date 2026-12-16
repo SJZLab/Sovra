@@ -1,5 +1,5 @@
 """Gateway alias bindings: the record of each registration of a served deployment in the
-organization's LiteLLM gateway (FTF-1006-P3a; migration 0066).
+organization's LiteLLM gateway (FTF-1006-P3a; migration 0068).
 
 Every call runs in the caller's one tenant-scoped transaction, so another organization's binding,
 deployment or connection is invisible by row-level security. A binding never holds a key.

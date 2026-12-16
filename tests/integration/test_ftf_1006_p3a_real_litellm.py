@@ -3,7 +3,7 @@
 # ruff: noqa: E501
 """FTF-1006-P3a real proof: a ready deployment registered as a candidate alias in a REAL LiteLLM
 proxy (the pinned test release; tests/integration/litellm_proxy_harness.py), with real Postgres
-(migration 0066, read and written through the restricted `sovra_app` role).
+(migration 0068, read and written through the restricted `sovra_app` role).
 
 Driven through the real entry points:
 
@@ -300,7 +300,7 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
     from h012_tls_fixture import make_ca
 
     migrated = route_proof._run_migration(owner_dsn)
-    check(f"alembic upgrade head (0066) runs ({migrated.returncode})", migrated.returncode == 0)
+    check(f"alembic upgrade head (0068) runs ({migrated.returncode})", migrated.returncode == 0)
     if migrated.returncode != 0:
         print(migrated.stderr[-2000:])
         sys.exit(1)

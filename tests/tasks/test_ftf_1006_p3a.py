@@ -22,7 +22,7 @@ Proven here without a database or a network gateway, each on the real code:
 The real LiteLLM proxy and Postgres proof is tests/integration/test_ftf_1006_p3a_real_litellm.py.
 """
 
-# mypy: disable-error-code="no-untyped-call,no-any-return,attr-defined,arg-type,union-attr,index,var-annotated,func-returns-value,exit-return,return-value,assignment,no-redef,list-item"
+# mypy: disable-error-code="no-untyped-call,no-any-return,attr-defined,arg-type,union-attr,index,var-annotated,func-returns-value,exit-return,return-value,assignment,no-redef,list-item,misc"
 # ruff: noqa: E501
 from __future__ import annotations
 
@@ -1828,7 +1828,7 @@ def test_stop_closes_bindings_only_when_terminated() -> None:
         )
 
 
-# -- migration 0066, as alembic renders it offline ---------------------------------------------
+# -- migration 0068, as alembic renders it offline ---------------------------------------------
 
 
 def _alembic_sql(action: str, revisions: str) -> str:
@@ -1849,17 +1849,17 @@ def _alembic_sql(action: str, revisions: str) -> str:
     return result.stdout
 
 
-def test_migration_0066_offline() -> None:
-    up = _alembic_sql("upgrade", "0065_training_run_metrics:0066_gateway_alias_bindings")
-    down = _alembic_sql("downgrade", "0066_gateway_alias_bindings:0065_training_run_metrics")
+def test_migration_0068_offline() -> None:
+    up = _alembic_sql("upgrade", "0067_training_metric_attempts:0068_gateway_alias_bindings")
+    down = _alembic_sql("downgrade", "0068_gateway_alias_bindings:0067_training_metric_attempts")
     check(
-        "0066 adds the deployment's engine key reference and makes it immutable in the lifecycle trigger",
+        "0068 adds the deployment's engine key reference and makes it immutable in the lifecycle trigger",
         "ALTER TABLE serving_deployments ADD COLUMN engine_key_ref VARCHAR(512);" in up
         and "OR NEW.engine_key_ref IS DISTINCT FROM OLD.engine_key_ref OR NOT ((OLD.state = NEW.state"
         in up,
     )
     check(
-        "0066 adds the nullable management reference and the (organization_id, id) key the bindings point at",
+        "0068 adds the nullable management reference and the (organization_id, id) key the bindings point at",
         "ALTER TABLE litellm_connections ADD COLUMN management_secret_ref VARCHAR(512);" in up
         and "ADD CONSTRAINT uq_litellm_connections_org_id UNIQUE (organization_id, id)" in up,
     )
@@ -2109,6 +2109,98 @@ def test_gateway_ports() -> None:
         )
     finally:
         det.detect_registration_capability, gmr_mod.register_model, gmr_mod.unregister_model = saved
+
+
+def test_states_compared_exactly() -> None:
+    """Every state the registration reads is compared exactly as recorded: a variant in case or
+    spacing is not the expected state, so it never opens a path."""
+    for label, store, calls, code in (
+        (
+            "a deployment state READY",
+            Store(deployment_row=Deployment(state="READY")),
+            Calls(),
+            "deployment_not_ready",
+        ),
+        (
+            "a connection status ACTIVE",
+            Store(connection_row=Connection(status="ACTIVE")),
+            Calls(),
+            "connection_not_active",
+        ),
+        (
+            "a provider LOCAL_NVIDIA",
+            Store(deployment_row=Deployment(serving_provider="LOCAL_NVIDIA")),
+            Calls(),
+            "engine_key_not_readable_by_controller",
+        ),
+        (
+            "a capability MANAGEMENT_CAPABLE",
+            Store(),
+            Calls(capability="MANAGEMENT_CAPABLE"),
+            "management_key_unavailable",
+        ),
+    ):
+        outcome = run_register(store, calls)
+        check(
+            f"{label} is not the expected state: BLOCKED {code}",
+            outcome.status == "BLOCKED" and outcome.code == code and not outcome.ok,
+        )
+    store, calls = Store(), Calls(gateway_answer=gmr.GatewayAnswer("REGISTERED"))
+    outcome = run_register(store, calls)
+    check(
+        "a gateway answer REGISTERED (not exactly registered) is never recorded as registered",
+        not outcome.ok and all(f.get("state") != "registered" for _, f in store.finished),
+    )
+    for answer, expected in (
+        (gmr.GatewayAnswer("REGISTERED"), ("FAILED", "gateway_registration_failed")),
+        (gmr.GatewayAnswer("blocked"), ("FAILED", "gateway_registration_failed")),
+        (gmr.GatewayAnswer("failed"), ("FAILED", "gateway_registration_failed")),
+        (gmr.GatewayAnswer("weird", "gateway_unavailable"), ("FAILED", "gateway_unavailable")),
+    ):
+        store = Store()
+        outcome = run_register(store, Calls(gateway_answer=answer))
+        check(
+            f"an untyped gateway answer {answer} is recorded {expected}, never a state taken from it",
+            (outcome.status, outcome.code) == expected
+            and store.finished[-1][1]
+            == {"observed": "registering", "state": "failed", "failure_code": expected[1]},
+        )
+    live = Live(uuid.uuid4(), "c1", "sovra-1")
+    store = Store(live_rows=[live])
+    outcomes = gr.unregister(
+        store=store,
+        resolve=Calls().resolve,
+        gateway_unregister=lambda **_: gmr.GatewayAnswer("UNREGISTERED"),
+        deployment_id=DEPLOYMENT,
+    )
+    check(
+        "an unregister answer UNREGISTERED (not exactly unregistered) is recorded unregister_failed",
+        [o.status for o in outcomes] == ["FAILED"]
+        and store.finished[0][1]["state"] == "unregister_failed",
+    )
+
+
+def test_registration_store_from_environment() -> None:
+    from workers.deploy import gateway_registration_binding as gb
+
+    built: list[Any] = []
+    saved = (gb.create_platform_engine, gb.install_tenant_pool_reset_guard)
+    gb.create_platform_engine = lambda url: built.append(url) or "engine"
+    gb.install_tenant_pool_reset_guard = lambda engine: built.append(("guard", engine))
+    try:
+        org = uuid.uuid4()
+        store = gb.SqlRegistrationStore.from_environment(
+            {"SOVRA_DATABASE_URL": "postgresql+psycopg://app@db/x"}, org, request_id="req-42"
+        )
+        check(
+            "from the environment: the app-role URL, the tenant pool guard, this organization and request id",
+            built == ["postgresql+psycopg://app@db/x", ("guard", "engine")]
+            and store._context.organization_id == org
+            and store._actor.request_id == "req-42"
+            and store._actor.actor_id == "gateway-registration",
+        )
+    finally:
+        gb.create_platform_engine, gb.install_tenant_pool_reset_guard = saved
 
 
 def main() -> None:

@@ -53,7 +53,7 @@ after `serving start` reports ready. The rollout flow will call it (follow-up FT
   reference.
 - **BYOC.** A BYOC deployment's key lives in the operator's cluster Secret, which the
   controller cannot read: `engine_key_not_readable_by_controller` (follow-up FTF-1006-F2).
-- **Outcomes.** Each attempt is a `gateway_alias_bindings` row (migration 0066). It is
+- **Outcomes.** Each attempt is a `gateway_alias_bindings` row (migration 0068). It is
   `registered` only after `GET /model/info` reads back this alias, id, model and api base;
   otherwise `blocked` or `failed` with a typed code, never success. A gateway outage never
   affects serving. `serving unregister`, and `serving stop` best effort, delete the gateway's

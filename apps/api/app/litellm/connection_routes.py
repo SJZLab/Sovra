@@ -495,7 +495,7 @@ def build_litellm_connection_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)
 
     @router.delete(_ITEM_PATH)
     async def revoke(

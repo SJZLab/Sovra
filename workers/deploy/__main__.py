@@ -638,7 +638,7 @@ def _main(
     else:
         result = args.act(controller, project_id, deployment_id)
     answer = _answer(result, store, project_id)
-    if args.command == "stop" and _closed_by_stop(result):
+    if args.act is ServingController.stop and _closed_by_stop(result):
         answer["gateway"] = _unregister_after_stop(
             environ, organization_id, deployment_id, gateway_options
         )
