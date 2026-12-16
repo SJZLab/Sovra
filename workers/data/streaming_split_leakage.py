@@ -42,6 +42,7 @@ logged: no content, no record id.
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import fcntl
 import itertools
@@ -362,41 +363,27 @@ def _analysed(
     ],
     processes: int,
 ) -> Iterator[tuple[tuple[int, str, str, str | None, str, str, tuple[str, ...]], _Analysis]]:
-    """`pending` analysed in order, in `processes` workers when > 1 (at most 2 x processes
-    batches in flight, so memory stays bounded)."""
-    batch: list[
-        tuple[
-            tuple[int, str, str, str | None, str, str, tuple[str, ...]],
-            tuple[Mapping[str, object], str, str],
-        ]
-    ] = []
-    if processes <= 1:
+    """`pending` analysed in order, in `processes` workers when > 1. Exactly 2 x processes
+    batches are submitted before the oldest is collected, and one more each time one is
+    collected, so at most that many batches of records are read ahead of the results."""
+    if processes == 1:
         for meta, work in pending:
             yield meta, _analyse(*work)
         return
     context = multiprocessing.get_context("spawn")
     with concurrent.futures.ProcessPoolExecutor(processes, mp_context=context) as pool:
-        flight: list[
+        flight: collections.deque[
             tuple[
                 list[tuple[int, str, str, str | None, str, str, tuple[str, ...]]],
                 concurrent.futures.Future[list[_Analysis]],
             ]
-        ] = []
-
-        def submit() -> None:
-            metas = [meta for meta, _ in batch]
-            flight.append((metas, pool.submit(_analyse_batch, [w for _, w in batch])))
-            batch.clear()
-
-        for item in pending:
-            batch.append(item)
-            if len(batch) >= _BATCH:
-                submit()
-                while len(flight) >= 2 * processes:
-                    metas, future = flight.pop(0)
-                    yield from zip(metas, future.result(), strict=True)
-        if batch:
-            submit()
+        ] = collections.deque()
+        for chunk in itertools.batched(pending, _BATCH):
+            metas = [meta for meta, _ in chunk]
+            flight.append((metas, pool.submit(_analyse_batch, [work for _, work in chunk])))
+            if len(flight) == 2 * processes:
+                metas, future = flight.popleft()
+                yield from zip(metas, future.result(), strict=True)
         for metas, future in flight:
             yield from zip(metas, future.result(), strict=True)
 

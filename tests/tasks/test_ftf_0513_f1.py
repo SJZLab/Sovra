@@ -491,6 +491,19 @@ def part_disk(work: Path) -> None:
     plain_file.chmod(0o600)
     check("DISK", "a regular file is refused as work_dir", refused(manifest, records, plain_file))
     plain_file.unlink()
+    for processes in (1, 64):  # accepted: the scan gets as far as the (empty) record stream
+        try:
+            ss.detect_split_leakage_streaming(
+                manifest, iter(()), route=t18.ROUTE, work_dir=work, processes=processes
+            )
+            message = ""
+        except sl.LeakageEngineError as exc:
+            message = str(exc)
+        check(
+            "DISK",
+            f"processes={processes} is accepted ({message[:40]})",
+            message.startswith("records must be"),
+        )
     for processes in (0, 65, True):
         check(
             "DISK",
@@ -793,6 +806,38 @@ def part_fuzz(work: Path) -> None:
         check("FUZZ", f"a 300-member bucket, cap {cap}: streaming == in-memory", got == want)
 
 
+def part_read_ahead(work: Path) -> None:
+    """Pass 1 reads ahead of its results by exactly what it promises: one record in process,
+    2 x processes batches with workers. (Memory stays bounded; the order is the input's.)"""
+    content = t18.synthetic_record(1, "some words to analyse here").content
+    for processes, expected in ((1, 1), (2, 2 * 2 * ss._BATCH)):
+        pulled = 0
+
+        def pending(total: int = 3 * 2 * processes * ss._BATCH) -> Iterator[Any]:
+            nonlocal pulled
+            for i in range(total):
+                pulled += 1
+                yield (
+                    (i, f"r{i}", "train", None, "0" * 64, "0" * 64, ()),
+                    (
+                        content,
+                        "0" * 64,
+                        "0" * 64,
+                    ),
+                )
+
+        results = ss._analysed(pending(), processes)
+        first = next(results)
+        ahead = pulled
+        rest = [meta[0] for meta, _ in results]
+        check(
+            "SPLIT",
+            f"processes={processes}: {ahead} records read before the first result "
+            f"(want {expected}); results in input order",
+            ahead == expected and first[0][0] == 0 and rest == list(range(1, pulled)),
+        )
+
+
 def part_cpus(work: Path) -> None:
     """`available_cpus`: the affinity, capped by a cgroup v2 quota in whole CPUs, at least 1."""
     affinity = len(os.sched_getaffinity(0))
@@ -906,7 +951,15 @@ def main() -> None:
         hang(Path(sys.argv[2]))
         return
     with private_dir() as work:
-        for part in (part_equal, part_planted, part_disk, part_negative, part_cpus, part_fuzz):
+        for part in (
+            part_equal,
+            part_planted,
+            part_disk,
+            part_negative,
+            part_cpus,
+            part_read_ahead,
+            part_fuzz,
+        ):
             started = time.monotonic()
             part(work)
             print(f"{part.__name__}: {time.monotonic() - started:.1f}s", flush=True)
