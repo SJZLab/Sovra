@@ -12607,15 +12607,27 @@ FTF-1401:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1401.py
 FTF-1402:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset million-record import test
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-21; scenarios=Q28; deps=FTF-0520, FTF-1401, FTF-H012
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 2d0acb3635f898c1fe4934b1e830a2061ca18334
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-21; scenarios=Q28; deps=FTF-0520, FTF-1401, FTF-H012. One
+    million canonical records (median about 2 KiB, a 2.4 GB object) go through the real upload
+    routes with presigned part uploads straight to object storage (resumed after an interruption)
+    and finalize, then the full parse, schema and hash import through read_dataset_records in a
+    worker process, within Q28's envelope: import about 300 s against 45 minutes, worker peak about
+    380 MB against 6 GiB, API peak about 120 MB, no record bytes through the API; memory does not
+    grow from 100k to 1M records and time scales linearly. Count-only uploads, size or hash
+    mismatches, a line-counting parser, a dropped or reordered record and a buffering reader all
+    fail it. Made possible by FTF-0501-F4 (windowed finalize). Certified whole task 2026-12-16 by
+    session_01TEaAUzAZZkqwMRVbDkxue3 on 2d0acb36 (the certifier reproduced the million-record run
+    and its three production faults turned it red). A million-record training run is not part of
+    this task; it is blocked on FTF-0513-F1 (split-leakage detection does not scale).
+  proof_state: L2-CERTIFIED
+  proving_symbol: read_dataset_records
+  proving_test: tests/tasks/test_ftf_1402.py, tests/performance/dataset_million_record_import_test.py
 FTF-1403:
   certification_state: NONE
   criticality: MUST
