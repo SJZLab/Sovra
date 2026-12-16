@@ -411,15 +411,23 @@ def _extract_features(content: object) -> _ConversationFeatures:
     user_goal = _WHITESPACE_PATTERN.sub(" ", " ".join(user_goal_parts).lower()).strip()
     output_template = _output_template(" ".join(last_assistant_text_parts))
 
-    return _features_from_parts(normalized_text, user_goal, tuple(tool_sequence), output_template)
+    return _ConversationFeatures(
+        normalized_text=normalized_text,
+        tokens=_tokenize_words(normalized_text),
+        shingles=_char_ngrams(normalized_text),
+        user_goal=user_goal,
+        tool_sequence=tuple(tool_sequence),
+        output_template=output_template,
+    )
 
 
 def _features_from_parts(
     normalized_text: str, user_goal: str, tool_sequence: tuple[str, ...], output_template: str
 ) -> _ConversationFeatures:
-    """The features of one record from its four extracted parts. `_extract_features` ends here,
-    and FTF-0513-F1's streaming scan rebuilds a record's features from the same four parts it
-    spilled to disk, so both paths derive tokens and shingles with this one function."""
+    """The features of one record rebuilt from the four parts `_extract_features` extracted
+    (FTF-0513-F1's streaming scan spills those parts to disk and rebuilds from them). Tokens and
+    shingles are derived exactly as `_extract_features` derives them; tests/tasks/
+    test_ftf_0513_f1.py proves the rebuilt features equal the extracted ones."""
     return _ConversationFeatures(
         normalized_text=normalized_text,
         tokens=_tokenize_words(normalized_text),
@@ -436,9 +444,10 @@ def _pair_scores(
     features_b: _ConversationFeatures,
     embedding_b: tuple[float, ...],
 ) -> tuple[float, float, float, bool]:
-    """Methods 4-7 for one candidate pair: character n-gram Jaccard, token Jaccard, embedding
-    cosine and the agent-trace structural match. `detect_near_duplicates` and FTF-0513-F1's
-    streaming scan both score every pair with this one function."""
+    """Methods 4-7 for one candidate pair, as `detect_near_duplicates` scores it: character
+    n-gram Jaccard, token Jaccard, embedding cosine and the agent-trace structural match.
+    FTF-0513-F1's streaming scan scores its pairs here; its proofs show every report equals
+    the in-memory scan's, scores included."""
     character_ngram_similarity = _jaccard(features_a.shingles, features_b.shingles)
     token_jaccard_similarity = _jaccard(frozenset(features_a.tokens), frozenset(features_b.tokens))
     embedding_cosine_similarity = _cosine_similarity(embedding_a, embedding_b)
@@ -582,12 +591,17 @@ def detect_near_duplicates(
         item_a = valid[position_a]
         item_b = valid[position_b]
 
-        (
-            character_ngram_similarity,
-            token_jaccard_similarity,
-            embedding_cosine_similarity,
-            structural_match,
-        ) = _pair_scores(item_a.features, item_a.embedding, item_b.features, item_b.embedding)
+        character_ngram_similarity = _jaccard(item_a.features.shingles, item_b.features.shingles)
+        token_jaccard_similarity = _jaccard(
+            frozenset(item_a.features.tokens), frozenset(item_b.features.tokens)
+        )
+        embedding_cosine_similarity = _cosine_similarity(item_a.embedding, item_b.embedding)
+        structural_match = (
+            item_a.features.tool_sequence == item_b.features.tool_sequence
+            and item_a.features.user_goal == item_b.features.user_goal
+            and item_a.features.output_template == item_b.features.output_template
+            and bool(item_a.features.tool_sequence or item_a.features.user_goal)
+        )
 
         flagged_methods: set[str] = set()
         if character_ngram_similarity >= thresholds.character_ngram_similarity:

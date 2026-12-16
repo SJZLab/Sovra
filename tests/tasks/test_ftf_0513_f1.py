@@ -184,6 +184,43 @@ def part_equal(work: Path) -> None:
         all(same),
     )
 
+    # The features the streaming scan rebuilds from its spilled parts are the extracted ones.
+    contents: list[dict[str, Any]] = [
+        dict(t18.synthetic_record(i, " ".join(sentence(rng, 1 + i % 40))).content)
+        for i in range(60)
+    ]
+    contents.append(
+        {
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "Be  BRIEF."}]},
+                {"role": "user", "content": [{"type": "text", "text": "Order 42 status?"}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Checking."}],
+                    "tool_calls": [{"name": "lookup_order"}, {"name": "notify"}],
+                },
+                {"role": "tool", "content": [{"type": "json", "json": {"ok": True}}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Shipped 3 days ago"}]},
+            ],
+            "metadata": {},
+        }
+    )
+    rebuilt_differs = 0
+    for content in contents:
+        extracted = nd._extract_features(content)
+        rebuilt = nd._features_from_parts(
+            extracted.normalized_text,
+            extracted.user_goal,
+            extracted.tool_sequence,
+            extracted.output_template,
+        )
+        rebuilt_differs += rebuilt != extracted
+    check(
+        "EQUAL",
+        f"features rebuilt from the spilled parts == extracted ({rebuilt_differs} differ)",
+        rebuilt_differs == 0 and len(contents) == 61,
+    )
+
 
 def original_signature(shingles: frozenset[str]) -> tuple[int, ...]:
     """FTF-0513's `_minhash_signature` as certified (commit before FTF-0513-F1)."""
