@@ -469,6 +469,11 @@ def part_disk(work: Path) -> None:
         )
     finally:
         os.geteuid = real_euid
+    check(
+        "DISK",
+        "a work_dir given as a string is refused with the engine's error",
+        refused(manifest, records, str(work)),  # type: ignore[arg-type]
+    )
     for processes in (0, 65, True):
         check(
             "DISK",
