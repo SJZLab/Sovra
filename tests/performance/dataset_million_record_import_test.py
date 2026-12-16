@@ -888,6 +888,13 @@ def training_chain(n_train: int) -> dict[str, Any]:
     }
 
 
+def _write_json(path: str, text: str) -> None:
+    """The result JSON, its directory created first (a fresh runner has no `reports/`)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", nargs="?", default="run", choices=("run", "serve", "import"))
@@ -907,8 +914,8 @@ def main() -> None:
         chain = training_chain(options.chain)
         print(json.dumps(chain), flush=True)
         if options.json_out:
-            Path(options.json_out).write_text(
-                json.dumps({"task": CID, "training_chain": chain}, indent=2)
+            _write_json(
+                options.json_out, json.dumps({"task": CID, "training_chain": chain}, indent=2)
             )
         sys.exit(0 if chain["prepared"] else 1)
 
@@ -952,7 +959,7 @@ def main() -> None:
         failures += scale
     report["failures"] = failures
     if options.json_out:
-        Path(options.json_out).write_text(json.dumps(report, indent=2))
+        _write_json(options.json_out, json.dumps(report, indent=2))
     if failures:
         for failure in failures:
             print(f"FAIL [{CID}] {failure}", file=sys.stderr)
