@@ -74,6 +74,43 @@ FTF-LOOP1A's sweep, over the ten handlers and what they call:
 - **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools` cache
   is reachable from the ten.
 
+## FTF-LOOP1B1: the storage and mapping `awaits_then_blocks` handlers hand their work to the threadpool
+
+Nine of the 18 network-reaching `awaits_then_blocks` rows below now read the request body on the
+loop and then make one call, `await run_in_threadpool(_<name>_off_loop, ...)`. That function holds
+the rest of the old body, unchanged. The nine are:
+- the mapping handlers `probe`, `worksheets`, `preview`, `propose` and `approve`;
+- the upload handlers `create`, `part_urls` and `finalize`;
+- the dataset source `create`.
+
+They are listed `truly_async`. Counts are now 150 routes and 131 `async def` handlers: 0
+`no_await_net`, 51 `awaits_then_blocks`, 70 `no_await_db` and 10 `truly_async`. LOOP-1B2
+(LiteLLM and Argilla) and LOOP-1B3 (GitHub and target connections) take the other nine.
+
+The check now follows a handler's unawaited calls into its router's own closure functions
+(`_blocking_calls`). Before, a handler that called its off-loop function directly, without
+`run_in_threadpool`, still read as `truly_async`: the classifier skipped nested bodies and saw only
+a call to an unknown name. That change reclassified no other handler.
+
+FTF-LOOP1B1's shared-state sweep, over the nine handlers and what they call:
+- **Router closures** (`session_factory`, `storage_factory`, `secret_manager_config_factory`,
+  `clock`, the upload routes' `load` / `reject_in_new_transaction` / `expire_in_new_transaction`):
+  functions and factories only, with no mutable state. Each request builds its own session,
+  storage settings and OpenBao configuration.
+- **Clients:** `UploadStorageSettings.client()` builds a new `S3Client` on each call.
+  `DatasetObjectStorage` is built per request. The OpenBao calls take the per-request
+  configuration.
+- **Module-level tables** (`_DECISION_ACTION`, `_PROBE_SLOTS`, `_IMPORTER_VERSIONS`, the upload
+  content-type tables, the preview's event and type tables): constants, never mutated.
+- **`workers/data/normalized_duplicate_detector.py`:** two `functools.lru_cache` memos of pure
+  per-character Unicode properties. They are thread-safe in CPython and the same for every caller.
+- **Absent:** no `ContextVar`, `threading.local`, `request.state` or `app.state` is reachable from
+  the nine.
+
+Found while proving, not changed here: when the secret manager is unreachable, dataset source
+`create` fails with an untyped 500. The route does not map `SecretBackendError`. It is still a
+failure, never a success, and typing it as 503 is a separate fix.
+
 ## Dependencies (LOOP-0)
 
 A dependency runs before the handler it guards, on the loop when it is `async def`. The check now
