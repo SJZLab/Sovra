@@ -208,6 +208,18 @@ entries:
     auth: {method: http_basic, principals: [sovra-admin, sovra-factory], tls: true}
     backup: organisation (its PostgreSQL databases and its object store are provided)
     license: Apache-2.0
+    availability:
+      replicas: 1
+      failure_effect: >-
+        Model tracking and registration stop: the Factory's MLflow client answers
+        TrackingUnavailableError (retryable, pending, never success); nothing is recorded as tracked.
+      recovery: >-
+        The Deployment recreates the pod; it serves again once its gate and /health answer. No
+        operator step.
+      data: >-
+        Experiments, runs and model versions are in its PostgreSQL databases and its object store
+        (provided), not in the pod: a pod loss keeps them.
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2a. The compact placement's image: MLflow 3.18.0 behind the deployment's
       default-deny gate (sovra-gate), built-in authentication, the AI Gateway off with its key
@@ -224,6 +236,20 @@ entries:
     auth: {method: api_key, principals: [sovra-owner], tls: true}
     backup: organisation (its PostgreSQL database is provided; its search indices are rebuilt from it)
     license: Apache-2.0
+    availability:
+      replicas: 1
+      failure_effect: >-
+        The review queue stops (reviews, annotation, the review export): the Factory's Argilla
+        client answers ArgillaUnavailableError, which the review routes return as 503
+        argilla_unavailable, never an empty or invented result. The worker's loss delays Argilla's
+        background jobs only.
+      recovery: >-
+        The Deployment recreates the pod; the server starts again on its PostgreSQL, Redis and
+        OpenSearch links and recreates its owner user idempotently. No operator step.
+      data: >-
+        Workspaces, datasets, records and responses are in its PostgreSQL database (provided): a pod
+        loss keeps them.
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2b. The server and its background worker, one replica each, no availability
       claim: while it is down the review queue is unavailable. HTTPS at the pod (argilla:6900), reached only by the Factory API;
@@ -239,6 +265,20 @@ entries:
     auth: {method: mutual_tls, principals: [sovra-factory], tls: true}
     backup: organisation (its PostgreSQL databases temporal and temporal_visibility are provided)
     license: MIT
+    availability:
+      replicas: 1
+      failure_effect: >-
+        No workflow starts, is described or progresses: a client's call fails as unreachable
+        (the CLI's "failed reaching server"), never as a started or completed workflow. No Factory
+        workflow runs on it in this release (FTF-0801).
+      recovery: >-
+        The Deployment recreates the pod (its schema-wait and config init containers run again) and
+        it fetches the token issuer's keys from OpenBao, which must be unsealed at that moment
+        (README.md, "Limits").
+      data: >-
+        Namespaces and workflow histories are in its PostgreSQL databases temporal and
+        temporal_visibility (provided): a pod loss keeps them.
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2b. Deployed and reachable only with the Factory API's client certificate, but no
       Factory workflow runs on it yet (the Factory has no Temporal client in this release); the
@@ -260,6 +300,20 @@ entries:
     auth: {method: vault_token, principals: [factory-api], tls: true}
     backup: raft snapshot (`bao operator raft snapshot save`) kept with the unseal keys, outside the deployment
     license: MPL-2.0
+    availability:
+      replicas: 1
+      failure_effect: >-
+        Every route that needs a secret answers its typed refusal (secret_backend_error, "secret
+        backend request failed"), never a value or success; Temporal keeps the issuer keys it
+        already fetched.
+      recovery: >-
+        The StatefulSet recreates openbao-0 on its volume, SEALED: the typed refusal stays until the
+        operator unseals it from inside the pod (README.md, "OpenBao"). That operator step is the
+        recovery path.
+      data: >-
+        Secrets, policies, tokens and the OIDC keys are in raft on the pod's own volume
+        (volumeClaimTemplates): a pod loss keeps them; losing the volume needs the raft snapshot.
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2a. Server mode only, raft on its own volume, TLS at the pod. Starts sealed and
       uninitialised; the chart never initialises or unseals it and stores no unseal key or root
@@ -304,6 +358,19 @@ entries:
     auth: {method: http_basic, principals: [admin, argilla], tls: true}
     backup: none (Argilla rebuilds its indices from PostgreSQL)
     license: Apache-2.0
+    availability:
+      replicas: 1
+      failure_effect: >-
+        Argilla's search-backed calls stop (dataset publish, record creation, record search and its
+        status): Argilla answers 5xx, which the Factory's Argilla client reports as
+        ArgillaUnavailableError, never success. Argilla's reads from PostgreSQL still answer.
+      recovery: >-
+        The StatefulSet recreates the pod on its volume; its security-admin container applies the
+        users and roles again before the node answers anyone. No operator step.
+      data: >-
+        Argilla's indices are on the pod's own volume (volumeClaimTemplates): a pod loss keeps them;
+        losing the volume means Argilla rebuilds them from PostgreSQL.
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2b. One node on its own volume (opensearch.storage, 5Gi; heap opensearch.heap,
       512m), no availability claim. Security plugin on, no demo configuration, TLS on HTTP and
@@ -320,6 +387,33 @@ entries:
     auth: {method: acl_password, principals: [argilla], tls: true}
     backup: none (Argilla's transient job queue; no persistence, a restart loses queued jobs only)
     license: BSD-3-Clause
+    availability:
+      replicas: 1
+      failure_effect: >-
+        Argilla cannot queue or look up a background job: such a call (a dataset update, a job
+        lookup) answers 5xx, which the Factory's Argilla client reports as ArgillaUnavailableError,
+        never success. No Factory review call queues a job, so the review queue keeps answering.
+        Argilla 2.8.0 serves from one uvicorn process and calls Redis synchronously inside its
+        async handlers: an unbounded Redis call blocks every request, the review queue's included
+        (CI run 48397332202: with Redis gone the review read timed out, and a pooled connection to
+        the deleted pod kept the job lookup hanging after Redis returned). The chart bounds the
+        server's Redis client (5 s connect and command timeouts, a health check before reusing an
+        idle connection): while Redis is down a Redis call blocks the server for at most 5 s and
+        the review queue keeps answering (L23).
+      recovery: >-
+        The Deployment recreates the pod; Argilla's server and worker reconnect on their next call
+        (the health check drops a connection to the old pod), with no operator step and no Argilla
+        restart. No operator step brings the queue back (see data).
+      data: >-
+        None durable by design (no persistence): Argilla jobs queued and not yet taken by its worker
+        are LOST on a Redis restart. Argilla 2.8.0 queues three kinds (the dataset records-status
+        job a dataset update queues, Hugging Face Hub import and export, webhook notifications); its
+        rq retry (3 attempts) covers a job that fails while running, not one lost from Redis, and it
+        re-queues nothing at start. Nothing recovers a lost job automatically: the caller must issue
+        the same call again (another dataset update, another Hub request; a lost webhook event is
+        gone). No Factory review call queues one today. Follow-up FTF-R006-F3: re-drive or reconcile
+        lost review jobs. Review data is in Argilla's PostgreSQL database and is kept.
+      proven_by: L23
     notes: >-
       FTF-R008-P2a2b. TLS only (the plaintext port is 0), the default user off, one argilla user;
       reached only by the Argilla server and worker.

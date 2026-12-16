@@ -221,6 +221,7 @@ FTF-R008-P2c-QW. Every pod of the release runs in one of four classes, each a Pr
   - OpenBao: every route that needs a secret (it answers its typed refusal), and again after any restart until the operator unseals it.
   - Argilla, Redis or OpenSearch: the review queue (reviews, annotation, the review export). Redis holds only Argilla's background job queue, with no persistence: a restart loses queued jobs, never review data.
   - Temporal: workflows. No Factory workflow runs on it in this release.
+  Each component's line in `dependency-inventory.yaml` (`availability`) states its failure effect, its recovery path and where its data lives. Live check L23 (FTF-R008-P2c-MA) takes each one's pod away in turn: while it is gone the dependent call ends with its typed unavailable result (never success), and after it returns the data written before is still there. OpenBao comes back sealed: the operator's unseal is its recovery path.
 - **L12 exercises the product's secret resolution in the API pod, not its HTTP route.** The live check imports the function the LiteLLM connection routes call (`_resolve_inference_key` with `_default_secret_manager_config`) inside an API pod, with that pod's environment, network and boundary. The HTTP route is not called in the cluster because the CI identity provider is a TCP stand-in that cannot issue a login; the route itself is proven by the connection-validation proofs.
 - **The API's trust bundle includes the placement CA for every HTTPS call.** The API's single trust bundle is the image's system CAs, the provided stores' CA and the chart's placement CA. So the placement CA is also trusted for the organisation's own endpoints (identity provider, gateway); a certificate it issued for any name would be accepted there. Its key exists only while Helm renders and is never stored (or use `tls.existingSecrets`).
 - **No replication claim for the stores.** The replicated PostgreSQL and object store are the organisation's: they are provided dependencies (HA owner: organisation). This chart deploys no database or object-store cluster. On kind, single instances labelled `provided-stand-in` prove the per-component role, limit, RLS and bucket-identity contract. Replication and failover evidence is owed on real organisation infrastructure.
@@ -233,6 +234,11 @@ The web image carries its `Content-Security-Policy` from its build (see `infra/i
 `host` and `port` of `provided.objectStore.upload` (the API's `SOVRA_UPLOAD_S3_ENDPOINT`; one bare
 origin, a default port left out, no wildcard). The chart cannot set a build argument: without it the
 browser refuses a direct upload to the store and reports a `connect-src` violation.
+
+Live check L22 (FTF-R008-P2c-MA) shows it in a real browser: headless Chromium loads the upload page
+from the web UI's own origin, so the shipped header applies, uploads a file straight to the upload
+store and finalizes it with no CSP violation; a PUT from the same page to an origin outside
+`connect-src` is blocked (a `securitypolicyviolation` event and the console's refusal).
 
 ## Evidence that the boundary holds in this deployment (FTF-H027-P3c-2)
 

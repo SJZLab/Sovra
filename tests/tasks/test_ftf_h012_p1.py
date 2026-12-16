@@ -1719,6 +1719,13 @@ class FactoryStorage:
             raise S3Error(404, "NoSuchKey", "")
         return {"content-length": str(len(self.objects[key]))}
 
+    def stream_object_windows(
+        self, bucket: str, key: str, *, chunk_size: int = MIB, **_kw: Any
+    ) -> Any:
+        # FTF-0501-F4: the finalize hash and verify read in windows; the same object, the
+        # same injected stream fault
+        return self.stream_object(bucket, key, chunk_size=chunk_size)
+
     def stream_object(self, bucket: str, key: str, *, chunk_size: int = MIB) -> Any:
         self._maybe_fail("stream")
         if key not in self.objects:

@@ -62,6 +62,7 @@ from app.services.storage_semantics_client import (
     S3Credentials,
     S3Endpoint,
     S3Error,
+    S3ObjectChanged,
     presign_url,
 )
 
@@ -845,7 +846,10 @@ def verify_and_complete(
     decoder = codecs.getincrementaldecoder(target.declared_encoding)()
     undecodable = False
     try:
-        for chunk in client.stream_object(settings.bucket, target.object_key):
+        # FTF-0501-F4: ETag-pinned Range windows (FTF-0502-P1-F1's read), never one long GET:
+        # SeaweedFS ends a response that streams for more than ~10 s, so a single GET of a
+        # large object read at the verifier's pace could never be finalized
+        for chunk in client.stream_object_windows(settings.bucket, target.object_key):
             first += chunk[: SNIFF_BYTES - len(first)]
             if is_text:
                 try:
@@ -856,6 +860,9 @@ def verify_and_complete(
             seen += len(chunk)
             if seen > target.declared_size_bytes:
                 raise _reject(client, settings, target, "size_mismatch")
+    except S3ObjectChanged as exc:
+        # the object changed between two windows: what was verified is not one stored object
+        raise _reject(client, settings, target, "verification_mismatch") from exc
     except S3Error as exc:
         raise _storage_error("get_object", exc) from exc
     except (OSError, urllib.error.URLError, TimeoutError) as exc:
