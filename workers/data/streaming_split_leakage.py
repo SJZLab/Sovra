@@ -640,25 +640,24 @@ def _semantic(
     partners = array("I", bytes(4 * total))
     add_pair = "INSERT OR IGNORE INTO pair (a, b) VALUES (?, ?)"
     for members in scan.groups("band"):
-        # A record at the cap takes no new partner, so it is dropped from the walk; the pairs
-        # left are the in-memory scan's, in its order.
-        alive = members
-        index = 0
-        while index < len(alive):
-            a = alive[index]
-            if partners[a] < cap:
-                for later in range(index + 1, len(alive)):  # by index: no copy of the rest
-                    b = alive[later]
+        # `live` holds the bucket's records that may still take a partner, in position order.
+        # A record leaves it the moment it reaches the cap (or when its own turn comes), so the
+        # walk sees exactly the pairs FTF-0513's loop adds, in its order, and a bucket full of
+        # capped records costs nothing. OrderedDict: O(1) to pop the first and to delete.
+        live = collections.OrderedDict.fromkeys(m for m in members if partners[m] < cap)
+        while live:
+            a, _ = live.popitem(last=False)
+            full: list[int] = []
+            for b in live:
+                if scan.db.execute(add_pair, (a, b)).rowcount == 1:
+                    partners[a] += 1
+                    partners[b] += 1
                     if partners[b] >= cap:
-                        continue
-                    if scan.db.execute(add_pair, (a, b)).rowcount == 1:
-                        partners[a] += 1
-                        partners[b] += 1
-                        if partners[a] >= cap:
-                            break
-            index += 1
-            if index % 256 == 0:
-                alive = alive[:index] + [p for p in alive[index:] if partners[p] < cap]
+                        full.append(b)
+                    if partners[a] >= cap:
+                        break
+            for b in full:
+                del live[b]
 
     @lru_cache(maxsize=_FEATURE_CACHE)
     def features(pos: int) -> tuple[nd._ConversationFeatures, tuple[float, ...]]:
