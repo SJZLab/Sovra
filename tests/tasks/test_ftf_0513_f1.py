@@ -593,6 +593,46 @@ def fuzz_case(seed: int) -> tuple[Any, list[sl.LeakageRecord], tuple[Any, ...], 
     return manifest, current, tuple(prior), options
 
 
+def semantic_limit_corpus() -> list[tuple[sl.LeakageRecord, str, tuple[str, ...]]]:
+    """12 near-identical texts and 4 tool traces (same goal, tools and answer, near-identical
+    long text, so both the threshold methods and the structural match fire on a trace pair)
+    across all four roles. Each record has its own words (so its own text hash), its own hashes
+    and its own group key."""
+    rng = random.Random(4242)
+    base = sentence(rng, 40)
+    roles = ("train", "validation", "development_eval", "final_qualification")
+    placed: list[tuple[sl.LeakageRecord, str, tuple[str, ...]]] = []
+    for i in range(12):
+        words = [*base, f"only{chr(97 + i)}word"]
+        placed.append((t18.synthetic_record(900 + i, " ".join(words)), roles[i % 4], (f"s{i}",)))
+    for i in range(4):
+        content = {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": f"{' '.join(base)} desk{chr(97 + i)}"}],
+                },
+                {"role": "user", "content": [{"type": "text", "text": "where is my order"}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "checking"}],
+                    "tool_calls": [{"id": "c1", "name": "lookup_order", "arguments": {}}],
+                },
+                {"role": "assistant", "content": [{"type": "text", "text": "it shipped"}]},
+            ],
+            "metadata": {},
+        }
+        canonical = json.dumps(content, sort_keys=True)
+        record = sl.LeakageRecord(
+            record_id=f"trace{i}",
+            content=content,
+            record_sha256=hashlib.sha256(("raw" + canonical).encode()).hexdigest(),
+            normalized_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+        )
+        placed.append((record, roles[i], (f"t{i}",)))
+    return placed
+
+
 def fuzz_outcomes(seed: int, work: Path) -> tuple[tuple[str, Any], tuple[str, Any]]:
     manifest, current, prior, options = fuzz_case(seed)
     want = outcome(lambda: _IN_MEMORY(manifest, current, prior_sources=prior, **options))
@@ -630,6 +670,30 @@ def part_fuzz(work: Path) -> None:
         "FUZZ",
         f"the corpora reach every outcome ({sorted(map(str, reasons))})",
         wanted <= reasons,
+    )
+
+    # The finding limit inside the semantic stage: near-duplicates whose raw, normalized and
+    # text hashes and group keys all differ, so every finding is semantic or structural, at every
+    # limit from 1 to past the total.
+    semantic_corpus = semantic_limit_corpus()
+    manifest, current = t18.split(semantic_corpus)
+    total = len(_IN_MEMORY(manifest, current, route=t18.ROUTE).findings)
+    differing_limits = []
+    for limit in range(1, total + 2):
+        options: dict[str, Any] = {"route": t18.ROUTE, "max_findings": limit}
+        want = outcome(partial(_IN_MEMORY, manifest, current, **options))
+        got = outcome(
+            partial(
+                ss.detect_split_leakage_streaming, manifest, iter(current), work_dir=work, **options
+            )
+        )
+        if got != want:
+            differing_limits.append(limit)
+    check(
+        "FUZZ",
+        f"finding limit 1..{total + 1} inside the semantic stage: streaming == in-memory "
+        f"(differing limits {differing_limits[:5]})",
+        total >= 30 and not differing_limits,
     )
 
     # The bucket-pair walk is FTF-0518's, pair for pair, and lazy: a big cross-role duplicate

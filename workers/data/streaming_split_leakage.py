@@ -205,8 +205,12 @@ def _private_dir(work_dir: Path) -> tuple[Path, int]:
         if _abandoned(stale):
             shutil.rmtree(stale, ignore_errors=True)
     directory = Path(tempfile.mkdtemp(prefix=_DIR_PREFIX, dir=work_dir))
-    lock = os.open(directory / _LOCK, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    # The lock is taken under a temporary name and only then renamed into place, so a sweep
+    # never finds a `.lock` that is not yet held.
+    pending = directory / f"{_LOCK}.new"
+    lock = os.open(pending, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     fcntl.flock(lock, fcntl.LOCK_EX)
+    os.rename(pending, directory / _LOCK)
     return directory, lock
 
 
@@ -216,7 +220,7 @@ def _abandoned(candidate: Path) -> bool:
     if candidate.is_symlink() or not candidate.is_dir():
         return False
     try:
-        lock = os.open(candidate / _LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+        lock = os.open(candidate / _LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return False
     try:
@@ -668,7 +672,8 @@ def _semantic(
         while index < len(alive):
             a = alive[index]
             if partners[a] < cap:
-                for b in alive[index + 1 :]:
+                for later in range(index + 1, len(alive)):  # by index: no copy of the rest
+                    b = alive[later]
                     if partners[b] >= cap:
                         continue
                     if scan.db.execute(add_pair, (a, b)).rowcount == 1:
