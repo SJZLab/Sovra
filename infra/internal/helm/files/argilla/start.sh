@@ -60,11 +60,6 @@ CHILDREN = {
 }
 FORWARDED = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
 MARKER = b"[redacted]"
-ESCAPE = re.compile(rb"%[0-9a-fA-F]{1,2}")
-def canonical(data):
-    # Percent escapes in upper case, an escape cut at the end of a read too: the same length, so a
-    # match found here is the same span of the original bytes (%2f and %2F are one form).
-    return ESCAPE.sub(lambda m: m.group().upper(), data)
 def secret_forms():
     forms = set()
     for name in ("ARGILLA_REDIS_URL", "ARGILLA_DATABASE_URL", "ARGILLA_ELASTICSEARCH"):
@@ -76,22 +71,40 @@ def secret_forms():
         raw = urllib.parse.unquote(written)
         for form in (written, raw, urllib.parse.quote(raw, safe=""), urllib.parse.quote(raw),
                      urllib.parse.quote_plus(raw), repr(raw)[1:-1], json.dumps(raw)[1:-1]):
-            forms.add(canonical(form.encode()))
+            forms.add(form.encode())
     key = os.environ.get("ARGILLA_AUTH_SECRET_KEY", "")
     if key:
-        forms.add(canonical(key.encode()))
+        forms.add(key.encode())
     forms.discard(b"")
     return sorted(forms, key=len, reverse=True)
-def redact(pending, forms):
-    view = canonical(pending)
-    for form in forms:
-        while True:
-            at = view.find(form)
-            if at < 0:
-                break
-            pending = pending[:at] + MARKER + pending[at + len(form):]
-            view = view[:at] + MARKER + view[at + len(form):]
-    return pending, view
+def byte_patterns(form):
+    # One pattern per byte of the form, the form's own percent escapes matching in either case
+    # (%2f and %2F are one form); nothing around the form is rewritten, so a '%' just before it in
+    # the output cannot change what matches.
+    tokens, i = [], 0
+    while i < len(form):
+        if form[i:i + 1] == b"%" and re.fullmatch(rb"[0-9a-fA-F]{2}", form[i + 1:i + 3]):
+            tokens.append(b"%")
+            for c in form[i + 1:i + 3]:
+                tokens.append(b"[" + bytes([c]).lower() + bytes([c]).upper() + b"]")
+            i += 3
+        else:
+            tokens.append(re.escape(form[i:i + 1]))
+            i += 1
+    return tokens
+def matchers(forms):
+    # One alternation, longest form first, applied in a single pass: a marker it writes is never
+    # searched again (a password that is part of the marker, such as "red", cannot loop). And for
+    # each length n, the alternation of every form's first n bytes: a tail that may still become a
+    # secret is held back.
+    tokens = [byte_patterns(form) for form in forms]
+    whole = re.compile(b"|".join(b"".join(t) for t in tokens))
+    longest = max(len(t) for t in tokens)
+    prefixes = {
+        size: re.compile(b"|".join(b"".join(t[:size]) for t in tokens if len(t) > size))
+        for size in range(1, longest)
+    }
+    return whole, prefixes, longest
 def write(fd, data):
     while data:
         try:
@@ -99,23 +112,22 @@ def write(fd, data):
         except OSError:
             return
 def pump(src, dst, forms):
-    longest = len(forms[0])
+    whole, prefixes, longest = matchers(forms)
     pending = b""
     while True:
         chunk = os.read(src, 65536)
         if not chunk:
             break
-        pending, view = redact(pending + chunk, forms)
+        pending = whole.sub(MARKER, pending + chunk)
         hold = 0
-        for size in range(min(len(view), longest - 1), 0, -1):
-            tail = view[-size:]
-            if any(form.startswith(tail) for form in forms):
+        for size in range(min(len(pending), longest - 1), 0, -1):
+            if prefixes[size].fullmatch(pending[-size:]):
                 hold = size
                 break
         cut = len(pending) - hold
         write(dst, pending[:cut])
         pending = pending[cut:]
-    write(dst, redact(pending, forms)[0])
+    write(dst, whole.sub(MARKER, pending))
 role = os.environ.pop("SOVRA_ARGILLA_CHILD", "")
 if role not in CHILDREN:
     sys.exit("argilla supervisor: unknown process")

@@ -23,7 +23,7 @@ P3A3 FINDING (Argilla 2.8.0's configure_redis prints the whole Redis URL, passwo
      case) and of the session key out of stdout and stderr, whole and split at every offset, an
      unterminated line, a pending partial line written at once; forwards SIGTERM, SIGINT and
      SIGHUP, replays one that came before the child existed, keeps the child's exit status (128+N
-     for a signal) and refuses to run with no Redis password. Each of the 21 faults on its program
+     for a signal) and refuses to run with no Redis password. Each of the 23 faults on its program
      (argilla_log_redaction.PROGRAM_FAULTS, the hold-back one byte short among them), "supervisor
      removed" and "the worker's Redis URL printed" is RED.
 P3A4 MA-A1: every compact envelope ceiling is the P2c-MA rule's value from its committed measured

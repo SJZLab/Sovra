@@ -156,6 +156,9 @@ elif mode == "splits":
         put(1, "<%d:%s" % (n, first)); put(2, "<%d:%s" % (n, first))
         time.sleep(0.002)
         put(1, "%s>\n" % rest); put(2, "%s>\n" % rest)
+elif mode == "adjacent":
+    for line in json.loads(os.environ["FAKE_LINES"]):
+        put(1, line + "\n"); put(2, line + "\n")
 elif mode == "partial":
     put(1, "pending:%s" % os.environ["FAKE_RAW"]); put(2, "pending-err:%s" % os.environ["FAKE_ENC"])
     time.sleep(2)
@@ -343,6 +346,31 @@ def behaviour_findings(program: str | None, tag: str, first_only: bool = False) 
 
         if first_only and found:
             return found
+        # A password right after text the old whole-buffer escape view rewrote ('%', '%' and a
+        # hex digit), and passwords that are part of the marker (a redaction that searched its own
+        # marker again never ended), each on both streams, within the run's bound.
+        for label, password, lines in (
+            ("after '%'", "ab" + secrets.token_hex(9), ["100%{pw}", "x%a{pw}"]),
+            ("after '%2'", "f" + secrets.token_hex(9), ["%2{pw}"]),
+            ("equal to 'red'", "red", ["a {pw} b", "{pw}acted {pw}"]),
+            ("equal to 'redacted'", "redacted", ["the {pw} word", "[{pw}]"]),
+        ):
+            shown = [line.format(pw=password) for line in lines]
+            env = {
+                **base,
+                "ARGILLA_REDIS_URL": f"redis://argilla:{password}@127.0.0.1:1/0",
+                "FAKE_LINES": json.dumps(shown),
+            }
+            want = "".join(line.replace(password, MARKER) + "\n" for line in shown)
+            code, out, err, _ = _run_supervisor(program, "adjacent", env, bin_dir)
+            if code != 0 or out != want or err != want:
+                found.append(
+                    f"{tag}: a password {label} is not redacted, or the run did not end "
+                    f"({code}, {out[-120:]!r}, {err[-120:]!r})"
+                )
+                if first_only:
+                    return found
+
         code, out, err, first = _run_supervisor(program, "partial", base, bin_dir)
         if (
             leaked(out)
@@ -402,8 +430,18 @@ def behaviour_findings(program: str | None, tag: str, first_only: bool = False) 
 PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
     (
         "the filter cut",
-        "            pending = pending[:at] + MARKER + pending[at + len(form):]\n",
-        "            pending = pending\n",
+        "        pending = whole.sub(MARKER, pending + chunk)\n",
+        "        pending = pending + chunk\n",
+    ),
+    (
+        "the buffer upper-cased around '%' before matching (round 2's escape view)",
+        "        pending = whole.sub(MARKER, pending + chunk)\n",
+        '        pending = whole.sub(MARKER, re.sub(rb"%[0-9a-fA-F]{1,2}", lambda m: m.group().upper(), pending + chunk))\n',
+    ),
+    (
+        "redaction searches its own marker again",
+        "        pending = whole.sub(MARKER, pending + chunk)\n",
+        "        pending = pending + chunk\n        while whole.search(pending):\n            pending = whole.sub(MARKER, pending)\n",
     ),
     (
         "no hold-back of a possible secret prefix",
@@ -426,8 +464,8 @@ PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
     ("the JSON-escaped form not redacted", ", json.dumps(raw)[1:-1]", ""),
     (
         "percent escapes matched in one case only",
-        "    return ESCAPE.sub(lambda m: m.group().upper(), data)\n",
-        "    return data\n",
+        '                tokens.append(b"[" + bytes([c]).lower() + bytes([c]).upper() + b"]")\n',
+        "                tokens.append(re.escape(bytes([c])))\n",
     ),
     ("the database password not redacted", ' "ARGILLA_DATABASE_URL",', ""),
     ("the OpenSearch password not redacted", ', "ARGILLA_ELASTICSEARCH")', ")"),
