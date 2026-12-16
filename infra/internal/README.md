@@ -47,6 +47,8 @@ docker compose -f infra/internal/compose.yaml exec -e BAO_ADDR=http://127.0.0.1:
 
 Keep the unseal keys and the raft snapshots outside the deployment.
 
+Never seal OpenBao on a live placement without first stopping Temporal's clients; within one key refresh (1m) every Temporal call is refused until one refresh after the unseal.
+
 ## Private boundary (FTF-H027-P3b)
 
 The placement runs with the private boundary enforced. `boundary.json` is the committed manifest:
