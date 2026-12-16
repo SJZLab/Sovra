@@ -215,10 +215,10 @@ def _private_dir(work_dir: Path) -> tuple[Path, int]:
 
 
 def _abandoned(candidate: Path) -> bool:
-    """True for a scan directory (a real directory, not a link) whose lock can be taken: no
-    live process holds it. A directory without a lock file yet is a scan starting up: left."""
-    if candidate.is_symlink() or not candidate.is_dir():
-        return False
+    """True for a scan directory whose lock can be taken: no live process holds it. A directory
+    without a lock file is left (a non-directory has none). A link whose target holds a free
+    lock is reported, but `shutil.rmtree` refuses links, so the sweep removes nothing through it
+    (tests/tasks/test_ftf_0513_f1.py)."""
     try:
         lock = os.open(candidate / _LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:

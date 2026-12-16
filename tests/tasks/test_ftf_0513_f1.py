@@ -447,6 +447,7 @@ def part_disk(work: Path) -> None:
     target = work / "elsewhere"
     target.mkdir()
     (target / "keep").write_text("x")
+    (target / ".lock").write_text("")  # a free lock: the worst case for a link
     link = work / "split-leakage-link"
     link.symlink_to(target)
     starting = work / "split-leakage-starting"
@@ -454,8 +455,11 @@ def part_disk(work: Path) -> None:
     ss.detect_split_leakage_streaming(manifest, iter(records), route=t18.ROUTE, work_dir=work)
     check(
         "DISK",
-        "the sweep follows no link and leaves a directory without a lock",
-        (target / "keep").exists() and link.is_symlink() and starting.is_dir(),
+        "the sweep removes nothing through a link and leaves a directory without a lock",
+        (target / "keep").exists()
+        and (target / ".lock").exists()
+        and link.is_symlink()
+        and starting.is_dir(),
     )
     link.unlink(missing_ok=True)
     shutil.rmtree(starting, ignore_errors=True)
