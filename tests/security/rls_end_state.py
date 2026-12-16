@@ -46,9 +46,9 @@ policy grants access, so each of its expressions must:
   that compares a column for equality with a value that was set (`col = '<value>'`, at most
   cast: naming the value in `(name || '<value>') <> ''`, `col <> '<value>'` or a wrapper such
   as `(...) IS TRUE` or `COALESCE(...)` restricts nothing). Rows under an anti join are the
-  ones that do not match and never restrict or tie; a bare `SubPlan N` counts only if the
-  planner's tree shows it is an EXISTS test (a scalar `(SELECT count(*) >= 0 ...)` prints the
-  same). Every top-level OR branch of
+  ones that do not match: they, and the anti join's own condition, never restrict or tie; a
+  bare `SubPlan N` counts only if the planner's tree shows it is an EXISTS test (a scalar
+  `(SELECT count(*) >= 0 ...)` prints the same). Every top-level OR branch of
   that condition must restrict the row this way (an AND needs one restricting term): a branch
   that only checks that a setting is present or that holds for every row
   (`org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)`) opens the table to any request
@@ -106,9 +106,10 @@ does not read through. Write it as two permissive policies, one per branch. The 
 value for the organization is a UUID too (it is compared as one), so a test on the shape of the
 organization setting (`length(<org>) <> 36`) is not caught; and a test that excludes both
 shapes of a subject or issuer (`length(<subject>) NOT IN (13, 36)`) dodges the second probe.
-Nor does it see a
-built-in
-function marked LEAKPROOF by a migration: there is no record of the initdb marks to compare with.
+`col = ANY (...)` against a context value is reported although it may be sound (the planner
+folds `string_to_array(<ctx>, ',')` to an array literal too): write `=`. Nor does it see a
+built-in function marked LEAKPROOF by a migration: there is no record of the initdb marks to
+compare with.
 Nor that an expression compares the right column: it can pass every rule above and still
 compare the wrong one (`m.status = t.status`), or that an OR inside a tied subquery
 (`... WHERE m.subject = <ctx> OR m.role IS NOT NULL`) still filters. For wrong-column and
@@ -206,16 +207,13 @@ _EQUALITY = re.compile(rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_COLUMN}")
 # anything else (`(name || '...') <> ''`, `id::text <> '...'`, `(... ) IS TRUE`) does not
 # restrict the row to it.
 _LITERAL_CAST = r"\(?''(?:::[a-z][a-z0-9_ ]*)?\)?(?:::[a-z][a-z0-9_ ]*)?"
-# PostgreSQL 16 prints `a IS NOT DISTINCT FROM b` as `NOT (a IS DISTINCT FROM b)`, and
-# `col = ANY (ARRAY[<value>])` as `col = ANY ('{<value>}'::uuid[])` (its literal must then be
-# exactly one element, the value).
+# PostgreSQL 16 prints `a IS NOT DISTINCT FROM b` as `NOT (a IS DISTINCT FROM b)`.
 _VALUE_EQUALITY = re.compile(
     rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_LITERAL_CAST}"
     rf"|{_LITERAL_CAST} (?:=|IS NOT DISTINCT FROM) {_COLUMN}"
     rf"|NOT \({_COLUMN} IS DISTINCT FROM {_LITERAL_CAST}\)"
     rf"|NOT \({_LITERAL_CAST} IS DISTINCT FROM {_COLUMN}\)"
 )
-_VALUE_IN_ARRAY = re.compile(rf"{_COLUMN} = ANY \(''::[a-z][a-z0-9_ ]*\[\]\)")
 
 
 def partial_contexts() -> list[tuple[str, dict[str, str]]]:
@@ -782,6 +780,8 @@ def _context_filters_rows(
     nodes = _plan_nodes(plan)
     correlated: set[str] = set()
     for node in nodes:
+        if node["anti"]:
+            continue  # an anti join's own condition ties nothing (its matches are dropped)
         for condition, _ in node["conditions"]:
             for term in _conjuncts(condition):
                 equality = _EQUALITY.fullmatch(term)
@@ -815,8 +815,6 @@ def _context_filters_rows(
                 return combine(restricts(p, lits) for p, lits in _with_literals(parts, literals))
         atom = _split(expression, "AND")[0]
         if any(value in literal for literal in literals for value in values):
-            if _VALUE_IN_ARRAY.fullmatch(atom):  # one element, the value itself
-                return any(literals == ["{" + value + "}"] for value in values)
             return bool(_VALUE_EQUALITY.fullmatch(atom))
         hashed = _HASHED_SUBPLAN.fullmatch(atom)
         if hashed:

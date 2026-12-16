@@ -201,11 +201,6 @@ TIED = {
         "Seq Scan on end_state_probe datasets\n"
         f"  Filter: (NOT (({_V_ORG})::uuid IS DISTINCT FROM organization_id))"
     ),
-    "the value as the only element of an array": (
-        "Seq Scan on end_state_probe datasets\n  Filter: (organization_id = ANY ('{"
-        + _V_ORG.split("'")[1]
-        + "}'::uuid[]))"
-    ),
     "the table's own filter under an anti join": (
         "Hash Anti Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
         "  ->  Seq Scan on end_state_probe datasets\n"
@@ -334,6 +329,26 @@ UNTIED = {
         "        ->  Seq Scan on x y\n        ->  Hash\n"
         f"              ->  {_MEMBER}"
     ),
+    # an anti join's own condition ties nothing: its matches are the rows dropped
+    "a kept-side relation tied only by the anti join's own condition": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
+        "    ->  Nested Loop Anti Join\n"
+        "          Join Filter: ((m.organization_id)::text = (datasets.organization_id)::text)\n"
+        "          ->  Index Scan using ix on memberships m\n"
+        f"                Index Cond: (subject = {_V_SUB})\n"
+        "          ->  Index Only Scan using memberships_pkey on memberships b\n"
+        "                Index Cond: (id = m.id)",
+        set(),
+        "datasets",
+        {1},
+    ),
+    "a kept-side relation tied only by the excluded table's own condition": (
+        "Nested Loop Anti Join\n"
+        "  ->  Index Scan using ix on memberships m\n"
+        f"        Index Cond: (subject = {_V_SUB})\n"
+        "  ->  Seq Scan on end_state_probe datasets\n"
+        "        Filter: (datasets.organization_id = m.organization_id)"
+    ),
     "a correlated SubPlan inside an anti join": (
         "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
         "    ->  Merge Anti Join\n          ->  Seq Scan on x y\n"
@@ -373,6 +388,12 @@ UNTIED = {
         "                ->  Index Scan using ix on memberships m\n"
         f"                      Index Cond: (subject = {_V_SUB})",
         {2},
+    ),
+    # `= ANY (...)` is reported whatever the array: `string_to_array(<ctx>, ',')` folds alike
+    "the value as the only element of an array": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (organization_id = ANY ('{"
+        + _V_ORG.split("'")[1]
+        + "}'::uuid[]))"
     ),
     "the value among other elements of an array": (
         "Seq Scan on end_state_probe datasets\n  Filter: (organization_id = ANY ('{"

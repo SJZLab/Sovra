@@ -447,6 +447,44 @@ FAULTS = [
         f"m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))))",
         "{t}: policy {p} USING " + _EVERY_ROW,
     ),
+    # an anti join's own condition ties nothing: the kept side's matches are the rows dropped
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM "
+        f"memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 "
+        "FROM memberships b WHERE b.id = m.id AND m.organization_id::text = {t}.{c}::text) "
+        "OFFSET 0))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING (EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} AND "
+        f"m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE b.id = m.id AND "
+        "m.organization_id::text = {t}.{c}::text) OFFSET 0))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} "
+        f"AND m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE b.id = m.id "
+        "AND m.organization_id::text = {t}.{c}::text)))",
+        "{t}: policy {p} USING ",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} "
+        f"AND m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE "
+        "b.organization_id = m.organization_id AND m.organization_id::text = {t}.{c}::text)))",
+        "{t}: policy {p} USING ",
+    ),
+    (
+        _EXTRA + "USING (EXISTS (SELECT 1 FROM memberships m LEFT JOIN memberships b ON "
+        "b.id = m.id AND m.organization_id::text = {t}.{c}::text WHERE "
+        f"m.subject = {_SUBJ} AND m.issuer = {_ISS} AND b.id IS NULL))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    # `= ANY (...)` against the context is reported: `string_to_array` folds to a literal too
+    (
+        _EXTRA + f"USING (NULLIF({_CTX}, '') IS NOT NULL AND {{c}}::text = ANY "
+        f"(string_to_array(NULLIF({_CTX}, ''), ',')))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
     # GOV-F10: a scalar subquery prints as a bare SubPlan like an EXISTS
     (
         _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND (SELECT count(*) >= 0 FROM "
@@ -689,9 +727,6 @@ ALLOWED = [
     # the tenant compared through IS NOT DISTINCT FROM (planned as NOT (... IS DISTINCT FROM ...))
     f"CREATE POLICY end_state_indf ON {{t}} FOR SELECT USING (NULLIF({_CTX}, '') IS NOT NULL "
     f"AND {{c}} IS NOT DISTINCT FROM NULLIF({_CTX}, '')::uuid)",
-    # the tenant as the one element of an array
-    f"CREATE POLICY end_state_any ON {{t}} FOR SELECT USING (NULLIF({_CTX}, '') IS NOT NULL "
-    f"AND {{c}} = ANY (ARRAY[NULLIF({_CTX}, '')::uuid]))",
     # a membership, minus the banned: the kept side of the anti join holds the tie
     "CREATE POLICY end_state_not_banned ON {t} FOR SELECT USING (EXISTS (SELECT 1 FROM "
     "memberships m WHERE m.organization_id::text = {t}.{c}::text AND "
