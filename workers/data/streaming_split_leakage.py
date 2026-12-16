@@ -172,7 +172,7 @@ def available_cpus(cpu_max: Path = Path("/sys/fs/cgroup/cpu.max")) -> int:
     count = len(os.sched_getaffinity(0))
     try:
         quota, period = cpu_max.read_text(encoding="ascii").split()
-        if quota != "max":
+        if quota.isdigit():  # "max" means no quota
             count = min(count, max(1, int(quota) // int(period)))
     except (OSError, ValueError):
         pass

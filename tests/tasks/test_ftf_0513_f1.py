@@ -780,6 +780,7 @@ def part_cpus(work: Path) -> None:
         ("100000 100000", 1),
         ("250000 100000", min(affinity, 2)),
         ("not a quota", affinity),
+        ("50000 zero", affinity),
     )
     for text, want in cases:
         cpu_max = work / "cpu.max"
