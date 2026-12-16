@@ -74,6 +74,33 @@ FTF-LOOP1A's sweep, over the ten handlers and what they call:
 - **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools` cache
   is reachable from the ten.
 
+## FTF-LOOP1B2: the LiteLLM and Argilla `awaits_then_blocks` handlers hand their work to the threadpool
+
+Four more of the 18 network-reaching `awaits_then_blocks` rows below now read the request body on
+the loop and then make one call, `await run_in_threadpool(_<name>_off_loop, ...)`. That function
+holds the rest of the old body, unchanged. The four are:
+- catalog mapping `write_mapping` and model `probe` (LiteLLM);
+- review `create_queue` and `create_export` (Argilla).
+
+They are listed `truly_async`. With FTF-LOOP1B1 also merged, 14 handlers are `truly_async` and
+47 are `awaits_then_blocks`. `tests/tasks/test_ftf_loop1b2.py` also refuses a handler that calls
+its off-loop function itself.
+
+FTF-LOOP1B2's shared-state sweep, over the four handlers and what they call:
+- **The model catalog's per-connection registry** (`_registry`, `_pair_locks`): `probe` now runs
+  `_catalog_for` and its locked catalog read on a worker thread. These were guarded by FTF-LOOP1A
+  for exactly this (the router lock and the per-connection lock), and no lock is held across a
+  database or network call (`tests/tasks/test_ftf_loop1a.py` part L, re-run on this change).
+- **Router closures** (`session_factory`, `secret_manager_config_factory`,
+  `validation_policy_factory`, `discovery_function`, `openbao_factory`, `storage_factory`,
+  `argilla_policy_factory`): factories only. Each request builds its own session, OpenBao
+  configuration, policy, storage settings, Argilla transport and owner API.
+- **Module-level tables** in the four modules (error-code maps, field sets, regexes): constants,
+  never mutated.
+- **The private boundary** (`_RUNTIME`, `_REFUSALS`): as in FTF-LOOP1A and FTF-LOOP1B1.
+- **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools`
+  cache in `apps/api/app/reviews`, `apps/api/app/litellm` or `packages/litellm_client`.
+
 ## Dependencies (LOOP-0)
 
 A dependency runs before the handler it guards, on the loop when it is `async def`. The check now

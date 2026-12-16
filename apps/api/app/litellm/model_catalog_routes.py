@@ -87,6 +87,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -502,6 +503,20 @@ def build_model_catalog_router(
             )
 
         tenant_context = TenantContext.from_authorized_context(ctx)
+        # FTF-LOOP1B2: only the body read runs on the loop; the rest (database, gateway, Argilla,
+        # secret manager, storage) is one call in the threadpool.
+        return await run_in_threadpool(
+            _probe_off_loop, ctx, connection_id, model_id, project_id, probe_type, tenant_context
+        )
+
+    def _probe_off_loop(
+        ctx: AuthorizedContext,
+        connection_id: uuid.UUID,
+        model_id: str,
+        project_id: uuid.UUID,
+        probe_type: str,
+        tenant_context: TenantContext,
+    ) -> JSONResponse:
         catalog_obj, _detector = _catalog_for(connection_id)
         # FTF-LOOP1A: `catalog` may be updating this connection's pair on a worker thread.
         guarded = cast(LastKnownGoodCatalog, _LockedCatalog(catalog_obj, _lock_for(connection_id)))

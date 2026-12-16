@@ -72,6 +72,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from packages.integrations.argilla.client import ArgillaTransport
 from packages.integrations.argilla.export import is_approved
@@ -689,6 +690,28 @@ def build_review_export_router(
         key = _idempotency_key(request)
         target_purpose, dataset_name = await _read_body(request)
         context = TenantContext.from_authorized_context(ctx)
+        # FTF-LOOP1B2: only the body read runs on the loop; the rest (database, gateway, Argilla,
+        # secret manager, storage) is one call in the threadpool.
+        return await run_in_threadpool(
+            _create_export_off_loop,
+            ctx,
+            project_id,
+            queue_id,
+            key,
+            target_purpose,
+            dataset_name,
+            context,
+        )
+
+    def _create_export_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        queue_id: uuid.UUID,
+        key: str,
+        target_purpose: str,
+        dataset_name: str,
+        context: TenantContext,
+    ) -> JSONResponse:
         actor_id = ctx.principal.subject
         try:
             with tenant_scoped_session_for(session_factory, context) as session:
