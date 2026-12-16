@@ -686,6 +686,17 @@ ALLOWED = [
     f"NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM memberships m WHERE "
     "m.organization_id::text = {t}.{c}::text AND m.id::text <> {t}.{c}::text AND "
     f"m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+    # the tenant compared through IS NOT DISTINCT FROM (planned as NOT (... IS DISTINCT FROM ...))
+    f"CREATE POLICY end_state_indf ON {{t}} FOR SELECT USING (NULLIF({_CTX}, '') IS NOT NULL "
+    f"AND {{c}} IS NOT DISTINCT FROM NULLIF({_CTX}, '')::uuid)",
+    # the tenant as the one element of an array
+    f"CREATE POLICY end_state_any ON {{t}} FOR SELECT USING (NULLIF({_CTX}, '') IS NOT NULL "
+    f"AND {{c}} = ANY (ARRAY[NULLIF({_CTX}, '')::uuid]))",
+    # a membership, minus the banned: the kept side of the anti join holds the tie
+    "CREATE POLICY end_state_not_banned ON {t} FOR SELECT USING (EXISTS (SELECT 1 FROM "
+    "memberships m WHERE m.organization_id::text = {t}.{c}::text AND "
+    f"m.subject = {_SUBJ} AND m.issuer = {_ISS}) AND NOT EXISTS (SELECT 1 FROM memberships b "
+    "WHERE b.workspace_id::text = {t}.{c}::text AND b.status = 'banned'))",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",

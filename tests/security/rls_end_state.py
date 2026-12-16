@@ -104,7 +104,9 @@ narrowed. `org = <ctx> OR EXISTS (correlated membership)` (or `... OR org IN (SE
 is reported although sound: with no subject the EXISTS becomes an InitPlan the no-rows rule
 does not read through. Write it as two permissive policies, one per branch. The second
 value for the organization is a UUID too (it is compared as one), so a test on the shape of the
-organization setting (`length(<org>) <> 36`) is not caught. Nor does it see a
+organization setting (`length(<org>) <> 36`) is not caught; and a test that excludes both
+shapes of a subject or issuer (`length(<subject>) NOT IN (13, 36)`) dodges the second probe.
+Nor does it see a
 built-in
 function marked LEAKPROOF by a migration: there is no record of the initdb marks to compare with.
 Nor that an expression compares the right column: it can pass every rule above and still
@@ -204,10 +206,16 @@ _EQUALITY = re.compile(rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_COLUMN}")
 # anything else (`(name || '...') <> ''`, `id::text <> '...'`, `(... ) IS TRUE`) does not
 # restrict the row to it.
 _LITERAL_CAST = r"\(?''(?:::[a-z][a-z0-9_ ]*)?\)?(?:::[a-z][a-z0-9_ ]*)?"
+# PostgreSQL 16 prints `a IS NOT DISTINCT FROM b` as `NOT (a IS DISTINCT FROM b)`, and
+# `col = ANY (ARRAY[<value>])` as `col = ANY ('{<value>}'::uuid[])` (its literal must then be
+# exactly one element, the value).
 _VALUE_EQUALITY = re.compile(
     rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_LITERAL_CAST}"
     rf"|{_LITERAL_CAST} (?:=|IS NOT DISTINCT FROM) {_COLUMN}"
+    rf"|NOT \({_COLUMN} IS DISTINCT FROM {_LITERAL_CAST}\)"
+    rf"|NOT \({_LITERAL_CAST} IS DISTINCT FROM {_COLUMN}\)"
 )
+_VALUE_IN_ARRAY = re.compile(rf"{_COLUMN} = ANY \(''::[a-z][a-z0-9_ ]*\[\]\)")
 
 
 def partial_contexts() -> list[tuple[str, dict[str, str]]]:
@@ -585,12 +593,14 @@ def _mask(text: str) -> tuple[str, list[list[str]]]:
 def _plan_nodes(plan: str) -> list[dict[str, Any]]:
     """The plan's nodes in order: the relation and alias a scan reads (None for any other node),
     the per-row conditions printed under it (as (masked text, literals) pairs, see _mask), and
-    the SubPlans it sits in, and whether it is an anti join or under one (its rows are the ones
-    that do NOT match: nothing there restricts or ties the probed row). (A bitmap index scan's
-    condition is also printed as its heap scan's Recheck Cond.)"""
+    the SubPlans it sits in, and whether it is "anti": an anti join itself (its condition says
+    which rows to drop), or a node on the excluded side of one (its inner child, the outer one
+    for a Right Anti Join, and everything under it: its rows are the ones that do NOT match).
+    The kept side of an anti join is judged as usual. (A bitmap index scan's condition is also
+    printed as its heap scan's Recheck Cond.)"""
     nodes: list[dict[str, Any]] = []
     subplans: list[tuple[int, str]] = []  # (indent, "SubPlan 2") blocks still open
-    path: list[tuple[int, bool]] = []  # (indent, anti) of the nodes above this line
+    path: list[dict[str, Any]] = []  # the nodes above this line
     masked, literals = _mask(plan)
     for number, line in enumerate(masked.split("\n")):
         stripped = line.lstrip()
@@ -600,14 +610,25 @@ def _plan_nodes(plan: str) -> list[dict[str, Any]]:
         if _SUBPLAN_BLOCK.fullmatch(stripped):
             subplans.append((indent, stripped))
         elif number == 0 or stripped.startswith("->"):
-            while path and path[-1][0] >= indent:
+            while path and path[-1]["indent"] >= indent:
                 path.pop()
             scan = _SCAN_NODE.search(stripped)
             relation = scan.group(1) if scan else None
             alias = (scan.group(2) or scan.group(1)) if scan else None
             blocks = {name for _, name in subplans}
-            anti = "Anti Join" in stripped or any(above for _, above in path)
-            path.append((indent, anti))
+            parent = path[-1] if path else None
+            excluded = bool(parent and parent["excluded"])
+            if parent and not (subplans and subplans[-1][0] > parent["indent"]):
+                position = parent["children"]  # a SubPlan's top node is not a child
+                parent["children"] += 1
+                if parent["join"] == "anti":
+                    excluded = excluded or position >= 1
+                elif parent["join"] == "right anti":
+                    excluded = excluded or position == 0
+            join = "right anti" if "Right Anti Join" in stripped else None
+            join = join or ("anti" if "Anti Join" in stripped else None)
+            anti = excluded or join is not None
+            path.append({"indent": indent, "excluded": excluded, "join": join, "children": 0})
             nodes.append(
                 {
                     "relation": relation,
@@ -794,6 +815,8 @@ def _context_filters_rows(
                 return combine(restricts(p, lits) for p, lits in _with_literals(parts, literals))
         atom = _split(expression, "AND")[0]
         if any(value in literal for literal in literals for value in values):
+            if _VALUE_IN_ARRAY.fullmatch(atom):  # one element, the value itself
+                return any(literals == ["{" + value + "}"] for value in values)
             return bool(_VALUE_EQUALITY.fullmatch(atom))
         hashed = _HASHED_SUBPLAN.fullmatch(atom)
         if hashed:
