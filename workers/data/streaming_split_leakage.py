@@ -260,10 +260,6 @@ _SCHEMA: Final = (
 )
 
 
-class _Mismatch(Exception):
-    """The streamed record set is not the manifest's."""
-
-
 class _Scan:
     def __init__(self, directory: Path) -> None:
         self.db = sqlite3.connect(directory / "scan.sqlite3", isolation_level=None)
@@ -307,13 +303,12 @@ class _Scan:
             off, length = self.spill_end, len(analysis.parts)
             os.pwrite(self.spill_fd, analysis.parts, off)
             self.spill_end += length
-        try:
-            self.db.execute(
-                "INSERT INTO rec (pos, rid, role, label, off, len) VALUES (?,?,?,?,?,?)",
-                (pos, rid, role, label, off, length),
-            )
-        except sqlite3.IntegrityError:
-            raise _Mismatch from None
+        # A duplicate record id maps to a position already stored: it is ignored here and the
+        # record-set check sees it (more records streamed than stored).
+        self.db.execute(
+            "INSERT OR IGNORE INTO rec (pos, rid, role, label, off, len) VALUES (?,?,?,?,?,?)",
+            (pos, rid, role, label, off, length),
+        )
         self.db.executemany(
             "INSERT OR IGNORE INTO issue (pos, code) VALUES (?, ?)",
             [(pos, code) for code in analysis.exact_codes],
@@ -483,7 +478,6 @@ def _scan(
             )
             scan.db.execute("DELETE FROM ranked")
             assigned = len(manifest.assignments)
-        mismatch = False
         streamed = 0
 
         def pending() -> (
@@ -494,20 +488,17 @@ def _scan(
                 ]
             ]
         ):
-            nonlocal mismatch, streamed
+            nonlocal streamed
             for item in records:
                 if not isinstance(item, sl.LeakageRecord):
                     raise sl.LeakageEngineError(
                         "records must be a non-empty list or tuple of LeakageRecord"
                     )
                 streamed += 1
-                if not manifest_ok or mismatch:
-                    continue
                 row = scan.db.execute(
                     "SELECT pos, role, grp FROM assign WHERE rid = ?", (item.record_id,)
                 ).fetchone()
-                if row is None:
-                    mismatch = True
+                if row is None:  # not in the manifest (or no valid manifest): not stored
                     continue
                 keys = (row[2], *item.group_keys)
                 yield (
@@ -526,8 +517,6 @@ def _scan(
                 raise sl.LeakageEngineError(
                     "records must be a non-empty list or tuple of LeakageRecord"
                 )
-            if mismatch or not manifest_ok:
-                return
             position = assigned
             for source in sorted(prior_sources, key=lambda s: s.label):
                 for prior in sorted(source.records, key=lambda r: r.record_id):
@@ -546,26 +535,25 @@ def _scan(
                     position += 1
 
         for meta, analysis in _analysed(pending(), processes):
-            if mismatch:
-                continue  # the rest is still read: a malformed later item raises, as in memory
             pos, rid, role, label, raw, normalized, keys = meta
-            try:
-                scan.store(
-                    pos,
-                    analysis,
-                    rid=rid,
-                    role=role,
-                    label=label,
-                    raw=raw,
-                    normalized=normalized,
-                    keys=keys,
-                )
-            except _Mismatch:
-                mismatch = True
+            scan.store(
+                pos,
+                analysis,
+                rid=rid,
+                role=role,
+                label=label,
+                raw=raw,
+                normalized=normalized,
+                keys=keys,
+            )
         if not manifest_ok:
             return sl._failed("manifest_invalid")
+        # Every current record streamed is stored once, at its manifest position, or not at all
+        # (an id the manifest does not have). So a duplicate or an extra id streams more records
+        # than the manifest assigns, and a duplicate or an extra standing in for a missing record
+        # stores fewer: the two counts together catch every record set that is not the manifest's.
         current = scan.db.execute("SELECT count(*) FROM rec WHERE label IS NULL").fetchone()[0]
-        if mismatch or current != assigned or streamed != assigned:
+        if current != assigned or streamed != assigned:
             return sl._failed("record_set_mismatch")
         return _findings(scan, route, thresholds, max_semantic_partners, max_findings)
     finally:
