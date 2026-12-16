@@ -18,6 +18,10 @@ G2 model `probe` -- the model is in the connection's catalog (a GET against a lo
    first), then the probe's OpenBao read of the key is held.
 A1 review `create_queue` -- with an approved mapping, the Argilla credential read (OpenBao) is held.
 A2 review `create_export` -- on a queue, the Argilla credential read (OpenBao) is held.
+W  eight identical mappings of a new alias at once through the real route: exactly one changes,
+   every other one is unchanged or 409 `catalog_version_conflict` (the store's contract for racing
+   first mappings), and one entry and one change row are written. On the loop these requests ran
+   one after another; on threads they overlap.
 
 For each: the held request is seen reaching its peer, and while it waits the other organization's
 guarded request is answered within IN_FLIGHT_S. Once the peer is released the held request gets a
@@ -43,6 +47,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -57,6 +62,7 @@ from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 
+from app.artifacts.artifact_schema import TrainableArtifact  # noqa: E402
 from app.auth.membership_store import build_role_lookup, grant_membership  # noqa: E402
 from app.auth.organization_workspace_schema import Organization, Workspace  # noqa: E402
 from app.auth.rbac_middleware import AuthenticatedPrincipal  # noqa: E402
@@ -497,6 +503,11 @@ def _run(migration_url: str, app_url: str) -> None:
             "POST",
             reviews,
             {"dataset_id": str(ids["dataset"])},
+            failed=lambda status, body: (
+                status == 503
+                and isinstance(body, dict)
+                and body.get("detail") == "argilla_credential_unavailable"
+            ),
         )
         bao_case(
             "A2 review create_export (the Argilla credential read)",
@@ -505,6 +516,84 @@ def _run(migration_url: str, app_url: str) -> None:
             f"{reviews}/{ids['queue']}/exports",
             {"target_purpose": "training", "dataset_name": f"l1b2-export-{suffix}"},
             headers={"Idempotency-Key": f"l1b2-export-{suffix}"},
+            failed=lambda status, body: (
+                status == 503
+                and isinstance(body, dict)
+                and body.get("detail") == "argilla_credential_unavailable"
+            ),
+        )
+        # W: the same alias mapped by eight requests at once. On the loop they ran one after
+        # another; on threads they overlap, so the store must hold when the alias has no entry yet.
+        routing["litellm_bao"] = kv_port
+        from concurrent.futures import ThreadPoolExecutor
+
+        with Session(owner) as session:
+            artifact = TrainableArtifact(
+                organization_id=org_a,
+                display_name=f"l1b2-art-{suffix}",
+                source_type="huggingface",
+                source_uri="acme/model",
+                model_family="llama",
+                base_model_revision="a" * 40,
+                license_id="mit",
+                license_accepted_by="seed",
+                license_accepted_at=datetime.now(UTC),
+                status="ready",
+            )
+            session.add(artifact)
+            session.commit()
+            artifact_id = str(artifact.id)
+        alias = f"{connections_a}/{made['local']}/models/{MODEL}/training-artifact"
+        with ThreadPoolExecutor(8) as pool:
+            answers = list(
+                pool.map(
+                    lambda _: request(
+                        port,
+                        "POST",
+                        alias,
+                        subject=admin_a,
+                        body={"trainable_artifact_id": artifact_id},
+                        timeout=60,
+                    ),
+                    range(8),
+                )
+            )
+        shape = sorted(
+            (
+                a[0],
+                a[1].get("changed", a[1].get("detail"))
+                if isinstance(a[1], dict)
+                else str(a[1])[:60],
+            )
+            for a in answers
+        )
+        with owner.connect() as conn:
+            entries = conn.execute(
+                text(
+                    "SELECT count(*) FROM model_catalog_entries WHERE litellm_connection_id = :c "
+                    "AND public_model_name = :m"
+                ),
+                {"c": uuid.UUID(str(made["local"])), "m": MODEL},
+            ).scalar_one()
+            changes = conn.execute(
+                text(
+                    "SELECT count(*) FROM model_catalog_mapping_changes ch "
+                    "JOIN model_catalog_entries e ON e.id = ch.model_catalog_entry_id "
+                    "WHERE e.litellm_connection_id = :c AND e.public_model_name = :m"
+                ),
+                {"c": uuid.UUID(str(made["local"])), "m": MODEL},
+            ).scalar_one()
+        # The store's own contract for racing first mappings (FTF-0308): the loser of the insert
+        # is 409 catalog_version_conflict, never a database error or a second entry; a request
+        # that runs after the winner committed sees the mapping unchanged.
+        check(
+            f"W 8 identical mappings of a new alias at once: exactly one changed, every other one "
+            f"unchanged or 409 catalog_version_conflict ({shape}); one entry and one change "
+            f"written ({entries}, {changes})",
+            shape.count((200, True)) == 1
+            and set(shape) <= {(200, True), (200, False), (409, "catalog_version_conflict")}
+            and entries == 1
+            and changes == 1,
         )
         # Authorization unchanged: organization B cannot reach organization A's records.
         status, _, _ = request(

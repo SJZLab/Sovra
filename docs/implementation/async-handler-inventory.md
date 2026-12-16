@@ -101,6 +101,22 @@ FTF-LOOP1B2's shared-state sweep, over the four handlers and what they call:
 - **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools`
   cache in `apps/api/app/reviews`, `apps/api/app/litellm` or `packages/litellm_client`.
 
+Locked reads the four reach (a Control-plane DoD clause since FTF-LOOP1B1's stale-row finding):
+- **`model_catalog_mapping_store.get_entry(for_update=True)`** (`write_mapping`): the first read
+  of the entry in its session, so no stale row. When the alias has no entry yet there is nothing to
+  lock, and racing first mappings collide on the insert. The store already maps that collision to
+  409 `catalog_version_conflict`, so no database error or second entry results. Proven through the
+  route by `tests/integration/test_ftf_loop1b2_off_loop.py` W: 8 identical mappings at once, one
+  changed, the rest unchanged or 409, one entry and one change row.
+- **`artifact_crud`'s locked read:** already `populate_existing`, and not on these handlers' write
+  path (`write_mapping` reads the artifact unlocked).
+- **`dataset_quality_store.load_resolved_quality_report`** (`create_queue`, `create_export`): the
+  first read of the report in its session.
+- **The review stores' own locks** (`FOR UPDATE` / `FOR UPDATE NOWAIT`): raw SQL, which bypasses
+  the ORM identity map.
+- **`dataset_mapping_store`:** these handlers call only `resolve_approved_mapping`, which takes no
+  lock.
+
 ## Dependencies (LOOP-0)
 
 A dependency runs before the handler it guards, on the loop when it is `async def`. The check now
