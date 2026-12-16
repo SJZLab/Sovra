@@ -747,6 +747,68 @@ def schema_validator() -> Any:
     )
 
 
+def part_b_completion_and_settlement() -> None:
+    """L2 pre-review r1: a latest attempt with no `end` row is NOT completed; a cost with any
+    unreconciled lease is NOT settled even when every row it has is SETTLED; and the latest
+    attempt is chosen by fencing epoch before write time."""
+    train = dict(epoch=0.5, loss=2.0, learning_rate=0.001, grad_norm=1.0, trainable_tokens=8)
+    db = Database()
+    # The latest attempt (epoch 6) has train points only; an older attempt (epoch 5) completed.
+    db.points = [
+        point(ATTEMPT_OLD, 5, rm.KIND_TRAIN, 1, 1, lease=LEASE_B, **train),
+        point(ATTEMPT_OLD, 5, rm.KIND_END, 1, 2, lease=LEASE_B),
+        point(ATTEMPT_NEW, 6, rm.KIND_TRAIN, 1, 10, **train),
+    ]
+    db.ledger = {
+        LEASE_A: [ledger(1, "SETTLED", "USD", "0.5000", "0.0000", settled="0.5000")],
+        LEASE_B: [ledger(2, "SETTLED", "USD", "0.2500", "0.0000", settled="0.2500")],
+    }
+    body, code = run_view(db)
+    gen = (body or {}).get("generations", [{}])[0] if body and body["generations"] else {}
+    check(
+        "B26",
+        f"the latest attempt has no end row: completed false, end_step null, though an older attempt completed ({code}, {gen.get('attempt_id')}, {gen.get('completed')}, {gen.get('end_step')})",
+        code is None
+        and gen.get("attempt_id") == str(ATTEMPT_NEW)
+        and gen.get("completed") is False
+        and gen.get("end_step") is None
+        and gen.get("other_attempts") == [str(ATTEMPT_OLD)],
+    )
+    cost = (body or {}).get("cost", {})
+    check(
+        "B27",
+        f"every lease with a row is SETTLED and none is unreconciled: settled true (the control) ({cost.get('settled')}, {cost.get('unreconciled_leases')})",
+        cost.get("settled") is True and cost.get("unreconciled_leases") == [],
+    )
+    db.heartbeat_leases = [LEASE_C]
+    body, code = run_view(db)
+    cost = (body or {}).get("cost", {})
+    check(
+        "B28",
+        f"every row SETTLED but one lease (heartbeat only) has no row: NOT settled, that lease unreconciled ({cost.get('settled')}, {cost.get('unreconciled_leases')}, {[e['status'] for e in cost.get('leases', [])]})",
+        code is None
+        and cost.get("settled") is False
+        and cost.get("unreconciled_leases") == [str(LEASE_C)]
+        and [e["status"] for e in cost.get("leases", [])] == ["SETTLED", "SETTLED"],
+    )
+    # A lower-epoch attempt written LATER (and completed) loses to the higher-epoch attempt.
+    db = Database()
+    db.points = [
+        point(ATTEMPT_NEW, 7, rm.KIND_TRAIN, 1, 1, **train),
+        point(ATTEMPT_OLD, 3, rm.KIND_TRAIN, 1, 50, lease=LEASE_B, **train),
+        point(ATTEMPT_OLD, 3, rm.KIND_END, 1, 51, lease=LEASE_B),
+    ]
+    body, code = run_view(db)
+    gen = body["generations"][0] if body and body["generations"] else {}
+    check(
+        "B29",
+        f"the latest attempt is the larger fencing epoch, not the later write ({gen.get('attempt_id')}, {gen.get('completed')})",
+        gen.get("attempt_id") == str(ATTEMPT_NEW)
+        and gen.get("completed") is False
+        and gen.get("other_attempts") == [str(ATTEMPT_OLD)],
+    )
+
+
 def part_c_contract() -> None:
     root = yaml.safe_load(OPENAPI.read_text(encoding="utf-8"))
     declared = {
@@ -856,6 +918,7 @@ def part_d_wiring() -> None:
 def main() -> None:
     logging.disable(logging.NOTSET)
     part_b_view()
+    part_b_completion_and_settlement()
     part_c_contract()
     part_d_wiring()
     part_a_route()
