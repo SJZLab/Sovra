@@ -40,8 +40,15 @@ export ARGILLA_DATABASE_URL ARGILLA_REDIS_URL ARGILLA_ELASTICSEARCH ARGILLA_AUTH
 export ARGILLA_ELASTICSEARCH_SSL_VERIFY=true ARGILLA_ELASTICSEARCH_CA_PATH="$OS_CA"
 export ARGILLA_SEARCH_ENGINE=opensearch ARGILLA_ENABLE_TELEMETRY=0 HF_HUB_DISABLE_TELEMETRY=1
 
+# FTF-R008-P2c-MA: Argilla 2.8.0 serves from one uvicorn process and calls Redis synchronously
+# inside its async handlers, so a Redis call with no bound blocks every request (the review
+# queue's too), and a pooled connection to a Redis pod that is gone hangs until TCP gives up.
+# redis-py's own URL options bound it: the server's commands and connects (5 s each) and a PING
+# before reusing a connection idle for 10 s. The worker gets the connect bound and the health
+# check only: rq sets its own socket timeout above its blocking dequeue (a 5 s one stops it).
 case "${1:-}" in
 server)
+	ARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"
 	# The owner user is created here, not by the upstream start script: that script prints the new
 	# user's API key to the log. Every output of the create step is discarded; an existing owner
 	# is not an error (idempotent restart), any other failure stops the start with a fixed message.
@@ -76,6 +83,7 @@ PY
 	exec /bin/bash /home/argilla/start_argilla_server.sh
 	;;
 worker)
+	ARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&health_check_interval=10"
 	exec python -m argilla_server worker --num-workers 1
 	;;
 *)

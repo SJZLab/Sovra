@@ -79,10 +79,33 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       DisruptionTarget condition (PreemptionByScheduler), its Job fails and never succeeds, and
       serving becomes ready. L20's own arithmetic and verdicts are self-tested statically, each
       shown able to fail. The typed product outcome of a preempted training run is FTF-0801's.
+  L23 (FTF-R008-P2c-MA) availability, one bounded loop over the single-replica components the
+      chart deploys (Temporal, MLflow, Argilla, OpenSearch, Redis, OpenBao): data written through
+      its dependent path, the pod deleted (its controller scaled to zero, so it stays gone for the
+      call), the dependent call made while it is gone ends with its typed unavailable result, never
+      success (Law 17), the pod back, and the data read back. The calls: Temporal's own CLI with
+      the API's client certificate and a write token (no Factory workflow runs on Temporal yet);
+      the Factory's MLflow client (TrackingUnavailableError); its Argilla client and review-queue
+      client (ArgillaUnavailableError: the workspace list; Argilla's record search and status for
+      OpenSearch; Argilla's job lookup, which reads Redis only, for Redis, while the review queue's
+      own read keeps answering); the product's secret resolution for OpenBao (secret_backend_error),
+      which comes back sealed until the operator's unseal, its recovery path. L23's verdict is
+      self-tested statically, each fault shown RED.
+  L22 (FTF-R008-P2c-MA) a real browser under the shipped CSP: headless Chromium on the host
+      (tests/integration/browser_upload.py; the port-forwarded web, API and upload store at their
+      deployed origins by host-resolver rules) loads the real upload page (/dataset-upload) from
+      the web origin with a session for a fresh tenant, uploads a file straight to the upload origin
+      and finalizes it (201, verified sha256 and size the file's) with no CSP violation or CSP
+      console message; a PUT from the page to an origin outside connect-src is blocked (a
+      connect-src securitypolicyviolation, the console's refusal, no answer). Its verdict is pure
+      and self-tested statically.
 Static R14 (FTF-R008-P2c-QW, P2c-S): the workload classes (training never preempting, serving
 preempting lower classes), their quotas and the two refusing quotas, no Node or simulated GPU,
 every pod in its class, the worker templates on sovra-worker passing FTF-0805's pod check with
 only their own Secrets, training and the sweeper on the GPU nodes.
+Static R16 (FTF-R008-P2c-MA): every component the chart runs as one replica has an availability
+line in the inventory (failure effect, recovery path, where its data lives, proven by L23), its
+replicas the rendered ones, and L23 takes down exactly those components' own workloads.
 
 Run: python3 tests/integration/test_internal_production.py [--static-only]
 Without helm on PATH the static part cannot run: locally that is reported and the run fails
@@ -95,6 +118,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import functools
 import hashlib
 import json
 import os
@@ -736,6 +760,8 @@ def check_rendered(docs: Docs) -> list[str]:
         and "ARGILLA_ELASTICSEARCH_SSL_VERIFY=true" in ag_start,
         "Argilla does not reach Redis and OpenSearch over verified TLS",
     )
+    for finding in argilla_redis_bounds(ag_start):
+        check("R16", False, finding)
     t_start = script("-temporal-start")
     t_schema = script("-temporal-start", "schema.sh")
     t_env = env_of(containers.get("temporal") or {})
@@ -1687,6 +1713,36 @@ def check_classes(docs: Docs) -> list[str]:
     return errors
 
 
+# FTF-R008-P2c-MA (R16): Argilla's Redis client bounds, per role (files/argilla/start.sh).
+SERVER_REDIS_BOUNDS = ("socket_connect_timeout=5", "socket_timeout=5", "health_check_interval=10")
+WORKER_REDIS_BOUNDS = ("socket_connect_timeout=5", "health_check_interval=10")
+
+
+def argilla_redis_bounds(start: str) -> list[str]:
+    """R16: the server's Redis URL carries a connect and a command timeout and a health check
+    (Argilla calls Redis synchronously in its single event loop: an unbounded call blocks every
+    request); the worker's carries the connect bound and the health check but NO socket timeout
+    (rq sets its own above its blocking dequeue; a short one stops the worker)."""
+
+    def role(name: str) -> str:
+        m = re.search(rf"^{name}\)\n(.*?)^\t;;", start, re.M | re.S)
+        return m.group(1) if m else ""
+
+    found = []
+    server, worker = role("server"), role("worker")
+    redis_lines = {
+        r: [ln for ln in body.splitlines() if "ARGILLA_REDIS_URL=" in ln]
+        for r, body in (("server", server), ("worker", worker))
+    }
+    for name, want in (("server", SERVER_REDIS_BOUNDS), ("worker", WORKER_REDIS_BOUNDS)):
+        lines = redis_lines[name]
+        if len(lines) != 1 or not all(b in lines[0] for b in want):
+            found.append(f"R16: Argilla's {name} Redis URL is not bounded ({want})")
+    if any("socket_timeout" in ln for ln in redis_lines["worker"]):
+        found.append("R16: Argilla's worker Redis URL sets socket_timeout (rq's own must stand)")
+    return found
+
+
 def check_inventory(docs: Docs, inv: dict[str, Any]) -> list[str]:
     """R11: the production inventory against the schema and against what the chart renders."""
     import jsonschema
@@ -1754,6 +1810,146 @@ def check_inventory(docs: Docs, inv: dict[str, Any]) -> list[str]:
             if node is KeyError:
                 errors.append(f"R11: {e['id']}: {path} is not a value of the chart")
     return errors
+
+
+# FTF-R008-P2c-MA: the single-replica components the chart deploys, in L23's order (Temporal
+# first: it needs OpenBao unsealed to mint its tokens; OpenBao last: it comes back sealed), each
+# with the workload L23 takes down.
+AVAILABILITY: dict[str, tuple[str, str]] = {
+    "temporal": ("Deployment", "temporal"),
+    "mlflow": ("Deployment", "mlflow"),
+    "argilla": ("Deployment", "argilla"),
+    "opensearch": ("StatefulSet", "opensearch"),
+    "redis": ("Deployment", "redis"),
+    "openbao": ("StatefulSet", "openbao"),
+}
+
+
+def check_availability(docs: Docs, inv: dict[str, Any]) -> list[str]:
+    """R16 (FTF-R008-P2c-MA): every component the chart runs as one replica has an availability
+    line (failure effect, recovery path, where its data lives, proven by L23), its `replicas` is
+    the rendered one, and L23 takes down exactly those components' own workloads."""
+    errors: list[str] = []
+    entries = {e["id"]: e for e in inv["entries"]}
+    running = {
+        d["metadata"]["name"]: (d["kind"], int(d["spec"].get("replicas", 1)))
+        for d in docs
+        if d.get("kind") in ("Deployment", "StatefulSet")
+    }
+    declared = sorted(e["id"] for e in inv["entries"] if "availability" in e)
+    if declared != sorted(AVAILABILITY):
+        errors.append(f"R16: availability lines on {declared}, not {sorted(AVAILABILITY)}")
+    for e in entries.values():
+        if e["provision"] != "deployed" or e["kind"] == "factory_process":
+            continue
+        own = [w for w in e.get("workloads", []) if w in running]
+        single = [w for w in own if running[w][1] < 2]
+        line = e.get("availability")
+        if single and not line:
+            errors.append(f"R16: {e['id']} runs {single} as one replica with no availability line")
+        if line and any(running[w][1] != line["replicas"] for w in own):
+            errors.append(
+                f"R16: {e['id']} declares {line['replicas']} replica(s), the chart renders {[running[w][1] for w in own]}"
+            )
+    for component, (kind, name) in AVAILABILITY.items():
+        if name not in entries.get(component, {}).get("workloads", []):
+            errors.append(f"R16: L23 takes down {name}, not a workload of {component}")
+        if running.get(name) != (kind, 1):
+            errors.append(f"R16: {name} is not one {kind} replica ({running.get(name)})")
+    return errors
+
+
+def availability_docs(inv: dict[str, Any]) -> Docs:
+    """A render's long-running workloads as the inventory describes them (no helm): the Factory's
+    API and web two replicas, every other deployed workload one, L23's StatefulSets as such. The
+    self-test runs R16 on it; the static part runs R16 on the real render. One-shot jobs are Jobs."""
+    docs: Docs = []
+    kinds = {name: kind for kind, name in AVAILABILITY.values()}
+    for e in inv["entries"]:
+        if e["provision"] != "deployed":
+            continue
+        for w in e.get("workloads", []):
+            replicas = 2 if w in ("factory-api", "factory-web") else 1
+            job = e["kind"] == "one_shot_job" or w in ("mlflow-bucket", "temporal-schema")
+            # As in a real render, a Service of the same name comes first: a fault or check that
+            # picks a document by name alone would hit it, not the workload.
+            docs.append({"kind": "Service", "metadata": {"name": w}, "spec": {}})
+            docs.append(
+                {
+                    "kind": "Job" if job else kinds.get(w, "Deployment"),
+                    "metadata": {"name": w},
+                    "spec": {"replicas": replicas},
+                }
+            )
+    return docs
+
+
+def _workload_doc(docs: Docs, name: str) -> dict[str, Any]:
+    # The workload itself: a real render also has a Service, ConfigMap, ... of the same name.
+    return next(
+        d
+        for d in docs
+        if d.get("kind") in ("Deployment", "StatefulSet") and d["metadata"]["name"] == name
+    )
+
+
+# R16 faults: (label, inventory mutation, render mutation).
+AVAILABILITY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None], Callable[[Docs], None]]] = [
+    (
+        "Redis's availability line removed",
+        lambda i: _entry(i, "redis").pop("availability"),
+        lambda d: None,
+    ),
+    (
+        "OpenSearch's line claims two replicas",
+        lambda i: _entry(i, "opensearch")["availability"].update(replicas=2),
+        lambda d: None,
+    ),
+    (
+        "MLflow rendered with three replicas (its line says one)",
+        lambda i: None,
+        lambda d: _workload_doc(d, "mlflow")["spec"].update(replicas=3),
+    ),
+    (
+        "an availability line on a component L23 does not take down",
+        lambda i: _entry(i, "postgres").update(availability=_entry(i, "redis")["availability"]),
+        lambda d: None,
+    ),
+    (
+        "L23's OpenBao rendered as a Deployment (L23 restarts a StatefulSet pod)",
+        lambda i: None,
+        lambda d: _workload_doc(d, "openbao").update(kind="Deployment"),
+    ),
+    (
+        "a new single-replica component with no availability line",
+        lambda i: i["entries"].append(
+            {
+                "id": "redis-sentinel",
+                "kind": "job_queue",
+                "provision": "deployed",
+                "workloads": ["redis-sentinel"],
+            }
+        ),
+        lambda d: d.append(
+            {"kind": "Deployment", "metadata": {"name": "redis-sentinel"}, "spec": {"replicas": 1}}
+        ),
+    ),
+]
+
+
+def availability_faults_missed(docs: Docs, inv: dict[str, Any]) -> int:
+    """R16 holds on `docs` and each fault reddens it."""
+    errors = check_availability(docs, inv)
+    print(f"{'ok  ' if not errors else 'FAIL'} R16 every single-replica component: {errors[:3]}")
+    missed = 1 if errors else 0
+    for label, mutate_inv, mutate_docs in AVAILABILITY_FAULTS:
+        faulty_inv, faulty_docs = copy.deepcopy(inv), copy.deepcopy(docs)
+        mutate_inv(faulty_inv)
+        mutate_docs(faulty_docs)
+        hit = any(e.startswith("R16:") for e in check_availability(faulty_docs, faulty_inv))
+        print(f"ok   fault '{label}' -> RED (R16)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
 
 
 def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
@@ -2648,6 +2844,28 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
         ),
     ),
     (
+        "R16",
+        "Argilla's server reaching Redis with no command timeout",
+        lambda d: _script(d, "-argilla-start", "&socket_timeout=5&health", "&health"),
+    ),
+    (
+        "R16",
+        "Argilla's server reaching Redis with no health check",
+        lambda d: _script(
+            d, "-argilla-start", "socket_timeout=5&health_check_interval=10", "socket_timeout=5"
+        ),
+    ),
+    (
+        "R16",
+        "Argilla's worker given a 5 s socket timeout (it stops rq's blocking dequeue)",
+        lambda d: _script(
+            d,
+            "-argilla-start",
+            '\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&health_check_interval=10"',
+            '\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"',
+        ),
+    ),
+    (
         "R04",
         "Temporal reaching PostgreSQL without host verification",
         lambda d: _script(
@@ -3374,8 +3592,47 @@ INVENTORY_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
 ]
 
 
+def argilla_redis_bounds_selftest() -> int:
+    """Static (no helm): R16's Argilla Redis bounds hold on the chart's start script, and each
+    fault on its text reddens it."""
+    text = (CHART / "files/argilla/start.sh").read_text(encoding="utf-8")
+    missed = 0
+    found = argilla_redis_bounds(text)
+    print(
+        f"{'ok  ' if not found else 'FAIL'} R16 Argilla's Redis client is bounded per role {found}"
+    )
+    missed += 1 if found else 0
+    for label, old, new in (
+        ("no command timeout on the server", "&socket_timeout=5&health", "&health"),
+        (
+            "no connect timeout on the server",
+            'server)\n\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&',
+            'server)\n\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&',
+        ),
+        (
+            "a socket timeout on the worker",
+            '&socket_connect_timeout=5&health_check_interval=10"\n\texec python -m argilla_server worker',
+            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\texec python -m argilla_server worker',
+        ),
+    ):
+        hit = old in text and bool(argilla_redis_bounds(text.replace(old, new)))
+        print(f"ok   fault '{label}' -> RED (R16)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
+
+
 def run_static() -> int:
-    selftest_missed = sampler_wait_selftest() + csp_selftest() + serving_protection_selftest()
+    inventory_text = yaml.safe_load(INVENTORY.read_text(encoding="utf-8"))
+    selftest_missed = (
+        sampler_wait_selftest()
+        + csp_selftest()
+        + serving_protection_selftest()
+        + availability_faults_missed(availability_docs(inventory_text), inventory_text)
+        + availability_selftest()
+        + bounded_poll_selftest()
+        + rollout_settled_selftest()
+        + argilla_redis_bounds_selftest()
+    )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
         return 0 if "--allow-missing-helm" in sys.argv and not selftest_missed else 1
@@ -3410,6 +3667,8 @@ def run_static() -> int:
         hit = any(e.startswith("R11:") for e in check_inventory(docs, faulty_inv))
         print(f"ok   fault '{label}' -> RED (R11)" if hit else f"FAIL fault '{label}' not detected")
         missed += 0 if hit else 1
+    # R16 (FTF-R008-P2c-MA) on the real render.
+    missed += availability_faults_missed(docs, inventory)
     # R07: a second render regenerates every certificate under a new CA, and every checksum moves.
     again = render()
     first = {
@@ -3484,7 +3743,14 @@ def run_static() -> int:
     if missed:
         print(f"FTF-R008-P2a static: {missed} fault(s) not detected")
         return 1
-    total = len(FAULTS) + len(INVENTORY_FAULTS) + len(PRODUCTION_FAULTS) + len(RENDER_REFUSALS) + 3
+    total = (
+        len(FAULTS)
+        + len(INVENTORY_FAULTS)
+        + len(AVAILABILITY_FAULTS)
+        + len(PRODUCTION_FAULTS)
+        + len(RENDER_REFUSALS)
+        + 3
+    )
     print(f"ok   static: {total} faults RED")
     return 0
 
@@ -4212,6 +4478,9 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
 
     ids = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
     subject = "upload-journey-" + ids["org"][:8]
+    # U-F2 (FTF-R008-P2c-MA): a second organization, its own member and session.
+    other = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
+    other_subject = "upload-journey-" + other["org"][:8]
     issuer = CI_VALUES["settings"]["oidc"]["issuer"]
     seeded = kube(
         "exec",
@@ -4226,17 +4495,25 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
         "-v",
         "ON_ERROR_STOP=1",
         "-At",
-        inp=upload_journey.seed_sql(
-            org=ids["org"],
-            workspace=ids["workspace"],
-            project=ids["project"],
-            connection=ids["connection"],
-            issuer=issuer,
-            subject=subject,
+        inp=" ".join(
+            upload_journey.seed_sql(
+                org=tenant["org"],
+                workspace=tenant["workspace"],
+                project=tenant["project"],
+                connection=tenant["connection"],
+                issuer=issuer,
+                subject=who,
+            )
+            for tenant, who in ((ids, subject), (other, other_subject))
         ),
         timeout=120,
     )
-    live_check("L19", "the upload tenant is seeded", seeded.returncode == 0, seeded.stderr[-600:])
+    live_check(
+        "L19",
+        "the upload tenant and a second organization are seeded",
+        seeded.returncode == 0,
+        seeded.stderr[-600:],
+    )
     # The API's own trust bundle (public CA certificates only) verifies its front door.
     bundle = kube(
         "exec", "deploy/factory-api", "--", "cat", "/etc/sovra/trust/ca-bundle.crt"
@@ -4276,6 +4553,17 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
             creds["sovra-object-store-factory"]["access_key"],
             creds["sovra-object-store-factory"]["secret_key"],
         ],
+        "foreign": {
+            "org": other["org"],
+            "project": other["project"],
+            "connection": other["connection"],
+            "cookie": upload_journey.session_cookie(
+                str(ROOT),
+                creds["sovra-api"]["session_signing_key"].encode("utf-8"),
+                issuer=issuer,
+                subject=other_subject,
+            ),
+        },
     }
     prelude = (
         f"open('/tmp/api-ca.pem', 'w').write({bundle!r})\n"
@@ -4331,6 +4619,141 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
         "provided-stand-in" in store and "app.kubernetes.io/instance" not in store,
         store,
     )
+
+
+# -- L22 (FTF-R008-P2c-MA): a real browser's upload under the shipped CSP ---------------------------
+
+L22_OUTSIDE = "https://sovra-outside.invalid:8333"
+
+
+def _port_forward(target: str, port: int) -> subprocess.Popen[bytes]:
+    """`kubectl port-forward` of `target`'s `port` to the same port on the host's loopback, so the
+    browser's origin for it is exactly the deployed one."""
+    proc = subprocess.Popen(
+        [
+            "kubectl",
+            "--context",
+            f"kind-{CLUSTER}",
+            "-n",
+            NAMESPACE,
+            "port-forward",
+            "--address",
+            "127.0.0.1",
+            target,
+            f"{port}:{port}",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    import socket
+
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+            break
+        except OSError:
+            time.sleep(1)
+    return proc
+
+
+def browser_params(
+    web: str, api: str, upload: str, cookie: str, tenant: dict[str, str], body: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The driver's parameters and the verdict's expectations for the placement's three origins:
+    every name the page meets (and the outside origin) resolves to the host's loopback."""
+    hosts = [urlsplit(u).hostname for u in (web, api, upload, L22_OUTSIDE)]
+    name, _, value = cookie.partition("=")
+    params = {
+        "page_url": f"{web}/dataset-upload?organizationId={tenant['org']}&projectId={tenant['project']}"
+        f"&datasetSourceConnectionId={tenant['connection']}",
+        "resolver": ", ".join(f"MAP {h} 127.0.0.1" for h in hosts),
+        "cookie": {
+            "name": name,
+            "value": value,
+            "domain": urlsplit(api).hostname,
+            "secure": urlsplit(api).scheme == "https",
+        },
+        "body": body,
+        "dataset_name": "browser-upload",
+        "outside_url": L22_OUTSIDE + "/outside",
+    }
+    raw = body.encode("utf-8")
+    expect = {
+        "web_origin": _origin_of(web),
+        "api_origin": _origin_of(api),
+        "upload_origin": upload,
+        "outside_origin": L22_OUTSIDE,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": len(raw),
+    }
+    return params, expect
+
+
+def browser_upload_live(creds: dict[str, dict[str, str]]) -> None:
+    """L22 (FTF-R008-P2c-MA): headless Chromium on the host loads the real upload page from the web
+    front door's own origin (the shipped CSP applies), uploads a file straight to the upload store
+    through the API's presigned URLs and finalizes it (verified); no CSP violation on the way. A PUT
+    from the same page to an origin outside connect-src is blocked by the CSP. tests/integration/
+    browser_upload.py drives the browser; its verdict is pure and self-tested statically."""
+    import uuid
+
+    import browser_upload
+    import upload_journey
+
+    tenant = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
+    subject = "browser-upload-" + tenant["org"][:8]
+    issuer = CI_VALUES["settings"]["oidc"]["issuer"]
+    seeded = kube(
+        "exec",
+        "-i",
+        "statefulset/postgres",
+        "--",
+        "psql",
+        "-U",
+        "postgres",
+        "-d",
+        "factory",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-At",
+        inp=upload_journey.seed_sql(
+            issuer=issuer, subject=subject, **{k: tenant[k] for k in tenant}
+        ),
+        timeout=120,
+    )
+    live_check(
+        "L22", "the browser's tenant is seeded", seeded.returncode == 0, seeded.stderr[-600:]
+    )
+    web = CI_VALUES["settings"]["publicWebOrigin"]
+    api = CI_VALUES["settings"]["publicApiUrl"]
+    upload = chart_upload_origin(CI_VALUES)
+    cookie = upload_journey.session_cookie(
+        str(ROOT),
+        creds["sovra-api"]["session_signing_key"].encode("utf-8"),
+        issuer=issuer,
+        subject=subject,
+    )
+    params, expect = browser_params(
+        web, api, upload, cookie, tenant, '{"text": "from the browser", "n": 1}\n'
+    )
+    forwards = []
+    try:
+        for target, url in (
+            ("svc/factory-web", web),
+            ("svc/factory-api", api),
+            (f"pod/{UPLOAD_STORE}", upload),
+        ):
+            forwards.append(_port_forward(target, int(urlsplit(url).port or 443)))
+        observed = browser_upload.run_driver(params)
+    finally:
+        for proc in forwards:
+            stop_proc(proc)
+    steps = browser_upload.browser_verdict(observed, expect)
+    print(f"info L22 the browser's observations: {json.dumps(observed, default=str)[:3000]}")
+    live_check("L22", "the browser check ran every step", len(steps) >= 7, sorted(steps))
+    for name, (ok, detail) in steps.items():
+        live_check("L22", name, ok, detail)
 
 
 def helm(action: str, tag: str, extra: list[str]) -> None:
@@ -5235,6 +5658,81 @@ def forged_token() -> str:
     return f"{head}.{body}.{b64(sig)}"
 
 
+def sealed_refused(out: str) -> bool:
+    """L15's sealed probe: no answer (sealed=0) AND the CLI's last line is Temporal's refusal."""
+    last = next(
+        (ln.split("=", 1)[1] for ln in out.splitlines() if ln.startswith("sealed_last=")), ""
+    )
+    return "sealed=0" in out.splitlines() and "unauthorized" in last.lower()
+
+
+def bounded_poll(
+    probe: Callable[[], str],
+    done: Callable[[str], bool],
+    first_wait: float = 60,
+    tries: int = 3,
+    gap: float = 20,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """L15's wait past a key refresh: `first_wait` seconds, then at most `tries` probes `gap`
+    seconds apart, stopping at the first whose output is `done`; the last output either way."""
+    sleep(first_wait)
+    out = ""
+    for attempt in range(tries):
+        if attempt:
+            sleep(gap)
+        out = probe()
+        if done(out):
+            break
+    return out
+
+
+def _scripted_probe(answers: Any, seen: list[str]) -> str:
+    seen.append(next(answers))
+    return seen[-1]
+
+
+def bounded_poll_selftest() -> int:
+    """Static: the poll stops at the first expected answer, gives up after its tries, and never
+    waits past first_wait + (tries - 1) * gap."""
+    missed = 0
+    for label, answers, want_calls, want_wait, want_out in (
+        ("the first probe answers", ["ok"], 1, 60, "ok"),
+        ("the second probe answers", ["no", "ok", "ok"], 2, 80, "ok"),
+        (
+            "no probe answers: three tries, then the last output",
+            ["no", "no", "no", "ok"],
+            3,
+            100,
+            "no",
+        ),
+    ):
+        waited: list[float] = []
+        seen: list[str] = []
+        probe = functools.partial(_scripted_probe, iter(answers), seen)
+        out = bounded_poll(probe, lambda o: o == "ok", sleep=waited.append)
+        ok = len(seen) == want_calls and sum(waited) == want_wait and out == want_out
+        print(f"{'ok  ' if ok else 'FAIL'} L15 bounded poll: {label}")
+        missed += 0 if ok else 1
+    for label, out, want in (
+        (
+            "sealed: no answer and Temporal's refusal",
+            "sealed=0\nsealed_last=Error: Request unauthorized.",
+            True,
+        ),
+        (
+            "fault 'sealed=0 from a failed connection, not a refusal' -> RED",
+            "sealed=0\nsealed_last=Error: failed reaching server",
+            False,
+        ),
+        ("fault 'the token still answered' -> RED", "sealed=1\nsealed_last=unauthorized", False),
+    ):
+        ok = sealed_refused(out) is want
+        print(f"{'ok  ' if ok else 'FAIL'} L15 sealed predicate: {label}")
+        missed += 0 if ok else 1
+    return missed
+
+
 def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     """L15 (FTF-R008-P2b, Control-plane ruling D2(a)): the operator's README steps in OpenBao (an
     OIDC key, one role per caller and role, an entity that reads tokens), then Temporal's frontend,
@@ -5550,14 +6048,12 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     # Precondition: the fresh token is accepted while OpenBao is unsealed (Temporal holds the key).
     before = describe("before")
     bao("operator", "seal", token=root)
-    # Past one refresh (1m) against the seal.
-    time.sleep(70)
+    # Past one refresh (1m) against the seal: probed until refused (bounded).
+    sealed = bounded_poll(lambda: describe("sealed"), sealed_refused)
     health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
-    sealed = describe("sealed")
     unsealed = unseal(unseal_key) if unseal_key else "no unseal key"
-    # Past one refresh after the unseal.
-    time.sleep(70)
-    after = describe("after")
+    # Past one refresh after the unseal: probed until accepted (bounded).
+    after = bounded_poll(lambda: describe("after"), lambda out: "after=1" in out)
     kube("delete", "secret", "temporal-proof-tokens", "temporal-seal-token", "--ignore-not-found")
     live_check(
         "L15",
@@ -5565,13 +6061,10 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         "before=1" in before,
         before,
     )
-    sealed_last = next(
-        (ln.split("=", 1)[1] for ln in sealed.splitlines() if ln.startswith("sealed_last=")), ""
-    )
     live_check(
         "L15",
         "OpenBao sealed (sys/health 503) past one key refresh: Temporal refuses that token, issued before the seal (fail closed: the sealed issuer's error body empties its keys)",
-        "health=503" in health and "sealed=0" in sealed and "unauthorized" in sealed_last.lower(),
+        "health=503" in health and sealed_refused(sealed),
         health + sealed,
     )
     live_check(
@@ -5673,8 +6166,113 @@ try:
     s = ArgillaClient("https://argilla:6900", policy, api_key={key!r}).get_status()
     print("search=" + str((s.get("search_engine") or {{}}).get("version", {{}}).get("distribution", "")))
 except Exception as e:
-    print("search=error:" + type(e).__name__)
+    print("search=error:" + type(e).__name__ + ":" + str(e)[:200])
 """
+
+
+def rollout_settled(
+    deployment: dict[str, Any], replica_sets: list[dict[str, Any]], pods: list[dict[str, Any]]
+) -> tuple[bool, list[str]]:
+    """Whether a Deployment's pods are exactly its current revision's: as many as it asks for, each
+    of the current ReplicaSet's pod-template-hash, Ready and not terminating. Returns the verdict
+    and a listing (name, hash, ready, terminating, restarts) for the record."""
+    revision = (deployment.get("metadata", {}).get("annotations") or {}).get(
+        "deployment.kubernetes.io/revision"
+    )
+    current = next(
+        (
+            (rs["metadata"].get("labels") or {}).get("pod-template-hash")
+            for rs in replica_sets
+            if (rs["metadata"].get("annotations") or {}).get("deployment.kubernetes.io/revision")
+            == revision
+        ),
+        None,
+    )
+    listing, good = [], 0
+    for pod in pods:
+        statuses = pod.get("status", {}).get("containerStatuses") or []
+        ready = bool(statuses) and all(s.get("ready") for s in statuses)
+        hash_ = (pod["metadata"].get("labels") or {}).get("pod-template-hash")
+        terminating = bool(pod["metadata"].get("deletionTimestamp"))
+        restarts = sum(int(s.get("restartCount", 0)) for s in statuses)
+        listing.append(
+            f"{pod['metadata']['name']} hash={hash_} ready={ready} terminating={terminating} restarts={restarts}"
+        )
+        good += int(hash_ == current and current is not None and ready and not terminating)
+    want = int(deployment.get("spec", {}).get("replicas", 1))
+    return good == want == len(pods), listing
+
+
+def wait_settled(name: str, seconds: int) -> tuple[bool, list[str]]:
+    """Poll (bounded) until the release's Deployment `name` is rollout_settled."""
+    selector = f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name={name}"
+    deadline = time.monotonic() + seconds
+    settled = False
+    listing: list[str] = []
+    while True:
+        deployment = json.loads(kube("get", "deployment", name, "-o", "json").stdout or "{}")
+        sets = json.loads(kube("get", "rs", "-l", selector, "-o", "json").stdout or "{}")
+        pods = json.loads(kube("get", "pods", "-l", selector, "-o", "json").stdout or "{}")
+        settled, listing = rollout_settled(
+            deployment, sets.get("items") or [], pods.get("items") or []
+        )
+        if settled or time.monotonic() > deadline:
+            return settled, listing
+        time.sleep(5)
+
+
+def rollout_settled_selftest() -> int:
+    """Static: one Ready pod of the current revision is settled; an old-revision pod still
+    serving, a terminating pod, a pod not Ready and no pod at all are not."""
+
+    def pod(name: str, hash_: str, ready: bool = True, terminating: bool = False) -> dict[str, Any]:
+        meta: dict[str, Any] = {"name": name, "labels": {"pod-template-hash": hash_}}
+        if terminating:
+            meta["deletionTimestamp"] = "2026-12-09T21:00:00Z"
+        return {
+            "metadata": meta,
+            "status": {"containerStatuses": [{"ready": ready, "restartCount": 0}]},
+        }
+
+    deployment = {
+        "metadata": {"annotations": {"deployment.kubernetes.io/revision": "3"}},
+        "spec": {"replicas": 1},
+    }
+    sets = [
+        {
+            "metadata": {
+                "labels": {"pod-template-hash": "old"},
+                "annotations": {"deployment.kubernetes.io/revision": "2"},
+            }
+        },
+        {
+            "metadata": {
+                "labels": {"pod-template-hash": "new"},
+                "annotations": {"deployment.kubernetes.io/revision": "3"},
+            }
+        },
+    ]
+    missed = 0
+    for label, pods, want in (
+        ("one Ready pod of the current revision: settled", [pod("a", "new")], True),
+        (
+            "fault 'an old-revision pod still serving beside it' -> RED",
+            [pod("a", "new"), pod("b", "old")],
+            False,
+        ),
+        (
+            "fault 'an old pod terminating' -> RED",
+            [pod("a", "new"), pod("b", "old", terminating=True)],
+            False,
+        ),
+        ("fault 'the current pod not Ready' -> RED", [pod("a", "new", ready=False)], False),
+        ("fault 'only the old revision' -> RED", [pod("b", "old")], False),
+        ("fault 'no pod' -> RED", [], False),
+    ):
+        ok = rollout_settled(deployment, sets, pods)[0] is want
+        print(f"{'ok  ' if ok else 'FAIL'} L16 rollout settled: {label}")
+        missed += 0 if ok else 1
+    return missed
 
 
 def opensearch_rotation(tag: str, extra: list[str], creds: dict[str, dict[str, str]]) -> None:
@@ -5699,6 +6297,17 @@ def opensearch_rotation(tag: str, extra: list[str], creds: dict[str, dict[str, s
     helm("upgrade", tag, extra)
     kube("rollout", "status", "statefulset/opensearch", "--timeout=600s", timeout=660)
     kube("rollout", "status", "deployment/argilla", "--timeout=600s", timeout=660)
+    # FTF-R008-P2c-MA: the precondition the status call relies on, asserted: every Argilla server
+    # pod is of the Deployment's current ReplicaSet (started with the new password), Ready and not
+    # terminating, so the Service can send the call to no pod still holding the old password.
+    ready, pods = wait_settled("argilla", 600)
+    print(f"info L16 Argilla's pods after the rotation: {pods}", flush=True)
+    live_check(
+        "L16",
+        "precondition: Argilla's rollout is complete (only current-revision pods, Ready, none terminating)",
+        ready,
+        pods,
+    )
     out = exec_py(
         "argilla",
         f"""
@@ -7736,6 +8345,719 @@ def _phase_b(
         _stop(p4, controller, result, owner, "preemption")
 
 
+# -- L23 (FTF-R008-P2c-MA): each single-replica component lost and recovered ----------------------
+
+# The typed result each component's dependent call must end with while its pod is gone: a typed
+# unavailable or blocked answer, never success and never a raw error (Law 17).
+L23_TYPED_DOWN = {
+    "temporal": "failed reaching server",
+    "mlflow": "TrackingUnavailableError",
+    "argilla": "ArgillaUnavailableError",
+    "opensearch": "ArgillaUnavailableError",
+    "redis": "ArgillaUnavailableError",
+    "openbao": "secret_backend_error",
+}
+# The whole loop's bound (six components, OpenSearch's restart the longest).
+L23_BOUND_S = 1800
+# The dependent call after the recovery answers within this (the client's own deadline is 10 s;
+# the probe's exec and imports add the rest).
+L23_AFTER_BOUND_S = 60
+L23_TOKEN_SECRET = "l23-temporal-token"
+
+# Run in the API pod (its image, network, boundary and trust bundle) on stdin, after a line that
+# sets P (the component, the phase, the state the write left, and the keys): the Factory's own
+# MLflow client, and its own Argilla client and review-queue client (packages/integrations/argilla:
+# review_mapping.ArgillaReviewApi is what the review routes call). Prints one line, L23=<json>:
+# `write` and `read` are "ok" or the exception's type name, never a value.
+L23_API = r"""
+import hashlib, ipaddress, json
+from packages.security.url_policy import ConnectionPolicy
+C, PHASE, TAG, S = P["component"], P["phase"], P["tag"], P["state"]
+out = {}
+def policy(name, port):
+    return ConnectionPolicy(name=name, allowed_schemes=frozenset({"https"}), allowed_ports=frozenset({port}), explicit_private_allowlist=(ipaddress.ip_network("10.96.0.0/12"),))
+def attempt(key, call):
+    try:
+        out[key] = call() or "ok"
+    except Exception as e:
+        out[key] = type(e).__name__
+        # The cause, for a failing run: an Argilla client's message is already scrubbed of the
+        # key; the verdict compares the class name only.
+        if type(e).__module__.startswith("packages.integrations"):
+            out[key + "_detail"] = str(e)[:200]
+if C == "mlflow":
+    from packages.integrations.mlflow.client import MlflowClient
+    c = MlflowClient("https://mlflow:5443", policy("mlflow-binding", 5443), basic=("sovra-factory", P["mlflow_password"]))
+    def write():
+        eid = c.get_or_create_experiment("l23-" + TAG)
+        S.update(experiment=eid, run=c.create_run(eid, run_name="l23", tags={"proof": TAG}))
+    def read():
+        info = c.get_run(S["run"]).get("info") or {}
+        return "ok" if info.get("experiment_id") == S["experiment"] else "mismatch"
+    extra = {}
+else:
+    from packages.integrations.argilla.client import ArgillaClient, ArgillaNotFoundError
+    JOB = str(__import__("uuid").uuid5(__import__("uuid").NAMESPACE_URL, "sovra-l23-no-such-job-" + TAG))
+    from packages.integrations.argilla.review_mapping import ArgillaReviewApi, review_record_payload
+    a = ArgillaClient("https://argilla:6900", policy("argilla-binding", 6900), api_key=P["argilla_key"])
+    review = ArgillaReviewApi(a.transport)
+    def sha(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+    def dataset(suffix, n):
+        ws = a.ensure_workspace(f"l23{suffix}-{TAG}")
+        ds = review.ensure_dataset(ws.id, "sovra-rq-" + sha(suffix + TAG)[:24])
+        payloads = [review_record_payload(record_id=f"l23-{TAG}-{i}", group_id=sha(f"g{TAG}{i}"), record_sha256=sha(f"r{TAG}{i}"), messages=[{"role": "user", "content": f"l23 record {i}"}]) for i in range(n)]
+        review.create_records(ds.id, payloads)
+        S.update(workspace=ws.name, dataset=ds.id)
+    extra = {}
+    if C == "argilla":
+        def write():
+            S.update(workspace=a.ensure_workspace("l23-" + TAG).name)
+        def read():
+            return "ok" if S["workspace"] in [w.name for w in a.list_workspaces_me()] else "missing"
+    elif C == "opensearch":
+        def write():
+            dataset("os", 2)
+        def read():
+            # Argilla's record search reads its OpenSearch index (the review UI's own search).
+            found = a.transport.call("POST", f"/datasets/{S['dataset']}/records/search", body={})
+            ids = sorted(str((i.get("record") or {}).get("external_id")) for i in found.get("items") or [])
+            return "ok" if found.get("total") == 2 and ids == [f"l23-{TAG}-0", f"l23-{TAG}-1"] else "mismatch:" + str(found.get("total"))
+        def status():
+            return "search=" + str(((a.get_status().get("search_engine") or {}).get("version") or {}).get("distribution"))
+        extra = {"status": status}
+    else:
+        def write():
+            dataset("rd", 1)
+        def read():
+            # Argilla's job lookup (GET /jobs/{id}) reads Redis only: for an id no job ever had,
+            # Redis answers "no such job" (404 "Job with id ... not found"); with Redis gone it is
+            # 5xx (ArgillaUnavailableError). Not a dataset update: PATCH is refused by the
+            # private boundary's review surface (GET/HEAD/POST/PUT/DELETE only), up or down.
+            try:
+                a.transport.call("GET", "/jobs/" + JOB)
+            except ArgillaNotFoundError as e:
+                if "Job with id" in str(e):
+                    return "ok"
+                raise
+            return "found:" + JOB
+        def review_read():
+            # The review queue's own read (Argilla's PostgreSQL only): it needs no Redis.
+            return "records=" + str(len(review.list_records(S["dataset"])))
+        extra = {"review_read": review_read}
+if PHASE == "write":
+    attempt("write", write)
+attempt("read", read)
+for key, call in extra.items():
+    attempt(key, call)
+out["state"] = S
+print("L23=" + json.dumps(out))
+"""
+
+
+def l23_api(
+    component: str, phase: str, tag: str, state: dict[str, Any], creds: dict[str, dict[str, str]]
+) -> dict[str, Any]:
+    params = {
+        "component": component,
+        "phase": phase,
+        "tag": tag,
+        "state": state,
+        "mlflow_password": creds["sovra-mlflow"]["factory_password"],
+        "argilla_key": creds["sovra-argilla"]["owner_api_key"],
+    }
+    prelude = f"import json\nP = json.loads({json.dumps(json.dumps(params))})\n"
+    out = exec_py("factory-api", prelude + L23_API, timeout=240)
+    for line in out.splitlines():
+        if line.startswith("L23="):
+            try:
+                got = dict(json.loads(line[4:]))
+            except ValueError:
+                break
+            state.update(got.get("state") or {})
+            return got
+    return {"read": "no-answer", "raw": out[-400:]}
+
+
+def l23_temporal(phase: str, tag: str) -> dict[str, Any]:
+    """Temporal's own CLI (admin-tools, the client L14 and L15 use) with the API's client
+    certificate and a write token from OpenBao, in a pod carrying the API's labels: no Factory
+    workflow runs on Temporal in this release, so there is no product caller to use."""
+    wid = f"l23-{tag}"
+    script = (
+        'C="--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.crt'
+        ' --tls-cert-path /f/tls.crt --tls-key-path /f/tls.key"; '
+        # The token reaches the CLI in an environment file, never on its command line.
+        'printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/token)" > /tmp/e; '
+        + (
+            f'echo "write=$(temporal workflow start --namespace sovra --type l23 --task-queue l23 --workflow-id {wid} $C --env-file /tmp/e 2>&1 | grep -c "Running execution")"; '
+            if phase == "write"
+            else ""
+        )
+        + f"out=$(temporal workflow describe -o json --namespace sovra --workflow-id {wid} $C --env-file /tmp/e 2>&1); "
+        # Raw counts only; temporal_read classifies them.
+        'echo "unreachable=$(echo "$out" | grep -c "failed reaching server")"; '
+        f'echo "found=$(echo "$out" | grep -c \'"workflowId": "{wid}"\')"; '
+        # Running: the JSON form names its status (the text form prints none for a running one).
+        'echo "running=$(echo "$out" | grep -c WORKFLOW_EXECUTION_STATUS_RUNNING)"; '
+        'echo "last=$(echo "$out" | tail -n 1 | cut -c1-160)"; rm -f /tmp/e'
+    )
+    values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    out = secret_probe_as_api(
+        f"l23-temporal-{phase}",
+        values["images"]["temporalAdminTools"],
+        ["sh", "-c", script],
+        {f"{RELEASE}-temporal-tls-factory-api": "/f", L23_TOKEN_SECRET: "/t"},
+    )
+    lines: dict[str, Any] = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    lines["read"] = temporal_read(lines)
+    if phase == "write":
+        lines["write"] = "ok" if lines.get("write") == "1" else f"not started: {out[-300:]}"
+    return lines
+
+
+def temporal_read(lines: dict[str, str]) -> str:
+    """The describe's answer: "failed reaching server" only when the CLI said so and named no
+    workflow; "ok" only for the workflow found RUNNING; anything else is "other:<last line>"."""
+    count = {k: lines.get(k, "") for k in ("unreachable", "found", "running")}
+    if count["unreachable"].isdigit() and int(count["unreachable"]) > 0 and count["found"] == "0":
+        return "failed reaching server"
+    if (
+        count["unreachable"] == "0"
+        and count["found"] not in ("", "0")
+        and count["running"] not in ("", "0")
+    ):
+        return "ok"
+    return "other:" + lines.get("last", "")[:160]
+
+
+def l23_openbao(ref: str, value: str) -> dict[str, Any]:
+    """The product's secret resolution in the API pod (L12's): "ok" only for the written value;
+    its typed refusal as `secret_backend_error` only with the resolver's own detail."""
+    return {"read": openbao_read(resolve_in_api(ref, value))}
+
+
+def openbao_read(out: str) -> str:
+    """ "ok" only for state=ok AND the written value (match=True); "secret_backend_error" only with
+    the resolver's own detail; anything else is "other"."""
+    lines = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    if lines.get("state") == "ok" and lines.get("match") == "True":
+        return "ok"
+    if (
+        lines.get("state") == "secret_backend_error"
+        and lines.get("detail") == "secret backend request failed"
+    ):
+        return "secret_backend_error"
+    return "other:" + out[-200:]
+
+
+def l23_pods(name: str) -> list[str]:
+    return kube(
+        "get",
+        "pods",
+        "-l",
+        f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name={name}",
+        "-o",
+        "name",
+        timeout=60,
+    ).stdout.split()
+
+
+def l23_pod_uids(name: str) -> list[str]:
+    """The uids of the component's pods now (a recovered component is served by a NEW pod)."""
+    return kube(
+        "get",
+        "pods",
+        "-l",
+        f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name={name}",
+        "-o",
+        "jsonpath={.items[*].metadata.uid}",
+        timeout=60,
+    ).stdout.split()
+
+
+def l23_down(kind: str, name: str) -> bool:
+    """The pod is deleted by scaling its controller to zero, so it stays gone for the call (a plain
+    pod delete races the controller's replacement); True once no pod of it is left."""
+    kube("scale", f"{kind.lower()}/{name}", "--replicas=0", timeout=60)
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        if not l23_pods(name):
+            return True
+        time.sleep(2)
+    return False
+
+
+def l23_up(kind: str, name: str, ready: bool = True) -> bool:
+    """The controller back at one replica: rolled out and Ready (OpenBao: Running, it is sealed)."""
+    kube("scale", f"{kind.lower()}/{name}", "--replicas=1", timeout=60)
+    if ready:
+        rolled = kube("rollout", "status", f"{kind.lower()}/{name}", "--timeout=600s", timeout=660)
+        return rolled.returncode == 0
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        phase = kube(
+            "get", "pod", f"{name}-0", "-o", "jsonpath={.status.phase}", timeout=60
+        ).stdout.strip()
+        if phase == "Running":
+            return True
+        time.sleep(3)
+    return False
+
+
+def l23_past_bound(spent: float) -> bool:
+    return spent > L23_BOUND_S
+
+
+def availability_verdict(component: str, phases: dict[str, Any]) -> list[str]:
+    """L23's verdict on one component: what fails, empty when it holds. The write and the
+    dependent call before the kill succeed; the pod is gone; the call while it is gone ends with
+    the component's typed unavailable result (never success, never a raw error); the pod comes
+    back; the data written before the kill is read back."""
+    typed = L23_TYPED_DOWN[component]
+    write, down, after = (phases.get(k) or {} for k in ("write", "down", "after"))
+    pod = phases.get("pod") or {}
+    problems = []
+    if write.get("write") != "ok":
+        problems.append(f"the write failed ({write.get('write')})")
+    if write.get("read") != "ok":
+        problems.append(f"the dependent call failed before the kill ({write.get('read')})")
+    if pod.get("down") is not True:
+        problems.append("the pod did not go away")
+    if down.get("read") != typed:
+        problems.append(f"while down: {down.get('read')!r}, not the typed {typed!r} (Law 17)")
+    if component == "openbao" and (phases.get("sealed") or {}).get("health") != "health=503":
+        problems.append(
+            f"back but not shown sealed (sys/health {(phases.get('sealed') or {}).get('health')!r})"
+        )
+    if component == "openbao" and (phases.get("sealed") or {}).get("read") != typed:
+        problems.append(
+            f"back but sealed: {(phases.get('sealed') or {}).get('read')!r}, not {typed!r}"
+        )
+    if pod.get("up") is not True:
+        problems.append("the pod did not come back")
+    uid_before, uid_after = pod.get("uid_before") or [], pod.get("uid_after") or []
+    if not uid_before or len(uid_after) != 1 or set(uid_after) & set(uid_before):
+        problems.append(f"recovered by the same pod, or by none ({uid_before} -> {uid_after})")
+    if (
+        not isinstance(phases.get("after_seconds"), int | float)
+        or phases["after_seconds"] > L23_AFTER_BOUND_S
+    ):
+        problems.append(
+            f"after: the dependent call did not answer within {L23_AFTER_BOUND_S}s ({phases.get('after_seconds')})"
+        )
+    if after.get("read") != "ok":
+        problems.append(
+            f"after: the data written before the kill was not read back ({after.get('read')})"
+        )
+    if component == "opensearch" and after.get("status") != "search=opensearch":
+        problems.append(f"after: Argilla does not reach its search engine ({after.get('status')})")
+    if component == "redis":
+        if down.get("review_read") != "records=1":
+            problems.append(
+                f"while Redis is down the review queue's read failed ({down.get('review_read')})"
+            )
+        if after.get("review_read") != "records=1":
+            problems.append(
+                f"after Redis returned the review records are not there ({after.get('review_read')})"
+            )
+        if phases.get("worker") != "Running":
+            problems.append(f"Argilla's worker did not run again ({phases.get('worker')})")
+    return problems
+
+
+def _l21_good(component: str) -> dict[str, Any]:
+    typed = L23_TYPED_DOWN[component]
+    phases: dict[str, Any] = {
+        "write": {"write": "ok", "read": "ok"},
+        "pod": {"down": True, "up": True, "uid_before": ["uid-old"], "uid_after": ["uid-new"]},
+        "after_seconds": 4.2,
+        "down": {"read": typed},
+        "after": {"read": "ok"},
+    }
+    if component == "openbao":
+        phases["sealed"] = {"read": typed, "health": "health=503"}
+    if component == "opensearch":
+        phases["after"]["status"] = "search=opensearch"
+    if component == "redis":
+        phases["down"]["review_read"] = "records=1"
+        phases["after"]["review_read"] = "records=1"
+        phases["worker"] = "Running"
+    return phases
+
+
+# L23's own faults: (component, label, mutation of a good result).
+L23_FAULTS: list[tuple[str, str, Callable[[dict[str, Any]], None]]] = [
+    (
+        "redis",
+        "the job lookup answering only past the bound after Redis returned",
+        lambda p: p.update(after_seconds=L23_AFTER_BOUND_S + 1),
+    ),
+    (
+        "openbao",
+        "back but not shown sealed (a pod not listening yet refuses the same way)",
+        lambda p: p["sealed"].update(health="error:ConnectionRefusedError"),
+    ),
+    (
+        "redis",
+        "the review records gone after Redis returned",
+        lambda p: p["after"].update(review_read="records=0"),
+    ),
+    ("mlflow", "no pod uid recorded before the kill", lambda p: p["pod"].update(uid_before=[])),
+    (
+        "opensearch",
+        "two pods serving after the recovery",
+        lambda p: p["pod"].update(uid_after=["uid-new", "uid-other"]),
+    ),
+    (
+        "mlflow",
+        "MLflow's call succeeds while its pod is gone",
+        lambda p: p["down"].update(read="ok"),
+    ),
+    (
+        "argilla",
+        "Argilla answers a raw HTTP error while down",
+        lambda p: p["down"].update(read="HTTPError"),
+    ),
+    (
+        "opensearch",
+        "a search engine outage read as a refusal (rejected, not unavailable)",
+        lambda p: p["down"].update(read="ArgillaRejectedError"),
+    ),
+    (
+        "temporal",
+        "the workflow describe answers while Temporal is down",
+        lambda p: p["down"].update(read="ok"),
+    ),
+    ("openbao", "a secret resolved while OpenBao is down", lambda p: p["down"].update(read="ok")),
+    (
+        "openbao",
+        "a secret resolved while OpenBao is back but sealed",
+        lambda p: p["sealed"].update(read="ok"),
+    ),
+    (
+        "mlflow",
+        "the run written before the kill is gone after it",
+        lambda p: p["after"].update(read="mismatch"),
+    ),
+    (
+        "opensearch",
+        "the indexed records are gone after the restart",
+        lambda p: p["after"].update(read="mismatch:0"),
+    ),
+    (
+        "temporal",
+        "the workflow written before the kill is gone after it",
+        lambda p: p["after"].update(read="other:not found"),
+    ),
+    ("argilla", "the pod never went away", lambda p: p["pod"].update(down=False)),
+    ("redis", "the pod never came back", lambda p: p["pod"].update(up=False)),
+    (
+        "openbao",
+        "the same pod uid accepted as recovered",
+        lambda p: p["pod"].update(uid_after=["uid-old"]),
+    ),
+    (
+        "temporal",
+        "no pod serving after the recovery",
+        lambda p: p["pod"].update(uid_after=[]),
+    ),
+    (
+        "argilla",
+        "the dependent call failing again after the recovery",
+        lambda p: p["after"].update(read="ArgillaUnavailableError"),
+    ),
+    (
+        "redis",
+        "the review queue's read fails while Redis is down",
+        lambda p: p["down"].update(review_read="ArgillaUnavailableError"),
+    ),
+    ("redis", "Argilla's worker never runs again", lambda p: p.update(worker="CrashLoopBackOff")),
+    (
+        "mlflow",
+        "the dependent call already failing before the kill",
+        lambda p: p["write"].update(read="TrackingUnavailableError"),
+    ),
+    (
+        "argilla",
+        "nothing written before the kill",
+        lambda p: p["write"].update(write="ArgillaUnavailableError"),
+    ),
+    (
+        "opensearch",
+        "Argilla not on its search engine after the restart",
+        lambda p: p["after"].update(status="search=error"),
+    ),
+]
+
+
+def availability_selftest() -> int:
+    """Static (FTF-R008-P2c-MA, L23): a good result holds for every component, and each fault
+    reddens the verdict."""
+    missed = 0
+    for component in AVAILABILITY:
+        problems = availability_verdict(component, _l21_good(component))
+        print(
+            f"{'ok  ' if not problems else 'FAIL'} L23 verdict: a recovered {component} holds {problems}"
+        )
+        missed += 1 if problems else 0
+    for component, label, mutate in L23_FAULTS:
+        phases = _l21_good(component)
+        mutate(phases)
+        hit = bool(availability_verdict(component, phases))
+        print(f"ok   fault '{label}' -> RED (L23)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    for label, ok in (
+        (
+            "OpenBao: the written value resolves",
+            openbao_read("state=ok\nmatch=True\ndetail=") == "ok",
+        ),
+        (
+            "fault 'OpenBao resolves another value (match=False)' -> RED (L23)",
+            openbao_read("state=ok\nmatch=False\ndetail=") != "ok",
+        ),
+        (
+            "OpenBao: the resolver's typed refusal",
+            openbao_read(
+                "state=secret_backend_error\nmatch=False\ndetail=secret backend request failed"
+            )
+            == "secret_backend_error",
+        ),
+        (
+            "fault 'OpenBao: the typed state with another detail' -> RED (L23)",
+            openbao_read(
+                "state=secret_backend_error\nmatch=False\ndetail=secret backend is not configured in this environment"
+            )
+            != "secret_backend_error",
+        ),
+        (
+            "Temporal: down is the CLI's failed reaching server, no workflow",
+            temporal_read({"unreachable": "1", "found": "0", "running": "0"})
+            == "failed reaching server",
+        ),
+        (
+            "fault 'Temporal: an error that is not failed reaching server' -> RED (L23)",
+            temporal_read(
+                {
+                    "unreachable": "0",
+                    "found": "0",
+                    "running": "0",
+                    "last": "context deadline exceeded",
+                }
+            )
+            != "failed reaching server",
+        ),
+        (
+            "Temporal: after is the workflow found RUNNING",
+            temporal_read({"unreachable": "0", "found": "2", "running": "1"}) == "ok",
+        ),
+        (
+            "fault 'Temporal: the workflow found but not RUNNING' -> RED (L23)",
+            temporal_read({"unreachable": "0", "found": "2", "running": "0"}) != "ok",
+        ),
+        (
+            "fault 'Temporal: no output at all' -> RED (L23)",
+            temporal_read({}) not in ("ok", "failed reaching server"),
+        ),
+    ):
+        print(f"{'ok  ' if ok else 'FAIL'} L23 {label}")
+        missed += 0 if ok else 1
+    bound = not l23_past_bound(L23_BOUND_S) and l23_past_bound(L23_BOUND_S + 1)
+    print(
+        f"{'ok  ' if bound else 'FAIL'} L23 the bound: at it the next component runs, past it none"
+    )
+    missed += 0 if bound else 1
+    covered = {c for c, _, _ in L23_FAULTS}
+    if covered != set(AVAILABILITY):
+        print(f"FAIL L23 faults cover {sorted(covered)}, not every component")
+        missed += 1
+    return missed
+
+
+def _l21_cycle(
+    component: str,
+    write: Callable[[], dict[str, Any]],
+    read: Callable[[str], dict[str, Any]],
+    recover: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Write, take the pod down, call, bring it back (and `recover`: the operator's step), read."""
+    kind, name = AVAILABILITY[component]
+    phases: dict[str, Any] = {"write": write()}
+    before = l23_pod_uids(name)
+    gone = l23_down(kind, name)
+    back = False
+    try:
+        phases["down"] = read("down")
+    finally:
+        # Never leave the component at zero replicas, whatever the call did.
+        back = l23_up(kind, name, ready=recover is None)
+    if recover is not None:
+        # Back but sealed: confirmed sealed (sys/health 503, read as L12/L15 do) before its
+        # refusal is accepted; a pod not listening yet would refuse the same way.
+        health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
+        phases["sealed"] = {**read("sealed"), "health": health.strip()}
+        recover()
+    phases["pod"] = {
+        "down": gone,
+        "up": back,
+        "uid_before": before,
+        "uid_after": l23_pod_uids(name),
+    }
+    started = time.monotonic()
+    phases["after"] = read("after")
+    phases["after_seconds"] = round(time.monotonic() - started, 1)
+    return phases
+
+
+def _l21_secret_write(root: str, tag: str, ref: str, value: str) -> dict[str, Any]:
+    """The operator writes the secret (the product only reads secrets); the product resolves it."""
+    put = bao("kv", "put", f"secret/sovra/l23-{tag}", "value=-", token=root, inp=value)
+    return {"write": "ok" if put.returncode == 0 else put.stderr[-200:], **l23_openbao(ref, value)}
+
+
+def _l21_secret_read(ref: str, value: str, _phase: str) -> dict[str, Any]:
+    return l23_openbao(ref, value)
+
+
+def _l21_unseal(key: str) -> None:
+    """OpenBao's recovery path: the operator's unseal inside its pod, then Ready."""
+    unseal(key)
+    kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
+
+
+def _l21_api_read(
+    component: str, tag: str, state: dict[str, Any], creds: dict[str, dict[str, str]], phase: str
+) -> dict[str, Any]:
+    return l23_api(component, phase, tag, state, creds)
+
+
+def availability_live(
+    root: str | None, unseal_key: str | None, creds: dict[str, dict[str, str]]
+) -> None:
+    """L23 (FTF-R008-P2c-MA): for each single-replica component the chart deploys, in one bounded
+    loop: data written through its dependent path, its pod deleted (controller at zero), the
+    dependent call made while it is gone ends with its typed unavailable result (never success,
+    Law 17), the pod brought back, and the data read back. OpenBao comes back sealed: the
+    operator's unseal is its recovery path."""
+    began = time.monotonic()
+    tag = secrets.token_hex(4)
+    results: dict[str, dict[str, Any]] = {}
+    token = ""
+    if root:
+        # A write token for Temporal from OpenBao (L15's operator setup), minted for this loop.
+        minter_pw = "Aa1-" + secrets.token_hex(12)
+        bao(
+            "write",
+            "auth/userpass/users/l23-minter",
+            "password=-",
+            "policies=temporal-mint",
+            token=root,
+            inp=minter_pw,
+        )
+        login = bao(
+            "write", "-field=token", "auth/userpass/login/l23-minter", "password=-", inp=minter_pw
+        )
+        token = bao(
+            "read",
+            "-field=token",
+            "identity/oidc/token/temporal-sovra-write",
+            token=login.stdout.strip(),
+        ).stdout.strip()
+        manifest = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": L23_TOKEN_SECRET},
+            "type": "Opaque",
+            "stringData": {"token": token},
+        }
+        kube("apply", "-f", "-", inp=json.dumps(manifest))
+    for component in AVAILABILITY:
+        # The bound is enforced before each component: past it, nothing more is taken down and
+        # every component not yet run fails.
+        if l23_past_bound(time.monotonic() - began):
+            live_check(
+                "L23",
+                f"{component}: not run, the loop passed its bound ({L23_BOUND_S}s)",
+                False,
+                f"{time.monotonic() - began:.0f}s",
+            )
+            continue
+        try:
+            if component == "temporal":
+                if token.count(".") != 2:
+                    results[component] = {"write": {"write": "no Temporal token (L12/L15)"}}
+                    continue
+                results[component] = _l21_cycle(
+                    component,
+                    lambda: l23_temporal("write", tag),
+                    lambda phase: l23_temporal(phase, tag),
+                )
+            elif component == "openbao":
+                if not root or not unseal_key:
+                    results[component] = {"write": {"write": "OpenBao was not initialised (L12)"}}
+                    continue
+                value = secrets.token_hex(16)
+                ref = f"openbao://secret/sovra/l23-{tag}/value"
+                results[component] = _l21_cycle(
+                    component,
+                    functools.partial(_l21_secret_write, root, tag, ref, value),
+                    functools.partial(_l21_secret_read, ref, value),
+                    functools.partial(_l21_unseal, unseal_key),
+                )
+            else:
+                state: dict[str, Any] = {}
+                results[component] = _l21_cycle(
+                    component,
+                    functools.partial(l23_api, component, "write", tag, state, creds),
+                    functools.partial(_l21_api_read, component, tag, state, creds),
+                )
+            if component == "redis":
+                deadline = time.monotonic() + 300
+                worker = ""
+                while time.monotonic() < deadline:
+                    worker = kube(
+                        "get",
+                        "pods",
+                        "-l",
+                        f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=argilla-worker",
+                        "-o",
+                        "jsonpath={range .items[*]}{.status.phase}:{.status.containerStatuses[0].ready}:{.status.containerStatuses[0].restartCount} {end}",
+                        timeout=60,
+                    ).stdout.strip()
+                    if worker.startswith("Running:true"):
+                        break
+                    time.sleep(5)
+                print(f"info L23 Argilla's worker after Redis returned: {worker}", flush=True)
+                results[component]["worker"] = (
+                    worker.split(":")[0] if worker.startswith("Running:true") else worker
+                )
+        except Exception as exc:  # noqa: BLE001 -- a step that cannot run is a finding, not a crash
+            results.setdefault(component, {})["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        problems = availability_verdict(component, results[component])
+        kind, name = AVAILABILITY[component]
+        print(
+            f"info L23 {component}: {json.dumps(results[component], default=str)[:1500]}",
+            flush=True,
+        )
+        live_check(
+            "L23",
+            f"{component} ({kind} {name}, one replica): data written, the pod deleted, the dependent call while it was gone ended {L23_TYPED_DOWN[component]!r} (never success), back"
+            + (" (sealed until the operator's unseal)" if component == "openbao" else "")
+            + ", a NEW pod (another uid) serving and the dependent call succeeding again, the data read back",
+            not problems,
+            problems,
+        )
+    kube("delete", "secret", L23_TOKEN_SECRET, "--ignore-not-found", timeout=60)
+    spent = time.monotonic() - began
+    print(f"info L23 the loop over {len(AVAILABILITY)} components took {spent:.0f}s", flush=True)
+    live_check(
+        "L23",
+        f"the kill-and-recover loop over the six components ended within its bound ({L23_BOUND_S}s)",
+        spent <= L23_BOUND_S,
+        f"{spent:.0f}s",
+    )
+
+
 def run_live() -> int:
     tag = os.environ.setdefault(
         "SOVRA_TAG", "proof-" + hashlib.sha256(str(time.time()).encode()).hexdigest()[:12]
@@ -7749,6 +9071,7 @@ def run_live() -> int:
         install(tag, extra)
         live(creds)
         upload_live(creds, tag)
+        browser_upload_live(creds)
         provided_links()
         dns_live()
         mlflow_live(creds)
@@ -7760,6 +9083,9 @@ def run_live() -> int:
         temporal_auth_live(root, unseal_key)
         opensearch_fail_closed()
         opensearch_rotation(tag, extra, creds)
+        # FTF-R008-P2c-MA: before L10's regenerate (OpenBao, OnDelete, keeps its old certificate
+        # until the operator restarts it).
+        availability_live(root, unseal_key, creds)
         tls_upgrade(tag, extra, creds)
         # Last: it advertises a simulated GPU and saturates the GPU node.
         serving_protection_live(tag, extra)
