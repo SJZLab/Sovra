@@ -1677,9 +1677,11 @@
       "blockers": []
     },
     "FTF-1402": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "2d0acb3635f898c1fe4934b1e830a2061ca18334"
+      ],
       "independent_review": null,
       "blockers": []
     },
