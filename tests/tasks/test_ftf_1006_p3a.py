@@ -2156,6 +2156,8 @@ def test_states_compared_exactly() -> None:
         (gmr.GatewayAnswer("blocked"), ("FAILED", "gateway_registration_failed")),
         (gmr.GatewayAnswer("failed"), ("FAILED", "gateway_registration_failed")),
         (gmr.GatewayAnswer("weird", "gateway_unavailable"), ("FAILED", "gateway_unavailable")),
+        (gmr.GatewayAnswer("BLOCKED", "gateway_unavailable"), ("FAILED", "gateway_unavailable")),
+        (gmr.GatewayAnswer(" blocked", "gateway_unavailable"), ("FAILED", "gateway_unavailable")),
     ):
         store = Store()
         outcome = run_register(store, Calls(gateway_answer=answer))
@@ -2201,6 +2203,40 @@ def test_registration_store_from_environment() -> None:
         )
     finally:
         gb.create_platform_engine, gb.install_tenant_pool_reset_guard = saved
+
+
+def test_sql_row_carries_its_key_reference() -> None:
+    """The SQL store hands the controller the deployment's key REFERENCE as recorded (stop and the
+    lost-controller path delete exactly that key; registration resolves exactly that key)."""
+    from workers.deploy import serving_store_binding as binding
+
+    from app.serving.serving_deployment_store import ServingDeployment
+
+    deployment = uuid.uuid4()
+    ref = f"openbao://secret/sovra/serving/deployments/{deployment}/api-key"
+    for recorded in (ref, None):
+        row = binding._row(
+            ServingDeployment(
+                id=deployment,
+                project_id=uuid.uuid4(),
+                model_version_id=uuid.uuid4(),
+                deployment_key="d-1",
+                serving_provider="local_nvidia",
+                serving_config_sha256="0" * 64,
+                weights_digest="sha256:" + "0" * 64,
+                vllm_version="0.34.0",
+                endpoint="127.0.0.1:8000",
+                health_endpoint="127.0.0.1:8001",
+                provider_ref="lease",
+                state="ready",
+                failure_code=None,
+                engine_key_ref=recorded,
+            )
+        )
+        check(
+            f"the SQL store's row carries the recorded key reference {recorded!r}",
+            row.engine_key_ref == recorded and row.id == str(deployment),
+        )
 
 
 def main() -> None:
