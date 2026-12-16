@@ -1560,6 +1560,8 @@ WORKER_SECRETS = {
         ("database", "sovra_app"),
         ("objectStoreFactory", "access_key"),
         ("objectStoreFactory", "secret_key"),
+        # FTF-0715-P3: the adapter package key, the training worker's own (never evaluation's)
+        ("adapterPackage", "sse_c_key"),
     },
     "evaluation-worker": {
         ("database", "sovra_app"),

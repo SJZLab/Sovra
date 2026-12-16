@@ -104,9 +104,17 @@ def main() -> None:
             "status": "ALREADY_PUBLISHED",
             "code": "publication_complete",
             "receipt": {"publication_generation": 1},
+            # FTF-0715-P3: a complete publication's adapter package is registered (here by the
+            # recording packager) and reported.
+            "version": {"model_version_id": "recorded-by-the-packager-double"},
         },
     )
-    check("...no beat beyond the lease check", len(store.beats) == beats + 1)
+    check(
+        "...nothing run again: one beat for the lease check, then one `finishing` before the "
+        "adapter package (FTF-0715-P3), none beyond",
+        len(store.beats) == beats + 2
+        and [b.last_state for b in store.beats[-2:]] == ["starting", "finishing"],
+    )
 
     real._kill_after_checkpoint_4(out)
     code, resumed = run()
