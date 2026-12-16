@@ -47,6 +47,8 @@ docker compose -f infra/internal/compose.yaml exec -e BAO_ADDR=http://127.0.0.1:
 
 Keep the unseal keys and the raft snapshots outside the deployment.
 
+Never seal OpenBao on a live placement without first stopping Temporal's clients; within one key refresh (1m) every Temporal call is refused until one refresh after the unseal.
+
 ## Private boundary (FTF-H027-P3b)
 
 The placement runs with the private boundary enforced. `boundary.json` is the committed manifest:
@@ -69,6 +71,15 @@ The placement runs with the private boundary enforced. `boundary.json` is the co
 **Which ones do not.** Some containers are covered at the network level only:
 - The one-shot setup jobs: `factory-migrate` (psycopg), `factory-buckets` and `upload-bucket` (boto3). Their clients are not routed.
 - The reused engines: MLflow, Argilla, Temporal, OpenBao and the stores. The application boundary does not apply inside them.
+
+### Name resolution (FTF-H027-P3c-3a)
+
+No Factory process resolves a public name. Every service built from the Factory's own images (`factory-api`, `factory-web`, `factory-migrate`, `factory-buckets`, `upload-bucket`, `training-worker`, `evaluation-worker`, `orphan-sweeper`) sets `dns: ["127.0.0.1"]`. Docker's embedded resolver still answers the placement's own service names; every other name is forwarded to the container's own loopback, where nothing listens, so a public name gets no answer and no query leaves the container. No resolver service is added.
+
+- **Provided hosts.** The identity provider and the LiteLLM gateway must resolve without DNS: name them by IP address. A hosts entry (`extra_hosts`) on a Factory service is refused by the static proofs (`tests/tasks/test_ftf_0803.py`, `tests/tasks/test_ftf_h027p3c3a.py`), because it is another way to resolve a name.
+- **Do not remove the option from a Factory service.** `factory-api` and `factory-web` join `edge`, the one network that is not internal; without the option the engine forwards their lookups to the host's resolvers.
+- **The reused engines** set no resolver option while they join internal networks only. The one exception is `seaweedfs-upload`, the upload store's front door: it joins `upload-edge`, which is not internal, so it carries the same option. Its image has no interpreter to ask the resolver from, so for it the option is pinned by the static proofs only, not by PB10.
+- **Proof.** `tests/tasks/test_ftf_h027p3c3a.py` checks the compose file; PB10 in `tests/integration/test_internal_placement.py` asks the resolver from inside each Factory service.
 
 ### The browser origin (`browser`)
 

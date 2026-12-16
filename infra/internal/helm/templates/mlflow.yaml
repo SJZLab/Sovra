@@ -36,6 +36,7 @@ spec:
       restartPolicy: OnFailure
       automountServiceAccountToken: false
       priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
+      {{- include "sovra.podDns" $ | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
@@ -94,6 +95,7 @@ spec:
     spec:
       automountServiceAccountToken: false
       priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
+      {{- include "sovra.podDns" $ | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534

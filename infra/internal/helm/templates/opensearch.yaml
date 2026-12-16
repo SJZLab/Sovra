@@ -62,6 +62,7 @@ spec:
         - {ip: 127.0.0.1, hostnames: [opensearch]}
       automountServiceAccountToken: false
       priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
+      {{- include "sovra.podDns" $ | nindent 6 }}
       # The admin key and the security-admin container's memory volume are never visible to the
       # node's processes: no shared process namespace (/proc/<pid>/root) and no shared mount.
       shareProcessNamespace: false

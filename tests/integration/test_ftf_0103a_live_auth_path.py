@@ -48,6 +48,15 @@ from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.exc import DBAPIError  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
+# What this proof exercises, for CI job selection (scripts/ci_policy.py select_jobs). It runs
+# `python -m app.auth.membership_admin_cli` as a subprocess, which the selector cannot read as
+# an import: name the CLI and everything it imports (tests/unit/test_ci_policy.py checks this).
+EXERCISES = (
+    "apps.api.app.auth",
+    "apps.api.app.services.project_security_profile",
+    "packages.security",
+)
+
 from app.auth.oidc_login import read_session_cookie  # noqa: E402
 from app.auth.organization_workspace_schema import (  # noqa: E402
     APP_ROLE_NAME,

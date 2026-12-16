@@ -41,13 +41,33 @@ policy grants access, so each of its expressions must:
   context and is refused: write `NULLIF(current_setting('...', true), '')`;
 * admit no row unless a row filter remains whenever some or all of the reviewed settings are
   set: the expression is also planned for every other combination of each setting absent or set
-  (to a fixed value), and must then either fold to no rows or keep a per-row condition that
-  compares a column with a value that was set. A plan with an InitPlan never passes this way: an
+  (to a value new on every run, and again to a second value of another shape where the
+  setting's type allows it), and must then either fold to no rows or keep a per-row condition
+  that compares a column for equality with a value that was set (`col = '<value>'`, at most
+  cast: naming the value in `(name || '<value>') <> ''`, `col <> '<value>'` or a wrapper such
+  as `(...) IS TRUE` or `COALESCE(...)` restricts nothing). Rows under an anti join are the
+  ones that do not match and never restrict or tie; a bare `SubPlan N` counts only if the
+  planner's tree shows it is an EXISTS test (a scalar `(SELECT count(*) >= 0 ...)` prints the
+  same). Every top-level OR branch of
+  that condition must restrict the row this way (an AND needs one restricting term): a branch
+  that only checks that a setting is present or that holds for every row
+  (`org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)`) opens the table to any request
+  that sets it, and is reported. A plan with an InitPlan never passes this way: an
   uncorrelated subquery runs once and gates the whole scan (a membership arm that forgot
   `m.organization_id = <table>.organization_id` lets every member see every tenant). Write the
-  subquery correlated, or as `organization_id IN (SELECT m.organization_id ...)`. This
-  refuses an arm that opens on an identity alone, such as `... OR subject IS NOT NULL`,
-  `(subject IS NOT NULL AND issuer IS NULL)` or `(id IS NOT NULL AND length(subject) > 0)`;
+  subquery correlated, or as `organization_id IN (SELECT m.organization_id ...)`. When the
+  plan reads another relation, a value named on that relation counts only if the relation is
+  tied to the table's rows: by an equality between a column of the table and a column of the
+  relation (`=` or `IS NOT DISTINCT FROM`, at most cast), as a top-level AND term of a plan
+  condition, or by a `hashed SubPlan` that is a bare AND/OR term of the table's own filter and
+  whose test, read from the planner's tree (`debug_print_plan`: the text plan does not show
+  it), compares a column of the row. Text in string literals is never read as a name. A
+  correlation written wrong (`<table>.c = <table>.c`, `<table>.id IS NOT NULL`, an inequality,
+  `COALESCE(<table>.c, m.c)`, an equality inside an OR, `('admin' || left(id::text, 0)) IN
+  (SELECT m.role ...)`, `NOT IN`, `(... IN (...)) IS NOT NULL`) ties nothing and is reported.
+  This refuses an arm that opens on an identity alone,
+  such as `... OR subject IS NOT NULL`, `(subject IS NOT NULL AND issuer IS NULL)` or
+  `(id IS NOT NULL AND length(subject) > 0)`;
 * depend on no function, operator or cast a migration created: the planner folds a function
   declared IMMUTABLE when it plans, as whoever is planning, so its answer here proves nothing
   about its answer for the application role;
@@ -76,10 +96,28 @@ owner's rights), no `SECURITY DEFINER` function outside `REVIEWED_DEFINER_FUNCTI
 LEAKPROOF function (the planner may run it before the row filter), and no foreign server.
 
 What it does not do: prove a policy's logic is right (a comparison that is true for every row,
-such as `id::text <> subject`, still names the value it compares). Nor does it see a built-in
+such as `id::text <> subject`, still names the value it compares, and so does an `OR` with one
+branch that names it: `id = <ctx> OR id IN (SELECT organization_id FROM memberships)`). A
+per-row condition on the table's own rows that names a set value is enough, whatever else the
+expression joins: `organization_id = <ctx> AND EXISTS (...)` is the plain tenant policy,
+narrowed. `org = <ctx> OR EXISTS (correlated membership)` (or `... OR org IN (SELECT ...)`)
+is reported although sound: with no subject the EXISTS becomes an InitPlan the no-rows rule
+does not read through. Write it as two permissive policies, one per branch. The second
+value for the organization is a UUID too (it is compared as one), so a test on the shape of the
+organization setting (`length(<org>) <> 36`) is not caught. Nor does it see a
+built-in
 function marked LEAKPROOF by a migration: there is no record of the initdb marks to compare with.
 Nor that an expression compares the right column: it can pass every rule above and still
-compare the wrong one. The per-table isolation proofs do that. The reviewed
+compare the wrong one (`m.status = t.status`), or that an OR inside a tied subquery
+(`... WHERE m.subject = <ctx> OR m.role IS NOT NULL`) still filters. For wrong-column and
+OR-branch logic the per-table isolation proofs are the only defence.
+
+The hashed-SubPlan check reads the planner's tree through `debug_print_plan`, which this role can
+only send at LOG: the server log also receives one tree per probe. Its parsing is written for
+PostgreSQL 16 and fails closed on another version: PostgreSQL 17 folds `IS NULL` on a NOT NULL
+column and PostgreSQL 18 prints a hashed SubPlan as `ANY (x = (hashed SubPlan 1).col1)`, so an
+image bump can turn sound policies into reported ones (false positives, never a pass). The
+reviewed
 sets below are Control-plane decisions: this file and its two proofs are files a [relay] pull
 request may not change, and adding to a set is an ask-first change (CLAUDE.md "Ask owner first").
 """
@@ -87,6 +125,8 @@ request may not change, and adding to a set is an ask-first change (CLAUDE.md "A
 from __future__ import annotations
 
 import re
+import secrets
+import uuid
 from typing import Any
 
 APP_ROLE = "sovra_app"
@@ -113,14 +153,60 @@ _CALL = re.compile(
 # What a request with no context, or an empty one, makes every such call return.
 ABSENT_CONTEXT = (("absent", "NULL::text"), ("empty", "''::text"))
 # A fixed value per reviewed setting, for the combinations where only some of them are set.
+# New on every run, like the probe table's name: no migration can write one into a policy.
 PRESENT_VALUES = {
-    "app.current_organization_id": "'00000000-0000-4000-8000-0000000e5001'::text",
-    "app.current_subject": "'00000000-0000-4000-8000-0000000e5002'::text",
-    "app.current_issuer": "'00000000-0000-4000-8000-0000000e5003'::text",
+    name: f"'{uuid.uuid4()}'::text"
+    for name in ("app.current_organization_id", "app.current_subject", "app.current_issuer")
+}
+# A second value per setting, of another shape and length where the setting's type allows it
+# (the organization is compared as a uuid): every partial context is planned with both, and
+# must restrict the rows with both (`length(<subject>) <> 36` holds for no UUID, but for a
+# real subject).
+SECOND_VALUES = {
+    "app.current_organization_id": f"'{uuid.uuid4()}'::text",
+    "app.current_subject": f"'s{secrets.token_hex(6)}'::text",
+    "app.current_issuer": f"'https://i{secrets.token_hex(3)}.example/'::text",
 }
 # A per-row condition in a plan (a one-time filter gates the whole scan, not a row).
 _ROW_CONDITION = re.compile(
     r"^\s*(?:Filter|Index Cond|Recheck Cond|Hash Cond|Join Filter|Merge Cond):", re.M
+)
+# The empty copy a policy expression is planned against (_probe_absent_context names it). Its
+# name is new on every run: a migration cannot create a table the plan would mistake for it.
+_PROBE_TABLE = f"end_state_probe_{secrets.token_hex(8)}"
+_NAME_IN_PLAN = r'(?:"(?:[^"]|"")*"|[^\s"]+)'
+_SCAN_NODE = re.compile(
+    rf"\bScan(?: Backward)?(?: using {_NAME_IN_PLAN})? on ({_NAME_IN_PLAN})(?: ({_NAME_IN_PLAN}))?"
+)
+_SUBPLAN_BLOCK = re.compile(r"SubPlan \d+")
+_HASHED_SUBPLAN = re.compile(r"hashed (SubPlan \d+)")
+_IDENTIFIER = r'(?:"(?:[^"]|"")*"|[a-z_][a-z0-9_]*)'
+_QUALIFIER = re.compile(rf"({_IDENTIFIER})\.")
+# Inside a quoted identifier, the characters the parsing below reads as structure.
+_HIDDEN = {
+    "(": "\x01",
+    ")": "\x02",
+    "'": "\x03",
+    " ": "\x04",
+    ".": "\x05",
+    ",": "\x06",
+    ":": "\x07",
+    "\n": "\x08",
+}
+# A line break inside a literal or a quoted identifier: never a new plan line (see _mask).
+_LINE_BREAK_IN_TOKEN = "\x08"
+# A column, qualified or not, in parentheses or cast without loss: `m.organization_id`,
+# `(workspaces.organization_id)::text`, `organization_id`.
+_COLUMN = rf"\(?(?:({_IDENTIFIER})\.)?{_IDENTIFIER}\)?(?:::(?:text|character varying|uuid))?"
+_EQUALITY = re.compile(rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_COLUMN}")
+# A column compared for equality with one string literal (the set value), at most cast:
+# `(organization_id = '...'::uuid)`, `((subject)::text = '...'::text)`. Naming the value in
+# anything else (`(name || '...') <> ''`, `id::text <> '...'`, `(... ) IS TRUE`) does not
+# restrict the row to it.
+_LITERAL_CAST = r"\(?''(?:::[a-z][a-z0-9_ ]*)?\)?(?:::[a-z][a-z0-9_ ]*)?"
+_VALUE_EQUALITY = re.compile(
+    rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_LITERAL_CAST}"
+    rf"|{_LITERAL_CAST} (?:=|IS NOT DISTINCT FROM) {_COLUMN}"
 )
 
 
@@ -129,10 +215,11 @@ def partial_contexts() -> list[tuple[str, dict[str, str]]]:
     included), as (label, {setting: SQL value}); a setting left out of the mapping is absent."""
     names = sorted(PRESENT_VALUES)
     combos: list[tuple[str, dict[str, str]]] = []
-    for mask in range(1, 2 ** len(names)):
-        present = [n for i, n in enumerate(names) if mask >> i & 1]
-        label = "only " + " and ".join(n.removeprefix("app.current_") for n in present) + " set"
-        combos.append((label, {n: PRESENT_VALUES[n] for n in present}))
+    for values, suffix in ((PRESENT_VALUES, ""), (SECOND_VALUES, ", second values")):
+        for mask in range(1, 2 ** len(names)):
+            present = [n for i, n in enumerate(names) if mask >> i & 1]
+            label = "only " + " and ".join(n.removeprefix("app.current_") for n in present)
+            combos.append((f"{label} set{suffix}", {n: values[n] for n in present}))
     return combos
 
 
@@ -322,6 +409,7 @@ def collect(connection: Any) -> dict[str, Any]:
             "with_check": w,
             "references_column": bool(col),
             "depends_on": list(depends),
+            "alias": alias,
             "absent_context": [],
             "partial_context": [],
         }
@@ -382,62 +470,345 @@ def without_context(expression: str, value: str) -> str | None:
 
 def _probe_absent_context(
     connection: Any, quoted_table: str, alias: str, using: str | None, with_check: str | None
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Plan each expression of a permissive policy as it reads when the request carries no
     context, or an empty one (first list), and with only some reviewed settings set (second
     list). The plan is made by the migration role against an empty copy of the table's columns,
     so only the expression decides it. The copy is named in `pg_temp` (no search path can put
     another table in its place) and aliased as the table itself, so a subquery that names the
     outer table still resolves."""
-    absent: list[dict[str, str]] = []
-    partial: list[dict[str, str]] = []
+    absent: list[dict[str, Any]] = []
+    partial: list[dict[str, Any]] = []
 
-    def plan(probe: str | None) -> str:
+    trees: list[str] = []
+    driver = getattr(getattr(connection, "connection", None), "driver_connection", None)
+
+    def keep_tree(notice: Any) -> None:
+        if notice.message_primary == "plan:":
+            trees.append(notice.message_detail or "")
+
+    def plan(probe: str | None) -> tuple[str, list[str], list[str]]:
+        """The text plan, the hashed SubPlans whose test compares a column of the probed row,
+        and the SubPlans that are EXISTS tests (both read from the planner's own tree: the text
+        plan does not show them)."""
         if probe is None:
-            return "PROBE-ERROR a current_setting call in a form that cannot be replaced"
+            return "PROBE-ERROR a current_setting call in a form that cannot be replaced", [], []
         inner = connection.begin_nested()
+        trees.clear()
         try:
+            connection.exec_driver_sql("SET LOCAL client_min_messages = log")
+            connection.exec_driver_sql("SET LOCAL debug_pretty_print = off")
+            connection.exec_driver_sql("SET LOCAL debug_print_plan = on")
             result = connection.exec_driver_sql(
-                "EXPLAIN (COSTS OFF) SELECT 1 FROM pg_temp.end_state_probe "
+                f"EXPLAIN (COSTS OFF) SELECT 1 FROM pg_temp.{_PROBE_TABLE} "
                 f"AS {alias} WHERE {probe}"
             )
-            return "\n".join(r[0] for r in result)
+            text_plan = "\n".join(r[0] for r in result)
+            ties = sorted({t for tree in trees for t in hashed_ties(tree)})
+            return text_plan, ties, sorted({e for tree in trees for e in exists_subplans(tree)})
         except Exception as exc:  # noqa: BLE001 - reported, never skipped
-            return f"PROBE-ERROR {type(exc).__name__}: {str(exc).splitlines()[0][:120]}"
+            first = str(exc).splitlines()[0][:120]
+            return f"PROBE-ERROR {type(exc).__name__}: {first}", [], []
         finally:
             inner.rollback()
+
+    if driver is not None:
+        driver.add_notice_handler(keep_tree)
 
     outer = connection.begin_nested()
     try:
         connection.exec_driver_sql(
-            f"CREATE TABLE pg_temp.end_state_probe (LIKE {quoted_table}) ON COMMIT DROP"
+            f"CREATE TABLE pg_temp.{_PROBE_TABLE} (LIKE {quoted_table}) ON COMMIT DROP"
         )
         for label, expression in (("USING", using), ("WITH CHECK", with_check)):
             if expression is None:
                 continue
             for context, value in ABSENT_CONTEXT:
-                probe_plan = plan(without_context(expression, value))
+                probe_plan, _, _ = plan(without_context(expression, value))
                 absent.append({"expression": label, "context": context, "plan": probe_plan})
             for context, values in partial_contexts():
-                probe_plan = plan(with_context(expression, values, "NULL::text"))
-                partial.append({"expression": label, "context": context, "plan": probe_plan})
+                probe_plan, ties, exists = plan(with_context(expression, values, "NULL::text"))
+                partial.append(
+                    {
+                        "expression": label,
+                        "context": context,
+                        "plan": probe_plan,
+                        "ties": ties,
+                        "exists": exists,
+                    }
+                )
     except Exception as exc:  # noqa: BLE001 - reported, never skipped
         first = str(exc).splitlines()[0][:120]
         absent.append({"expression": "USING", "context": "absent", "plan": f"PROBE-ERROR {first}"})
     finally:
         outer.rollback()
+        if driver is not None:
+            driver.remove_notice_handler(keep_tree)
     return absent, partial
 
 
-def _context_filters_rows(plan: str) -> bool:
-    """A plan made with some settings set whose rows still depend on what was set: a per-row
-    condition that names one of the fixed values."""
+def _mask(text: str) -> tuple[str, list[list[str]]]:
+    """`text` read left to right as SQL tokens: each string literal ('', with '' inside) blanked
+    to `''`, each quoted identifier ("", with "" inside) kept but with the characters the
+    parsing reads as structure hidden, and the literals found on each line. Parentheses, names
+    and operators are then only ever read outside both."""
+    out: list[str] = []
+    literals: list[list[str]] = [[]]
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c in "'\"":
+            j, body = i + 1, []
+            while j < len(text):
+                if text[j] == c and text[j + 1 : j + 2] == c:
+                    body.append(c if c == "'" else '""')
+                    j += 2
+                    continue
+                if text[j] == c:
+                    break
+                body.append(text[j])
+                j += 1
+            if c == "'":
+                literals[-1].append("".join(body))
+                out.append("''" + _LINE_BREAK_IN_TOKEN * "".join(body).count("\n"))
+            else:
+                out.append('"' + "".join(_HIDDEN.get(x, x) for x in body) + '"')
+            i = j + 1
+        else:
+            out.append(c)
+            if c == "\n":
+                literals.append([])
+            i += 1
+    return "".join(out), literals
+
+
+def _plan_nodes(plan: str) -> list[dict[str, Any]]:
+    """The plan's nodes in order: the relation and alias a scan reads (None for any other node),
+    the per-row conditions printed under it (as (masked text, literals) pairs, see _mask), and
+    the SubPlans it sits in, and whether it is an anti join or under one (its rows are the ones
+    that do NOT match: nothing there restricts or ties the probed row). (A bitmap index scan's
+    condition is also printed as its heap scan's Recheck Cond.)"""
+    nodes: list[dict[str, Any]] = []
+    subplans: list[tuple[int, str]] = []  # (indent, "SubPlan 2") blocks still open
+    path: list[tuple[int, bool]] = []  # (indent, anti) of the nodes above this line
+    masked, literals = _mask(plan)
+    for number, line in enumerate(masked.split("\n")):
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        while subplans and subplans[-1][0] >= indent:
+            subplans.pop()
+        if _SUBPLAN_BLOCK.fullmatch(stripped):
+            subplans.append((indent, stripped))
+        elif number == 0 or stripped.startswith("->"):
+            while path and path[-1][0] >= indent:
+                path.pop()
+            scan = _SCAN_NODE.search(stripped)
+            relation = scan.group(1) if scan else None
+            alias = (scan.group(2) or scan.group(1)) if scan else None
+            blocks = {name for _, name in subplans}
+            anti = "Anti Join" in stripped or any(above for _, above in path)
+            path.append((indent, anti))
+            nodes.append(
+                {
+                    "relation": relation,
+                    "alias": alias,
+                    "conditions": [],
+                    "blocks": blocks,
+                    "anti": anti,
+                }
+            )
+        elif _ROW_CONDITION.match(line) and nodes:
+            nodes[-1]["conditions"].append((stripped, literals[number]))
+    return nodes
+
+
+def _node_after(tree: str, key: str) -> str | None:
+    """The `{...}` node that follows `key` in a planner tree, or None."""
+    at = tree.find(key)
+    if at < 0:
+        return None
+    start = tree.find("{", at)
+    depth, i = 0, start
+    while 0 <= i < len(tree):
+        if tree[i] == "\\":  # the tree escapes a brace inside a name
+            i += 2
+            continue
+        depth += {"{": 1, "}": -1}.get(tree[i], 0)
+        if depth == 0:
+            return tree[start : i + 1]
+        i += 1
+    return None
+
+
+def _uncast(node: str) -> str:
+    """`node` without the casts around it that lose nothing: a relabel to an unconstrained type
+    (`varchar` to `text`) and an output-function coercion to text or varchar (`uuid::text`). A
+    cast function (`::"char"`, `::varchar(1)`, `int::boolean`) may map many values to one and
+    is not removed, so the column under it does not tie the row."""
+    while True:
+        inner = _node_after(node, ":arg ") or ""
+        rest = node[node.find(inner) + len(inner) :] if inner else ""
+        if node.startswith("{RELABELTYPE ") and ":resulttypmod -1 " in rest:
+            node = inner
+        elif node.startswith("{COERCEVIAIO ") and re.match(r" :resulttype (?:25|1043) ", rest):
+            node = inner
+        else:
+            return node
+
+
+def hashed_ties(tree: str) -> list[str]:
+    """The hashed SubPlans in a planner tree (debug_print_plan) whose test is `<column of the
+    probed row> = <subquery output>`. A hash table is only built for an equality, but its left
+    side can be anything (`('admin' || left(id::text, 0)) IN (SELECT m.role ...)` compares a
+    constant): only a column of the outer row, at most cast, ties the subquery to the row."""
+    tree = " ".join(tree.split())
+    tied: list[str] = []
+    for found in re.finditer(r"\{SUBPLAN ", tree):
+        node = _node_after(tree[found.start() :], "{SUBPLAN ") or ""
+        name = re.search(r":plan_name SubPlan\\ (\d+)", node)
+        test = _node_after(node, ":testexpr ") or ""
+        if not name or ":useHashTable true" not in node or not test.startswith("{OPEXPR "):
+            continue
+        args = test[test.find(":args (") + len(":args (") :]
+        left = _node_after(args, "") or ""
+        right = _node_after(args[len(left) :], "") or ""
+        if _uncast(right).startswith("{PARAM ") and re.match(
+            r"\{VAR :varno 1 :varattno [1-9]\d* [^{}]*:varlevelsup 0 ", _uncast(left)
+        ):
+            tied.append(f"SubPlan {name.group(1)}")
+    return tied
+
+
+def exists_subplans(tree: str) -> list[str]:
+    """The SubPlans in a planner tree that are EXISTS tests (:subLinkType 0). A bare
+    `SubPlan N` in a text plan can also be a scalar subquery (`(SELECT count(*) >= 0 ...)`),
+    which says nothing about whether a row matched."""
+    tree = " ".join(tree.split())
+    found: list[str] = []
+    for start in re.finditer(r"\{SUBPLAN ", tree):
+        node = _node_after(tree[start.start() :], "{SUBPLAN ") or ""
+        name = re.search(r":plan_name SubPlan\\ (\d+)", node)
+        if name and node.startswith("{SUBPLAN :subLinkType 0 "):
+            found.append(f"SubPlan {name.group(1)}")
+    return found
+
+
+def _split(expression: str, word: str) -> list[str]:
+    """`expression` without its outer parentheses, split at `word` outside any parentheses."""
+    while expression.startswith("(") and _closing(expression, 0) == len(expression) - 1:
+        expression = expression[1:-1].strip()
+    parts, depth, start = [], 0, 0
+    for i, c in enumerate(expression):
+        depth += {"(": 1, ")": -1}.get(c, 0)
+        if depth == 0 and expression.startswith(f" {word} ", i):
+            parts.append(expression[start:i].strip())
+            start = i + len(word) + 2
+    return parts + [expression[start:].strip()]
+
+
+def _closing(expression: str, start: int) -> int:
+    depth = 0
+    for i in range(start, len(expression)):
+        depth += {"(": 1, ")": -1}.get(expression[i], 0)
+        if depth == 0:
+            return i
+    return -1
+
+
+def _conjuncts(condition: str) -> list[str]:
+    """The top-level AND terms of a plan condition, each without its outer parentheses."""
+    body = condition.split(":", 1)[1].strip()
+    return [_split(term, "AND")[0] for term in _split(body, "AND")]
+
+
+def _with_literals(parts: list[str], literals: list[str]) -> list[tuple[str, list[str]]]:
+    """Each part of a masked expression with the literals that were blanked inside it."""
+    paired, used = [], 0
+    for part in parts:
+        count = part.count("''")
+        paired.append((part, literals[used : used + count]))
+        used += count
+    return paired
+
+
+def _context_filters_rows(
+    plan: str,
+    alias: str,
+    ties: frozenset[str] = frozenset(),
+    exists: frozenset[str] = frozenset(),
+) -> bool:
+    """A plan made with some settings set whose rows still depend on what was set.
+
+    A condition restricts rows when every top-level OR branch of it does, and an AND does when
+    one of its terms does. A term restricts when one of the fixed values is in one of its string
+    literals, when it is a SubPlan whose rows are restricted and tied to the probed row (a
+    `hashed SubPlan` whose test, read from the planner's tree, compares a column of the row:
+    `ties`; or a correlated SubPlan whose restricted relation is tied by an equality with the
+    table). So
+    `org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)` does not restrict: its second branch
+    only checks that a setting is present. The rows restrict when a condition of the probed table
+    does, or when a relation the table is joined to (outside any SubPlan) has a restricting
+    condition and is tied: by an equality between a column of the table and one of its columns
+    as a top-level AND term (`datasets.organization_id = m.organization_id`), or, for a join's
+    own condition, when every relation it names is tied. Names, operators and parentheses are
+    read outside string literals and quoted identifiers (_mask)."""
     if plan.startswith("PROBE-ERROR") or re.search(r"^\s*InitPlan\b", plan, re.M):
-        return False
-    values = [v.split("'")[1] for v in PRESENT_VALUES.values()]
-    for line in plan.splitlines():
-        if _ROW_CONDITION.match(line) and any(value in line for value in values):
-            return True
+        return False  # an InitPlan runs once and gates the whole scan
+    if _LINE_BREAK_IN_TOKEN in _mask(plan)[0]:
+        return False  # a name or literal with a line break in it could fake plan lines
+    values = [v.split("'")[1] for v in (*PRESENT_VALUES.values(), *SECOND_VALUES.values())]
+    alias = _mask(alias)[0]
+    nodes = _plan_nodes(plan)
+    correlated: set[str] = set()
+    for node in nodes:
+        for condition, _ in node["conditions"]:
+            for term in _conjuncts(condition):
+                equality = _EQUALITY.fullmatch(term)
+                if not equality:
+                    continue
+                left, right = equality.group(1), equality.group(2)
+                if alias in (left, right):
+                    other = (right if left == alias else left) or node["alias"]
+                    if other:
+                        correlated.add(other)
+
+    def ties_node(node: dict[str, Any], condition: str) -> bool:
+        names = set(_QUALIFIER.findall(condition))
+        return node["alias"] in correlated or (
+            node["alias"] is None and bool(names) and names <= correlated | {alias}
+        )
+
+    def subplan_restricts(name: str, hashed: bool) -> bool:
+        return any(
+            restricts(body, lits) and (hashed or ties_node(node, body))
+            for node in nodes
+            if name in node["blocks"] and not node["anti"]
+            for condition, lits in node["conditions"]
+            for body in [condition.split(":", 1)[1].strip()]
+        )
+
+    def restricts(expression: str, literals: list[str]) -> bool:
+        for word, combine in (("OR", all), ("AND", any)):
+            parts = _split(expression, word)
+            if len(parts) > 1:
+                return combine(restricts(p, lits) for p, lits in _with_literals(parts, literals))
+        atom = _split(expression, "AND")[0]
+        if any(value in literal for literal in literals for value in values):
+            return bool(_VALUE_EQUALITY.fullmatch(atom))
+        hashed = _HASHED_SUBPLAN.fullmatch(atom)
+        if hashed:
+            return hashed.group(1) in ties and subplan_restricts(hashed.group(1), True)
+        return atom in exists and subplan_restricts(atom, False)
+
+    for node in nodes:
+        if node["blocks"] or (node["anti"] and node["relation"] != _PROBE_TABLE):
+            continue  # inside a SubPlan: judged where it is used; under an anti join: excluded
+        for condition, lits in node["conditions"]:
+            body = condition.split(":", 1)[1].strip()
+            if not restricts(body, lits):
+                continue
+            if node["relation"] == _PROBE_TABLE or ties_node(node, condition):
+                return True
     return False
 
 
@@ -510,9 +881,12 @@ def _policy_problems(policy: dict[str, Any]) -> list[str]:
         expected_partial - {(p["expression"], p["context"]) for p in partial}
     ):
         found.append(f"{where} {label} was not planned with {context}")
+    alias = policy["alias"]
     for probe in partial:
         plan = probe["plan"]
-        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan):
+        ties = frozenset(probe.get("ties", ()))
+        exists = frozenset(probe.get("exists", ()))
+        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan, alias, ties, exists):
             continue
         first = plan.splitlines()[0][:100] if plan else ""
         found.append(
@@ -584,7 +958,9 @@ def violations(state: dict[str, Any]) -> list[str]:
         for privilege in table["app_privileges"]:
             found.append(f"{name}: the application role {APP_ROLE} holds {privilege}")
         plan = state["plans"].get(name)
-        if plan is not None and not (_SETTING.search(plan) or plan.strip() == _NO_ROWS_PLAN):
+        if plan is not None and not (
+            _SETTING.search(_mask(plan)[0]) or plan.strip() == _NO_ROWS_PLAN
+        ):
             first = plan.splitlines()[0][:100] if plan else ""
             found.append(
                 f"{name}: readable by the application role with no row filter in its plan: {first}"

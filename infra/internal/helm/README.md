@@ -54,6 +54,16 @@ fewer than two API or web replicas are set, when a third-party image is not pinn
 `temporal.numHistoryShards` is not a whole number of at least 1, or when
 `providedStandIn.enabled` is set with `settings.environment: production`.
 
+### The resolver the organisation provides (FTF-H027-P3c-3a)
+
+The cluster's resolver belongs to the organisation, so the chart cannot close DNS forwarding by itself. It makes the resolver a provided and required property:
+
+- **`clusterDns.nameservers`** (required, IP addresses): the resolver every pod of the release uses. Each pod gets `dnsPolicy: None` with exactly these servers, the release's own search domains and `ndots:5`. The chart does not render without it and never falls back to the cluster's default resolver.
+- **`clusterDns.namespace`, `clusterDns.podLabels`**: the pods of that resolver. The NetworkPolicy allows DNS (port 53) to them only.
+- **What the organisation must provide:** a resolver at those addresses that answers the cluster's own names (`<service>.<namespace>.svc.<clusterDomain>`) and forwards no public name. A stock cluster DNS that forwards to an upstream does not meet this. The identity provider and the model gateway must be resolvable by it, or named by address.
+- **What the chart cannot check at render time:** that the resolver really forwards nothing. That is measured in the deployment: the per-deployment evidence's `dns_forwarding_closed` check fails when a public name is answered.
+- **In CI** the kind cluster's own CoreDNS image runs as a second, non-forwarding instance outside the release (`tests/integration/test_internal_production.py`, L21): a release pod resolves the cluster's names and gets no answer for `example.com`; a pod outside the release, on the cluster's default resolver, is answered.
+
 ## MLflow
 
 MLflow (FTF-R008-P2a2a) is the compact placement's image: MLflow 3.18.0 behind the deployment's default-deny gate, with its built-in authentication and the AI Gateway off. Here it serves TLS at the pod on `mlflow:5443`, and only the Factory API may reach it.
@@ -211,6 +221,7 @@ FTF-R008-P2c-QW. Every pod of the release runs in one of four classes, each a Pr
   - OpenBao: every route that needs a secret (it answers its typed refusal), and again after any restart until the operator unseals it.
   - Argilla, Redis or OpenSearch: the review queue (reviews, annotation, the review export). Redis holds only Argilla's background job queue, with no persistence: a restart loses queued jobs, never review data.
   - Temporal: workflows. No Factory workflow runs on it in this release.
+  Each component's line in `dependency-inventory.yaml` (`availability`) states its failure effect, its recovery path and where its data lives. Live check L23 (FTF-R008-P2c-MA) takes each one's pod away in turn: while it is gone the dependent call ends with its typed unavailable result (never success), and after it returns the data written before is still there. OpenBao comes back sealed: the operator's unseal is its recovery path.
 - **L12 exercises the product's secret resolution in the API pod, not its HTTP route.** The live check imports the function the LiteLLM connection routes call (`_resolve_inference_key` with `_default_secret_manager_config`) inside an API pod, with that pod's environment, network and boundary. The HTTP route is not called in the cluster because the CI identity provider is a TCP stand-in that cannot issue a login; the route itself is proven by the connection-validation proofs.
 - **The API's trust bundle includes the placement CA for every HTTPS call.** The API's single trust bundle is the image's system CAs, the provided stores' CA and the chart's placement CA. So the placement CA is also trusted for the organisation's own endpoints (identity provider, gateway); a certificate it issued for any name would be accepted there. Its key exists only while Helm renders and is never stored (or use `tls.existingSecrets`).
 - **No replication claim for the stores.** The replicated PostgreSQL and object store are the organisation's: they are provided dependencies (HA owner: organisation). This chart deploys no database or object-store cluster. On kind, single instances labelled `provided-stand-in` prove the per-component role, limit, RLS and bucket-identity contract. Replication and failover evidence is owed on real organisation infrastructure.
@@ -223,6 +234,11 @@ The web image carries its `Content-Security-Policy` from its build (see `infra/i
 `host` and `port` of `provided.objectStore.upload` (the API's `SOVRA_UPLOAD_S3_ENDPOINT`; one bare
 origin, a default port left out, no wildcard). The chart cannot set a build argument: without it the
 browser refuses a direct upload to the store and reports a `connect-src` violation.
+
+Live check L22 (FTF-R008-P2c-MA) shows it in a real browser: headless Chromium loads the upload page
+from the web UI's own origin, so the shipped header applies, uploads a file straight to the upload
+store and finalizes it with no CSP violation; a PUT from the same page to an origin outside
+`connect-src` is blocked (a `securitypolicyviolation` event and the console's refusal).
 
 ## Evidence that the boundary holds in this deployment (FTF-H027-P3c-2)
 

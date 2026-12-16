@@ -33,6 +33,24 @@ app.kubernetes.io/name: {{ .name }}
 {{- printf "%s-%s" .root.Release.Name .class -}}
 {{- end -}}
 
+{{/* FTF-H027-P3c-3a: every pod of the release resolves names only through the resolver the
+organisation provides (clusterDns.nameservers): the kubelet's default resolver configuration is
+not used, so nothing is forwarded unless that resolver forwards it. Required. */}}
+{{- define "sovra.podDns" -}}
+{{- $servers := .Values.clusterDns.nameservers -}}
+{{- if not $servers }}{{ fail "clusterDns.nameservers is required: the address of the resolver the release's pods use (it must answer the cluster's own names and forward no public name)" }}{{ end -}}
+{{- range $servers }}{{ if not (regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]*:[0-9a-fA-F:]*$" (toString .)) }}{{ fail (printf "clusterDns.nameservers must be IP addresses, not %s" (toString .)) }}{{ end }}{{ end -}}
+dnsPolicy: None
+dnsConfig:
+  nameservers: {{ toJson $servers }}
+  searches:
+    - {{ printf "%s.svc.%s" .Release.Namespace .Values.clusterDomain }}
+    - {{ printf "svc.%s" .Values.clusterDomain }}
+    - {{ .Values.clusterDomain }}
+  options:
+    - {name: ndots, value: "5"}
+{{- end -}}
+
 {{/* The pod security context every workload runs with: non-root, no privilege escalation. */}}
 {{- define "sovra.containerSecurity" -}}
 allowPrivilegeEscalation: false

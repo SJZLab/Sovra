@@ -22,6 +22,7 @@ spec:
       serviceAccountName: sovra-worker
       automountServiceAccountToken: false
       priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "training") }}
+      {{- include "sovra.podDns" $ | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

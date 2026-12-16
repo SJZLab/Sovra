@@ -44,7 +44,9 @@ CI the same way:
   green job (including `gate`) is never "CI green". If a head has more than one `ci-verdict` run,
   the latest one counts.
 - **Superseded runs are cancelled.** A new push to a PR cancels that PR's older in-flight run
-  (keyed by PR number, not SHA). Do not re-run or wait on an old run.
+  (keyed by PR number, not SHA). Do not re-run or wait on an old run. Only a PR's run cancels:
+  the nightly run is never cancelled (a group of its own per run), and a red nightly is
+  returned work that goes first.
 - **Tracker-only PRs are cheap by design.** A PR that only changes QUEUE.md, PROGRESS.md,
   docs/certifications/** (not the mutation allowlist), docs/progress/** or the spec-matrix/tracker
   mirrors runs the full gate job but not the integration jobs. Keep tracker edits out of code PRs

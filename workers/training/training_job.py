@@ -33,13 +33,17 @@ code and nothing launched:
      before it may start (FTF-0802-F1's trainer store; an unrecorded child never starts), beats
      on the interval, and a lost lease kills it (`lease_lost`).
 
-  7. FTF-0711-P1: a COMPLETED run's numeric metrics -- the trainer's per-step series and
+  7. FTF-0711-P1/P2: the run's numeric metrics -- the trainer's per-step series and
      evaluations as FTF-0708-P1's strict parser accepted them, and the preflight step's peak
-     memory per device -- are written as `sovra_app` (`training_run_metrics`, migration 0065)
-     under the lease the run held, at its holder and fencing epoch, for the run's publication
-     generation; the database refuses a stale epoch, a lease no longer active or reaped, another
-     job and an older generation. The outcome is printed as `metrics` (RECORDED / REFUSED /
-     FAILED, typed and content-free) and never changes the run's status or receipt.
+     memory per device -- are written as `sovra_app` (`training_run_metrics`, migrations 0065,
+     0067) under the lease the run holds, at its holder and fencing epoch, for the publication
+     generation it will produce, as one attempt (a fresh `attempt_id` per invocation): each
+     published checkpoint's steps while it runs (`run_metrics_ingest.MetricsIngest`), and, when
+     it COMPLETED, the rest with the attempt's `end` row while the lease still beats. The
+     database refuses a stale epoch, a lease no longer active, expired or reaped, a replaced
+     worker, another job, an older generation and anything after the attempt's end. The outcome
+     is printed as `metrics` (RECORDED / PARTIAL / REFUSED / FAILED, typed, content-free) and
+     never changes the run's status, exit code or receipt.
 
 Every refusal is BLOCKED with nothing launched. A refusal before step 5 sends no beat: the lease is
 left exactly as it was. After step 5 the command sends no further beat once it returns (a complete
@@ -81,6 +85,8 @@ from workers.training.adapters.axolotl_adapter.supervisor import (
 )
 from workers.training.nvidia_environment_validation import SupportedNvidiaProfile
 from workers.training.qlora_eligibility import QloraIneligible, judge_launch_gate
+from workers.training.run_metrics_ingest import CPU_DEVICE_INDEX as CPU_DEVICE_INDEX
+from workers.training.run_metrics_ingest import MetricsIngest, metric_points
 
 __all__ = [
     "DEVICES",
@@ -161,9 +167,11 @@ class LeaseFactsPort(Protocol):
         holder_ref: str,
         fencing_epoch: int,
         publication_generation: int,
+        attempt_id: uuid.UUID,
         train: Sequence[tuple[int, float, float, float, float, int]],
         evals: Sequence[tuple[int, float]],
         memory: Sequence[tuple[int, int]],
+        end_step: int | None = None,
     ) -> int: ...
 
 
@@ -374,6 +382,19 @@ def run_compiled_job(
             code="publication_complete",
             receipt={"publication_generation": state.generation},
         )
+    # FTF-0711-P2: this invocation is one attempt of the generation it will publish (the
+    # first, or the one after the publication it resumes); it reports while it runs.
+    ingest = MetricsIngest(
+        store,
+        lease_id=uuid.UUID(request.lease_id),
+        project_id=uuid.UUID(request.project_id),
+        job_id=uuid.UUID(request.job_id),
+        holder_ref=facts.holder_ref,
+        fencing_epoch=facts.fencing_epoch,
+        publication_generation=(state.generation if state is not None else 0) + 1,
+        output_directory=request.job_directory / "output",
+        poll_seconds=float(store.settings.interval_seconds),
+    )
     try:
         # FTF-0802-F1: every supervised child's process group is recorded for the lease (holder,
         # fencing epoch) before it may start, so a reap can find, kill and verify an orphan.
@@ -383,99 +404,43 @@ def run_compiled_job(
             fencing_epoch=facts.fencing_epoch,
         )
         with wh.beating(beater, record_trainer=record):
-            if state is None:
-                receipt = supervise_axolotl_run(
-                    compiled,
-                    job_directory=request.job_directory,
-                    device=device,
-                    gpus=gpus,
-                    wall_clock_seconds=job.max_wall_clock_seconds,
-                    interpreter=interpreter,
-                    compiled_base_sha256=job.base_manifest_sha256,
-                )
-            else:
-                assert state.resume_step is not None
-                receipt = resume_axolotl_run(
-                    compiled,
-                    job_directory=request.job_directory,
-                    step=state.resume_step,
-                    device=device,
-                    gpus=gpus,
-                    wall_clock_seconds=job.max_wall_clock_seconds,
-                    interpreter=interpreter,
-                    compiled_base_sha256=job.base_manifest_sha256,
-                )
+            with ingest.watching():
+                if state is None:
+                    receipt = supervise_axolotl_run(
+                        compiled,
+                        job_directory=request.job_directory,
+                        device=device,
+                        gpus=gpus,
+                        wall_clock_seconds=job.max_wall_clock_seconds,
+                        interpreter=interpreter,
+                        compiled_base_sha256=job.base_manifest_sha256,
+                    )
+                else:
+                    assert state.resume_step is not None
+                    receipt = resume_axolotl_run(
+                        compiled,
+                        job_directory=request.job_directory,
+                        step=state.resume_step,
+                        device=device,
+                        gpus=gpus,
+                        wall_clock_seconds=job.max_wall_clock_seconds,
+                        interpreter=interpreter,
+                        compiled_base_sha256=job.base_manifest_sha256,
+                    )
+            # FTF-0711-P2 (A6): the last write and the attempt's end row while the lease still
+            # beats, so it cannot lose a race with the lease's own expiry.
+            metrics = ingest.finish(receipt)
     except (AxolotlRunError, AxolotlConfigError) as failed:
         status = "BLOCKED" if failed.state == "blocked" else "FAILED"
-        return JobOutcome(status=status, code=failed.code, reason=failed.reason)
-    return JobOutcome(
-        status="COMPLETED",
-        receipt=_receipt(receipt),
-        metrics=_record_metrics(request, store, facts, receipt),
-    )
-
-
-# Device index of the CPU child's peak resident set (`run_metrics_store.CPU_DEVICE_INDEX`).
-CPU_DEVICE_INDEX: Final = -1
-
-
-def _metric_points(
-    receipt: EngineRunReceipt,
-) -> tuple[
-    list[tuple[int, float, float, float, float, int]],
-    list[tuple[int, float]],
-    list[tuple[int, int]],
-]:
-    """The receipt's numbers only, as the trainer logged them and FTF-0708-P1's strict parser
-    accepted them (`training_metrics`): every value is an int or a float, never text."""
-    train = [
-        (p.step, p.epoch, p.loss, p.learning_rate, p.grad_norm, p.trainable_tokens)
-        for p in receipt.metrics
-    ]
-    evals = [(p.step, p.eval_loss) for p in receipt.eval_metrics]
-    peaks = receipt.preflight_memory.peak_bytes
-    device = receipt.preflight_memory.device
-    if device == "cuda":
-        # per qualified GPU, in the order of the receipt's GPU indices
-        memory = [(index, peak) for index, peak in zip(receipt.gpu_indices, peaks, strict=True)]
-    elif device == "cpu":
-        memory = [(CPU_DEVICE_INDEX, peak) for peak in peaks]
-    else:
-        # exactly "cuda" or "cpu": any other spelling is never guessed into a device index
-        raise ValueError("preflight_memory_device_unknown")
-    return train, evals, memory
-
-
-def _record_metrics(
-    request: JobRequest, store: LeaseFactsPort, facts: Any, receipt: EngineRunReceipt
-) -> dict[str, Any]:
-    """FTF-0711-P1: the completed run's numeric metrics, written under the lease it held, at the
-    lease's holder and fencing epoch, for its publication generation. A refusal (a stale epoch, a
-    lease no longer active, a later generation already recorded, a malformed value) or a store
-    fault is reported here, typed and content-free; the run's status and receipt stay as they
-    are."""
-    try:
-        train, evals, memory = _metric_points(receipt)
-        points = store.record_run_metrics(
-            uuid.UUID(request.lease_id),
-            project_id=uuid.UUID(request.project_id),
-            job_id=uuid.UUID(request.job_id),
-            holder_ref=facts.holder_ref,
-            fencing_epoch=facts.fencing_epoch,
-            publication_generation=receipt.publication_generation,
-            train=train,
-            evals=evals,
-            memory=memory,
+        return JobOutcome(
+            status=status, code=failed.code, reason=failed.reason, metrics=ingest.partial()
         )
-    except wh.HeartbeatRefused as refused:
-        return {"status": "REFUSED", "code": f"metrics_{refused.code}"}
-    except Exception:  # noqa: BLE001 -- a store fault is reported, never a changed run status
-        return {"status": "FAILED", "code": "metrics_store_unavailable"}
-    return {
-        "status": "RECORDED",
-        "points": points,
-        "publication_generation": receipt.publication_generation,
-    }
+    return JobOutcome(status="COMPLETED", receipt=_receipt(receipt), metrics=metrics)
+
+
+# FTF-0711-P1's names, kept: the receipt's numbers and the CPU device index now live with the
+# ingest (`run_metrics_ingest`).
+_metric_points = metric_points
 
 
 # -- the stored FTF-0705 hardware profile (app role, row-level security) -----------------------
