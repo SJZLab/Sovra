@@ -809,6 +809,80 @@ def part_b_completion_and_settlement() -> None:
     )
 
 
+def part_b_scoping_equalities() -> None:
+    """Every statement the view sends binds each scoping column by EQUALITY to the caller's
+    organization, project, job or lease (a `!=` would read every other tenant's rows)."""
+    db = Database()
+    db.points = series()
+    db.heartbeat_leases = [LEASE_A, LEASE_C]
+    db.ledger = {
+        LEASE_A: [ledger(1, "SETTLED", "USD", "1.0000", "0.0000", settled="1.0000")],
+        LEASE_C: [ledger(2, "PENDING", "EUR", "2.5000", "2.5000")],
+    }
+    body, code = run_view(db)
+    check("B30", f"the run's answer ({code})", code is None and body is not None)
+    expected = {
+        "organization_id": ORG,
+        "project_id": PROJECT,
+        "job_id": JOB,
+        "id": PROJECT,
+    }
+    shapes = {
+        "FROM projects": ("projects", ("organization_id", "id")),
+        "SELECT compute_lease_heartbeats.lease_id": (
+            "compute_lease_heartbeats",
+            ("organization_id", "project_id", "job_id"),
+        ),
+        "SELECT DISTINCT training_run_metrics.lease_id": (
+            "training_run_metrics",
+            ("organization_id", "project_id", "job_id"),
+        ),
+        "SELECT DISTINCT compute_cost_ledger.lease_id": (
+            "compute_cost_ledger",
+            ("organization_id", "project_id", "job_id"),
+        ),
+    }
+    seen: set[str] = set()
+    per_lease: list[Any] = []
+    for sql, params in db.sent:
+        check(
+            "B31",
+            f"no statement filters by inequality: {sql[:160]}",
+            "!=" not in sql and "<>" not in sql,
+        )
+        for marker_, (table, columns) in shapes.items():
+            if marker_ in sql:
+                seen.add(marker_)
+                for column in columns:
+                    want = (
+                        str(JOB)
+                        if (table, column) == ("compute_cost_ledger", "job_id")
+                        else expected[column]
+                    )
+                    check(
+                        "B32",
+                        f"{table}.{column} is bound by equality to the caller's value ({params.get(column + '_1')})",
+                        f"{table}.{column} = %({column}_1)s" in sql
+                        and params.get(column + "_1") == want,
+                    )
+        if sql.startswith("SELECT compute_cost_ledger.") and "DISTINCT" not in sql:
+            per_lease.append(params)
+            check(
+                "B33",
+                "each lease's ledger read is bound by equality to the organization and that lease",
+                "compute_cost_ledger.organization_id = %(organization_id_1)s" in sql
+                and "compute_cost_ledger.lease_id = %(lease_id_1)s" in sql
+                and params.get("organization_id_1") == ORG,
+            )
+    check("B34", f"every scoping statement was sent ({sorted(seen)})", seen == set(shapes))
+    check(
+        "B35",
+        f"one ledger read per known lease, each for that lease ({[p.get('lease_id_1') for p in per_lease]})",
+        sorted((p.get("lease_id_1") for p in per_lease), key=str)
+        == sorted([LEASE_A, LEASE_B, LEASE_C], key=str),
+    )
+
+
 def part_c_contract() -> None:
     root = yaml.safe_load(OPENAPI.read_text(encoding="utf-8"))
     declared = {
@@ -919,6 +993,7 @@ def main() -> None:
     logging.disable(logging.NOTSET)
     part_b_view()
     part_b_completion_and_settlement()
+    part_b_scoping_equalities()
     part_c_contract()
     part_d_wiring()
     part_a_route()
