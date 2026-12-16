@@ -36,7 +36,10 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -105,7 +108,7 @@ class Harness:
         app = FastAPI()
         app.include_router(
             routes.build_run_metrics_router(
-                lambda: None, principal_resolver=resolver, role_lookup=lookup
+                lambda: cast("Session", None), principal_resolver=resolver, role_lookup=lookup
             )
         )
         return TestClient(app)
@@ -677,7 +680,7 @@ def part_b_view() -> None:
     # bounds refuse, never truncate
     real_points, real_leases = view.MAX_POINTS, view.MAX_LEASES
     try:
-        view.MAX_POINTS = 3
+        setattr(view, "MAX_POINTS", 3)  # noqa: B010 -- a Final, patched for this check only
         db7 = Database()
         db7.points = series()
         _b, code = run_view(db7)
@@ -689,8 +692,8 @@ def part_b_view() -> None:
         db7.points = series()[:3]
         _b, code = run_view(db7)
         check("B21", f"exactly the bound: answered ({code})", code is None)
-        view.MAX_POINTS = real_points
-        view.MAX_LEASES = 2
+        setattr(view, "MAX_POINTS", real_points)  # noqa: B010
+        setattr(view, "MAX_LEASES", 2)  # noqa: B010
         db8 = Database()
         db8.heartbeat_leases = [LEASE_A, LEASE_B, LEASE_C]
         _b, code = run_view(db8)
@@ -727,7 +730,8 @@ def part_b_view() -> None:
             code == "too_many_leases",
         )
     finally:
-        view.MAX_POINTS, view.MAX_LEASES = real_points, real_leases
+        setattr(view, "MAX_POINTS", real_points)  # noqa: B010
+        setattr(view, "MAX_LEASES", real_leases)  # noqa: B010
     check(
         "B25",
         "money is the recorded decimal as text, never a float",
@@ -891,7 +895,7 @@ def part_c_contract() -> None:
         for m in item
         if "/runs/" in p and m != "parameters"
     }
-    router = routes.build_run_metrics_router(lambda: None)
+    router = routes.build_run_metrics_router(lambda: cast("Session", None))
     mounted = {
         (r.path, m.lower())
         for r in router.routes
