@@ -438,6 +438,11 @@ def _features_from_parts(
     )
 
 
+def _structure(features: _ConversationFeatures) -> tuple[tuple[str, ...], str, str]:
+    """Method 7's agent-trace shape: tool sequence, user goal and output template."""
+    return features.tool_sequence, features.user_goal, features.output_template
+
+
 def _pair_scores(
     features_a: _ConversationFeatures,
     embedding_a: tuple[float, ...],
@@ -451,11 +456,9 @@ def _pair_scores(
     character_ngram_similarity = _jaccard(features_a.shingles, features_b.shingles)
     token_jaccard_similarity = _jaccard(frozenset(features_a.tokens), frozenset(features_b.tokens))
     embedding_cosine_similarity = _cosine_similarity(embedding_a, embedding_b)
-    structural_match = (
-        features_a.tool_sequence == features_b.tool_sequence
-        and features_a.user_goal == features_b.user_goal
-        and features_a.output_template == features_b.output_template
-        and bool(features_a.tool_sequence or features_a.user_goal)
+    # The same three fields `detect_near_duplicates` compares, as one tuple per side.
+    structural_match = _structure(features_a) == _structure(features_b) and bool(
+        features_a.tool_sequence or features_a.user_goal
     )
     return (
         character_ngram_similarity,

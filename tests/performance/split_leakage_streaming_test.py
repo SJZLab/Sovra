@@ -139,17 +139,31 @@ def planted(total: int, work: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------- memory
 
 
+def _base36(digest: bytes) -> str:
+    """Letters and digits (a 37-symbol shingle alphabet with the space): random 5-grams then
+    collide so rarely that no record of a 100k corpus reaches the partner cap by chance."""
+    value, out = int.from_bytes(digest, "big"), []
+    while value:
+        value, digit = divmod(value, 36)
+        out.append("0123456789abcdefghijklmnopqrstuvwxyz"[digit])
+    return "".join(out)
+
+
 def unrelated(i: int) -> sl.LeakageRecord:
     """About 2 KiB of text that shares no word with any other record."""
-    text = " ".join(hashlib.sha256(b"%d-%d" % (i, j)).hexdigest()[:10] for j in range(190))
+    text = " ".join(_base36(hashlib.sha256(b"%d-%d" % (i, j)).digest())[:10] for j in range(190))
     return t18.synthetic_record(i, text)
 
 
 def manifest_of(total: int, planted_pairs: int = 0) -> Any:
     rng = random.Random(total)
     roles = ("train", "train", "validation", "final_qualification")
-    split_records = [
-        SplitRecord(f"r{i:05d}", (f"g{i}",), preassigned_role=rng.choice(roles))
+    split_records = [  # a planted copy's source is never in the final suite its copy is in
+        SplitRecord(
+            f"r{i:05d}",
+            (f"g{i}",),
+            preassigned_role="train" if i < planted_pairs else rng.choice(roles),
+        )
         for i in range(total)
     ]
     for p in range(planted_pairs):  # a copy of record p, in the final suite
