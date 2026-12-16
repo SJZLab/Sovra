@@ -400,6 +400,14 @@ def part_disk(work: Path) -> None:
     )
     check("DISK", "the scan holds its directory's lock while it runs", seen.get("locked") is True)
     check("DISK", "nothing is left after a scan", not any(work.iterdir()))
+    before_fds = sorted(os.listdir("/proc/self/fd"))
+    ss.detect_split_leakage_streaming(manifest, iter(records), route=t18.ROUTE, work_dir=work)
+    after_fds = sorted(os.listdir("/proc/self/fd"))
+    check(
+        "DISK",
+        f"a scan closes every file it opened ({len(before_fds)} -> {len(after_fds)} descriptors)",
+        after_fds == before_fds,
+    )
 
     def poisoned() -> Iterator[sl.LeakageRecord]:
         yield from records[:20]
