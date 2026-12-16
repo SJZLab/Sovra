@@ -35,8 +35,9 @@ if [ "$kind" = evaluation ]; then
 	SOVRA_EVALUATION_S3_SSE_C_KEY=$(secret sovra_evaluation_sse_c_key)
 	export SOVRA_EVALUATION_S3_SSE_C_KEY
 fi
-if [ "$kind" = training ]; then
-	# FTF-0715-P3: the adapter package key, the training worker's own.
+if [ "$kind" = training ] && [ "${1:-}" = training-job ]; then
+	# FTF-0715-P3: the adapter package key, the training worker's own, read only by the command
+	# that packages (`training-job run`); no other training command holds it.
 	SOVRA_ADAPTER_PACKAGE_SSE_C_KEY=$(secret sovra_adapter_package_sse_c_key)
 	export SOVRA_ADAPTER_PACKAGE_SSE_C_KEY
 fi
