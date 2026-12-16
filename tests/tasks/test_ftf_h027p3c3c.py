@@ -9,8 +9,9 @@ Criteria:
      comparison refuses them too, which is why the certified P3c-1b fault on it stayed GREEN).
   A2 a host written with its trailing dot (another origin to a browser) stops the build, for the
      API base and the upload origin alike.
-  A3 the upload origin must be https in every placement: both shipped placements' upload stores
-     serve TLS only.
+  A3 with an https API base the upload origin must be https: both shipped placements serve the
+     app and the upload store over TLS. Only an all-plain-http build (the live-build proof's http
+     run, a local build) may name an http upload origin; that configuration is pinned as building.
 - FTF-H027P3C3C-DNSADV (P3c-3a's certified advisories): the chart's resolver address check is one
   anchored alternation (IPv4 octets 0-255, IPv6 with two or more colons), applied here to the
   template's own pattern; the render refusals include near-miss host names and addresses; PB10
@@ -132,8 +133,8 @@ REFUSED: list[tuple[str, str, str]] = [
     ("A2: the API host with a trailing dot", "https://api.corp.internal./base", ""),
     ("A2: the API host with a trailing dot and a port", "https://api.corp.internal.:8443", ""),
     ("A2: the upload host with a trailing dot", API, "https://store.corp.internal.:8333"),
-    ("A3: an http upload origin", API, "http://store.corp.internal:8333"),
-    ("A3: an http upload origin on loopback", API, "http://127.0.0.1:8333"),
+    ("A3: an http upload origin under an https API base", API, "http://store.corp.internal:8333"),
+    ("A3: an http loopback upload origin under an https API base", API, "http://127.0.0.1:8333"),
 ]
 # (label, API base, upload origin, connect-src): each must build exactly this.
 ADMITTED: list[tuple[str, str, str, str]] = [
@@ -145,6 +146,12 @@ ADMITTED: list[tuple[str, str, str, str]] = [
         "'self' http://127.0.0.1:8080",
     ),
     ("a dot inside the host", "https://api.corp.internal", "", f"'self' {API}"),
+    (
+        "the live-build proof's all-http run (apps/web/tests/live_build/styles.livebuild.ts)",
+        "http://127.0.0.1:41001",
+        "http://127.0.0.1:41002",
+        "'self' http://127.0.0.1:41001 http://127.0.0.1:41002",
+    ),
 ]
 
 
@@ -176,13 +183,18 @@ CSP_FAULTS: list[tuple[str, str, str]] = [
     ("A2: the trailing-dot check removed", r'if \(url\.hostname\.endsWith\("\."\)\)', "if (false)"),
     (
         "A3: the https requirement removed",
-        r'if \(!origin\.startsWith\("https://"\)\)',
+        r'if \(apiOrigin\(env\)\.startsWith\("https://"\) && !origin\.startsWith\("https://"\)\)',
         "if (false)",
     ),
     (
         "A3: http admitted for the upload origin",
-        r'!origin\.startsWith\("https://"\)',
-        '!origin.startsWith("http")',
+        r'!origin\.startsWith\("https://"\)\)',
+        '!origin.startsWith("http"))',
+    ),
+    (
+        "A3: https required whatever the API base (the live-build http run stops building)",
+        r'apiOrigin\(env\)\.startsWith\("https://"\) && ',
+        "",
     ),
 ]
 

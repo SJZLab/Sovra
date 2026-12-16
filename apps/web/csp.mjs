@@ -60,11 +60,15 @@ export function uploadOrigin(env) {
   const value = env.NEXT_PUBLIC_UPLOAD_ORIGIN ?? "";
   if (value === "") return "";
   const origin = originOf("NEXT_PUBLIC_UPLOAD_ORIGIN", value);
-  // FTF-H027-P3c-3c: the browser sends dataset parts there under a presigned URL, and every shipped
-  // placement's upload store serves TLS only (compact: seaweedfs-upload; chart: the provided
-  // store), so plain http is refused in every placement.
-  if (!origin.startsWith("https://")) {
-    throw new Error("NEXT_PUBLIC_UPLOAD_ORIGIN must be an https origin");
+  // FTF-H027-P3c-3c: the browser sends dataset parts there under a presigned URL. With an https API
+  // base the upload origin must be https too: the app is then served over TLS, and every shipped
+  // placement's upload store serves TLS only (compact: seaweedfs-upload; chart: the provided store).
+  // The build cannot tell which placement it is for, so the rule follows the API base: only an
+  // all-plain-http build (a local or test build with no TLS anywhere, such as the live-build proof's
+  // http run) may name an http upload origin. An http upload from an https page would be mixed
+  // content, which a browser blocks anyway.
+  if (apiOrigin(env).startsWith("https://") && !origin.startsWith("https://")) {
+    throw new Error("NEXT_PUBLIC_UPLOAD_ORIGIN must be https when the API base is https");
   }
   if (origin !== value) {
     throw new Error(
