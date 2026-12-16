@@ -150,9 +150,30 @@ def _base36(digest: bytes) -> str:
 
 
 def unrelated(i: int) -> sl.LeakageRecord:
-    """About 2 KiB of text that shares no word with any other record."""
-    text = " ".join(_base36(hashlib.sha256(b"%d-%d" % (i, j)).digest())[:10] for j in range(190))
-    return t18.synthetic_record(i, text)
+    """About 2 KiB of text that shares nothing with any other record, the assistant turn
+    included. (FTF-0518's `synthetic_record` answers "reply <i>" in every record: those few
+    shared shingles win both MinHash rows of some band often enough to form one bucket that
+    passes the partner cap at 100k records, so its corpus saturates by design.)"""
+
+    def words(tag: bytes, count: int) -> str:
+        return " ".join(
+            _base36(hashlib.sha256(b"%s-%d-%d" % (tag, i, j)).digest())[:10] for j in range(count)
+        )
+
+    content = {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": words(b"u", 150)}]},
+            {"role": "assistant", "content": [{"type": "text", "text": words(b"a", 40)}]},
+        ],
+        "metadata": {},
+    }
+    canonical = json.dumps(content, sort_keys=True, separators=(",", ":"))
+    return sl.LeakageRecord(
+        record_id=f"r{i:05d}",
+        content=content,
+        record_sha256=hashlib.sha256(b"raw" + canonical.encode()).hexdigest(),
+        normalized_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+    )
 
 
 def manifest_of(total: int, planted_pairs: int = 0) -> Any:
