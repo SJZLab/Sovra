@@ -740,7 +740,7 @@ def part_fuzz(work: Path) -> None:
     ]
     manifest, current = t18.split(placed)
     for cap in (2, 3, 5):
-        options: dict[str, Any] = {"route": t18.ROUTE, "max_semantic_partners": cap}
+        options = {"route": t18.ROUTE, "max_semantic_partners": cap}
         want = outcome(partial(_IN_MEMORY, manifest, current, **options))
         got = outcome(
             partial(
