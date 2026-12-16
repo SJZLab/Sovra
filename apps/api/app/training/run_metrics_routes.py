@@ -92,7 +92,7 @@ def build_run_metrics_router(
     )
 
     @router.get(RUN_METRICS_PATH)
-    async def run_metrics(
+    def run_metrics(
         request: Request,
         organization_id: uuid.UUID,
         project_id: uuid.UUID,

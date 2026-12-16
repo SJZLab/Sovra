@@ -9,7 +9,7 @@ process until it returns, for every tenant. A plain `def` handler runs in FastAP
 proof (`tests/tasks/test_ftf_h012_p4.py`, part F). It lists every `async def` handler with a
 class, and `classify` checks that class against the handler's own body. A new async handler is
 RED, and so is a listed handler whose body no longer matches its class, or one that no longer
-exists. The route count it walks is pinned at 150. A handler leaves this list when it is fixed.
+exists. The route count it walks is pinned at 151. A handler leaves this list when it is fixed.
 
 Classes:
 - `no_await_net`: awaits nothing; makes a synchronous network, secret-manager or object-store
@@ -37,6 +37,10 @@ the three LiteLLM connection handlers, `read_capabilities`, `catalog` and the th
 handlers. `tests/security/async_handler_check.py` pins them in `DEF_HANDLERS`. Counts are now
 150 routes and 131 `async def` handlers: 0 `no_await_net`, 60 `awaits_then_blocks`, 70
 `no_await_db`, 1 `truly_async`. The rows stay below as the record of what each one blocked on.
+
+FTF-0711-P3 added the training run metrics read route as a plain `def` handler (`run_metrics`,
+synchronous database reads, run in the threadpool), so it is not listed: 151 routes, still 131
+`async def` handlers.
 
 ## Shared mutable state: a standing step for every LOOP slice (control-plane ruling, 2026-12-09)
 
