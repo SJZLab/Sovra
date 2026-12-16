@@ -6290,6 +6290,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p3.py
       - name: Prove the run metrics read route on the real app over a real run's metrics and real ledger rows (FTF-0711-P3)
         run: uv run --no-sync python3 tests/integration/test_ftf_0711_p3_route.py --object-store seaweedfs
+      - name: Prove migration 0067's backfill and downgrade run as a NOSUPERUSER NOBYPASSRLS table owner, its FORCE lift exercised (FTF-0711-P3, P2-A2)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0711_p3_backfill_owner.py
 
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity
