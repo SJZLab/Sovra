@@ -30,10 +30,12 @@ findings, token-reordered pairs whose character-shingle Jaccard is about 0.4, wh
 is a draw.) The signature dominates the cost; `processes` spreads pass 1 over CPUs.
 
 Disk: the database and the spill file live in a directory created 0700 (`tempfile.mkdtemp`)
-inside the caller's own `work_dir`, which must be a private directory (not world-writable, not
-the shared system temp directory). The spill file is unlinked as soon as it is opened, so it
-never outlives the process. The directory is removed in `finally`; one left by a killed process
-(its name carries the pid) is removed by the next scan in the same `work_dir`. SQLite keeps its
+inside the caller's own `work_dir`, which must be owned by this user and writable by no group
+or other user (so the shared system temp directory is refused). The spill file is unlinked as
+soon as it is opened, so it never outlives the process. The scan holds an exclusive `flock` on a
+lock file in its directory and removes the directory in `finally`; a directory left by a killed
+scan (the kernel released its lock) is removed by the next scan in the same `work_dir`, and a
+directory whose lock is held (a running scan) is never touched. SQLite keeps its
 own temporary structures in memory (`temp_store=MEMORY`), and no query needs one. Nothing is
 logged: no content, no record id.
 """
@@ -41,6 +43,8 @@ logged: no content, no record id.
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
+import itertools
 import json
 import multiprocessing
 import os
@@ -73,6 +77,7 @@ from workers.data.normalized_duplicate_detector import (
 __all__ = ["available_cpus", "detect_split_leakage_streaming"]
 
 _DIR_PREFIX: Final = "split-leakage-"
+_LOCK: Final = ".lock"
 _BATCH: Final = 512
 _FEATURE_CACHE: Final = 64  # one record's features hold ~2,000 shingles (~150 KB)
 _PLACEHOLDER: Final = sl.LeakageRecord(
@@ -177,9 +182,13 @@ def available_cpus(cpu_max: Path = Path("/sys/fs/cgroup/cpu.max")) -> int:
 # ---------------------------------------------------------------------------- the work directory
 
 
-def _private_dir(work_dir: Path) -> Path:
-    """A fresh 0700 directory inside `work_dir`, after removing any this function left behind
-    in a process that no longer exists (a scan that was killed)."""
+def _private_dir(work_dir: Path) -> tuple[Path, int]:
+    """A fresh 0700 directory inside `work_dir` and the descriptor of its lock, held (an
+    exclusive `flock`) for the scan's whole life. First, every scan directory in `work_dir`
+    whose lock nobody holds (its scan was killed: the kernel released the lock with the
+    process) is removed; a directory whose lock is held belongs to a running scan and is left.
+    `work_dir` must be a directory this user owns that no group or other user can write (the
+    shared temporary directory is world-writable, so it is refused here)."""
     if not isinstance(work_dir, Path):
         raise sl.LeakageEngineError("work_dir must be a pathlib.Path")
     try:
@@ -188,24 +197,34 @@ def _private_dir(work_dir: Path) -> Path:
         raise sl.LeakageEngineError("work_dir must be an existing directory") from None
     if not stat.S_ISDIR(info.st_mode):
         raise sl.LeakageEngineError("work_dir must be an existing directory")
+    if info.st_uid != os.geteuid():
+        raise sl.LeakageEngineError("work_dir must be owned by this user")
     if info.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
         raise sl.LeakageEngineError("work_dir must not be group- or world-writable")
-    if work_dir.resolve() == Path(tempfile.gettempdir()).resolve():
-        raise sl.LeakageEngineError("work_dir must not be the shared temporary directory")
     for stale in work_dir.glob(f"{_DIR_PREFIX}*"):
-        owner = stale.name.removeprefix(_DIR_PREFIX).split("-", 1)[0]
-        if owner.isdigit() and int(owner) != os.getpid() and not _alive(int(owner)):
+        if _abandoned(stale):
             shutil.rmtree(stale, ignore_errors=True)
-    return Path(tempfile.mkdtemp(prefix=f"{_DIR_PREFIX}{os.getpid()}-", dir=work_dir))
+    directory = Path(tempfile.mkdtemp(prefix=_DIR_PREFIX, dir=work_dir))
+    lock = os.open(directory / _LOCK, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return directory, lock
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+def _abandoned(candidate: Path) -> bool:
+    """True for a scan directory (a real directory, not a link) whose lock can be taken: no
+    live process holds it. A directory without a lock file yet is a scan starting up: left."""
+    if candidate.is_symlink() or not candidate.is_dir():
         return False
-    except PermissionError:
-        return True
+    try:
+        lock = os.open(candidate / _LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(lock)
     return True
 
 
@@ -403,7 +422,7 @@ def detect_split_leakage_streaming(
     )
     if type(processes) is not int or not 1 <= processes <= 64:
         raise sl.LeakageEngineError("processes must be an integer between 1 and 64")
-    directory = _private_dir(work_dir)
+    directory, lock = _private_dir(work_dir)
     try:
         return _scan(
             directory,
@@ -418,6 +437,7 @@ def detect_split_leakage_streaming(
         )
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+        os.close(lock)
 
 
 def _scan(
@@ -574,7 +594,7 @@ def _findings(
         ("group", "h_group"),
     ):
         for members in scan.groups(table):
-            for a, b in sl._bucket_pairs([scan.entry(pos) for pos in members]):
+            for a, b in _bucket_pairs([scan.entry(pos) for pos in members]):
                 if not collector.add(method, a, b):
                     break
 
@@ -615,6 +635,17 @@ def _findings(
         methods_not_run=not_run,
     )
     return sl._sealed(replace(report, status=sl._derived_status(report)))
+
+
+def _bucket_pairs(members: Sequence[sl._Entry]) -> Iterator[tuple[sl._Entry, sl._Entry]]:
+    """FTF-0518's `_bucket_pairs`, the same pairs in the same order, yielded one at a time: a
+    large cross-role duplicate group costs one pair of memory, not all of its pairs, and the
+    collector's stop at the finding limit stops the walk."""
+    classes: dict[tuple[str | None, str], list[sl._Entry]] = {}
+    for entry in members:
+        classes.setdefault((entry.label, entry.role), []).append(entry)
+    for left, right in itertools.combinations(classes.values(), 2):
+        yield from itertools.product(left, right)
 
 
 def _semantic(

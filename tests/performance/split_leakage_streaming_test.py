@@ -13,6 +13,8 @@ size, its memory at two sizes and its time at N.
                        ~2 KiB records (plus planted copies) with --processes workers (default:
                        the CPUs this process may use, cgroup quota included): every planted copy
                        found, and the time per record at B within TIME_RATIO_LIMIT of A.
+    --duplicates A,B   one cross-role duplicate group of A and of B copies: the scan stops at
+                       the finding limit and B peaks less than RSS_SLACK_BYTES above A.
     --json PATH        writes every measurement.
 
 Run: `uv run python3 tests/performance/split_leakage_streaming_test.py --equivalence
@@ -185,6 +187,43 @@ def _status(field: str) -> int:
     raise LookupError(field)
 
 
+def measure_duplicates(total: int, work: Path) -> dict[str, Any]:
+    """Peak RSS of a scan of `total` copies of one record, half in train and half in the final
+    suite: one cross-role duplicate group of total^2/4 pairs (the finding limit stops it)."""
+    source = unrelated(0)
+    manifest = allocate_splits(
+        t18.SPEC,
+        [
+            SplitRecord(
+                f"d{i:06d}", (f"g{i}",), preassigned_role=("train", "final_qualification")[i % 2]
+            )
+            for i in range(total)
+        ],
+    )
+
+    def copies() -> Iterator[sl.LeakageRecord]:
+        for i in range(total):
+            yield sl.LeakageRecord(
+                record_id=f"d{i:06d}",
+                content=source.content,
+                record_sha256=source.record_sha256,
+                normalized_sha256=source.normalized_sha256,
+            )
+
+    Path("/proc/self/clear_refs").write_text("5")
+    before = _status("VmRSS")
+    report = ss.detect_split_leakage_streaming(
+        manifest, copies(), route=t18.BLOCKED_ROUTE, work_dir=work
+    )
+    return {
+        "records": total,
+        "status": report.status,
+        "reason_code": report.reason_code,
+        "findings": len(report.findings),
+        "scan_peak_rss_bytes": _status("VmHWM") - before,
+    }
+
+
 def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[str, Any]:
     """One scan in this process: peak RSS above the baseline taken after the manifest is
     built (the caller's input, not the scan's), and the time."""
@@ -224,8 +263,14 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
     }
 
 
-def measured_in_child(total: int, work: Path, processes: int, planted_pairs: int) -> dict[str, Any]:
-    call = f"m.measure({total}, Path({str(work)!r}), {processes}, {planted_pairs})"
+def measured_in_child(
+    total: int, work: Path, processes: int, planted_pairs: int, duplicates: bool = False
+) -> dict[str, Any]:
+    call = (
+        f"m.measure_duplicates({total}, Path({str(work)!r}))"
+        if duplicates
+        else f"m.measure({total}, Path({str(work)!r}), {processes}, {planted_pairs})"
+    )
     code = (
         "import json, sys; from pathlib import Path\n"
         f"sys.path[:0] = {[str(ROOT / 'tests' / 'performance')]!r}\n"
@@ -256,6 +301,30 @@ def memory(sizes: tuple[int, int], work: Path) -> dict[str, Any]:
         )
     check("MEMORY", "no work directory is left behind", not any(work.iterdir()))
     return {"small": small, "large": large, "slack_bytes": RSS_SLACK_BYTES}
+
+
+def duplicates(sizes: tuple[int, int], work: Path) -> dict[str, Any]:
+    """One cross-role duplicate group at two sizes (route blocked, so the hash methods alone
+    run): the walk stops at the finding limit, and
+    the larger group peaks less than RSS_SLACK_BYTES higher (no list of all its pairs)."""
+    small, large = (measured_in_child(n, work, 1, 0, duplicates=True) for n in sizes)
+    for run in (small, large):
+        check(
+            "DUPLICATES",
+            f"{run.get('records')} copies across roles: {run.get('status')}/"
+            f"{run.get('reason_code')}, {run.get('findings')} findings, peak "
+            f"{int(run.get('scan_peak_rss_bytes', 0)) >> 20} MiB",
+            run.get("findings") == sl.DEFAULT_MAX_FINDINGS,  # the walk stopped at the limit
+        )
+    if "scan_peak_rss_bytes" in small and "scan_peak_rss_bytes" in large:
+        grow = large["scan_peak_rss_bytes"] - small["scan_peak_rss_bytes"]
+        check(
+            "DUPLICATES",
+            f"{sizes[1]} copies peak {grow / 2**20:+.1f} MiB vs {sizes[0]} "
+            f"(declared slack {RSS_SLACK_BYTES >> 20} MiB)",
+            grow < RSS_SLACK_BYTES,
+        )
+    return {"small": small, "large": large}
 
 
 def scale(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]:
@@ -298,6 +367,7 @@ def main() -> None:
     parser.add_argument("--planted", type=int, default=0)
     parser.add_argument("--memory", default="")
     parser.add_argument("--scale", default="")
+    parser.add_argument("--duplicates", default="")
     parser.add_argument("--processes", type=int, default=ss.available_cpus())
     parser.add_argument("--json", default="")
     args = parser.parse_args()
@@ -314,6 +384,9 @@ def main() -> None:
         if args.memory:
             a, b = (int(x) for x in args.memory.split(","))
             results["memory"] = memory((a, b), work)
+        if args.duplicates:
+            a, b = (int(x) for x in args.duplicates.split(","))
+            results["duplicates"] = duplicates((a, b), work)
         if args.scale:
             a, b = (int(x) for x in args.scale.split(","))
             results["scale"] = scale((a, b), args.processes, work)

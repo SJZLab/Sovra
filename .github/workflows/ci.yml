@@ -2783,7 +2783,7 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --all-packages --frozen
       - name: Streaming vs in-memory, planted corpus, memory at 10k vs 100k, time per record at 10k vs 100k
-        run: uv run --no-sync python3 tests/performance/split_leakage_streaming_test.py --equivalence --planted 20000 --memory 10000,100000 --scale 10000,100000 --processes 4 --json reports/ftf-0513-f1.json
+        run: uv run --no-sync python3 tests/performance/split_leakage_streaming_test.py --equivalence --planted 20000 --memory 10000,100000 --duplicates 2000,8000 --scale 10000,100000 --processes 4 --json reports/ftf-0513-f1.json
       - name: Upload the raw measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
