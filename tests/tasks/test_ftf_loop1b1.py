@@ -18,6 +18,11 @@ C  the check now follows a handler's unawaited calls into the router's own closu
    `run_in_threadpool`), or blocks before its await, or reaches the blocking work through a
    second closure helper, is `awaits_then_blocks`; one that awaits `run_in_threadpool(work)` is
    `truly_async`; mutually recursive helpers terminate.
+R  dataset source `create` keeps its contract after the move (TestClient, the session and the
+   CRUD call replaced; its integration suite needs a real OpenBao): 201 with the CRUD result,
+   run on a worker thread, with the body, tenant and secret-manager config passed through; a
+   missing project or a tenant refusal 404 `project_not_found`, no secret manager 503, an
+   invalid field 400, an unparsable body 400.
 
 The behaviour on a real server and PostgreSQL, one case per handler with its peer held at the
 transport boundary, is tests/integration/test_ftf_loop1b1_off_loop.py.
@@ -180,9 +185,116 @@ def part_c() -> None:
         )
 
 
+def part_r() -> None:
+    """Dataset source `create` keeps its contract after the move, through FastAPI's TestClient
+    with the session and the CRUD call replaced (its integration suite needs a real OpenBao)."""
+    import contextlib
+    import threading
+    import uuid
+
+    from fastapi.testclient import TestClient
+
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+    from app.auth.tenant_isolation_query_guards import TenantContextError
+    from app.datasets import dataset_source_connection_routes as dsr
+    from app.datasets.dataset_source_connection_crud import (
+        DatasetSourceConnectionConfigurationError,
+        ProjectNotFoundError,
+    )
+
+    org, project = uuid.UUID(int=10), uuid.UUID(int=11)
+    secret_config = object()
+    calls: list[dict[str, Any]] = []
+    outcome: dict[str, BaseException | None] = {"raise": None}
+
+    @contextlib.contextmanager
+    def session_for(_factory: Any, _ctx: Any) -> Any:
+        yield object()
+
+    def create(_session: Any, ctx: Any, **kwargs: Any) -> str:
+        calls.append({**kwargs, "org": ctx.organization_id, "thread": threading.current_thread()})
+        if outcome["raise"] is not None:
+            raise outcome["raise"]
+        return "created-row"
+
+    replaced = {
+        "tenant_scoped_session_for": session_for,
+        "create_dataset_source_connection": create,
+        "_serialize": lambda row: {"row": row},
+    }
+    saved = {name: getattr(dsr, name) for name in replaced}
+    for name, value in replaced.items():
+        setattr(dsr, name, value)
+    try:
+        app = FastAPI()
+        app.include_router(
+            dsr.build_dataset_source_connection_router(
+                lambda: None,  # type: ignore[arg-type,return-value]
+                principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                secret_manager_config_factory=lambda: secret_config,  # type: ignore[arg-type,return-value]
+            )
+        )
+        client = TestClient(app)
+        path = f"/api/v1/organizations/{org}/projects/{project}/dataset-sources"
+        body = {
+            "source_type": "database",
+            "display_name": "warehouse",
+            "allowed_purposes": ["training"],
+            "security_classification": "internal",
+            "credential": "c-1",
+        }
+        loop_thread = threading.current_thread()
+        answer = client.post(path, json=body)
+        call = calls[-1] if calls else {}
+        check(
+            "R",
+            f"create answers {answer.status_code} {answer.json()} with the CRUD result, on a "
+            f"worker thread ({getattr(call.get('thread'), 'name', None)}), with the body's fields, "
+            "the tenant and the secret-manager config passed through",
+            answer.status_code == 201
+            and answer.json() == {"row": "created-row"}
+            and call.get("thread") not in (None, loop_thread)
+            and call.get("thread") is not threading.main_thread()
+            and call.get("org") == org
+            and call.get("project_id") == project
+            and call.get("source_type") == "database"
+            and call.get("credential") == "c-1"
+            and call.get("connection_config") is None
+            and call.get("secret_manager_config") is secret_config,
+        )
+        for label, exc, status, detail in (
+            ("a missing project", ProjectNotFoundError("x"), 404, "project_not_found"),
+            ("a tenant refusal", TenantContextError("x"), 404, "project_not_found"),
+            (
+                "no secret manager",
+                DatasetSourceConnectionConfigurationError("no backend"),
+                503,
+                "no backend",
+            ),
+            ("an invalid field", ValueError("bad field"), 400, "bad field"),
+        ):
+            outcome["raise"] = exc
+            answer = client.post(path, json=body)
+            check(
+                "R",
+                f"{label} is {answer.status_code} {answer.json()} (expected {status} {detail!r})",
+                answer.status_code == status and answer.json() == {"detail": detail},
+            )
+        outcome["raise"] = None
+        answer = client.post(
+            path, content=b"not json", headers={"Content-Type": "application/json"}
+        )
+        check("R", f"an unparsable body is {answer.status_code}", answer.status_code == 400)
+    finally:
+        for name, value in saved.items():
+            setattr(dsr, name, value)
+
+
 def main() -> int:
     part_s()
     part_c()
+    part_r()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

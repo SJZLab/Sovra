@@ -104,6 +104,9 @@ FTF-LOOP1B1's shared-state sweep, over the nine handlers and what they call:
   content-type tables, the preview's event and type tables): constants, never mutated.
 - **`workers/data/normalized_duplicate_detector.py`:** two `functools.lru_cache` memos of pure
   per-character Unicode properties. They are thread-safe in CPython and the same for every caller.
+- **The private boundary** (`packages/security/privacy_boundary`), reached by the S3 and OpenBao
+  calls: `_RUNTIME` is set once at start and then read-only, and `_REFUSALS` is a bounded `deque`
+  whose appends are thread-safe. Both are the same as in FTF-LOOP1A's sweep.
 - **Absent:** no `ContextVar`, `threading.local`, `request.state` or `app.state` is reachable from
   the nine.
 
