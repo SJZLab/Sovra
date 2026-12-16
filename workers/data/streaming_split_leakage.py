@@ -21,7 +21,9 @@ needs about 7.5 h and 200 GiB. `detect_split_leakage_streaming` returns the same
           thresholds and dispositions are applied as `detect_split_leakage` applies them.
 
 What stays in memory: the manifest the caller already holds, one 4-byte partner counter per
-record, the current hash/LSH bucket and a bounded feature cache. Nothing else is O(records).
+record, the current hash/LSH/group bucket (about 620 B per member: a bucket holding every record
+of a 1M split peaks near 0.6 GB) and a bounded feature cache. Nothing else grows with N; in the
+common case, many small buckets, the scan's peak does not grow with N at all.
 
 Signature: the LSH bands come from FTF-0513's own `_minhash_signature`, so the candidate set,
 and with it the report, is the in-memory scan's by construction. (A one-permutation MinHash, about
