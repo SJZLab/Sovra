@@ -446,6 +446,25 @@ def part_disk(work: Path) -> None:
     )
 
 
+def part_cpus(work: Path) -> None:
+    """`available_cpus`: the affinity, capped by a cgroup v2 quota in whole CPUs, at least 1."""
+    affinity = len(os.sched_getaffinity(0))
+    cases = (
+        ("max 100000", affinity),
+        ("50000 100000", 1),
+        ("100000 100000", 1),
+        ("250000 100000", min(affinity, 2)),
+        ("not a quota", affinity),
+    )
+    for text, want in cases:
+        cpu_max = work / "cpu.max"
+        cpu_max.write_text(text)
+        got = ss.available_cpus(cpu_max)
+        cpu_max.unlink()
+        check("CPUS", f"cpu.max {text!r} -> {got} processes (want {want})", got == want)
+    check("CPUS", "no cpu.max file -> the affinity", ss.available_cpus(work / "none") == affinity)
+
+
 def refused(manifest: Any, records: list[sl.LeakageRecord], work_dir: Path) -> bool:
     try:
         ss.detect_split_leakage_streaming(
@@ -539,7 +558,7 @@ def main() -> None:
         hang(Path(sys.argv[2]))
         return
     with private_dir() as work:
-        for part in (part_equal, part_planted, part_disk, part_negative):
+        for part in (part_equal, part_planted, part_disk, part_negative, part_cpus):
             started = time.monotonic()
             part(work)
             print(f"{part.__name__}: {time.monotonic() - started:.1f}s", flush=True)

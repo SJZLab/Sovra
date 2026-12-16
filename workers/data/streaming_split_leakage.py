@@ -70,7 +70,7 @@ from workers.data.normalized_duplicate_detector import (
     compute_normalized_text_hash,
 )
 
-__all__ = ["detect_split_leakage_streaming"]
+__all__ = ["available_cpus", "detect_split_leakage_streaming"]
 
 _DIR_PREFIX: Final = "split-leakage-"
 _BATCH: Final = 512
@@ -155,6 +155,23 @@ def _analyse_batch(
     batch: Sequence[tuple[Mapping[str, object], str, str]],
 ) -> list[_Analysis]:
     return [_analyse(content, raw, normalized) for content, raw, normalized in batch]
+
+
+# ---------------------------------------------------------------------------- processes
+
+
+def available_cpus(cpu_max: Path = Path("/sys/fs/cgroup/cpu.max")) -> int:
+    """The CPUs this process may use: its CPU affinity, capped by a cgroup v2 CPU quota
+    (`cpu.max` "<quota> <period>", whole CPUs, at least 1). The scan is CPU-bound, so this is
+    the `processes` a worker passes when it has no explicit setting."""
+    count = len(os.sched_getaffinity(0))
+    try:
+        quota, period = cpu_max.read_text(encoding="ascii").split()
+        if quota != "max":
+            count = min(count, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return max(1, min(count, 64))
 
 
 # ---------------------------------------------------------------------------- the work directory

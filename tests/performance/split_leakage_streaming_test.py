@@ -9,12 +9,14 @@ size, its memory at two sizes and its time at N.
     --memory A,B       peak RSS of a streaming scan above its own baseline (the kernel's
                        high-water mark reset first) at A and B records: B costs less than
                        RSS_SLACK_BYTES more than A, and neither scan stopped early.
-    --scale N          time and peak RSS of one streaming scan of N unrelated ~2 KiB records
-                       (plus planted pairs) with --processes workers; reports ms per record.
+    --scale A,B        time, CPU time and peak RSS of a streaming scan of A and of B unrelated
+                       ~2 KiB records (plus planted copies) with --processes workers (default:
+                       the CPUs this process may use, cgroup quota included): every planted copy
+                       found, and the time per record at B within TIME_RATIO_LIMIT of A.
     --json PATH        writes every measurement.
 
 Run: `uv run python3 tests/performance/split_leakage_streaming_test.py --equivalence
---planted 20000 --memory 10000,100000 --scale 100000 --processes 4 --json reports/x.json`.
+--planted 20000 --memory 10000,100000 --scale 10000,100000 --processes 4 --json reports/x.json`.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import hashlib
 import json
 import os
 import random
+import resource
 import subprocess
 import sys
 import tempfile
@@ -44,6 +47,7 @@ from workers.data import streaming_split_leakage as ss  # noqa: E402
 from workers.data.group_aware_split_engine import SplitRecord, allocate_splits  # noqa: E402
 
 RSS_SLACK_BYTES = 48 << 20  # declared: the larger scan may peak at most this much higher
+TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
 FAILURES: list[str] = []
 
 
@@ -68,25 +72,10 @@ def equivalence(work: Path) -> dict[str, Any]:
     )
     out["ftf_0518"] = {"calls": comparator.calls, "differences": comparator.differences}
 
-    # FTF-0519-P1 drives the store, which runs the streaming scan (imported by name), so the
-    # comparison wraps that entry point before the store is imported: every store scan is also
-    # run in memory.
-    calls, differences = 0, []
-    streaming = ss.detect_split_leakage_streaming
-
-    def compared(manifest: Any, records: Any, **kwargs: Any) -> sl.LeakageReport:
-        nonlocal calls
-        listed = list(records)
-        got = streaming(manifest, iter(listed), **kwargs)
-        kwargs.pop("work_dir")
-        kwargs.pop("processes", None)
-        want = proof._IN_MEMORY(manifest, listed, **kwargs)
-        calls += 1
-        if sl.report_body(want) != sl.report_body(got) or want.report_sha256 != got.report_sha256:
-            differences.append(f"{proof.summary(('report', (sl.report_body(want), '')))}")
-        return got
-
-    ss.detect_split_leakage_streaming = compared  # type: ignore[assignment]
+    # FTF-0519-P1 drives the store, which imports `detect_split_leakage` by name, so the
+    # comparator is installed before either is imported: every store scan also runs streaming.
+    comparator = proof.Comparator(work)
+    sl.detect_split_leakage = comparator
     try:
         import test_ftf_0519_p1 as t19  # noqa: PLC0415
 
@@ -96,7 +85,8 @@ def equivalence(work: Path) -> dict[str, Any]:
         except SystemExit as exc:
             passed = exc.code in (0, None)
     finally:
-        ss.detect_split_leakage_streaming = streaming
+        sl.detect_split_leakage = proof._IN_MEMORY
+    calls, differences = comparator.calls, comparator.differences
     check("EQUAL-0519", "the FTF-0519-P1 proof passes under comparison", passed)
     check(
         "EQUAL-0519",
@@ -180,6 +170,14 @@ def stream(total: int, planted_pairs: int = 0) -> Iterator[sl.LeakageRecord]:
         )
 
 
+def _cpu_seconds() -> float:
+    """CPU time of this process and of its finished children (the scan's worker processes)."""
+    own, children = (
+        resource.getrusage(w) for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)
+    )
+    return own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime
+
+
 def _status(field: str) -> int:
     for line in Path("/proc/self/status").read_text().splitlines():
         if line.startswith(field + ":"):
@@ -193,6 +191,7 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
     manifest = manifest_of(total, planted_pairs)
     Path("/proc/self/clear_refs").write_text("5")
     before = _status("VmRSS")
+    cpu_before = _cpu_seconds()
     started = time.monotonic()
     report = ss.detect_split_leakage_streaming(
         manifest,
@@ -202,6 +201,7 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
         processes=processes,
     )
     seconds = time.monotonic() - started
+    cpu = _cpu_seconds() - cpu_before
     found = {
         frozenset({f.record_id_a, f.record_id_b})
         for f in report.findings
@@ -218,6 +218,8 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
         "planted": planted_pairs,
         "seconds": round(seconds, 1),
         "ms_per_record": round(seconds / (total + planted_pairs) * 1000, 3),
+        "cpu_seconds": round(cpu, 1),
+        "cpu_ms_per_record": round(cpu / (total + planted_pairs) * 1000, 3),
         "scan_peak_rss_bytes": _status("VmHWM") - before,
     }
 
@@ -256,22 +258,38 @@ def memory(sizes: tuple[int, int], work: Path) -> dict[str, Any]:
     return {"small": small, "large": large, "slack_bytes": RSS_SLACK_BYTES}
 
 
-def scale(total: int, processes: int, work: Path) -> dict[str, Any]:
-    planted_pairs = max(10, total // 10_000)
-    result = measured_in_child(total, work, processes, planted_pairs)
-    check(
-        "SCALE",
-        f"{result.get('records')} records with {processes} processes: {result.get('status')}, "
-        f"{result.get('seconds')} s ({result.get('ms_per_record')} ms/record), "
-        f"peak {int(result.get('scan_peak_rss_bytes', 0)) >> 20} MiB",
-        result.get("status") == "leakage_found",
-    )
-    check(
-        "SCALE",
-        f"every planted copy is found ({result.get('planted_found')}/{planted_pairs})",
-        result.get("planted_found") == planted_pairs,
-    )
-    return result
+def scale(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]:
+    """Both sizes with the same processes: each finds its planted copies, and the time per
+    record at the larger size is within TIME_RATIO_LIMIT of the smaller (the scan is linear)."""
+    runs = []
+    for total in sizes:
+        planted_pairs = max(10, total // 10_000)
+        result = measured_in_child(total, work, processes, planted_pairs)
+        runs.append(result)
+        check(
+            "SCALE",
+            f"{result.get('records')} records with {processes} processes: "
+            f"{result.get('status')}, {result.get('seconds')} s wall, "
+            f"{result.get('ms_per_record')} ms/record wall, "
+            f"{result.get('cpu_ms_per_record')} CPU-ms/record, "
+            f"peak {int(result.get('scan_peak_rss_bytes', 0)) >> 20} MiB",
+            result.get("status") == "leakage_found",
+        )
+        check(
+            "SCALE",
+            f"every planted copy is found ({result.get('planted_found')}/{planted_pairs})",
+            result.get("planted_found") == planted_pairs,
+        )
+    small, large = runs
+    if "ms_per_record" in small and "ms_per_record" in large:
+        ratio = large["ms_per_record"] / small["ms_per_record"]
+        check(
+            "SCALE",
+            f"time per record is stable: {large['records']} vs {small['records']} records "
+            f"x{ratio:.2f} (limit x{TIME_RATIO_LIMIT})",
+            ratio <= TIME_RATIO_LIMIT,
+        )
+    return {"runs": runs, "time_ratio_limit": TIME_RATIO_LIMIT}
 
 
 def main() -> None:
@@ -279,8 +297,8 @@ def main() -> None:
     parser.add_argument("--equivalence", action="store_true")
     parser.add_argument("--planted", type=int, default=0)
     parser.add_argument("--memory", default="")
-    parser.add_argument("--scale", type=int, default=0)
-    parser.add_argument("--processes", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("--scale", default="")
+    parser.add_argument("--processes", type=int, default=ss.available_cpus())
     parser.add_argument("--json", default="")
     args = parser.parse_args()
     results: dict[str, Any] = {}
@@ -297,7 +315,8 @@ def main() -> None:
             a, b = (int(x) for x in args.memory.split(","))
             results["memory"] = memory((a, b), work)
         if args.scale:
-            results["scale"] = scale(args.scale, args.processes, work)
+            a, b = (int(x) for x in args.scale.split(","))
+            results["scale"] = scale((a, b), args.processes, work)
     finally:
         for path in sorted(work.rglob("*"), reverse=True):
             path.rmdir() if path.is_dir() else path.unlink()
