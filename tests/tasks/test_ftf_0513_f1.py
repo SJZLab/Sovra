@@ -474,6 +474,11 @@ def part_disk(work: Path) -> None:
         "a work_dir given as a string is refused with the engine's error",
         refused(manifest, records, str(work)),  # type: ignore[arg-type]
     )
+    plain_file = work / "a-file"
+    plain_file.write_text("x")
+    plain_file.chmod(0o600)
+    check("DISK", "a regular file is refused as work_dir", refused(manifest, records, plain_file))
+    plain_file.unlink()
     for processes in (0, 65, True):
         check(
             "DISK",
