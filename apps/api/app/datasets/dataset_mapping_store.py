@@ -473,7 +473,11 @@ def _fetch(
         DatasetMapping.id == mapping_id, DatasetMapping.project_id == project_id
     )
     if for_update:
-        statement = statement.with_for_update()
+        # FTF-LOOP1B1: refresh the row from the locked read. The session already holds it from the
+        # unlocked checks before the lock, and the identity map would otherwise keep the status read
+        # before a concurrent decision committed: a waiter on the lock then acted on a stale
+        # `proposed` row and the database refused it (`approval_refused`).
+        statement = statement.with_for_update().execution_options(populate_existing=True)
     row = execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
     if row is None:
         raise MappingStoreError("mapping_not_found")

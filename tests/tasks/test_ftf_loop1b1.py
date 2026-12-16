@@ -23,6 +23,10 @@ R  dataset source `create` keeps its contract after the move (TestClient, the se
    run on a worker thread, with the body, tenant and secret-manager config passed through; a
    missing project or a tenant refusal 404 `project_not_found`, no secret manager 503, an
    invalid field 400, an unparsable body 400.
+L  the mapping store's locked read (`_fetch(for_update=True)`) is FOR UPDATE with
+   `populate_existing`, so a request waiting on the row lock acts on the row as another request
+   committed it (on threads, eight identical approvals otherwise answered one 200 and seven
+   409 `approval_refused`: the certified I8, tests/integration/test_ftf_loop1b1_off_loop.py X2).
 
 The behaviour on a real server and PostgreSQL, one case per handler with its peer held at the
 transport boundary, is tests/integration/test_ftf_loop1b1_off_loop.py.
@@ -291,10 +295,59 @@ def part_r() -> None:
             setattr(dsr, name, value)
 
 
+def part_l() -> None:
+    """The mapping store's locked read refreshes the row (FTF-LOOP1B1): `approve` reads the
+    mapping unlocked, then again `FOR UPDATE`; on threads another decision can commit in between,
+    and without `populate_existing` the session's identity map kept the stale status."""
+    import uuid
+
+    from app.datasets import dataset_mapping_store as ms
+
+    seen: list[Any] = []
+
+    class Result:
+        def scalars(self) -> Any:
+            return self
+
+        def first(self) -> object:
+            return object()
+
+    def capture(_session: Any, _org: Any, statement: Any, *_a: Any, **_k: Any) -> Result:
+        seen.append(statement)
+        return Result()
+
+    saved = ms.execute_tenant_scoped
+    ms.execute_tenant_scoped = capture  # type: ignore[assignment]
+    try:
+        ctx = ms.TenantContext(organization_id=uuid.UUID(int=1))
+        ms._fetch(None, ctx, uuid.UUID(int=2), uuid.UUID(int=3), for_update=True)  # type: ignore[arg-type]
+        ms._fetch(None, ctx, uuid.UUID(int=2), uuid.UUID(int=3))  # type: ignore[arg-type]
+    finally:
+        ms.execute_tenant_scoped = saved
+    locked: Any = seen[0] if len(seen) == 2 else None
+    plain: Any = seen[1] if len(seen) == 2 else None
+
+    def options(statement: Any) -> tuple[bool, object]:
+        if statement is None:
+            return (False, "missing")
+        return (
+            statement._for_update_arg is not None,
+            statement.get_execution_options().get("populate_existing"),
+        )
+
+    check(
+        "L",
+        f"the locked mapping read is (FOR UPDATE, populate_existing) = {options(locked)}; the "
+        f"unlocked read is {options(plain)}",
+        options(locked) == (True, True) and options(plain) == (False, None),
+    )
+
+
 def main() -> int:
     part_s()
     part_c()
     part_r()
+    part_l()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

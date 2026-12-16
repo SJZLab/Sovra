@@ -110,6 +110,17 @@ FTF-LOOP1B1's shared-state sweep, over the nine handlers and what they call:
 - **Absent:** no `ContextVar`, `threading.local`, `request.state` or `app.state` is reachable from
   the nine.
 
+Found by the certified suite `tests/integration/test_ftf_h011_routes_postgres_s3.py` (I8) once
+`approve` ran on threads, and fixed here: the mapping store's locked read
+(`dataset_mapping_store._fetch(for_update=True)`) now uses `populate_existing`. `approve` reads the
+mapping unlocked and then again `FOR UPDATE`. On the loop no other decision could commit in
+between. On threads one can, and the session's identity map kept the stale `proposed` status, so
+every request waiting on the row lock tried to approve again and the database refused it
+(`approval_refused`, 409) instead of replaying the winner. Proven by
+`tests/integration/test_ftf_loop1b1_off_loop.py` X2 (RED without the refresh) and pinned by
+`tests/tasks/test_ftf_loop1b1.py` part L. The other locked reads the nine reach (the upload store's)
+are each the first read in a fresh session.
+
 Found while proving, not changed here: when the secret manager is unreachable, dataset source
 `create` fails with an untyped 500. The route does not map `SecretBackendError`. It is still a
 failure, never a success, and typing it as 503 is a separate fix.

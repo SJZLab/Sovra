@@ -22,6 +22,13 @@ U2 upload `part_urls`    -- the upload-id lookup (ListMultipartUploads) is held.
 U3 upload `finalize`     -- verify_and_complete's first S3 request is held.
 D1 dataset source `create` (with a credential) -- the OpenBao read before the secret write is
    held.
+X  decisions on one mapping at once, through the real mapping routes with the bytes served from
+   memory (on threads `approve` really overlaps other approvals and `reject`; on the loop they ran
+   one after another): X2 eight identical approvals are one 200 and seven replayed 200s; X3
+   approve and reject at once are one 200 and one 409 `mapping_not_proposed`. Without the
+   refresh of the store's locked read, every waiter acted on a stale `proposed` row and was
+   refused `approval_refused` (found by the certified suite
+   tests/integration/test_ftf_h011_routes_postgres_s3.py I8 in CI).
 
 For each: the held request is seen reaching its peer (the held server accepted its connection),
 and while it waits, the other organization's guarded request is answered within IN_FLIGHT_S. Once
@@ -455,6 +462,167 @@ def _run(migration_url: str, app_url: str) -> None:
         check(f"organization B's own dataset sources still answer ({status})", status == 200)
     for peer in peers:
         peer.close()
+    _concurrent_decisions(factory, org_a, project_a, admin_a, roles, suffix)
+
+
+class MemorySettings:
+    """Test seeding only, for X: storage settings whose client serves the seeded bytes from memory,
+    so concurrent approvals run their real preview re-run without an object store."""
+
+    bucket = "seed"
+
+    def __init__(self, objects: dict[str, bytes]) -> None:
+        self.objects = objects
+
+    def client(self) -> MemoryClient:
+        return MemoryClient(self.objects)
+
+
+def _concurrent_decisions(
+    factory: Any, org: uuid.UUID, project: uuid.UUID, admin: str, roles: Any, suffix: str
+) -> None:
+    """X: decisions on one mapping at once, through the real mapping routes. On threads the
+    approve handler really overlaps other approvals and the reject handler (on the loop they ran
+    one after another), so a request waiting on the mapping's row lock must act on the row as
+    the winner committed it."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ctx = TenantContext(organization_id=org)
+    objects: dict[str, bytes] = {}
+    sha = hashlib.sha256(ROWS).hexdigest()
+    actor = store.UploadActor("user", "seed", uuid.uuid4().hex)
+    seed_admin = mapping_store.MappingActor("user", "seed-admin", "organization_admin", "seed")
+
+    def proposed(name: str) -> tuple[uuid.UUID, uuid.UUID, str]:
+        with tenant_scoped_session_for(factory, ctx) as s:
+            connection = create_dataset_source_connection(
+                s,
+                ctx,
+                project_id=project,
+                source_type="upload",
+                display_name=f"l1b1-{name}-{suffix}",
+                allowed_purposes=["training"],
+                security_classification="internal",
+                credential=None,
+                connection_config=None,
+                secret_manager_config=None,
+                actor=ConnectionActor("user", "seed", uuid.uuid4().hex),
+            )
+            opened = store.create_upload_session(
+                s,
+                ctx,
+                project_id=project,
+                connection_id=connection.id,
+                purpose="training",
+                declared_size_bytes=len(ROWS),
+                declared_sha256=sha,
+                declared_content_type="application/jsonl",
+                max_bytes=len(ROWS),
+                actor=actor,
+            )
+            objects[opened.object_key] = ROWS
+            dataset = store.record_upload_verified_and_create_dataset(
+                s,
+                ctx,
+                project_id=project,
+                upload_session_id=opened.id,
+                dataset_name=f"l1b1-{name}-{suffix}",
+                verified_size_bytes=len(ROWS),
+                verified_sha256=sha,
+                verified_content_type="application/jsonl",
+                actor=actor,
+            )
+            mapping = mapping_store.propose_dataset_mapping(
+                s,
+                ctx,
+                project_id=project,
+                dataset_id=dataset.id,
+                mapping_document=MAPPING,
+                storage=DatasetObjectStorage(client=MemoryClient(objects), bucket="seed"),
+                actor=seed_admin,
+            )
+            return dataset.id, mapping.id, mapping.preview_sha256
+
+    app = FastAPI()
+    app.include_router(
+        build_dataset_mapping_router(
+            factory,
+            storage_factory=lambda: MemorySettings(objects),  # type: ignore[arg-type,return-value]
+            principal_resolver=principal_from_header,
+            role_lookup=roles,
+        )
+    )
+    with p1._running_app(app) as base:
+        port = int(base.rsplit(":", 1)[1])
+        projects = f"/api/v1/organizations/{org}/projects/{project}"
+
+        def at_once(calls: list[Callable[[], tuple[Any, Any, float]]]) -> list[Any]:
+            with ThreadPoolExecutor(len(calls)) as pool:
+                return list(pool.map(lambda call: call(), calls))
+
+        # X2 eight identical approvals at once (the same Idempotency-Key, as a retrying client).
+        dataset, mapping, preview = proposed("x2")
+        approval = {
+            "expected_preview_sha256": preview,
+            "purpose": "training",
+            "acknowledged_ignored_keys": [],
+            "rationale": "x2",
+        }
+        path = f"{projects}/datasets/{dataset}/mappings/{mapping}"
+        answers = at_once(
+            [
+                lambda: request(
+                    port,
+                    "POST",
+                    f"{path}/approve",
+                    subject=admin,
+                    body=approval,
+                    headers={"Idempotency-Key": f"l1b1-x2-{suffix}"},
+                    timeout=60,
+                )
+            ]
+            * 8
+        )
+        shape = sorted(
+            (a[0], a[1].get("replayed") if isinstance(a[1], dict) else None) for a in answers
+        )
+        check(
+            f"X2 8 identical approvals at once: every one 200, exactly one not a replay ({shape})",
+            shape == [(200, False)] + [(200, True)] * 7,
+        )
+        # X3 approve and reject at once: one decision wins, the other is 409 mapping_not_proposed.
+        dataset, mapping, preview = proposed("x3")
+        path = f"{projects}/datasets/{dataset}/mappings/{mapping}"
+        answers = at_once(
+            [
+                lambda: request(
+                    port,
+                    "POST",
+                    f"{path}/approve",
+                    subject=admin,
+                    body=dict(approval, expected_preview_sha256=preview),
+                    headers={"Idempotency-Key": f"l1b1-x3a-{suffix}"},
+                    timeout=60,
+                ),
+                lambda: request(
+                    port,
+                    "POST",
+                    f"{path}/reject",
+                    subject=admin,
+                    body={"rationale": "x3"},
+                    headers={"Idempotency-Key": f"l1b1-x3r-{suffix}"},
+                    timeout=60,
+                ),
+            ]
+        )
+        shape = sorted(
+            (a[0], a[1].get("detail") if isinstance(a[1], dict) else None) for a in answers
+        )
+        check(
+            f"X3 approve and reject at once: one wins, the other is 409 mapping_not_proposed "
+            f"({shape})",
+            shape == [(200, None), (409, "mapping_not_proposed")],
+        )
 
 
 def _seed(factory: Any, org: uuid.UUID, project: uuid.UUID, suffix: str) -> dict[str, Any]:
