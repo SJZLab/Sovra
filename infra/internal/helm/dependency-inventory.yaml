@@ -399,7 +399,12 @@ entries:
         the deleted pod kept the job lookup hanging after Redis returned). The chart bounds the
         server's Redis client (5 s connect and command timeouts, a health check before reusing an
         idle connection): while Redis is down a Redis call blocks the server for at most 5 s and
-        the review queue keeps answering (L23).
+        the review queue keeps answering (L23). An Argilla server that STARTS while Redis is down
+        stops: a refused connection ends, after Argilla's own retries, in its error naming the
+        whole Redis URL, whose password the start script's supervisor replaces with a marker
+        (L24); a connect that is black-holed (a Service with no endpoints) ends after the 5 s
+        connect bound in redis-py's TimeoutError, which Argilla neither retries nor reports with
+        the URL (no password printed, a different path).
       recovery: >-
         The Deployment recreates the pod; Argilla's server and worker reconnect on their next call
         (the health check drops a connection to the old pod), with no operator step and no Argilla

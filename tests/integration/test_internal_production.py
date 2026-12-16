@@ -119,9 +119,13 @@ worker under the log-redacting supervisor (tests/integration/argilla_log_redacti
 behaviour against a stand-in child keeps every form of the password out of stdout and stderr
 (split, unterminated), forwards SIGTERM and SIGINT and keeps the exit status; it runs before the
 render too, with its faults.
-Live L24 (FTF-R008-P3a): with Redis scaled to zero, a new Argilla server pod stops on the
-unreachable Redis; its log shows Argilla's Redis error with the marker where the password was and no
-form of the Redis password; Redis and Argilla are brought back.
+Live L24 (FTF-R008-P3a): the Argilla server rolled to a pod whose `redis` resolves to its own
+loopback (hostAliases; the chart's Secret, start script, supervisor and URL otherwise), so Redis
+refuses at once and Argilla's configure_redis raises its error with the whole URL; the server
+stops, its log shows that error with the marker where the password was and no form of the Redis
+password; the alias is removed and Argilla rolled back. (A Redis scaled to zero black-holes the
+connect in kind: redis-py raises TimeoutError, which Argilla neither retries nor reports with the
+URL, a different path that prints no password.)
 
 Run: python3 tests/integration/test_internal_production.py [--static-only]
 Without helm on PATH the static part cannot run: locally that is reported and the run fails
@@ -9067,18 +9071,39 @@ def _l21_api_read(
     return l23_api(component, phase, tag, state, creds)
 
 
+# L24: the name `redis` resolves to the pod's own loopback, where nothing listens, so Redis
+# refuses at once. (A Service with no endpoints, Redis scaled to zero, black-holes the connect in
+# kind; with the URL's socket_connect_timeout redis-py then raises TimeoutError, which is not a
+# ConnectionError: Argilla's configure_redis neither retries it nor writes the URL into its error.
+# That path prints no password, but it is not the path under test.)
+L24_REDIS_ALIAS = [{"ip": "127.0.0.1", "hostnames": ["redis"]}]
+
+
 def argilla_redaction_live(creds: dict[str, dict[str, str]]) -> None:
-    """L24 (FTF-R008-P3a): Redis scaled to zero, then the Argilla server pod is deleted; its replacement
-    starts with Redis unreachable and stops: its log shows Argilla's own Redis error with the
-    supervisor's marker where the URL's password was, and no form of the Redis password. Redis and
-    Argilla are brought back."""
+    """L24 (FTF-R008-P3a): the Argilla server Deployment rolled to a pod whose /etc/hosts sends
+    `redis` to its own loopback (a hostAliases entry in the pod spec; the Secret, the start
+    script, the supervisor and the URL's password, port and options are the chart's own, nothing
+    is on a command line). Redis refuses at once, Argilla's configure_redis retries and then
+    raises its error with the whole URL, and the server stops: its log shows that error with the
+    supervisor's marker where the URL's password was, and no form of the Redis password. The
+    running pod keeps serving meanwhile (a rolling update never takes it down); the alias is
+    removed and the Deployment rolled back afterwards."""
     from argilla_log_redaction import redaction_verdict
 
     password = creds["sovra-redis"]["argilla_password"]
     selector = f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=argilla"
-    went = l23_down("Deployment", "redis")
     old = set(l23_pod_uids("argilla"))
-    kube("delete", "pod", "-l", selector, "--wait=false", timeout=60)
+    patched = kube(
+        "patch",
+        "deployment/argilla",
+        "--type=json",
+        "-p",
+        json.dumps(
+            [{"op": "add", "path": "/spec/template/spec/hostAliases", "value": L24_REDIS_ALIAS}]
+        ),
+        timeout=60,
+    )
+    went = patched.returncode == 0
     code: int | None = None
     log = ""
     deadline = time.monotonic() + 480
@@ -9105,21 +9130,32 @@ def argilla_redaction_live(creds: dict[str, dict[str, str]]) -> None:
             log = got.stdout + got.stderr
             break
         time.sleep(5)
-    found = redaction_verdict(code, log, password) if went else ["Redis did not go down"]
+    found = (
+        redaction_verdict(code, log, password)
+        if went
+        else [f"the alias could not be set: {patched.stderr[-300:]}"]
+    )
     live_check(
         "L24",
-        "Argilla's server started with Redis unreachable: stopped, Argilla's Redis error shown "
-        "with the marker, no form of the Redis password in its log",
+        "Argilla's server started with Redis refusing: stopped, Argilla's Redis error (the whole "
+        "URL) shown with the marker where the password was, no form of the Redis password in its log",
         not found,
         (found, code, log[-1500:].replace(password, "<PASSWORD>")),
     )
-    back = l23_up("Deployment", "redis")
+    reverted = kube(
+        "patch",
+        "deployment/argilla",
+        "--type=json",
+        "-p",
+        json.dumps([{"op": "remove", "path": "/spec/template/spec/hostAliases"}]),
+        timeout=60,
+    )
     rolled = kube("rollout", "status", "deployment/argilla", "--timeout=600s", timeout=660)
     live_check(
         "L24",
-        "Redis and Argilla back after the check",
-        back and rolled.returncode == 0,
-        rolled.stdout[-400:] + rolled.stderr[-400:],
+        "the alias removed and Argilla rolled back and Ready after the check",
+        (reverted.returncode == 0 or not went) and rolled.returncode == 0,
+        reverted.stderr[-300:] + rolled.stdout[-400:] + rolled.stderr[-400:],
     )
 
 

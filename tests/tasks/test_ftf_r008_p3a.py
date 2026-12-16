@@ -422,6 +422,17 @@ def p3a6_wiring() -> None:
         < run_live.index("argilla_redaction_live(creds)")
         < run_live.index("tls_upgrade("),
     )
+    l24 = q_source[q_source.index("def argilla_redaction_live(") :]
+    l24 = l24[: l24.index("\ndef ")]
+    check(
+        "P3A6",
+        "L24 makes Redis refuse (redis -> the pod's loopback, a hostAliases patch it reverts), not a Redis scaled to zero (black-holed in kind: TimeoutError, no URL in the error)",
+        production.L24_REDIS_ALIAS == [{"ip": "127.0.0.1", "hostnames": ["redis"]}]
+        and '"path": "/spec/template/spec/hostAliases", "value": L24_REDIS_ALIAS' in l24
+        and '"op": "remove", "path": "/spec/template/spec/hostAliases"' in l24
+        and "l23_down(" not in l24
+        and "redaction_verdict(code, log, password)" in l24,
+    )
     run_static = q_source[q_source.index("def run_static(") :]
     run_static = run_static[: run_static.index("if shutil.which")]
     check(
