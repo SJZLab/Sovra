@@ -459,6 +459,18 @@ def _instant(value: datetime | None) -> datetime:
 # ------------------------------------------------------------------ reads
 
 
+# The columns approve / reject write (sovra_app's only UPDATE grant on dataset_mappings).
+_DECISION_COLUMNS: Final = (
+    "status",
+    "approved_purpose",
+    "approved_by",
+    "approver_role",
+    "approved_at",
+    "ignored_keys_sha256",
+    "updated_at",
+)
+
+
 def _fetch(
     session: Session,
     context: TenantContext,
@@ -473,14 +485,17 @@ def _fetch(
         DatasetMapping.id == mapping_id, DatasetMapping.project_id == project_id
     )
     if for_update:
-        # FTF-LOOP1B1: refresh the row from the locked read. The session already holds it from the
-        # unlocked checks before the lock, and the identity map would otherwise keep the status read
-        # before a concurrent decision committed: a waiter on the lock then acted on a stale
-        # `proposed` row and the database refused it (`approval_refused`).
-        statement = statement.with_for_update().execution_options(populate_existing=True)
+        statement = statement.with_for_update()
     row = execute_tenant_scoped(session, context.organization_id, statement).scalars().first()
     if row is None:
         raise MappingStoreError("mapping_not_found")
+    if for_update:
+        # FTF-LOOP1B1: under the lock, re-read the columns a decision writes. The session may
+        # already hold this row from the unlocked checks before the lock, and the identity map
+        # would keep the status read before a concurrent decision committed: a waiter on the lock
+        # then acted on a stale `proposed` row and the database refused it (`approval_refused`).
+        # Only the decision columns are reloaded; the rest of the row stays as first read.
+        session.refresh(row, attribute_names=_DECISION_COLUMNS)
     return row
 
 

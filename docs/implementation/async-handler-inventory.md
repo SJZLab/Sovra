@@ -112,13 +112,17 @@ FTF-LOOP1B1's shared-state sweep, over the nine handlers and what they call:
 
 Found by the certified suite `tests/integration/test_ftf_h011_routes_postgres_s3.py` (I8) once
 `approve` ran on threads, and fixed here: the mapping store's locked read
-(`dataset_mapping_store._fetch(for_update=True)`) now uses `populate_existing`. `approve` reads the
+(`dataset_mapping_store._fetch(for_update=True)`) now refreshes the columns a decision writes
+(`_DECISION_COLUMNS`, sovra_app's UPDATE grant) once the lock is held. `approve` reads the
 mapping unlocked and then again `FOR UPDATE`. On the loop no other decision could commit in
 between. On threads one can, and the session's identity map kept the stale `proposed` status, so
 every request waiting on the row lock tried to approve again and the database refused it
 (`approval_refused`, 409) instead of replaying the winner. Proven by
 `tests/integration/test_ftf_loop1b1_off_loop.py` X2 (RED without the refresh) and pinned by
-`tests/tasks/test_ftf_loop1b1.py` part L. The other locked reads the nine reach (the upload store's)
+`tests/tasks/test_ftf_loop1b1.py` part L. A first version reloaded the whole row
+(`populate_existing`). That broke the certified SQLite proof `tests/tasks/test_ftf_h011_p2.py`
+ACC-APPROVE-3: SQLite drops the timezone of `created_at` on reload. Refreshing only the decision
+columns keeps the rest of the row as first read. The other locked reads the nine reach (the upload store's)
 are each the first read in a fresh session.
 
 Found while proving, not changed here: when the secret manager is unreachable, dataset source
