@@ -431,6 +431,58 @@ FAULTS = [
         '"m\n        One-Time Filter: false\n x"))',
         "{t}: policy {p} USING ",
     ),
+    # GOV-F9: an anti join's match excludes the row; NOT IN / NOT (hashed SubPlan) likewise
+    (
+        _SWAP + f"USING ({_SUBJ} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM memberships m "
+        f"WHERE m.organization_id::text = {{t}}.{{c}}::text AND m.subject = {_SUBJ}))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING ({_SUBJ} IS NOT NULL AND {{c}}::text NOT IN (SELECT "
+        f"m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND NOT ({{c}}::text IN (SELECT "
+        f"m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    # GOV-F10: a scalar subquery prints as a bare SubPlan like an EXISTS
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND (SELECT count(*) >= 0 FROM "
+        "memberships m WHERE m.organization_id::text = {t}.{c}::text "
+        f"AND m.subject = {_SUBJ})))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND (SELECT count(*) = 0 FROM "
+        "memberships m WHERE m.organization_id::text = {t}.{c}::text "
+        f"AND m.subject = {_SUBJ})))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    # GOV-F11: naming the value is not comparing a column with it; a value of one shape only
+    (
+        _SWAP + f"USING (({{u}}) OR ({{c}}::text || NULLIF({_CTX}, '')) <> '')",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR (length({_SUBJ}) <> 36 AND {{c}} IS NOT NULL))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING ((({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND {{c}} IS NOT NULL)) "
+        "IS TRUE)",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (COALESCE(({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND "
+        "{c} IS NOT NULL), false))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING ({{c}}::text <> NULLIF({_CTX}, ''))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
     # -- built-in objects --
     (
         "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",
@@ -629,6 +681,11 @@ ALLOWED = [
     'WHERE m.organization_id = "Docs".organization_id '
     f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS})) WITH CHECK (organization_id = "
     f"NULLIF({_CTX}, '')::uuid)",
+    # a correlated EXISTS under OR that cannot be hashed (a plain SubPlan, an EXISTS test)
+    f"CREATE POLICY end_state_member_corr ON {{t}} FOR SELECT USING (({{u}}) OR ({_SUBJ} IS NOT "
+    f"NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM memberships m WHERE "
+    "m.organization_id::text = {t}.{c}::text AND m.id::text <> {t}.{c}::text AND "
+    f"m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
