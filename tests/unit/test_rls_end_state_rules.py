@@ -185,13 +185,12 @@ TIED = {
     "the value on the left of the equality": (
         f"Seq Scan on end_state_probe datasets\n  Filter: ({_V_SUB} IS NOT DISTINCT FROM subject)"
     ),
-    "a tied membership on the kept side of an anti join": (
-        "Nested Loop Anti Join\n  ->  Hash Semi Join\n"
+    "a tied join after an unrelated anti join": (
+        "Nested Loop\n  ->  Nested Loop Anti Join\n        ->  Seq Scan on x x\n"
+        "        ->  Seq Scan on y y\n  ->  Hash Join\n"
         "        Hash Cond: (datasets.organization_id = m.organization_id)\n"
         "        ->  Seq Scan on end_state_probe datasets\n        ->  Hash\n"
-        f"              ->  {_MEMBER}\n"
-        "  ->  Index Scan using ix on memberships b\n"
-        "        Index Cond: (workspace_id = datasets.id)"
+        f"              ->  {_MEMBER}"
     ),
     "IS NOT DISTINCT FROM as PostgreSQL 16 prints it": (
         "Seq Scan on end_state_probe datasets\n"
@@ -329,7 +328,23 @@ UNTIED = {
         "        ->  Seq Scan on x y\n        ->  Hash\n"
         f"              ->  {_MEMBER}"
     ),
-    # an anti join's own condition ties nothing: its matches are the rows dropped
+    # nothing under an anti join restricts or ties, on either side or in its own condition
+    # (a member-and-not-banned policy is written as a separate RESTRICTIVE policy instead)
+    "a tied membership on the outer side of an anti join": (
+        "Nested Loop Anti Join\n  ->  Hash Semi Join\n"
+        "        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on end_state_probe datasets\n        ->  Hash\n"
+        f"              ->  {_MEMBER}\n"
+        "  ->  Index Scan using ix on memberships b\n"
+        "        Index Cond: (workspace_id = datasets.id)"
+    ),
+    "a relation outside an anti join tied only by the anti join's condition": (
+        "Nested Loop\n  Join Filter: (SubPlan 1)\n  ->  Seq Scan on end_state_probe datasets\n"
+        f"  ->  Index Scan using ix on memberships x\n        Index Cond: (subject = {_V_SUB})\n"
+        "  SubPlan 1\n    ->  Nested Loop Anti Join\n"
+        "          Join Filter: (x.organization_id = datasets.organization_id)\n"
+        "          ->  Seq Scan on y y\n          ->  Seq Scan on z z"
+    ),
     "a kept-side relation tied only by the anti join's own condition": (
         "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
         "    ->  Nested Loop Anti Join\n"
@@ -349,10 +364,30 @@ UNTIED = {
         "  ->  Seq Scan on end_state_probe datasets\n"
         "        Filter: (datasets.organization_id = m.organization_id)"
     ),
+    "a relation outside an anti join tied only by the probed table's condition under it": (
+        "Nested Loop\n  ->  Nested Loop Anti Join\n"
+        "        ->  Seq Scan on end_state_probe datasets\n"
+        "              Filter: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on y y\n"
+        f"  ->  Index Scan using ix on memberships m\n        Index Cond: (subject = {_V_SUB})"
+    ),
+    "a CTE block printed under a Right Anti Join": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 2)\n  SubPlan 2\n"
+        "    ->  Hash Right Anti Join\n          Hash Cond: ((b.status)::text = c.s)\n"
+        "          CTE c\n            ->  Function Scan on generate_series g\n"
+        "          ->  Nested Loop\n"
+        "                ->  Index Scan using ix on memberships b\n"
+        f"                      Index Cond: (subject = {_V_SUB})\n"
+        "                      Filter: (organization_id = datasets.organization_id)\n"
+        "                ->  Function Scan on generate_series h\n"
+        "          ->  Hash\n                ->  CTE Scan on c",
+        set(),
+        "datasets",
+        {2},
+    ),
     "a correlated SubPlan inside an anti join": (
         "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
-        "    ->  Merge Anti Join\n          ->  Seq Scan on x y\n"
-        "          ->  Index Scan using ix on memberships m\n"
+        "    ->  Merge Anti Join\n          ->  Index Scan using ix on memberships m\n"
         "                Index Cond: ((organization_id = datasets.organization_id) AND "
         f"(subject = {_V_SUB}))",
         set(),
@@ -783,29 +818,13 @@ def test_the_nodes_under_an_anti_join_are_marked():
         "        ->  Hash\n              ->  Seq Scan on memberships m\n"
         "  ->  Seq Scan on organizations o"
     )
-    # the anti join itself and its excluded (inner) side; its kept (outer) side is not
     assert [(n["alias"], n["anti"]) for n in es._plan_nodes(plan)] == [
         (None, False),
         (None, True),
-        ("datasets", False),
+        ("datasets", True),
         (None, True),
         ("m", True),
         ("o", False),
-    ]
-    # a Right Anti Join drops its outer side's matches and keeps its inner side
-    right = plan.replace("Hash Anti Join", "Hash Right Anti Join")
-    assert [n["anti"] for n in es._plan_nodes(right)][2:5] == [True, False, False]
-    # a SubPlan's top node is not a child: the kept side stays kept
-    subplan = (
-        "Nested Loop Anti Join\n  Join Filter: (SubPlan 1)\n  SubPlan 1\n"
-        "    ->  Seq Scan on z z\n  ->  Seq Scan on end_state_probe datasets\n"
-        "  ->  Seq Scan on memberships b"
-    )
-    assert [(n["alias"], n["anti"]) for n in es._plan_nodes(subplan)] == [
-        (None, True),
-        ("z", False),
-        ("datasets", False),
-        ("b", True),
     ]
 
 

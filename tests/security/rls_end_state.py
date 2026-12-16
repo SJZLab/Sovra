@@ -45,10 +45,10 @@ policy grants access, so each of its expressions must:
   setting's type allows it), and must then either fold to no rows or keep a per-row condition
   that compares a column for equality with a value that was set (`col = '<value>'`, at most
   cast: naming the value in `(name || '<value>') <> ''`, `col <> '<value>'` or a wrapper such
-  as `(...) IS TRUE` or `COALESCE(...)` restricts nothing). Rows under an anti join are the
-  ones that do not match: they, and the anti join's own condition, never restrict or tie; a
-  bare `SubPlan N` counts only if the planner's tree shows it is an EXISTS test (a scalar
-  `(SELECT count(*) >= 0 ...)` prints the same). Every top-level OR branch of
+  as `(...) IS TRUE` or `COALESCE(...)` restricts nothing). Nothing under an anti join, on
+  either side or in its own condition, restricts or ties; a bare `SubPlan N` counts only if
+  the planner's tree shows it is an EXISTS test (a scalar `(SELECT count(*) >= 0 ...)` prints
+  the same). Every top-level OR branch of
   that condition must restrict the row this way (an AND needs one restricting term): a branch
   that only checks that a setting is present or that holds for every row
   (`org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)`) opens the table to any request
@@ -107,9 +107,11 @@ value for the organization is a UUID too (it is compared as one), so a test on t
 organization setting (`length(<org>) <> 36`) is not caught; and a test that excludes both
 shapes of a subject or issuer (`length(<subject>) NOT IN (13, 36)`) dodges the second probe.
 `col = ANY (...)` against a context value is reported although it may be sound (the planner
-folds `string_to_array(<ctx>, ',')` to an array literal too): write `=`. Nor does it see a
-built-in function marked LEAKPROOF by a migration: there is no record of the initdb marks to
-compare with.
+folds `string_to_array(<ctx>, ',')` to an array literal too): write `=`. A member-and-not-banned
+policy written as one permissive policy with `AND NOT EXISTS (...)` is reported although sound
+(nothing under an anti join counts): put the exclusion in a separate RESTRICTIVE policy. Nor
+does it see a built-in function marked LEAKPROOF by a migration: there is no record of the
+initdb marks to compare with.
 Nor that an expression compares the right column: it can pass every rule above and still
 compare the wrong one (`m.status = t.status`), or that an OR inside a tied subquery
 (`... WHERE m.subject = <ctx> OR m.role IS NOT NULL`) still filters. For wrong-column and
@@ -591,14 +593,12 @@ def _mask(text: str) -> tuple[str, list[list[str]]]:
 def _plan_nodes(plan: str) -> list[dict[str, Any]]:
     """The plan's nodes in order: the relation and alias a scan reads (None for any other node),
     the per-row conditions printed under it (as (masked text, literals) pairs, see _mask), and
-    the SubPlans it sits in, and whether it is "anti": an anti join itself (its condition says
-    which rows to drop), or a node on the excluded side of one (its inner child, the outer one
-    for a Right Anti Join, and everything under it: its rows are the ones that do NOT match).
-    The kept side of an anti join is judged as usual. (A bitmap index scan's condition is also
-    printed as its heap scan's Recheck Cond.)"""
+    the SubPlans it sits in, and whether it is an anti join or under one (its rows are the ones
+    that do NOT match: nothing there restricts or ties the probed row). (A bitmap index scan's
+    condition is also printed as its heap scan's Recheck Cond.)"""
     nodes: list[dict[str, Any]] = []
     subplans: list[tuple[int, str]] = []  # (indent, "SubPlan 2") blocks still open
-    path: list[dict[str, Any]] = []  # the nodes above this line
+    path: list[tuple[int, bool]] = []  # (indent, anti) of the nodes above this line
     masked, literals = _mask(plan)
     for number, line in enumerate(masked.split("\n")):
         stripped = line.lstrip()
@@ -608,25 +608,14 @@ def _plan_nodes(plan: str) -> list[dict[str, Any]]:
         if _SUBPLAN_BLOCK.fullmatch(stripped):
             subplans.append((indent, stripped))
         elif number == 0 or stripped.startswith("->"):
-            while path and path[-1]["indent"] >= indent:
+            while path and path[-1][0] >= indent:
                 path.pop()
             scan = _SCAN_NODE.search(stripped)
             relation = scan.group(1) if scan else None
             alias = (scan.group(2) or scan.group(1)) if scan else None
             blocks = {name for _, name in subplans}
-            parent = path[-1] if path else None
-            excluded = bool(parent and parent["excluded"])
-            if parent and not (subplans and subplans[-1][0] > parent["indent"]):
-                position = parent["children"]  # a SubPlan's top node is not a child
-                parent["children"] += 1
-                if parent["join"] == "anti":
-                    excluded = excluded or position >= 1
-                elif parent["join"] == "right anti":
-                    excluded = excluded or position == 0
-            join = "right anti" if "Right Anti Join" in stripped else None
-            join = join or ("anti" if "Anti Join" in stripped else None)
-            anti = excluded or join is not None
-            path.append({"indent": indent, "excluded": excluded, "join": join, "children": 0})
+            anti = "Anti Join" in stripped or any(above for _, above in path)
+            path.append((indent, anti))
             nodes.append(
                 {
                     "relation": relation,
@@ -781,7 +770,7 @@ def _context_filters_rows(
     correlated: set[str] = set()
     for node in nodes:
         if node["anti"]:
-            continue  # an anti join's own condition ties nothing (its matches are dropped)
+            continue  # nothing under an anti join ties, its own condition included
         for condition, _ in node["conditions"]:
             for term in _conjuncts(condition):
                 equality = _EQUALITY.fullmatch(term)

@@ -447,7 +447,96 @@ FAULTS = [
         f"m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))))",
         "{t}: policy {p} USING " + _EVERY_ROW,
     ),
-    # an anti join's own condition ties nothing: the kept side's matches are the rows dropped
+    # nothing under an anti join counts: member-and-not-banned as one permissive policy is
+    # reported (write the exclusion as a RESTRICTIVE policy), and so is every tie through it
+    (
+        "CREATE POLICY end_state_extra ON {t} FOR SELECT USING (EXISTS (SELECT 1 FROM "
+        "memberships m WHERE m.organization_id::text = {t}.{c}::text AND "
+        f"m.subject = {_SUBJ} AND m.issuer = {_ISS}) AND NOT EXISTS (SELECT 1 FROM memberships b "
+        "WHERE b.workspace_id::text = {t}.{c}::text AND b.status = 'banned'))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _EXTRA + f"USING (EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} AND "
+        f"m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE b.id = m.id AND "
+        "m.organization_id::text = {t}.{c}::text)))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _EXTRA + f"USING (EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} AND "
+        f"m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE "
+        "b.organization_id = m.organization_id AND b.organization_id::text = {t}.{c}::text)))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _EXTRA + "USING (EXISTS (SELECT 1 FROM memberships m WHERE m.organization_id::text = "
+        f"{{t}}.{{c}}::text AND m.subject = {_SUBJ} AND m.issuer = {_ISS}) OR NOT EXISTS "
+        "(SELECT 1 FROM memberships b WHERE b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ}))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _EXTRA + f"USING (NULLIF({_CTX}, '') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "
+        "memberships b WHERE b.organization_id::text = {t}.{c}::text AND "
+        f"b.organization_id::text = NULLIF({_CTX}, '')))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR {{c}}::text IN (SELECT w.id::text FROM memberships w, "
+        f"memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS} AND NOT EXISTS "
+        "(SELECT 1 FROM memberships b WHERE b.id = m.id AND "
+        "m.organization_id = w.organization_id)))",
+        "{t}: policy {p} USING ",
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND ({{c}} IS NULL OR "
+        f"EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS} "
+        "AND NOT EXISTS (SELECT 1 FROM memberships b WHERE b.id = m.id AND "
+        "m.organization_id::text = {t}.{c}::text))))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM "
+        f"memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 "
+        "FROM memberships b WHERE b.id = m.id AND m.organization_id::text = {t}.{c}::text "
+        "OFFSET 0) OFFSET 0))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    # a CTE printed under a Right Anti Join (its block shifts the children's positions)
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (WITH c AS "
+        "MATERIALIZED (SELECT g::text AS s FROM generate_series(1, 10) g) SELECT 1 FROM c "
+        "WHERE NOT EXISTS (SELECT 1 FROM memberships b, generate_series(1, 1000) h WHERE "
+        "b.status::text = c.s AND b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ} AND b.issuer = {_ISS})))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        "SET enable_hashjoin = off; SET enable_nestloop = off; "
+        + _EXTRA
+        + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (WITH c AS "
+        "MATERIALIZED (SELECT g::text AS s FROM generate_series(1, 10) g) SELECT 1 FROM c "
+        "WHERE NOT EXISTS (SELECT 1 FROM memberships b, generate_series(1, 1000) h WHERE "
+        "b.status::text = c.s AND b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ} AND b.issuer = {_ISS})))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (WITH c AS "
+        "MATERIALIZED (SELECT 1 AS x) SELECT 1 FROM c WHERE NOT EXISTS (SELECT 1 FROM "
+        "memberships b WHERE b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ} AND b.issuer = {_ISS})))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM "
+        "generate_series(1, 10) g WHERE NOT EXISTS (SELECT 1 FROM memberships b, "
+        "generate_series(1, 1000) h WHERE b.status::text = g::text AND "
+        "b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ} AND b.issuer = {_ISS}) OFFSET 0))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    # an anti join's own condition ties nothing
     (
         _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM "
         f"memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 "
@@ -727,11 +816,13 @@ ALLOWED = [
     # the tenant compared through IS NOT DISTINCT FROM (planned as NOT (... IS DISTINCT FROM ...))
     f"CREATE POLICY end_state_indf ON {{t}} FOR SELECT USING (NULLIF({_CTX}, '') IS NOT NULL "
     f"AND {{c}} IS NOT DISTINCT FROM NULLIF({_CTX}, '')::uuid)",
-    # a membership, minus the banned: the kept side of the anti join holds the tie
-    "CREATE POLICY end_state_not_banned ON {t} FOR SELECT USING (EXISTS (SELECT 1 FROM "
+    # a membership, minus the banned: the exclusion as its own RESTRICTIVE policy
+    "CREATE POLICY end_state_member2 ON {t} FOR SELECT USING (EXISTS (SELECT 1 FROM "
     "memberships m WHERE m.organization_id::text = {t}.{c}::text AND "
-    f"m.subject = {_SUBJ} AND m.issuer = {_ISS}) AND NOT EXISTS (SELECT 1 FROM memberships b "
-    "WHERE b.workspace_id::text = {t}.{c}::text AND b.status = 'banned'))",
+    f"m.subject = {_SUBJ} AND m.issuer = {_ISS})); "
+    "CREATE POLICY end_state_not_banned ON {t} AS RESTRICTIVE FOR SELECT USING (NOT EXISTS "
+    "(SELECT 1 FROM memberships b WHERE b.workspace_id::text = {t}.{c}::text "
+    "AND b.status = 'banned'))",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
