@@ -1,4 +1,12 @@
-"""A training run's numeric metrics (FTF-0711-P1; migration 0065 `training_run_metrics`).
+"""A training run's numeric metrics (FTF-0711-P1, P2; migrations 0065 `training_run_metrics`,
+0067 per attempt).
+
+P2: every `training-job run` invocation is one attempt (`attempt_id`, chosen by the worker). It
+writes while it runs (each published checkpoint's new steps) and, when it COMPLETED, a last write
+with the remaining points and its `end` row (kind 4, step = the last global step). An attempt
+with no `end` row is that attempt's partial progress; `generations` picks, per publication
+generation, the latest attempt and says whether it completed. Once an attempt has its `end` row
+the guard refuses anything more for it (`attempt_complete`).
 
 `record_run_metrics` is called by `training-job run` (as `sovra_app`) for one job's completed run:
 the trainer's per-step series, its evaluations and the preflight step's peak memory, all for one
@@ -8,8 +16,8 @@ database's own view -- active, not claimed for reaping, this holder and epoch, b
 heartbeat to this project and job, and no later generation of the job recorded -- and any refusal
 is a typed `RunMetricsError`:
 
-- `lease_not_found`, `lease_not_active`, `stale_epoch`, `not_this_job`, `stale_generation`
-  (the guard's codes);
+- `lease_not_found`, `lease_not_active`, `stale_epoch`, `not_this_job`, `stale_generation`,
+  `attempt_complete` (the guard's codes);
 - `invalid_request`: a value that is not a finite number in its bounds, a missing or extra field,
   a non-integer step -- refused here before anything is sent, and again by the table's CHECKs;
 - `duplicate_point`: the same point of the same generation was already recorded (insert-only:
@@ -48,11 +56,14 @@ __all__ = [
     "KIND_TRAIN",
     "TABLE",
     "EvalMetric",
+    "GenerationView",
+    "KIND_END",
     "MemoryMetric",
     "RunMetricsError",
     "RunMetricsRow",
     "StoredMetric",
     "TrainMetric",
+    "generations",
     "metrics_for",
     "record_run_metrics",
 ]
@@ -61,6 +72,7 @@ TABLE: Final = "training_run_metrics"
 KIND_TRAIN: Final = 1
 KIND_EVAL: Final = 2
 KIND_PREFLIGHT_MEMORY: Final = 3
+KIND_END: Final = 4
 CPU_DEVICE_INDEX: Final = -1
 MAX_STEP: Final = 10_000_000
 MAX_VALUE: Final = 1_000_000.0
@@ -69,7 +81,8 @@ MAX_MEMORY_BYTES: Final = 2**50
 MAX_GENERATION: Final = 1_000_000
 MAX_POINTS: Final = 200_000
 _TRIGGER_CODE: Final = re.compile(
-    r"training_metrics_(lease_not_found|lease_not_active|stale_epoch|not_this_job|stale_generation)"
+    r"training_metrics_(lease_not_found|lease_not_active|stale_epoch|not_this_job|stale_generation"
+    r"|attempt_complete)"
 )
 
 ERROR_CODES: Final = {
@@ -79,7 +92,8 @@ ERROR_CODES: Final = {
     "stale_epoch": "the lease is held by another holder or at another fencing epoch",
     "not_this_job": "the lease's heartbeat does not bind it to this project and job",
     "stale_generation": "a later publication generation of this job is already recorded",
-    "duplicate_point": "this point of this generation is already recorded",
+    "duplicate_point": "this point of this attempt is already recorded",
+    "attempt_complete": "this attempt already recorded its end; nothing more is accepted for it",
 }
 
 
@@ -98,6 +112,7 @@ class RunMetricsRow(Base):
     project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     job_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     publication_generation: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attempt_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     kind: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
     step: Mapped[int] = mapped_column(Integer, primary_key=True)
     device_index: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
@@ -141,6 +156,7 @@ class MemoryMetric:
 @dataclass(frozen=True)
 class StoredMetric:
     publication_generation: int
+    attempt_id: uuid.UUID
     kind: int
     step: int
     device_index: int
@@ -152,6 +168,22 @@ class StoredMetric:
     trainable_tokens: int | None
     eval_loss: float | None
     peak_memory_bytes: int | None
+    recorded_at: datetime
+
+
+@dataclass(frozen=True)
+class GenerationView:
+    """One publication generation as a reader sees it: its latest attempt (the largest fencing
+    epoch, then the latest write), whether that attempt COMPLETED (it has its `end` row) and its
+    points; the other attempts of the generation are listed as partial progress, never as the
+    generation's result."""
+
+    publication_generation: int
+    attempt_id: uuid.UUID
+    completed: bool
+    end_step: int | None
+    points: tuple[StoredMetric, ...]
+    other_attempts: tuple[uuid.UUID, ...]
 
 
 def _int(value: object, low: int, high: int) -> bool:
@@ -203,6 +235,8 @@ def _check(
     holder_ref: object,
     fencing_epoch: object,
     generation: object,
+    attempt_id: object,
+    end_step: object,
     train: Sequence[object],
     evals: Sequence[object],
     memory: Sequence[object],
@@ -214,6 +248,8 @@ def _check(
         or len(holder_ref) > 128
         or not _int(fencing_epoch, 1, 2**63 - 1)
         or not _int(generation, 1, MAX_GENERATION)
+        or not isinstance(attempt_id, uuid.UUID)
+        or not (end_step is None or _int(end_step, 0, MAX_STEP))
         or len(train) + len(evals) + len(memory) > MAX_POINTS
         or not all(_train_ok(p) for p in train)
         or not all(_eval_ok(p) for p in evals)
@@ -232,12 +268,15 @@ def record_run_metrics(
     holder_ref: str,
     fencing_epoch: int,
     publication_generation: int,
+    attempt_id: uuid.UUID,
     train: Iterable[TrainMetric],
     evals: Iterable[EvalMetric],
     memory: Iterable[MemoryMetric],
     actor: DeviceLeaseActor,
+    end_step: int | None = None,
 ) -> int:
-    """Writes one generation's points (all or none) and returns how many; see the module."""
+    """Writes one attempt's points (all or none) and returns how many rows; with `end_step`, the
+    attempt's `end` row too, written after its points (the attempt COMPLETED). See the module."""
     train, evals, memory = list(train), list(evals), list(memory)
     _check(
         project_id,
@@ -246,6 +285,8 @@ def record_run_metrics(
         holder_ref,
         fencing_epoch,
         publication_generation,
+        attempt_id,
+        end_step,
         train,
         evals,
         memory,
@@ -255,6 +296,7 @@ def record_run_metrics(
         "project_id": project_id,
         "job_id": job_id,
         "publication_generation": publication_generation,
+        "attempt_id": attempt_id,
         "lease_id": lease_id,
         "holder_ref": holder_ref,
         "fencing_epoch": fencing_epoch,
@@ -289,9 +331,18 @@ def record_run_metrics(
         )
         for p in memory
     ]
+    end = (
+        []
+        if end_step is None
+        else [RunMetricsRow(**common, kind=KIND_END, step=end_step, device_index=0)]
+    )
     try:
         with session.begin_nested():
             session.add_all(rows)
+            session.flush()
+            # The end row after every point of the write: the guard refuses anything for an
+            # attempt that already has one.
+            session.add_all(end)
             session.flush()
     except IntegrityError as exc:
         found = _TRIGGER_CODE.search(str(exc.orig))
@@ -316,16 +367,18 @@ def record_run_metrics(
         request_id=actor.request_id,
         details={
             "publication_generation": publication_generation,
+            "attempt_id": str(attempt_id),
             "fencing_epoch": fencing_epoch,
             "points": len(rows),
+            "end": end_step is not None,
         },
     )
-    return len(rows)
+    return len(rows) + len(end)
 
 
 def metrics_for(session: Session, context: TenantContext, job_id: uuid.UUID) -> list[StoredMetric]:
-    """One job's recorded points in this organization, ordered by generation, kind, step and
-    device. Another organization's job reads as having none (row-level security)."""
+    """One job's recorded points in this organization, ordered by generation, attempt, kind, step
+    and device. Another organization's job reads as having none (row-level security)."""
     if not isinstance(job_id, uuid.UUID):
         raise RunMetricsError("invalid_request")
     statement: Any = (
@@ -336,6 +389,7 @@ def metrics_for(session: Session, context: TenantContext, job_id: uuid.UUID) -> 
         )
         .order_by(
             RunMetricsRow.publication_generation,
+            RunMetricsRow.attempt_id,
             RunMetricsRow.kind,
             RunMetricsRow.step,
             RunMetricsRow.device_index,
@@ -345,6 +399,7 @@ def metrics_for(session: Session, context: TenantContext, job_id: uuid.UUID) -> 
     return [
         StoredMetric(
             publication_generation=r.publication_generation,
+            attempt_id=r.attempt_id,
             kind=r.kind,
             step=r.step,
             device_index=r.device_index,
@@ -356,6 +411,44 @@ def metrics_for(session: Session, context: TenantContext, job_id: uuid.UUID) -> 
             trainable_tokens=r.trainable_tokens,
             eval_loss=r.eval_loss,
             peak_memory_bytes=r.peak_memory_bytes,
+            recorded_at=r.recorded_at,
         )
         for r in rows
     ]
+
+
+def generations(points: Iterable[StoredMetric]) -> list[GenerationView]:
+    """Per publication generation (ascending): its latest attempt -- the largest fencing epoch,
+    then the latest write, then the attempt id (a total order) -- with that attempt's points,
+    whether it COMPLETED (its `end` row) and the generation's other attempts (partial progress)."""
+    by_generation: dict[int, dict[uuid.UUID, list[StoredMetric]]] = {}
+    for point in points:
+        by_generation.setdefault(point.publication_generation, {}).setdefault(
+            point.attempt_id, []
+        ).append(point)
+    views = []
+    for generation in sorted(by_generation):
+        attempts = by_generation[generation]
+
+        def rank(attempt: uuid.UUID, attempts: Any = attempts) -> tuple[int, datetime, str]:
+            rows = attempts[attempt]
+            return (
+                max(r.fencing_epoch for r in rows),
+                max(r.recorded_at for r in rows),
+                str(attempt),
+            )
+
+        latest = max(attempts, key=rank)
+        rows = attempts[latest]
+        ends = [r.step for r in rows if r.kind == KIND_END]
+        views.append(
+            GenerationView(
+                publication_generation=generation,
+                attempt_id=latest,
+                completed=bool(ends),
+                end_step=ends[0] if ends else None,
+                points=tuple(r for r in rows if r.kind != KIND_END),
+                other_attempts=tuple(sorted((a for a in attempts if a != latest), key=str)),
+            )
+        )
+    return views

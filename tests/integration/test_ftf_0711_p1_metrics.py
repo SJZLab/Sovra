@@ -148,6 +148,11 @@ def logged(output: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     return [h for h in history if "loss" in h], [h for h in history if "eval_loss" in h]
 
 
+_POINT = rm.TrainMetric(
+    step=1, epoch=0.1, loss=1.0, learning_rate=0.001, grad_norm=1.0, trainable_tokens=10
+)
+
+
 def write(live: Any, ctx: TenantContext, **over: Any) -> tuple[Any, BaseException | None]:
     """One `record_run_metrics` as `sovra_app` in `ctx`'s tenant session."""
     kwargs: dict[str, Any] = {
@@ -159,6 +164,8 @@ def write(live: Any, ctx: TenantContext, **over: Any) -> tuple[Any, BaseExceptio
         "evals": [],
         "memory": [],
         "actor": ACTOR,
+        # FTF-0711-P2: every write belongs to one attempt; a fresh one unless the case names it
+        "attempt_id": uuid.uuid4(),
     }
     kwargs.update(over)
     return live.env.run(ctx, lambda s: rm.record_run_metrics(s, ctx, **kwargs))
@@ -228,7 +235,12 @@ def section_run(job: Job) -> None:
     check(
         f"L1 the command printed metrics RECORDED for generation 1, {len(rows)} points ({result.get('metrics')})",
         result.get("metrics")
-        == {"status": "RECORDED", "points": len(rows), "publication_generation": 1},
+        == {
+            "status": "RECORDED",
+            "points": len(rows),
+            "publication_generation": 1,
+            "attempt_id": str(rows[0]["attempt_id"]) if rows else None,
+        },
     )
     check(
         f"L1 one train row per step 1..{steps}, equal to the checkpoint's own log_history",
@@ -335,7 +347,11 @@ def section_refusals(job: Job) -> None:
             {**job.common(publication_generation=9), "lease_id": uuid.uuid4()},
         ),
         ("another job on this lease", "not_this_job", job.common(job_id=uuid.uuid4())),
-        ("the same point of generation 1 again", "duplicate_point", job.common()),
+        (
+            "the same point twice in one attempt's write",
+            "duplicate_point",
+            job.common(train=[_POINT, _POINT]),
+        ),
     ]
     for label, code, kwargs in cases:
         _r, error = write(live, ctx, **kwargs)
@@ -365,7 +381,8 @@ def section_refusals(job: Job) -> None:
 
     columns = (
         "organization_id, project_id, job_id, publication_generation, kind, step, device_index, "
-        "lease_id, holder_ref, fencing_epoch, epoch, loss, learning_rate, grad_norm, trainable_tokens"
+        "lease_id, holder_ref, fencing_epoch, epoch, loss, learning_rate, grad_norm, trainable_tokens, "
+        "attempt_id"
     )
     params = {
         "o": live.org, "p": live.project, "j": job.id, "l": job.lease.lease_id,
@@ -382,7 +399,7 @@ def section_refusals(job: Job) -> None:
     ):
         sql = (
             f"INSERT INTO {TABLE} ({columns}) VALUES (CAST(:o AS uuid), CAST(:p AS uuid), "
-            f"CAST(:j AS uuid), 7, 1, 1, 0, CAST(:l AS uuid), :h, :e, {values})"
+            f"CAST(:j AS uuid), 7, 1, 1, 0, CAST(:l AS uuid), :h, :e, {values}, gen_random_uuid())"
         )
         try:
             live.owner_forced(sql, **params)
@@ -415,8 +432,9 @@ def section_status_unchanged(live: Any) -> None:
     # run's own generation-1 report is an older generation's.
     live.owner_forced(
         f"INSERT INTO {TABLE} (organization_id, project_id, job_id, publication_generation, kind, "
-        "step, device_index, lease_id, holder_ref, fencing_epoch, eval_loss) VALUES ("
-        "CAST(:o AS uuid), CAST(:p AS uuid), CAST(:j AS uuid), 5, 2, 1, 0, CAST(:l AS uuid), :h, :e, 1.0)",
+        "step, device_index, lease_id, holder_ref, fencing_epoch, eval_loss, attempt_id) VALUES ("
+        "CAST(:o AS uuid), CAST(:p AS uuid), CAST(:j AS uuid), 5, 2, 1, 0, CAST(:l AS uuid), :h, :e, 1.0, "
+        "gen_random_uuid())",
         o=live.org, p=live.project, j=job.id, l=job.lease.lease_id, h=job.holder, e=job.lease.fencing_epoch,
     )  # fmt: skip
     code, result = job.run()
@@ -425,7 +443,8 @@ def section_status_unchanged(live: Any) -> None:
         f"L4 a run whose metrics are refused: COMPLETED, exit 0, metrics REFUSED metrics_stale_generation ({code} {result.get('status')} {result.get('metrics')})",
         code == cli.EXIT_SUPPORTED
         and result.get("status") == "COMPLETED"
-        and result.get("metrics") == {"status": "REFUSED", "code": "metrics_stale_generation"},
+        and result.get("metrics", {}).get("status") == "REFUSED"
+        and result.get("metrics", {}).get("code") == "metrics_stale_generation",
     )
     check(
         "L4 ...its receipt is whole: steps, publication, both manifest hashes",
