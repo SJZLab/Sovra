@@ -189,6 +189,27 @@ def part_equal(work: Path) -> None:
         all(same),
     )
 
+    # Pass 1's per-record analysis: malformed content is not near-valid (no bands, nothing
+    # spilled, an issue on the text-hash path too); valid content has 16 bands and its parts.
+    good = t18.synthetic_record(1, "a valid record with enough words to shingle").content
+    bad = ss._analyse({"messages": "not a list", "metadata": {}}, "0" * 64, "0" * 64)
+    fine = ss._analyse(good, "0" * 64, "x")
+    check(
+        "EQUAL",
+        f"malformed content: not near-valid, no bands, nothing spilled ({bad.near_valid})",
+        bad.near_valid is False and bad.bands == () and bad.parts is None and bad.text_hash is None,
+    )
+    check(
+        "EQUAL",
+        "valid content: near-valid, 16 bands, its parts spilled; a bad hash is flagged",
+        fine.near_valid is True
+        and len(fine.bands) == 16
+        and fine.parts is not None
+        and fine.raw_valid
+        and not fine.normalized_valid
+        and fine.exact_codes == ("invalid_hash",),
+    )
+
     # The features the streaming scan rebuilds from its spilled parts are the extracted ones.
     contents: list[dict[str, Any]] = [
         dict(t18.synthetic_record(i, " ".join(sentence(rng, 1 + i % 40))).content)

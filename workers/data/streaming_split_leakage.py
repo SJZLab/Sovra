@@ -241,7 +241,7 @@ _SCHEMA: Final = (
     "CREATE TABLE assign (rid TEXT PRIMARY KEY, pos INTEGER NOT NULL, role TEXT NOT NULL,"
     " grp TEXT NOT NULL) WITHOUT ROWID",
     "CREATE TABLE rec (pos INTEGER PRIMARY KEY, rid TEXT NOT NULL, role TEXT NOT NULL,"
-    " label TEXT, near INTEGER NOT NULL, off INTEGER, len INTEGER)",
+    " label TEXT, off INTEGER, len INTEGER)",
     "CREATE TABLE issue (pos INTEGER NOT NULL, code TEXT NOT NULL, PRIMARY KEY (pos, code))"
     " WITHOUT ROWID",
     "CREATE TABLE near_issue (pos INTEGER PRIMARY KEY)",
@@ -309,8 +309,8 @@ class _Scan:
             self.spill_end += length
         try:
             self.db.execute(
-                "INSERT INTO rec (pos, rid, role, label, near, off, len) VALUES (?,?,?,?,?,?,?)",
-                (pos, rid, role, label, int(analysis.near_valid), off, length),
+                "INSERT INTO rec (pos, rid, role, label, off, len) VALUES (?,?,?,?,?,?)",
+                (pos, rid, role, label, off, length),
             )
         except sqlite3.IntegrityError:
             raise _Mismatch from None
