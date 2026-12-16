@@ -1,3 +1,4 @@
+# ruff: noqa: E501 -- the stand-in child and the fault table keep one statement per line
 """FTF-R008-P3a -- Argilla's start scripts keep the store passwords out of Argilla's output.
 
 FINDING: Argilla 2.8.0's `configure_redis` (argilla_server/_app.py) raises, when Redis does not
@@ -26,6 +27,7 @@ This module holds the checks both placement proofs and the task proof share:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -54,6 +56,40 @@ LAUNCHES = {
 }
 # An Argilla process started any other way than through the supervisor.
 UNSUPERVISED = re.compile(r"argilla_server (?:database|worker|server)|start_argilla_server|uvicorn")
+
+
+# The variables that hold a store password or a URL carrying one, and the session key.
+SENSITIVE = (
+    "ARGILLA_REDIS_URL",
+    "ARGILLA_DATABASE_URL",
+    "ARGILLA_ELASTICSEARCH",
+    "ARGILLA_AUTH_SECRET_KEY",
+    "db_pw",
+    "redis_pw",
+    "search_pw",
+)
+_EXPANDS = re.compile(r"\$\{?(?:" + "|".join(SENSITIVE) + r")(?![A-Za-z0-9_])")
+_ASSIGNMENT = re.compile(
+    r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=\"[^\"]*(?:\"[^\"]*\"[^\"]*)*\"\s*$"
+)
+_ENCODE = re.compile(r'\$\(q "\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"\)')
+
+
+def expansion_findings(text: str, tag: str) -> list[str]:
+    """No line of the start script outside its heredocs prints or passes on a password, a URL
+    carrying one, or the session key: a line that expands one of them is only an assignment
+    (`NAME="..."`), whose only command is the URL encoder `$(q "$name")` (it prints into the
+    assignment, never to the log)."""
+    found = []
+    for line in _outside_heredocs(text):
+        if line.lstrip().startswith("#") or not _EXPANDS.search(line):
+            continue
+        rest = _ENCODE.sub("", line)
+        if not _ASSIGNMENT.match(line) or "$(" in rest or "`" in rest:
+            found.append(
+                f"{tag}: a line expands a password, URL or key outside an assignment: {line.strip()}"
+            )
+    return found
 
 
 def supervisor_program(text: str) -> str | None:
@@ -98,46 +134,65 @@ def supervisor_findings(text: str, tag: str) -> list[str]:
         code = line.split("#", 1)[0]
         if UNSUPERVISED.search(code) and "SOVRA_ARGILLA_SUPERVISOR" not in code:
             found.append(f"{tag}: an Argilla process starts without the supervisor: {code.strip()}")
-    return found
+    return found + expansion_findings(text, tag)
 
 
 # -- behaviour against a stand-in child ------------------------------------------------------------
 
-_CHILD = r"""#!/bin/bash
-# The stand-in Argilla process (FTF-R008-P3a tests only): what it prints is the test's.
-case "$FAKE_MODE" in
-lines)
-	printf 'stdout raw %s and encoded %s\n' "$FAKE_RAW" "$FAKE_ENC"
-	printf 'stderr partial line, no newline: %s' "$FAKE_ENC" >&2
-	;;
-split)
-	printf 'out:%s' "${FAKE_RAW:0:5}"; printf 'err:%s' "${FAKE_ENC:0:4}" >&2
-	sleep 0.4
-	printf '%s|end\n' "${FAKE_RAW:5}"; printf '%s|end' "${FAKE_ENC:4}" >&2
-	;;
-partial)
-	printf 'pending:%s' "$FAKE_RAW"; printf 'pending-err:%s' "$FAKE_ENC" >&2
-	sleep 2
-	printf '\n'
-	;;
-exit) exit 7 ;;
-killed) kill -KILL $$ ;;
-signal)
-	trap 'echo "got TERM"; exit 42' TERM
-	trap 'echo "got INT"; exit 43' INT
-	echo ready
-	# `wait` returns at once on a trapped signal (a foreground `sleep` would defer SIGINT).
-	while true; do sleep 0.05 & wait $!; done
-	;;
-esac
+# The stand-in Argilla process (FTF-R008-P3a tests only), a Python script named `python` first on
+# PATH; what it prints is the test's.
+_CHILD = r"""
+import json, os, signal, sys, time
+mode = os.environ["FAKE_MODE"]
+def put(fd, text):
+    os.write(fd, text.encode("utf-8", "surrogateescape"))
+if mode == "lines":
+    put(1, "stdout raw %s and encoded %s\n" % (os.environ["FAKE_RAW"], os.environ["FAKE_ENC"]))
+    put(2, "stderr partial line, no newline: %s" % os.environ["FAKE_ENC"])
+elif mode == "splits":
+    # Each case: the first part on both streams, a pause (so the supervisor reads it alone), then
+    # the rest; every case ends its line.
+    for n, (first, rest) in enumerate(json.load(open(os.environ["FAKE_CASES"], encoding="utf-8"))):
+        put(1, "<%d:%s" % (n, first)); put(2, "<%d:%s" % (n, first))
+        time.sleep(0.002)
+        put(1, "%s>\n" % rest); put(2, "%s>\n" % rest)
+elif mode == "partial":
+    put(1, "pending:%s" % os.environ["FAKE_RAW"]); put(2, "pending-err:%s" % os.environ["FAKE_ENC"])
+    time.sleep(2)
+    put(1, "\n")
+elif mode == "exit":
+    sys.exit(7)
+elif mode == "killed":
+    os.kill(os.getpid(), signal.SIGKILL)
+elif mode == "signal":
+    for signum, status in ((signal.SIGTERM, 42), (signal.SIGINT, 43), (signal.SIGHUP, 44)):
+        signal.signal(signum, lambda s, _f, status=status: (put(1, "got %s\n" % signal.Signals(s).name), os._exit(status)))
+    put(1, "ready\n")
+    while True:
+        time.sleep(0.05)
+elif mode == "replay":
+    time.sleep(3)
 """
 
 
 def _run_supervisor(
-    program: str, mode: str, env_extra: dict[str, str], bin_dir: Path, send: int | None = None
+    program: str,
+    mode: str,
+    env_extra: dict[str, str],
+    bin_dir: Path,
+    send: int | None = None,
+    pending: int | None = None,
 ) -> tuple[int | None, str, str, float | None]:
     """Run the supervisor (role `worker`: the stand-in `python` on PATH) and return its exit
-    status, stdout, stderr and, for `partial`, the seconds until the first byte of each stream."""
+    status, stdout, stderr and, for `partial`, the seconds until the first byte of each stream.
+    `send` is a signal sent once the child says ready; `pending` a signal already pending (and
+    blocked) when the supervisor starts, as one that arrives before its child exists."""
+
+    def hold_pending() -> None:
+        if pending is not None:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {pending})
+            os.kill(os.getpid(), pending)
+
     env = {
         "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         "SOVRA_ARGILLA_CHILD": "worker",
@@ -149,6 +204,7 @@ def _run_supervisor(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
+        preexec_fn=hold_pending if pending is not None else None,  # noqa: PLW1509 -- no threads here
     )
     assert proc.stdout is not None and proc.stderr is not None
     out, err = b"", b""
@@ -157,7 +213,8 @@ def _run_supervisor(
     streams = {proc.stdout.fileno(): "out", proc.stderr.fileno(): "err"}
     seen = set()
     signalled = False
-    while streams and time.monotonic() - began < 20:
+    bound = 15 if mode == "splits" else 8
+    while streams and time.monotonic() - began < bound:
         ready, _, _ = select.select(list(streams), [], [], 0.1)
         for fd in ready:
             chunk = os.read(fd, 65536)
@@ -176,34 +233,76 @@ def _run_supervisor(
             proc.send_signal(send)
             signalled = True
     try:
-        code: int | None = proc.wait(timeout=10)
+        code: int | None = proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
         proc.kill()
         code = None
+    elapsed = time.monotonic() - began
+    if mode == "replay":
+        first = elapsed
     return code, out.decode(errors="replace"), err.decode(errors="replace"), first
 
 
-def behaviour_findings(program: str | None, tag: str) -> list[str]:
-    """The supervisor program against the stand-in child: each way a password reaches its output,
-    each stream, a split and a partial line, signals and exit statuses."""
+def secret_forms_for_test(raw: str) -> list[str]:
+    """Every form of a password the supervisor must catch, computed here independently: raw, URL
+    encoded (all reserved, and keeping '/'), plus-encoded, Python- and JSON-escaped, and the
+    encoded form with its percent escapes in lower and in mixed case."""
+    enc = urllib.parse.quote(raw, safe="")
+    lower = re.sub(r"%[0-9A-F]{2}", lambda m: m.group().lower(), enc)
+    mixed = re.sub(r"%[0-9A-Fa-f]{2}", lambda m: m.group()[:2].lower() + m.group()[2].upper(), enc)
+    forms = [
+        raw,
+        enc,
+        urllib.parse.quote(raw),
+        urllib.parse.quote_plus(raw),
+        repr(raw)[1:-1],
+        json.dumps(raw)[1:-1],
+        lower,
+        mixed,
+    ]
+    return list(dict.fromkeys(forms))
+
+
+def _password() -> str:
+    # Generated per run; the tail holds every character the encoders treat differently.
+    return "Aa1-" + secrets.token_urlsafe(6) + "/+:@ %\\\"'é"
+
+
+def behaviour_findings(program: str | None, tag: str, first_only: bool = False) -> list[str]:
+    """The supervisor program against the stand-in child: every form of every store password and
+    the session key, whole and split at every offset, on both streams; an unterminated line and a
+    pending partial line; signals (forwarded, and one pending before the child existed) and exit
+    statuses."""
     if not program:
         return [f"{tag}: no supervisor program to run"]
     found: list[str] = []
-    raw = "Aa1-" + secrets.token_urlsafe(12) + "/+:@ %"
-    enc = urllib.parse.quote(raw, safe="")
+    redis_pw, db_pw, search_pw = _password(), _password(), _password()
+    key = secrets.token_urlsafe(24)
+    # The Redis URL writes its password in a form none of the encoders produce (its first letter
+    # percent-encoded too), so the form "as written in the URL" is a case of its own.
+    enc = "%41" + urllib.parse.quote(redis_pw, safe="")[1:]
     base = {
         "ARGILLA_REDIS_URL": f"redis://argilla:{enc}@127.0.0.1:1/0?socket_connect_timeout=5",
-        "FAKE_RAW": raw,
+        "ARGILLA_DATABASE_URL": f"postgresql://argilla:{urllib.parse.quote(db_pw, safe='')}@db:5432/argilla",
+        "ARGILLA_ELASTICSEARCH": f"https://argilla:{urllib.parse.quote(search_pw, safe='')}@os:9200",
+        "ARGILLA_AUTH_SECRET_KEY": key,
+        "FAKE_RAW": redis_pw,
         "FAKE_ENC": enc,
+    }
+    secrets_forms = {
+        "the Redis password": [enc, *secret_forms_for_test(redis_pw)],
+        "the database password": secret_forms_for_test(db_pw),
+        "the OpenSearch password": secret_forms_for_test(search_pw),
+        "the session key": [key],
     }
 
     def leaked(text: str) -> bool:
-        return raw in text or enc in text or raw[4:16] in text
+        return any(f in text for forms in secrets_forms.values() for f in forms)
 
     with tempfile.TemporaryDirectory(prefix="sovra-p3a-") as tmp:
         bin_dir = Path(tmp)
         child = bin_dir / "python"
-        child.write_text(_CHILD, encoding="utf-8")
+        child.write_text(f"#!{sys.executable}\n{_CHILD}", encoding="utf-8")
         child.chmod(0o755)
 
         code, out, err, _ = _run_supervisor(program, "lines", base, bin_dir)
@@ -217,10 +316,33 @@ def behaviour_findings(program: str | None, tag: str) -> list[str]:
         if code != 0:
             found.append(f"{tag}: a clean exit became {code}")
 
-        code, out, err, _ = _run_supervisor(program, "split", base, bin_dir)
-        if leaked(out) or leaked(err) or out != f"out:{MARKER}|end\n" or err != f"err:{MARKER}|end":
-            found.append(f"{tag}: a password split across writes is not redacted ({out!r} {err!r})")
+        if first_only and found:
+            return found
+        # Every form, whole and split at every offset, on both streams.
+        cases: list[tuple[str, str, str]] = []
+        for what, forms in secrets_forms.items():
+            for form in forms:
+                cases += [(what, form[:k], form[k:]) for k in range(len(form))]
+        case_file = bin_dir / "cases.json"
+        case_file.write_text(json.dumps([[a, b] for _w, a, b in cases]), encoding="utf-8")
+        code, out, err, _ = _run_supervisor(
+            program, "splits", {**base, "FAKE_CASES": str(case_file)}, bin_dir
+        )
+        for name, got in (("stdout", out), ("stderr", err)):
+            lines = got.splitlines()
+            bad = [
+                f"{cases[n][0]} split at {len(cases[n][1])}"
+                for n in range(len(cases))
+                if n >= len(lines) or lines[n] != f"<{n}:{MARKER}>"
+            ]
+            if bad or len(lines) != len(cases):
+                found.append(
+                    f"{tag}: on {name}, {len(bad)} of {len(cases)} whole or split forms are not "
+                    f"redacted (first: {bad[:3]})"
+                )
 
+        if first_only and found:
+            return found
         code, out, err, first = _run_supervisor(program, "partial", base, bin_dir)
         if (
             leaked(out)
@@ -232,6 +354,8 @@ def behaviour_findings(program: str | None, tag: str) -> list[str]:
         if first is None or first > 1.5:
             found.append(f"{tag}: a partial line waits for its newline ({first})")
 
+        if first_only and found:
+            return found
         code, *_ = _run_supervisor(program, "exit", base, bin_dir)
         if code != 7:
             found.append(f"{tag}: the child's exit status 7 became {code}")
@@ -240,22 +364,104 @@ def behaviour_findings(program: str | None, tag: str) -> list[str]:
             found.append(
                 f"{tag}: a child killed by SIGKILL did not give {128 + signal.SIGKILL} ({code})"
             )
-        for signum, said, status in (
-            (signal.SIGTERM, "got TERM", 42),
-            (signal.SIGINT, "got INT", 43),
-        ):
+        if first_only and found:
+            return found
+        for signum, status in ((signal.SIGTERM, 42), (signal.SIGINT, 43), (signal.SIGHUP, 44)):
+            name = signal.Signals(signum).name
             code, out, err, _ = _run_supervisor(program, "signal", base, bin_dir, send=signum)
-            if said not in out or code != status:
-                found.append(
-                    f"{tag}: {signal.Signals(signum).name} is not forwarded to the child "
-                    f"({code}, {out!r})"
-                )
+            if f"got {name}" not in out or code != status:
+                found.append(f"{tag}: {name} is not forwarded to the child ({code}, {out!r})")
+                if first_only:
+                    return found
+        if first_only and found:
+            return found
+        code, out, err, took = _run_supervisor(
+            program, "replay", base, bin_dir, pending=signal.SIGTERM
+        )
+        if code != 128 + signal.SIGTERM or took is None or took > 2:
+            found.append(
+                f"{tag}: a SIGTERM that came before the child existed is not replayed to it "
+                f"({code}, {took})"
+            )
 
+        if first_only and found:
+            return found
         no_pw = {**base, "ARGILLA_REDIS_URL": "redis://argilla@127.0.0.1:1/0"}
         code, out, err, _ = _run_supervisor(program, "lines", no_pw, bin_dir)
         if code == 0 or "stdout raw" in out:
             found.append(f"{tag}: the supervisor ran a child with no Redis password to redact")
     return found
+
+
+# Faults on the supervisor program (label, old, new); each must turn behaviour_findings RED.
+# Not here, and why: `longest - 1` -> `longest` is an equivalent mutant (a held tail as long as the
+# longest form would be a whole form, already replaced); dropping the start-up SIG_UNBLOCK is
+# equivalent too (the pending signal is then delivered at the later unblock, to the same handler,
+# after the child exists); the pump threads' blocked mask closes a scheduling race that no test can
+# provoke on demand; the PID-1 cleanup runs only as PID 1 (proven live in the real image).
+PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
+    (
+        "the filter cut",
+        "            pending = pending[:at] + MARKER + pending[at + len(form):]\n",
+        "            pending = pending\n",
+    ),
+    (
+        "no hold-back of a possible secret prefix",
+        "                hold = size\n",
+        "                hold = 0\n",
+    ),
+    ("the hold-back one byte short (longest - 2)", "longest - 1), 0, -1)", "longest - 2), 0, -1)"),
+    ("no one-byte hold-back (range stop 1)", "longest - 1), 0, -1)", "longest - 1), 1, -1)"),
+    (
+        "partial lines held to their newline",
+        "        cut = len(pending) - hold\n",
+        '        cut = pending.rfind(b"\\n") + 1\n',
+    ),
+    ("stderr not filtered", "stderr=subprocess.PIPE)", "stderr=None)"),
+    ("the form as written in the URL not redacted", "(written, raw, ", "(raw, "),
+    ("the decoded password not redacted", "(written, raw, ", "(written, "),
+    ("the '/'-keeping encoding not redacted", " urllib.parse.quote(raw),", ""),
+    ("the plus encoding not redacted", "urllib.parse.quote_plus(raw), ", ""),
+    ("the Python-escaped form not redacted", " repr(raw)[1:-1],", ""),
+    ("the JSON-escaped form not redacted", ", json.dumps(raw)[1:-1]", ""),
+    (
+        "percent escapes matched in one case only",
+        "    return ESCAPE.sub(lambda m: m.group().upper(), data)\n",
+        "    return data\n",
+    ),
+    ("the database password not redacted", ' "ARGILLA_DATABASE_URL",', ""),
+    ("the OpenSearch password not redacted", ', "ARGILLA_ELASTICSEARCH")', ")"),
+    ("the session key not redacted", "    if key:\n", "    if False:\n"),
+    ("no signal forwarded", "            os.kill(child.pid, signum)\n", "            pass\n"),
+    ("SIGHUP not forwarded", ", signal.SIGHUP}", "}"),
+    (
+        "a signal before the child not replayed",
+        "        os.kill(child.pid, signum)\nstatus = 1\n",
+        "        pass\nstatus = 1\n",
+    ),
+    ("the exit status dropped", "sys.exit(128 - status if status < 0 else status)", "sys.exit(0)"),
+    (
+        "a signal's status dropped",
+        "sys.exit(128 - status if status < 0 else status)",
+        "sys.exit(abs(status))",
+    ),
+)
+
+
+def program_faults(
+    program: str, tag: str, labels: tuple[str, ...] | None = None
+) -> list[tuple[str, bool]]:
+    """(label, RED?) for each fault in PROGRAM_FAULTS (or the named ones); a fault whose anchor is
+    not in the program is not RED."""
+    rows = []
+    for label, old, new in PROGRAM_FAULTS:
+        if labels is not None and label not in labels:
+            continue
+        faulty = program.replace(old, new)
+        rows.append(
+            (label, faulty != program and bool(behaviour_findings(faulty, tag, first_only=True)))
+        )
+    return rows
 
 
 # -- the live verdict ---------------------------------------------------------------------------
@@ -276,6 +482,13 @@ def redaction_verdict(code: int | None, log: str, password: str) -> list[str]:
     if any(f in log for f in forms):
         found.append("the Redis password is in the log")
     return found
+
+
+def url_echoed(text: str) -> str:
+    """The fault A4: the worker's Redis URL printed to stderr before the worker starts."""
+    return text.replace(
+        LAUNCHES["worker"], '\techo "$ARGILLA_REDIS_URL" >&2\n' + LAUNCHES["worker"]
+    )
 
 
 def supervisor_removed(text: str) -> str:

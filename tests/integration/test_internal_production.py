@@ -3671,6 +3671,10 @@ SUPPORT_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
         lambda i: _entry(i, "package-mirror").update(serves=["python_packages", "go_modules"]),
     ),
     (
+        "the package mirror no longer serves Go modules (the OpenBao build)",
+        lambda i: _entry(i, "package-mirror").update(serves=["python_packages", "npm_packages"]),
+    ),
+    (
         "the container image mirror no longer names Argilla's image value",
         lambda i: _entry(i, "image-mirror")["declared_by"].remove("images.argilla"),
     ),
@@ -3712,9 +3716,11 @@ def argilla_supervisor_selftest() -> int:
     against a stand-in child holds, and each fault reddens one of them."""
     from argilla_log_redaction import (
         behaviour_findings,
+        program_faults,
         supervisor_findings,
         supervisor_program,
         supervisor_removed,
+        url_echoed,
     )
 
     text = (CHART / "files/argilla/start.sh").read_text(encoding="utf-8")
@@ -3730,19 +3736,23 @@ def argilla_supervisor_selftest() -> int:
                 "\texec python -m argilla_server worker --num-workers 1\n",
             ),
         ),
+        ("the worker's Redis URL printed before the worker starts", url_echoed(text)),
     ):
         hit = faulty != text and bool(supervisor_findings(faulty, "R18"))
         print(f"ok   fault '{label}' -> RED (R18)" if hit else f"FAIL fault '{label}' not detected")
         missed += 0 if hit else 1
-    program = supervisor_program(text) or ""
-    cut = program.replace("            os.kill(child.pid, signum)\n", "            pass\n")
-    hit = cut != program and bool(behaviour_findings(cut, "R18"))
-    print(
-        "ok   fault 'signals not forwarded' -> RED (R18)"
-        if hit
-        else "FAIL fault 'signals not forwarded' not detected"
-    )
-    return missed + (0 if hit else 1)
+    for label, hit in program_faults(
+        supervisor_program(text) or "",
+        "R18",
+        (
+            "no signal forwarded",
+            "SIGHUP not forwarded",
+            "the hold-back one byte short (longest - 2)",
+        ),
+    ):
+        print(f"ok   fault '{label}' -> RED (R18)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
 
 
 def run_static() -> int:

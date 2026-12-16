@@ -6,23 +6,26 @@ P2c-MA follow-ups (the envelope ceilings pinned to their measured basis; L23's w
 proof pins, with no cluster and no Docker:
 
 P3A1 Section 79.1 (tests/integration/inventory_support.py): both inventories are schema-valid and
-     state, for the container image, Python package, npm package and model mirrors, internal DNS,
-     time, the certificate authority and observability, an entry that is provided or deployed,
-     shared or isolated, and named or run (the chart's model mirror is deferred only while vLLM,
-     Axolotl and Inspect AI are); the chart's container image mirror names every image value of
-     the chart. S21 (compact) and R17 (chart) run it, and each of their faults is RED.
+     state, for the container image, Python package, npm package, Go module and model mirrors,
+     internal DNS, time, the certificate authority and observability, an entry that is provided or
+     deployed, shared or isolated, and named or run (the chart's model mirror is deferred only
+     while vLLM, Axolotl and Inspect AI are); the chart's container image mirror names every image
+     value of the chart. S21 (compact) and R17 (chart) run it, and each of their faults is RED.
 P3A2 The compact Argilla start script sets the chart's per-role Redis client bounds (the server
      socket_connect_timeout=5, socket_timeout=5, health_check_interval=10; the worker the connect
      bound and the health check only); S22's bound faults are RED, R16 still holds on the chart.
 P3A3 FINDING (Argilla 2.8.0's configure_redis prints the whole Redis URL, password included): both
      placements' start scripts carry the same log-redacting supervisor and start the migration,
      the server and the worker only through it; no start script passes a secret on a command line
-     (S18/R13). Run against a stand-in child, the supervisor keeps every form of the password out
-     of stdout and stderr (whole lines, an unterminated line, a password split across writes, a
-     pending partial line written at once), forwards SIGTERM and SIGINT, keeps the child's exit
-     status (128+N for a signal) and refuses to run with no Redis password; each fault on its
-     program (the filter cut, no hold-back, partial lines held to their newline, stderr not
-     filtered, no signal forwarded, the exit status dropped) and "supervisor removed" is RED.
+     (S18/R13) or expands a password, URL or key outside an assignment. Run against a stand-in
+     child, the supervisor keeps every form of the Redis, database and OpenSearch passwords (as
+     written, decoded, URL- and plus-encoded, Python- and JSON-escaped, percent escapes in any
+     case) and of the session key out of stdout and stderr, whole and split at every offset, an
+     unterminated line, a pending partial line written at once; forwards SIGTERM, SIGINT and
+     SIGHUP, replays one that came before the child existed, keeps the child's exit status (128+N
+     for a signal) and refuses to run with no Redis password. Each of the 21 faults on its program
+     (argilla_log_redaction.PROGRAM_FAULTS, the hold-back one byte short among them), "supervisor
+     removed" and "the worker's Redis URL printed" is RED.
 P3A4 MA-A1: every compact envelope ceiling is the P2c-MA rule's value from its committed measured
      basis; loosening one (the certifier's MLflow memory 4096 -> 99999) is RED.
 P3A5 MA-A2: L23 says what it does (its controller scaled to zero, no pod left; scaled back to one),
@@ -162,6 +165,7 @@ def p3a1_inventory() -> None:
             "container image mirror",
             "Python package mirror",
             "npm package mirror",
+            "Go module mirror",
             "model mirror",
             "internal DNS",
             "time",
@@ -174,8 +178,8 @@ def p3a1_inventory() -> None:
     bare = {"placement_profile": "INTERNAL_COMPACT", "entries": []}
     check(
         "P3A1",
-        "an empty inventory misses all eight needs",
-        len(support.support_findings(bare, "X")) == 8,
+        "an empty inventory misses all nine needs",
+        len(support.support_findings(bare, "X")) == 9,
     )
     deferred = copy.deepcopy(chart)
     for e in deferred["entries"]:
@@ -251,33 +255,6 @@ def p3a2_bounds() -> None:
 
 # -- P3A3 ----------------------------------------------------------------------------------------
 
-PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
-    ("the filter cut", "pending = pending.replace(form, MARKER)", "pending = pending"),
-    (
-        "no hold-back of a possible secret prefix",
-        "                hold = size\n",
-        "                hold = 0\n",
-    ),
-    (
-        "partial lines held to their newline",
-        "        cut = len(pending) - hold\n",
-        '        cut = pending.rfind(b"\\n") + 1\n',
-    ),
-    ("stderr not filtered", "stderr=subprocess.PIPE)", "stderr=None)"),
-    ("no signal forwarded", "            os.kill(child.pid, signum)\n", "            pass\n"),
-    ("the exit status dropped", "sys.exit(128 - status if status < 0 else status)", "sys.exit(0)"),
-    (
-        "a signal's status dropped",
-        "sys.exit(128 - status if status < 0 else status)",
-        "sys.exit(abs(status))",
-    ),
-    (
-        "the encoded forms not redacted",
-        'for form in (written, raw, urllib.parse.quote(raw, safe=""), urllib.parse.quote(raw),\n                     urllib.parse.quote_plus(raw), repr(raw)[1:-1]):',
-        "for form in (raw,):",
-    ),
-)
-
 
 def p3a3_supervisor() -> None:
     compact = COMPACT_START.read_text(encoding="utf-8")
@@ -300,6 +277,12 @@ def p3a3_supervisor() -> None:
         check("P3A3", f"{name}: no secret on a command line (S18/R13 rules)", not found, found)
         found = redaction.supervisor_findings(redaction.supervisor_removed(text), name)
         check("P3A3", f"{name}: fault 'supervisor removed' -> RED", bool(found))
+        found = redaction.supervisor_findings(redaction.url_echoed(text), name)
+        check(
+            "P3A3",
+            f"{name}: fault 'the worker's Redis URL printed before it starts' -> RED",
+            bool(found),
+        )
     found = redaction.behaviour_findings(program, "P3A3")
     check(
         "P3A3",
@@ -308,9 +291,13 @@ def p3a3_supervisor() -> None:
         found,
     )
     assert program is not None
-    for label, old, new in PROGRAM_FAULTS:
-        faulty = program.replace(old, new)
-        hit = faulty != program and bool(redaction.behaviour_findings(faulty, "P3A3"))
+    rows = redaction.program_faults(program, "P3A3")
+    check(
+        "P3A3",
+        f"every supervisor fault is listed ({len(rows)})",
+        len(rows) == len(redaction.PROGRAM_FAULTS) >= 21,
+    )
+    for label, hit in rows:
         check("P3A3", f"fault '{label}' -> RED", hit)
     pw = "Aa1-" + secrets.token_hex(8)
     check(

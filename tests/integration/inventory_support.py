@@ -30,6 +30,8 @@ NEEDS: tuple[tuple[str, str, str | None], ...] = (
     ("container image mirror", "mirror", "container_images"),
     ("Python package mirror", "mirror", "python_packages"),
     ("npm package mirror", "mirror", "npm_packages"),
+    # The OpenBao image is built from source in both placements: its Go modules come from a mirror.
+    ("Go module mirror", "mirror", "go_modules"),
     ("model mirror", "mirror", "model_weights"),
     ("internal DNS", "dns", None),
     ("time", "time", None),

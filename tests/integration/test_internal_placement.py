@@ -1426,6 +1426,15 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "S21",
     ),
     (
+        "the package mirror no longer serves Go modules (the OpenBao build)",
+        _sub(
+            "inventory",
+            "serves: [python_packages, npm_packages, go_modules]",
+            "serves: [python_packages, npm_packages]",
+        ),
+        "S21",
+    ),
+    (
         "the internal DNS entry left out",
         _re("inventory", r"^  - id: internal-dns\n.*?(?=^  - id: )", ""),
         "S21",
@@ -1464,6 +1473,15 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
             "script:argilla/start.sh",
             '\tSOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
             "\texec /bin/bash /home/argilla/start_argilla_server.sh\n",
+        ),
+        "S22",
+    ),
+    (
+        "the worker's Redis URL printed before the worker starts",
+        _sub(
+            "script:argilla/start.sh",
+            '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            '\techo "$ARGILLA_REDIS_URL" >&2\n\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
         ),
         "S22",
     ),
@@ -2476,21 +2494,27 @@ def run_static() -> int:
 
 def argilla_supervisor_selftest(start: str) -> int:
     """S22 (FTF-R008-P3a): the compact start script's supervisor, run against a stand-in child,
-    keeps every form of the password out of stdout and stderr (split, unterminated), forwards
-    SIGTERM and SIGINT and keeps the exit status; with its filter cut it is RED."""
-    from argilla_log_redaction import behaviour_findings, supervisor_program
+    keeps every form of every store password and the session key out of stdout and stderr (whole,
+    split at every offset, unterminated), forwards SIGTERM, SIGINT and SIGHUP and keeps the exit
+    status; its filter cut or its hold-back shortened is RED."""
+    from argilla_log_redaction import behaviour_findings, program_faults, supervisor_program
 
     program = supervisor_program(start) or ""
     found = behaviour_findings(program, "S22")
     print(f"{'ok  ' if not found else 'FAIL'} S22 the Argilla supervisor's behaviour {found}")
-    cut = program.replace("pending = pending.replace(form, MARKER)", "pending = pending")
-    hit = cut != program and bool(behaviour_findings(cut, "S22"))
-    print(
-        "ok   fault 'the supervisor's filter cut' -> RED (S22)"
-        if hit
-        else "FAIL fault 'the supervisor's filter cut' not detected"
-    )
-    return (1 if found else 0) + (0 if hit else 1)
+    missed = 1 if found else 0
+    for label, hit in program_faults(
+        program,
+        "S22",
+        (
+            "the filter cut",
+            "the hold-back one byte short (longest - 2)",
+            "no one-byte hold-back (range stop 1)",
+        ),
+    ):
+        print(f"ok   fault '{label}' -> RED (S22)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
 
 
 def gate_verdict_faults() -> int:
