@@ -1542,9 +1542,11 @@
       "blockers": []
     },
     "FTF-1201": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "624524e3e7be1c20786967cffec5a08de2327541"
+      ],
       "independent_review": null,
       "blockers": []
     },
