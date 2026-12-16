@@ -470,31 +470,52 @@ entries:
     kind: mirror
     owner: platform
     provision: provided
-    declared_by: [images.factory.repository, images.web.repository, images.postgres, images.seaweedfs]
-    placement: shared
-    auth: {method: organization_managed}
-    backup: organisation
-    license: organization
-    notes: Third-party images by digest (the static check refuses a tag), so a mirror serves the same bytes.
-  - id: package-mirror
-    kind: mirror
-    owner: platform
-    provision: provided
-    declared_by: [images.factory.repository, images.web.repository]
+    declared_by:
+      - images.factory.repository
+      - images.web.repository
+      - images.mlflow.repository
+      - images.openbao.repository
+      - images.postgres
+      - images.seaweedfs
+      - images.argilla
+      - images.redis
+      - images.opensearch
+      - images.temporal
+      - images.temporalAdminTools
+    serves: [container_images]
     placement: shared
     auth: {method: organization_managed}
     backup: organisation
     license: organization
     notes: >-
-      Serves the build of the Factory images from hash-locked requirements before the install;
-      nothing installs a package at run time.
+      Every image the chart installs is named by its value, so the operator points each at the
+      organisation's registry. Third-party images by digest (the static check refuses a tag), so a
+      mirror serves the same bytes.
+  - id: package-mirror
+    kind: mirror
+    owner: platform
+    provision: provided
+    declared_by: [images.factory.repository, images.web.repository, images.mlflow.repository, images.openbao.repository]
+    serves: [python_packages, npm_packages, go_modules]
+    placement: shared
+    auth: {method: organization_managed}
+    backup: organisation
+    license: organization
+    notes: >-
+      Serves the builds of the in-repo images before the install: Python packages (the Factory
+      image's uv.lock, the MLflow image's hash-locked requirements), npm packages (the web image's
+      pnpm-lock.yaml) and Go modules (the OpenBao build); nothing installs a package at run time.
   - id: model-mirror
     kind: mirror
     owner: platform
     provision: deferred
     deferred_to: FTF-R008-P2c
+    serves: [model_weights]
     placement: shared
     auth: {method: organization_managed}
     backup: deferred
     license: organization
-    notes: Model weights for training and serving arrive with the GPU workers and vLLM (P2c).
+    notes: >-
+      Model weights for training and serving arrive with the GPU workers and vLLM (P2c). No
+      component of this chart loads model weights yet (vLLM, Axolotl and Inspect AI are deferred
+      with it); the Section 79.1 check (R17) turns RED if one is deployed while this is deferred.

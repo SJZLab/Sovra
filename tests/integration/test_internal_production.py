@@ -81,9 +81,10 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       shown able to fail. The typed product outcome of a preempted training run is FTF-0801's.
   L23 (FTF-R008-P2c-MA) availability, one bounded loop over the single-replica components the
       chart deploys (Temporal, MLflow, Argilla, OpenSearch, Redis, OpenBao): data written through
-      its dependent path, the pod deleted (its controller scaled to zero, so it stays gone for the
-      call), the dependent call made while it is gone ends with its typed unavailable result, never
-      success (Law 17), the pod back, and the data read back. The calls: Temporal's own CLI with
+      its dependent path, its controller scaled to zero until no pod of it is left (a plain pod
+      delete races the controller's replacement), the dependent call made while it is gone ends
+      with its typed unavailable result, never success (Law 17), the controller scaled back to one,
+      and the data read back. The calls: Temporal's own CLI with
       the API's client certificate and a write token (no Factory workflow runs on Temporal yet);
       the Factory's MLflow client (TrackingUnavailableError); its Argilla client and review-queue
       client (ArgillaUnavailableError: the workspace list; Argilla's record search and status for
@@ -106,6 +107,21 @@ only their own Secrets, training and the sweeper on the GPU nodes.
 Static R16 (FTF-R008-P2c-MA): every component the chart runs as one replica has an availability
 line in the inventory (failure effect, recovery path, where its data lives, proven by L23), its
 replicas the rendered ones, and L23 takes down exactly those components' own workloads.
+Static R17 (FTF-R008-P3a): Section 79.1 in the production inventory: the container image, Python
+package, npm package and model mirrors, the cluster's DNS, time, the certificate authority and
+observability each have an entry stating provided or deployed, shared or isolated, and the value
+that names it (only time and observability may be the cluster's with no value; the model mirror may
+be deferred only while every component that loads model weights is), and the container image mirror
+names every image value of the chart (tests/integration/inventory_support.py). It runs before
+the render too, with its faults.
+Static R18 (FTF-R008-P3a): the chart's Argilla start script runs the migration, the server and the
+worker under the log-redacting supervisor (tests/integration/argilla_log_redaction.py), whose
+behaviour against a stand-in child keeps every form of the password out of stdout and stderr
+(split, unterminated), forwards SIGTERM and SIGINT and keeps the exit status; it runs before the
+render too, with its faults.
+Live L24 (FTF-R008-P3a): with Redis scaled to zero, a new Argilla server pod stops on the
+unreachable Redis; its log shows Argilla's Redis error with the marker where the password was and no
+form of the Redis password; Redis and Argilla are brought back.
 
 Run: python3 tests/integration/test_internal_production.py [--static-only]
 Without helm on PATH the static part cannot run: locally that is reported and the run fails
@@ -1809,7 +1825,16 @@ def check_inventory(docs: Docs, inv: dict[str, Any]) -> list[str]:
                 node = node.get(key, KeyError) if isinstance(node, dict) else KeyError
             if node is KeyError:
                 errors.append(f"R11: {e['id']}: {path} is not a value of the chart")
-    return errors
+    return errors + support_inventory_findings(inv)
+
+
+def support_inventory_findings(inv: dict[str, Any]) -> list[str]:
+    """R17 (FTF-R008-P3a): Section 79.1's supporting dependencies, each with its status, and the
+    container image mirror naming every image value of the chart."""
+    from inventory_support import chart_image_values, support_findings
+
+    values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    return support_findings(inv, "R17", chart_image_values(values))
 
 
 # FTF-R008-P2c-MA: the single-replica components the chart deploys, in L23's order (Temporal
@@ -2157,7 +2182,11 @@ def check_files() -> list[str]:
     found = []
     for path in sorted((CHART / "files").rglob("*.sh")):
         found += argv_secret_findings(str(path.relative_to(ROOT)), path.read_text(encoding="utf-8"))
-    return ["R13: " + f for f in found]
+    from argilla_log_redaction import supervisor_findings
+
+    return ["R13: " + f for f in found] + supervisor_findings(
+        (CHART / "files/argilla/start.sh").read_text(encoding="utf-8"), "R18"
+    )
 
 
 def strict_privacy(docs: Docs) -> list[str]:
@@ -3611,14 +3640,109 @@ def argilla_redis_bounds_selftest() -> int:
         ),
         (
             "a socket timeout on the worker",
-            '&socket_connect_timeout=5&health_check_interval=10"\n\texec python -m argilla_server worker',
-            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\texec python -m argilla_server worker',
+            '&socket_connect_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker exec',
+            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker exec',
         ),
     ):
         hit = old in text and bool(argilla_redis_bounds(text.replace(old, new)))
         print(f"ok   fault '{label}' -> RED (R16)" if hit else f"FAIL fault '{label}' not detected")
         missed += 0 if hit else 1
     return missed
+
+
+def _without(i: dict[str, Any], eid: str) -> None:
+    i["entries"] = [e for e in i["entries"] if e["id"] != eid]
+
+
+def _ca_by_cluster(i: dict[str, Any]) -> None:
+    ca = _entry(i, "organization-ca")
+    ca.pop("declared_by")
+    ca["provided_by"] = "cluster"
+
+
+# R17 (FTF-R008-P3a): each fault on the production inventory turns Section 79.1's check RED.
+SUPPORT_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
+    ("the model mirror left out", lambda i: _without(i, "model-mirror")),
+    ("the cluster's DNS left out", lambda i: _without(i, "cluster-dns")),
+    ("the CA left out", lambda i: _without(i, "organization-ca")),
+    ("observability left out", lambda i: _without(i, "observability")),
+    (
+        "the package mirror no longer serves npm packages",
+        lambda i: _entry(i, "package-mirror").update(serves=["python_packages", "go_modules"]),
+    ),
+    (
+        "the container image mirror no longer names Argilla's image value",
+        lambda i: _entry(i, "image-mirror")["declared_by"].remove("images.argilla"),
+    ),
+    (
+        "time stated as neither shared nor isolated",
+        lambda i: _entry(i, "time-source").update(placement="not_applicable"),
+    ),
+    (
+        "the CA provided by the cluster with no value",
+        lambda i: _ca_by_cluster(i),
+    ),
+    (
+        "the model mirror still deferred once vLLM is deployed",
+        lambda i: _entry(i, "vllm").update(provision="deployed", workloads=["vllm"]),
+    ),
+    (
+        "a mirror that does not say what it serves",
+        lambda i: _entry(i, "model-mirror").pop("serves"),
+    ),
+]
+
+
+def support_inventory_selftest(inventory: dict[str, Any]) -> int:
+    """Static (no helm): R17 holds on the production inventory and each fault reddens it."""
+    found = support_inventory_findings(inventory)
+    print(f"{'ok  ' if not found else 'FAIL'} R17 Section 79.1 supporting dependencies {found}")
+    missed = 1 if found else 0
+    for label, mutate in SUPPORT_FAULTS:
+        faulty = copy.deepcopy(inventory)
+        mutate(faulty)
+        hit = any(f.startswith("R17:") for f in support_inventory_findings(faulty))
+        print(f"ok   fault '{label}' -> RED (R17)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
+
+
+def argilla_supervisor_selftest() -> int:
+    """Static (no helm): R18 holds on the chart's Argilla start script, its supervisor's behaviour
+    against a stand-in child holds, and each fault reddens one of them."""
+    from argilla_log_redaction import (
+        behaviour_findings,
+        supervisor_findings,
+        supervisor_program,
+        supervisor_removed,
+    )
+
+    text = (CHART / "files/argilla/start.sh").read_text(encoding="utf-8")
+    found = supervisor_findings(text, "R18") + behaviour_findings(supervisor_program(text), "R18")
+    print(f"{'ok  ' if not found else 'FAIL'} R18 Argilla's log-redacting supervisor {found}")
+    missed = 1 if found else 0
+    for label, faulty in (
+        ("supervisor removed", supervisor_removed(text)),
+        (
+            "the worker started without the supervisor",
+            text.replace(
+                '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+                "\texec python -m argilla_server worker --num-workers 1\n",
+            ),
+        ),
+    ):
+        hit = faulty != text and bool(supervisor_findings(faulty, "R18"))
+        print(f"ok   fault '{label}' -> RED (R18)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    program = supervisor_program(text) or ""
+    cut = program.replace("            os.kill(child.pid, signum)\n", "            pass\n")
+    hit = cut != program and bool(behaviour_findings(cut, "R18"))
+    print(
+        "ok   fault 'signals not forwarded' -> RED (R18)"
+        if hit
+        else "FAIL fault 'signals not forwarded' not detected"
+    )
+    return missed + (0 if hit else 1)
 
 
 def run_static() -> int:
@@ -3632,6 +3756,8 @@ def run_static() -> int:
         + bounded_poll_selftest()
         + rollout_settled_selftest()
         + argilla_redis_bounds_selftest()
+        + support_inventory_selftest(inventory_text)
+        + argilla_supervisor_selftest()
     )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
@@ -8931,13 +9057,69 @@ def _l21_api_read(
     return l23_api(component, phase, tag, state, creds)
 
 
+def argilla_redaction_live(creds: dict[str, dict[str, str]]) -> None:
+    """L24 (FTF-R008-P3a): Redis scaled to zero, then the Argilla server pod is deleted; its replacement
+    starts with Redis unreachable and stops: its log shows Argilla's own Redis error with the
+    supervisor's marker where the URL's password was, and no form of the Redis password. Redis and
+    Argilla are brought back."""
+    from argilla_log_redaction import redaction_verdict
+
+    password = creds["sovra-redis"]["argilla_password"]
+    selector = f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=argilla"
+    went = l23_down("Deployment", "redis")
+    old = set(l23_pod_uids("argilla"))
+    kube("delete", "pod", "-l", selector, "--wait=false", timeout=60)
+    code: int | None = None
+    log = ""
+    deadline = time.monotonic() + 480
+    while went and time.monotonic() < deadline:
+        listed = kube("get", "pods", "-l", selector, "-o", "json", timeout=60)
+        try:
+            items = json.loads(listed.stdout or "{}").get("items") or []
+        except json.JSONDecodeError:
+            items = []
+        fresh = [p for p in items if p["metadata"]["uid"] not in old]
+        status = (
+            ((fresh[0].get("status") or {}).get("containerStatuses") or [{}])[0] if fresh else {}
+        )
+        previous = (status.get("lastState") or {}).get("terminated")
+        ended = previous or (status.get("state") or {}).get("terminated")
+        if ended:
+            code = ended.get("exitCode")
+            got = kube(
+                "logs",
+                fresh[0]["metadata"]["name"],
+                *(["--previous"] if previous else []),
+                timeout=60,
+            )
+            log = got.stdout + got.stderr
+            break
+        time.sleep(5)
+    found = redaction_verdict(code, log, password) if went else ["Redis did not go down"]
+    live_check(
+        "L24",
+        "Argilla's server started with Redis unreachable: stopped, Argilla's Redis error shown "
+        "with the marker, no form of the Redis password in its log",
+        not found,
+        (found, code, log[-1500:].replace(password, "<PASSWORD>")),
+    )
+    back = l23_up("Deployment", "redis")
+    rolled = kube("rollout", "status", "deployment/argilla", "--timeout=600s", timeout=660)
+    live_check(
+        "L24",
+        "Redis and Argilla back after the check",
+        back and rolled.returncode == 0,
+        rolled.stdout[-400:] + rolled.stderr[-400:],
+    )
+
+
 def availability_live(
     root: str | None, unseal_key: str | None, creds: dict[str, dict[str, str]]
 ) -> None:
     """L23 (FTF-R008-P2c-MA): for each single-replica component the chart deploys, in one bounded
-    loop: data written through its dependent path, its pod deleted (controller at zero), the
+    loop: data written through its dependent path, its controller scaled to zero (no pod left), the
     dependent call made while it is gone ends with its typed unavailable result (never success,
-    Law 17), the pod brought back, and the data read back. OpenBao comes back sealed: the
+    Law 17), the controller scaled back to one, and the data read back. OpenBao comes back sealed: the
     operator's unseal is its recovery path."""
     began = time.monotonic()
     tag = secrets.token_hex(4)
@@ -9041,7 +9223,7 @@ def availability_live(
         )
         live_check(
             "L23",
-            f"{component} ({kind} {name}, one replica): data written, the pod deleted, the dependent call while it was gone ended {L23_TYPED_DOWN[component]!r} (never success), back"
+            f"{component} ({kind} {name}, one replica): data written, scaled to zero (no pod left), the dependent call while it was gone ended {L23_TYPED_DOWN[component]!r} (never success), scaled back to one"
             + (" (sealed until the operator's unseal)" if component == "openbao" else "")
             + ", a NEW pod (another uid) serving and the dependent call succeeding again, the data read back",
             not problems,
@@ -9086,6 +9268,8 @@ def run_live() -> int:
         # FTF-R008-P2c-MA: before L10's regenerate (OpenBao, OnDelete, keeps its old certificate
         # until the operator restarts it).
         availability_live(root, unseal_key, creds)
+        # FTF-R008-P3a: after L23 (it takes Redis down again), before L10's regenerate.
+        argilla_redaction_live(creds)
         tls_upgrade(tag, extra, creds)
         # Last: it advertises a simulated GPU and saturates the GPU node.
         serving_protection_live(tag, extra)
