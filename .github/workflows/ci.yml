@@ -6286,6 +6286,10 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p2.py
       - name: Prove metrics while the real trainer runs and a failed attempt then its retry of the same generation on the real stores (FTF-0711-P2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0711_p2_attempts.py --object-store seaweedfs
+      - name: Prove the run metrics read route (roles, query, identical 404s, latest attempt per generation, cost from the ledger) (FTF-0711-P3)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p3.py
+      - name: Prove the run metrics read route on the real app over a real run's metrics and real ledger rows (FTF-0711-P3)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0711_p3_route.py --object-store seaweedfs
 
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity
