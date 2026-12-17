@@ -316,8 +316,9 @@ class Database:
                 (
                     r
                     for r in self.ledger.get(lease, [])
-                    if r.job_id == params.get("job_id_1")
-                    and r.project_id == params.get("project_id_1")
+                    # A filter the statement does not carry filters nothing, as in SQL.
+                    if params.get("job_id_1", r.job_id) == r.job_id
+                    and params.get("project_id_1", r.project_id) == r.project_id
                 ),
                 key=lambda r: -r.seq,
             )

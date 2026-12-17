@@ -16,9 +16,10 @@ and a check that really times out keeps its own code.
   F4 a check child that runs out of its wall-clock budget keeps its own code and reason:
      `artifact_load_failed` / `load_check_timed_out`, `gpu_unavailable` / `device_probe_timed_out`,
      `partial_checkpoint` / `checkpoint_content_invalid_check_timed_out`.
+  F5 only the exact `lease_lost` code passes through: a look-alike code is relabelled.
 
 The live proof is tests/integration/test_ftf_0711_p2_attempts.py M2R (a lease released while the
-real load-back check child is held).
+real load-back check child, or the real checkpoint-content check child, is held).
 
 Run as CI does: uv run --no-sync python3 tests/tasks/test_ftf_0711_f1.py
 """
@@ -125,6 +126,16 @@ def main() -> None:
             and raised.code == code
             and raised.reason == reason
             and raised.state == state,
+        )
+    # Only the supervisor's own `lease_lost` code passes through, compared exactly: a code that
+    # merely looks like it is any other error of the wait, relabelled as the check's failure.
+    for lookalike in (" lease_lost", "LEASE_LOST", "lease_lost "):
+        raised = run_check("load_back", sv._fail(lookalike, "not_the_lease_code"))
+        check(
+            "F5",
+            f"an error coded {lookalike!r} is not the lease code: artifact_load_failed "
+            f"({getattr(raised, 'code', None)})",
+            raised is not None and raised.code == "artifact_load_failed",
         )
     if FAILURES:
         print("\n".join(FAILURES))
