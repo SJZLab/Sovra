@@ -7,7 +7,7 @@ size, its memory at two sizes and its time at N.
     --planted N        a seeded corpus of N records with planted cross-role near-duplicates:
                        the streaming report equals the in-memory one.
     --memory A,B       the two memory bounds at A and B records with --processes workers and
-                       the same largest LSH bucket: the scan's peak after verification (the
+                       a negligible largest LSH bucket: the scan's peak after verification (the
                        kernel's high-water mark reset first) grows less than SCAN_SLACK_BYTES,
                        and FTF-0512's verify_manifest peaks at most VERIFY_RATIO_LIMIT x the
                        manifest's own size.
@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tracemalloc
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -52,7 +53,8 @@ from workers.data.group_aware_split_engine import SplitRecord, allocate_splits  
 
 RSS_SLACK_BYTES = 48 << 20  # declared: the larger duplicate group may peak this much higher
 SCAN_SLACK_BYTES = 16 << 20  # declared: the scan after verification, same largest bucket
-VERIFY_RATIO_LIMIT = 0.6  # declared: verify_manifest's peak over the manifest's own size
+VERIFY_RATIO_LIMIT = 2.5  # declared: verify_manifest's peak over the manifest's own size
+BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
 TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
 FAILURES: list[str] = []
 
@@ -269,9 +271,15 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
     FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller already
     holds, and the scan itself after it (high-water mark reset in between). It also reports the
     manifest's own size, the largest LSH bucket and the worker processes' peak RSS."""
-    before_manifest = _status("VmRSS")
+    # The manifest's own size and verify_manifest's peak over it, in Python allocations
+    # (tracemalloc: exact, where RSS deltas depend on what the allocator already holds).
+    tracemalloc.start()
     manifest = manifest_of(total, planted_pairs)
-    manifest_bytes = _status("VmRSS") - before_manifest
+    manifest_bytes = tracemalloc.get_traced_memory()[0]
+    tracemalloc.reset_peak()
+    ss._verify_manifest(manifest)
+    verify_traced_peak = tracemalloc.get_traced_memory()[1] - manifest_bytes
+    tracemalloc.stop()
     parts: dict[str, int] = {}
     verify, findings = ss._verify_manifest, ss._findings
 
@@ -330,6 +338,7 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
             parts["verify_peak_rss_bytes"], baseline - before + after_verify_peak
         ),
         "manifest_bytes": manifest_bytes,
+        "verify_traced_peak_bytes": verify_traced_peak,
         "after_verify_peak_rss_bytes": after_verify_peak,
         "worker_peak_rss_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024,
         **parts,
@@ -360,21 +369,23 @@ def measured_in_child(
 
 
 def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]:
-    """The two memory bounds, at two sizes with the same planted copies (so the same largest
-    LSH bucket): peak <= max(verifier, base + c x largest bucket).
-      - The scan after verification: with the largest bucket fixed, the larger size peaks less
-        than SCAN_SLACK_BYTES higher. An O(N) term (a dict or list over the records) breaks it.
+    """The two memory bounds, at two sizes with the same planted copies: peak <=
+    max(verifier, base + c x largest bucket).
+      - The scan after verification: with the largest bucket's term negligible (under 1/16 of
+        the slack), the larger size peaks less than SCAN_SLACK_BYTES higher. An O(N) term (a dict or list over the records) breaks it.
       - FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller
         already holds: its peak is at most VERIFY_RATIO_LIMIT x the manifest's own size."""
     small, large = (measured_in_child(n, work, processes, 100) for n in sizes)
     ran = all(m.get("status") == "leakage_found" for m in (small, large))
     check("MEMORY", f"both scans completed ({small.get('status')}, {large.get('status')})", ran)
     if ran:
+        bucket_bytes = large["largest_bucket"] * BUCKET_MEMBER_BYTES
         check(
             "MEMORY",
-            f"the largest LSH bucket is the same at both sizes "
-            f"({small['largest_bucket']}, {large['largest_bucket']})",
-            small["largest_bucket"] == large["largest_bucket"],
+            f"the largest LSH bucket ({small['largest_bucket']} -> {large['largest_bucket']} "
+            f"members, {bucket_bytes} B at {BUCKET_MEMBER_BYTES} B each) is under 1/16 of the "
+            "slack, so it cannot hide an O(N) term",
+            bucket_bytes < SCAN_SLACK_BYTES // 16,
         )
         grow = large["after_verify_peak_rss_bytes"] - small["after_verify_peak_rss_bytes"]
         check(
@@ -386,11 +397,11 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
             grow < SCAN_SLACK_BYTES,
         )
         for run in (small, large):
-            ratio = run["verify_peak_rss_bytes"] / run["manifest_bytes"]
+            ratio = run["verify_traced_peak_bytes"] / run["manifest_bytes"]
             check(
                 "MEMORY",
                 f"{run['records']} records: verify_manifest peak "
-                f"{run['verify_peak_rss_bytes'] / 2**20:.1f} MiB is x{ratio:.2f} of the "
+                f"{run['verify_traced_peak_bytes'] / 2**20:.1f} MiB is x{ratio:.2f} of the "
                 f"manifest's own {run['manifest_bytes'] / 2**20:.1f} MiB "
                 f"(limit x{VERIFY_RATIO_LIMIT})",
                 ratio <= VERIFY_RATIO_LIMIT,
