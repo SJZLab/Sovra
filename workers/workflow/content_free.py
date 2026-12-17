@@ -103,9 +103,9 @@ class ContentFreePayloadConverter(EncodingPayloadConverter):
     """`ContentFree` values only; every other value is not this converter's (the composite then
     has no converter for it, and the SDK refuses it)."""
 
-    @property
-    def encoding(self) -> str:
-        return CONTENT_FREE_ENCODING
+    # A class attribute, not a property: the SDK reads `encoding` by name (as on its own
+    # converters) and there is nothing to compute.
+    encoding = CONTENT_FREE_ENCODING
 
     def to_payload(self, value: Any) -> Payload | None:
         if type(value) is not ContentFree:

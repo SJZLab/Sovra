@@ -75,12 +75,14 @@ from packages.security.workflow_payload_policy import (  # noqa: E402
     PayloadRefusedError,
     PayloadSchema,
 )
+from temporalio.api.common.v1 import Payload  # noqa: E402
 from temporalio.api.failure.v1 import Failure  # noqa: E402
 from temporalio.converter import (  # noqa: E402
     CompositePayloadConverter,
     DataConverter,
     DefaultPayloadConverter,
 )
+from temporalio.exceptions import ApplicationError  # noqa: E402
 from workers.workflow import __main__ as cli  # noqa: E402
 from workers.workflow import client as wfc  # noqa: E402
 from workers.workflow import content_free as cf  # noqa: E402
@@ -184,6 +186,10 @@ JOB_FIELDS = {
     "state": "queued",
 }
 OTHER = PayloadSchema("ftf0801p1_test_job", {"job_id": PayloadField("uuid")})
+# the registered fields plus one optional field: JOB_FIELDS encode under it, but it is not JOB
+WIDER = PayloadSchema(
+    "ftf0801p1_test_job", {**JOB.fields, "extra": PayloadField("count", required=False)}
+)
 CANARY = "CANARY-DO-NOT-USE-0801"
 
 
@@ -238,6 +244,29 @@ def converter_problems(make: Callable[[], DataConverter]) -> list[str]:
         "details"
     ):
         found.append("a failure carries attributes or details")
+    try:
+        conv.payload_converter.to_payloads([cf.ContentFree(WIDER, JOB_FIELDS)])
+        found.append("a value under another schema with the registered name was accepted")
+    except PayloadRefusedError:
+        pass
+    for label, data in (("not ascii", b"\xff"), ("not an object", b"[]"), ("not json", b"{")):
+        bad = Payload(metadata={"encoding": cf.CONTENT_FREE_ENCODING.encode()}, data=data)
+        try:
+            conv.payload_converter.from_payloads([bad], [cf.ContentFree])
+            found.append(f"a forged envelope ({label}) was read")
+        except PayloadRefusedError:
+            pass
+        except Exception as exc:
+            found.append(f"a forged envelope ({label}) raised {type(exc).__name__}, not a refusal")
+    for exc_in, retry_flag in (
+        (ApplicationError("x", non_retryable=True), True),
+        (ApplicationError("x", non_retryable=False), False),
+        (ValueError("x"), False),
+    ):
+        failure = Failure()
+        conv.failure_converter.to_failure(exc_in, conv.payload_converter, failure)
+        if failure.application_failure_info.non_retryable != retry_flag:
+            found.append(f"{type(exc_in).__name__} non_retryable={retry_flag} not kept")
     return found
 
 
@@ -257,6 +286,17 @@ def test_converter() -> None:
         "FTF-0801-P1-CONVERTER",
         "a schema name cannot be re-registered with other fields",
         not reused,
+    )
+    refused = []
+    for thing in ("ftf0801p1_test_job", {"job_id": "uuid"}, None):
+        try:
+            cf.register_schema(thing)  # type: ignore[arg-type]
+        except PayloadRefusedError:
+            refused.append(thing)
+    check(
+        "FTF-0801-P1-CONVERTER",
+        f"only a PayloadSchema can be registered ({refused})",
+        len(refused) == 3,
     )
 
 
@@ -331,6 +371,42 @@ def _connect(env: dict[str, str], resolve: dict[str, str] | None = None) -> tupl
     return "connected", calls[0]
 
 
+def _unloaded_boundary_problems() -> list[str]:
+    """The boundary decides even before its module is imported: with the variable unset the
+    client leaves the address alone and imports nothing; with it set, the module is imported and
+    the address is admitted and pinned."""
+    found: list[str] = []
+    name = "packages.security.privacy_boundary"
+    with _env_files() as env, tempfile.TemporaryDirectory() as d:
+        manifest = Path(d) / "boundary.json"
+        manifest.write_text(MANIFEST.read_text(encoding="utf-8"), encoding="utf-8")
+        for with_var in (False, True):
+            with unittest.mock.patch.dict(sys.modules), unittest.mock.patch.dict(os.environ):
+                sys.modules.pop(name, None)
+                os.environ.pop(pb.BOUNDARY_ENV_VAR, None)
+                if with_var:
+                    os.environ[pb.BOUNDARY_ENV_VAR] = str(manifest)
+                outcome, call = _connect(env, resolve={"temporal": "10.231.1.9"})
+                imported = name in sys.modules
+            if not with_var and (
+                outcome,
+                call[0] if outcome == "connected" else call,
+                imported,
+            ) != (
+                "connected",
+                "temporal:7233",
+                False,
+            ):
+                found.append(
+                    f"no boundary, module not loaded: {outcome} {call} imported={imported}"
+                )
+            if with_var and (outcome != "connected" or call[0] != "10.231.1.9:7233"):
+                found.append(
+                    f"a boundary set before its module loads is not applied ({outcome} {call})"
+                )
+    return found
+
+
 def client_problems() -> list[str]:
     found: list[str] = []
     with _env_files() as env:
@@ -367,6 +443,8 @@ def client_problems() -> list[str]:
             got = _connect({**env, **change})
             if got != ("refused", code):
                 found.append(f"{label}: {got[0]} {got[1] if got[0] == 'refused' else ''}")
+        if _connect({**env, "SOVRA_TEMPORAL_ADDRESS": "temporal:65535"})[0] != "connected":
+            found.append("port 65535 is refused")
         outcome, call = _connect(env)
         if outcome != "connected":
             found.append(f"a valid configuration is refused ({call})")
@@ -464,6 +542,7 @@ def client_problems() -> list[str]:
                 got2 = exc.code
         if got2 != "temporal_unreachable":
             found.append(f"a connection failure is not temporal_unreachable ({got2})")
+    found += _unloaded_boundary_problems()
     if "KEY" in repr(wfc.TemporalSettings("a:1", "n", b"CERT", b"KEY-MATERIAL", b"CA", None)):
         found.append("the settings' repr prints key material")
     return found
