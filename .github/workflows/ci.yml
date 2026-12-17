@@ -1258,8 +1258,10 @@ jobs:
     # security enabled and forced, a policy, the migration role as owner, a row filter in the
     # application role's own plan. Permissive policies: only the reviewed request-context
     # settings, a column of the table, and no row admitted when the context is absent or empty.
-    # Roles: the application role is the only login role a migration makes, with no BYPASSRLS,
-    # membership, TRUNCATE or CREATE; no stored setting. No foreign table or server, rewrite
+    # Roles: the application roles (APP_ROLES: sovra_app, and sovra_worker and
+    # sovra_upload_sweeper when a migration makes them, GOV-F13) are the only login roles a
+    # migration makes, each with no BYPASSRLS, membership, TRUNCATE or CREATE, and each probed on
+    # every table it holds a privilege on, column grants included; no stored setting. No foreign table or server, rewrite
     # rule, owner-rights view, LEAKPROOF or unreviewed SECURITY DEFINER function. It sees what
     # the static scripts/data_exposure_check.py cannot: a LATER migration that replaces a policy
     # with `USING (true)` or lifts FORCE. In every run the proof also opens each surface on the
