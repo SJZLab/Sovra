@@ -555,7 +555,7 @@ entry_points:
   - {module: workers.deploy.__main__, commands: [pod, register, serving, start, unregister], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
-  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, preflight-calibration, prepare, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
+  - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, materialise, preflight-calibration, prepare, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
   - {module: workers.training.adapters.axolotl_adapter.checkpoint_check, commands: [], local: "loads a training checkpoint's files locally to check their contents; no network"}
   - {module: workers.training.adapters.axolotl_adapter.device_probe, commands: [], local: "probes the local NVIDIA device; no network"}
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
@@ -645,6 +645,7 @@ call_sites:
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_platform_engine], route: database, surface: null, flow: F19, wiring: live}
   - {module: workers.evaluation.gateway_route, symbol: chat_transport, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F29, wiring: live}
   - {module: workers.evaluation.llm_judge_grader, symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only}
+  - {module: workers.training.__main__, symbol: _materialise_binding, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.auto_input_recording, symbol: session_factory_from_environment, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
   - {module: workers.training.base_artifact_loading, symbol: _fetch_in_boundary, transports: [guarded_fetch_in_boundary], route: boundary, surface: training, flow: F16, wiring: live}
   - {module: workers.training.compute_estimate_binding, symbol: session_factory_from_environment, transports: [create_platform_engine], route: database, surface: null, flow: F17, wiring: live}
