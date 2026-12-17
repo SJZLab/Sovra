@@ -19,7 +19,19 @@ Order of a registration, each refusal recorded on the binding row:
    refused here, `management_key_not_capable`);
 5. the engine answers its model list with the deployment's key (the served model's name);
 6. `POST /model/new` with the engine key, then `GET /model/info` reads it back
-   (`packages.litellm_client.gateway_model_registration`).
+   (`packages.litellm_client.gateway_model_registration`);
+7. FTF-1006-P3b: when the deployment's model version serves tool calls (`tool_calls_of`, read
+   before any write; anything but exactly `not_served` is probed), one tool-call round trip
+   THROUGH THE GATEWAY must pass (`ToolCallCompatibility.check_gateway`: an AUTO call, a forced
+   call and the tool result, tagged as the registration probe). It is addressed to the gateway
+   model id just registered, not to the alias: the gateway balances an alias over every model that
+   shares it, so a probe on the alias could be answered by another model. A probe that cannot run
+   at all is a failed probe (`tool_call_probe_error`). Otherwise the gateway model is removed
+   again and the removal verified against the gateway's own model list: `failed`
+   `gateway_tool_call_unverified` (the probe's code is the outcome's `cause`), or `failed`
+   `gateway_model_residue` with the gateway model id kept on the row when the model could not be
+   shown gone. A version without tool calls is registered without the probe and says
+   `tool_calls: not_served`.
 
 The engine key and the management key are resolved from OpenBao for the call and dropped: they
 are never printed, logged, stored on a row or returned. Unregister (`serving unregister`, and
@@ -47,6 +59,9 @@ _CAPABILITY_CODES: Final = {
     "forbidden": "management_key_refused",
     "unavailable": "gateway_unavailable",
 }
+TOOL_CALL_UNVERIFIED: Final = "gateway_tool_call_unverified"
+MODEL_RESIDUE: Final = "gateway_model_residue"
+NOT_SERVED: Final = "not_served"
 
 
 @dataclass(frozen=True)
@@ -58,6 +73,8 @@ class RegistrationOutcome:
     binding_id: str | None = None
     alias: str | None = None
     gateway_model_id: str | None = None
+    tool_calls: str | None = None  # "verified" | "not_served" (FTF-1006-P3b)
+    cause: str | None = None  # the failed probe's code (content-free)
 
     @property
     def ok(self) -> bool:
@@ -65,7 +82,7 @@ class RegistrationOutcome:
 
     def to_dict(self) -> dict[str, object]:
         body: dict[str, object] = {"status": self.status}
-        for name in ("code", "binding_id", "alias", "gateway_model_id"):
+        for name in ("code", "binding_id", "alias", "gateway_model_id", "tool_calls", "cause"):
             value = getattr(self, name)
             if value is not None:
                 body[name] = value
@@ -82,6 +99,8 @@ class RegistrationStore(Protocol):
     def finish(self, binding_id: uuid.UUID, **fields: Any) -> None: ...
 
     def live(self, deployment_id: uuid.UUID) -> list[Any]: ...
+
+    def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str: ...
 
 
 def _routable(endpoint: str) -> bool:
@@ -119,20 +138,26 @@ def register(
     resolve: Callable[[str], str],
     detect: Callable[[str, str], str],
     gateway_register: Callable[..., Any],
+    gateway_probe: Callable[[str, str, str], Any],
+    gateway_remove: Callable[..., Any],
     engine_models: Callable[[str, str], str | None] = served_model_name,
     project_id: uuid.UUID,
     deployment_id: uuid.UUID,
     connection_id: uuid.UUID,
     alias: str,
 ) -> RegistrationOutcome:
-    """`detect(base_url, management_ref)` is the FTF-1201 state's value; `gateway_register` is
-    `register_model`'s keyword signature without the policy (bound by the caller)."""
+    """`detect(base_url, management_ref)` is the FTF-1201 state's value; `gateway_register` and
+    `gateway_remove` are `register_model`'s and `remove_model`'s keyword signatures without the
+    policy, `gateway_probe(base_url, alias, management_key)` is `check_gateway` over the
+    connection's policy (all bound by the caller)."""
     deployment = store.deployment(project_id, deployment_id)
     if deployment.state != "ready":
         return RegistrationOutcome("BLOCKED", "deployment_not_ready")
     connection = store.connection(connection_id)
     if connection.status != "active":
         return RegistrationOutcome("BLOCKED", "connection_not_active")
+    # read before any write: a store that cannot answer leaves no row and no gateway model
+    tool_calls = store.tool_calls(project_id, uuid.UUID(str(deployment.model_version_id)))
     binding = store.begin(
         project_id=project_id,
         deployment_id=deployment_id,
@@ -142,9 +167,19 @@ def register(
     )
     model_id = f"sovra-{binding}"
 
-    def refused(status: str, code: str) -> RegistrationOutcome:
+    def refused(status: str, code: str, cause: str | None = None) -> RegistrationOutcome:
+        if code == MODEL_RESIDUE:
+            # the gateway may still hold the model: the row keeps its id
+            store.finish(
+                binding,
+                observed="registering",
+                state="failed",
+                failure_code=code,
+                gateway_model_id=model_id,
+            )
+            return RegistrationOutcome("FAILED", code, str(binding), alias, model_id, cause=cause)
         store.finish(binding, observed="registering", state=status.lower(), failure_code=code)
-        return RegistrationOutcome(status, code, str(binding), alias)
+        return RegistrationOutcome(status, code, str(binding), alias, cause=cause)
 
     if deployment.serving_provider != LOCAL_PROVIDER:
         return refused("BLOCKED", "engine_key_not_readable_by_controller")
@@ -174,15 +209,42 @@ def register(
         api_base=f"http://{deployment.endpoint}/v1",
         engine_key=engine_key,
     )
-    del engine_key, management_key
+    del engine_key
     if answer.state != "registered":
+        del management_key
         # only the gateway client's typed answers are recorded as given; anything else is a
         # failure with a code, never a state taken from the answer
         if answer.state == "blocked" and answer.code:
             return refused("BLOCKED", answer.code)
         return refused("FAILED", answer.code or "gateway_registration_failed")
+    if tool_calls != NOT_SERVED:
+        # the probe is addressed to the gateway model just registered, never to the alias: the
+        # gateway balances an alias over every model that shares it, so only the model id is
+        # sure to reach this deployment
+        try:
+            report = gateway_probe(connection.base_url, model_id, management_key)
+            ok, cause = report.ok is True, str(report.code)
+        except Exception:  # noqa: BLE001 -- a probe that cannot run is a failed probe
+            ok, cause = False, "tool_call_probe_error"
+        if not ok:
+            removed = gateway_remove(
+                base_url=connection.base_url,
+                management_key=management_key,
+                gateway_model_id=model_id,
+            )
+            del management_key
+            code = TOOL_CALL_UNVERIFIED if removed.state == "unregistered" else MODEL_RESIDUE
+            return refused("FAILED", code, cause=cause)
+    del management_key
     store.finish(binding, observed="registering", state="registered", gateway_model_id=model_id)
-    return RegistrationOutcome("REGISTERED", None, str(binding), alias, model_id)
+    return RegistrationOutcome(
+        "REGISTERED",
+        None,
+        str(binding),
+        alias,
+        model_id,
+        tool_calls=NOT_SERVED if tool_calls == NOT_SERVED else "verified",
+    )
 
 
 def unregister(

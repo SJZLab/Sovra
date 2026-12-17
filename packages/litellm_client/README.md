@@ -58,6 +58,31 @@ after `serving start` reports ready. The rollout flow will call it (follow-up FT
   otherwise `blocked` or `failed` with a typed code, never success. A gateway outage never
   affects serving. `serving unregister`, and `serving stop` best effort, delete the gateway's
   model and record `unregistered` or `unregister_failed`.
+- **Tool calls through the gateway (FTF-1006-P3b).** When the deployment's model version serves
+  tool calls, registration then makes one tool-call round trip THROUGH the gateway, addressed to
+  the gateway model id it has just registered (not the alias: the gateway balances an alias over
+  every model that shares it, so only the id is sure to reach this deployment): a `tool_choice`
+  auto call, a forced call and the tool result, judged on the structured
+  `tool_calls` only (text JSON or markup in content, a truncated call, another name or arguments
+  off the schema all fail). The alias is `registered` (`tool_calls: verified`) only when it
+  passes. Otherwise the gateway model is deleted and the deletion verified against the gateway's
+  own model list (`GET /model/info`): `failed` `gateway_tool_call_unverified` with the probe's
+  code as `cause`, or, when the model cannot be shown gone, `failed` `gateway_model_residue` with
+  the gateway model id kept on the row (delete it in the gateway by that id). A version without
+  tool calls is registered without the probe (`tool_calls: not_served`).
+- **An alias the gateway already serves is refused (FTF-1006-P3b).** Before any write,
+  registration reads the gateway's model list. If any model already carries the alias (an
+  operator's model, or another connection's registration), registration is `blocked`
+  `gateway_alias_in_use` and the gateway is left untouched: the gateway balances an alias over
+  every model that shares it, so a second model would take a share of the other's traffic. A list
+  that cannot be read is `failed` `gateway_alias_unverified`, never taken as free. Two
+  registrations of one alias racing between that read and the write are not excluded (the binding
+  table's live-alias index excludes them per connection only).
+- **Probe traffic is tagged.** Every probe request carries `user` and `metadata.tags` set to
+  `sovra-registration-probe`, so the gateway's spend and usage logs show it as the Factory's
+  registration probe, not as a tenant's traffic (the gateway strips both before the engine). It
+  is sent with the management key; it carries no `max_tokens`, so the deployment's serving front
+  applies its own output cap. Exclude that tag from tenant usage reports in the gateway.
 
 **Threat notes (gateway to engine).** The gateway reaches the engine over plain http at the
 deployment's RECORDED endpoint (`http://<endpoint>/v1`; no other endpoint is ever registered,
@@ -71,5 +96,6 @@ On that hop the engine key and the prompts travel unencrypted, so:
 - the gateway stores the key encrypted at rest under its own salt key; rotate by stopping the
   deployment (the key is deleted) and starting a new one.
 
-Proven against the real proxy: `tests/integration/test_ftf_1006_p3a_real_litellm.py` (CI job
-`litellm-real-proxy-integration`).
+Proven against the real proxy: `tests/integration/test_ftf_1006_p3a_real_litellm.py` and, with
+real OpenBao and the real `serving start` entry, `tests/integration/test_ftf_1006_p3b_tool_call_litellm.py`
+(CI job `litellm-real-proxy-integration`).
