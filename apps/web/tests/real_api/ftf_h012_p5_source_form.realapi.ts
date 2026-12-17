@@ -307,7 +307,7 @@ describe("N: refusals", () => {
     });
   }
 
-  test("N2 forced past the form: the API stores a malformed setting and the ingestion start refuses it; direct upload is not an ingestion source", async () => {
+  test("N2 forced past the form: the API refuses a malformed setting at create and stores nothing; direct upload is not an ingestion source", async () => {
     const context = await as("admin");
     const bad = VECTORS.find((v) => !v.valid && v.type === "s3" && v.field === "s3_bucket")!;
     const body = buildSourceBody("s3", {
@@ -323,16 +323,11 @@ describe("N: refusals", () => {
         ...body,
       },
     });
-    expect(made.status()).toBe(201);
-    const id = String(((await made.json()) as { id: string }).id);
-    results.forced.malformed = id;
-    const start = await context.request.post(`${sourcesPath()}/${id}/ingestions`, {
-      headers: { "Idempotency-Key": "p5-forced-malformed-0001" },
-      data: { purpose: "training", dataset_name: "p5-forced" },
-    });
-    expect(start.status()).toBe(422);
-    expect(await start.json()).toEqual({ detail: "source_config_invalid" });
-    // The same for the other two connectors: stored, then refused at the ingestion start.
+    // FTF-H012-P5-F1: the API checks the setting at create, with the code the ingestion start
+    // uses; nothing is stored (the file's own database check: no row for it).
+    expect(made.status()).toBe(422);
+    expect(await made.json()).toEqual({ detail: "source_config_invalid" });
+    // The same for the other two connectors: refused at create.
     for (const [type, field] of [
       ["database", "db_host"],
       ["api", "rest_endpoint"],
@@ -352,15 +347,8 @@ describe("N: refusals", () => {
           }),
         },
       });
-      expect(forced.status(), type).toBe(201);
-      const forcedId = String(((await forced.json()) as { id: string }).id);
-      results.forced[type] = forcedId;
-      const refused = await context.request.post(`${sourcesPath()}/${forcedId}/ingestions`, {
-        headers: { "Idempotency-Key": `p5-forced-${type}-0001` },
-        data: { purpose: "training", dataset_name: "p5-forced" },
-      });
-      expect(refused.status(), type).toBe(422);
-      expect(await refused.json(), type).toEqual({ detail: "source_config_invalid" });
+      expect(forced.status(), type).toBe(422);
+      expect(await forced.json(), type).toEqual({ detail: "source_config_invalid" });
     }
     const upload = await context.request.post(
       `${sourcesPath()}/${results.created.upload}/ingestions`,

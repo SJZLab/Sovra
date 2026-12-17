@@ -242,6 +242,8 @@ NETWORK_LIBRARIES = (
     "psycopg_pool",
     "sqlalchemy",
     "asyncio",
+    # FTF-LOOP1B3: anyio (the GitHub thread gate); a closed list below.
+    "anyio",
     "httpx",
     "requests",
     "aiohttp",
@@ -410,6 +412,31 @@ CLOSED_NETWORK_NAMES: Mapping[str, tuple[frozenset[str], str]] = {
         "asyncio opens a connection or a listener only through these functions and the event "
         "loop's create_*/sock_* methods (LOOP_METHODS); run, sleep, gather, to_thread and the "
         "rest schedule work and open nothing",
+    ),
+    "anyio": (
+        frozenset(
+            {
+                "connect_tcp",
+                "connect_unix",
+                "create_tcp_listener",
+                "create_unix_listener",
+                "create_udp_socket",
+                "create_connected_udp_socket",
+                "create_unix_datagram_socket",
+                "create_connected_unix_datagram_socket",
+                "getaddrinfo",
+                "getnameinfo",
+                "wait_socket_readable",
+                "wait_socket_writable",
+                "wait_readable",
+                "wait_writable",
+                "run_process",
+                "open_process",
+            }
+        ),
+        "anyio opens a connection, a listener or a name lookup only through these functions "
+        "(and runs a child process only through run_process/open_process); CapacityLimiter, "
+        "fail_after, to_thread and the rest schedule and bound work and open nothing",
     ),
     "sqlalchemy": (
         frozenset(
