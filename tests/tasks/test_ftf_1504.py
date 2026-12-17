@@ -792,9 +792,10 @@ _SNAPSHOT = (
     "/api/v1/organizations/{organization_id}/projects/{project_id}"
     "/target-connections/{connection_id}/github-source-snapshot"
 )
+# FTF-LOOP-F3: the failure is named by class only (no resolver DNS/TLS text in a client answer).
 _GITHUB_DETAIL = (
-    "could not reach GitHub to resolve ref 'main' in 'acme/idor-repo': DNS resolution failed "
-    "for 'github-api.invalid': [Errno -2] Name or service not known"
+    "could not reach GitHub to resolve ref 'main' in 'acme/idor-repo': the connection failed "
+    "(OutboundGuardError)"
 )
 
 

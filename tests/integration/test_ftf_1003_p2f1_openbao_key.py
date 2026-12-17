@@ -301,8 +301,14 @@ def main() -> None:
         output, _ = proc.communicate(timeout=120)
         last = json.loads(output.splitlines()[-1])
         with owner.connect() as conn:
+            # this run's organization and project only (FTF-1006-P3a-F1): a reused database may
+            # hold rows of earlier runs
             rows = conn.execute(
-                text(f"SELECT count(*) FROM {p2i.TABLE} WHERE deployment_key = 'openbao-missing'")
+                text(
+                    f"SELECT count(*) FROM {p2i.TABLE} WHERE deployment_key = 'openbao-missing' "
+                    "AND organization_id = :o AND project_id = :p"
+                ),
+                {"o": str(ids["org1"]), "p": str(ids["p1"])},
             ).scalar()
             leases = conn.execute(
                 text("SELECT count(*) FROM compute_device_leases WHERE holder_ref = :h"),

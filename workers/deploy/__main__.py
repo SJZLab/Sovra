@@ -173,10 +173,20 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--config", required=True)
     start.add_argument("--min-free-storage-gb", type=int, default=50)
     register = serving.add_parser("register")
-    register.set_defaults(starting=False, act=None, gateway=True, registering=True)
+    register.set_defaults(
+        starting=False, act=None, gateway=True, registering=True, reconciling=False
+    )
     unregister = serving.add_parser("unregister")
-    unregister.set_defaults(starting=False, act=None, gateway=True, registering=False)
-    for sub in (register, unregister):
+    unregister.set_defaults(
+        starting=False, act=None, gateway=True, registering=False, reconciling=False
+    )
+    # FTF-1006-P3a-F1: one binding stuck in `registering`, or one whose model was left behind
+    reconcile = serving.add_parser("reconcile")
+    reconcile.set_defaults(
+        starting=False, act=None, gateway=True, registering=False, reconciling=True
+    )
+    reconcile.add_argument("--binding-id", required=True)
+    for sub in (register, unregister, reconcile):
         sub.add_argument("--organization-id", required=True)
         sub.add_argument("--project-id", required=True)
         sub.add_argument("--deployment-id", required=True)
@@ -363,11 +373,12 @@ def _byoc(
 
 def _gateway_ports(
     environ: Mapping[str, str], organization_id: uuid.UUID, store: Any, policy: Any
-) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
     """The registration store, secret resolver, capability check and gateway calls (register,
     unregister, the tool-call probe through the alias, and the verified removal)."""
     from packages.litellm_client.gateway_model_registration import (
         gateway_http,
+        model_listed,
         register_model,
         remove_model,
         unregister_model,
@@ -413,6 +424,9 @@ def _gateway_ports(
     def gateway_remove(**fields: Any) -> Any:
         return remove_model(policy=policy, **fields)
 
+    def gateway_listed(**fields: Any) -> Any:
+        return model_listed(policy=policy, **fields)
+
     return (
         store,
         secrets_source.resolve,
@@ -421,6 +435,7 @@ def _gateway_ports(
         gateway_unregister,
         gateway_probe,
         gateway_remove,
+        gateway_listed,
     )
 
 
@@ -431,7 +446,7 @@ def _gateway_command(
     project_id: uuid.UUID,
     options: Mapping[str, Any],
 ) -> int:
-    """`serving register` / `serving unregister`: one JSON answer, never a key."""
+    """`serving register` / `unregister` / `reconcile`: one JSON answer, never a key."""
     from app.litellm.connection_crud import ConnectionNotFoundError
     from app.serving.gateway_alias_binding_store import GatewayAliasBindingError
     from app.serving.serving_deployment_store import ServingDeploymentError
@@ -446,6 +461,7 @@ def _gateway_command(
         gateway_unregister,
         gateway_probe,
         gateway_remove,
+        gateway_listed,
     ) = _gateway_ports(environ, organization_id, options.get("store"), options.get("policy"))
     # a proof's harness may stand in for the secret backend or the gateway calls (never the
     # command line or the environment)
@@ -455,7 +471,20 @@ def _gateway_command(
     gateway_unregister = options.get("gateway_unregister", gateway_unregister)
     gateway_probe = options.get("gateway_probe", gateway_probe)
     gateway_remove = options.get("gateway_remove", gateway_remove)
+    gateway_listed = options.get("gateway_listed", gateway_listed)
     try:
+        if args.reconciling:
+            store.deployment(project_id, deployment_id)  # another project's deployment is not found
+            outcome = gateway_registration.reconcile(
+                store=store,
+                resolve=resolve,
+                gateway_remove=gateway_remove,
+                gateway_listed=gateway_listed,
+                deployment_id=deployment_id,
+                binding_id=_uuid(args.binding_id),
+            )
+            _print(outcome.to_dict())
+            return EXIT_OK if outcome.ok else EXIT_BLOCKED
         if args.registering:
             outcome = gateway_registration.register(
                 store=store,
@@ -481,6 +510,8 @@ def _gateway_command(
             store=store,
             resolve=resolve,
             gateway_unregister=gateway_unregister,
+            gateway_remove=gateway_remove,
+            gateway_listed=gateway_listed,
             deployment_id=deployment_id,
         )
     except (ServingDeploymentError, GatewayAliasBindingError) as exc:
@@ -503,6 +534,11 @@ def _closed_by_stop(result: Any) -> bool:
     )
 
 
+def _ended_deployment(result: Any) -> uuid.UUID | None:
+    """The deployment a result left terminated (FTF-1006-P3a-F1), or None."""
+    return uuid.UUID(str(result.deployment.id)) if _closed_by_stop(result) else None
+
+
 def _unregister_after_stop(
     environ: Mapping[str, str],
     organization_id: uuid.UUID,
@@ -513,17 +549,21 @@ def _unregister_after_stop(
     from workers.deploy import gateway_registration
 
     try:
-        store, resolve, _, _, gateway_unregister, _, _ = _gateway_ports(
-            environ, organization_id, options.get("store"), options.get("policy")
+        store, resolve, _, _, gateway_unregister, _, gateway_remove, gateway_listed = (
+            _gateway_ports(environ, organization_id, options.get("store"), options.get("policy"))
         )
         resolve = options.get("resolve", resolve)
         gateway_unregister = options.get("gateway_unregister", gateway_unregister)
+        gateway_remove = options.get("gateway_remove", gateway_remove)
+        gateway_listed = options.get("gateway_listed", gateway_listed)
         return [
             o.to_dict()
             for o in gateway_registration.unregister(
                 store=store,
                 resolve=resolve,
                 gateway_unregister=gateway_unregister,
+                gateway_remove=gateway_remove,
+                gateway_listed=gateway_listed,
                 deployment_id=deployment_id,
             )
         ]
@@ -682,6 +722,10 @@ def _main(
         answer["gateway"] = _unregister_after_stop(
             environ, organization_id, deployment_id, gateway_options
         )
+    elif args.starting and (ended := _ended_deployment(result)) is not None:
+        # FTF-1006-P3a-F1: `serving start` ends its own deployment too (the engine exited, the
+        # startup timed out, a signal stopped it): the same best-effort unregister as a stop
+        answer["gateway"] = _unregister_after_stop(environ, organization_id, ended, gateway_options)
     _print(answer)
     ok = not isinstance(result, ServingOutcome) or result.ok
     return EXIT_OK if ok else EXIT_BLOCKED

@@ -539,6 +539,7 @@ route_groups:
   - {builder: build_project_router, module: app.projects.project_routes, category: control, flows: [F01, F03]}
   - {builder: build_review_export_router, module: app.reviews.review_export_routes, category: data, flows: [F01, F03, F04, F10, F12, F13]}
   - {builder: build_review_queue_router, module: app.reviews.review_queue_routes, category: data, flows: [F01, F03, F10, F12, F13]}
+  - {builder: build_run_metrics_router, module: app.training.run_metrics_routes, category: model, flows: [F01, F03]}
   - {builder: build_target_application_connection_router, module: app.target_connectors.target_application_connection_routes, category: source, flows: [F01, F03, F10]}
   - {builder: build_target_source_snapshot_router, module: app.target_connectors.target_source_snapshot_routes, category: source, flows: [F01, F03, F10]}
   - {builder: build_tool_definition_router, module: app.tools.tool_definition_routes, category: control, flows: [F01, F03]}
@@ -552,7 +553,7 @@ entry_points:
   - {module: app.services.environment_preflight, commands: [], flows: [F24, F35, F36]}
   - {module: app.services.private_boundary_evidence, commands: [], local: "a boundary measurement command, not a product flow: its dials are listed under boundary_measurements, with what each sends"}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
-  - {module: workers.deploy.__main__, commands: [pod, register, serving, start, unregister], flows: [F27, F28, F37]}
+  - {module: workers.deploy.__main__, commands: [pod, reconcile, register, serving, start, unregister], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, materialise, preflight-calibration, prepare, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}

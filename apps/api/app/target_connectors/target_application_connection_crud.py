@@ -44,6 +44,7 @@ the moment this task's own real validation runs.
 
 from __future__ import annotations
 
+import logging
 import sys
 import uuid
 from dataclasses import dataclass
@@ -59,6 +60,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from packages.litellm_client.secret_manager_integration import (  # noqa: E402
     OpenBaoConfig,
+    build_secret_ref,
+    delete_secret_ref,
     store_secret_ref,
 )
 
@@ -108,6 +111,7 @@ _PROJECT_ORG_COLUMN = _PROJECT_TABLE.c.organization_id
 # path.
 _SECRET_MOUNT = "secret"
 _SECRET_PATH_PREFIX = "target-connections"
+_LOGGER = logging.getLogger(__name__)
 
 
 class ProjectNotFoundError(LookupError):
@@ -237,16 +241,16 @@ def _validate_connector_shape(
             )
 
 
-def _store_credential(
+def _planned_credential_ref(
     *,
     secret_manager_config: OpenBaoConfig | None,
     organization_id: uuid.UUID,
     connection_id: uuid.UUID,
     credential: str | None,
 ) -> str | None:
-    """The one place this task ever writes to the real secret backend.
-    Returns the resulting `credential_secret_ref`, or `None` if the caller
-    supplied nothing."""
+    """The `credential_secret_ref` a create will store, known before anything is written (the
+    path is this connection's own id), or `None` if the caller supplied no credential. Refuses
+    a credential with no secret-manager configuration before any row or secret exists."""
     if credential is None:
         return None
     if secret_manager_config is None:
@@ -254,14 +258,44 @@ def _store_credential(
             "a credential value was supplied but no secret-manager backend "
             "configuration is available -- refusing to store it in plaintext"
         )
+    return build_secret_ref(
+        mount=_SECRET_MOUNT,
+        path=f"{_SECRET_PATH_PREFIX}/{organization_id}/{connection_id}",
+        field="credential",
+    )
+
+
+def _store_credential(
+    *,
+    secret_manager_config: OpenBaoConfig,
+    organization_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    credential: str,
+) -> None:
+    """The one place this task ever writes to the real secret backend."""
     path = f"{_SECRET_PATH_PREFIX}/{organization_id}/{connection_id}"
-    return store_secret_ref(
+    store_secret_ref(
         config=secret_manager_config,
         mount=_SECRET_MOUNT,
         path=path,
         field="credential",
         value=credential,
     )
+
+
+def _discard_credential(secret_manager_config: OpenBaoConfig, ref: str) -> None:
+    """FTF-LOOP-F3: best-effort removal of a credential this create wrote (or may have written)
+    before it failed. The path is this connection's own id, so nothing else lives there; a path
+    already gone is not an error. A failure to remove it never replaces the create's own error:
+    it is logged, by ref and exception class only (never the value or the exception's text)."""
+    try:
+        delete_secret_ref(ref, config=secret_manager_config)
+    except Exception as exc:  # noqa: BLE001 -- any failure here must not replace the create's
+        _LOGGER.warning(
+            "could not remove the credential of a failed target connection create (%s): %s",
+            ref,
+            type(exc).__name__,
+        )
 
 
 def create_target_application_connection(
@@ -300,7 +334,7 @@ def create_target_application_connection(
         credential=credential,
     )
     connection_id = uuid.uuid4()
-    credential_ref = _store_credential(
+    credential_ref = _planned_credential_ref(
         secret_manager_config=secret_manager_config,
         organization_id=context.organization_id,
         connection_id=connection_id,
@@ -324,17 +358,39 @@ def create_target_application_connection(
         created_by=actor.actor_id,
     )
     session.add(connection)
+    # FTF-LOOP-F3: the row first. A display name already used (or one a concurrent create is
+    # inserting: the unique index makes this flush wait for it) fails here, before any secret
+    # is written, so a refused create leaves nothing in the secret manager.
     session.flush()
-    write_audit_event(
-        session,
-        organization_id=context.organization_id,
-        actor_type=actor.actor_type,
-        actor_id=actor.actor_id,
-        action="target_application_connection.create",
-        resource_type="target_application_connection",
-        resource_id=str(connection.id),
-        request_id=actor.request_id,
-    )
+    try:
+        if credential is not None and secret_manager_config is not None:
+            # The ref was planned above from the same mount, path and field, so it is the ref
+            # this write produces (`build_secret_ref`, the same function `store_secret_ref`
+            # returns through).
+            _store_credential(
+                secret_manager_config=secret_manager_config,
+                organization_id=context.organization_id,
+                connection_id=connection_id,
+                credential=credential,
+            )
+        write_audit_event(
+            session,
+            organization_id=context.organization_id,
+            actor_type=actor.actor_type,
+            actor_id=actor.actor_id,
+            action="target_application_connection.create",
+            resource_type="target_application_connection",
+            resource_id=str(connection.id),
+            request_id=actor.request_id,
+        )
+        # The audit row too, so only the caller's final COMMIT is outside this cleanup.
+        session.flush()
+    except BaseException:
+        # A planned ref means the write was the first thing attempted here; a write that failed
+        # (or timed out) may still have landed, so it is removed too.
+        if credential_ref is not None and secret_manager_config is not None:
+            _discard_credential(secret_manager_config, credential_ref)
+        raise
     return connection
 
 

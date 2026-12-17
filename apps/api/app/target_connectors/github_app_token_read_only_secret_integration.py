@@ -151,15 +151,34 @@ class GitHubConnectionError(ValueError):
 
 
 def describe_connection_failure(exc: BaseException) -> str:
-    """The text a typed GitHub connection failure carries for ``exc`` (FTF-LOOP-F1).
+    """The text a typed GitHub connection failure carries for ``exc`` (FTF-LOOP-F1, FTF-LOOP-F3).
 
-    An ``http.client.HTTPException`` (a dropped connection, a garbled status line, a header
-    flood) is named by its class only: its own message can quote the bytes the peer sent, and a
-    peer that reflects the request would put the ``Authorization`` header we sent into the API
-    answer. Every other failure (the outbound guard's own errors) keeps its message."""
+    Named by class only, never by the exception's own message:
+    - an ``http.client.HTTPException`` (a dropped connection, a garbled status line, a header
+      flood) can quote the bytes the peer sent, and a peer that reflects the request would put
+      the ``Authorization`` header we sent into the API answer;
+    - the outbound guard's own errors carry socket and TLS text (a DNS failure with the resolver's
+      detail, a certificate verification message naming the peer's certificate) that has no
+      place in a client answer.
+    The full exception stays the typed error's ``__cause__`` for the server's own logs."""
     if isinstance(exc, http.client.HTTPException):
         return f"the connection broke before a complete answer ({type(exc).__name__})"
-    return str(exc)
+    return f"the connection failed ({type(exc).__name__})"
+
+
+# FTF-LOOP-F3: a Git object id as GitHub returns it (SHA-1, or SHA-256 for a SHA-256
+# repository), lowercase hex.
+_PEER_SHA_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def validate_peer_sha(value: object, *, what: str) -> str:
+    """FTF-LOOP-F3: a Git object id taken from GitHub's own response, accepted only as 40 or
+    64 lowercase hex characters. Anything else is a typed failure that does not quote the
+    value: an allow-listed id is safe to print in a later error and to place in the next
+    request's URL; an arbitrary string from the peer is neither."""
+    if not isinstance(value, str) or not _PEER_SHA_PATTERN.fullmatch(value):
+        raise GitHubConnectionError(f"GitHub's own {what} is not a real Git object id")
+    return value
 
 
 class InvalidRepositoryIdentityError(GitHubConnectionError):
@@ -331,9 +350,10 @@ def validate_github_repository_access(
         response: GuardedResponse = fetch(
             url, active_policy, method=_HTTP_METHOD, headers=headers, timeout=timeout
         )
-    except OutboundGuardError as exc:
+    except (OutboundGuardError, http.client.HTTPException) as exc:
+        # FTF-LOOP-F3: the same typed failure as the routed GitHub call sites (FTF-LOOP-F1).
         raise GitHubConnectionError(
-            f"could not reach GitHub to validate {identity!r}: {exc}"
+            f"could not reach GitHub to validate {identity!r}: {describe_connection_failure(exc)}"
         ) from exc
 
     if response.status != 200:
@@ -342,9 +362,10 @@ def validate_github_repository_access(
     payload = _parse_repository_response(response.body)
     full_name = payload.get("full_name")
     if not isinstance(full_name, str) or full_name.lower() != identity.lower():
+        # FTF-LOOP-F3: the peer's own full_name is not quoted.
         raise GitHubConnectionError(
-            f"GitHub's own response full_name {full_name!r} does not match the requested "
-            f"repository identity {identity!r}"
+            f"GitHub's own response full_name does not match the requested repository "
+            f"identity {identity!r}"
         )
     default_branch = payload.get("default_branch")
     if not isinstance(default_branch, str) or not default_branch:
