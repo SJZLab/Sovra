@@ -19,6 +19,11 @@ C  the races the move makes live (on the loop, one process ran these one at a ti
       typed 409 (never a 500 from the unique constraint), one policy row.
    C5 project creates of one name at once: exactly one 201, the rest 409
       project_name_conflict, one row.
+   C6 a reserve while a revise that drops its scope is in flight: once the revise commits the
+      reserve answers 400 (the scope is no longer authorized) and nothing is reserved (the policy
+      row is read FOR UPDATE before the scope check).
+   C7 a ui_state save while an archive is in flight: once the archive commits the save answers
+      409 and the stored ui_state is unchanged (the project row is read FOR UPDATE).
 S  saturation, more held off-loop requests than the pool (pool_size + max_overflow = 15):
    S1 20 reserves held behind a row lock shorter than lock_timeout: a request that needs no
       database is answered within 1 s throughout; every reserve then answers 200 and 20 is
@@ -202,6 +207,10 @@ class Held:
 
     def release(self) -> None:
         self.tx.rollback()
+        self.conn.close()
+
+    def commit(self) -> None:
+        self.tx.commit()
         self.conn.close()
 
 
@@ -506,6 +515,76 @@ def part_c(port: int, owner: Engine, org: Org) -> None:
     )
 
 
+def part_c_inflight(port: int, owner: Engine, org: Org) -> None:
+    suffix = uuid.uuid4().hex[:6]
+    # C6 a revise that drops the reserve's scope, committed while the reserve waits.
+    project = org.project(f"c6-{suffix}")
+    status, made, _h, _t = call(
+        port,
+        "POST",
+        org.budget(project),
+        subject=org.admin,
+        body={"total_amount": "100.00", "currency": "USD", "scopes": ["training", "evaluation"]},
+    )
+    assert status == 201, (status, made)
+    policy_id = str(made["id"])
+    revise = Held(
+        owner,
+        org.id,
+        "UPDATE budget_policies SET scopes_json = CAST(:s AS jsonb), row_version = row_version + 1"
+        " WHERE id = :i",
+        s='["evaluation"]',
+        i=policy_id,
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(
+            call,
+            port,
+            "POST",
+            org.budget(project) + "/reserve",
+            subject=org.admin,
+            body={"amount": "5.00", "scope": "training"},
+        )
+        time.sleep(1.5)
+        still = not waiting.done()
+        revise.commit()
+        status, answer, _h, _t = waiting.result(timeout=30)
+    reserved = org.scalar("SELECT reserved_amount FROM budget_policies WHERE id = :i", i=policy_id)
+    check(
+        f"C6 a reserve for `training` while a revise dropping it is in flight (waiting: {still}): "
+        f"{status} {answer}; reserved {reserved}",
+        still and status == 400 and reserved == Decimal("0"),
+    )
+
+    # C7 an archive committed while a ui_state save waits.
+    target = org.project(f"c7-{suffix}")
+    archive = Held(
+        owner,
+        org.id,
+        "UPDATE projects SET status = 'archived', archived_at = now() WHERE id = :i",
+        i=str(target),
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(
+            call,
+            port,
+            "POST",
+            f"{org.projects}/{target}/ui-state",
+            subject=org.admin,
+            body={"ui_state": {"tab": "after-archive"}},
+        )
+        time.sleep(1.5)
+        still = not waiting.done()
+        archive.commit()
+        status, answer, _h, _t = waiting.result(timeout=30)
+    stored = org.scalar("SELECT ui_state_json FROM projects WHERE id = :i", i=str(target))
+    check(
+        f"C7 a ui_state save while an archive is in flight (waiting: {still}): {status} "
+        f"{answer}; stored ui_state {stored}",
+        still and status == 409 and stored == {},
+    )
+
+
 def _saturate(port: int, owner: Engine, org: Org, hold: float, label: str) -> None:
     project = org.project(f"s-{label}-{uuid.uuid4().hex[:6]}")
     policy_id = _policy(port, org, project, "1000.00")
@@ -585,6 +664,7 @@ def main() -> None:
             port = int(base.rsplit(":", 1)[1])
             part_h(port, owner, org, other)
             part_c(port, owner, org)
+            part_c_inflight(port, owner, org)
             _saturate(port, owner, org, HOLD_S, "S1")
             _saturate(port, owner, org, LONG_HOLD_S, "S2")
         api_engine.dispose()

@@ -542,7 +542,7 @@ How the table was built: `main.py` passes every router only `session_factory`, `
 **Finding: `review_queue_routes.respond` reaches network peers on the loop.** `tests/security/async_handler_check.py` lists it as `awaits_then_blocks` like the others, but its `NET_CALLS` names don't see these calls, which sit behind `scope_endpoint`, `_converge_reviewer` and `submit_review_response`. So the earlier note that the remaining `awaits_then_blocks` were "all database-only" was wrong for this one handler. It leaves batch B4 for its own LOOP-2N-1 slice, which gets a bounded gate like 1B3's and a plan to the control plane first.
 
 
-**Locked reads and check-then-insert.** On the loop, one process ran these handlers one at a time. In the threadpool they run at once, and three races became live. Each was shown RED on a real server before its fix (`tests/integration/test_ftf_loop2b1_off_loop.py`):
+**Locked reads and check-then-insert.** On the loop, one process ran these handlers one at a time. In the threadpool they run at once, and five races became live. Each was shown RED on a real server before its fix (`tests/integration/test_ftf_loop2b1_off_loop.py`):
 - **Budget revise** read the policy, checked `expected_row_version` in Python, then wrote. Six PATCHes with one version all answered 200: a lost update. Revise could also let `reserved_amount` pass `total_amount` against a concurrent reserve.
   - Fix: `revise_budget_policy` reads the policy row FOR UPDATE (`_fetch_policy_or_raise(..., for_update=True)`).
   - Now: one 200 and five 409s. A reserve or release waits for the revise to commit, and the reverse holds too.
@@ -552,10 +552,18 @@ How the table was built: `main.py` passes every router only `session_factory`, `
 - **Budget create**, two at once for one project: both saw no policy. The unique constraint `uq_budget_policies_project_id` let one in, and the other answered 500.
   - Fix: an IntegrityError on that constraint, raised at the flush, maps to the existing `BudgetPolicyStateError` (409, the same refusal as a create after the fact).
   - Now: one 201 and five 409s, one row.
+- **Budget reserve's scope check** read `scopes_json` unlocked, and its conditional `UPDATE` re-checks only the amount. While a revise that drops the scope was in flight, a reserve passed the check against the old row and reserved against a scope the policy no longer authorized (200, found by the pre-review).
+  - Fix: `reserve_budget_allocation` reads the policy row FOR UPDATE. Reserves already serialize on that row through their `UPDATE`, and reserve takes no other row lock, so there is no new lock cycle.
+  - Now: once the revise commits, the reserve answers 400 and nothing is reserved (C6).
+- **Project `ui_state`'s archived refusal** read `status` unlocked. While an archive (still on the loop) was in flight, a save passed the check, then wrote onto the archived row (200, found by the pre-review).
+  - Fix: `save_ui_state` reads the project row FOR UPDATE.
+  - Now: 409, and the stored ui_state is unchanged (C7).
 - **Already safe, now proven:**
-  - Budget reserve and release are single conditional `UPDATE`s, so PostgreSQL re-checks the condition on the locked row. 25 reserves of 1 against 10 give ten 200s, fifteen 409s and 10 reserved; releases are symmetric.
+  - Budget reserve and release are single conditional `UPDATE`s on the amount, so PostgreSQL re-checks it on the locked row. 25 reserves of 1 against 10 give ten 200s, fifteen 409s and 10 reserved; releases are symmetric. Release checks nothing else on the policy, so it keeps a plain read.
   - Project create maps the workspace-unique name to `project_name_conflict`: one 201 and five 409s, one row.
-- **No race:** cost profile create inserts an immutable row with no uniqueness. Project `ui_state` is last-write-wins by design, with no version contract; its ORM `UPDATE` writes only its own columns.
+- **No race:** cost profile create inserts an immutable row with no uniqueness. Two `ui_state` saves are last-write-wins by design, with no version contract.
+- **Lock order:** budget create takes the new policy row, then the projects row. Revise, reserve and release take only the policy row; project update, `ui_state` and archive take only the projects row. There is no cycle.
+- **Bounded, not fixed here:** archive still runs on the loop (`no_await_db`). It can now wait on an off-loop update's or `ui_state`'s row lock, which stalls the loop for at most `lock_timeout` (5 s, then 503). It goes when archive moves in its batch.
 
 **Shared mutable state sweep.** It covered the three route modules, their CRUD and schema modules, and the audit writer:
 - no module-level or router-level mutable object;
@@ -572,5 +580,5 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 - `tests/tasks/test_ftf_loop2b1.py`, source level: each handler is `truly_async`, awaits one `run_in_threadpool` of its `_<name>_off_loop`, and that function makes the store call.
 - `tests/integration/test_ftf_loop2b1_off_loop.py`, real uvicorn and PostgreSQL 16 as `sovra_app`:
   - H: a held lock per handler, while another organization is answered within 2 s;
-  - C1-C5: the races;
+  - C1-C7: the races;
   - S1-S2: saturation.

@@ -401,7 +401,9 @@ def save_ui_state(
     ui_state: dict[str, object],
     actor: ActorInfo,
 ) -> Project:
-    project = _fetch_or_raise(session, context, project_id)
+    # FOR UPDATE: the archived refusal must read the committed status, never a row an archive
+    # is about to change (FTF-LOOP2-B1).
+    project = _fetch_or_raise(session, context, project_id, for_update=True)
     apply_ui_state_save(project, ui_state=ui_state)
     write_audit_event(
         session,

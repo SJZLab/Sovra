@@ -368,7 +368,9 @@ def reserve_budget_allocation(
     amount = validate_allocation_amount(amount)
     if scope not in BUDGET_SCOPES:
         raise BudgetPolicyValidationError(f"scope must be one of {BUDGET_SCOPES}, got {scope!r}")
-    policy = _fetch_policy_or_raise(session, context, project_id)
+    # FOR UPDATE: the scope check below must read the committed scopes, never a row a revise
+    # is about to change (FTF-LOOP2-B1).
+    policy = _fetch_policy_or_raise(session, context, project_id, for_update=True)
     if scope not in policy.scopes_json:
         raise BudgetPolicyScopeError(
             f"budget policy {policy.id} is not authorized for scope {scope!r} "

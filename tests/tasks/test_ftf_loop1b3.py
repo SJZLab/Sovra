@@ -9,7 +9,7 @@ reads the body on the loop and then makes ONE awaited call holding the rest of t
 unchanged: the four GitHub handlers `run_github_off_loop(_<name>_off_loop, ...)` (their own
 threads, app/target_connectors/github_threads.py), target `create` `run_in_threadpool(...)`.
 
-S  tests/security/async_handler_check.py on the real app: 150 routes, 131 async handlers (34
+S  tests/security/async_handler_check.py on the real app: 151 routes, 131 async handlers (34
    `awaits_then_blocks` after FTF-LOOP2-B1, one network-reaching, per the inventory; 70
    `no_await_db`; 0 `no_await_net`; 27 `truly_async`), no problem; each of the five is
    `truly_async`, awaits exactly one off-loop call

@@ -14,9 +14,10 @@ S  tests/security/async_handler_check.py on the real app: 151 routes, 131 async 
    problem; each of the eight is `truly_async` (listed so); its own body awaits exactly one
    `run_in_threadpool` call and makes no blocking call itself; that call's first argument is the
    router's plain-`def` `_<name>_off_loop`, and that function does the database work.
-L  the locked reads and the duplicate create, without a database: budget `revise` and project
-   `update` read their row through the fetch with `for_update=True`, and only that fetch emits
-   FOR UPDATE (the other callers keep a plain read); a budget create whose flush hits
+L  the locked reads and the duplicate create, without a database: budget `revise` and `reserve`
+   (its scope check) and project `update` and `ui_state` (the archived refusal) read their row
+   through the fetch with `for_update=True`, and only that flag emits FOR UPDATE (the project read
+   before the policy, and every other caller, stay plain); a budget create whose flush hits
    `uq_budget_policies_project_id` is `BudgetPolicyStateError` (the route's 409), any other
    integrity error propagates unchanged (the constraint name compared exactly); the fetches keep
    their refusals (a non-UUID id, an ownership refusal, no row, a policy of another project).
@@ -246,7 +247,7 @@ def part_l() -> None:
     check(
         "L",
         f"budget revise reads its policy with {calls[:1]}; reserve with {calls[reserve_calls:]}",
-        calls[:1] == [{"for_update": True}] and calls[reserve_calls:] == [{}],
+        calls[:1] == [{"for_update": True}] and calls[reserve_calls:] == [{"for_update": True}],
     )
 
     calls.clear()
@@ -279,7 +280,7 @@ def part_l() -> None:
     check(
         "L",
         f"project update reads its row with {calls[:1]}; ui_state with {calls[1:]}",
-        calls == [{"for_update": True}, {}],
+        calls == [{"for_update": True}, {"for_update": True}],
     )
 
     def integrity(name: str) -> IntegrityError:
