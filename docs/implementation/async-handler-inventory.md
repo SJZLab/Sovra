@@ -74,6 +74,61 @@ FTF-LOOP1A's sweep, over the ten handlers and what they call:
 - **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools` cache
   is reachable from the ten.
 
+## FTF-LOOP1B1: the storage and mapping `awaits_then_blocks` handlers hand their work to the threadpool
+
+Nine of the 18 network-reaching `awaits_then_blocks` rows below now read the request body on the
+loop and then make one call, `await run_in_threadpool(_<name>_off_loop, ...)`. That function holds
+the rest of the old body, unchanged. The nine are:
+- the mapping handlers `probe`, `worksheets`, `preview`, `propose` and `approve`;
+- the upload handlers `create`, `part_urls` and `finalize`;
+- the dataset source `create`.
+
+They are listed `truly_async`. Counts are now 150 routes and 131 `async def` handlers: 0
+`no_await_net`, 51 `awaits_then_blocks`, 70 `no_await_db` and 10 `truly_async`. LOOP-1B2
+(LiteLLM and Argilla) and LOOP-1B3 (GitHub and target connections) take the other nine.
+
+The check now follows a handler's unawaited calls into its router's own closure functions
+(`_blocking_calls`). Before, a handler that called its off-loop function directly, without
+`run_in_threadpool`, still read as `truly_async`: the classifier skipped nested bodies and saw only
+a call to an unknown name. That change reclassified no other handler.
+
+FTF-LOOP1B1's shared-state sweep, over the nine handlers and what they call:
+- **Router closures** (`session_factory`, `storage_factory`, `secret_manager_config_factory`,
+  `clock`, the upload routes' `load` / `reject_in_new_transaction` / `expire_in_new_transaction`):
+  functions and factories only, with no mutable state. Each request builds its own session,
+  storage settings and OpenBao configuration.
+- **Clients:** `UploadStorageSettings.client()` builds a new `S3Client` on each call.
+  `DatasetObjectStorage` is built per request. The OpenBao calls take the per-request
+  configuration.
+- **Module-level tables** (`_DECISION_ACTION`, `_PROBE_SLOTS`, `_IMPORTER_VERSIONS`, the upload
+  content-type tables, the preview's event and type tables): constants, never mutated.
+- **`workers/data/normalized_duplicate_detector.py`:** two `functools.lru_cache` memos of pure
+  per-character Unicode properties. They are thread-safe in CPython and the same for every caller.
+- **The private boundary** (`packages/security/privacy_boundary`), reached by the S3 and OpenBao
+  calls: `_RUNTIME` is set once at start and then read-only, and `_REFUSALS` is a bounded `deque`
+  whose appends are thread-safe. Both are the same as in FTF-LOOP1A's sweep.
+- **Absent:** no `ContextVar`, `threading.local`, `request.state` or `app.state` is reachable from
+  the nine.
+
+Found by the certified suite `tests/integration/test_ftf_h011_routes_postgres_s3.py` (I8) once
+`approve` ran on threads, and fixed here: the mapping store's locked read
+(`dataset_mapping_store._fetch(for_update=True)`) now refreshes the columns a decision writes
+(`_DECISION_COLUMNS`, sovra_app's UPDATE grant) once the lock is held. `approve` reads the
+mapping unlocked and then again `FOR UPDATE`. On the loop no other decision could commit in
+between. On threads one can, and the session's identity map kept the stale `proposed` status, so
+every request waiting on the row lock tried to approve again and the database refused it
+(`approval_refused`, 409) instead of replaying the winner. Proven by
+`tests/integration/test_ftf_loop1b1_off_loop.py` X2 (RED without the refresh) and pinned by
+`tests/tasks/test_ftf_loop1b1.py` part L. A first version reloaded the whole row
+(`populate_existing`). That broke the certified SQLite proof `tests/tasks/test_ftf_h011_p2.py`
+ACC-APPROVE-3: SQLite drops the timezone of `created_at` on reload. Refreshing only the decision
+columns keeps the rest of the row as first read. The other locked reads the nine reach (the upload store's)
+are each the first read in a fresh session.
+
+Found while proving, not changed here: when the secret manager is unreachable, dataset source
+`create` fails with an untyped 500. The route does not map `SecretBackendError`. It is still a
+failure, never a success, and typing it as 503 is a separate fix.
+
 ## FTF-LOOP1B2: the LiteLLM and Argilla `awaits_then_blocks` handlers hand their work to the threadpool
 
 Four more of the 18 network-reaching `awaits_then_blocks` rows below now read the request body on

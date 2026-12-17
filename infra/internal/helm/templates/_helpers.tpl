@@ -39,7 +39,11 @@ not used, so nothing is forwarded unless that resolver forwards it. Required. */
 {{- define "sovra.podDns" -}}
 {{- $servers := .Values.clusterDns.nameservers -}}
 {{- if not $servers }}{{ fail "clusterDns.nameservers is required: the address of the resolver the release's pods use (it must answer the cluster's own names and forward no public name)" }}{{ end -}}
-{{- range $servers }}{{ if not (regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]*:[0-9a-fA-F:]*$" (toString .)) }}{{ fail (printf "clusterDns.nameservers must be IP addresses, not %s" (toString .)) }}{{ end }}{{ end -}}
+{{- /* FTF-H027-P3c-3c: one anchor around both alternatives; an IPv4 octet is 0-255, an IPv6
+address has at least two colons. */ -}}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" -}}
+{{- $ip := printf "^(%s(\\.%s){3}|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7})$" $octet $octet -}}
+{{- range $servers }}{{ if not (regexMatch $ip (toString .)) }}{{ fail (printf "clusterDns.nameservers must be IP addresses, not %s" (toString .)) }}{{ end }}{{ end -}}
 dnsPolicy: None
 dnsConfig:
   nameservers: {{ toJson $servers }}

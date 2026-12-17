@@ -54,6 +54,21 @@ Static part (no Docker; `--static-only`), each check shown able to fail on a mut
       it) and has no IPv6.
   S20 (P2c-MA) the compact profile's declared envelope (CPU, memory and connection ceilings) covers
       exactly the long-running services compose starts on a CPU host, each on its own entry.
+      (P3a, MA-A1) every ceiling is recomputed from its committed measured basis (the highest
+      value P16 recorded over P2c-MA's CI and local runs): CPU x3 rounded up to 25 (at least 25),
+      memory x1.5 rounded up to 64 MiB (at least 64), connections x2 rounded up to 5 (at least
+      10); a ceiling that is not that value, or a service with no basis, is RED.
+  S21 (P3a) Section 79.1: the container image, Python package, npm package and model mirrors,
+      internal DNS, time, the certificate authority and observability each have an entry that
+      states provided or deployed, shared or isolated, and what names or runs it
+      (tests/integration/inventory_support.py).
+  S22 (P3a) Argilla's compact start script: the chart's per-role Redis client bounds (the server
+      socket_connect_timeout=5, socket_timeout=5, health_check_interval=10; the worker the connect
+      bound and the health check, no socket timeout), and every Argilla process (migration,
+      server, worker) started under the log-redacting supervisor, which run against a stand-in
+      child keeps every form of the password out of stdout and stderr, split or unterminated,
+      forwards SIGTERM and SIGINT and keeps the child's exit status
+      (tests/integration/argilla_log_redaction.py).
 
 Live part (Docker): `docker compose build` and `up --wait` on the real images, then from a
 separate container on each private network, every store refuses a client with no credential and
@@ -101,6 +116,10 @@ one with a wrong credential, and each component's identity is held to its own sc
       the API smoke load (P10's front-door calls from 8 clients for 30 s), written raw to
       reports/placement-measure.json (CI uploads it); RED when any value exceeds the declared
       envelope, and shown RED on the live measurements by a ceiling just below one of them.
+  P17 (P3a) Argilla's server started with Redis stopped (a one-off container of the placement's own
+      service): it stops, Argilla's Redis error carries the marker where the password was, and no
+      form of the Redis password is in its output; the same start with the supervisor removed
+      prints it (RED). Redis and the stack are brought back afterwards.
   vLLM (profile `gpu`) is not started on a CPU host: its live probe is owed on real hardware
   (docs/certifications/gpu-owed.md).
 
@@ -1018,7 +1037,52 @@ def check_static(t: Texts) -> list[str]:
     )
     check_upload_store(t, compose, check)
     check_envelope(compose, inv, check)
+    # S21 (FTF-R008-P3a) Section 79.1's supporting dependencies, each with its status.
+    from inventory_support import support_findings
+
+    for finding in support_findings(inv, "S21"):
+        check("S21", False, finding.removeprefix("S21: "))
+    # S22 (FTF-R008-P3a) Argilla's compact start script: the chart's Redis bounds and the
+    # log-redacting supervisor around every Argilla process.
+    from argilla_log_redaction import supervisor_findings
+
+    argilla_start = t.get("script:argilla/start.sh", "")
+    for finding in argilla_redis_bound_findings(argilla_start) + supervisor_findings(
+        argilla_start, "S22"
+    ):
+        check("S22", False, finding.removeprefix("S22: "))
     return errors
+
+
+# FTF-R008-P3a (S22): the chart's per-role bounds (test_internal_production.py R16), here on the
+# compact start script, whose URL has no query of its own (so the first option opens it with `?`).
+ARGILLA_SERVER_REDIS = '\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n'
+ARGILLA_WORKER_REDIS = (
+    '\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}?socket_connect_timeout=5&health_check_interval=10"\n'
+)
+
+
+def argilla_redis_bound_findings(start: str) -> list[str]:
+    """S22: in the server's case branch exactly the server's bounded Redis URL, in the worker's
+    exactly the worker's (no socket timeout: rq sets its own above its blocking dequeue), each set
+    once and before the process starts."""
+
+    def role(name: str) -> str:
+        m = re.search(rf"^{name}\)\n(.*?)^\t;;", start, re.M | re.S)
+        return m.group(1) if m else ""
+
+    found = []
+    for name, want in (("server", ARGILLA_SERVER_REDIS), ("worker", ARGILLA_WORKER_REDIS)):
+        body = role(name)
+        lines = [ln for ln in body.splitlines(keepends=True) if "ARGILLA_REDIS_URL=" in ln]
+        launch = body.find("SOVRA_ARGILLA_CHILD=")
+        if lines != [want] or launch < body.find(want):
+            found.append(
+                f"Argilla's {name} Redis URL is not bounded as the chart's ({want.strip()})"
+            )
+    if "socket_timeout" in role("worker"):
+        found.append("Argilla's worker Redis URL sets socket_timeout (rq's own must stand)")
+    return found
 
 
 def check_envelope(
@@ -1049,6 +1113,29 @@ def check_envelope(
         set(declared) == long_running,
         f"envelopes for {sorted(declared)}; the long-running services are {sorted(long_running)}",
     )
+    # FTF-R008-P3a (MA-A1): each ceiling is the rule's value from its committed measured basis.
+    for s, ceiling in sorted(declared.items()):
+        basis = ceiling.get("basis")
+        if not isinstance(basis, dict):
+            check("S20", False, f"{s}: its envelope has no measured basis")
+            continue
+        want = envelope_ceilings(basis)
+        got = {m: ceiling.get(m) for m in want}
+        check("S20", got == want, f"{s}: ceilings {got} are not the rule's {want} from {basis}")
+
+
+def envelope_ceilings(basis: dict[str, Any]) -> dict[str, int]:
+    """FTF-R008-P2c-MA's ceiling rule on a measured basis: CPU x3 rounded up to 25 (at least 25),
+    memory x1.5 rounded up to 64 MiB (at least 64), connections x2 rounded up to 5 (at least 10)."""
+
+    def up(value: float, step: int) -> int:
+        return -(-round(value * 1000) // (step * 1000)) * step
+
+    return {
+        "cpu_percent": max(25, up(basis["cpu_percent"] * 3, 25)),
+        "memory_mib": max(64, up(basis["memory_mib"] * 1.5, 64)),
+        "connections": max(10, up(basis["connections"] * 2, 5)),
+    }
 
 
 def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., None]) -> None:
@@ -1290,6 +1377,174 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
             "    envelope: {redis: {cpu_percent: 1, memory_mib: 1, connections: 1}, openbao: {",
         ),
         "S20",
+    ),
+    (
+        "MLflow's memory ceiling loosened, 4096 -> 99999 (the certifier's fault)",
+        _sub(
+            "inventory",
+            "mlflow: {cpu_percent: 50, memory_mib: 4096,",
+            "mlflow: {cpu_percent: 50, memory_mib: 99999,",
+        ),
+        "S20",
+    ),
+    (
+        "the API's CPU ceiling tightened below the rule, 425 -> 400",
+        _sub("inventory", "factory-api: {cpu_percent: 425,", "factory-api: {cpu_percent: 400,"),
+        "S20",
+    ),
+    (
+        "Redis's measured basis left out",
+        _re(
+            "inventory",
+            r"(redis: \{cpu_percent: 25, memory_mib: 64, connections: 10), basis: \{[^}]*\}\}",
+            r"\1}",
+        ),
+        "S20",
+    ),
+    (
+        "Postgres's connection basis raised so a looser ceiling would follow, ceiling unchanged",
+        _sub(
+            "inventory",
+            "connections: 125, basis: {cpu_percent: 4.98, memory_mib: 189.9, connections: 62}",
+            "connections: 125, basis: {cpu_percent: 4.98, memory_mib: 189.9, connections: 90}",
+        ),
+        "S20",
+    ),
+    # S21 (FTF-R008-P3a) Section 79.1's supporting dependencies, each with its status
+    (
+        "the model mirror left out",
+        _sub("inventory", "    serves: [model_weights]\n", "    serves: [go_modules]\n"),
+        "S21",
+    ),
+    (
+        "the package mirror no longer serves npm packages",
+        _sub(
+            "inventory",
+            "serves: [python_packages, npm_packages, go_modules]",
+            "serves: [python_packages, go_modules]",
+        ),
+        "S21",
+    ),
+    (
+        "the package mirror no longer serves Go modules (the OpenBao build)",
+        _sub(
+            "inventory",
+            "serves: [python_packages, npm_packages, go_modules]",
+            "serves: [python_packages, npm_packages]",
+        ),
+        "S21",
+    ),
+    (
+        "the internal DNS entry left out",
+        _re("inventory", r"^  - id: internal-dns\n.*?(?=^  - id: )", ""),
+        "S21",
+    ),
+    (
+        "time stated as neither shared nor isolated",
+        _re(
+            "inventory",
+            r"(  - id: time-source\n(?:    [^\n]*\n)*?)    placement: shared\n",
+            r"\1    placement: not_applicable\n",
+        ),
+        "S21",
+    ),
+    (
+        "observability deferred instead of provided",
+        _re(
+            "inventory",
+            r"(  - id: observability\n(?:    [^\n]*\n)*?)    provision: provided\n    declared_by: \[SOVRA_TELEMETRY_COLLECTOR_URL\]\n",
+            r"\1    provision: deferred\n    deferred_to: FTF-R011\n",
+        ),
+        "S21",
+    ),
+    (
+        "the model mirror deferred while vLLM is deployed",
+        _sub(
+            "inventory",
+            "    provision: provided\n    declared_by: [SOVRA_MODEL_MIRROR]\n",
+            "    provision: deferred\n    deferred_to: FTF-R008-P2c\n",
+        ),
+        "S21",
+    ),
+    # S22 (FTF-R008-P3a) Argilla's compact start script
+    (
+        "Argilla's server started without the supervisor (supervisor removed)",
+        _sub(
+            "script:argilla/start.sh",
+            '\tSOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            "\texec /bin/bash /home/argilla/start_argilla_server.sh\n",
+        ),
+        "S22",
+    ),
+    (
+        "the worker's Redis URL printed before the worker starts",
+        _sub(
+            "script:argilla/start.sh",
+            '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            '\techo "$ARGILLA_REDIS_URL" >&2\n\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+        ),
+        "S22",
+    ),
+    (
+        "Argilla's worker started without the supervisor",
+        _sub(
+            "script:argilla/start.sh",
+            '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            "\texec python -m argilla_server worker --num-workers 1\n",
+        ),
+        "S22",
+    ),
+    (
+        "Argilla's migration run outside the supervisor",
+        _sub(
+            "script:argilla/start.sh",
+            '\tSOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            "\tpython -m argilla_server database migrate\n",
+        ),
+        "S22",
+    ),
+    (
+        "the supervisor's program cut (it no longer compiles)",
+        _sub(
+            "script:argilla/start.sh", "def pump(src, dst, forms):\n", "def pump(src, dst, forms)\n"
+        ),
+        "S22",
+    ),
+    (
+        "no command timeout on Argilla's compact server",
+        _sub(
+            "script:argilla/start.sh",
+            "?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10",
+            "?socket_connect_timeout=5&health_check_interval=10",
+        ),
+        "S22",
+    ),
+    (
+        "no connect timeout on Argilla's compact server",
+        _sub(
+            "script:argilla/start.sh",
+            "?socket_connect_timeout=5&socket_timeout=5&health",
+            "?socket_timeout=5&health",
+        ),
+        "S22",
+    ),
+    (
+        "a socket timeout on Argilla's compact worker",
+        _sub(
+            "script:argilla/start.sh",
+            '?socket_connect_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker',
+            '?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker',
+        ),
+        "S22",
+    ),
+    (
+        "Argilla's compact server Redis URL unbounded",
+        _re(
+            "script:argilla/start.sh",
+            r"^\tARGILLA_REDIS_URL=\"\$\{ARGILLA_REDIS_URL\}\?socket_connect_timeout=5&socket_timeout=5[^\n]*\n",
+            "",
+        ),
+        "S22",
     ),
     (
         "Redis's health check given its password as an argument",
@@ -2229,11 +2484,37 @@ def run_static() -> int:
         return 1
     missed += gate_verdict_faults()
     missed += envelope_selftest()
+    missed += argilla_supervisor_selftest(texts["script:argilla/start.sh"])
     if missed:
         print(f"FTF-R008 placement static: {missed} fault(s) not detected")
         return 1
     print(f"ok   static: {len(FAULTS)} faults RED")
     return 0
+
+
+def argilla_supervisor_selftest(start: str) -> int:
+    """S22 (FTF-R008-P3a): the compact start script's supervisor, run against a stand-in child,
+    keeps every form of every store password and the session key out of stdout and stderr (whole,
+    split at every offset, unterminated), forwards SIGTERM, SIGINT and SIGHUP and keeps the exit
+    status; its filter cut or its hold-back shortened is RED."""
+    from argilla_log_redaction import behaviour_findings, program_faults, supervisor_program
+
+    program = supervisor_program(start) or ""
+    found = behaviour_findings(program, "S22")
+    print(f"{'ok  ' if not found else 'FAIL'} S22 the Argilla supervisor's behaviour {found}")
+    missed = 1 if found else 0
+    for label, hit in program_faults(
+        program,
+        "S22",
+        (
+            "the filter cut",
+            "the hold-back one byte short (longest - 2)",
+            "no one-byte hold-back (range stop 1)",
+        ),
+    ):
+        print(f"ok   fault '{label}' -> RED (S22)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
 
 
 def gate_verdict_faults() -> int:
@@ -4132,6 +4413,31 @@ EOF""",
     # store's refusals; P15 its CSP, CORS rule and egress.
     upload_live_checks(env, secrets_env)
 
+    # P17 (FTF-R008-P3a) Argilla started with Redis stopped keeps the password out of its log; the
+    # supervisor removed, it does not (RED). It stops Redis, so it runs last.
+    argilla_redaction_live_checks(env, secrets_env)
+
+
+def argilla_redaction_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None:
+    from argilla_log_redaction import compose_redaction_live
+
+    rows = compose_redaction_live(
+        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE)],
+        env,
+        secrets_env["SOVRA_REDIS_ARGILLA_PASSWORD"],
+        (INTERNAL / "argilla/start.sh").read_text(encoding="utf-8"),
+    )
+    for label, ok, detail in rows:
+        live_check("P17", label, ok, detail)
+    start = compose(env, "start", "redis")
+    up = compose(env, "up", "-d", "--no-build", "--wait", "--wait-timeout", "600")
+    live_check(
+        "P17",
+        "Redis and every service back after the check",
+        start.returncode == 0 and up.returncode == 0,
+        (start.stderr[-400:], up.stderr[-600:]),
+    )
+
 
 def _upload_ca(env: dict[str, str], directory: Path) -> Path:
     """The placement CA certificate the browser trusts for the upload store (public, no key)."""
@@ -5025,6 +5331,11 @@ DNS_OWN_NAMES = {
     "evaluation-worker": ("postgres", "seaweedfs-factory"),
     "orphan-sweeper": ("postgres",),
 }
+# FTF-H027-P3c-3c: a reused engine that joins internal networks only and sets no resolver option
+# (MLflow: `data` and `control`). Docker's embedded resolver has no route out of an internal
+# network, so the public name gets no answer there too; this row shows it live instead of resting
+# on the engine version alone.
+DNS_ENGINE_NAMES = {"mlflow": ("postgres",)}
 _DNS_PROBE_PY = """
 import socket, sys
 for name in sys.argv[1:]:
@@ -5054,7 +5365,7 @@ def _dns_answers(stdout: str) -> dict[str, str]:
 def dns_live_checks(env: dict[str, str]) -> None:
     """FTF-H027-P3c-3a: inside every Factory service the placement's own names resolve and a
     public name gets no answer."""
-    for service, own in DNS_OWN_NAMES.items():
+    for service, own in {**DNS_OWN_NAMES, **DNS_ENGINE_NAMES}.items():
         names = [*own, DNS_PUBLIC_NAME]
         probe = (
             ["node", "-e", _DNS_PROBE_NODE]
