@@ -185,10 +185,12 @@ All five are listed `truly_async`. Counts are now 150 routes and 131 `async def`
 `awaits_then_blocks` make only database calls; none reaches the network or storage.
 
 **The GitHub threads (Control-plane bound, 2026-12-17).**
-- **Why:** a held GitHub request keeps its worker thread for the GitHub client's whole timeout. A
-  capture makes up to four requests of 120 s each. With 40 captures held, anyio's shared default
-  limiter (40 workers) was exhausted: the other organization's dataset-source `create`, an
-  off-loop handler of another family, timed out (measured on a real server).
+- **Why:** a held GitHub request keeps its worker thread until the GitHub client gives up. Each
+  request is bounded by a 30 s per-read timeout, a 60 s header deadline and its body budget (120 s
+  per GitHub GET in the bounds below), and a capture makes up to four. With 40 captures held,
+  anyio's shared default limiter (40 workers) was exhausted: the other organization's
+  dataset-source `create`, an off-loop handler of another family, timed out (measured on a real
+  server).
 - **The fix:** the four GitHub handlers run on their own `GITHUB_THREAD_LIMIT` = 8 threads.
   - A request past the bound waits on the loop, holding no thread, for at most
     `GITHUB_CAPACITY_WAIT_S` = 30 s. It then answers a typed 503 `github_capacity_exhausted`.
@@ -199,6 +201,7 @@ All five are listed `truly_async`. Counts are now 150 routes and 131 `async def`
     32 waiting, the other family answered in 0.01 s; after 30 s the 32 answer the typed 503 and
     the 8 held ones are unaffected;
   - `tests/tasks/test_ftf_loop1b3.py` part K, which pins both constants.
+- The bound is per API process. With several uvicorn workers, each has its own 8 GitHub threads.
 - Target connection `create` (OpenBao, a 5 s client timeout) stays on the default pool.
 
 FTF-LOOP1B3's shared-state sweep, over the five handlers and what they call:

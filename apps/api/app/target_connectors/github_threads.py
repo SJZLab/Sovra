@@ -1,10 +1,11 @@
 """FTF-LOOP1B3: the GitHub handlers' own worker threads.
 
 The four GitHub handlers (branches, ref resolution, repository listing, source-snapshot capture)
-run their blocking work off the event loop. A slow or silent GitHub holds that worker for the
-GitHub client's whole timeout (a capture: up to four requests of 120 s each). On anyio's shared
-default limiter (40 workers, used by every off-loop handler), 40 such requests would leave no worker
-for anything else, so these four get their own bounded set:
+run their blocking work off the event loop. A slow or silent GitHub holds that worker until the
+GitHub client gives up (30 s per read, a 60 s header deadline and a body budget per request: 120 s
+per GitHub GET; a capture makes up to four). On anyio's shared default limiter (40 workers, used by
+every off-loop handler), 40 such requests would leave no worker for anything else, so these four
+get their own bounded set:
 
 * `GITHUB_THREAD_LIMIT` GitHub requests run at once, on their own threads, never on the shared
   default limiter's tokens;

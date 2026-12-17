@@ -100,6 +100,7 @@ ISSUER = "https://idp.loop1b3.example"
 IN_FLIGHT_S = 2.0
 TOKEN = "loop1b3-bao-token"
 CAPTURES = 40  # as many as anyio's whole default limiter
+TRICKLE_S = 5.0  # below the GitHub client's 30 s per-read timeout
 
 
 def _load(name: str) -> Any:
@@ -163,6 +164,35 @@ class HeldPeer:
     def close(self) -> None:
         self.release()
         self.server.close()
+
+
+class TricklingPeer(HeldPeer):
+    """A held peer that also sends one byte of a status line that never completes, every
+    TRICKLE_S seconds, on each connection it holds: the client's per-read timeout (30 s for the
+    GitHub client) never fires, so a held request stays held past GITHUB_CAPACITY_WAIT_S -- until
+    the client's header deadline (60 s) or `release()`."""
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            self.accepted += 1
+            if self.released.is_set():
+                conn.close()
+                continue
+            self.held.append(conn)
+            threading.Thread(target=self._trickle, args=(conn,), daemon=True).start()
+
+    def _trickle(self, conn: socket.socket) -> None:
+        for byte in b"HTTP/1.1 200 still-coming" * 10:
+            if self.released.wait(TRICKLE_S):
+                return
+            try:
+                conn.sendall(bytes([byte]))
+            except OSError:
+                return
 
 
 class KeyValueStore(BaseHTTPRequestHandler):
@@ -490,7 +520,9 @@ def _budget(
     the loop holding no thread, so the other organization's off-loop handler of another family is
     still answered (B, B2); a waiter that gets no thread within GITHUB_CAPACITY_WAIT_S answers a
     typed 503, and the held ones are unaffected (B3)."""
-    peer = HeldPeer()
+    # Trickling, so the GitHub client's own 30 s read timeout cannot free a held capture's thread
+    # at the same moment the waiters' 30 s deadline expires (the pre-review's race).
+    peer = TricklingPeer()
     peers.append(peer)
     routing["github"] = peer.port
     body = {"credential": "ghp_loop1b3", "repository_identity": "acme/widgets", "ref": "main"}
