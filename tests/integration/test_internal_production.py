@@ -5106,15 +5106,15 @@ def worker_roles_live() -> None:
         timeout=300,
     )
     after = run_py("factory-api", wl.LIST_UPLOADS, {})
+    # The pod's own loop sweeps on its clock (every 900 s) and may take the expired upload first:
+    # either way the deployed sweeper aborted it, so one abort is required between the two.
+    recent = kube("logs", "deploy/upload-sweeper", "--since=120s").stdout
+    aborted = sum(int(n) for n in re.findall(r"aborted=(\d+)", once.stdout + recent))
     live_check(
         "L26",
-        "one sweep in the deployed upload sweeper aborts the expired upload and keeps the current one",
-        once.returncode == 0
-        and "aborted=" in once.stdout
-        and "aborted=0 " not in once.stdout
-        and keys[0] not in after
-        and keys[1] in after,
-        (once.returncode, once.stdout[-400:], once.stderr[-400:], after[-600:]),
+        "the deployed upload sweeper aborts the expired upload and keeps the current one",
+        once.returncode == 0 and aborted >= 1 and keys[0] not in after and keys[1] in after,
+        (once.returncode, once.stdout[-400:], recent[-400:], once.stderr[-400:], after[-600:]),
     )
 
 

@@ -4766,6 +4766,9 @@ def worker_roles_live_checks(env: dict[str, str]) -> None:
         run_py("upload-sweeper", wl.S3_PROBE, {"SOVRA_PROBE_KEY": object_key})
     ):
         live_check("P19", label, ok, detail)
+    # The running service sweeps on its own clock (every 900 s): paused while the fixture is
+    # staged and swept once, so the one sweep observed is the only actor.
+    paused = compose(env, "stop", "upload-sweeper", timeout=120)
     expired, fresh = str(uuid.uuid4()), str(uuid.uuid4())
     made = psql(wl.session_rows_sql(org, project, connection, expired, fresh))
     keys = [wl.session_key(org, project, expired), wl.session_key(org, project, fresh)]
@@ -4801,6 +4804,13 @@ def worker_roles_live_checks(env: dict[str, str]) -> None:
         and keys[0] not in after
         and keys[1] in after,
         (once.returncode, once.stdout[-400:], once.stderr[-400:], after[-600:]),
+    )
+    resumed = compose(env, "start", "upload-sweeper", timeout=120)
+    live_check(
+        "P19",
+        "the deployed upload sweeper paused for the fixture and running again after it",
+        paused.returncode == 0 and resumed.returncode == 0,
+        (paused.stderr[-300:], resumed.stderr[-300:]),
     )
 
 
