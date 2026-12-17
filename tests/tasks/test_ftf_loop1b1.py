@@ -99,7 +99,7 @@ def part_s() -> None:
     check(
         "S",
         f"the real app: {walked} routes, {len(found)} async handlers {counts}, problems {problems}",
-        walked == 150
+        walked == 151
         and problems == []
         and len(found) == len(ahc.ASYNC_HANDLERS) == 131
         and counts
