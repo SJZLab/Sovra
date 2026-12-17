@@ -7,8 +7,8 @@ size, its memory at two sizes and its time at N.
     --planted N        a seeded corpus of N records with planted cross-role near-duplicates:
                        the streaming report equals the in-memory one.
     --memory A,B       the two memory bounds at A and B records with --processes workers and
-                       a negligible largest LSH bucket: the scan's peak after verification (the
-                       kernel's high-water mark reset first) grows less than SCAN_SLACK_BYTES,
+                       a negligible largest LSH bucket: the scan's traced peak after verification
+                       grows less than SCAN_TRACED_SLACK_BYTES (RSS under a ceiling),
                        and FTF-0512's verify_manifest peaks at most VERIFY_RATIO_LIMIT x the
                        manifest's own size; each worker process peaks less than
                        WORKER_SLACK_BYTES higher.
@@ -54,7 +54,8 @@ from workers.data import streaming_split_leakage as ss  # noqa: E402
 from workers.data.group_aware_split_engine import SplitRecord, allocate_splits  # noqa: E402
 
 RSS_SLACK_BYTES = 48 << 20  # declared: the larger duplicate group may peak this much higher
-SCAN_SLACK_BYTES = 16 << 20  # declared: the scan after verification may peak this much higher
+SCAN_TRACED_SLACK_BYTES = 4 << 20  # declared: the scan's traced peak may grow this much
+SCAN_RSS_CEILING_BYTES = 128 << 20  # declared: coarse RSS ceiling of the scan after verification
 VERIFY_RATIO_LIMIT = 2.5  # declared: verify_manifest's peak over the manifest's own size
 WORKER_SLACK_BYTES = 8 << 20  # declared: a worker process may peak this much higher
 BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
@@ -301,7 +302,9 @@ class WorkerPeaks(threading.Thread):
         return self.peak
 
 
-def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[str, Any]:
+def measure(
+    total: int, work: Path, processes: int, planted_pairs: int, traced: bool = False
+) -> dict[str, Any]:
     """One scan in this process: peak RSS above the baseline taken after the manifest is
     built (the caller's input, not the scan's), and the time. The peak is also split in two:
     FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller already
@@ -325,6 +328,8 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
         parts["verify_peak_rss_bytes"] = _status("VmHWM") - start
         Path("/proc/self/clear_refs").write_text("5")
         parts["after_verify_baseline"] = _status("VmRSS")
+        if traced:  # the scan's own Python allocations from here on (allocator-independent)
+            tracemalloc.start()
 
     def sized_findings(scan: Any, *args: Any) -> Any:
         parts["largest_bucket"] = scan.db.execute(
@@ -352,7 +357,10 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
         cpu = _cpu_seconds() - cpu_before
         baseline = parts.pop("after_verify_baseline")
         after_verify_peak = _status("VmHWM") - baseline
+        if traced:
+            parts["after_verify_traced_peak_bytes"] = tracemalloc.get_traced_memory()[1]
     finally:
+        tracemalloc.stop()
         ss._verify_manifest, ss._findings = verify, findings
         worker_peak = workers.stop()
     found = {
@@ -385,12 +393,17 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
 
 
 def measured_in_child(
-    total: int, work: Path, processes: int, planted_pairs: int, duplicates: bool = False
+    total: int,
+    work: Path,
+    processes: int,
+    planted_pairs: int,
+    duplicates: bool = False,
+    traced: bool = False,
 ) -> dict[str, Any]:
     call = (
         f"m.measure_duplicates({total}, Path({str(work)!r}))"
         if duplicates
-        else f"m.measure({total}, Path({str(work)!r}), {processes}, {planted_pairs})"
+        else f"m.measure({total}, Path({str(work)!r}), {processes}, {planted_pairs}, {traced})"
     )
     code = (
         "import json, sys; from pathlib import Path\n"
@@ -411,12 +424,13 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
     """The two memory bounds, at two sizes with the same planted copies: peak <=
     max(verifier, base + c x largest bucket).
       - The scan after verification: with the largest bucket's term negligible (under 1/16 of
-        the slack), the larger size peaks less than SCAN_SLACK_BYTES higher. An O(N) term (a
-        dict or list over the records) breaks it.
+        SCAN_TRACED_SLACK_BYTES), its Python allocations (tracemalloc) peak less than
+        SCAN_TRACED_SLACK_BYTES higher at the larger size; an O(N) term (a set, dict or list
+        over the records) breaks it. Its RSS stays under SCAN_RSS_CEILING_BYTES.
       - FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller
         already holds: its peak is at most VERIFY_RATIO_LIMIT x the manifest's own size.
       - The worker processes: each worker's own peak grows less than WORKER_SLACK_BYTES."""
-    small, large = (measured_in_child(n, work, processes, 100) for n in sizes)
+    small, large = (measured_in_child(n, work, processes, 100, traced=True) for n in sizes)
     ran = all(m.get("status") == "leakage_found" for m in (small, large))
     check("MEMORY", f"both scans completed ({small.get('status')}, {large.get('status')})", ran)
     if ran:
@@ -426,16 +440,26 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
             f"the largest LSH bucket ({small['largest_bucket']} -> {large['largest_bucket']} "
             f"members, {bucket_bytes} B at {BUCKET_MEMBER_BYTES} B each) is under 1/16 of the "
             "slack, so it cannot hide an O(N) term",
-            bucket_bytes < SCAN_SLACK_BYTES // 16,
+            bucket_bytes < SCAN_TRACED_SLACK_BYTES // 16,
         )
-        grow = large["after_verify_peak_rss_bytes"] - small["after_verify_peak_rss_bytes"]
+        grow = large["after_verify_traced_peak_bytes"] - small["after_verify_traced_peak_bytes"]
         check(
             "MEMORY",
-            f"scan after verification: {sizes[1]} records peak {grow / 2**20:+.1f} MiB vs "
-            f"{sizes[0]} ({small['after_verify_peak_rss_bytes'] >> 20} -> "
-            f"{large['after_verify_peak_rss_bytes'] >> 20} MiB), declared slack "
-            f"{SCAN_SLACK_BYTES >> 20} MiB",
-            grow < SCAN_SLACK_BYTES,
+            f"scan after verification, Python allocations (tracemalloc): {sizes[1]} records "
+            f"peak {grow / 2**20:+.2f} MiB vs {sizes[0]} "
+            f"({small['after_verify_traced_peak_bytes'] / 2**20:.2f} -> "
+            f"{large['after_verify_traced_peak_bytes'] / 2**20:.2f} MiB), declared slack "
+            f"{SCAN_TRACED_SLACK_BYTES / 2**20:.0f} MiB",
+            grow < SCAN_TRACED_SLACK_BYTES,
+        )
+        ceiling = max(r["after_verify_peak_rss_bytes"] for r in (small, large))
+        check(
+            "MEMORY",
+            f"scan after verification, RSS (SQLite and the allocator included): peak "
+            f"{small['after_verify_peak_rss_bytes'] >> 20} / "
+            f"{large['after_verify_peak_rss_bytes'] >> 20} MiB, ceiling "
+            f"{SCAN_RSS_CEILING_BYTES >> 20} MiB",
+            ceiling < SCAN_RSS_CEILING_BYTES,
         )
         worker_grow = large["worker_peak_rss_bytes"] - small["worker_peak_rss_bytes"]
         check(
@@ -462,7 +486,8 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
     return {
         "small": small,
         "large": large,
-        "scan_slack_bytes": SCAN_SLACK_BYTES,
+        "scan_traced_slack_bytes": SCAN_TRACED_SLACK_BYTES,
+        "scan_rss_ceiling_bytes": SCAN_RSS_CEILING_BYTES,
         "verify_ratio_limit": VERIFY_RATIO_LIMIT,
     }
 
