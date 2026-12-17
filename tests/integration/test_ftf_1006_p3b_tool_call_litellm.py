@@ -27,9 +27,10 @@ output, through LiteLLM, is real-GPU evidence (owed, docs/certifications/gpu-owe
 2. Acceptance, live: a client's request with tool_choice AUTO through the proxy gets a structured
    call -- the advertised name, the arguments the prompt asks for, finish `tool_calls`.
 3. `serving unregister` removes the alias; the proxy's model list no longer holds it.
-4. Negative acceptance, live through the proxy (4b: the same with a CORRECT foreign model already
-   behind the alias -- the probe is addressed to the registered model id, so the other model can
-   never answer it; 5b: a gateway model that drops `tools`/`tool_choice` fails the probe). Mechanism, for every case: the engine's tool
+4. Negative acceptance, live through the proxy (4b: an alias the gateway already serves for a
+   foreign model is refused, `gateway_alias_in_use`, the foreign model untouched; a probe on that
+   shared alias would be answered by the foreign model, which is why the probe is addressed to the
+   registered model id; 5b: a gateway model that drops `tools`/`tool_choice` fails the probe). Mechanism, for every case: the engine's tool
    behaviour changes AFTER the readiness round trip passed (the stand-in's `tool_switch`: an
    engine restarted with another parser or template behind the same serving address, which the
    controller does not re-probe). The change applies to every caller alike -- the direct serving
@@ -499,32 +500,52 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 and '"name"' in (message.get("content") or ""),
             )
 
-            # 4b. a shared alias: another, correct tool backend already sits behind the alias in
-            # the gateway (an operator's model, or another connection's registration). The gateway
-            # balances an alias over all its models, so a probe on the alias could be answered by
-            # the other one; the probe is addressed to the registered model id and must still see
-            # this deployment's text answer, every time.
+            # 4b. an alias the gateway already serves for a model this registration does not own
+            # (an operator's model, or another connection's registration): the gateway would
+            # balance the alias over both, so registration refuses it and writes nothing
             correct_port = _correct_backend()
             harness.call(
                 proxy, "POST", "/model/new", proxy.master_key,
                 {"model_name": "acme/shared", "model_info": {"id": "foreign-correct"},
                  "litellm_params": {"model": f"openai/{p2b.BASE}", "api_base": f"http://127.0.0.1:{correct_port}/v1", "api_key": "foreign"}},
             )  # fmt: skip
-            shared = [register(row[0], "acme/shared") for _ in range(6)]
-            check(
-                f"shared alias: a text-JSON engine is never registered while a correct model shares the alias (6 attempts: {[a.get('code') for _, a in shared]})",
-                all(
-                    c == 3
-                    and a.get("code") == "gateway_tool_call_unverified"
-                    and a.get("cause") == "tool_call_in_text"
-                    for c, a in shared
-                ),
+            before_ids = gateway_ids() or set()
+            _, foreign_before = harness.call(
+                proxy, "GET", "/model/info?litellm_model_id=foreign-correct", proxy.master_key
             )
-            listed = gateway_ids() or set()
+            code, answer = register(row[0], "acme/shared")
             check(
-                "shared alias: the gateway keeps only the foreign model behind the alias",
-                "foreign-correct" in listed
-                and not any(f"sovra-{a.get('binding_id')}" in listed for _, a in shared),
+                f"alias in use: an alias the gateway already serves -> BLOCKED gateway_alias_in_use, exit 3 ({code}, {answer})",
+                code == 3
+                and answer.get("status") == "BLOCKED"
+                and answer.get("code") == "gateway_alias_in_use",
+            )
+            _, foreign_after = harness.call(
+                proxy, "GET", "/model/info?litellm_model_id=foreign-correct", proxy.master_key
+            )
+            check(
+                "alias in use: the foreign model is untouched and the gateway gained no model",
+                foreign_after == foreign_before and (gateway_ids() or set()) == before_ids,
+            )
+            check(
+                "alias in use: the row is blocked gateway_alias_in_use without a gateway model id",
+                binding_row(answer.get("binding_id", ""))
+                == ("blocked", "gateway_alias_in_use", None),
+            )
+            # the probe itself is addressed to the registered model id, never the alias: through
+            # the real proxy, the foreign model answers its alias while the probe on the alias
+            # cannot tell the two apart
+            from packages.litellm_client.gateway_model_registration import gateway_http
+            from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+                ToolCallCompatibility,
+            )
+
+            on_alias = ToolCallCompatibility(http=gateway_http(policy)).check_gateway(
+                base_url=proxy.base_url, model="acme/shared", api_key=admin_key
+            )
+            check(
+                f"alias in use: a probe on the shared alias is answered by the foreign model ({on_alias.code}) -- why the probe never uses the alias",
+                on_alias.ok is True,
             )
             harness.call(
                 proxy, "POST", "/model/delete", proxy.master_key, {"id": "foreign-correct"}
@@ -558,10 +579,6 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
 
             # 5b. a gateway that strips the tool fields (a model whose gateway parameters drop
             # `tools` and `tool_choice`) in front of a correct engine: the probe through it fails
-            from packages.litellm_client.gateway_model_registration import gateway_http
-            from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
-                ToolCallCompatibility,
-            )
 
             harness.call(
                 proxy, "POST", "/model/new", proxy.master_key,

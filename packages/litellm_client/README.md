@@ -70,6 +70,14 @@ after `serving start` reports ready. The rollout flow will call it (follow-up FT
   code as `cause`, or, when the model cannot be shown gone, `failed` `gateway_model_residue` with
   the gateway model id kept on the row (delete it in the gateway by that id). A version without
   tool calls is registered without the probe (`tool_calls: not_served`).
+- **An alias the gateway already serves is refused (FTF-1006-P3b).** Before any write,
+  registration reads the gateway's model list. If any model already carries the alias (an
+  operator's model, or another connection's registration), registration is `blocked`
+  `gateway_alias_in_use` and the gateway is left untouched: the gateway balances an alias over
+  every model that shares it, so a second model would take a share of the other's traffic. A list
+  that cannot be read is `failed` `gateway_alias_unverified`, never taken as free. Two
+  registrations of one alias racing between that read and the write are not excluded (the binding
+  table's live-alias index excludes them per connection only).
 - **Probe traffic is tagged.** Every probe request carries `user` and `metadata.tags` set to
   `sovra-registration-probe`, so the gateway's spend and usage logs show it as the Factory's
   registration probe, not as a tenant's traffic (the gateway strips both before the engine). It

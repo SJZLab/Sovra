@@ -70,8 +70,25 @@ class Gateway:
     def __init__(self, *answers: Any) -> None:
         self.answers = list(answers)
         self.calls: list[dict[str, Any]] = []
+        # FTF-1006-P3b: registration first reads the gateway's model list (the alias must be
+        # free). These P3a checks script what follows; that first read answers FREE unless a check
+        # sets `pre_list` to None and scripts it (tests/tasks/test_ftf_1006_p3b.py does).
+        self.pre_list: Any = FREE
+        self.list_calls: list[dict[str, Any]] = []
 
     def __call__(self, url: str, policy: ConnectionPolicy, **kw: Any) -> GuardedResponse:
+        if (
+            self.pre_list is not None
+            and not self.calls
+            and not self.list_calls
+            and url.endswith("/model/info")
+            and kw.get("method") == "GET"
+        ):
+            self.list_calls.append({"url": url, "policy": policy, **kw})
+            status, body = self.pre_list
+            return GuardedResponse(
+                status=status, headers={}, body=json.dumps(body).encode(), final_url=url
+            )
         self.calls.append({"url": url, "policy": policy, **kw})
         answer = self.answers.pop(0)
         if isinstance(answer, BaseException):
@@ -91,6 +108,8 @@ REG = {
 
 # FTF-1006-P3b: the gateway's model list without the id (a removal verified)
 GONE = (200, {"data": [{"model_name": "other", "model_info": {"id": "sovra-other"}}]})
+# FTF-1006-P3b: the gateway's model list before a registration, the alias free
+FREE = (200, {"data": [{"model_name": "other-alias", "model_info": {"id": "sovra-other"}}]})
 
 
 def info(**over: Any) -> dict[str, Any]:

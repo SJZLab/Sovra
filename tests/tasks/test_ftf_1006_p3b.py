@@ -670,6 +670,96 @@ def test_answer_states_are_exact() -> None:
     )
 
 
+def alias_check(*answers: Any) -> tuple[gmr.GatewayAnswer, p3a.Gateway]:
+    gateway = p3a.Gateway(*answers)
+    gateway.pre_list = None
+    with p3a.scripted(gateway):
+        return (
+            gmr.register_model(
+                base_url="https://gw.example/",
+                management_key=KEY,
+                policy=p3a.POLICY,
+                engine_key=p3a.ENGINE_KEY,
+                **p3a.REG,
+            ),
+            gateway,
+        )
+
+
+def names(*aliases: Any) -> tuple[int, dict[str, Any]]:
+    return 200, {
+        "data": [{"model_name": a, "model_info": {"id": f"x-{i}"}} for i, a in enumerate(aliases)]
+    }
+
+
+def test_alias_in_use_is_refused() -> None:
+    # the answers after the list are there so a registration that ignored the alias would show
+    got, gateway = alias_check(names("other", ALIAS), (200, {}), (200, p3a.info()))
+    check(
+        "an alias the gateway already lists for another model: BLOCKED gateway_alias_in_use, nothing written (one GET of the list)",
+        got == gmr.GatewayAnswer("blocked", "gateway_alias_in_use")
+        and [(c["method"], c["url"]) for c in gateway.calls]
+        == [("GET", "https://gw.example/model/info")]
+        and gateway.calls[0]["headers"]["Authorization"] == f"Bearer {KEY}",
+    )
+    got, gateway = alias_check(
+        names("other", ALIAS.upper(), f" {ALIAS}"), (200, {}), (200, p3a.info())
+    )
+    check(
+        "the alias is compared exactly: another case or a padded name does not occupy it",
+        got == gmr.GatewayAnswer("registered")
+        and [c["url"] for c in gateway.calls][:2]
+        == ["https://gw.example/model/info", "https://gw.example/model/new"],
+    )
+    got, gateway = alias_check(names(), (200, {}), (200, p3a.info()))
+    check("an empty gateway list leaves the alias free", got == gmr.GatewayAnswer("registered"))
+    for label, answer in (
+        ("a 500 list", (500, {"data": []})),
+        ("a 404 list", (404, {"data": []})),
+        ("a list that is not JSON", (200, b"<html>")),
+        ("a list without data", (200, {"models": []})),
+        ("data not a list", (200, {"data": {"model_name": ALIAS}})),
+        ("an entry not an object", (200, {"data": ["x"]})),
+        ("an entry without a model name", (200, {"data": [{"model_info": {"id": "x"}}]})),
+        ("a model name that is not a string", (200, {"data": [{"model_name": 7}]})),
+    ):
+        got, gateway = alias_check(answer)
+        check(
+            f"{label}: FAILED gateway_alias_unverified (never taken as free), nothing written",
+            got == gmr.GatewayAnswer("failed", "gateway_alias_unverified")
+            and len(gateway.calls) == 1,
+        )
+    for label, answer, expected in (
+        ("refused (401)", (401, {}), ("blocked", "management_key_refused")),
+        ("refused (403)", (403, {}), ("blocked", "management_key_refused")),
+        ("unreachable", OutboundGuardError("down"), ("blocked", "gateway_unavailable")),
+        ("dropped", http.client.RemoteDisconnected("x"), ("blocked", "gateway_unavailable")),
+        (
+            "denied by policy",
+            OutboundPolicyError("denied"),
+            ("blocked", "gateway_destination_denied"),
+        ),
+    ):
+        got, gateway = alias_check(answer)
+        check(
+            f"a list {label}: {expected[0]} {expected[1]}, nothing written",
+            got == gmr.GatewayAnswer(*expected) and len(gateway.calls) == 1,
+        )
+    store, calls = served(
+        gateway_answer=gmr.GatewayAnswer("blocked", "gateway_alias_in_use"),
+        probe_report=Report(True),
+    )
+    outcome = p3a.run_register(store, calls)
+    check(
+        "serving register records an alias in use as BLOCKED gateway_alias_in_use, never probed, nothing removed",
+        outcome.status == "BLOCKED"
+        and outcome.code == "gateway_alias_in_use"
+        and store.finished[-1][1]
+        == {"observed": "registering", "state": "blocked", "failure_code": "gateway_alias_in_use"}
+        and not {"probe", "remove"} & {k for k, _ in calls.log},
+    )
+
+
 def test_register_answers_hold_no_key() -> None:
     for report, remove in (
         (Report(True), gmr.GatewayAnswer("unregistered")),
