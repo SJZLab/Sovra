@@ -31,7 +31,9 @@ entries:
     license: proprietary
     notes: >-
       Two replicas over two nodes with a PodDisruptionBudget; TLS at the pod (uvicorn ssl, 8443);
-      runs as sovra_app under the declared private boundary.
+      runs as sovra_app under the declared private boundary. FTF-0006-F1: Prometheus metrics on the
+      pod's loopback only (127.0.0.1:9464; no Service port, NetworkPolicy opening or ingress route);
+      no OTLP trace export (no collector declared on the boundary's `telemetry` surface).
   - id: factory-web
     kind: factory_process
     owner: factory

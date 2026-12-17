@@ -21,6 +21,16 @@ dependencies = [
     # architecture doc names an alternative YAML library (CLAUDE.md "Default
     # resolution rule" -- match what is already decided elsewhere).
     "pyyaml>=6.0.1,<6.1",
+    # FTF-0006-F1: OpenTelemetry traces and a Prometheus endpoint. FINE_TUNING_FACTORY_RELEASE_1.md
+    # section 4 names Prometheus and OpenTelemetry for observability (Control-plane ruling
+    # 2026-12-17, default resolution rule). Exact pins, each released more than two weeks before
+    # this change; uv.lock hash-locks them. opentelemetry-proto builds the OTLP/HTTP body from
+    # content-free fields only (no OTLP exporter package: export goes through the private
+    # boundary's telemetry surface, packages/security/privacy_boundary.send_boundary_spans).
+    "opentelemetry-api==1.45.3",
+    "opentelemetry-sdk==1.45.3",
+    "opentelemetry-proto==1.45.3",
+    "prometheus-client==0.26.0",
 ]
 
 [tool.uv]

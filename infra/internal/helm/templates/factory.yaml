@@ -241,6 +241,10 @@ spec:
           env:
             - {name: SOVRA_FACTORY_ROLE, value: api}
             - {name: SOVRA_API_PORT, value: "8443"}
+            # FTF-0006-F1: the Prometheus endpoint on the pod's loopback only (no scraper, no
+            # Service port, no NetworkPolicy opening, no ingress route; the API refuses any
+            # non-loopback address). Trace export stays off (no OTEL_EXPORTER_OTLP_ENDPOINT).
+            - {name: SOVRA_METRICS_BIND, value: "127.0.0.1:9464"}
             - {name: SOVRA_API_TLS_CERT_FILE, value: /etc/sovra/tls/tls.crt}
             - {name: SOVRA_API_TLS_KEY_FILE, value: /etc/sovra/tls/tls.key}
             - {name: SOVRA_ENVIRONMENT, value: {{ .Values.settings.environment | quote }}}

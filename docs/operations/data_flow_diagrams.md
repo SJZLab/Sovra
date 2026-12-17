@@ -209,7 +209,32 @@ flowchart LR
   api[Factory API] -->|F21| temporal[(Temporal history)]
   api -->|F34| temporal
   api -->|F22| logs[Process logs and telemetry]
+  api -->|F38| collector[OTLP trace collector]
 ```
+
+FTF-0006-F1 changes to this map (old / new / why):
+
+- **F38, new flow.** Old: the API exported no traces. New: when `OTEL_EXPORTER_OTLP_ENDPOINT` is
+  set, request spans leave over OTLP/HTTP on the `telemetry` surface. Under an enforced boundary the
+  endpoint must be a declared `telemetry` endpoint or the API does not start
+  (`telemetry_endpoint_not_permitted_by_private_boundary`), and each export goes through
+  `send_boundary_spans`, which writes the body only from spans checked as FTF-0903 `span` events.
+  With no boundary it goes through the FTF-H006 guard. Why: the release plan's FTF-0006 Deliver
+  list names OpenTelemetry. Both shipped placements leave the endpoint unset (the `telemetry`
+  surface stays empty), so F38 is off there.
+- **F01, header added.** Old: browser requests to the API carried no trace context. New: each
+  carries a fresh W3C `traceparent` (apps/web/lib/trace_context.ts), and requests to any other
+  origin carry none. The API uses it only as the parent of its server span. It is never identity,
+  never authorization and never a sampling input, and a malformed or oversized value starts a fresh
+  trace (never an error). Why: FTF-0006's test, "a request trace crosses the web/API boundary".
+- **Prometheus `/metrics`, not a flow.** Old: no metrics endpoint. New: the API serves its registry
+  on `SOVRA_METRICS_BIND`, by default `127.0.0.1:9464`. The API refuses any non-loopback address,
+  and compose and the chart pin it to loopback (no published port, Service port, NetworkPolicy
+  opening or ingress route). The listener is reachable only from inside the API's own container
+  or pod, so it crosses no trust boundary and has no flow id. Its labels are closed sets (method,
+  route template, status class). Why: the release plan names Prometheus endpoints, and no scraper
+  is deployed yet. Exposing the listener needs its own task, with a NetworkPolicy that admits only
+  an operator-labelled monitoring namespace.
 
 ## 4. Strict privacy statement
 
@@ -493,6 +518,7 @@ flows:
   F33: {category: control, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Health check of a LiteLLM component binding, through the boundary on gateway"}
   F34: {category: control, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Health check of a Temporal component binding over HTTP, through the boundary on history"}
   F37: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: content, summary: "Client inference requests the serving controller's bounded front relays to the engine on loopback (FTF-1003-P3)"}
+  F38: {category: telemetry, from: api, to: collector, surface: telemetry, trust_boundary: TB7, crosses: telemetry_only, summary: "OTLP/HTTP export of content-free request spans (FTF-0006-F1): ids, a closed name, timestamps, ok or error and an error code; only when OTEL_EXPORTER_OTLP_ENDPOINT names a declared telemetry endpoint, off in both shipped placements"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
 # FTF-H027-P3c-2: boundary measurements. The evidence collector is an operator-run command, never
 # part of the API process. It dials every surface on purpose, so its sites are listed here (what
@@ -575,6 +601,7 @@ call_sites:
   - {module: app.config.docker_local_stack, symbol: _connect_data, transports: [connect_in_boundary, create_connection], route: boundary_or_guard, surface: data, flow: F24, wiring: live}
   - {module: app.config.docker_local_stack, symbol: _connect_gateway, transports: [connect_in_boundary, create_connection], route: boundary_or_guard, surface: gateway, flow: F36, wiring: live}
   - {module: app.config.docker_local_stack, symbol: _connect_history, transports: [connect_in_boundary, create_connection], route: boundary_or_guard, surface: history, flow: F35, wiring: live}
+  - {module: app.config.observability_telemetry, symbol: BoundarySpanExporter, transports: [guarded_fetch_in_boundary, send_boundary_spans], route: boundary, surface: telemetry, flow: F38, wiring: live}
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: trace_source_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: source, flow: F05, wiring: library-only}
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: validate_and_preview_postgres_source, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: library-only, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
   - {module: app.datasets.dataset_source_ingestion_service, symbol: IngestionRuntime, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}

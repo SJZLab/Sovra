@@ -382,6 +382,10 @@ services:
       SOVRA_UPLOAD_S3_BUCKET: sovra-uploads
       SOVRA_UPLOAD_S3_REGION: us-east-1
       SOVRA_UPLOAD_CA_FILE: /etc/sovra/upload-ca/ca.pem
+      # FTF-0006-F1: the Prometheus endpoint, loopback inside the container only (no scraper yet;
+      # the API refuses any non-loopback address). No OTEL_EXPORTER_OTLP_ENDPOINT: trace export is
+      # off until a collector is declared on the boundary's `telemetry` surface.
+      SOVRA_METRICS_BIND: 127.0.0.1:9464
     volumes:
       - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
       - seaweedfs_upload_ca:/etc/sovra/upload-ca:ro
