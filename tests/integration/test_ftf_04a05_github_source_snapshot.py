@@ -77,6 +77,19 @@ from app.target_connectors.target_application_connection_schema import (  # noqa
     TargetApplicationConnection,
 )
 
+# FTF-LOOP-F3-F1: CI selection (scripts/ci_policy.py reads dotted module names from the files a
+# job runs). This suite reaches these through the routes it imports, so a change to any of them
+# selects this job (FTF-LOOP-F3 changed the resolvers and CI skipped it).
+EXERCISES = (
+    "apps.api.app.target_connectors.github_source_snapshot_resolver",
+    "apps.api.app.target_connectors.github_source_snapshot_crud",
+    "apps.api.app.target_connectors.github_branch_ref_resolver",
+    "apps.api.app.target_connectors.github_app_token_read_only_secret_integration",
+    "apps.api.app.target_connectors.github_threads",
+    "apps.api.app.target_connectors.target_application_connection_crud",
+    "apps.api.app.target_connectors.target_source_snapshot_crud",
+    "apps.api.app.target_connectors.snapshot_inventory",
+)
 FAILURES: list[str] = []
 
 
