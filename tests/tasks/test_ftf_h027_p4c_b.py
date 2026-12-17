@@ -313,7 +313,7 @@ SURFACE_CALLS: list[tuple[str, str, Callable[[], Any], Callable[[Any], bool]]] =
         _mlflow_refused,
     ),
     (
-        "preview",
+        "source",
         "S3/MinIO metadata preview",
         lambda: preview.validate_and_preview_s3_minio_source(_S3, policy=POLICY),
         _preview_refused,

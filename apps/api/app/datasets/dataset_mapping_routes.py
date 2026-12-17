@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 from typing import Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from workers.data.dataset_mapping_review import (
@@ -579,6 +580,16 @@ def build_dataset_mapping_router(
         _require_auditable(ctx)
         del organization_id
         payload = await _read_body(request, required=frozenset(), optional=_PROBE_FIELDS)
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(_probe_off_loop, ctx, project_id, dataset_id, payload)
+
+    def _probe_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        dataset_id: uuid.UUID,
+        payload: dict[str, Any],
+    ) -> JSONResponse:
         tenant = TenantContext.from_authorized_context(ctx)
         storage = _storage(storage_factory)
         try:
@@ -624,6 +635,15 @@ def build_dataset_mapping_router(
         _require_auditable(ctx)
         del organization_id
         await _read_body(request, required=frozenset())
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(_worksheets_off_loop, ctx, project_id, dataset_id)
+
+    def _worksheets_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        dataset_id: uuid.UUID,
+    ) -> JSONResponse:
         tenant = TenantContext.from_authorized_context(ctx)
         storage = _storage(storage_factory)
         try:
@@ -668,6 +688,16 @@ def build_dataset_mapping_router(
         del organization_id
         payload = await _read_body(request, required=_MAPPING_FIELDS)
         document = _document(payload["mapping"])
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(_preview_off_loop, ctx, project_id, dataset_id, document)
+
+    def _preview_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        dataset_id: uuid.UUID,
+        document: dict[str, Any],
+    ) -> JSONResponse:
         tenant = TenantContext.from_authorized_context(ctx)
         storage = _storage(storage_factory)
         try:
@@ -793,6 +823,21 @@ def build_dataset_mapping_router(
             body={"mapping": document},
         )
         tenant = TenantContext.from_authorized_context(ctx)
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(
+            _propose_off_loop, ctx, project_id, dataset_id, key, document, digest, tenant
+        )
+
+    def _propose_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        dataset_id: uuid.UUID,
+        key: str,
+        document: dict[str, Any],
+        digest: str,
+        tenant: TenantContext,
+    ) -> JSONResponse:
         storage = _storage(storage_factory)
         try:
             replay = _replay(tenant, ctx, project_id, dataset_id, None, "propose", key, digest)
@@ -878,6 +923,22 @@ def build_dataset_mapping_router(
             body=fields,
         )
         tenant = TenantContext.from_authorized_context(ctx)
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(
+            _approve_off_loop, ctx, project_id, dataset_id, mapping_id, key, fields, digest, tenant
+        )
+
+    def _approve_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        dataset_id: uuid.UUID,
+        mapping_id: uuid.UUID,
+        key: str,
+        fields: dict[str, Any],
+        digest: str,
+        tenant: TenantContext,
+    ) -> JSONResponse:
         storage = _storage(storage_factory)
         try:
             replay = _replay(

@@ -194,16 +194,19 @@ DEFAULT_MAX_PAGE_FETCHES = 10_000
 
 GuardedFetchFn = Callable[..., GuardedResponse]
 
-PREVIEW_SURFACE = "preview"
+# FTF-H027-P3c-3b: the preview reads the customer's own source, so it is a data-source fetch and
+# goes through the boundary on `source`, the surface the ingestion fetches use
+# (app.datasets.source_s3), never on `preview` (which the deployment declares for nothing else).
+SOURCE_SURFACE = "source"
 
 
 def preview_fetch(url: str, policy: ConnectionPolicy, **kwargs: object) -> GuardedResponse:
-    """The preview's default transport (FTF-H027-P4c-B): through the declared private
-    boundary on `preview`. This module already loads the boundary module (through the
+    """The preview's default transport (FTF-H027-P4c-B, FTF-H027-P3c-3b): through the declared
+    private boundary on `source`. This module already loads the boundary module (through the
     storage client), so there is no lazy gate here: the process's cached
     `runtime_private_boundary()` decides, and with no boundary configured this is FTF-H006
     `guarded_fetch` itself. A refusal is `OutboundPolicyError`."""
-    return guarded_fetch_in_boundary(url, policy, surface=PREVIEW_SURFACE, **kwargs)  # type: ignore[arg-type]
+    return guarded_fetch_in_boundary(url, policy, surface=SOURCE_SURFACE, **kwargs)  # type: ignore[arg-type]
 
 
 class S3MinioSourceValidationError(ValueError):

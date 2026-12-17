@@ -205,6 +205,7 @@ def apply_edits(
     name: str | None,
     base_url: str | None,
     secret_ref: str | None,
+    management_secret_ref: str | None = None,
 ) -> bool:
     """The pure, DB-free core of `update_connection`: validates and applies
     any provided subset of `name`/`base_url`/`secret_ref` directly onto an
@@ -233,10 +234,15 @@ def apply_edits(
     if secret_ref is not None:
         connection.secret_ref = validate_secret_ref(secret_ref)
         changed = True
+    if management_secret_ref is not None:
+        # FTF-1006-P3a: the same validation as the inference key's reference
+        connection.management_secret_ref = validate_secret_ref(management_secret_ref)
+        changed = True
 
     if not changed:
         raise LiteLLMConnectionValidationError(
-            "update_connection requires at least one of name/base_url/secret_ref"
+            "update_connection requires at least one of "
+            "name/base_url/secret_ref/management_secret_ref"
         )
     connection.updated_at = _now()
     return changed
@@ -263,6 +269,7 @@ def update_connection(
     name: str | None = None,
     base_url: str | None = None,
     secret_ref: str | None = None,
+    management_secret_ref: str | None = None,
     actor: ActorInfo,
 ) -> LiteLLMConnection:
     """Edits `name`/`base_url`/`secret_ref` (any subset). Refuses to edit a
@@ -270,7 +277,13 @@ def update_connection(
     binding is a closed record, not a draft to keep mutating; a caller
     who genuinely needs a new connection creates one instead."""
     connection = _fetch_or_raise(session, context, connection_id)
-    apply_edits(connection, name=name, base_url=base_url, secret_ref=secret_ref)
+    apply_edits(
+        connection,
+        name=name,
+        base_url=base_url,
+        secret_ref=secret_ref,
+        management_secret_ref=management_secret_ref,
+    )
     write_audit_event(
         session,
         organization_id=context.organization_id,

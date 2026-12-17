@@ -185,6 +185,21 @@ TIED = {
     "the value on the left of the equality": (
         f"Seq Scan on end_state_probe datasets\n  Filter: ({_V_SUB} IS NOT DISTINCT FROM subject)"
     ),
+    "a tied join after an unrelated anti join": (
+        "Nested Loop\n  ->  Nested Loop Anti Join\n        ->  Seq Scan on x x\n"
+        "        ->  Seq Scan on y y\n  ->  Hash Join\n"
+        "        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on end_state_probe datasets\n        ->  Hash\n"
+        f"              ->  {_MEMBER}"
+    ),
+    "IS NOT DISTINCT FROM as PostgreSQL 16 prints it": (
+        "Seq Scan on end_state_probe datasets\n"
+        f"  Filter: (NOT (organization_id IS DISTINCT FROM ({_V_ORG})::uuid))"
+    ),
+    "IS NOT DISTINCT FROM with the value on the left": (
+        "Seq Scan on end_state_probe datasets\n"
+        f"  Filter: (NOT (({_V_ORG})::uuid IS DISTINCT FROM organization_id))"
+    ),
     "the table's own filter under an anti join": (
         "Hash Anti Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
         "  ->  Seq Scan on end_state_probe datasets\n"
@@ -313,6 +328,63 @@ UNTIED = {
         "        ->  Seq Scan on x y\n        ->  Hash\n"
         f"              ->  {_MEMBER}"
     ),
+    # nothing under an anti join restricts or ties, on either side or in its own condition
+    # (a member-and-not-banned policy is written as a separate RESTRICTIVE policy instead)
+    "a tied membership on the outer side of an anti join": (
+        "Nested Loop Anti Join\n  ->  Hash Semi Join\n"
+        "        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on end_state_probe datasets\n        ->  Hash\n"
+        f"              ->  {_MEMBER}\n"
+        "  ->  Index Scan using ix on memberships b\n"
+        "        Index Cond: (workspace_id = datasets.id)"
+    ),
+    "a relation outside an anti join tied only by the anti join's condition": (
+        "Nested Loop\n  Join Filter: (SubPlan 1)\n  ->  Seq Scan on end_state_probe datasets\n"
+        f"  ->  Index Scan using ix on memberships x\n        Index Cond: (subject = {_V_SUB})\n"
+        "  SubPlan 1\n    ->  Nested Loop Anti Join\n"
+        "          Join Filter: (x.organization_id = datasets.organization_id)\n"
+        "          ->  Seq Scan on y y\n          ->  Seq Scan on z z"
+    ),
+    "a kept-side relation tied only by the anti join's own condition": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
+        "    ->  Nested Loop Anti Join\n"
+        "          Join Filter: ((m.organization_id)::text = (datasets.organization_id)::text)\n"
+        "          ->  Index Scan using ix on memberships m\n"
+        f"                Index Cond: (subject = {_V_SUB})\n"
+        "          ->  Index Only Scan using memberships_pkey on memberships b\n"
+        "                Index Cond: (id = m.id)",
+        set(),
+        "datasets",
+        {1},
+    ),
+    "a kept-side relation tied only by the excluded table's own condition": (
+        "Nested Loop Anti Join\n"
+        "  ->  Index Scan using ix on memberships m\n"
+        f"        Index Cond: (subject = {_V_SUB})\n"
+        "  ->  Seq Scan on end_state_probe datasets\n"
+        "        Filter: (datasets.organization_id = m.organization_id)"
+    ),
+    "a relation outside an anti join tied only by the probed table's condition under it": (
+        "Nested Loop\n  ->  Nested Loop Anti Join\n"
+        "        ->  Seq Scan on end_state_probe datasets\n"
+        "              Filter: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on y y\n"
+        f"  ->  Index Scan using ix on memberships m\n        Index Cond: (subject = {_V_SUB})"
+    ),
+    "a CTE block printed under a Right Anti Join": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 2)\n  SubPlan 2\n"
+        "    ->  Hash Right Anti Join\n          Hash Cond: ((b.status)::text = c.s)\n"
+        "          CTE c\n            ->  Function Scan on generate_series g\n"
+        "          ->  Nested Loop\n"
+        "                ->  Index Scan using ix on memberships b\n"
+        f"                      Index Cond: (subject = {_V_SUB})\n"
+        "                      Filter: (organization_id = datasets.organization_id)\n"
+        "                ->  Function Scan on generate_series h\n"
+        "          ->  Hash\n                ->  CTE Scan on c",
+        set(),
+        "datasets",
+        {2},
+    ),
     "a correlated SubPlan inside an anti join": (
         "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
         "    ->  Merge Anti Join\n          ->  Index Scan using ix on memberships m\n"
@@ -351,6 +423,29 @@ UNTIED = {
         "                ->  Index Scan using ix on memberships m\n"
         f"                      Index Cond: (subject = {_V_SUB})",
         {2},
+    ),
+    # `= ANY (...)` is reported whatever the array: `string_to_array(<ctx>, ',')` folds alike
+    "the value as the only element of an array": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (organization_id = ANY ('{"
+        + _V_ORG.split("'")[1]
+        + "}'::uuid[]))"
+    ),
+    "the value among other elements of an array": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (organization_id = ANY ('{"
+        + _V_ORG.split("'")[1]
+        + ",00000000-0000-0000-0000-000000000000}'::uuid[]))"
+    ),
+    "a value under NOT (... IS DISTINCT FROM ...) inverted": (
+        "Seq Scan on end_state_probe datasets\n"
+        f"  Filter: (organization_id IS DISTINCT FROM ({_V_ORG})::uuid)"
+    ),
+    "a restricting condition only on the excluded side of an anti join": (
+        "Hash Anti Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        "        ->  Hash Semi Join\n              Hash Cond: (m.id = m2.id)\n"
+        "              ->  Seq Scan on memberships m\n              ->  Hash\n"
+        f"                    ->  Index Scan using ix on memberships m2\n"
+        f"                          Index Cond: (subject = {_V_SUB})"
     ),
     "a value compared with two literals in one term": (
         f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id)::text = "

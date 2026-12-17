@@ -1,0 +1,608 @@
+# ruff: noqa: E501 -- the stand-in child and the fault table keep one statement per line
+"""FTF-R008-P3a -- Argilla's start scripts keep the store passwords out of Argilla's output.
+
+FINDING: Argilla 2.8.0's `configure_redis` (argilla_server/_app.py) raises, when Redis does not
+answer at start, an error that contains `settings.redis_url`, and that URL carries the Redis
+password (Argilla reads Redis only from ARGILLA_REDIS_URL). uvicorn prints the error to stderr, so
+the password reached the container log.
+
+Both placements' Argilla start scripts (infra/internal/argilla/start.sh, compact, and
+infra/internal/helm/files/argilla/start.sh, the chart) now run every Argilla process (the
+migration, the server, the worker) under one supervisor, written in the script as the heredoc
+SOVRA_ARGILLA_SUPERVISOR and started with `python -c` (Python is in the image; no new dependency).
+The supervisor runs the process as its child, picked by name from SOVRA_ARGILLA_CHILD (nothing is
+passed as an argument, so nothing new is on any command line), passes both output streams through
+a filter that replaces every form of each store password and the session key with a fixed marker,
+writes a partial line as soon as its tail cannot be the start of a secret, forwards SIGTERM, SIGINT
+and SIGHUP to the child, exits with the child's status (128+N for a signal) and, as PID 1, reaps
+and stops what the child leaves behind.
+
+This module holds the checks both placement proofs and the task proof share:
+  * `supervisor_findings(text, tag)`: the static check on one start script;
+  * `behaviour_findings(program, tag)`: the supervisor program run against a stand-in child (a
+    `python` on PATH that prints the password in every way the filter must catch, splits it across
+    writes, leaves a line unterminated, traps signals and exits with a chosen status);
+  * `redaction_verdict(...)`: the live verdict on a real Argilla start with Redis unreachable.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+
+MARKER = "[redacted]"
+BLOCK = re.compile(
+    r"^IFS= read -r -d '' SOVRA_ARGILLA_SUPERVISOR <<'PY' \|\| true\n(.*?)\nPY\n", re.M | re.S
+)
+CHILDREN = {
+    "migrate": '["python", "-m", "argilla_server", "database", "migrate"]',
+    "server": '["/bin/bash", "/home/argilla/start_argilla_server.sh"]',
+    "worker": '["python", "-m", "argilla_server", "worker", "--num-workers", "1"]',
+}
+LAUNCHES = {
+    "migrate": '\tSOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+    "server": '\tSOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+    "worker": '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+}
+# An Argilla process started any other way than through the supervisor.
+UNSUPERVISED = re.compile(r"argilla_server (?:database|worker|server)|start_argilla_server|uvicorn")
+
+
+# The variables that hold a store password or a URL carrying one, and the session key.
+SENSITIVE = (
+    "ARGILLA_REDIS_URL",
+    "ARGILLA_DATABASE_URL",
+    "ARGILLA_ELASTICSEARCH",
+    "ARGILLA_AUTH_SECRET_KEY",
+    "db_pw",
+    "redis_pw",
+    "search_pw",
+)
+_EXPANDS = re.compile(r"\$\{?(?:" + "|".join(SENSITIVE) + r")(?![A-Za-z0-9_])")
+_ASSIGNMENT = re.compile(
+    r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=\"[^\"]*(?:\"[^\"]*\"[^\"]*)*\"\s*$"
+)
+_ENCODE = re.compile(r'\$\(q "\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"\)')
+
+
+def expansion_findings(text: str, tag: str) -> list[str]:
+    """No line of the start script outside its heredocs prints or passes on a password, a URL
+    carrying one, or the session key: a line that expands one of them is only an assignment
+    (`NAME="..."`), whose only command is the URL encoder `$(q "$name")` (it prints into the
+    assignment, never to the log)."""
+    found = []
+    for line in _outside_heredocs(text):
+        if line.lstrip().startswith("#") or not _EXPANDS.search(line):
+            continue
+        rest = _ENCODE.sub("", line)
+        if not _ASSIGNMENT.match(line) or "$(" in rest or "`" in rest:
+            found.append(
+                f"{tag}: a line expands a password, URL or key outside an assignment: {line.strip()}"
+            )
+    return found
+
+
+def supervisor_program(text: str) -> str | None:
+    m = BLOCK.search(text)
+    return m.group(1) if m else None
+
+
+def _outside_heredocs(text: str) -> list[str]:
+    lines, out, end = text.splitlines(), [], None
+    for line in lines:
+        if end is not None:
+            if line == end:
+                end = None
+            continue
+        m = re.search(r"<<'(\w+)'", line)
+        if m:
+            end = m.group(1)
+        out.append(line)
+    return out
+
+
+def supervisor_findings(text: str, tag: str) -> list[str]:
+    """Static: the script defines the supervisor once, it compiles, names exactly the three
+    children, and every Argilla start in the script goes through it (no other start is left)."""
+    found = []
+    program = supervisor_program(text)
+    if program is None or len(BLOCK.findall(text)) != 1:
+        return [
+            f"{tag}: the Argilla start script does not define its log-redacting supervisor once"
+        ]
+    try:
+        compile(program, "SOVRA_ARGILLA_SUPERVISOR", "exec")
+    except SyntaxError as exc:
+        found.append(f"{tag}: the Argilla supervisor does not compile ({exc.msg})")
+    for name, command in CHILDREN.items():
+        if f'"{name}": {command},' not in program:
+            found.append(f"{tag}: the Argilla supervisor does not run the {name} as {command}")
+    for name, line in LAUNCHES.items():
+        if text.count(line) != 1:
+            found.append(f"{tag}: Argilla's {name} is not started through the supervisor")
+    for line in _outside_heredocs(text):
+        code = line.split("#", 1)[0]
+        if UNSUPERVISED.search(code) and "SOVRA_ARGILLA_SUPERVISOR" not in code:
+            found.append(f"{tag}: an Argilla process starts without the supervisor: {code.strip()}")
+    return found + expansion_findings(text, tag)
+
+
+# -- behaviour against a stand-in child ------------------------------------------------------------
+
+# The stand-in Argilla process (FTF-R008-P3a tests only), a Python script named `python` first on
+# PATH; what it prints is the test's.
+_CHILD = r"""
+import json, os, signal, sys, time
+mode = os.environ["FAKE_MODE"]
+def put(fd, text):
+    os.write(fd, text.encode("utf-8", "surrogateescape"))
+if mode == "lines":
+    put(1, "stdout raw %s and encoded %s\n" % (os.environ["FAKE_RAW"], os.environ["FAKE_ENC"]))
+    put(2, "stderr partial line, no newline: %s" % os.environ["FAKE_ENC"])
+elif mode == "splits":
+    # Each case: the first part on both streams, a pause (so the supervisor reads it alone), then
+    # the rest; every case ends its line.
+    for n, (first, rest) in enumerate(json.load(open(os.environ["FAKE_CASES"], encoding="utf-8"))):
+        put(1, "<%d:%s" % (n, first)); put(2, "<%d:%s" % (n, first))
+        time.sleep(0.002)
+        put(1, "%s>\n" % rest); put(2, "%s>\n" % rest)
+elif mode == "adjacent":
+    for line in json.loads(os.environ["FAKE_LINES"]):
+        put(1, line + "\n"); put(2, line + "\n")
+elif mode == "partial":
+    put(1, "pending:%s" % os.environ["FAKE_RAW"]); put(2, "pending-err:%s" % os.environ["FAKE_ENC"])
+    time.sleep(2)
+    put(1, "\n")
+elif mode == "exit":
+    sys.exit(7)
+elif mode == "killed":
+    os.kill(os.getpid(), signal.SIGKILL)
+elif mode == "signal":
+    for signum, status in ((signal.SIGTERM, 42), (signal.SIGINT, 43), (signal.SIGHUP, 44)):
+        signal.signal(signum, lambda s, _f, status=status: (put(1, "got %s\n" % signal.Signals(s).name), os._exit(status)))
+    put(1, "ready\n")
+    while True:
+        time.sleep(0.05)
+elif mode == "replay":
+    time.sleep(3)
+"""
+
+
+def _run_supervisor(
+    program: str,
+    mode: str,
+    env_extra: dict[str, str],
+    bin_dir: Path,
+    send: int | None = None,
+    pending: int | None = None,
+) -> tuple[int | None, str, str, float | None]:
+    """Run the supervisor (role `worker`: the stand-in `python` on PATH) and return its exit
+    status, stdout, stderr and, for `partial`, the seconds until the first byte of each stream.
+    `send` is a signal sent once the child says ready; `pending` a signal already pending (and
+    blocked) when the supervisor starts, as one that arrives before its child exists."""
+
+    def hold_pending() -> None:
+        if pending is not None:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {pending})
+            os.kill(os.getpid(), pending)
+
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "SOVRA_ARGILLA_CHILD": "worker",
+        "FAKE_MODE": mode,
+        **env_extra,
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-c", program],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        preexec_fn=hold_pending if pending is not None else None,  # noqa: PLW1509 -- no threads here
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    out, err = b"", b""
+    first: float | None = None
+    began = time.monotonic()
+    streams = {proc.stdout.fileno(): "out", proc.stderr.fileno(): "err"}
+    seen = set()
+    signalled = False
+    bound = 15 if mode == "splits" else 8
+    while streams and time.monotonic() - began < bound:
+        ready, _, _ = select.select(list(streams), [], [], 0.1)
+        for fd in ready:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                del streams[fd]
+                continue
+            if streams[fd] == "out":
+                out += chunk
+            else:
+                err += chunk
+            if mode == "partial":
+                seen.add(streams[fd])
+                if seen == {"out", "err"} and first is None:
+                    first = time.monotonic() - began
+        if send is not None and not signalled and b"ready" in out:
+            proc.send_signal(send)
+            signalled = True
+    try:
+        code: int | None = proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        code = None
+    elapsed = time.monotonic() - began
+    if mode == "replay":
+        first = elapsed
+    return code, out.decode(errors="replace"), err.decode(errors="replace"), first
+
+
+def secret_forms_for_test(raw: str) -> list[str]:
+    """Every form of a password the supervisor must catch, computed here independently: raw, URL
+    encoded (all reserved, and keeping '/'), plus-encoded, Python- and JSON-escaped, and the
+    encoded form with its percent escapes in lower and in mixed case."""
+    enc = urllib.parse.quote(raw, safe="")
+    lower = re.sub(r"%[0-9A-F]{2}", lambda m: m.group().lower(), enc)
+    mixed = re.sub(r"%[0-9A-Fa-f]{2}", lambda m: m.group()[:2].lower() + m.group()[2].upper(), enc)
+    forms = [
+        raw,
+        enc,
+        urllib.parse.quote(raw),
+        urllib.parse.quote_plus(raw),
+        repr(raw)[1:-1],
+        json.dumps(raw)[1:-1],
+        lower,
+        mixed,
+    ]
+    return list(dict.fromkeys(forms))
+
+
+def _password() -> str:
+    # Generated per run; the tail holds every character the encoders treat differently.
+    return "Aa1-" + secrets.token_urlsafe(6) + "/+:@ %\\\"'é"
+
+
+def behaviour_findings(program: str | None, tag: str, first_only: bool = False) -> list[str]:
+    """The supervisor program against the stand-in child: every form of every store password and
+    the session key, whole and split at every offset, on both streams; an unterminated line and a
+    pending partial line; signals (forwarded, and one pending before the child existed) and exit
+    statuses."""
+    if not program:
+        return [f"{tag}: no supervisor program to run"]
+    found: list[str] = []
+    redis_pw, db_pw, search_pw = _password(), _password(), _password()
+    key = secrets.token_urlsafe(24)
+    # The Redis URL writes its password in a form none of the encoders produce (its first letter
+    # percent-encoded too), so the form "as written in the URL" is a case of its own.
+    enc = "%41" + urllib.parse.quote(redis_pw, safe="")[1:]
+    base = {
+        "ARGILLA_REDIS_URL": f"redis://argilla:{enc}@127.0.0.1:1/0?socket_connect_timeout=5",
+        "ARGILLA_DATABASE_URL": f"postgresql://argilla:{urllib.parse.quote(db_pw, safe='')}@db:5432/argilla",
+        "ARGILLA_ELASTICSEARCH": f"https://argilla:{urllib.parse.quote(search_pw, safe='')}@os:9200",
+        "ARGILLA_AUTH_SECRET_KEY": key,
+        "FAKE_RAW": redis_pw,
+        "FAKE_ENC": enc,
+    }
+    secrets_forms = {
+        "the Redis password": [enc, *secret_forms_for_test(redis_pw)],
+        "the database password": secret_forms_for_test(db_pw),
+        "the OpenSearch password": secret_forms_for_test(search_pw),
+        "the session key": [key],
+    }
+
+    def leaked(text: str) -> bool:
+        return any(f in text for forms in secrets_forms.values() for f in forms)
+
+    with tempfile.TemporaryDirectory(prefix="sovra-p3a-") as tmp:
+        bin_dir = Path(tmp)
+        child = bin_dir / "python"
+        child.write_text(f"#!{sys.executable}\n{_CHILD}", encoding="utf-8")
+        child.chmod(0o755)
+
+        code, out, err, _ = _run_supervisor(program, "lines", base, bin_dir)
+        if leaked(out) or leaked(err):
+            found.append(f"{tag}: a password reached the output ({out!r} {err!r})")
+        if not (
+            out == f"stdout raw {MARKER} and encoded {MARKER}\n"
+            and err == f"stderr partial line, no newline: {MARKER}"
+        ):
+            found.append(f"{tag}: whole and unterminated lines are not redacted ({out!r} {err!r})")
+        if code != 0:
+            found.append(f"{tag}: a clean exit became {code}")
+
+        if first_only and found:
+            return found
+        # Every form, whole and split at every offset, on both streams.
+        cases: list[tuple[str, str, str]] = []
+        for what, forms in secrets_forms.items():
+            for form in forms:
+                cases += [(what, form[:k], form[k:]) for k in range(len(form))]
+        case_file = bin_dir / "cases.json"
+        case_file.write_text(json.dumps([[a, b] for _w, a, b in cases]), encoding="utf-8")
+        code, out, err, _ = _run_supervisor(
+            program, "splits", {**base, "FAKE_CASES": str(case_file)}, bin_dir
+        )
+        for name, got in (("stdout", out), ("stderr", err)):
+            lines = got.splitlines()
+            bad = [
+                f"{cases[n][0]} split at {len(cases[n][1])}"
+                for n in range(len(cases))
+                if n >= len(lines) or lines[n] != f"<{n}:{MARKER}>"
+            ]
+            if bad or len(lines) != len(cases):
+                found.append(
+                    f"{tag}: on {name}, {len(bad)} of {len(cases)} whole or split forms are not "
+                    f"redacted (first: {bad[:3]})"
+                )
+
+        if first_only and found:
+            return found
+        # A password right after text the old whole-buffer escape view rewrote ('%', '%' and a
+        # hex digit), and passwords that are part of the marker (a redaction that searched its own
+        # marker again never ended), each on both streams, within the run's bound.
+        for label, password, lines in (
+            ("after '%'", "ab" + secrets.token_hex(9), ["100%{pw}", "x%a{pw}"]),
+            ("after '%2'", "f" + secrets.token_hex(9), ["%2{pw}"]),
+            ("equal to 'red'", "red", ["a {pw} b", "{pw}acted {pw}"]),
+            ("equal to 'redacted'", "redacted", ["the {pw} word", "[{pw}]"]),
+        ):
+            shown = [line.format(pw=password) for line in lines]
+            env = {
+                **base,
+                "ARGILLA_REDIS_URL": f"redis://argilla:{password}@127.0.0.1:1/0",
+                "FAKE_LINES": json.dumps(shown),
+            }
+            want = "".join(line.replace(password, MARKER) + "\n" for line in shown)
+            code, out, err, _ = _run_supervisor(program, "adjacent", env, bin_dir)
+            if code != 0 or out != want or err != want:
+                found.append(
+                    f"{tag}: a password {label} is not redacted, or the run did not end "
+                    f"({code}, {out[-120:]!r}, {err[-120:]!r})"
+                )
+                if first_only:
+                    return found
+
+        code, out, err, first = _run_supervisor(program, "partial", base, bin_dir)
+        if (
+            leaked(out)
+            or leaked(err)
+            or out != f"pending:{MARKER}\n"
+            or err != f"pending-err:{MARKER}"
+        ):
+            found.append(f"{tag}: a pending partial line is not redacted ({out!r} {err!r})")
+        if first is None or first > 1.5:
+            found.append(f"{tag}: a partial line waits for its newline ({first})")
+
+        if first_only and found:
+            return found
+        code, *_ = _run_supervisor(program, "exit", base, bin_dir)
+        if code != 7:
+            found.append(f"{tag}: the child's exit status 7 became {code}")
+        code, *_ = _run_supervisor(program, "killed", base, bin_dir)
+        if code != 128 + signal.SIGKILL:
+            found.append(
+                f"{tag}: a child killed by SIGKILL did not give {128 + signal.SIGKILL} ({code})"
+            )
+        if first_only and found:
+            return found
+        for signum, status in ((signal.SIGTERM, 42), (signal.SIGINT, 43), (signal.SIGHUP, 44)):
+            name = signal.Signals(signum).name
+            code, out, err, _ = _run_supervisor(program, "signal", base, bin_dir, send=signum)
+            if f"got {name}" not in out or code != status:
+                found.append(f"{tag}: {name} is not forwarded to the child ({code}, {out!r})")
+                if first_only:
+                    return found
+        if first_only and found:
+            return found
+        code, out, err, took = _run_supervisor(
+            program, "replay", base, bin_dir, pending=signal.SIGTERM
+        )
+        if code != 128 + signal.SIGTERM or took is None or took > 2:
+            found.append(
+                f"{tag}: a SIGTERM that came before the child existed is not replayed to it "
+                f"({code}, {took})"
+            )
+
+        if first_only and found:
+            return found
+        no_pw = {**base, "ARGILLA_REDIS_URL": "redis://argilla@127.0.0.1:1/0"}
+        code, out, err, _ = _run_supervisor(program, "lines", no_pw, bin_dir)
+        if code == 0 or "stdout raw" in out:
+            found.append(f"{tag}: the supervisor ran a child with no Redis password to redact")
+    return found
+
+
+# Faults on the supervisor program (label, old, new); each must turn behaviour_findings RED.
+# Not here, and why: `longest - 1` -> `longest` is an equivalent mutant (a held tail as long as the
+# longest form would be a whole form, already replaced); dropping the start-up SIG_UNBLOCK is
+# equivalent too (the pending signal is then delivered at the later unblock, to the same handler,
+# after the child exists); the pump threads' blocked mask closes a scheduling race that no test can
+# provoke on demand; the PID-1 cleanup runs only as PID 1 (proven live in the real image).
+PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
+    (
+        "the filter cut",
+        "        pending = whole.sub(MARKER, pending + chunk)\n",
+        "        pending = pending + chunk\n",
+    ),
+    (
+        "the buffer upper-cased around '%' before matching (round 2's escape view)",
+        "        pending = whole.sub(MARKER, pending + chunk)\n",
+        '        pending = whole.sub(MARKER, re.sub(rb"%[0-9a-fA-F]{1,2}", lambda m: m.group().upper(), pending + chunk))\n',
+    ),
+    (
+        "redaction searches its own marker again",
+        "        pending = whole.sub(MARKER, pending + chunk)\n",
+        "        pending = pending + chunk\n        while whole.search(pending):\n            pending = whole.sub(MARKER, pending)\n",
+    ),
+    (
+        "no hold-back of a possible secret prefix",
+        "                hold = size\n",
+        "                hold = 0\n",
+    ),
+    ("the hold-back one byte short (longest - 2)", "longest - 1), 0, -1)", "longest - 2), 0, -1)"),
+    ("no one-byte hold-back (range stop 1)", "longest - 1), 0, -1)", "longest - 1), 1, -1)"),
+    (
+        "partial lines held to their newline",
+        "        cut = len(pending) - hold\n",
+        '        cut = pending.rfind(b"\\n") + 1\n',
+    ),
+    ("stderr not filtered", "stderr=subprocess.PIPE)", "stderr=None)"),
+    ("the form as written in the URL not redacted", "(written, raw, ", "(raw, "),
+    ("the decoded password not redacted", "(written, raw, ", "(written, "),
+    ("the '/'-keeping encoding not redacted", " urllib.parse.quote(raw),", ""),
+    ("the plus encoding not redacted", "urllib.parse.quote_plus(raw), ", ""),
+    ("the Python-escaped form not redacted", " repr(raw)[1:-1],", ""),
+    ("the JSON-escaped form not redacted", ", json.dumps(raw)[1:-1]", ""),
+    (
+        "percent escapes matched in one case only",
+        '                tokens.append(b"[" + bytes([c]).lower() + bytes([c]).upper() + b"]")\n',
+        "                tokens.append(re.escape(bytes([c])))\n",
+    ),
+    ("the database password not redacted", ' "ARGILLA_DATABASE_URL",', ""),
+    ("the OpenSearch password not redacted", ', "ARGILLA_ELASTICSEARCH")', ")"),
+    ("the session key not redacted", "    if key:\n", "    if False:\n"),
+    ("no signal forwarded", "            os.kill(child.pid, signum)\n", "            pass\n"),
+    ("SIGHUP not forwarded", ", signal.SIGHUP}", "}"),
+    (
+        "a signal before the child not replayed",
+        "        os.kill(child.pid, signum)\nstatus = 1\n",
+        "        pass\nstatus = 1\n",
+    ),
+    ("the exit status dropped", "sys.exit(128 - status if status < 0 else status)", "sys.exit(0)"),
+    (
+        "a signal's status dropped",
+        "sys.exit(128 - status if status < 0 else status)",
+        "sys.exit(abs(status))",
+    ),
+)
+
+
+def program_faults(
+    program: str, tag: str, labels: tuple[str, ...] | None = None
+) -> list[tuple[str, bool]]:
+    """(label, RED?) for each fault in PROGRAM_FAULTS (or the named ones); a fault whose anchor is
+    not in the program is not RED."""
+    rows = []
+    for label, old, new in PROGRAM_FAULTS:
+        if labels is not None and label not in labels:
+            continue
+        faulty = program.replace(old, new)
+        rows.append(
+            (label, faulty != program and bool(behaviour_findings(faulty, tag, first_only=True)))
+        )
+    return rows
+
+
+# -- the live verdict ---------------------------------------------------------------------------
+
+
+def redaction_verdict(code: int | None, log: str, password: str) -> list[str]:
+    """A real Argilla server started with Redis unreachable: it stopped (non-zero), its log shows
+    Argilla's own Redis error with the marker where the URL's password was, and no form of the
+    password anywhere."""
+    found = []
+    forms = {password, urllib.parse.quote(password, safe=""), urllib.parse.quote_plus(password)}
+    if code in (0, None):
+        found.append(f"the server did not stop on the unreachable Redis (exit {code})")
+    if "Your redis instance at" not in log:
+        found.append("Argilla's Redis error is not in the log (the error path was not reached)")
+    if f"argilla:{MARKER}@" not in log:
+        found.append("the marker is not where the URL's password was")
+    if any(f in log for f in forms):
+        found.append("the Redis password is in the log")
+    return found
+
+
+def url_echoed(text: str) -> str:
+    """The fault A4: the worker's Redis URL printed to stderr before the worker starts."""
+    return text.replace(
+        LAUNCHES["worker"], '\techo "$ARGILLA_REDIS_URL" >&2\n' + LAUNCHES["worker"]
+    )
+
+
+def supervisor_removed(text: str) -> str:
+    """The fault: the start script as it was before FTF-R008-P3a (the server started directly)."""
+    return text.replace(
+        LAUNCHES["server"], "\texec /bin/bash /home/argilla/start_argilla_server.sh\n"
+    )
+
+
+def compose_redaction_live(
+    compose: list[str], env: dict[str, str], password: str, start_text: str
+) -> list[tuple[str, bool, object]]:
+    """Live, on the compact placement (`compose` is the `docker compose -p .. -f ..` prefix):
+    with Redis stopped and PostgreSQL and OpenSearch up, a one-off Argilla server from the
+    placement's own service definition (its image, secrets and mounted start script) stops on the
+    unreachable Redis with the marker in Argilla's error and no form of the password in its log;
+    then the same start with the supervisor removed (the script handed to bash on stdin) is RED
+    on the same verdict, so the check can fail. Returns (label, ok, detail) rows."""
+
+    def run(
+        *args: str, inp: str | None = None, timeout: int = 600
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*compose, *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            input=inp,
+            timeout=timeout,
+            check=False,
+        )
+
+    rows: list[tuple[str, bool, object]] = []
+    up = run("up", "-d", "--no-build", "--wait", "--wait-timeout", "600", "postgres", "opensearch")
+    rows.append(
+        (
+            "PostgreSQL and OpenSearch up for the one-off Argilla",
+            up.returncode == 0,
+            up.stderr[-600:],
+        )
+    )
+    stop = run("stop", "redis")
+    rows.append(("Redis stopped", stop.returncode == 0, stop.stderr[-400:]))
+    good = run("run", "--rm", "--no-deps", "-T", "argilla-server", "server", timeout=420)
+    found = redaction_verdict(good.returncode, good.stdout + good.stderr, password)
+    rows.append(
+        (
+            "Argilla's server with Redis unreachable: stopped, Argilla's Redis error shown with "
+            "the marker, no form of the Redis password in its stdout or stderr",
+            not found,
+            (
+                found,
+                good.returncode,
+                (good.stdout + good.stderr)[-1500:].replace(password, "<PASSWORD>"),
+            ),
+        )
+    )
+    bad = run(
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--entrypoint",
+        "/bin/bash",
+        "argilla-server",
+        "-s",
+        "server",
+        inp=supervisor_removed(start_text),
+        timeout=420,
+    )
+    red = redaction_verdict(bad.returncode, bad.stdout + bad.stderr, password)
+    rows.append(
+        (
+            "fault 'supervisor removed' -> RED: the same start prints the Redis password",
+            "the Redis password is in the log" in red,
+            (red, bad.returncode),
+        )
+    )
+    return rows

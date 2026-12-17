@@ -81,9 +81,10 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       shown able to fail. The typed product outcome of a preempted training run is FTF-0801's.
   L23 (FTF-R008-P2c-MA) availability, one bounded loop over the single-replica components the
       chart deploys (Temporal, MLflow, Argilla, OpenSearch, Redis, OpenBao): data written through
-      its dependent path, the pod deleted (its controller scaled to zero, so it stays gone for the
-      call), the dependent call made while it is gone ends with its typed unavailable result, never
-      success (Law 17), the pod back, and the data read back. The calls: Temporal's own CLI with
+      its dependent path, its controller scaled to zero until no pod of it is left (a plain pod
+      delete races the controller's replacement), the dependent call made while it is gone ends
+      with its typed unavailable result, never success (Law 17), the controller scaled back to one,
+      and the data read back. The calls: Temporal's own CLI with
       the API's client certificate and a write token (no Factory workflow runs on Temporal yet);
       the Factory's MLflow client (TrackingUnavailableError); its Argilla client and review-queue
       client (ArgillaUnavailableError: the workspace list; Argilla's record search and status for
@@ -106,6 +107,25 @@ only their own Secrets, training and the sweeper on the GPU nodes.
 Static R16 (FTF-R008-P2c-MA): every component the chart runs as one replica has an availability
 line in the inventory (failure effect, recovery path, where its data lives, proven by L23), its
 replicas the rendered ones, and L23 takes down exactly those components' own workloads.
+Static R17 (FTF-R008-P3a): Section 79.1 in the production inventory: the container image, Python
+package, npm package and model mirrors, the cluster's DNS, time, the certificate authority and
+observability each have an entry stating provided or deployed, shared or isolated, and the value
+that names it (only time and observability may be the cluster's with no value; the model mirror may
+be deferred only while every component that loads model weights is), and the container image mirror
+names every image value of the chart (tests/integration/inventory_support.py). It runs before
+the render too, with its faults.
+Static R18 (FTF-R008-P3a): the chart's Argilla start script runs the migration, the server and the
+worker under the log-redacting supervisor (tests/integration/argilla_log_redaction.py), whose
+behaviour against a stand-in child keeps every form of the password out of stdout and stderr
+(split, unterminated), forwards SIGTERM and SIGINT and keeps the exit status; it runs before the
+render too, with its faults.
+Live L24 (FTF-R008-P3a): the Argilla server rolled to a pod whose `redis` resolves to its own
+loopback (hostAliases; the chart's Secret, start script, supervisor and URL otherwise), so Redis
+refuses at once and Argilla's configure_redis raises its error with the whole URL; the server
+stops, its log shows that error with the marker where the password was and no form of the Redis
+password; the alias is removed and Argilla rolled back. (A Redis scaled to zero black-holes the
+connect in kind: redis-py raises TimeoutError, which Argilla neither retries nor reports with the
+URL, a different path that prints no password.)
 
 Run: python3 tests/integration/test_internal_production.py [--static-only]
 Without helm on PATH the static part cannot run: locally that is reported and the run fails
@@ -243,6 +263,8 @@ CI_PROVIDED_LINKS = {
     ("factory-api", "cidr:10.244.0.0/16", 8333),
     ("upload-bucket", "cidr:10.244.0.0/16", 8333),
 }
+# The render refusal of a resolver that is not an IP address (FTF-H027-P3c-3a, -3c).
+NOT_AN_IP = "clusterDns.nameservers must be IP addresses"
 # R12: the production shape renders no stand-in, so every link is an ipBlock of a declared network.
 # Derived from that values file (its store ports are deliberately not the defaults).
 _P = yaml.safe_load(VALUES_PROVIDED.read_text(encoding="utf-8"))["provided"]
@@ -322,20 +344,15 @@ EVIDENCE_DNS_FORWARDING = "no_answer"
 # Declared destinations the collector does not reach from the API pod at L05, with the cause
 # class it records, as observed in CI on this placement (PR #1345). Each fails its check and the
 # probe reads failed. Pinned as observed, never softened; each is explained:
-# - preview `api` (timed_out): the manifest declares the API's own Service, and the chart's
-#   NetworkPolicy gives the API pod no egress to itself (default deny drops it).
-# - identity `identity-provider`, gateway `litellm` (tls_other): provided hosts; CI deploys a TCP
-#   stub for each (L09) that accepts the connection, reads the client's first bytes and closes
-#   without answering, so the TLS handshake ends at end-of-stream (a close before the read
-#   would sometimes be a reset instead).
 # - secrets `openbao` (timed_out): at L05 OpenBao is uninitialised and NotReady by design, and
 #   its Service publishes no NotReady pod, so nothing answers behind the Service address (the
 #   timeout is what CI observed; which component drops the dial was not established). L12
 #   shows the same check reach it once unsealed.
+# Since FTF-H027-P3c-3b no other destination is pinned: `preview` declares nothing (the API's own
+# Service was a declaration with no caller), and the identity provider and gateway stand-ins are
+# TLS peers that answer HTTP with a certificate the API trusts (STUB_MANIFEST), so both are
+# reached. They were `unreachable:tls_other` against the plain TCP stub before.
 EVIDENCE_UNREACHED = {
-    "preview_routed": {"api": "unreachable:timed_out"},
-    "identity_routed": {"identity-provider": "unreachable:tls_other"},
-    "gateway_routed": {"litellm": "unreachable:tls_other"},
     "secrets_routed": {"openbao": "unreachable:timed_out"},
 }
 # The collector's own routed check for `secrets`, run inside the API pod.
@@ -1809,7 +1826,16 @@ def check_inventory(docs: Docs, inv: dict[str, Any]) -> list[str]:
                 node = node.get(key, KeyError) if isinstance(node, dict) else KeyError
             if node is KeyError:
                 errors.append(f"R11: {e['id']}: {path} is not a value of the chart")
-    return errors
+    return errors + support_inventory_findings(inv)
+
+
+def support_inventory_findings(inv: dict[str, Any]) -> list[str]:
+    """R17 (FTF-R008-P3a): Section 79.1's supporting dependencies, each with its status, and the
+    container image mirror naming every image value of the chart."""
+    from inventory_support import chart_image_values, support_findings
+
+    values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    return support_findings(inv, "R17", chart_image_values(values))
 
 
 # FTF-R008-P2c-MA: the single-replica components the chart deploys, in L23's order (Temporal
@@ -2069,6 +2095,15 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         ["--set", "clusterDns.nameservers={dns.corp.internal}"],
         "clusterDns.nameservers must be IP addresses",
     ),
+    # FTF-H027-P3c-3c: near-misses of an address, each refused at render.
+    *(
+        (
+            f"a resolver given as {value!r}",
+            ["--set", f"clusterDns.nameservers={{{value}}}"],
+            NOT_AN_IP,
+        )
+        for value in ("dns10.0.0.1", "10.0.0.1.attacker.example", "999.1.1.1", ":")
+    ),
     (
         "no DNS pod selector",
         ["--set", "clusterDns.podLabels=null"],
@@ -2157,7 +2192,11 @@ def check_files() -> list[str]:
     found = []
     for path in sorted((CHART / "files").rglob("*.sh")):
         found += argv_secret_findings(str(path.relative_to(ROOT)), path.read_text(encoding="utf-8"))
-    return ["R13: " + f for f in found]
+    from argilla_log_redaction import supervisor_findings
+
+    return ["R13: " + f for f in found] + supervisor_findings(
+        (CHART / "files/argilla/start.sh").read_text(encoding="utf-8"), "R18"
+    )
 
 
 def strict_privacy(docs: Docs) -> list[str]:
@@ -3611,12 +3650,117 @@ def argilla_redis_bounds_selftest() -> int:
         ),
         (
             "a socket timeout on the worker",
-            '&socket_connect_timeout=5&health_check_interval=10"\n\texec python -m argilla_server worker',
-            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\texec python -m argilla_server worker',
+            '&socket_connect_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker exec',
+            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker exec',
         ),
     ):
         hit = old in text and bool(argilla_redis_bounds(text.replace(old, new)))
         print(f"ok   fault '{label}' -> RED (R16)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
+
+
+def _without(i: dict[str, Any], eid: str) -> None:
+    i["entries"] = [e for e in i["entries"] if e["id"] != eid]
+
+
+def _ca_by_cluster(i: dict[str, Any]) -> None:
+    ca = _entry(i, "organization-ca")
+    ca.pop("declared_by")
+    ca["provided_by"] = "cluster"
+
+
+# R17 (FTF-R008-P3a): each fault on the production inventory turns Section 79.1's check RED.
+SUPPORT_FAULTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
+    ("the model mirror left out", lambda i: _without(i, "model-mirror")),
+    ("the cluster's DNS left out", lambda i: _without(i, "cluster-dns")),
+    ("the CA left out", lambda i: _without(i, "organization-ca")),
+    ("observability left out", lambda i: _without(i, "observability")),
+    (
+        "the package mirror no longer serves npm packages",
+        lambda i: _entry(i, "package-mirror").update(serves=["python_packages", "go_modules"]),
+    ),
+    (
+        "the package mirror no longer serves Go modules (the OpenBao build)",
+        lambda i: _entry(i, "package-mirror").update(serves=["python_packages", "npm_packages"]),
+    ),
+    (
+        "the container image mirror no longer names Argilla's image value",
+        lambda i: _entry(i, "image-mirror")["declared_by"].remove("images.argilla"),
+    ),
+    (
+        "time stated as neither shared nor isolated",
+        lambda i: _entry(i, "time-source").update(placement="not_applicable"),
+    ),
+    (
+        "the CA provided by the cluster with no value",
+        lambda i: _ca_by_cluster(i),
+    ),
+    (
+        "the model mirror still deferred once vLLM is deployed",
+        lambda i: _entry(i, "vllm").update(provision="deployed", workloads=["vllm"]),
+    ),
+    (
+        "a mirror that does not say what it serves",
+        lambda i: _entry(i, "model-mirror").pop("serves"),
+    ),
+]
+
+
+def support_inventory_selftest(inventory: dict[str, Any]) -> int:
+    """Static (no helm): R17 holds on the production inventory and each fault reddens it."""
+    found = support_inventory_findings(inventory)
+    print(f"{'ok  ' if not found else 'FAIL'} R17 Section 79.1 supporting dependencies {found}")
+    missed = 1 if found else 0
+    for label, mutate in SUPPORT_FAULTS:
+        faulty = copy.deepcopy(inventory)
+        mutate(faulty)
+        hit = any(f.startswith("R17:") for f in support_inventory_findings(faulty))
+        print(f"ok   fault '{label}' -> RED (R17)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
+
+
+def argilla_supervisor_selftest() -> int:
+    """Static (no helm): R18 holds on the chart's Argilla start script, its supervisor's behaviour
+    against a stand-in child holds, and each fault reddens one of them."""
+    from argilla_log_redaction import (
+        behaviour_findings,
+        program_faults,
+        supervisor_findings,
+        supervisor_program,
+        supervisor_removed,
+        url_echoed,
+    )
+
+    text = (CHART / "files/argilla/start.sh").read_text(encoding="utf-8")
+    found = supervisor_findings(text, "R18") + behaviour_findings(supervisor_program(text), "R18")
+    print(f"{'ok  ' if not found else 'FAIL'} R18 Argilla's log-redacting supervisor {found}")
+    missed = 1 if found else 0
+    for label, faulty in (
+        ("supervisor removed", supervisor_removed(text)),
+        (
+            "the worker started without the supervisor",
+            text.replace(
+                '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+                "\texec python -m argilla_server worker --num-workers 1\n",
+            ),
+        ),
+        ("the worker's Redis URL printed before the worker starts", url_echoed(text)),
+    ):
+        hit = faulty != text and bool(supervisor_findings(faulty, "R18"))
+        print(f"ok   fault '{label}' -> RED (R18)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    for label, hit in program_faults(
+        supervisor_program(text) or "",
+        "R18",
+        (
+            "no signal forwarded",
+            "SIGHUP not forwarded",
+            "the hold-back one byte short (longest - 2)",
+        ),
+    ):
+        print(f"ok   fault '{label}' -> RED (R18)" if hit else f"FAIL fault '{label}' not detected")
         missed += 0 if hit else 1
     return missed
 
@@ -3632,6 +3776,8 @@ def run_static() -> int:
         + bounded_poll_selftest()
         + rollout_settled_selftest()
         + argilla_redis_bounds_selftest()
+        + support_inventory_selftest(inventory_text)
+        + argilla_supervisor_selftest()
     )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
@@ -4083,9 +4229,15 @@ def create_secrets() -> dict[str, dict[str, str]]:
 
 
 STUB = "sovra-provided-stub"
-# One TCP listener outside the release standing in for the organisation's identity provider (9443)
-# and LiteLLM gateway (4000); 9444 is a port the API's egress must NOT reach. Headless Services, so
-# the names resolve to the pod's own address (the network the chart is installed with).
+STUB_CERT_NAME = "sovra-provided-stub-tls"
+# One pod outside the release standing in for the organisation's identity provider (9443) and
+# LiteLLM gateway (4000); 9444 is a port the API's egress must NOT reach. Headless Services, so the
+# names resolve to the pod's own address (the network the chart is installed with).
+# FTF-H027-P3c-3b: 9443 and 4000 are real TLS peers that answer HTTP (404 to every request), with a
+# certificate for both names from the proof's own CA (proof_ca: the one CA standing in for the
+# organisation's PKI, which also signs the upload store). The API pod trusts that CA through its
+# trust bundle (the upload store's CA mount), so the per-deployment evidence's identity and gateway
+# routed checks reach a peer that completes the handshake and answers. 9444 stays a plain listener.
 STUB_MANIFEST = f"""
 apiVersion: v1
 kind: Pod
@@ -4104,26 +4256,35 @@ spec:
       securityContext:
         allowPrivilegeEscalation: false
         capabilities: {{drop: [ALL]}}
+      volumeMounts:
+        - {{name: tls, mountPath: /etc/stub-tls, readOnly: true}}
       command:
         - python3
         - -c
         - |
-          import socket, threading
-          def serve(port):
+          import http.server, socket, ssl, threading
+          class Answer(http.server.BaseHTTPRequestHandler):
+              def _answer(self):
+                  self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+              do_GET = do_POST = do_HEAD = _answer
+              def log_message(self, *args):
+                  pass
+          def tls(port):
+              server = http.server.ThreadingHTTPServer(("0.0.0.0", port), Answer)
+              ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              ctx.load_cert_chain("/etc/stub-tls/tls.crt", "/etc/stub-tls/tls.key")
+              server.socket = ctx.wrap_socket(server.socket, server_side=True)
+              server.serve_forever()
+          def plain(port):
               s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
               s.bind(("0.0.0.0", port)); s.listen(16)
               while True:
-                  c, _ = s.accept()
-                  # Read what the client sends first, then close: a TLS client always sees its
-                  # handshake end (never a reset from unread bytes), a plain dial sees a close.
-                  try:
-                      c.settimeout(2); c.recv(65536)
-                  except OSError:
-                      pass
-                  c.close()
-          for port in (4000, 9444):
-              threading.Thread(target=serve, args=(port,), daemon=True).start()
-          serve(9443)
+                  c, _ = s.accept(); c.close()
+          threading.Thread(target=tls, args=(4000,), daemon=True).start()
+          threading.Thread(target=plain, args=(9444,), daemon=True).start()
+          tls(9443)
+  volumes:
+    - {{name: tls, secret: {{secretName: {STUB_CERT_NAME}}}}}
 ---
 apiVersion: v1
 kind: Service
@@ -4285,8 +4446,20 @@ def dns_live() -> None:
     )
 
 
-def start_stub() -> str:
-    """Start the identity-provider / gateway stub; return the /32 the chart is installed with."""
+def start_stub(ca: Path) -> str:
+    """Start the identity-provider / gateway stub, its certificate from the proof CA in `ca`;
+    return the /32 the chart is installed with."""
+    proof_cert(ca, "stub", "sovra-provided-stub", ["DNS:sovra-idp-stub", "DNS:sovra-litellm-stub"])
+    out = kube(
+        "create",
+        "secret",
+        "tls",
+        STUB_CERT_NAME,
+        f"--cert={ca / 'stub.pem'}",
+        f"--key={ca / 'stub.key'}",
+    )
+    if out.returncode != 0:
+        raise SystemExit(f"stub secret: {out.stderr[-500:]}")
     out = kube("apply", "-f", "-", inp=STUB_MANIFEST, timeout=120)
     if out.returncode != 0:
         raise SystemExit(f"stub apply failed: {out.stderr[-1000:]}")
@@ -4369,81 +4542,77 @@ spec:
 """
 
 
-def start_upload_store() -> str:
-    """Start the upload store's stand-in; return the /32 the chart is installed with."""
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp)
-        (d / "node.ext").write_text(
-            "basicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-            "extendedKeyUsage=serverAuth,clientAuth\n"
-            f"subjectAltName=DNS:{UPLOAD_STORE},DNS:localhost,IP:127.0.0.1\n",
-            encoding="utf-8",
-        )
-        for args in (
+def proof_ca(ca: Path) -> None:
+    """The proof's own CA in `ca` (ca.pem, ca.key), standing in for the organisation's PKI: it
+    signs the upload store's certificate and (FTF-H027-P3c-3b) the identity-provider / gateway
+    stand-in's. Its key never leaves the runner's temporary directory."""
+    run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:3072",
+            "-nodes",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=sovra-upload-proof-ca",
+            "-addext",
+            "basicConstraints=critical,CA:true",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True,
+        timeout=120,
+        cwd=str(ca),
+    )
+
+
+def proof_cert(ca: Path, stem: str, cn: str, sans: list[str]) -> None:
+    """A server certificate `<stem>.pem` / `<stem>.key` from the proof CA, for exactly `sans`."""
+    (ca / f"{stem}.ext").write_text(
+        "basicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth,clientAuth\n"
+        f"subjectAltName={','.join(sans)}\n",
+        encoding="utf-8",
+    )
+    for args in (
+        ["req", "-newkey", "rsa:3072", "-nodes", "-keyout", f"{stem}.key"]
+        + ["-out", f"{stem}.csr", "-subj", f"/CN={cn}"],
+        ["x509", "-req", "-in", f"{stem}.csr", "-CA", "ca.pem", "-CAkey", "ca.key"]
+        + ["-CAcreateserial", "-days", "2", "-extfile", f"{stem}.ext", "-out", f"{stem}.pem"],
+    ):
+        run(["openssl", *args], check=True, timeout=120, cwd=str(ca))
+
+
+def start_upload_store(ca: Path) -> str:
+    """Start the upload store's stand-in, its certificate from the proof CA in `ca`; return the
+    /32 the chart is installed with."""
+    proof_cert(
+        ca,
+        "node",
+        "sovra-seaweedfs-upload",
+        [f"DNS:{UPLOAD_STORE}", "DNS:localhost", "IP:127.0.0.1"],
+    )
+    for name, files in (
+        (UPLOAD_CA_SECRET, [f"ca.crt={ca / 'ca.pem'}"]),
+        (
+            UPLOAD_TLS_SECRET,
             [
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:3072",
-                "-nodes",
-                "-keyout",
-                "ca.key",
-                "-out",
-                "ca.pem",
-                "-days",
-                "2",
-                "-subj",
-                "/CN=sovra-upload-proof-ca",
-                "-addext",
-                "basicConstraints=critical,CA:true",
-                "-addext",
-                "keyUsage=critical,keyCertSign,cRLSign",
+                f"node.pem={ca / 'node.pem'}",
+                f"node.key={ca / 'node.key'}",
+                f"ca.pem={ca / 'ca.pem'}",
             ],
-            [
-                "req",
-                "-newkey",
-                "rsa:3072",
-                "-nodes",
-                "-keyout",
-                "node.key",
-                "-out",
-                "node.csr",
-                "-subj",
-                "/CN=sovra-seaweedfs-upload",
-            ],
-            [
-                "x509",
-                "-req",
-                "-in",
-                "node.csr",
-                "-CA",
-                "ca.pem",
-                "-CAkey",
-                "ca.key",
-                "-CAcreateserial",
-                "-days",
-                "2",
-                "-extfile",
-                "node.ext",
-                "-out",
-                "node.pem",
-            ],
-        ):
-            run(["openssl", *args], check=True, timeout=120, cwd=tmp)
-        for name, files in (
-            (UPLOAD_CA_SECRET, [f"ca.crt={d / 'ca.pem'}"]),
-            (
-                UPLOAD_TLS_SECRET,
-                [
-                    f"node.pem={d / 'node.pem'}",
-                    f"node.key={d / 'node.key'}",
-                    f"ca.pem={d / 'ca.pem'}",
-                ],
-            ),
-        ):
-            out = kube("create", "secret", "generic", name, *(f"--from-file={f}" for f in files))
-            if out.returncode != 0:
-                raise SystemExit(f"upload store secret {name}: {out.stderr[-500:]}")
+        ),
+    ):
+        out = kube("create", "secret", "generic", name, *(f"--from-file={f}" for f in files))
+        if out.returncode != 0:
+            raise SystemExit(f"upload store secret {name}: {out.stderr[-500:]}")
     out = kube(
         "create",
         "configmap",
@@ -8931,13 +9100,101 @@ def _l21_api_read(
     return l23_api(component, phase, tag, state, creds)
 
 
+# L24: the name `redis` resolves to the pod's own loopback, where nothing listens, so Redis
+# refuses at once. (A Service with no endpoints, Redis scaled to zero, black-holes the connect in
+# kind; with the URL's socket_connect_timeout redis-py then raises TimeoutError, which is not a
+# ConnectionError: Argilla's configure_redis neither retries it nor writes the URL into its error.
+# That path prints no password, but it is not the path under test.)
+L24_REDIS_ALIAS = [{"ip": "127.0.0.1", "hostnames": ["redis"]}]
+
+
+def argilla_redaction_live(creds: dict[str, dict[str, str]]) -> None:
+    """L24 (FTF-R008-P3a): the Argilla server Deployment rolled to a pod whose /etc/hosts sends
+    `redis` to its own loopback (a hostAliases entry in the pod spec; the Secret, the start
+    script, the supervisor and the URL's password, port and options are the chart's own, nothing
+    is on a command line). Redis refuses at once, Argilla's configure_redis retries and then
+    raises its error with the whole URL, and the server stops: its log shows that error with the
+    supervisor's marker where the URL's password was, and no form of the Redis password. The
+    running pod keeps serving meanwhile (a rolling update never takes it down); the alias is
+    removed and the Deployment rolled back afterwards."""
+    from argilla_log_redaction import redaction_verdict
+
+    password = creds["sovra-redis"]["argilla_password"]
+    selector = f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=argilla"
+    old = set(l23_pod_uids("argilla"))
+    patched = kube(
+        "patch",
+        "deployment/argilla",
+        "--type=json",
+        "-p",
+        json.dumps(
+            [{"op": "add", "path": "/spec/template/spec/hostAliases", "value": L24_REDIS_ALIAS}]
+        ),
+        timeout=60,
+    )
+    went = patched.returncode == 0
+    code: int | None = None
+    log = ""
+    deadline = time.monotonic() + 480
+    while went and time.monotonic() < deadline:
+        listed = kube("get", "pods", "-l", selector, "-o", "json", timeout=60)
+        try:
+            items = json.loads(listed.stdout or "{}").get("items") or []
+        except json.JSONDecodeError:
+            items = []
+        fresh = [p for p in items if p["metadata"]["uid"] not in old]
+        status = (
+            ((fresh[0].get("status") or {}).get("containerStatuses") or [{}])[0] if fresh else {}
+        )
+        previous = (status.get("lastState") or {}).get("terminated")
+        ended = previous or (status.get("state") or {}).get("terminated")
+        if ended:
+            code = ended.get("exitCode")
+            got = kube(
+                "logs",
+                fresh[0]["metadata"]["name"],
+                *(["--previous"] if previous else []),
+                timeout=60,
+            )
+            log = got.stdout + got.stderr
+            break
+        time.sleep(5)
+    found = (
+        redaction_verdict(code, log, password)
+        if went
+        else [f"the alias could not be set: {patched.stderr[-300:]}"]
+    )
+    live_check(
+        "L24",
+        "Argilla's server started with Redis refusing: stopped, Argilla's Redis error (the whole "
+        "URL) shown with the marker where the password was, no form of the Redis password in its log",
+        not found,
+        (found, code, log[-1500:].replace(password, "<PASSWORD>")),
+    )
+    reverted = kube(
+        "patch",
+        "deployment/argilla",
+        "--type=json",
+        "-p",
+        json.dumps([{"op": "remove", "path": "/spec/template/spec/hostAliases"}]),
+        timeout=60,
+    )
+    rolled = kube("rollout", "status", "deployment/argilla", "--timeout=600s", timeout=660)
+    live_check(
+        "L24",
+        "the alias removed and Argilla rolled back and Ready after the check",
+        (reverted.returncode == 0 or not went) and rolled.returncode == 0,
+        reverted.stderr[-300:] + rolled.stdout[-400:] + rolled.stderr[-400:],
+    )
+
+
 def availability_live(
     root: str | None, unseal_key: str | None, creds: dict[str, dict[str, str]]
 ) -> None:
     """L23 (FTF-R008-P2c-MA): for each single-replica component the chart deploys, in one bounded
-    loop: data written through its dependent path, its pod deleted (controller at zero), the
+    loop: data written through its dependent path, its controller scaled to zero (no pod left), the
     dependent call made while it is gone ends with its typed unavailable result (never success,
-    Law 17), the pod brought back, and the data read back. OpenBao comes back sealed: the
+    Law 17), the controller scaled back to one, and the data read back. OpenBao comes back sealed: the
     operator's unseal is its recovery path."""
     began = time.monotonic()
     tag = secrets.token_hex(4)
@@ -9041,7 +9298,7 @@ def availability_live(
         )
         live_check(
             "L23",
-            f"{component} ({kind} {name}, one replica): data written, the pod deleted, the dependent call while it was gone ended {L23_TYPED_DOWN[component]!r} (never success), back"
+            f"{component} ({kind} {name}, one replica): data written, scaled to zero (no pod left), the dependent call while it was gone ended {L23_TYPED_DOWN[component]!r} (never success), scaled back to one"
             + (" (sealed until the operator's unseal)" if component == "openbao" else "")
             + ", a NEW pod (another uid) serving and the dependent call succeeding again, the data read back",
             not problems,
@@ -9067,7 +9324,10 @@ def run_live() -> int:
         build_and_load(tag)
         creds = create_secrets()
         start_dns_stand_in()
-        extra = stub_values(start_stub(), start_upload_store())
+        with tempfile.TemporaryDirectory() as ca_dir:
+            ca = Path(ca_dir)
+            proof_ca(ca)
+            extra = stub_values(start_stub(ca), start_upload_store(ca))
         install(tag, extra)
         live(creds)
         upload_live(creds, tag)
@@ -9086,6 +9346,8 @@ def run_live() -> int:
         # FTF-R008-P2c-MA: before L10's regenerate (OpenBao, OnDelete, keeps its old certificate
         # until the operator restarts it).
         availability_live(root, unseal_key, creds)
+        # FTF-R008-P3a: after L23 (it takes Redis down again), before L10's regenerate.
+        argilla_redaction_live(creds)
         tls_upgrade(tag, extra, creds)
         # Last: it advertises a simulated GPU and saturates the GPU node.
         serving_protection_live(tag, extra)
