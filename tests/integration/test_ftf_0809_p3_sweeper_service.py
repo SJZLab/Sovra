@@ -261,12 +261,14 @@ def red_case(base: dict[str, str]) -> None:
         lease_state(env, lease) == "active" and record_state(env, lease) == "",
         (lease_state(env, lease), record_state(env, lease)),
     )
-    # The new read as the sweeper's own role (sovra_worker, FTF-R008-P3c), inside the deployed container (row-level security):
+    # The new read as the sweeper's own role (sovra_worker, FTF-R008-P3c), inside the deployed
+    # container (row-level security):
     # each organization sees only its own active lease's device (another organization's lease
     # exists and is never returned).
     probe = (
-        "import os, sys, uuid; os.environ['PGPASSWORD'] = open('/run/secrets/sovra_db_sovra_worker')"
-        ".read(); from workers.training.device_lease_binding import SqlLeaseStore as S; "
+        "import os, sys, uuid; os.environ['PGPASSWORD'] = "
+        "open('/run/secrets/sovra_db_sovra_worker').read(); "
+        "from workers.training.device_lease_binding import SqlLeaseStore as S; "
         "print(sorted(S.from_environment(os.environ, uuid.UUID(sys.argv[1]), request_id='p3')"
         ".active_device_uuids()))"
     )
@@ -278,8 +280,8 @@ def red_case(base: dict[str, str]) -> None:
     nobody = sh(["docker", "exec", cid, "python", "-c", probe, str(uuid.uuid4())]).stdout.strip()
     check(
         "R4",
-        "as sovra_worker (FTF-R008-P3c): each organization reads only its own active lease's device; an unknown "
-        "one reads nothing",
+        "as sovra_worker (FTF-R008-P3c): each organization reads only its own active lease's "
+        "device; an unknown one reads nothing",
         mine == f"['GPU-00000000-0809-4003-8000-{org[-12:]}']"
         and other == f"['GPU-00000000-0809-4003-8000-{other_org[-12:]}']"
         and nobody == "[]",

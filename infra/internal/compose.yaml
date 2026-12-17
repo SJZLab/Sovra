@@ -495,7 +495,8 @@ services:
   # FTF-R008-P3c: the upload sweeper (Section 67.5: an abandoned upload lives at most 24 hours).
   # One sweep every SOVRA_UPLOAD_SWEEP_EVERY_SECONDS (default 900) as `sovra_upload_sweeper`, which
   # may read only the id, tenant and expiry columns that date an upload, and with its own identity
-  # on the upload store (list and abort on sovra-uploads; no read, so no upload's content). A sweep
+  # on the upload store (SeaweedFS lists multipart uploads only for Read, and aborts them for Write,
+  # so it holds Read, List and Write on sovra-uploads and nothing on any other bucket). A sweep
   # that fails or leaves an upload undated ends the process with its code, so the restart policy
   # shows it (Law 17); it holds nothing else.
   upload-sweeper:

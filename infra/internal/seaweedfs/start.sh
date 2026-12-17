@@ -42,7 +42,7 @@ if [ "$owner" = upload ]; then
 	identities=${identities//@UPLOAD_READER_ACCESS_KEY@/$reader_access}
 	reader_key=$(secret sovra_s3_upload_reader_secret_key)
 	identities=${identities//@UPLOAD_READER_SECRET_KEY@/$reader_key}
-	# FTF-R008-P3c: the upload sweeper's identity (list and abort; no read of any upload).
+	# FTF-R008-P3c: the upload sweeper's own identity (its own credentials; sovra-uploads only).
 	sweeper_access=$(secret sovra_s3_upload_sweeper_access_key)
 	identities=${identities//@UPLOAD_SWEEPER_ACCESS_KEY@/$sweeper_access}
 	sweeper_key=$(secret sovra_s3_upload_sweeper_secret_key)

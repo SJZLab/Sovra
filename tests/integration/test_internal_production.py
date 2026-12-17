@@ -1434,7 +1434,7 @@ def boundary_text(docs: Docs) -> str:
 CI_VALUES = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
 UPLOAD_KEYRING = "sovra-object-store-upload"  # values.yaml secrets.objectStoreUpload
 UPLOAD_KEYS = {(UPLOAD_KEYRING, "api_access_key"), (UPLOAD_KEYRING, "api_secret_key")}
-# FTF-R008-P3c: the upload sweeper's own identity on the store (list and write; no read).
+# FTF-R008-P3c: the upload sweeper's own identity on the store (its own credentials).
 UPLOAD_SWEEPER_KEYS = {
     (UPLOAD_KEYRING, "sweeper_access_key"),
     (UPLOAD_KEYRING, "sweeper_secret_key"),
@@ -4310,7 +4310,7 @@ def create_secrets() -> dict[str, dict[str, str]]:
             "api_secret_key": pw(),
             "reader_access_key": "AK" + secrets.token_hex(8),
             "reader_secret_key": pw(),
-            # FTF-R008-P3c: the upload sweeper's own identity (list and write; no read)
+            # FTF-R008-P3c: the upload sweeper's own identity
             "sweeper_access_key": "AK" + secrets.token_hex(8),
             "sweeper_secret_key": pw(),
         },
@@ -5018,6 +5018,7 @@ def worker_roles_live() -> None:
         made.returncode == 0 and f'"listed": {json.dumps(sorted(keys))}' in staged,
         (made.stderr[-300:], staged[-600:]),
     )
+    time.sleep(wl.EXPIRY_WAIT_SECONDS)  # the first session is now past its expiry
     # One sweep in the upload sweeper's own pod: its entry script, its secrets, its egress.
     once = kube(
         "exec",

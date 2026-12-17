@@ -1301,7 +1301,7 @@ INFRA_SECRETS: dict[tuple[str, str], frozenset[str]] = {
             "sovra_s3_upload_api_secret_key",
             "sovra_s3_upload_reader_access_key",
             "sovra_s3_upload_reader_secret_key",
-            # FTF-R008-P3c: the upload sweeper's identity (list and write; no read)
+            # FTF-R008-P3c: the upload sweeper's own identity
             "sovra_s3_upload_sweeper_access_key",
             "sovra_s3_upload_sweeper_secret_key",
         }

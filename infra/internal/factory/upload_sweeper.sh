@@ -4,7 +4,7 @@
 # (apps/api/app/datasets/upload_sweeper.py) every SOVRA_UPLOAD_SWEEP_EVERY_SECONDS (default 900).
 # It connects to Postgres as `sovra_upload_sweeper`, which may read only the id, tenant and expiry
 # columns that date an upload (migration 0069), and to the upload store with its own identity (list
-# and write on the upload bucket, no read). A sweep that fails, cannot date an upload or ends its
+# and write on the upload bucket only; SeaweedFS lists multipart uploads only for Read). A sweep that fails, cannot date an upload or ends its
 # page budget early stops the process with the sweep's own code, so the restart policy and the
 # container state show it (Law 17); it is never reported as a clean pass.
 set -eu

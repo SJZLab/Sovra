@@ -254,8 +254,8 @@ def seed_lease(
 
 
 def seed_record(env: dict[str, str], org: str, lease: str) -> None:
-    """The TERMINATING record a killed pass leaves, written as sovra_worker (FTF-R008-P3c) through the product's
-    own store inside the sweeper container (row-level security applies)."""
+    """The TERMINATING record a killed pass leaves, written as sovra_worker (FTF-R008-P3c) through
+    the product's own store inside the sweeper container (row-level security applies)."""
     script = (
         "import asyncio, os, sys, uuid\n"
         "os.environ['PGPASSWORD'] = open('/run/secrets/sovra_db_sovra_worker').read()\n"

@@ -13,7 +13,7 @@
     {
       "name": "upload-sweeper",
       "credentials": [{"accessKey": "@UPLOAD_SWEEPER_ACCESS_KEY@", "secretKey": "@UPLOAD_SWEEPER_SECRET_KEY@"}],
-      "actions": ["List:sovra-uploads", "Write:sovra-uploads"]
+      "actions": ["Read:sovra-uploads", "List:sovra-uploads", "Write:sovra-uploads"]
     }
   ]
 }

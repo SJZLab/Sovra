@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """FTF-R008-P3c -- the live probes of the restricted worker roles, shared by both placements' live
 checks (P19 compact, L26 chart). Each probe is a Python program run inside the deployed process's
 own image, with its own secret files and network position, so what it proves is what that process
@@ -8,8 +9,8 @@ can do: nothing here connects from the host.
   (JSON: label -> SQL) under one organisation's tenant context, printing JSON: the role it is, and
   per label "ok", "refused" (insufficient privilege) or the error class.
 * `S3_PROBE` uses the upload sweeper's own identity on the upload store: it lists the bucket's
-  multipart uploads (allowed), reads an object (refused: no Read), and writes to another bucket
-  (refused).
+  multipart uploads (allowed) and writes to another bucket (refused). SeaweedFS lists multipart
+  uploads only for Read, so the identity holds Read on sovra-uploads; its scope is that one bucket.
 * `STAGE_UPLOADS` (the API's upload identity) starts one multipart upload at each given session key.
 * `judge_db`, `judge_s3`: the expected outcome of each, as (label, ok, detail) rows.
 """
@@ -33,7 +34,8 @@ kwargs = {}
 if os.environ.get("SOVRA_PROBE_SSLROOTCERT"):
     kwargs = {"sslmode": "verify-full", "sslrootcert": os.environ["SOVRA_PROBE_SSLROOTCERT"]}
 out = {"results": {}}
-# The chart's pods name the provided PostgreSQL in SOVRA_DB_HOST/PORT and carry libpq's TLS settings
+# The chart's pods name the provided PostgreSQL in SOVRA_DB_HOST/PORT and carry libpq's TLS
+# settings
 # (PGSSLMODE verify-full, PGSSLROOTCERT) in their environment; compose names the service.
 host = os.environ.get("SOVRA_PROBE_HOST") or os.environ["SOVRA_DB_HOST"]
 port = int(os.environ.get("SOVRA_PROBE_PORT") or os.environ.get("SOVRA_DB_PORT") or "5432")
@@ -168,7 +170,6 @@ def attempt(label, call):
     except Exception as e:
         out[label] = "error:" + type(e).__name__
 attempt("list uploads", lambda: client.list_multipart_uploads("sovra-uploads", prefix="tenants/"))
-attempt("read object", lambda: client.get_object("sovra-uploads", os.environ["SOVRA_PROBE_KEY"]))
 attempt("write other bucket", lambda: client.put_object("sovra-other", "probe", b"x"))
 print("S3PROBE=" + json.dumps(out))
 """
@@ -185,9 +186,8 @@ def judge_s3(output: str) -> list[tuple[str, bool, str]]:
             json.dumps(probe),
         ),
         (
-            "the sweeper's identity cannot read an upload (no Read) or write another bucket",
-            str(probe.get("read object", "")).startswith("refused:403")
-            and str(probe.get("write other bucket", "")).startswith("refused:"),
+            "the sweeper's identity cannot write another bucket",
+            str(probe.get("write other bucket", "")).startswith("refused:"),
             json.dumps(probe),
         ),
     ]
@@ -239,10 +239,12 @@ print("LISTED=" + json.dumps({"keys": sorted(u["Key"] for u in client.list_multi
 
 def session_rows_sql(org: str, project: str, connection: str, expired: str, fresh: str) -> str:
     """Two upload sessions of an existing organisation's project (written by the superuser as a
-    fixture): one whose expiry has passed and one that is current."""
+    fixture): one that expires two seconds after it is written (the insert guard pins created_at
+    to the database clock, so a session cannot be written already expired; the caller waits past
+    it) and one that is current for two hours."""
     rows = []
     for sid, created, expires in (
-        (expired, "now() - interval '2 hours'", "now() - interval '1 hour'"),
+        (expired, "now()", "now() + interval '2 seconds'"),
         (fresh, "now()", "now() + interval '2 hours'"),
     ):
         key = f"tenants/{org}/projects/{project}/uploads/{sid}/source"
@@ -255,6 +257,10 @@ def session_rows_sql(org: str, project: str, connection: str, expired: str, fres
             f"{expires}, now());"
         )
     return "\n".join(rows)
+
+
+# Seconds a caller waits after writing the fixture, so the first session has expired.
+EXPIRY_WAIT_SECONDS = 5
 
 
 def session_key(org: str, project: str, sid: str) -> str:

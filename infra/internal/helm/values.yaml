@@ -117,7 +117,7 @@ secrets:
   objectStoreMlflow: sovra-object-store-mlflow
   # keys: api_access_key, api_secret_key (FTF-R008-P2c-U: the API's identity on the upload store:
   # read, list and write on sovra-uploads only); sweeper_access_key, sweeper_secret_key
-  # (FTF-R008-P3c: the upload sweeper's identity there: list and write, no read)
+  # (FTF-R008-P3c: the upload sweeper's own identity there: read, list and write on sovra-uploads only)
   objectStoreUpload: sovra-object-store-upload
   # keys: admin_password, factory_password, flask_secret_key, kek_passphrase
   mlflow: sovra-mlflow

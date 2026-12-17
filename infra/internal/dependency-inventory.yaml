@@ -236,7 +236,8 @@ entries:
       FTF-R008-P3c: the upload sweeper (Section 67.5: an abandoned upload lives at most 24 hours),
       one sweep every SOVRA_UPLOAD_SWEEP_EVERY_SECONDS (default 900), as sovra_upload_sweeper (SELECT
       on the id, tenant and expiry columns that date an upload, nothing else; migration 0069) with
-      its own upload-store identity (list and write on sovra-uploads, no read). A failed or
+      its own upload-store identity (read, list and write on sovra-uploads only: SeaweedFS lists
+      multipart uploads only for Read). A failed or
       incomplete sweep stops the process with its code, so it is seen.
 
   # -- Supporting dependencies (Section 79.1) ------------------------------------------------------

@@ -730,7 +730,8 @@ def section_i() -> None:
         "I1",
         "the service runs the sweeper role as sovra_worker (FTF-R008-P3c), with its own secret only",
         env.get("SOVRA_FACTORY_ROLE") == "sweeper"
-        and env.get("SOVRA_DATABASE_URL") == "postgresql+psycopg://sovra_worker@postgres:5432/factory"
+        and env.get("SOVRA_DATABASE_URL")
+        == "postgresql+psycopg://sovra_worker@postgres:5432/factory"
         and svc.get("secrets") == ["sovra_db_sovra_worker"]
         and svc.get("user") == "10001:10001"
         and svc.get("networks") == ["data"],

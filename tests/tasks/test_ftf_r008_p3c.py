@@ -581,7 +581,9 @@ def _live(admin_url: str, db: str, passwords: dict[str, str]) -> None:
 
     # P3C9 the end-state judge with its probe role set to sovra_worker (the judge's rules as they
     # are; only its probe role is chosen here).
-    import tests.security.rls_end_state as es
+    if str(ROOT / "tests" / "security") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tests" / "security"))
+    import rls_end_state as es
     from sqlalchemy import create_engine
 
     engine = create_engine(_sa_url(owner_url))

@@ -131,7 +131,7 @@ entries:
     notes: >-
       FTF-R008-P3c in the chart: one replica, the sovra_upload_sweeper role only (SELECT on the id,
       tenant and expiry columns that date an upload; migration 0069) and its own identity on the
-      provided upload store (list and write on sovra-uploads, no read). Egress: PostgreSQL and the
+      provided upload store (read, list and write on sovra-uploads only). Egress: PostgreSQL and the
       upload store's declared network only.
 
   # -- Provided by the organisation (D3) ------------------------------------------------------------

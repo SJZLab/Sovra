@@ -20,7 +20,7 @@ GPU" (FTF-0809-F2 adds the Kubernetes form of that check).
 
 The upload sweeper (FTF-R008-P3c) is a Deployment too: one sweep of abandoned uploads every
 sweeper.uploadEverySeconds, as the sovra_upload_sweeper role (SELECT on the columns that date an
-upload, nothing else) with its own identity on the upload store (list and write, no read). A sweep
+upload, nothing else) with its own identity on the upload store (read, list and write on sovra-uploads only). A sweep
 that fails or cannot date an upload ends the container with its code, so the restart count shows it.
 */ -}}
 {{- $root := . }}

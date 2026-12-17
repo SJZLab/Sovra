@@ -224,7 +224,10 @@ FAULTS: list[tuple[str, str, str, str]] = [
     (
         "compose",
         "the API given an OpenBao address",
+        # FTF-R008-P3c: the upload sweeper sets the same CA file, so the API's own line before it.
+        r"      SOVRA_UPLOAD_S3_REGION: us-east-1\n"
         r"      SOVRA_UPLOAD_CA_FILE: /etc/sovra/upload-ca/ca\.pem\n",
+        "      SOVRA_UPLOAD_S3_REGION: us-east-1\n"
         "      SOVRA_UPLOAD_CA_FILE: /etc/sovra/upload-ca/ca.pem\n"
         "      SOVRA_OPENBAO_ADDR: http://openbao:8200\n",
     ),

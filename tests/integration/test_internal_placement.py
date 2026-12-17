@@ -136,6 +136,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -273,7 +274,8 @@ UPLOAD_API_SECRETS = frozenset({"sovra_s3_upload_api_access_key", "sovra_s3_uplo
 UPLOAD_READER_SECRETS = frozenset(
     {"sovra_s3_upload_reader_access_key", "sovra_s3_upload_reader_secret_key"}
 )
-# FTF-R008-P3c: the upload sweeper's identity (list and write on sovra-uploads; no read).
+# FTF-R008-P3c: the upload sweeper's own identity (read, list and write on sovra-uploads only:
+# SeaweedFS lists multipart uploads only for Read and aborts them for Write).
 UPLOAD_SWEEPER_SECRETS = frozenset(
     {"sovra_s3_upload_sweeper_access_key", "sovra_s3_upload_sweeper_secret_key"}
 )
@@ -1253,8 +1255,8 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
         == [
             ("upload-api", ["Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"]),
             ("upload-reader", ["Read:sovra-uploads", "List:sovra-uploads"]),
-            # FTF-R008-P3c: list and abort (Write); no Read, so no upload's content.
-            ("upload-sweeper", ["List:sovra-uploads", "Write:sovra-uploads"]),
+            # FTF-R008-P3c: its own credentials, sovra-uploads only, no Admin.
+            ("upload-sweeper", ["Read:sovra-uploads", "List:sovra-uploads", "Write:sovra-uploads"]),
         ]
         and all(
             i.get("credentials")
@@ -1266,7 +1268,7 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
             ]
             for i in declared_ids
         ),
-        "the upload store's identities are not exactly upload-api (read, write, list), upload-reader (read, list) and upload-sweeper (list, write) on sovra-uploads",
+        "the upload store's identities are not exactly upload-api (read, write, list), upload-reader (read, list) and upload-sweeper (read, list, write) on sovra-uploads",
     )
     fills = re.findall(r"identities=\$\{identities//(@UPLOAD_[A-Z_]+@)/\$(\w+)\}", seaweed)
     check(
@@ -2473,11 +2475,11 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "S19",
     ),
     (
-        "the upload sweeper's identity may read uploads",
+        "the upload sweeper's identity given Admin",
         _sub(
             "upload_identities",
-            '"actions": ["List:sovra-uploads", "Write:sovra-uploads"]',
-            '"actions": ["Read:sovra-uploads", "List:sovra-uploads", "Write:sovra-uploads"]',
+            '"actions": ["Read:sovra-uploads", "List:sovra-uploads", "Write:sovra-uploads"]\n',
+            '"actions": ["Read:sovra-uploads", "List:sovra-uploads", "Write:sovra-uploads", "Admin:sovra-uploads"]\n',
         ),
         "S19",
     ),
@@ -4578,6 +4580,27 @@ EOF""",
     argilla_redaction_live_checks(env, secrets_env)
 
 
+def argilla_redaction_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None:
+    from argilla_log_redaction import compose_redaction_live
+
+    rows = compose_redaction_live(
+        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE)],
+        env,
+        secrets_env["SOVRA_REDIS_ARGILLA_PASSWORD"],
+        (INTERNAL / "argilla/start.sh").read_text(encoding="utf-8"),
+    )
+    for label, ok, detail in rows:
+        live_check("P17", label, ok, detail)
+    start = compose(env, "start", "redis")
+    up = compose(env, "up", "-d", "--no-build", "--wait", "--wait-timeout", "600")
+    live_check(
+        "P17",
+        "Redis and every service back after the check",
+        start.returncode == 0 and up.returncode == 0,
+        (start.stderr[-400:], up.stderr[-600:]),
+    )
+
+
 def worker_roles_live_checks(env: dict[str, str]) -> None:
     """P19 (FTF-R008-P3c): each probe runs in the deployed service's own image, with its own
     secret files and networks (`docker compose run --no-deps`), so it proves what that process can
@@ -4611,10 +4634,13 @@ def worker_roles_live_checks(env: dict[str, str]) -> None:
             live_check("P19", f"{service}: {label}", ok, detail)
 
     def psql(statement: str) -> subprocess.CompletedProcess[str]:
+        # As the OS user postgres: the superuser logs in only over the container's own socket (peer).
         return compose(
             env,
             "exec",
             "-T",
+            "-u",
+            "postgres",
             "postgres",
             "psql",
             "-U",
@@ -4677,6 +4703,7 @@ def worker_roles_live_checks(env: dict[str, str]) -> None:
         made.returncode == 0 and f'"listed": {json.dumps(sorted(keys))}' in staged,
         (made.stderr[-300:], staged[-600:]),
     )
+    time.sleep(wl.EXPIRY_WAIT_SECONDS)  # the first session is now past its expiry
     once = sh(
         [
             *base,
@@ -4701,27 +4728,6 @@ def worker_roles_live_checks(env: dict[str, str]) -> None:
         and keys[0] not in after
         and keys[1] in after,
         (once.returncode, once.stdout[-400:], once.stderr[-400:], after[-600:]),
-    )
-
-
-def argilla_redaction_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None:
-    from argilla_log_redaction import compose_redaction_live
-
-    rows = compose_redaction_live(
-        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE)],
-        env,
-        secrets_env["SOVRA_REDIS_ARGILLA_PASSWORD"],
-        (INTERNAL / "argilla/start.sh").read_text(encoding="utf-8"),
-    )
-    for label, ok, detail in rows:
-        live_check("P17", label, ok, detail)
-    start = compose(env, "start", "redis")
-    up = compose(env, "up", "-d", "--no-build", "--wait", "--wait-timeout", "600")
-    live_check(
-        "P17",
-        "Redis and every service back after the check",
-        start.returncode == 0 and up.returncode == 0,
-        (start.stderr[-400:], up.stderr[-600:]),
     )
 
 
@@ -5616,6 +5622,7 @@ DNS_OWN_NAMES = {
     "training-worker": ("postgres", "seaweedfs-factory"),
     "evaluation-worker": ("postgres", "seaweedfs-factory"),
     "orphan-sweeper": ("postgres",),
+    "upload-sweeper": ("postgres", "seaweedfs-upload"),
 }
 # FTF-H027-P3c-3c: a reused engine that joins internal networks only and sets no resolver option
 # (MLflow: `data` and `control`). Docker's embedded resolver has no route out of an internal
@@ -5855,6 +5862,7 @@ def run_live() -> int:
             "training-worker",
             "evaluation-worker",
             "orphan-sweeper",
+            "upload-sweeper",
         ):
             sh(["docker", "tag", f"{PROJECT}-factory-api", f"{PROJECT}-{name}"])
         print("+ docker compose up --wait", flush=True)
