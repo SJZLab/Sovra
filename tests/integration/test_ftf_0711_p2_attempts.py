@@ -37,7 +37,9 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import os
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -75,9 +77,11 @@ def _load(name: str, rel: str) -> Any:
 m1 = _load("ftf_0711_p1_live", "tests/integration/test_ftf_0711_p1_metrics.py")
 p5b = m1.p5b
 
+import psutil  # noqa: E402
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 from workers.training import __main__ as cli  # noqa: E402
+from workers.training.adapters.axolotl_adapter import supervisor as sup  # noqa: E402
 
 from app.training import run_metrics_store as rm  # noqa: E402
 
@@ -127,6 +131,70 @@ class Background:
             not self.thread.is_alive(),
         )
         return self.result or (-1, {})
+
+
+# -- holding a child of the run still (FTF-0711-P3: M2 deterministic, the release race documented) --
+# The supervisor starts each child (the trainer, the load-back check, ...) in its own session, so
+# its process group is the child's guard pid. SIGSTOP on that group holds the child exactly where
+# it is; the worker's own heartbeat thread keeps running, and its kill on a lost lease (SIGKILL to
+# the group) ends a stopped child as well as a running one.
+TRAINER_MARK = f"-m {sup.ENTRY_MODULE}"
+LOAD_CHECK_MARK = str(sup.LOAD_CHECK)
+SLICE_SECONDS = 0.05
+
+
+def child_group(mark: str) -> int | None:
+    for child in psutil.Process().children(recursive=True):
+        try:
+            if mark in " ".join(child.cmdline()):
+                return os.getpgid(child.pid)
+        except (psutil.Error, ProcessLookupError):
+            continue
+    return None
+
+
+def signal_group(group: int | None, sig: signal.Signals) -> None:
+    if group is None:
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(group, sig)
+
+
+def hold_child(run: Background, mark: str, deadline: float) -> int | None:
+    """Waits for the run's child whose command line carries `mark` and holds it (SIGSTOP)."""
+    while run.running() and time.monotonic() < deadline:
+        group = child_group(mark)
+        if group is not None:
+            signal_group(group, signal.SIGSTOP)
+            return group
+        time.sleep(0.01)
+    return None
+
+
+def first_checkpoint_stored(
+    live: Any, job: Any, run: Background, trainer: int | None, deadline: float
+) -> int:
+    """With the trainer held, lets it step in short slices until a checkpoint it published is
+    stored, then holds it again: the trainer is still in its steps when the lease goes."""
+    # The worker polls once per heartbeat interval (5 s in the Live harness's
+    # SOVRA_HEARTBEAT_INTERVAL_SECONDS); two intervals and a second is enough for one poll.
+    poll_wait = 2 * 5.0 + 1.0
+    output = job.directory / "output"
+    while run.running() and time.monotonic() < deadline:
+        rows = m1.stored(live, job.id)
+        if rows:
+            return len(rows)
+        if output.is_dir() and any(p.name.startswith("checkpoint-") for p in output.iterdir()):
+            # A checkpoint is on disk: give the worker's poll its interval to store it, held.
+            waited = time.monotonic() + poll_wait
+            while time.monotonic() < min(waited, deadline) and not m1.stored(live, job.id):
+                time.sleep(0.2)
+            if m1.stored(live, job.id):
+                continue
+        signal_group(trainer, signal.SIGCONT)
+        time.sleep(SLICE_SECONDS)
+        signal_group(trainer, signal.SIGSTOP)
+    return len(m1.stored(live, job.id))
 
 
 def attempts(rows: list[dict[str, Any]]) -> dict[uuid.UUID, list[dict[str, Any]]]:
@@ -204,16 +272,32 @@ def section_failed_then_retry(live: Any) -> None:
     job = m1.Job(live)
     run = Background(job, job.lease, job.holder)
     deadline = time.monotonic() + RUN_BOUND_SECONDS
-    while run.running() and not m1.stored(live, job.id) and time.monotonic() < deadline:
-        time.sleep(0.2)
-    reported = len(m1.stored(live, job.id))
-    # The lease is released while the trainer runs (the operator, or a reap): the worker's next
-    # beat is refused and the run ends FAILED lease_lost.
-    live.owner_forced(
-        "UPDATE compute_device_leases SET state = 'released', released_at = now() WHERE id = CAST(:l AS uuid)",
-        l=job.lease.lease_id,
+    # Deterministic (CI run of #1401 at 49b07e8e: a fast runner had finished training when the
+    # first row was seen, and the release landed in the load-back check -- M2R below): the trainer
+    # is held from its start and stepped in slices until its first checkpoint is stored, so it is
+    # still in its steps, held, when the lease is released.
+    trainer = hold_child(run, TRAINER_MARK, deadline)
+    check(
+        f"M2 the trainer child was found and held before its first step (group {trainer})",
+        trainer is not None,
     )
-    code, failed = run.wait()
+    try:
+        reported = first_checkpoint_stored(live, job, run, trainer, deadline)
+        check(
+            f"M2 ...the trainer is still alive (held) when its first checkpoint is stored ({reported} rows)",
+            trainer is not None
+            and child_group(TRAINER_MARK) == trainer
+            and child_group(LOAD_CHECK_MARK) is None,
+        )
+        # The lease is released while the trainer runs (the operator, or a reap): the worker's
+        # next beat is refused and the run ends FAILED lease_lost.
+        live.owner_forced(
+            "UPDATE compute_device_leases SET state = 'released', released_at = now() WHERE id = CAST(:l AS uuid)",
+            l=job.lease.lease_id,
+        )
+        code, failed = run.wait()
+    finally:
+        signal_group(trainer, signal.SIGCONT)
     metrics = failed.get("metrics", {})
     check(
         f"M2 the first attempt (its first checkpoint reported: {reported} rows) loses its lease: FAILED ({code} {failed.get('status')} {failed.get('code')})",
@@ -324,6 +408,36 @@ def force_rls(live_env: Any) -> bool:
             "SELECT relforcerowsecurity AND relrowsecurity FROM pg_class "
             "WHERE relname = 'training_run_metrics' AND relkind = 'r'"
         )
+    )
+
+
+def section_release_during_load_check(live: Any) -> None:
+    """M2R documents the race the CI run of #1401 hit: a lease released while the supervisor's
+    load-back check runs. Today the run reports `artifact_load_failed` (the check's own failure
+    code), NOT `lease_lost` -- the true cause is hidden. FTF-0711-F1 (assigned by the Control
+    plane) makes the supervisor report `lease_lost` here; that fix flips this check."""
+    # A config of its own (max_checkpoints 47): an identical one would resolve to an earlier job.
+    own_experiment(live, "p2-release-at-load-check", hyperparameters__max_checkpoints=47)
+    job = m1.Job(live)
+    run = Background(job, job.lease, job.holder)
+    deadline = time.monotonic() + RUN_BOUND_SECONDS
+    checker = hold_child(run, LOAD_CHECK_MARK, deadline)
+    check(
+        f"M2R the load-back check child was found and held (group {checker})", checker is not None
+    )
+    try:
+        live.owner_forced(
+            "UPDATE compute_device_leases SET state = 'released', released_at = now() WHERE id = CAST(:l AS uuid)",
+            l=job.lease.lease_id,
+        )
+        code, failed = run.wait()
+    finally:
+        signal_group(checker, signal.SIGCONT)
+    check(
+        f"M2R a release during the load-back check reproduces CI's outcome: FAILED artifact_load_failed, not lease_lost (FTF-0711-F1 open) ({code} {failed.get('status')} {failed.get('code')})",
+        code != cli.EXIT_SUPPORTED
+        and failed.get("status") == "FAILED"
+        and failed.get("code") == "artifact_load_failed",
     )
 
 
@@ -438,6 +552,7 @@ def main() -> None:
     try:
         section_during_run(live)
         section_failed_then_retry(live)
+        section_release_during_load_check(live)
     finally:
         shutil.rmtree(live.work, ignore_errors=True)
     finish()

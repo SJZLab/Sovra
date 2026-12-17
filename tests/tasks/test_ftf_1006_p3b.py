@@ -798,7 +798,7 @@ def test_register_answers_hold_no_key() -> None:
 def test_ports_bind_probe_and_removal() -> None:
     env = {"SOVRA_OPENBAO_ADDR": "https://bao.example", "SOVRA_OPENBAO_TOKEN": "t"}
     given = ConnectionPolicy(name="given", allowed_schemes=frozenset({"https"}))
-    *_, gateway_probe, gateway_remove = cli._gateway_ports(env, uuid.uuid4(), "the-store", given)
+    *_, gateway_probe, gateway_remove, _ = cli._gateway_ports(env, uuid.uuid4(), "the-store", given)
     seen: list[Any] = []
 
     def fetch(url: str, policy: Any, **kw: Any) -> Any:
@@ -850,6 +850,7 @@ def test_command_passes_probe_ports() -> None:
                     (),
                     {
                         "registering": True,
+                        "reconciling": False,
                         "deployment_id": str(uuid.uuid4()),
                         "connection_id": str(uuid.uuid4()),
                         "alias": ALIAS,

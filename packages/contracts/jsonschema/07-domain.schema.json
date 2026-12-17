@@ -2277,6 +2277,303 @@
         }
       },
       "description": "FTF-0703-P2: one recorded preflight measurement (migration 0053) of the experiment at its config_sha256, newest per device."
+    },
+    "TrainingRunMetricsGeneration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "publication_generation",
+        "attempt_id",
+        "completed",
+        "end_step",
+        "train",
+        "eval",
+        "preflight_memory",
+        "other_attempts"
+      ],
+      "properties": {
+        "publication_generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "attempt_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "True only when this attempt recorded its end row (it COMPLETED)."
+        },
+        "end_step": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000000
+            }
+          ]
+        },
+        "train": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "step",
+              "epoch",
+              "loss",
+              "learning_rate",
+              "grad_norm",
+              "trainable_tokens"
+            ],
+            "properties": {
+              "step": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000000
+              },
+              "epoch": {
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMaximum": 1000000
+              },
+              "loss": {
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMaximum": 1000000
+              },
+              "learning_rate": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "grad_norm": {
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMaximum": 1000000
+              },
+              "trainable_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 999999999999999
+              }
+            }
+          }
+        },
+        "eval": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "step",
+              "eval_loss"
+            ],
+            "properties": {
+              "step": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10000000
+              },
+              "eval_loss": {
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMaximum": 1000000
+              }
+            }
+          }
+        },
+        "preflight_memory": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "device_index",
+              "peak_memory_bytes"
+            ],
+            "properties": {
+              "device_index": {
+                "type": "integer",
+                "minimum": -1,
+                "maximum": 63,
+                "description": "A qualified GPU's index, or -1 for the CPU child."
+              },
+              "peak_memory_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1125899906842623
+              }
+            }
+          }
+        },
+        "other_attempts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "description": "The generation's other attempts: partial progress, never its result."
+        }
+      }
+    },
+    "TrainingRunCost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "leases",
+        "unreconciled_leases",
+        "settled",
+        "totals"
+      ],
+      "properties": {
+        "source": {
+          "type": "string",
+          "const": "compute_cost_ledger"
+        },
+        "leases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "lease_id",
+              "status",
+              "currency",
+              "accrued_cost",
+              "settled_cost",
+              "outstanding",
+              "pending_reasons",
+              "recorded_at"
+            ],
+            "properties": {
+              "lease_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "PENDING",
+                  "SETTLED"
+                ]
+              },
+              "currency": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
+                  }
+                ]
+              },
+              "accrued_cost": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,39})(\\.[0-9]{1,40})?$"
+              },
+              "settled_cost": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^(0|[1-9][0-9]{0,39})(\\.[0-9]{1,40})?$"
+                  }
+                ]
+              },
+              "outstanding": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,39})(\\.[0-9]{1,40})?$"
+              },
+              "pending_reasons": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 32
+                }
+              },
+              "recorded_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          }
+        },
+        "unreconciled_leases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "description": "Leases the run used with no actual-cost ledger row yet: unknown cost, never zero."
+        },
+        "settled": {
+          "type": "boolean"
+        },
+        "totals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "currency",
+              "accrued_cost",
+              "outstanding"
+            ],
+            "properties": {
+              "currency": {
+                "type": "string",
+                "pattern": "^[A-Z]{3}$"
+              },
+              "accrued_cost": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,39})(\\.[0-9]{1,40})?$"
+              },
+              "outstanding": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,39})(\\.[0-9]{1,40})?$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "TrainingRunMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "job_id",
+        "project_id",
+        "generations",
+        "cost"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "project_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "generations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrainingRunMetricsGeneration"
+          }
+        },
+        "cost": {
+          "$ref": "#/$defs/TrainingRunCost"
+        }
+      }
     }
   }
 }

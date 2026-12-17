@@ -58,7 +58,13 @@ sys.modules["ftf_r003_p4_task"] = p4
 _spec.loader.exec_module(p4)  # helpers only; its suites do not run
 t3, t2 = p4.t3, p4.t2
 
-from sqlalchemy.exc import IntegrityError, OperationalError  # noqa: E402
+from sqlalchemy.exc import (  # noqa: E402
+    DataError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    ProgrammingError,
+)
 from workers.training import __main__ as cli  # noqa: E402
 from workers.training import run_metrics_ingest as ri  # noqa: E402
 from workers.training import training_job as tj  # noqa: E402
@@ -96,9 +102,11 @@ class Writes:
         fault: bool = False,
         delay: float = 0.0,
         defect: bool = False,
+        error: BaseException | None = None,
     ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.refuse, self.fault, self.delay, self.defect = refuse, fault, delay, defect
+        self.error = error
 
     def record_run_metrics(self, lease_id: uuid.UUID, **kwargs: Any) -> int:
         if self.delay:
@@ -109,6 +117,8 @@ class Writes:
             raise OperationalError("INSERT", {}, Exception("server closed the connection"))
         if self.defect:
             raise TypeError("a defect in the worker")
+        if self.error is not None:
+            raise self.error
         self.calls.append({"lease_id": lease_id, **kwargs})
         end = 1 if kwargs.get("end_step") is not None else 0
         return len(kwargs["train"]) + len(kwargs["evals"]) + len(kwargs["memory"]) + end
@@ -311,6 +321,35 @@ def part_g_ingest() -> None:
         ("a refusal", Writes(refuse="stale_epoch"), "metrics_stale_epoch"),
         ("a store fault", Writes(fault=True), "metrics_store_unavailable"),
         ("a defect that is not a store fault", Writes(defect=True), "metrics_internal_error"),
+        # P2-A1 (FTF-0711-P2 certification): only the driver's operational / interface errors
+        # and the socket are a store outage; any other database error is this worker's defect.
+        (
+            "an InterfaceError (the connection)",
+            Writes(error=InterfaceError("INSERT", {}, Exception("connection already closed"))),
+            "metrics_store_unavailable",
+        ),
+        (
+            "an OSError (the socket)",
+            Writes(error=ConnectionResetError("reset by peer")),
+            "metrics_store_unavailable",
+        ),
+        (
+            "a ProgrammingError (a defect, not an outage)",
+            Writes(error=ProgrammingError("INSERT", {}, Exception("column does not exist"))),
+            "metrics_internal_error",
+        ),
+        (
+            "a foreign-key IntegrityError (a defect, not an outage)",
+            Writes(
+                error=IntegrityError("INSERT", {}, Exception("violates foreign key constraint"))
+            ),
+            "metrics_internal_error",
+        ),
+        (
+            "a DataError (a defect, not an outage)",
+            Writes(error=DataError("INSERT", {}, Exception("value out of range"))),
+            "metrics_internal_error",
+        ),
     ):
         stopped = ingest(store_, output)
         stopped.poll()

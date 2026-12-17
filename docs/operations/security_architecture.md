@@ -46,6 +46,17 @@ Where a proof ran only on a CPU-only CI runner, in-process, on loopback sockets,
 | TB9 | Repository and CI to a release | Source, dependencies, release evidence | C-SCAN-01, C-SCAN-02, C-SCAN-03, C-REL-01 |
 | TB10 | The whole deployment to the outside world, for a private (zero-egress) project | Any byte of customer data | C-NET-01, C-EGR-01, C-EGR-02, C-PRIV-01 |
 
+**The gateway to engine hop (part of TB4; FTF-1006-P3a).** When `serving register` adds a served
+deployment to the organization's LiteLLM gateway, the gateway then calls that deployment's engine
+over plain http at its RECORDED serving address (`http://<endpoint>/v1`); no other address is
+ever registered, and an unspecified bind address such as `0.0.0.0` is refused. On that hop the
+deployment's engine key and the prompts and answers travel unencrypted. This assumes the gateway
+and the serving host share one private network segment and that the operator restricts ingress to
+the serving address to the gateway (a network policy or firewall rule); the Factory does not
+enforce that rule. What limits the damage when it does not hold: the engine key is minted for
+that one deployment, so a key read off the wire opens only that deployment, and it is deleted from
+OpenBao when the deployment ends. TLS from the gateway to the engine is not provided.
+
 ## 3. Threat model
 
 Each threat names the controls that address it. A threat whose controls are all `library-only`
