@@ -161,6 +161,7 @@ infra/internal/helm/files/openbao/snapshot.sh restore <older snapshot> --restore
    ```
 3. `rebuild` initialises the node with a throwaway key, held in memory inside the pod and never printed or written. It checks that the node is fresh, restores with `-force`, and unseals the node with your original key. It then checks the cluster id.
 4. The pod turns Ready. The API's scoped token from step 5 works again if it was created before the snapshot.
+5. **If `rebuild` fails after its init**, the node is initialised with a throwaway key that nobody holds; the refusal says so. Delete the PVC and the pod again (scale the StatefulSet to 0, delete `data-openbao-0`, scale back to 1), then rerun `rebuild`.
 
 **Which subcommand serves which incident.**
 
@@ -178,7 +179,7 @@ infra/internal/helm/files/openbao/snapshot.sh restore <older snapshot> --restore
 | 4 | `WRONG_INDEX` | `--restore-older` named another index. |
 | 5 | `OTHER_CLUSTER` | OpenBao refused, with HTTP 400, a snapshot sealed with another cluster's unseal keys: "could not verify hash file, possibly the snapshot is using a different set of unseal keys; use the snapshot-force API to bypass this check". Do not force it. |
 | 6 | `CLUSTER_MISMATCH` | `rebuild`: the snapshot's sidecar names another cluster than `--cluster-id`. |
-| 7 | `NOT_FRESH` | `rebuild`: the target holds a mount, a secret, an auth method, a policy or raft history. `rebuild` never overwrites a cluster in use. |
+| 7 | `NOT_FRESH` | `rebuild`: the target is not fresh. It holds a mount, an auth method, a policy, an entry in the presented token's cubbyhole or in identity, or any token other than the presented one (each token has a cubbyhole only it can list). Or its raft index is above 30: 29 was measured right after init and unseal, and a restart and re-unseal already reaches 33. `rebuild` never overwrites a cluster in use. |
 | 8 | `POSTCHECK` | After the restore, the cluster is not the snapshot's: it did not seal, the original key did not unseal it, or the cluster id differs. |
 | 9 | `FILE` | The snapshot, its sidecar or the directory is missing, altered or not private. |
 | 10 | `BAO` | OpenBao is unreachable or sealed, or failed another way. |

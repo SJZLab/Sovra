@@ -80,6 +80,7 @@ infra/internal/openbao/snapshot.sh restore <older snapshot> --restore-older <its
    - It checks that the node is fresh, restores with `-force`, and waits for the node to seal.
    - It unseals the node with your original key, then checks that the cluster id is the sidecar's.
 4. The original root and operator tokens work again. Writes made after the snapshot are gone.
+5. **If `rebuild` fails after step 3's init**, the node is initialised with a throwaway key that nobody holds; the refusal says so. Stop OpenBao, delete the `openbao_data` volume again, start it, and rerun `rebuild`. A node that was restarted after its init is refused as `NOT_FRESH` for the same reason.
 
 **Which subcommand serves which incident.**
 
@@ -97,7 +98,7 @@ infra/internal/openbao/snapshot.sh restore <older snapshot> --restore-older <its
 | 4 | `WRONG_INDEX` | `--restore-older` named another index. |
 | 5 | `OTHER_CLUSTER` | OpenBao refused, with HTTP 400, a snapshot sealed with another cluster's unseal keys: "could not verify hash file, possibly the snapshot is using a different set of unseal keys; use the snapshot-force API to bypass this check". Do not force it. |
 | 6 | `CLUSTER_MISMATCH` | `rebuild`: the snapshot's sidecar names another cluster than `--cluster-id`. |
-| 7 | `NOT_FRESH` | `rebuild`: the target holds a mount, a secret, an auth method, a policy or raft history. `rebuild` never overwrites a cluster in use. |
+| 7 | `NOT_FRESH` | `rebuild`: the target is not fresh. It holds a mount, an auth method, a policy, an entry in the presented token's cubbyhole or in identity, or any token other than the presented one (each token has a cubbyhole only it can list). Or its raft index is above 30: 29 was measured right after init and unseal, and a restart and re-unseal already reaches 33. `rebuild` never overwrites a cluster in use. |
 | 8 | `POSTCHECK` | After the restore, the cluster is not the snapshot's: it did not seal, the original key did not unseal it, or the cluster id differs. |
 | 9 | `FILE` | The snapshot, its sidecar or the directory is missing, altered or not private. |
 | 10 | `BAO` | OpenBao is unreachable or sealed, or failed another way. |

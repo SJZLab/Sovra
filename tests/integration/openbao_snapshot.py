@@ -64,6 +64,21 @@ SAVE_MODE = 'chmod 600 "$snap" "$meta"'
 PRIVATE_SNAP = 'private "$snap" 0600 || refuse $EXIT_FILE FILE'
 PRIVATE_META = 'private "$meta" 0600 || refuse $EXIT_FILE FILE'
 PRIVATE_DIR = 'private "$DIR" 0700 || refuse $EXIT_FILE FILE'
+# Round 1 of the pre-review (B1, A1-A3): every remaining check is one line a fault replaces.
+ACCESSOR_CHECK = 'tokens = ["%d other token(s), each with its own cubbyhole" % len(others)] if others else []  # ACCESSOR-CHECK'
+ACCESSOR_LIST = 'call("LIST", "/v1/auth/token/accessors", token=token)'
+STORED_FOUND = ") + stored + tokens\n"
+FRESH_INDEX = "FRESH_INDEX_MAX=30\n"
+UNINIT_TOKEN = 'stop("NOT_FRESH", "the target is uninitialised but a token was given", 7)  # UNINIT-TOKEN-CHECK'
+INDEX_DIGITS = """case $s_index in '' | *[!0-9]*) refuse $EXIT_FILE FILE "$meta names no numeric raft index" ;; esac"""
+SHA_CHECK = '[ "$(digest "$snap")" = "$(field sha256 "$meta")" ] || refuse $EXIT_FILE FILE'
+ARCHIVE_INDEX = '[ "$(meta_index "$snap")" = "$s_index" ] || refuse $EXIT_FILE FILE'
+IN_DIR = '[ "$(cd "$(dirname "$snap")" && pwd -P)" = "$(cd "$DIR" && pwd -P)" ] ||'
+RESTORE_POST = '[ "$st_sealed" = false ] && [ "$st_cluster_id" = "$s_cluster" ] ||'
+NEWEST_FILTER = '[ "$(field cluster_id "$m")" = "$1" ] || continue'
+SAVE_RC = 'if [ $rc -ne 0 ] || [ -z "$index" ]; then'
+MV_CHECK = '\tmv "$partial" "$snap" || {\n\t\trm -f "$partial"\n\t\trefuse $EXIT_FILE FILE "cannot move the snapshot into $DIR"\n\t}\n'
+SIDECAR_CHECK = '\t} >"$meta" || {\n\t\trm -f "$snap" "$meta"\n\t\trefuse $EXIT_FILE FILE "cannot write the sidecar $meta"\n\t}\n'
 # The only reads of a snapshot's bytes: streamed into the OpenBao container, hashed, or its
 # meta.json (metadata) listed from the archive. Nothing else touches "$snap" or "$partial".
 SNAPSHOT_READS = (
@@ -142,6 +157,32 @@ def script_findings(text: str, tag: str) -> list[str]:
         and '[ "$got" = "$s_cluster" ]' in text,
         "rebuild is checked after: sealed, then unsealed by the original key into the sidecar's cluster id",
     )
+    for line, what in (
+        (
+            ACCESSOR_CHECK,
+            "rebuild refuses a target where any token but the presented one exists (each has its own cubbyhole)",
+        ),
+        (ACCESSOR_LIST, "rebuild lists every token accessor"),
+        (
+            STORED_FOUND,
+            "rebuild refuses a target with an entry in the presented token's cubbyhole or in identity",
+        ),
+        (FRESH_INDEX, "the fresh raft index bound is the measured 29 plus a margin of 1"),
+        (UNINIT_TOKEN, "rebuild refuses an uninitialised target that was handed a token"),
+        (
+            INDEX_DIGITS,
+            "a sidecar raft index that is not a number is refused (the stale check never fails open)",
+        ),
+        (SHA_CHECK, "a snapshot that does not match its sidecar's sha256 is refused"),
+        (ARCHIVE_INDEX, "a sidecar index that is not the archive's own is refused"),
+        (IN_DIR, "a snapshot outside the snapshot directory is refused"),
+        (RESTORE_POST, "restore is checked after: unsealed, the sidecar's cluster id"),
+        (NEWEST_FILTER, "the newest index is read for the snapshot's own cluster only"),
+        (SAVE_RC, "a failed bao save never writes a snapshot"),
+        (MV_CHECK, "save refuses when the snapshot cannot be moved into place"),
+        (SIDECAR_CHECK, "save refuses when the sidecar cannot be written"),
+    ):
+        need(text.count(line) == 1, what)
     need(
         "umask 077" in text
         and text.count(SAVE_MODE) == 1
@@ -293,9 +334,22 @@ FAULTS: tuple[tuple[str, str, str], ...] = (
     ("a world-readable snapshot accepted", PRIVATE_SNAP, "true || refuse $EXIT_FILE FILE"),
     (
         "the snapshot printed",
-        '\tmv "$partial" "$snap"\n',
-        '\tmv "$partial" "$snap"\n\tcat "$snap"\n',
+        '\tmv "$partial" "$snap" || {\n',
+        '\tcat "$partial"\n\tmv "$partial" "$snap" || {\n',
     ),
+    ("rebuild's stored-entries check dropped", STORED_FOUND, ") + tokens\n"),
+    ("rebuild's token-accessor check removed", ACCESSOR_CHECK, "tokens = []  # ACCESSOR-CHECK"),
+    ("the fresh raft index bound loosened (30 -> 100000)", FRESH_INDEX, "FRESH_INDEX_MAX=100000\n"),
+    ("an uninitialised target handed a token accepted", UNINIT_TOKEN, "pass  # UNINIT-TOKEN-CHECK"),
+    ("a non-numeric sidecar index accepted", INDEX_DIGITS, "true"),
+    ("the sha256 check removed", SHA_CHECK, "true || refuse $EXIT_FILE FILE"),
+    ("the archive-index check removed", ARCHIVE_INDEX, "true || refuse $EXIT_FILE FILE"),
+    ("a snapshot outside the directory accepted", IN_DIR, "true ||"),
+    ("restore's post-check removed", RESTORE_POST, "true ||"),
+    ("newest_index reads every cluster's snapshots", NEWEST_FILTER, "true || continue"),
+    ("save's bao exit status ignored", SAVE_RC, 'if [ -z "$index" ]; then'),
+    ("save's mv unchecked", MV_CHECK, '\tmv "$partial" "$snap"\n'),
+    ("save's sidecar write unchecked", SIDECAR_CHECK, '\t} >"$meta"\n'),
     ("shell trace on", "set -u\n", "set -xu\n"),
     (
         "the token on the container's command line",
@@ -363,6 +417,19 @@ class Cluster:
     destroy: Callable[[], None] | None = None
     token: str = field(default="", repr=False)
     key: str = field(default="", repr=False)
+    child: str = field(default="", repr=False)
+
+    def child_secret(self) -> str:
+        """The secret in the child token's cubbyhole (freshness targets)."""
+        out = self.run(
+            [
+                "sh",
+                "-c",
+                "IFS= read -r BAO_TOKEN; export BAO_TOKEN; bao read -field=v cubbyhole/precious",
+            ],
+            stdin=self.child + "\n",
+        )
+        return out.stdout.strip()
 
     def run(
         self, args: list[str], stdin: str = "", timeout: float = 180
@@ -421,10 +488,14 @@ class Cluster:
             stdin=self.token + "\n" + stdin,
         )
 
-    def ready(self) -> None:
-        """Initialised (keys kept here, in memory), unsealed, with a kv-v2 mount at p3b/."""
+    def init_unseal(self) -> None:
+        """Initialised (keys kept here, in memory) and unsealed, with nothing added."""
         self.init()
         self.unseal()
+
+    def ready(self) -> None:
+        """Initialised and unsealed, with a kv-v2 mount at p3b/."""
+        self.init_unseal()
         self.bao("bao secrets enable -path=p3b kv-v2 >/dev/null 2>&1 || true")
 
     def put(self, path: str, value: str) -> bool:
@@ -456,7 +527,13 @@ def snapshot_dir() -> Path:
     return path
 
 
-def run_script(script: Path, cluster: Cluster, directory: Path, args: list[str], stdin: str) -> Run:
+def run_script(
+    script: Path,
+    cluster: Cluster,
+    directory: Path,
+    args: list[str],
+    stdin: str,
+) -> Run:
     env = dict(cluster.host_env or os.environ)
     env.pop("BAO_TOKEN", None)
     env.update(
@@ -679,18 +756,92 @@ def scenario(
             r.rc == EXIT["NOT_FRESH"] and main.get("a") == value_a,
             (r.rc, r.text[-300:]),
         )
+        # Freshness (pre-review round 1, B1): targets with NO extra mount, whose only content is a
+        # secret in the presented token's cubbyhole, another token's cubbyhole, or raft history.
+        fresh = freshness_targets(make_other, others, known)
+        t1, t2, t3 = fresh
+        r = run(
+            ["rebuild", str(snap2), "--cluster-id", cluster_id],
+            main.key + "\n" + t1.token + "\n",
+            on=t1,
+        )
+        row(
+            "rebuild onto a cluster with no extra mount whose only content is a secret in the presented (root) token's cubbyhole is refused (NOT_FRESH), and the secret stays",
+            r.rc == EXIT["NOT_FRESH"]
+            and "cubbyhole/precious" in r.text
+            and t1.bao("bao read -field=v cubbyhole/precious").stdout.strip() == "1",
+            (r.rc, r.text[-400:]),
+        )
+        r = run(
+            ["rebuild", str(snap2), "--cluster-id", cluster_id],
+            main.key + "\n" + t2.token + "\n",
+            on=t2,
+        )
+        row(
+            "the reviewer's repro: a child token with a cubbyhole secret, rebuild with the fresh root token -> refused (NOT_FRESH, exit 7), the child's secret stays",
+            r.rc == EXIT["NOT_FRESH"] and "1 other token(s)" in r.text and t2.child_secret() == "1",
+            (r.rc, r.text[-400:]),
+        )
+        r = run(
+            ["rebuild", str(snap2), "--cluster-id", cluster_id],
+            main.key + "\n" + t3.token + "\n",
+            on=t3,
+        )
+        row(
+            "rebuild onto a cluster with no mount, secret or token left but a mount's history (raft index 32 > 30) is refused (NOT_FRESH)",
+            r.rc == EXIT["NOT_FRESH"] and "no extra mount; raft index" in r.text,
+            (r.rc, r.text[-400:]),
+        )
         found = leaks(runs, known)
         row(
             "nothing printed: no token, key or snapshot bytes in any run's output", not found, found
         )
         if faults:
-            rows += fault_matrix(script, other, make_other, directory, others, main)
+            rows += fault_matrix(script, other, make_other, directory, others, main, fresh)
+        # A7: the test mount and its values are removed; OpenBao is left as the scenario found it
+        # but for its raft history.
+        main.bao("bao secrets disable p3b >/dev/null")
+        mounts = main.bao("bao secrets list -format=json").stdout
+        row(
+            "the scenario's p3b/ test mount and its values are removed at the end",
+            '"p3b/"' not in mounts and '"sys/"' in mounts and main.get("a") is None,
+            mounts[-300:],
+        )
     finally:
         for o in others:
             if o.destroy:
                 o.destroy()
         shutil.rmtree(directory, ignore_errors=True)
     return rows
+
+
+def freshness_targets(
+    make_other: Callable[[str], Cluster], others: list[Cluster], known: list[str]
+) -> tuple[Cluster, Cluster, Cluster]:
+    """Three throwaway clusters with no extra mount: a secret in the root token's cubbyhole
+    (raft index 30); a child token with a secret in its own cubbyhole (34); a mount enabled and
+    disabled again, nothing left (32)."""
+    made = []
+    for suffix in ("f1", "f2", "f3"):
+        c = make_other(suffix)
+        others.append(c)
+        c.init_unseal()
+        made.append(c)
+    t1, t2, t3 = made
+    t1.bao("bao write cubbyhole/precious v=1 >/dev/null")
+    child = t2.bao("bao token create -field=token").stdout.strip()
+    t2.child = child
+    t2.run(
+        [
+            "sh",
+            "-c",
+            "IFS= read -r BAO_TOKEN; export BAO_TOKEN; bao write cubbyhole/precious v=1 >/dev/null",
+        ],
+        stdin=child + "\n",
+    )
+    t3.bao("bao secrets enable -path=x kv >/dev/null && bao secrets disable x >/dev/null")
+    known += [c.token for c in made] + [c.key for c in made] + [child]
+    return t1, t2, t3
 
 
 def fault_matrix(
@@ -700,6 +851,7 @@ def fault_matrix(
     directory: Path,
     others: list[Cluster],
     main: Cluster,
+    fresh: tuple[Cluster, Cluster, Cluster],
 ) -> list[Row]:
     """Each script fault, run live: the honest script gives the typed refusal, the faulty one does
     not (RED). Destructive faults run against throwaway clusters only."""
@@ -707,16 +859,26 @@ def fault_matrix(
     text = script.read_text(encoding="utf-8")
     work = Path(tempfile.mkdtemp(prefix="sovra-p3b-faults-"))
 
-    def faulty(old: str, new: str) -> Path:
+    def faulty(old: str, new: str, *more: tuple[str, str]) -> Path:
         path = work / f"snapshot-{secrets.token_hex(4)}.sh"
-        path.write_text(mutate(text, old, new), encoding="utf-8")
+        body = mutate(text, old, new)
+        for o, n in more:
+            body = mutate(body, o, n)
+        path.write_text(body, encoding="utf-8")
         return path
 
     def both(
-        label: str, old: str, new: str, args: list[str], stdin: str, on: Cluster, honest: int
+        label: str,
+        old: str,
+        new: str,
+        args: list[str],
+        stdin: str,
+        on: Cluster,
+        honest: int,
+        *more: tuple[str, str],
     ) -> None:
         h = run_script(script, on, directory, args, stdin)
-        f = run_script(faulty(old, new), on, directory, args, stdin)
+        f = run_script(faulty(old, new, *more), on, directory, args, stdin)
         rows.append(
             (
                 f"fault '{label}' -> RED (the honest script: {h.rc}, typed; the faulty one: {f.rc})",
@@ -764,6 +926,85 @@ def fault_matrix(
             main,
             EXIT["CLUSTER_MISMATCH"],
         )
+        # A2: the newest index is per cluster. `main`'s snapshots in the same directory have a
+        # higher index than `other`'s newest, so reading every cluster's makes it look stale.
+        main_newest = max(
+            int(sidecar(Path(str(m)[: -len(".meta")]))["raft_index"])
+            for m in directory.glob("*.snap.meta")
+            if sidecar(Path(str(m)[: -len(".meta")]))["cluster_id"] == main_id
+        )
+        rows.append(
+            (
+                "precondition: another cluster's snapshot in the directory has a higher raft index",
+                main_newest > int(sidecar(so2)["raft_index"]),
+                (main_newest, sidecar(so2)["raft_index"]),
+            )
+        )
+        both(
+            "newest_index reads every cluster's snapshots",
+            NEWEST_FILTER,
+            "true || continue",
+            ["restore", str(so2)],
+            tok,
+            other,
+            0,
+        )
+
+        # A2: a copy altered after its save (one byte appended), its sidecar renamed with it.
+        def copy_of(source: Path, target: Path, index: str | None = None) -> Path:
+            shutil.copyfile(source, target)
+            meta = Path(str(source) + ".meta").read_text(encoding="utf-8")
+            if index is not None:
+                meta = re.sub(r"(?m)^raft_index=.*$", f"raft_index={index}", meta)
+            Path(str(target) + ".meta").write_text(meta, encoding="utf-8")
+            target.chmod(0o600)
+            Path(str(target) + ".meta").chmod(0o600)
+            return target
+
+        def drop(path: Path) -> None:
+            path.unlink(missing_ok=True)
+            Path(str(path) + ".meta").unlink(missing_ok=True)
+
+        altered = copy_of(so2, directory / "altered.snap")
+        with altered.open("ab") as fh:
+            fh.write(b"x")
+        both(
+            "the sha256 check removed",
+            SHA_CHECK,
+            "true || refuse $EXIT_FILE FILE",
+            ["restore", str(altered)],
+            tok,
+            other,
+            EXIT["FILE"],
+        )
+        drop(altered)
+        relabelled = copy_of(
+            so2, directory / "relabelled.snap", str(int(sidecar(so2)["raft_index"]) + 1000)
+        )
+        both(
+            "the archive-index check removed",
+            ARCHIVE_INDEX,
+            "true || refuse $EXIT_FILE FILE",
+            ["restore", str(relabelled)],
+            tok,
+            other,
+            EXIT["FILE"],
+        )
+        drop(relabelled)
+        elsewhere_dir = snapshot_dir()
+        try:
+            elsewhere = copy_of(so2, elsewhere_dir / so2.name)
+            both(
+                "a snapshot outside the directory accepted",
+                IN_DIR,
+                "true ||",
+                ["restore", str(elsewhere)],
+                tok,
+                other,
+                EXIT["FILE"],
+            )
+        finally:
+            shutil.rmtree(elsewhere_dir, ignore_errors=True)
         so2.chmod(0o644)
         both(
             "a world-readable snapshot accepted",
@@ -797,6 +1038,62 @@ def fault_matrix(
             ["rebuild", str(so2), "--cluster-id", cid],
             other.key + "\n" + other.token + "\n",
             other,
+            EXIT["NOT_FRESH"],
+        )
+        # Freshness faults (B1), each on the target that only that check catches. The faulty
+        # script then forces `other`'s newest snapshot onto it (destructive, throwaway only).
+        t1, t2, t3 = fresh
+        forced = ["rebuild", str(so2), "--cluster-id", cid]
+        both(
+            "rebuild's stored-entries check dropped",
+            STORED_FOUND,
+            ") + tokens\n",
+            forced,
+            other.key + "\n" + t1.token + "\n",
+            t1,
+            EXIT["NOT_FRESH"],
+        )
+        both(
+            "the fresh raft index bound loosened (30 -> 100000)",
+            FRESH_INDEX,
+            "FRESH_INDEX_MAX=100000\n",
+            forced,
+            other.key + "\n" + t3.token + "\n",
+            t3,
+            EXIT["NOT_FRESH"],
+        )
+        # The child-token case is above the index bound too (34 > 30): the accessor check is shown
+        # to hold on its own, with the bound loosened in both runs.
+        loose = faulty(FRESH_INDEX, "FRESH_INDEX_MAX=100000\n")
+        h = run_script(loose, t2, directory, forced, other.key + "\n" + t2.token + "\n")
+        f = run_script(
+            faulty(
+                FRESH_INDEX,
+                "FRESH_INDEX_MAX=100000\n",
+                (ACCESSOR_CHECK, "tokens = []  # ACCESSOR-CHECK"),
+            ),
+            t2,
+            directory,
+            forced,
+            other.key + "\n" + t2.token + "\n",
+        )
+        rows.append(
+            (
+                f"fault 'rebuild's token-accessor check removed' -> RED (the index bound loosened in both runs: honest {h.rc}, faulty {f.rc})",
+                h.rc == EXIT["NOT_FRESH"] and "other token" in h.text and f.rc != EXIT["NOT_FRESH"],
+                (h.rc, f.rc, f.text[-300:]),
+            )
+        )
+        # An uninitialised target handed a token, on a fresh throwaway node.
+        blank = make_other("u1")
+        others.append(blank)
+        both(
+            "an uninitialised target handed a token accepted",
+            UNINIT_TOKEN,
+            "pass  # UNINIT-TOKEN-CHECK",
+            ["rebuild", str(so2), "--cluster-id", cid],
+            other.key + "\n" + "x" + secrets.token_hex(8) + "\n",
+            blank,
             EXIT["NOT_FRESH"],
         )
         # Destructive: -force in restore, onto a second throwaway cluster.

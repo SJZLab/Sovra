@@ -18,7 +18,12 @@ P3B1 The script (infra/internal/openbao/snapshot.sh; the chart's files/openbao/s
      - 0600 files in a 0700 directory;
      - a snapshot's bytes are only streamed into OpenBao;
      - tokens and keys arrive only on stdin; the throwaway init key and token are never printed
-       or written; no secret is on a command line.
+       or written; no secret is on a command line;
+     - (pre-review round 1) rebuild's freshness: no token but the presented one (accessors),
+       nothing in its cubbyhole or identity, raft index at most 30 (29 measured fresh); a
+       non-numeric sidecar index, a sha256 or archive-index mismatch and a snapshot outside the
+       directory refused; restore's post-check; newest per cluster; save's exit status, mv and
+       sidecar write checked.
      Each of its faults is RED.
 P3B2 S23 in the compact static check and R19 in the chart's: both hold, and every S23 fault (the
      script's, a ci.yml upload of the snapshot directory or of *.snap, a compose mount) and every
@@ -288,6 +293,23 @@ def p3b4_docs() -> None:
             and "0600" in section
             and "0700" in section,
         )
+        check(
+            "P3B4",
+            f"the {name} README tells the operator to wipe the storage again when rebuild fails after its throwaway init (pre-review A4)",
+            "If `rebuild` fails after" in section
+            and "throwaway key that nobody holds" in section
+            and "rerun `rebuild`" in section,
+        )
+    script = snap.SCRIPT.read_text(encoding="utf-8")
+    check(
+        "P3B4",
+        "the script says it too: a refusal after its own init names the throwaway key and the wipe",
+        'say("initialised_here", "true")' in script
+        and "This run initialised the node with a throwaway key that nobody holds: wipe its volume (compact) or PVC (chart) again before retrying"
+        in script
+        and script.count("$detail$again") == 4
+        and script.count("tail -n 1)$again") == 1,
+    )
 
 
 # -- P3B5 ----------------------------------------------------------------------------------------

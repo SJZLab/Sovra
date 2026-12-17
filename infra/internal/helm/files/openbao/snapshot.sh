@@ -50,9 +50,15 @@ EXIT_NOT_FRESH=7        # rebuild: the target holds a mount, secret, auth method
 EXIT_POSTCHECK=8        # after the restore the cluster is not the snapshot's (sealed / id)
 EXIT_FILE=9             # snapshot, sidecar or directory missing, altered, or not private
 EXIT_BAO=10             # OpenBao unreachable, sealed or failing otherwise
-# A freshly initialised cluster sits at raft index 29 (OpenBao 2.0, measured); one mount and one
-# secret already take it past 35.
-FRESH_INDEX_MAX=40
+# Raft index, measured on the pinned OpenBao 2.0:
+#   29   right after init and unseal
+#   30   one secret in the root token's cubbyhole
+#   32   one mount enabled and disabled again
+#   33   after a restart and re-unseal
+#   34   one more token with a cubbyhole secret
+# The bound is 29 plus a margin of 1. A node that restarted after its init is refused: wipe it and
+# let rebuild initialise it.
+FRESH_INDEX_MAX=30
 
 set -u
 umask 077
@@ -170,8 +176,9 @@ if not original:
 state = call("GET", "/v1/sys/seal-status")
 if not state["initialized"]:
     if token:
-        stop("NOT_FRESH", "the target is uninitialised but a token was given", 7)
+        stop("NOT_FRESH", "the target is uninitialised but a token was given", 7)  # UNINIT-TOKEN-CHECK
     material = call("PUT", "/v1/sys/init", {"secret_shares": 1, "secret_threshold": 1})
+    say("initialised_here", "true")
     token = material["root_token"]
     call("PUT", "/v1/sys/unseal", {"key": material["keys_base64"][0]})
     material = None
@@ -194,8 +201,13 @@ for path in ("/v1/cubbyhole", "/v1/identity/entity/id", "/v1/identity/group/id")
     except urllib.error.HTTPError as e:
         if e.code != 404:
             raise
+# Any other token may hold secrets in its own cubbyhole, which no other token can list: only the
+# presented token may exist.
+own = call("GET", "/v1/auth/token/lookup-self", token=token)["data"]["accessor"]
+others = [a for a in call("LIST", "/v1/auth/token/accessors", token=token)["data"]["keys"] if a != own]
+tokens = ["%d other token(s), each with its own cubbyhole" % len(others)] if others else []  # ACCESSOR-CHECK
 index = call("GET", "/v1/sys/leader")["raft_applied_index"]
-found = sorted((mounts - {"cubbyhole/", "identity/", "sys/"}) | (auths - {"token/"}) | (policies - {"default", "root"})) + stored
+found = sorted((mounts - {"cubbyhole/", "identity/", "sys/"}) | (auths - {"token/"}) | (policies - {"default", "root"})) + stored + tokens
 limit = int(os.environ["SOVRA_FRESH_INDEX_MAX"])
 if found or index > limit:  # FRESHNESS-CHECK
     stop("NOT_FRESH", "the target is not a fresh, empty cluster: %s; raft index %d (fresh <= %d)" % (", ".join(found) or "no extra mount", index, limit), 7)
@@ -293,6 +305,7 @@ check_snapshot() {
 	s_cluster=$(field cluster_id "$meta")
 	s_index=$(field raft_index "$meta")
 	[ -n "$s_cluster" ] || refuse $EXIT_FILE FILE "$meta names no cluster id"
+	case $s_index in '' | *[!0-9]*) refuse $EXIT_FILE FILE "$meta names no numeric raft index" ;; esac
 	[ "$(meta_index "$snap")" = "$s_index" ] || refuse $EXIT_FILE FILE "$snap's own raft index is not its sidecar's"
 }
 
@@ -334,7 +347,10 @@ cmd_save() {
 	name="openbao-$st_cluster_id-$index-$(date -u +%Y%m%dT%H%M%SZ)-$$.snap"
 	snap="$DIR/$name"
 	meta="$snap.meta"
-	mv "$partial" "$snap"
+	mv "$partial" "$snap" || {
+		rm -f "$partial"
+		refuse $EXIT_FILE FILE "cannot move the snapshot into $DIR"
+	}
 	{
 		printf 'format=sovra-openbao-snapshot/1\n'
 		printf 'cluster_id=%s\n' "$st_cluster_id"
@@ -343,8 +359,11 @@ cmd_save() {
 		printf 'saved_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 		printf 'sha256=%s\n' "$(digest "$snap")"
 		printf 'snapshot=%s\n' "$name"
-	} >"$meta"
-	chmod 600 "$snap" "$meta"
+	} >"$meta" || {
+		rm -f "$snap" "$meta"
+		refuse $EXIT_FILE FILE "cannot write the sidecar $meta"
+	}
+	chmod 600 "$snap" "$meta" || refuse $EXIT_FILE FILE "cannot make $snap and its sidecar 0600"
 	oplog "saved $name (cluster $st_cluster_id, raft index $index)"
 	printf '%s\n' "$snap"
 }
@@ -425,13 +444,17 @@ cmd_rebuild() {
 	fresh=
 	kind=$(printf '%s\n' "$out" | sed -n 's/^refused=//p' | head -n 1)
 	detail=$(printf '%s\n' "$out" | sed -n 's/^detail=//p' | head -n 1)
+	again=
+	if [ "$(printf '%s\n' "$out" | sed -n 's/^initialised_here=//p')" = true ] && [ -z "$(printf '%s\n' "$out" | sed -n 's/^cluster_id=//p')" ]; then
+		again=". This run initialised the node with a throwaway key that nobody holds: wipe its volume (compact) or PVC (chart) again before retrying"
+	fi
 	case $kind in
-	NOT_FRESH) refuse $EXIT_NOT_FRESH NOT_FRESH "$detail" ;;
-	POSTCHECK) refuse $EXIT_POSTCHECK POSTCHECK "$detail" ;;
-	USAGE) refuse $EXIT_USAGE USAGE "$detail" ;;
-	?*) refuse $EXIT_BAO BAO "$detail" ;;
+	NOT_FRESH) refuse $EXIT_NOT_FRESH NOT_FRESH "$detail$again" ;;
+	POSTCHECK) refuse $EXIT_POSTCHECK POSTCHECK "$detail$again" ;;
+	USAGE) refuse $EXIT_USAGE USAGE "$detail$again" ;;
+	?*) refuse $EXIT_BAO BAO "$detail$again" ;;
 	esac
-	[ $rc -eq 0 ] || refuse $EXIT_BAO BAO "rebuild failed inside the OpenBao container (exit $rc): $(printf '%s' "$out" | tail -n 1)"
+	[ $rc -eq 0 ] || refuse $EXIT_BAO BAO "rebuild failed inside the OpenBao container (exit $rc): $(printf '%s' "$out" | tail -n 1)$again"
 	got=$(printf '%s\n' "$out" | sed -n 's/^cluster_id=//p' | head -n 1)
 	[ "$(printf '%s\n' "$out" | sed -n 's/^sealed_after_restore=//p')" = true ] ||
 		refuse $EXIT_POSTCHECK POSTCHECK "the node did not seal after the forced restore"
