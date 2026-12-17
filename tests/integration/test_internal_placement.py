@@ -68,7 +68,18 @@ Static part (no Docker; `--static-only`), each check shown able to fail on a mut
       server, worker) started under the log-redacting supervisor, which run against a stand-in
       child keeps every form of the password out of stdout and stderr, split or unterminated,
       forwards SIGTERM and SIGINT and keeps the child's exit status
-      (tests/integration/argilla_log_redaction.py).
+      (tests/integration/argilla_log_redaction.py). (P3b, P3a-A2) As PID 1 of a PID namespace, an
+      orphan that ignores SIGTERM is SIGKILLed about 10 s later (600 s is RED).
+  S23 (P3b) the operator's OpenBao snapshot script (infra/internal/openbao/snapshot.sh, the
+      chart's copy identical): `restore` never passes -force; `rebuild` is the only -force path,
+      refused before it for a sidecar cluster id that is not the operator-named one and for a
+      target with any non-default mount, auth method, policy, stored secret or raft history, and
+      checked after (sealed, then unsealed by the original key into the sidecar's cluster id);
+      a snapshot that is not the newest for its cluster is refused unless --restore-older names its
+      exact recorded index (logged); snapshots and sidecars are 0600 in a 0700 directory, their
+      bytes only streamed into OpenBao, never printed; tokens and keys only on stdin; no ci.yml
+      upload-artifact path can match a snapshot, and compose neither mounts nor ships the script
+      or a snapshot directory (tests/integration/openbao_snapshot.py).
 
 Live part (Docker): `docker compose build` and `up --wait` on the real images, then from a
 separate container on each private network, every store refuses a client with no credential and
@@ -120,6 +131,17 @@ one with a wrong credential, and each component's identity is held to its own sc
       service): it stops, Argilla's Redis error carries the marker where the password was, and no
       form of the Redis password is in its output; the same start with the supervisor removed
       prints it (RED). Redis and the stack are brought back afterwards.
+  P18 (P3b) the operator's OpenBao snapshot script through `docker compose exec -T openbao`: a kv
+      secret A, save, secret B; OpenBao stopped and its data volume deleted; `rebuild` (the only
+      -force path) onto the uninitialised node, unsealed with the original key on stdin: A reads
+      back, B does not, the cluster id is the sidecar's. `restore` (no -force) rolls back; a stale
+      snapshot and a wrong --restore-older index are refused, typed; the exact index restores and
+      is logged; a world-readable snapshot is refused; a snapshot from a throwaway OpenBao (the
+      same image) is refused by OpenBao with HTTP 400 ("could not verify hash file, possibly the
+      snapshot is using a different set of unseal keys; ...") as the typed OTHER_CLUSTER; rebuild
+      refuses another cluster's id and a non-fresh target before -force; nothing printed. Each
+      script fault (-force in restore, freshness, cluster-id, stale and --restore-older checks
+      removed, a world-readable snapshot saved or accepted) is RED against throwaway containers.
   vLLM (profile `gpu`) is not started on a CPU host: its live probe is owed on real hardware
   (docs/certifications/gpu-owed.md).
 
@@ -145,6 +167,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boundary_evidence_probe  # noqa: E402
 import jsonschema
+import openbao_snapshot  # noqa: E402
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -177,6 +200,8 @@ SOURCES = {
     "vllm": INTERNAL / "vllm/start.sh",
     "route_policy": INTERNAL / "mlflow/gate/route-policy.json",
     "gate_entry_points": INTERNAL / "mlflow/gate/sovra_mlflow_gate-1.0.dist-info/entry_points.txt",
+    # FTF-R008-P3b (S23): no upload-artifact path can match an OpenBao snapshot.
+    "ci": ROOT / ".github/workflows/ci.yml",
 }
 # FTF-R008-P1-F2: route families the gate denies to every identity (the AI Gateway and its proxy,
 # scorers, GenAI evaluation, prompt optimisation, the assistant, MCP and skill registries, jobs,
@@ -1052,6 +1077,19 @@ def check_static(t: Texts) -> list[str]:
         argilla_start, "S22"
     ):
         check("S22", False, finding.removeprefix("S22: "))
+    # S23 (FTF-R008-P3b) the operator's OpenBao snapshot script: restore never passes -force,
+    # rebuild is the only -force path and only onto a fresh cluster of the named id, stale and
+    # --restore-older checks, 0600 files never printed; no CI artifact can carry a snapshot and the
+    # placement neither mounts nor ships the script or a snapshot directory.
+    for finding in (
+        openbao_snapshot.script_findings(t.get("script:openbao/snapshot.sh", ""), "S23")
+        + openbao_snapshot.ci_artifact_findings(t["ci"], "S23")
+        + openbao_snapshot.placement_findings(
+            {"compose.yaml": t["compose"], "openbao/Dockerfile": t.get("dockerfile:openbao", "")},
+            "S23",
+        )
+    ):
+        check("S23", False, finding.removeprefix("S23: "))
     return errors
 
 
@@ -2443,6 +2481,36 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         ),
         "S19",
     ),
+    # S23 (FTF-R008-P3b) the OpenBao snapshot script (tests/integration/openbao_snapshot.py).
+    *(
+        (label, _sub("script:openbao/snapshot.sh", old, new), "S23")
+        for label, old, new in openbao_snapshot.FAULTS
+    ),
+    (
+        "ci.yml uploads the operator's snapshot directory",
+        _sub(
+            "ci",
+            "          path: reports/placement-measure.json\n",
+            "          path: |\n            reports/placement-measure.json\n            ~/.sovra/openbao-snapshots/\n",
+        ),
+        "S23",
+    ),
+    (
+        "ci.yml uploads every snapshot by pattern",
+        _sub(
+            "ci", "          path: reports/ci-verdict.json\n", "          path: reports/**/*.snap\n"
+        ),
+        "S23",
+    ),
+    (
+        "compose mounts a snapshot directory into OpenBao",
+        _sub(
+            "compose",
+            "      - openbao_data:/openbao/data\n",
+            "      - openbao_data:/openbao/data\n      - ./openbao-snapshots:/snapshots\n",
+        ),
+        "S23",
+    ),
 ]
 
 
@@ -2511,6 +2579,7 @@ def argilla_supervisor_selftest(start: str) -> int:
             "the filter cut",
             "the hold-back one byte short (longest - 2)",
             "no one-byte hold-back (range stop 1)",
+            "the PID-1 SIGKILL escalation after 600 s, not 10 s (P3a-A2)",
         ),
     ):
         print(f"ok   fault '{label}' -> RED (S22)" if hit else f"FAIL fault '{label}' not detected")
@@ -4414,6 +4483,10 @@ EOF""",
     # store's refusals; P15 its CSP, CORS rule and egress.
     upload_live_checks(env, secrets_env)
 
+    # P18 (FTF-R008-P3b) the operator's OpenBao snapshot script: save, the data volume lost,
+    # rebuild; restore's rollback and refusals; rebuild's refusals; the script's faults.
+    openbao_snapshot_live_checks(env)
+
     # P17 (FTF-R008-P3a) Argilla started with Redis stopped keeps the password out of its log; the
     # supervisor removed, it does not (RED). It stops Redis, so it runs last.
     argilla_redaction_live_checks(env, secrets_env)
@@ -4437,6 +4510,50 @@ def argilla_redaction_live_checks(env: dict[str, str], secrets_env: dict[str, st
         "Redis and every service back after the check",
         start.returncode == 0 and up.returncode == 0,
         (start.stderr[-400:], up.stderr[-600:]),
+    )
+
+
+def openbao_snapshot_live_checks(env: dict[str, str]) -> None:
+    """P18 (FTF-R008-P3b): infra/internal/openbao/snapshot.sh through the runbook's transport
+    (`docker compose exec -T openbao`). P03 initialised OpenBao and kept no key, so the volume is
+    emptied and OpenBao initialised here first (its key and token kept in memory). Then: a kv
+    secret A, save, secret B; OpenBao stopped and its data volume deleted; rebuild onto the
+    uninitialised node with the original key on stdin; A reads back, B does not; restore's rollback,
+    stale, --restore-older, world-readable and other-cluster (a throwaway OpenBao of the same
+    image) refusals; rebuild's cluster-id and freshness refusals; each script fault RED against
+    throwaway containers (tests/integration/openbao_snapshot.py)."""
+    volume = f"{PROJECT}_openbao_data"
+    removed: list[bool] = []
+
+    def lose() -> None:
+        compose(env, "stop", "openbao")
+        compose(env, "rm", "-f", "openbao")
+        removed.append(sh(["docker", "volume", "rm", volume]).returncode == 0)
+        compose(env, "up", "-d", "--no-deps", "--no-build", "openbao")
+
+    main = openbao_snapshot.Cluster(
+        name="openbao",
+        prefix=["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), "exec", "-T", "openbao"],
+        host_env=env,
+        lose=lose,
+    )
+    lose()
+    main.status()
+    main.ready()
+    removed.clear()
+
+    def make_other(suffix: str) -> openbao_snapshot.Cluster:
+        return openbao_snapshot.docker_cluster(f"{PROJECT}-p3b-{suffix}", f"{PROJECT}-openbao")
+
+    for label, ok, detail in openbao_snapshot.scenario(
+        INTERNAL / "openbao/snapshot.sh", main, make_other
+    ):
+        live_check("P18", label, ok, detail)
+    live_check(
+        "P18",
+        "the data was lost with its volume (the compose volume deleted, not only the container)",
+        removed == [True],
+        removed,
     )
 
 
