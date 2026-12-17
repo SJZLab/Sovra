@@ -516,6 +516,12 @@ def report_suite() -> None:
         "reload_probe_exceeded_its_time",
     )
     expect(
+        "J5 a timeout code in another case is not the timeout",
+        stopped(" Time_Limit_Exceeded"),
+        "reload_failed",
+        "reload_probe_could_not_start",
+    )
+    expect(
         "J5 a child that could not start (its guard refused) is not a timeout",
         stopped("trainer_guard_unavailable"),
         "reload_failed",
@@ -889,6 +895,40 @@ def locate_suite(world: World, other: Path, registry: Registry) -> None:
             shutil.move(escape / "bases", world.root / "bases")
         shutil.rmtree(escape, ignore_errors=True)
     check("L17 restored, the probe passes", probe(world) is not None)
+    # a symlink swapped in between the verification and the launch: the real directory is checked
+    # last, and nothing is handed to the child
+    real = arp._real_directory
+    arp_any: Any = arp
+    for which, code, reason in (
+        (world.location, "package_verify_failed", "copy_is_not_a_directory_in_its_root"),
+        (BASE_LOCATION, "base_not_servable", "base_is_not_a_directory_in_its_root"),
+    ):
+        arp_any._real_directory = lambda root, location, w=which: (
+            None if location == w else real(root, location)
+        )
+        try:
+            refused(f"L19 {reason}", world, registry, code, reason, run=_never)
+        finally:
+            arp_any._real_directory = real
+    # the serving root reached through a symlink: the child is handed the real directories
+    link = Path(tempfile.mkdtemp(prefix="ftf0716p2-link-")) / "root"
+    link.symlink_to(world.root)
+    try:
+        seen: dict[str, Any] = {}
+
+        def run(**kwargs: Any) -> Any:
+            seen.update(kwargs)
+            return run_ok()
+
+        probe(world, roots=(link,), run=run)
+        check(
+            f"L20 the child gets each copy's resolved real directory, not the linked path ({seen})",
+            seen.get("base_directory") == (world.root / BASE_LOCATION).resolve()
+            and seen.get("adapter_directory") == (world.root / world.location).resolve()
+            and not str(seen.get("base_directory")).startswith(str(link)),
+        )
+    finally:
+        shutil.rmtree(link.parent, ignore_errors=True)
     # what the child is handed: each copy resolved once to its real directory, inside its root (a
     # symlink swapped in after the verification, before the launch, is refused here)
     outside = Path(tempfile.mkdtemp(prefix="ftf0716p2-outside-"))
