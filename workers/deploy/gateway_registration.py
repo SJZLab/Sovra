@@ -348,8 +348,9 @@ def register(
         # The claim may have come from a reconcile that listed the gateway before this model was
         # written and already recorded `residue_cleared`. The model is live, so the row must be
         # pending again: a later `residue_remains` makes unregister, stop and reconcile retry it
-        # instead of leaving a hidden residue (Law 17). The row lock orders it after any audit of
-        # a reconcile still holding the row.
+        # instead of leaving a hidden residue (Law 17). It is written under the row lock and
+        # stamped by the clock at the write (FTF-1006-P3a-F3), so it sorts after the audit of any
+        # reconcile that held the row first, even one whose transaction began later.
         with _held(store, binding) as held:
             held.audit(RESIDUE_REMAINS)
         return RegistrationOutcome("FAILED", MODEL_RESIDUE, str(binding), alias, model_id)
@@ -517,8 +518,10 @@ def reconcile(
         except Exception:  # noqa: BLE001 -- no key: the model cannot be shown gone
             management_key = None
     # The row lock is held from the gateway list to the audit: a registration that loses its
-    # finish and keeps its model writes `residue_remains` under the same lock, so it can never land
-    # before this run's `residue_cleared`. An error (or the hold bound) inside the block commits no
+    # finish and keeps its model writes `residue_remains` under the same lock. Residue audits are
+    # stamped by the clock when written, after the lock (FTF-1006-P3a-F3), not by their
+    # transaction's start, so the later lock holder's audit always sorts later and this run's
+    # `residue_cleared` can never hide it. An error (or the hold bound) inside the block commits no
     # audit, and the row stays pending.
     with _held(store, binding.id) as held:
         gone = False

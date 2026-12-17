@@ -103,8 +103,8 @@ def _audit(
     actor: ServingDeploymentActor,
     action: str,
     binding: uuid.UUID,
-) -> None:
-    write_audit_event(
+) -> AuditEvent:
+    return write_audit_event(
         session,
         organization_id=context.organization_id,
         actor_type=actor.actor_type,
@@ -306,4 +306,9 @@ def audit_binding(
 ) -> None:
     if action not in AUDIT_ONLY:
         raise GatewayAliasBindingError("invalid_request")
-    _audit(session, context, actor, action, binding_id)
+    event = _audit(session, context, actor, action, binding_id)
+    # FTF-1006-P3a-F3: a residue audit is ordered by the clock when it is written, never by its
+    # transaction's start (`now()`). It is written under the binding row's lock (`lock_binding`),
+    # so a writer that waited for the lock always stamps a later time than the holder it waited
+    # for, even when its own transaction began first; `residue_bindings` reads the latest stamp.
+    event.created_at = func.clock_timestamp()

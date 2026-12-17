@@ -58,6 +58,9 @@ output, through LiteLLM, is real-GPU evidence (owed, docs/certifications/gpu-owe
    the binding row and lands after its residue_cleared (the binding pending again), past an
    engine's own shorter statement_timeout; tenant B cannot lock the row; a lock not granted in time
    writes nothing; a holder idle past its bound is ended and its residue_cleared never lands.
+5f. FTF-1006-P3a-F3: a registration whose transaction began before the reconcile's still sorts
+   its residue_remains after the reconcile's residue_cleared (stamped after the row lock, not at
+   transaction start), so the binding stays pending.
 6. A version without a recorded parser is REGISTERED without the probe (`tool_calls:
    not_served`; no tool request reached the engine); `serving unregister` removes it.
 8. FTF-1006-P3a-F2 (ADV-4): a `serving start` ended by its signal unregisters its own deployment
@@ -852,6 +855,76 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             check(
                 "row lock: ... and its lock was released with it (taken again at once)",
                 time.monotonic() - started < 2 and locked_row not in store1.residues(row[0]),
+            )
+
+            # 5f. FTF-1006-P3a-F3: lock order, not transaction start, orders the residue audits.
+            # The registration's transaction begins FIRST, then a reconcile takes the row lock and
+            # records residue_cleared; the registration then takes the lock and records
+            # residue_remains. Stamped by now() (its earlier transaction start) the remains row
+            # would sort before the cleared row and hide a live residue; stamped after the lock it
+            # sorts after, so the binding is pending.
+            from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+            from app.serving.gateway_alias_binding_store import audit_binding, lock_binding
+            from app.serving.serving_deployment_store import ServingDeploymentActor
+
+            reversed_row = failed_row("gateway_registration_interrupted", "acme/reversed")
+            store1.audit(reversed_row, gr.RESIDUE_REMAINS)
+            actor = ServingDeploymentActor(
+                actor_type="worker", actor_id="gateway-registration", request_id="p3b-f3"
+            )
+            late_factory = sessionmaker(bind=create_engine(app_url))
+            with tenant_scoped_session_for(
+                late_factory, TenantContext(organization_id=org1)
+            ) as late:
+                # the registration's transaction has begun (its tenant context is set)
+                late.execute(text("SELECT 1"))
+                time.sleep(1.2)
+
+                def reconcile_first() -> None:
+                    with store1.locked(reversed_row, wait_s=10, hold_s=30) as held:
+                        held.audit(gr.RESIDUE_CLEARED)
+
+                first_holder = threading.Thread(target=reconcile_first)
+                first_holder.start()
+                first_holder.join(15)
+                lock_binding(
+                    late,
+                    TenantContext(organization_id=org1),
+                    reversed_row,
+                    wait_ms=10000,
+                    hold_ms=30000,
+                )
+                audit_binding(
+                    late,
+                    TenantContext(organization_id=org1),
+                    actor,
+                    binding_id=reversed_row,
+                    action=gr.RESIDUE_REMAINS,
+                )
+            with owner.connect() as conn:
+                order = [
+                    a
+                    for (a,) in conn.execute(
+                        text(
+                            "SELECT action FROM audit_events WHERE resource_id = :r AND action IN "
+                            "(:c, :m) ORDER BY created_at"
+                        ),
+                        {"r": str(reversed_row), "c": gr.RESIDUE_CLEARED, "m": gr.RESIDUE_REMAINS},
+                    )
+                ]
+            check(
+                f"lock order: a registration whose transaction began before the reconcile's still sorts its residue_remains after the reconcile's residue_cleared ({order[-2:]})",
+                order[-2:] == [gr.RESIDUE_CLEARED, gr.RESIDUE_REMAINS],
+            )
+            check(
+                "lock order: ... so the binding is pending (the live residue is not hidden)",
+                reversed_row in store1.residues(row[0]),
+            )
+            # this proof's row holds no gateway model: clear it so the stop below has nothing to retry
+            store1.audit(reversed_row, gr.RESIDUE_CLEARED)
+            check(
+                "lock order: a later residue_cleared ends it (stamped after the remains row)",
+                reversed_row not in store1.residues(row[0]),
             )
 
             # an interrupted registration: its process ended after the gateway write, before the
