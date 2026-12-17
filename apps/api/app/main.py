@@ -245,9 +245,8 @@ def create_app() -> FastAPI:
 
     # FTF-LOOP-2-T: every session of the API process's own engine runs under lock_timeout, so a
     # lock wait ends (503 database_busy) instead of pinning a connection and a thread.
-    engine = create_platform_engine(
-        app_settings.database_url, connect_args=api_engine_connect_args()
-    )
+    api_connect = api_engine_connect_args()
+    engine = create_platform_engine(app_settings.database_url, connect_args=api_connect)
     install_tenant_pool_reset_guard(engine)
     session_factory = sessionmaker(bind=engine)
 

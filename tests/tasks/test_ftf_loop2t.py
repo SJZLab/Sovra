@@ -104,14 +104,22 @@ def part_w() -> None:
     source = (ROOT / "apps" / "api" / "app" / "main.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     engines = _calls(tree, "create_platform_engine")
+    assigned = {
+        node.targets[0].id: ast.unparse(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    }
+    value = engines[0].keywords[0].value if len(engines) == 1 and engines[0].keywords else None
     check(
         "W",
-        f"main.py creates exactly one engine ({len(engines)}) with "
-        "connect_args=api_engine_connect_args()",
+        f"main.py creates exactly one engine ({len(engines)}) with connect_args from "
+        "api_engine_connect_args()",
         len(engines) == 1
         and [k.arg for k in engines[0].keywords] == ["connect_args"]
-        and isinstance(engines[0].keywords[0].value, ast.Call)
-        and ast.unparse(engines[0].keywords[0].value) == "api_engine_connect_args()",
+        and isinstance(value, ast.Name)
+        and assigned.get(value.id) == "api_engine_connect_args()",
     )
     create_app = next(
         n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "create_app"
