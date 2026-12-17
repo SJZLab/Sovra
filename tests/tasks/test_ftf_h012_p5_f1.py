@@ -152,6 +152,22 @@ MALFORMED: list[tuple[str, str, object]] = [
     ("agent_traces", "no approved fields", {**TRACE_CONFIG, "fields": None}),
     ("agent_traces", "no time scope", _without(TRACE_CONFIG, "time_field")),
     ("production_conversations", "an unknown key", {**TRACE_CONFIG, "x": 1}),
+    # Pre-review round 1: shapes that once escaped as a TypeError (500) or a bare ValueError
+    # (400) instead of the typed refusal.
+    ("database", "sslmode as a list", {**PG_CONFIG, "sslmode": ["verify-full"]}),
+    ("database", "sslmode as an object", {**PG_CONFIG, "sslmode": {}}),
+    (
+        "database",
+        "a filter op as a list",
+        {**PG_CONFIG, "filters": [{"column": "team", "op": ["eq"], "value": "a"}]},
+    ),
+    (
+        "database",
+        "a filter op as an object",
+        {**PG_CONFIG, "filters": [{"column": "team", "op": {}, "value": "a"}]},
+    ),
+    ("s3", "an unclosed IPv6 bracket", {**S3_CONFIG, "endpoint": "https://[::1"}),
+    ("minio", "an unclosed IPv6 bracket", {**S3_CONFIG, "endpoint": "http://[::1"}),
 ]
 
 
@@ -189,7 +205,17 @@ def validate_problems() -> list[str]:
         parsed = _code(partial(_parse, source_type, malformed, VALID[source_type][1]))
         if parsed != "source_config_invalid":
             found.append(f"{source_type} {label}: the parser gave {parsed} (the two disagree)")
-    for source_type in ("upload", "github_repository"):
+    # A type with no connector is not checked here, and neither is a type spelled any other way
+    # than exactly (the schema refuses those): the match is on the value as written.
+    for source_type in (
+        "upload",
+        "github_repository",
+        "S3",
+        " minio",
+        "Database",
+        "API ",
+        "Agent_traces",
+    ):
         code = _code(partial(crud.validate_connection_config, source_type, {"x": 1}))
         if code is not None:
             found.append(f"{source_type}: a type with no connector is checked ({code})")

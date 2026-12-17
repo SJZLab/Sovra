@@ -208,7 +208,8 @@ def _filter(value: object, allowed: frozenset[str]) -> SourceFilter:
     if not isinstance(value, Mapping) or set(value) != _FILTER_KEYS:
         raise SourceIngestionError("source_config_invalid")
     column, op, scalar = value["column"], value["op"], value["value"]
-    if _identifier(column) not in allowed or op not in _OPERATORS:
+    # The type first: an unhashable op (a list, an object) is refused, never a TypeError.
+    if _identifier(column) not in allowed or not isinstance(op, str) or op not in _OPERATORS:
         raise SourceIngestionError("source_config_invalid")
     if type(scalar) not in (str, int, bool):
         raise SourceIngestionError("source_config_invalid")
@@ -234,7 +235,7 @@ def validate_postgres_source_config(config: object) -> PostgresSourceConfig:
         raise SourceIngestionError("source_config_invalid")
     if not isinstance(database, str) or _DATABASE.fullmatch(database) is None:
         raise SourceIngestionError("source_config_invalid")
-    if config["sslmode"] not in _SSLMODES:
+    if not isinstance(config["sslmode"], str) or config["sslmode"] not in _SSLMODES:
         raise SourceIngestionError("source_config_invalid")
     columns = config["columns"]
     if not isinstance(columns, list) or not 1 <= len(columns) <= MAX_COLUMNS:

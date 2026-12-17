@@ -153,8 +153,9 @@ class DatasetSourceConnectionStateError(ValueError):
 
 class DatasetSourceConnectionConfigInvalidError(ValueError):
     """FTF-H012-P5-F1: a supplied `connection_config` is not a valid config for the connection's
-    source type. Its message is the stable code ingestion uses, `source_config_invalid`; nothing
-    is stored."""
+    source type. Its message is the validator's own stable code (`source_config_invalid`, or a
+    trace grant's `trace_time_range_invalid`); the create route answers 422
+    `source_config_invalid` for every one. Nothing is stored."""
 
 
 class DatasetSourceConnectionConfigurationError(RuntimeError):

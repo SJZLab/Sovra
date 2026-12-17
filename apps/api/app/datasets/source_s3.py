@@ -164,7 +164,11 @@ def validate_s3_source_config(config: object) -> tuple[S3Endpoint, str, str]:
     through `parse_s3_source_grant`."""
     if not isinstance(config, Mapping) or set(config) != _CONFIG_KEYS:
         raise SourceIngestionError("source_config_invalid")
-    parts = urlsplit(_text(config["endpoint"]))
+    try:
+        # A malformed URL (an unclosed IPv6 bracket) is refused, never a bare ValueError.
+        parts = urlsplit(_text(config["endpoint"]))
+    except ValueError:
+        raise SourceIngestionError("source_config_invalid") from None
     default_port = _DEFAULT_PORTS.get(parts.scheme)
     if (
         default_port is None
