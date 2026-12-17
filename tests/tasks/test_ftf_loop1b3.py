@@ -189,7 +189,22 @@ def part_k() -> None:
         finally:
             gt.GITHUB_CAPACITY_WAIT_S = saved  # type: ignore[misc]
 
-    anyio.run(scenario)
+    async def bounded() -> None:
+        # The proof carries its own bound: a helper that never runs the work fails here, not by
+        # hanging the run.
+        try:
+            with anyio.fail_after(15):
+                await scenario()
+        except TimeoutError:
+            seen["timed_out"] = True
+            release.set()
+
+    anyio.run(bounded)
+    check(
+        "K",
+        f"the scenario finished within its bound ({not seen.get('timed_out')})",
+        not seen.get("timed_out"),
+    )
     limit = gt.GITHUB_THREAD_LIMIT
     check(
         "K",
