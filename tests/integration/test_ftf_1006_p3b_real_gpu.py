@@ -24,9 +24,15 @@ Run on the GPU host (no host double, no stand-in engine, no harness):
   uv run --no-sync python3 tests/integration/test_ftf_1006_p3b_real_gpu.py
 
 The OpenBao token must be allowed to create, read and delete under the host reference's
-`deployments/` path (packages/litellm_client/README.md). The gateway is the LiteLLM test service
-of tests/integration/litellm_proxy_harness.py (the real proxy on its own database and a per-run
-CA), as in CI. The model's chat template must read `tools` and carry the call markup of exactly
+`deployments/` path (packages/litellm_client/README.md): the deployment's own engine key is minted
+there, and this run also keeps the gateway's two test keys there for its duration
+(`deployments/proof-<run>-mgmt` and `-inference`; a store that refuses is BLOCKED_EXTERNAL) and
+deletes them at the end. The migration role needs CREATEDB: the gateway is the LiteLLM test
+service of tests/integration/litellm_proxy_harness.py (the real proxy on its own database on the
+same server, and a per-run CA), as in CI. `serving start`, `status` and `stop` run as their own
+processes (`python -m workers.deploy`); `serving register` and `unregister` call the same entry
+function in this process with a connection policy that admits the proxy's loopback address (the
+default policy refuses private addresses). The model's chat template must read `tools` and carry the call markup of exactly
 one row of the Factory table (app/model_versions/tool_call_parser.py); otherwise this run is
 BLOCKED_EXTERNAL.
 Exit 0 = proven, 1 = failed, 2 = BLOCKED_EXTERNAL (no GPU or a missing input); never skipped.
@@ -158,20 +164,26 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
         admin_key = harness.user_key(proxy, "sovra-gpu-mgmt", "proxy_admin")
         client_key = harness.user_key(proxy, "sovra-gpu-client", "internal_user")
         suffix = uuid.uuid4().hex[:8]
-        mgmt_ref = smi.store_secret_ref(
-            config=bao,
-            mount="secret",
-            path=f"sovra/litellm/gpu-{suffix}-mgmt",
-            field="key",
-            value=admin_key,
-        )
-        inference_ref = smi.store_secret_ref(
-            config=bao,
-            mount="secret",
-            path=f"sovra/litellm/gpu-{suffix}-inference",
-            field="key",
-            value=client_key,
-        )
+        # under the host reference's own `deployments/` path, which the documented token may
+        # write; a store that refuses is BLOCKED_EXTERNAL, never a crash
+        host = smi.parse_secret_ref(os.environ["SOVRA_SERVING_API_KEY_REF"])
+        proof_refs: list[str] = []
+        try:
+            for name, value in (("mgmt", admin_key), ("inference", client_key)):
+                proof_refs.append(
+                    smi.store_secret_ref(
+                        config=bao,
+                        mount=host.mount,
+                        path=f"{host.path}/deployments/proof-{suffix}-{name}",
+                        field="key",
+                        value=value,
+                    )
+                )
+        except smi.SecretManagerError as exc:
+            blocked(
+                f"the gateway's test keys could not be stored in OpenBao ({type(exc).__name__})"
+            )
+        mgmt_ref, inference_ref = proof_refs
         with Session(owner) as session:
             connection = LiteLLMConnection(
                 organization_id=ids["org1"],
@@ -218,17 +230,25 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             f"the pinned engine, launched with the recorded parser {parser}, reached ready (the real readiness probe)",
             ready and start.poll() is None,
         )
-        if ready and start.poll() is None:
+
+        def gateway(argv: list[str]) -> tuple[int, dict[str, Any]]:
+            """`serving register` / `unregister`: the production entry function in this process,
+            with the loopback-admitting connection policy."""
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = cli.main(
-                    ["serving", "register", *scope, "--deployment-id", str(deployment_id),
-                     "--connection-id", connection_id, "--alias", ALIAS],
+                    ["serving", argv[0], *scope, *argv[1:]],
                     env=env,
                     gateway_options={"policy": policy},
-                )  # fmt: skip
+                )
             lines = [line for line in out.getvalue().splitlines() if line.strip()]
-            answer = json.loads(lines[-1]) if lines else {}
+            return code, json.loads(lines[-1]) if lines else {}
+
+        if ready and start.poll() is None:
+            code, answer = gateway(
+                ["register", "--deployment-id", str(deployment_id), "--connection-id",
+                 connection_id, "--alias", ALIAS]
+            )  # fmt: skip
             print(json.dumps(answer))
             live.check(
                 f"`serving register` through the real LiteLLM gateway -> REGISTERED, tool_calls verified: the probe's auto call, forced call and tool result went through the gateway to the pinned engine's own parser ({code}, {answer})",
@@ -269,11 +289,21 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 and type(arguments.get("include_history")) is bool
             )
             live.check(
-                f"a client's tool_choice auto request through the gateway on the alias gets a structured call: the advertised name and arguments valid against the advertised schema ({status}, {function.get('name')}, {arguments})",
-                status == 200 and function.get("name") == tcv.TOOL_NAME and valid,
+                f"a client's tool_choice auto request through the gateway on the alias gets ONE structured call, finish tool_calls: the advertised name and arguments valid against the advertised schema, naming the order the prompt asks about ({status}, {choice.get('finish_reason')}, {function.get('name')}, {arguments})",
+                status == 200
+                and len((choice.get("message") or {}).get("tool_calls") or []) == 1
+                and choice.get("finish_reason") == "tool_calls"
+                and function.get("name") == tcv.TOOL_NAME
+                and valid
+                and arguments.get("order_id") == "A-17",
+            )
+            code, removed = gateway(["unregister", "--deployment-id", str(deployment_id)])
+            live.check(
+                f"`serving unregister` removes the alias from the gateway ({code}, {removed})",
+                code == 0
+                and [b.get("status") for b in removed.get("bindings", [])] == ["UNREGISTERED"],
             )
             args = [*scope, "--deployment-id", str(deployment_id)]
-            rc, done = p2i.run_cli(["serving", "unregister", *args], env)
             rc, done = p2i.run_cli(["serving", "stop", *args], env)
             live.check(
                 f"stop -> TERMINATED ({done[-1:]})",
@@ -284,15 +314,22 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                     text(f"SELECT engine_key_ref FROM {p2i.TABLE} WHERE id = :d"),
                     {"d": str(deployment_id)},
                 ).scalar()
-            try:
-                smi.resolve_secret_ref(key_ref, config=bao)
-                gone = False
-            except Exception:  # noqa: BLE001 -- the deleted key is the expected outcome
-                gone = True
+            gone = False
+            if key_ref:
+                try:
+                    smi.resolve_secret_ref(key_ref, config=bao)
+                except smi.SecretNotFoundError:
+                    gone = True
+                except smi.SecretManagerError:
+                    gone = False  # an outage or a refusal says nothing about the key
             live.check(
-                "after the stop, the deployment's own engine key is deleted from OpenBao", gone
+                f"after the stop, the deployment's own engine key is not found at its recorded reference (recorded: {key_ref is not None})",
+                gone,
             )
         start.wait(180)
+        for ref in proof_refs:  # the run's own test keys
+            with contextlib.suppress(smi.SecretManagerError):
+                smi.delete_secret_ref(ref, config=bao)
     if live.FAILURES:
         print("\n".join(live.FAILURES))
         sys.exit(1)

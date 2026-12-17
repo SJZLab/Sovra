@@ -184,7 +184,11 @@ def main() -> None:
                 p2i.text(f"SELECT engine_key_ref FROM {p2i.TABLE} WHERE id = :d"),
                 {"d": str(deployment_id)},
             ).scalar()
-        live.KEY = resolve_secret_ref(key_ref, config=OpenBaoConfig.from_env(os.environ))
+        try:
+            live.KEY = resolve_secret_ref(key_ref, config=OpenBaoConfig.from_env(os.environ))
+        except Exception:  # noqa: BLE001 -- reported; the stop below still runs
+            live.KEY = ""
+            live.check("the deployment's own engine key could be read from OpenBao", False)
         status, listing = live.call(port, "/v1/models")
         listed = {m["id"]: m.get("parent") for m in (listing or {}).get("data", [])}
         live.check(
