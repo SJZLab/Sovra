@@ -7,18 +7,22 @@ GitHub App credentials. This proof shows, without them and without a network:
   BLOCKED   without its four GitHub inputs the live proof exits 2 and prints BLOCKED_EXTERNAL,
             naming what is missing (never a pass, never a skip); with some missing, the same
   HOST      only https://api.github.com, spelled exactly, is accepted (`github_host_refused`)
-  READONLY  the token's grant from GitHub is accepted only when it is non-empty and every
-            permission is `read` (`write_scoped_token_refused`); the mint request asks for exactly
+  READONLY  the token's grant from GitHub is accepted only when it is exactly the requested
+            contents:read and metadata:read (`write_scoped_token_refused`); a refused mint is a
+            typed failure, not BLOCKED; the mint request asks for exactly
             contents:read and metadata:read, for the one repository
   PRIVATE   the listing entry is accepted only when `private` is exactly true
             (`public_repository_refused`)
   JWT       the App's JWT is RS256, signed by the App's key, issued by the App id, valid at most ten
             minutes; a key that is not an RSA private key is refused
+  WALK      the live proof's own `_walk`, driven against scripted Factory and GitHub answers (the
+            create answer runs the real route's payload validation), passes on correct answers
+            and flags each of 12 wrong ones; a copy with any check weakened fails this
   WIRING    the live proof checks the host and the repository before any call, checks GitHub's
             grant, checks `private` on the listing's own entry, and builds every router with its
             production defaults (no GitHub base-URL or policy override)
 
-Criterion ids FTF-04A31-P1-BLOCKED, -HOST, -READONLY, -PRIVATE, -JWT, -WIRING. Every fault
+Criterion ids FTF-04A31-P1-BLOCKED, -HOST, -READONLY, -PRIVATE, -JWT, -WALK, -WIRING. Every fault
 (in-memory) must turn it RED. Run: uv run python3 tests/tasks/test_ftf_04a31.py
 """
 
@@ -117,6 +121,8 @@ def readonly_problems() -> list[str]:
         {"contents": "admin"},
         {"contents": "READ"},
         {"contents": True},
+        {"contents": "read", "metadata": "read", "issues": "read"},
+        {"contents": "read"},
         {},
         None,
         ["read"],
@@ -244,10 +250,8 @@ def mint_problems() -> list[str]:
 def wiring_problems(text: str) -> list[str]:
     found: list[str] = []
     run_body = text[text.index("def run(") : text.index("def _walk(")]
-    first_call = min(
-        (run_body.find(n) for n in ("mint_installation_token(", "_github(", "_store_inputs(")),
-        default=-1,
-    )
+    calls = [run_body.find(n) for n in ("mint_installation_token(", "_github(", "_walk(")]
+    first_call = min((at for at in calls if at >= 0), default=-1)
     for needle, what in (
         ("check_host(", "the host is checked"),
         ("check_repository(", "the repository is checked"),
@@ -272,9 +276,235 @@ def wiring_problems(text: str) -> list[str]:
     ):
         if f"app.include_router({builder}" not in build.replace("\n", "").replace("    ", ""):
             found.append(f"{builder} is not mounted")
-    if 'if status != 201 or not isinstance(answer, dict) or not answer.get("token"):' not in text:
-        found.append("a failed mint is not BLOCKED")
+    if 'raise Refused("github_app_mint_failed")' not in text:
+        found.append("a failed mint is not a typed failure")
     return found
+
+
+# -- the walk, driven offline ---------------------------------------------------------------------
+
+_TOKEN = "ghs_" + "t" * 36
+_REPO = "sjz-example/private-agent"
+_REF = "main"
+_SHA_S = "a" * 40
+_TREE_T = "b" * 40
+_CONN = "11111111-1111-4111-8111-111111111111"
+_SNAP = "22222222-2222-4222-8222-222222222222"
+_BAO_REF = "openbao://secret/data/sovra/target-connections/conn-04a31"
+
+
+def _scene(**over: Any) -> dict[str, Any]:
+    scene: dict[str, Any] = {
+        "unauthenticated": 404,
+        "private": True,
+        "resolved": _SHA_S,
+        "github_commit": _SHA_S,
+        "snapshot_commit": _SHA_S,
+        "snapshot_tree": _TREE_T,
+        "github_tree": _TREE_T,
+        "secret": _TOKEN,
+        "selected_branch": _REF,
+        "row": (_SHA_S, _TREE_T, _CONN),
+        "selections": 0,
+        "captured": 1,
+        "candidates": {"total": 0, "items": []},
+        "foreign": 401,
+    }
+    scene.update(over)
+    return scene
+
+
+class _Result:
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+    def scalar_one(self) -> Any:
+        return self.value
+
+    def one(self) -> Any:
+        return self.value
+
+
+class _Conn:
+    def __init__(self, scene: dict[str, Any]) -> None:
+        self.scene = scene
+
+    def __enter__(self) -> _Conn:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: dict[str, Any]) -> _Result:
+        if "credential_secret_ref" in sql:
+            return _Result(_BAO_REF if params["i"] == _CONN else None)
+        if "selected_branch" in sql:
+            return _Result(self.scene["selected_branch"] if params["i"] == _CONN else None)
+        if "from target_source_snapshots" in sql:
+            return _Result(self.scene["row"] if params["i"] == _SNAP else None)
+        if "discovered_agent_candidate.selected" in sql:
+            return _Result(self.scene["selections"] if params["s"] == _SNAP else -1)
+        if "target_source_snapshot.github_captured" in sql:
+            return _Result(self.scene["captured"] if params["s"] == _SNAP else -1)
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+
+class _Engine:
+    def __init__(self, scene: dict[str, Any]) -> None:
+        self.scene = scene
+
+    def connect(self) -> _Conn:
+        return _Conn(self.scene)
+
+
+def _factory_call(scene: dict[str, Any]) -> Callable[..., tuple[int, Any]]:
+    """The Factory's routes as scripted answers; the create answer runs the route's own real
+    payload validation, so a payload the real route refuses is refused here too."""
+    from app.target_connectors.target_application_connection_crud import (
+        _validate_connector_shape,
+    )
+    from app.target_connectors.target_application_connection_schema import (
+        TargetApplicationConnectionValidationError,
+        validate_repository_url_or_none,
+    )
+
+    def call(base: str, method: str, path: str, principal: str, payload: Any = None) -> Any:
+        body = payload or {}
+        if principal != "admin":
+            return 401, {}
+        if method == "POST" and path == "/p":
+            try:
+                _validate_connector_shape(
+                    connector_type=body.get("connector_type"),
+                    repository_url_redacted=validate_repository_url_or_none(
+                        body.get("repository_url_redacted")
+                    ),
+                    credential=body.get("credential"),
+                )
+            except TargetApplicationConnectionValidationError as exc:
+                return 400, {"detail": str(exc)}
+            return 201, {
+                "id": _CONN,
+                "access_mode": body.get("access_mode"),
+                "has_credential": True,
+            }
+        if path == "/p/github-repositories":
+            if body.get("credential") != _TOKEN:
+                return scene["foreign"], {}
+            entry = {"repository_identity": _REPO, "private": scene["private"]}
+            return 200, {
+                "repositories": [{**entry, "default_branch": _REF}],
+                "has_next_page": False,
+            }
+        if path == "/p/github-resolve-ref" and body.get("ref") == _REF:
+            return 200, {"resolved_commit_sha": scene["resolved"]}
+        if path == f"/p/{_CONN}/github-source-snapshot" and body.get("ref") == scene["resolved"]:
+            return 201, {
+                "id": _SNAP,
+                "commit_sha": scene["snapshot_commit"],
+                "tree_hash": scene["snapshot_tree"],
+                "capture_method": "github_resolved_commit",
+            }
+        if path == f"/p/{_CONN}/snapshots/{_SNAP}/candidates":
+            return 200, scene["candidates"]
+        return 404, {}
+
+    return call
+
+
+def _github_stub(scene: dict[str, Any]) -> Callable[..., tuple[int, Any]]:
+    def github(method: str, path: str, *, token: str | None = None, body: Any = None) -> Any:
+        if token is None:
+            return scene["unauthenticated"], {}
+        if token != _TOKEN:
+            return 401, {}
+        if path == f"/repos/{_REPO}/commits/{_REF}":
+            return 200, {"sha": scene["github_commit"]}
+        if path == f"/repos/{_REPO}/git/commits/{scene['resolved']}":
+            return 200, {"tree": {"sha": scene["github_tree"]}}
+        return 404, {}
+
+    return github
+
+
+class _Smi:
+    def __init__(self, scene: dict[str, Any]) -> None:
+        self.scene = scene
+
+    def resolve_secret_ref(self, ref: str, *, config: Any) -> str | None:
+        return self.scene["secret"] if ref == _BAO_REF else None
+
+
+def walk_problems(module: Any = None, **over: Any) -> list[str]:
+    """Drive the live proof's own `_walk` against scripted answers; return what it flagged."""
+    module = module or live
+    scene = _scene(**over)
+    module.FAILURES.clear()
+    with (
+        unittest.mock.patch.object(module, "_call", _factory_call(scene)),
+        unittest.mock.patch.object(module, "_github", _github_stub(scene)),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        module._walk(
+            "http://x", "/p", _TOKEN, _REPO, {}, _Smi(scene), object(), _Engine(scene), str
+        )
+    found = list(module.FAILURES)
+    module.FAILURES.clear()
+    return found
+
+
+def _walk_with(old: str, new: str) -> Any:
+    """A code fault: drive `_walk` from a copy of the live file with one check weakened, in a
+    scenario where that check is the only thing that can notice."""
+    import tempfile
+
+    source = LIVE.read_text(encoding="utf-8")
+    if source.count(old) != 1:
+        return None  # the fault no longer applies: not RED, so the row fails loudly
+    with tempfile.TemporaryDirectory() as d:
+        copy = Path(d) / "live_fault.py"
+        copy.write_text(source.replace(old, new), encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("ftf_04a31_fault", copy)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+
+# each wrong answer the walk exists to catch
+WRONG_ANSWERS: list[tuple[str, dict[str, Any]]] = [
+    ("the repository visible without a token", {"unauthenticated": 200}),
+    ("the stored ref resolves to another token", {"secret": "ghs_other"}),
+    ("the listing reports private: false", {"private": False}),
+    ("the resolved sha is not GitHub's commit", {"github_commit": "d" * 40}),
+    ("the recorded ref differs", {"selected_branch": "develop"}),
+    ("the snapshot commit differs", {"snapshot_commit": "e" * 40}),
+    ("the snapshot tree is not GitHub's tree", {"snapshot_tree": "c" * 40}),
+    ("the stored row differs", {"row": (_SHA_S, "c" * 40, _CONN)}),
+    ("a candidate is listed", {"candidates": {"total": 1, "items": [{}]}}),
+    ("a selection is recorded", {"selections": 1}),
+    ("the capture record is not seen", {"captured": 0}),
+    ("a foreign credential is accepted", {"foreign": 200}),
+]
+
+
+def walk_suite_problems(module: Any = None) -> list[str]:
+    """The correct answers pass the walk; every wrong answer turns it RED."""
+    found: list[str] = []
+    clean = walk_problems(module)
+    if clean:
+        found.append(f"the correct answers are flagged: {clean[:2]}")
+    for label, over in WRONG_ANSWERS:
+        if not walk_problems(module, **over):
+            found.append(f"not caught: {label}")
+    return found
+
+
+def _code_fault(old: str, new: str) -> list[str]:
+    module = _walk_with(old, new)
+    if module is None:
+        return []
+    return walk_suite_problems(module)
 
 
 # -- faults (in memory) --------------------------------------------------------------------------
@@ -391,6 +621,27 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
             TEXT.replace("check_private(entry)", "check_private({'private': True})")
         ),
     ),
+    # the walk: weakening any live check, or the create payload, turns the WALK suite RED
+    (
+        "create without repository_url_redacted (the real route answers 400)",
+        lambda: _code_fault('"repository_url_redacted": f"https://github.com/{repository}",', ""),
+    ),
+    ("the 404-without-token check removed", lambda: _code_fault("status == 404)", "True)")),
+    (
+        "the OpenBao resolution check removed",
+        lambda: _code_fault("and smi.resolve_secret_ref(ref, config=bao_config) == token,", ","),
+    ),
+    (
+        "the commit cross-check removed",
+        lambda: _code_fault('and commit.get("sha") == sha,', ","),
+    ),
+    (
+        "the tree equality removed",
+        lambda: _code_fault('and snapshot.get("tree_hash") == tree', "and True"),
+    ),
+    ("the selection count removed", lambda: _code_fault("and selections == 0", "and True")),
+    ("the capture control removed", lambda: _code_fault("and captured == 1,", ",")),
+    ("the private check skipped", lambda: _code_fault("check_private(entry)\n", "pass\n")),
 ]
 
 
@@ -413,6 +664,7 @@ def main() -> int:
         ("FTF-04A31-P1-PRIVATE", private_problems),
         ("FTF-04A31-P1-JWT", jwt_problems),
         ("FTF-04A31-P1-WIRING", lambda: wiring_problems(TEXT)),
+        ("FTF-04A31-P1-WALK", walk_suite_problems),
     ):
         found = fn()
         check(cid, f"holds ({found})", found == [])

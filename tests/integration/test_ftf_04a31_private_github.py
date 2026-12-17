@@ -134,10 +134,9 @@ def check_repository(identity: object) -> str:
 
 
 def check_read_only(permissions: object) -> dict[str, str]:
-    """GitHub's grant for the minted token: non-empty, and every permission is `read`."""
-    if not isinstance(permissions, dict) or not permissions:
-        raise Refused("write_scoped_token_refused")
-    if any(type(level) is not str or level != "read" for level in permissions.values()):
+    """GitHub's grant for the minted token is exactly the read-only set requested: no other
+    permission, at any level, and nothing above `read`."""
+    if not isinstance(permissions, dict) or permissions != READ_ONLY_PERMISSIONS:
         raise Refused("write_scoped_token_refused")
     return dict(permissions)
 
@@ -208,7 +207,9 @@ def mint_installation_token(
         body=token_request_body(repository),
     )
     if status != 201 or not isinstance(answer, dict) or not answer.get("token"):
-        blocked(f"GitHub refused to mint an installation token (HTTP {status})")
+        # the secrets exist but GitHub refuses them: a misconfiguration, a failure (not external)
+        print(f"GitHub refused to mint an installation token (HTTP {status})")
+        raise Refused("github_app_mint_failed")
     return str(answer["token"]), check_read_only(answer.get("permissions"))
 
 
@@ -471,8 +472,6 @@ def run(env: Mapping[str, str]) -> int:
         print(f"REFUSED: {exc.code}")
         return 1
     check(f"GitHub granted read-only permissions only ({sorted(granted.items())})", True)
-    status, _ = _github("GET", f"/repos/{repository}")
-    check(f"the repository is invisible without the token (HTTP {status}: private)", status == 404)
 
     migration_url, app_password, bao_binary = _store_inputs()
     migrated = subprocess.run(
@@ -520,6 +519,10 @@ def _walk(
     owner_engine: Any,
     text: Any,
 ) -> None:
+    # 0. The repository is private from outside: invisible without the token.
+    status, _ = _github("GET", f"/repos/{repository}")
+    check(f"the repository is invisible without the token (HTTP {status}: private)", status == 404)
+
     # 1. FTF-04A01: the connection stores an OpenBao reference, never the token.
     status, created = _call(
         base,
@@ -530,6 +533,7 @@ def _walk(
             "connector_type": "github",
             "display_name": f"private-04a31-{uuid.uuid4().hex[:6]}",
             "repository_identity": repository,
+            "repository_url_redacted": f"https://github.com/{repository}",
             "credential": token,
             "access_mode": "read_only",
         },
@@ -583,7 +587,9 @@ def _walk(
         },
     )
     sha = resolved.get("resolved_commit_sha") if isinstance(resolved, dict) else None
-    gh_status, commit = _github("GET", f"/repos/{repository}/commits/{ref_name}", token=token)
+    gh_status, commit = _github(
+        "GET", f"/repos/{repository}/commits/{urllib.parse.quote(ref_name, safe='')}", token=token
+    )
     check(
         f"04A04: {ref_name} resolves to the real commit ({status}, {sha})",
         status == 200
