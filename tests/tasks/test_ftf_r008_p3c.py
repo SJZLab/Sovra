@@ -39,9 +39,9 @@ P3C8 as sovra_upload_sweeper: the dating columns read, every other column of the
      refused, every other table is refused, nothing is writable, and another organisation's upload
      is invisible; the upload sweeper's own expiry lookup (apps/api/app/datasets/upload_sweeper.py)
      run as this role dates its organisation's upload and not another's.
-P3C9 the Law 18 end-state judge (tests/security/rls_end_state.py, unchanged) run with its probe role
-     set to sovra_worker: its only findings are the two restricted roles' logins, which the judge
-     does not yet review (GOV-F13 adds them); nothing else.
+P3C9 the Law 18 end-state judge (tests/security/rls_end_state.py, as GOV-F13 left it) reads both
+     restricted roles itself: their plans are read and it reports no finding; sovra_worker given
+     BYPASSRLS is RED.
 P3C10 `alembic downgrade` of 0069 is refused while a sovra_worker session is open, then drops both
      roles once it closes; `upgrade head` makes them again.
 """
@@ -577,52 +577,42 @@ def judge_phase(admin_url: str) -> None:
         from sqlalchemy import create_engine
 
         engine = create_engine(_sa_url(owner_url))
-        pending = {
-            f"{who} {r} can log in and is not a reviewed login role"
-            for r in wrg.RESTRICTED_ROLES
-            for who in ("role", "the application role")
-        }
 
-        def judge_as_worker() -> tuple[dict[str, object], list[str]]:
-            saved = es.APP_ROLE
-            es.APP_ROLE = wrg.WORKER_ROLE
-            try:
-                with engine.connect() as connection:
-                    state = es.collect(connection)
-                    connection.rollback()
-                return state, es.violations(state)
-            finally:
-                es.APP_ROLE = saved
+        def judge() -> tuple[dict[str, Any], list[str]]:
+            # The judge's own rules, unchanged: since GOV-F13 it reads every application role
+            # (APP_ROLES) itself, sovra_worker and sovra_upload_sweeper included.
+            with engine.connect() as connection:
+                state = es.collect(connection)
+                connection.rollback()
+            return state, es.violations(state)
 
         try:
-            state, found = judge_as_worker()
-            # Exactly the judge's own wording for an unreviewed login role (rls_end_state.py), for
-            # these two roles and nothing else.
-            unexpected = [f for f in found if f not in pending]
-            print("judge findings as sovra_worker: " + "; ".join(found))
-            plans = state["plans"]
-            assert isinstance(plans, dict)
             check(
                 "P3C9",
-                f"the judge, probing as sovra_worker, read its plans ({len(plans)})",
-                len(plans) >= 10
-                and not any(str(p).startswith("PLAN-ERROR") for p in plans.values()),
+                f"the judge reads both restricted roles natively ({es.APP_ROLES})",
+                set(wrg.RESTRICTED_ROLES) <= set(es.APP_ROLES),
             )
-            check(
-                "P3C9",
-                f"its only findings are the restricted roles' logins it does not yet review ({unexpected})",
-                unexpected == [],
-            )
+            state, found = judge()
+            print("judge findings: " + ("; ".join(found) or "none"))
+            rights = state["rights"]
+            for role in wrg.RESTRICTED_ROLES:
+                plans = (rights.get(role) or {}).get("plans") or {}
+                check(
+                    "P3C9",
+                    f"the judge read {role}'s plans ({len(plans)})",
+                    len(plans) >= (10 if role == wrg.WORKER_ROLE else 2)
+                    and not any(str(p).startswith("PLAN-ERROR") for p in plans.values()),
+                )
+            check("P3C9", f"the judge reports no Law 18 finding ({found[:3]})", found == [])
             su.execute("ALTER ROLE sovra_worker BYPASSRLS")
             try:
-                _state, found = judge_as_worker()
+                _state, found = judge()
             finally:
                 su.execute("ALTER ROLE sovra_worker NOBYPASSRLS")
-            extra = [f for f in found if f not in pending]
             check(
                 "P3C9",
-                f"fault 'sovra_worker given BYPASSRLS' -> the judge, probing as it, is RED ({extra})",
-                any("BYPASSRLS" in f for f in extra),
+                f"fault 'sovra_worker given BYPASSRLS' -> the judge is RED ({found[:2]})",
+                any("BYPASSRLS" in f for f in found),
             )
         finally:
             engine.dispose()
