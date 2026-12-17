@@ -24,6 +24,12 @@ the address and the key on stdin (`exec -i`), as test_ftf_1004_p3_real_gpu_byoc.
       Helpers ("carriers": a parameter that reaches a command line, directly or through the
       helper's own names) are matched at their call sites by BARE name only: a method, an
       attribute call or a key passed through two helper levels is not followed.
+      Known misses (pre-review probes; no real proof has any of these shapes): a closure over an
+      enclosing function's name, `self.x = secret` read in another method, a secret returned by
+      a local helper, a lower-case env name, a copy of `os.environ`, an env name held in a
+      constant, an `async def` carrier, a secret read from a file, and a value passed through a
+      non-string call such as `base64.b64encode`. The scan is flow-insensitive, so a name later
+      reassigned to a literal stays tainted (errs on the safe side).
   A2  the scan itself: each leak shape is RED (in-memory sources, and the cmd-variable fault on the
       real BYOC proof); each out-of-scope shape (stdin, a throwaway literal, an env NAME, env=,
       a non-spawner `run`, a call result) is GREEN.
@@ -456,6 +462,58 @@ async def main():
 import os
 from subprocess import run as go
 go(["tool", os.environ["SOVRA_API_KEY"]])
+""",
+    # one shape per sub-rule (pre-review advisory, Control-plane ruling): each is RED only by the
+    # rule it names, so dropping that rule alone reddens the scan
+    "os.environ.pop seed alone (F1)": """
+import os, subprocess
+subprocess.run(["tool", os.environ.pop("SOVRA_API_KEY")])
+""",
+    "a command list grown by .extend alone (F1)": """
+import os, subprocess
+def main():
+    cmd = ["tool"]
+    cmd.extend(["--api-key", os.environ["SOVRA_API_KEY"]])
+    subprocess.run(cmd)
+""",
+    "a command list grown by += alone (F1)": """
+import os, subprocess
+def main():
+    cmd = ["tool"]
+    cmd += ["--api-key", os.environ["SOVRA_API_KEY"]]
+    subprocess.run(cmd)
+""",
+    "a loop target over tainted values (F1)": """
+import os, subprocess
+def main():
+    for v in [os.environ["SOVRA_API_KEY"]]:
+        subprocess.run(["tool", v])
+""",
+    "a module-level secret used inside a function (F1)": """
+import os, subprocess
+KEY_VALUE = os.environ["SOVRA_API_KEY"]
+def main():
+    subprocess.run(["tool", KEY_VALUE])
+""",
+    "os.popen (F1)": """
+import os
+os.popen("tool " + os.environ["SOVRA_API_KEY"])
+""",
+    "os.posix_spawn (F1)": """
+import os
+os.posix_spawn("/usr/bin/tool", ["tool", os.environ["SOVRA_API_KEY"]], {})
+""",
+    "subprocess.check_call (F1)": """
+import os, subprocess
+subprocess.check_call(["tool", os.environ["SOVRA_API_KEY"]])
+""",
+    "subprocess.call (F1)": """
+import os, subprocess
+subprocess.call(["tool", os.environ["SOVRA_API_KEY"]])
+""",
+    "subprocess.getoutput (F1)": """
+import os, subprocess
+subprocess.getoutput("tool " + os.environ["SOVRA_API_KEY"])
 """,
 }
 # RED only with name seeds (argv-direct), as on the real-GPU proofs.
