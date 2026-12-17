@@ -188,7 +188,7 @@ def _refusal_types(surface: str) -> tuple[type[BaseException], ...]:
     """The typed refusal the surface's boundary function raises for an undeclared destination."""
     function = BOUNDARY_ENTRY_FUNCTIONS[surface]
     if function in ("guarded_fetch_in_boundary", "guarded_stream_fetch_in_boundary"):
-        return (Exception,)
+        return (OutboundPolicyError,)
     if function == "require_browser_origin_in_boundary":
         return (BrowserOriginNotPermittedError,)
     return pb.BOUNDARY_REFUSALS
