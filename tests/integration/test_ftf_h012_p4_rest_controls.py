@@ -1268,11 +1268,29 @@ def _run(migration_url: str, app_password: str) -> None:
                 (last.get("status"), last.get("failure_code")) == ("failed", code)
                 and nothing_stored(created["id"]),
             )
-        wrong = connect(grant("small", time_range={"start": RANGE["end"], "end": RANGE["start"]}))
-        status, answer = start(wrong, "l7-range-0001")
+        # FTF-H012-P5-F1: the config is checked at create, before anything is stored, so this
+        # range is now refused there (it was refused at ingestion start before). Ingestion start
+        # still checks the stored config (parse_rest_source_grant): on a legacy S3 row by
+        # tests/integration/test_ftf_h012_p1_s3_ingestion.py, and for REST configs by the parser
+        # proofs (tests/tasks/test_ftf_h012_p4.py: trace_time_range_invalid).
+        status, answer = route(
+            "POST",
+            sources("org1", p1_id),
+            {
+                "source_type": "agent_traces",
+                "display_name": f"rest-{uuid.uuid4().hex[:8]}",
+                "allowed_purposes": ["training", "held_out_evaluation"],
+                "security_classification": "internal",
+                "connection_config": grant(
+                    "small", time_range={"start": RANGE["end"], "end": RANGE["start"]}
+                ),
+                "credential": json.dumps({"value": f"Bearer {token}"}),
+            },
+            admin,
+        )
         check(
-            f"L7 a range that ends before it starts is refused at start ({status}, {answer})",
-            status == 422 and answer == {"detail": "trace_time_range_invalid"},
+            f"L7 a range that ends before it starts is refused at create ({status}, {answer})",
+            status == 422 and answer == {"detail": "source_config_invalid"},
         )
 
         # ---- L8: 429 ------------------------------------------------------------------------------
