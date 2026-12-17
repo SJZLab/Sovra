@@ -172,6 +172,64 @@ Locked reads the four reach (a Control-plane DoD clause since FTF-LOOP1B1's stal
 - **`dataset_mapping_store`:** these handlers call only `resolve_approved_mapping`, which takes no
   lock.
 
+## FTF-LOOP1B3: the GitHub and target-connection `awaits_then_blocks` handlers, and the GitHub threads
+
+The last five network-reaching `awaits_then_blocks` rows below now read the request body on the
+loop and then make one awaited call holding the rest of the old body, unchanged:
+- GitHub `list_branches_endpoint`, `resolve_ref_endpoint`, `list_repositories` and `capture`, through
+  `run_github_off_loop` (app/target_connectors/github_threads.py);
+- target connection `create`, through `run_in_threadpool`.
+
+All five are listed `truly_async`. Counts are now 150 routes and 131 `async def` handlers: 0
+`no_await_net`, 42 `awaits_then_blocks`, 70 `no_await_db` and 19 `truly_async`. The 42 left in
+`awaits_then_blocks` make only database calls; none reaches the network or storage.
+
+**The GitHub threads (Control-plane bound, 2026-12-17).**
+- **Why:** a held GitHub request keeps its worker thread until the GitHub client gives up. Each
+  request is bounded by a 30 s per-read timeout, a 60 s header deadline and its body budget (120 s
+  per GitHub GET in the bounds below), and a capture makes up to four. With 40 captures held,
+  anyio's shared default limiter (40 workers) was exhausted: the other organization's
+  dataset-source `create`, an off-loop handler of another family, timed out (measured on a real
+  server).
+- **The fix:** the four GitHub handlers run on their own `GITHUB_THREAD_LIMIT` = 8 threads.
+  - A request past the bound waits on the loop, holding no thread, for at most
+    `GITHUB_CAPACITY_WAIT_S` = 30 s. It then answers a typed 503 `github_capacity_exhausted`.
+  - Two limiters: a gate acquired under the deadline, and the limiter the thread call runs under,
+    which only a gate holder reaches.
+- **Proven by:**
+  - `tests/integration/test_ftf_loop1b3_off_loop.py` B/B2/B3: 40 captures in flight, 8 at GitHub,
+    32 waiting, the other family answered in 0.01 s; after 30 s the 32 answer the typed 503 and
+    the 8 held ones are unaffected;
+  - `tests/tasks/test_ftf_loop1b3.py` part K, which pins both constants.
+- The bound is per API process. With several uvicorn workers, each has its own 8 GitHub threads.
+- Target connection `create` (OpenBao, a 5 s client timeout) stays on the default pool.
+
+FTF-LOOP1B3's shared-state sweep, over the five handlers and what they call:
+- **`github_threads._GATE` / `_THREADS`:** the only new shared state, by design. They are anyio
+  capacity limiters, safe for concurrent use.
+- **Router closures** (`session_factory`, `github_api_base_url_factory`,
+  `github_connection_policy_factory`, `secret_manager_config_factory`): factories only. Each
+  request builds its own session, GitHub client, policy and OpenBao configuration.
+- **Module-level tables:** constants.
+- **The private boundary** (`_RUNTIME`, `_REFUSALS`): as in FTF-LOOP1A.
+- **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools` cache
+  in `apps/api/app/target_connectors`, the GitHub connector or what they import.
+
+Locked reads and check-then-insert (Control-plane DoD):
+- No module these handlers import uses an ORM `with_for_update`.
+- **`capture`:** not check-then-insert. It appends an immutable snapshot row, and `supersedes`
+  only references an existing one, with no uniqueness on it.
+- **Target `create`:** not check-then-insert. It does no pre-check; the database's unique constraint
+  on (project, display name) refuses a duplicate.
+
+Found while proving, not changed here (follow-ups the Control plane logged):
+- **FTF-LOOP-F1:** the four GitHub handlers do not map a dropped GitHub connection
+  (`http.client.RemoteDisconnected`) and answer an untyped 500. It should be a typed 502
+  `github_unavailable`.
+- **FTF-LOOP-F2:** target `create` maps neither `SecretBackendError` (500, should be 503) nor the
+  display-name unique violation (500, should be 409). Both happen sequentially and concurrently
+  alike.
+
 ## Dependencies (LOOP-0)
 
 A dependency runs before the handler it guards, on the loop when it is `async def`. The check now
