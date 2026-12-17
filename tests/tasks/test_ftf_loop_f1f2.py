@@ -141,6 +141,25 @@ def part_f1() -> None:
             isinstance(guarded, GitHubConnectionError)
             and str(guarded).endswith("connection to 'api.github.com' failed: timed out"),
         )
+        # Every HTTPException the guard re-raises (not only RemoteDisconnected) is the typed
+        # failure: a truncated body, an over-long header line, a garbled status line.
+        for broken in (
+            http.client.IncompleteRead(b"par", 10),
+            http.client.LineTooLong("header line"),
+            http.client.BadStatusLine("GARBAGE"),
+        ):
+            try:
+                call(_raising(broken))
+                typed: Any = "returned"
+            except BaseException as exc:  # noqa: BLE001
+                typed = exc
+            check(
+                "F1",
+                f"{name}: {type(broken).__name__} becomes {type(typed).__name__}",
+                isinstance(typed, GitHubConnectionError)
+                and typed.__cause__ is broken
+                and str(typed).endswith(f"({type(broken).__name__})"),
+            )
         unrelated = ValueError("not a connection failure")
         try:
             call(_raising(unrelated))
