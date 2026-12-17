@@ -363,6 +363,113 @@ def _concurrency() -> None:
         and not any(".staging-" in name for name in tree(root2)),
     )
     del destination
+    _escape_and_rename()
+
+
+def _escape_and_rename() -> None:
+    """Review round 1: no write leaves the root through a symlinked level; a rename that fails
+    is never reported as materialised; the check after the write removes a copy that does not
+    resolve to the digest."""
+    world = stored_package()
+    for level in ("adapter-packages", f"adapter-packages/{ORG}"):
+        root, outside = scratch("escape"), scratch("outside")
+        (root / level).parent.mkdir(parents=True, exist_ok=True)
+        (root / level).symlink_to(outside, target_is_directory=True)
+        expect(
+            f"S1 a symlinked level under the root ({level}) is refused before anything is read",
+            functools.partial(materialise, world, root),
+            "approved_root_unusable",
+            "a_level_under_the_root_is_not_a_plain_directory",
+        )
+        check(f"S1 ...and nothing was written outside the root ({level})", tree(outside) == [])
+    root = scratch("file-level")
+    (root / "adapter-packages").write_bytes(b"")
+    expect(
+        "S2 a file where a level should be is refused",
+        functools.partial(materialise, world, root),
+        "approved_root_unusable",
+        "a_level_under_the_root_is_not_a_plain_directory",
+    )
+    rename = os.rename
+    ari_any: Any = ari
+
+    def failing(source: Any, target: Any) -> None:
+        raise PermissionError("rename refused")
+
+    root = scratch("rename-fails")
+    ari_any.os.rename = failing
+    try:
+        expect(
+            "S3 a rename that fails with no copy at the destination is refused, never materialised",
+            functools.partial(materialise, world, root),
+            "approved_root_unusable",
+            "copy_not_renamed",
+        )
+    finally:
+        ari_any.os.rename = rename
+    check(
+        f"S3 ...and neither a destination nor a staging tree is left ({tree(root)})",
+        tree(root) == ["adapter-packages", f"adapter-packages/{ORG}"],
+    )
+    root = scratch("rename-other")
+
+    def planted(source: Any, target: Any) -> None:
+        Path(target).mkdir()
+        (Path(target) / "adapter_config.json").write_bytes(b"{}")
+        raise OSError("destination exists")
+
+    ari_any.os.rename = planted
+    try:
+        expect(
+            "S4 a rename lost to a different tree is refused, the loser verifies",
+            functools.partial(materialise, world, root),
+            "materialised_copy_differs",
+            "destination_is_not_this_package",
+        )
+    finally:
+        ari_any.os.rename = rename
+    root = scratch("disk-full")
+    write_tree0 = ari._write_tree
+
+    def full(directory: Path, bodies: list[tuple[str, bytes]]) -> None:
+        raise OSError(28, "No space left on device")
+
+    ari_any._write_tree = full
+    try:
+        expect(
+            "S6 a write that fails (disk full) is a typed refusal",
+            functools.partial(materialise, world, root),
+            "approved_root_unusable",
+            "copy_not_written",
+        )
+    finally:
+        ari_any._write_tree = write_tree0
+    check(
+        f"S6 ...and no staging tree is left ({tree(root)})",
+        not any(".staging-" in name for name in tree(root)),
+    )
+    root = scratch("bad-write")
+    write_tree = ari._write_tree
+
+    def corrupting(directory: Path, bodies: list[tuple[str, bytes]]) -> None:
+        write_tree(
+            directory, [(n, b + b" " if n == "adapter_config.json" else b) for n, b in bodies]
+        )
+
+    ari_any._write_tree = corrupting
+    try:
+        expect(
+            "S5 a written copy that does not resolve to the digest is refused",
+            functools.partial(materialise, world, root),
+            "package_verify_failed",
+            "copy_does_not_resolve_to_the_digest",
+        )
+    finally:
+        ari_any._write_tree = write_tree
+    check(
+        f"S5 ...and that copy is removed ({tree(root)})",
+        not (root / f"adapter-packages/{ORG}/{world.package_id}").exists(),
+    )
 
 
 # -- G / C --------------------------------------------------------------------------------------
@@ -432,7 +539,66 @@ def gate_suite() -> None:
         "digest (immutable) is the one approval checks, never the artifact row's",
         sds._local_copy(version_b, row_b, (root_b,)) is None,
     )
+    world_c = stored_package()
+    root_c = scratch("gate-unreadable")
+    copy_c = materialise(world_c, root_c)
+    moved = scratch("gate-moved") / "chat_template.jinja"
+    (root_c / copy_c.location / "chat_template.jinja").rename(moved)
+    (root_c / copy_c.location / "chat_template.jinja").symlink_to(moved)
+    version_c: Any = _Version("factory_trained", world_c.weights_digest)
+    row_c: Any = _Row("private_s3", world_c.manifest_uri, world_c.weights_digest)
+    check(
+        "G6 a copy the resolver refuses (a file is a symlink, same bytes): not served",
+        sds._local_copy(version_c, row_c, (root_c,)) is None,
+    )
+    deploy_suite()
     compile_suite()
+
+
+def deploy_suite() -> None:
+    """The live `deploy serving start` builds its serving store with the host's approved roots
+    (without them every factory package is refused)."""
+    import workers.deploy.__main__ as deploy
+    from workers.deploy import serving_store_binding as ssb
+
+    roots = (scratch("d-root-a"), scratch("d-root-b"))
+    seen: list[Any] = []
+
+    class _Stop(Exception):
+        pass
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("approved_roots"))
+        raise _Stop
+
+    env = {
+        "SOVRA_SERVING_PROVIDER": "local_nvidia",
+        "SOVRA_SERVING_APPROVED_ROOTS": os.pathsep.join(str(r) for r in roots),
+        "SOVRA_SERVING_RUN_DIR": str(scratch("d-run")),
+        "SOVRA_SERVING_BIND_HOST": "127.0.0.1",
+        "SOVRA_SERVING_PORT": "8000",
+        "SOVRA_SERVING_HEALTH_PORT": "8001",
+        "SOVRA_SERVING_ENGINE_PORT": "8002",
+        "SOVRA_SERVING_API_KEY_REF": "openbao://x",
+        "SOVRA_SERVING_MIN_VRAM_GB": "1",
+    }
+    argv = [
+        "serving", "start", "--organization-id", str(ORG), "--project-id", str(uuid.uuid4()),
+        "--model-version-id", str(uuid.uuid4()), "--deployment-key", "k", "--config", "{}",
+    ]  # fmt: skip
+    real = ssb.SqlServingStore.from_environment
+    ssb_any: Any = ssb.SqlServingStore
+    ssb_any.from_environment = recording
+    try:
+        deploy.main(argv, env)
+    except _Stop:
+        pass
+    finally:
+        ssb_any.from_environment = real
+    check(
+        f"D1 deploy serving start builds its store with the host's approved roots ({seen})",
+        seen == [roots],
+    )
 
 
 def _copy_tree(root: Path, location: str) -> Path:
@@ -606,6 +772,23 @@ def version_suite() -> None:
             raise OperationalError("INSERT", {}, Exception("database gone"))
 
         ari_any: Any = ari
+        get_version = ari.get_model_version
+
+        def unreachable(*args: Any, **kwargs: Any) -> Any:
+            from sqlalchemy.exc import OperationalError
+
+            raise OperationalError("SELECT", {}, Exception("database gone"))
+
+        ari_any.get_model_version = unreachable
+        try:
+            expect(
+                "V7 the registry unreachable is a typed refusal",
+                run,
+                "registry_unavailable",
+                "registry_read_failed",
+            )
+        finally:
+            ari_any.get_model_version = get_version
         ari_any._audit = unwritable
         try:
             expect(

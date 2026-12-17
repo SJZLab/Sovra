@@ -19,8 +19,12 @@ looks for it:
    the size and sha256 the manifest records. This read-side check is what makes the stored
    package effectively immutable (FTF-0715's condition): an object changed in storage after
    registration is refused here, before anything is served;
-3. the files are written to a fresh directory beside the destination (0o640, each file and the
-   directory fsynced) and moved into place with one atomic rename. A destination that already
+3. before anything is read from storage, every level between the root and the destination is
+   made one at a time and must be a plain directory (`lstat`: never a symlink or a file), so no
+   write can leave the root. The files are written to a fresh directory beside the destination
+   (0o640, each file and the directory fsynced) and moved into place with one atomic rename; a
+   rename that fails with no copy at the destination is `approved_root_unusable` (never reported
+   materialised), and a failed write (disk full) is typed too. A destination that already
    exists is never overwritten: it is verified, and reused when it is exactly this package
    (`written` false), refused otherwise (`materialised_copy_differs`). Two materialisations of
    the same version race only on the rename: one wins, the other verifies the winner's copy and
@@ -53,6 +57,7 @@ import hmac
 import json
 import os
 import shutil
+import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -230,6 +235,29 @@ def _root(approved_root: Path) -> Path:
         raise MaterialiseError("approved_root_unusable", "root_is_not_a_plain_directory") from None
 
 
+def _plain_parent(root: Path, location: str) -> Path:
+    """The destination's parent, made one level at a time under `root`: every level must be a
+    plain directory (never a symlink, never a file), so no write can leave the root. Checked
+    before anything is read from storage."""
+    parent = root
+    for part in location.split("/")[:-1]:
+        parent = parent / part
+        try:
+            parent.mkdir(mode=0o750)
+        except FileExistsError:
+            pass
+        except OSError:
+            raise MaterialiseError("approved_root_unusable", "root_is_not_writable") from None
+        try:
+            if not stat.S_ISDIR(os.lstat(parent).st_mode):
+                raise OSError
+        except OSError:
+            raise MaterialiseError(
+                "approved_root_unusable", "a_level_under_the_root_is_not_a_plain_directory"
+            ) from None
+    return parent
+
+
 def materialise_adapter_package(
     storage: PackageStorage,
     *,
@@ -245,7 +273,8 @@ def materialise_adapter_package(
     if location is None or location.split("/")[1] != str(organization_id):
         raise MaterialiseError("package_invalid", "not_this_organizations_adapter_package")
     root = _root(approved_root)
-    destination = root / location
+    parent = _plain_parent(root, location)
+    destination = parent / location.rsplit("/", 1)[-1]
     s3 = client if client is not None else storage.client()
     document = _manifest(storage, manifest_uri, organization_id, weights_digest, s3)
     recorded = tuple((row[0], row[1], row[2]) for row in document["files"])
@@ -258,18 +287,23 @@ def materialise_adapter_package(
     if destination.exists() or destination.is_symlink():
         return existing()
     bodies = _read_files(storage, manifest_uri, document["files"], s3)
+    staging = parent / f".staging-{destination.name}-{uuid.uuid4().hex}"
     try:
-        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
-        staging = destination.parent / f".staging-{destination.name}-{uuid.uuid4().hex}"
         staging.mkdir(mode=0o750)
     except OSError:
         raise MaterialiseError("approved_root_unusable", "root_is_not_writable") from None
     try:
-        _write_tree(staging, bodies)
+        try:
+            _write_tree(staging, bodies)
+        except OSError:  # disk full, a quota, an I/O error: typed, the staging tree removed
+            raise MaterialiseError("approved_root_unusable", "copy_not_written") from None
         try:
             os.rename(staging, destination)
         except OSError:
-            # another materialisation of this version renamed first: verify its copy instead
+            # another materialisation of this version renamed first: verify its copy instead.
+            # No copy there means the rename itself failed: never reported as materialised.
+            if not (destination.exists() or destination.is_symlink()):
+                raise MaterialiseError("approved_root_unusable", "copy_not_renamed") from None
             return existing()
     finally:
         with contextlib.suppress(OSError):
@@ -350,9 +384,12 @@ def materialise_version(
     try:
         if approved_root not in serving_roots:
             raise MaterialiseError("approved_root_not_a_serving_root", "root_is_not_configured")
-        manifest_uri, weights_digest = _registered(
-            session_factory, context, project_id, model_version_id
-        )
+        try:
+            manifest_uri, weights_digest = _registered(
+                session_factory, context, project_id, model_version_id
+            )
+        except SQLAlchemyError:
+            raise MaterialiseError("registry_unavailable", "registry_read_failed") from None
         location = materialised_location(manifest_uri)
         if location is not None and any(
             (root / location).exists() for root in serving_roots if root != approved_root
