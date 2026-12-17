@@ -18,6 +18,9 @@ Control-plane rulings (design approved; compose option A with conditions 1-4):
                socket and only the validated address is dialled with the declared name as the TLS
                server name (undeclared: `temporal_not_permitted`; unresolved:
                `temporal_unreachable`)
+  mint         `mint_identity_token(role)` reads `identity/oidc/token/<role>` for a lower-case role
+               only (anything else is refused before a request) and returns the token only from an
+               answer that carries a non-empty string token
   cli          `python -m workers.workflow check-temporal` prints `temporal_ok namespace=<n>` (0)
                or `temporal_refused code=<code>` (2), nothing else
   issued       (condition 2) temporal-tls issues exactly three client certificates, one per
@@ -37,7 +40,7 @@ Control-plane rulings (design approved; compose option A with conditions 1-4):
 DISCLOSED (condition 4): the compact placement has no per-namespace permission claims, so any
 holder of a client certificate is a full client; access is bounded by the issued set pinned here.
 
-Criterion ids FTF-0801-P1-SDK, -CONVERTER, -CLIENT, -CLI, -ISSUED, -DISCLOSED, -LIVE.
+Criterion ids FTF-0801-P1-SDK, -CONVERTER, -CLIENT, -MINT, -CLI, -ISSUED, -DISCLOSED, -LIVE.
 Self-injected faults (FAULTS) must each turn it RED. Faults act on in-memory copies only: no file
 is changed.
 Run directly: uv run python3 tests/tasks/test_ftf_0801_p1.py
@@ -475,6 +478,69 @@ def test_client() -> None:
     )
 
 
+# --- mint (packages/litellm_client.mint_identity_token) -----------------------------------------
+
+
+def mint_problems() -> list[str]:
+    from packages.litellm_client import secret_manager_integration as smi
+
+    found: list[str] = []
+    config = object()
+    calls: list[tuple[Any, ...]] = []
+
+    def answering(payload: Any) -> Callable[..., Any]:
+        def fake(cfg: Any, method: str, path: str, **_k: Any) -> Any:
+            calls.append((cfg, method, path))
+            return payload
+
+        return fake
+
+    with unittest.mock.patch.object(smi, "_request", answering({"data": {"token": "jwt-1"}})):
+        got = smi.mint_identity_token("temporal-sovra-write", config=config)  # type: ignore[arg-type]
+        longest = smi.mint_identity_token("a" * 63, config=config)  # type: ignore[arg-type]
+    if got != "jwt-1" or longest != "jwt-1":
+        found.append(f"a minted token is not returned ({got!r}, {longest!r})")
+    if calls[:1] != [(config, "GET", "/v1/identity/oidc/token/temporal-sovra-write")]:
+        found.append(f"the token is not read from identity/oidc/token/<role> ({calls[:1]})")
+    for role in ("", "Temporal", "a/b", "../x", "a\n", "-a", "1a", "a" * 64, 5, None):
+        calls.clear()
+        with unittest.mock.patch.object(smi, "_request", answering({"data": {"token": "t"}})):
+            try:
+                smi.mint_identity_token(role, config=config)  # type: ignore[arg-type]
+                outcome = "minted"
+            except smi.SecretRefFormatError:
+                outcome = "refused"
+        if outcome != "refused" or calls:
+            found.append(f"role {role!r}: {outcome}, {len(calls)} request(s)")
+    answers: tuple[dict[str, Any], ...] = (
+        {},
+        {"data": None},
+        {"data": "t"},
+        {"data": {}},
+        {"data": {"token": ""}},
+        {"data": {"token": 5}},
+    )
+    for answer in answers:
+        with unittest.mock.patch.object(smi, "_request", answering(answer)):
+            try:
+                smi.mint_identity_token("temporal-sovra-write", config=config)  # type: ignore[arg-type]
+                outcome = "minted"
+            except smi.SecretBackendError:
+                outcome = "refused"
+        if outcome != "refused":
+            found.append(f"answer {answer!r} gave a token")
+    return found
+
+
+def test_mint() -> None:
+    found = mint_problems()
+    check(
+        "FTF-0801-P1-MINT",
+        f"a token is minted only for a lower-case role and only from a real answer ({found})",
+        found == [],
+    )
+
+
 # --- cli -------------------------------------------------------------------------------------
 
 
@@ -872,6 +938,7 @@ def main() -> int:
     test_sdk()
     test_converter()
     test_client()
+    test_mint()
     test_cli()
     test_issued()
     test_disclosed()
