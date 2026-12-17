@@ -863,6 +863,159 @@ def check_traceparent_parse() -> None:
     )
 
 
+# --- edges (mutation gate) ---------------------------------------------------------------------
+
+
+def check_edges() -> None:
+    """The boundaries each rule draws, one case per side (mutation-gate survivors on #1424)."""
+    import asyncio
+    import ipaddress as _ip
+
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.trace import SpanContext, SpanKind, TraceFlags
+
+    # traceparent: one byte short of the fixed length is malformed, never parsed
+    good = f"00-{TRACE}-{SPAN}-01".encode()
+    check("X1-traceparent-short", ot.parse_traceparent([(b"traceparent", good[1:])]) == "malformed")
+
+    # timestamps: each side of 0 < t <= 2**63-1 and the type rule, the span otherwise valid
+    top = 2**63 - 1
+    for label, start, end, accepted in (
+        ("zero start", 0, 1, False),
+        ("negative start", -1, 1, False),
+        ("bool start", True, 2, False),
+        ("float start", 1.0, 2, False),
+        ("string start", "1", 2, False),
+        ("start one", 1, 2, True),
+        ("end at the maximum", top - 1, top, True),
+        ("end past the maximum", top - 1, top + 1, False),
+        ("start equal to end", 5, 5, True),
+    ):
+        try:
+            otlp_spans.encode_spans(
+                "sovra-api", [span(start_unix_nano=start, end_unix_nano=end, error_code=None)]
+            )
+            got = True
+        except otlp_spans.InvalidExportSpanError:
+            got = False
+        except TypeError:
+            got = None  # a raw TypeError is not the typed refusal
+        check("X1-timestamp", got is accepted, f"{label}: {got}")
+    # a kind or service that only differs by case or whitespace is not in the closed set
+    for label, bad in (("kind upper", span(kind="SERVER")), ("kind padded", span(kind=" server"))):
+        try:
+            otlp_spans.encode_spans("sovra-api", [bad])
+            check("X1-kind-exact", False, f"{label}: encoded")
+        except otlp_spans.InvalidExportSpanError:
+            check("X1-kind-exact", True)
+    for service in ("SOVRA-API", " sovra-api"):
+        try:
+            otlp_spans.encode_spans(service, [span()])
+            check("X1-service-exact", False, f"{service!r}: encoded")
+        except otlp_spans.InvalidExportSpanError:
+            check("X1-service-exact", True)
+    check(
+        "X1-error-message",
+        str(otlp_spans.InvalidExportSpanError())
+        == "a span is outside the content-free export shape",
+    )
+
+    # the SDK span's kind: a server span is "server", anything else "internal"
+    context = SpanContext(int(TRACE, 16), int(SPAN, 16), False, TraceFlags(1))
+    server = ot._export_span(
+        ReadableSpan(
+            name="http_get", context=context, kind=SpanKind.SERVER, start_time=1, end_time=2
+        )
+    )
+    internal = ot._export_span(
+        ReadableSpan(
+            name="http_get", context=context, kind=SpanKind.INTERNAL, start_time=1, end_time=2
+        )
+    )
+    check("X1-span-kind", (server.kind, internal.kind) == ("server", "internal"))
+
+    # guard policy: default ports by scheme, a private (not loopback) literal admitted, its name
+    https = ot._guard_policy("https://collector.example/v1/traces")
+    plain = ot._guard_policy("http://collector.example/v1/traces")
+    check(
+        "X1-policy-default-ports",
+        https.allowed_ports == frozenset({443}) and plain.allowed_ports == frozenset({80}),
+        f"{https.allowed_ports} {plain.allowed_ports}",
+    )
+    private = ot._guard_policy("http://10.0.0.5:4318/v1/traces")
+    check(
+        "X1-policy-private-literal",
+        private.explicit_private_allowlist == (_ip.ip_network("10.0.0.5/32"),),
+    )
+    check("X1-policy-name", private.name == "otlp-trace-export")
+
+    # export: only a 2xx answer is exported; 300 is a counted failure
+    for status, expected in (
+        (200, "exported"),
+        (299, "exported"),
+        (300, "failed"),
+        (199, "failed"),
+    ):
+        metrics = ot._Metrics()
+        exporter = ot.BoundarySpanExporter("http://127.0.0.1:9/v1/traces", None, metrics)
+
+        def answered(_spans: Any, s: int = status) -> int:
+            return s
+
+        exporter._send = answered  # type: ignore[method-assign,assignment]
+        result = exporter.export(
+            [ReadableSpan(name="http_get", context=context, start_time=1, end_time=2)]
+        )
+        from opentelemetry.sdk.trace.export import SpanExportResult
+
+        text = registry_text_of(metrics)
+        check(
+            "X1-export-status",
+            (result is SpanExportResult.SUCCESS) == (expected == "exported")
+            and sample(text, "sovra_trace_export_batches_total", outcome=expected) == 1,
+            f"{status}: {result}",
+        )
+
+    # the middleware: an unhandled exception is re-raised (never swallowed), and a 500 answer is
+    # an error span (http_5xx) exactly like any larger 5xx
+    receiver = Receiver()
+    try:
+        obs = ot.configure_observability(
+            None, {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{receiver.port}"}
+        )
+        middleware = ot.ObservabilityMiddleware(_raising, obs)
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(_message: Any) -> None:
+            return None
+
+        scope = {"type": "http", "method": "GET", "path": "/x", "headers": []}
+        try:
+            asyncio.run(middleware(scope, receive, send))
+            check("X1-exception-reraised", False, "the handler's exception was swallowed")
+        except RuntimeError:
+            check("X1-exception-reraised", True)
+        asyncio.run(_drive(obs, _answering(500)))
+        assert obs.tracer_provider is not None
+        obs.tracer_provider.force_flush()
+        codes = [
+            tuple((kv.key, kv.value.string_value) for kv in s.attributes)
+            for _t, _p, s in receiver.spans()
+        ]
+        check("X1-500-is-error", (("error.type", "http_5xx"),) in codes, repr(codes))
+        obs.stop()
+    finally:
+        receiver.close()
+
+
+def registry_text_of(metrics: Any) -> str:
+    from prometheus_client import generate_latest
+
+    return generate_latest(metrics.registry).decode("utf-8")
+
+
 # --- L1, L2 ---------------------------------------------------------------------------------------
 
 
@@ -1181,6 +1334,7 @@ def main() -> int:
         check_boundary_send(tmp)
         check_config(tmp)
         check_traceparent_parse()
+        check_edges()
         check_in_process(tmp)
         check_live_boundary(tmp)
         check_start_refusals(tmp)

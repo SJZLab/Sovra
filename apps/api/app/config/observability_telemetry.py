@@ -224,8 +224,7 @@ def parse_traceparent(headers: Sequence[tuple[bytes, bytes]]) -> tuple[str, str]
     raw = values[0]
     if len(raw) > TRACEPARENT_LENGTH:
         return "oversize"
-    if len(raw) < TRACEPARENT_LENGTH:
-        return "malformed"
+    # shorter than TRACEPARENT_LENGTH is malformed: the full-match pattern is exactly that long
     try:
         text = raw.decode("ascii")
     except UnicodeDecodeError:
@@ -322,6 +321,8 @@ class _Metrics:
 # --- export -----------------------------------------------------------------------------------
 
 _ERROR_CODE_ATTRIBUTE = "sovra.error_code"
+_DEFAULT_PORTS = {"https": 443, "http": 80}
+_EXPORTED = "exported"
 
 
 def _export_span(span: ReadableSpan) -> ExportSpan:
@@ -347,7 +348,7 @@ def _guard_policy(url: str) -> ConnectionPolicy:
     """FTF-H006 policy for an unbounded process: the endpoint's own scheme and port, and its own
     address when that is a private or loopback literal (never a range, never metadata)."""
     parts = urlsplit(url)
-    port = parts.port or (443 if parts.scheme == "https" else 80)
+    port = parts.port or _DEFAULT_PORTS.get(parts.scheme, 80)
     allow: tuple[Any, ...] = ()
     try:
         address = ipaddress.ip_address(parts.hostname or "")
@@ -415,15 +416,12 @@ class BoundarySpanExporter(SpanExporter):
         except OutboundGuardError:
             outcome = "failed"
         else:
-            outcome = "exported" if 200 <= status < 300 else "failed"
+            outcome = _EXPORTED if 200 <= status < 300 else "failed"
         self._metrics.exported(outcome)
-        if outcome != "exported":
-            _log.warning("trace export %s", outcome)
-            return SpanExportResult.FAILURE
-        return SpanExportResult.SUCCESS
-
-    def shutdown(self) -> None:
-        return None
+        if outcome is _EXPORTED:
+            return SpanExportResult.SUCCESS
+        _log.warning("trace export %s", outcome)
+        return SpanExportResult.FAILURE
 
 
 # --- the app-facing handle --------------------------------------------------------------------
