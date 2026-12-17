@@ -58,6 +58,15 @@ end-state judge (rls-end-state-integration, merge-blocking for a migration chang
 * `.execute` called on an object that is not a database connection, or on a rebound `op`;
 * FORCE (or ENABLE, or the policy) undone later in the same upgrade() (`NO FORCE ROW LEVEL
   SECURITY`, `DISABLE ROW LEVEL SECURITY`, `DROP POLICY`).
+* a module-level helper that upgrade() reaches, rebound at module level after its def (for
+  example `_rls = lambda: None`); only rebinding of `upgrade` itself is checked;
+* row-level-security text that sits inside an SQL string literal of an executed statement (for
+  example `op.execute("SELECT 'ALTER TABLE x FORCE ROW LEVEL SECURITY'")`);
+* code after a branch that always returns, or after a constant test that is not a bare literal
+  (`if True: return` followed by FORCE; `if not True:`), is read as running;
+* a table upgrade() creates in a form the create-statement regex does not see (two spaces in
+  `CREATE  TABLE`, `sa.Table(...).create(...)`) that downgrade() also re-creates: it is then
+  treated as restored and judged on the whole file.
 
 Escape hatch: a line containing `DATA-EXPOSURE-REVIEWED: <table or file> --
 <reason>` in the same file skips that surface. It is explicit and reviewable,
@@ -493,8 +502,9 @@ def _upgrade_sql(text: str) -> tuple[str | None, str | None]:
 
 def _restored_tables(text: str, constants: dict[str, str]) -> set[str]:
     """The tables only `downgrade()` creates: named by a create statement inside a module-level
-    `def downgrade()` and by none anywhere else in the file (comments and strings included, so
-    a table upgrade() makes out of the gate's sight is never one of them)."""
+    `def downgrade()` and by no create statement the regex sees anywhere else in the file
+    (comments and strings included). A table upgrade() creates in a form the regex does not see
+    can still land here; that is a stated known static limit (module docstring)."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
