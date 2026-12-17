@@ -18,6 +18,15 @@ Backends are those Sovra actually uses (CLAUDE.md DATASTORE_BACKENDS):
                      ALTER TABLE <name> FORCE ROW LEVEL SECURITY
                      CREATE POLICY ... ON <name>
                    and no policy on it may be `USING (true)`.
+                   For a table created by `upgrade()`, the ENABLE, FORCE and
+                   CREATE POLICY statements count only where `upgrade()` runs
+                   them: its own body, a module-level function it calls (at
+                   any depth, never `downgrade()`), or a module-level constant
+                   those read. Comments never count. A migration whose
+                   `upgrade()` cannot be read (no single module-level
+                   `def upgrade`, or a file that does not parse) is a finding.
+                   (GOV-F13: a migration that dropped FORCE from upgrade() but
+                   re-issued it in downgrade() passed.)
                    A `create_table` whose name cannot be resolved is itself a
                    finding: the gate never passes a table it could not name.
   s3_identity   -- SeaweedFS/S3 identity files must not define an `anonymous`
@@ -39,10 +48,13 @@ Exit 0 = clean, 1 = exposure found (with --fail-on-exposure), 2 = misconfigured.
 from __future__ import annotations
 
 import argparse
+import ast
+import io
 import json
 import pathlib
 import re
 import sys
+import tokenize
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 MIGRATIONS_GLOB = "apps/api/alembic/versions/*.py"
@@ -85,13 +97,16 @@ def _expand_table_loops(text: str) -> str:
     return text + "\n" + "\n".join(extra)
 
 
-def _resolve_name_constants(text: str) -> tuple[str, list[str]]:
+def _resolve_name_constants(
+    text: str, constants: dict[str, str] | None = None
+) -> tuple[str, list[str]]:
     """Replace a table-name constant by its value, in `op.create_table(TABLE, ...)` and in
     `{TABLE}` placeholders, so the per-table checks see the real name. Returns the resolved text
     and the first arguments of create_table calls that are neither a literal nor a resolvable
     constant (2026-12-02: four migrations named their table through a constant and the gate never
     looked at them)."""
-    constants = dict(NAME_CONSTANT.findall(text))
+    if constants is None:
+        constants = dict(NAME_CONSTANT.findall(text))
     unresolved: list[str] = []
 
     def table_arg(m: re.Match[str]) -> str:
@@ -111,13 +126,106 @@ def _resolve_name_constants(text: str) -> tuple[str, list[str]]:
     return text, unresolved
 
 
+def _without_comments(text: str) -> str:
+    """`text` with every Python comment blanked (positions kept), so a commented-out statement
+    never counts as one that runs. Text that does not tokenize is returned unchanged (the
+    caller's ast parse then reports it)."""
+    lines = text.splitlines(keepends=True)
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return text
+    for tok in reversed(tokens):
+        if tok.type == tokenize.COMMENT:
+            (row, start), (_, end) = tok.start, tok.end
+            line = lines[row - 1]
+            lines[row - 1] = line[:start] + " " * (end - start) + line[end:]
+    return "".join(lines)
+
+
+def _upgrade_source(text: str) -> tuple[str | None, str | None]:
+    """The source `upgrade()` runs: its own body, every module-level function it calls by name
+    (at any depth; `downgrade` never), and every module-level assignment those functions read.
+    Comments are blanked. Returns (source, None), or (None, reason) when no single module-level
+    `def upgrade` can be read."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        return None, f"does not parse ({exc.msg}, line {exc.lineno})"
+    bindings = [
+        node
+        for node in tree.body
+        if (isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "upgrade")
+        or (
+            isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign)
+            and any(
+                isinstance(t, ast.Name) and t.id == "upgrade"
+                for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            )
+        )
+        or (
+            isinstance(node, ast.Import | ast.ImportFrom)
+            and any((a.asname or a.name) == "upgrade" for a in node.names)
+        )
+    ]
+    if len(bindings) != 1 or not isinstance(bindings[0], ast.FunctionDef):
+        return None, (
+            f"binds `upgrade` {len(bindings)} times at module level; exactly one "
+            "`def upgrade()` is needed for the gate to read what it runs"
+        )
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name != "downgrade"
+    }
+    assignments: dict[str, list[ast.stmt]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign | ast.AnnAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        assignments.setdefault(name.id, []).append(node)
+    reached: list[ast.AST] = []
+    pending: list[ast.AST] = [bindings[0]]
+    while pending:
+        current = pending.pop()
+        if any(current is seen for seen in reached):
+            continue
+        reached.append(current)
+        for sub in ast.walk(current):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                if sub.id in functions:
+                    pending.append(functions[sub.id])
+                pending.extend(assignments.get(sub.id, []))
+    reached.sort(key=lambda n: getattr(n, "lineno", 0))
+    source = "\n".join(ast.get_source_segment(text, n) or "" for n in reached)
+    return _without_comments(source), None
+
+
+def _downgrade_tables(text: str, constants: dict[str, str]) -> set[str]:
+    """The tables a module-level `def downgrade()` creates in its own body."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set()
+    found: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "downgrade":
+            body = _resolve_name_constants(ast.get_source_segment(text, node) or "", constants)[0]
+            body = _expand_table_loops(body)
+            found |= set(CREATE_TABLE.findall(body)) | set(SQL_CREATE_TABLE.findall(body))
+    return found
+
+
 def check_postgres_rls(root: pathlib.Path) -> list[str]:
     findings: list[str] = []
     files = sorted(root.glob(MIGRATIONS_GLOB))
     if not files:
         return [f"postgres_rls: no migrations matched {MIGRATIONS_GLOB} -- nothing to check"]
     for f in files:
-        text, unresolved = _resolve_name_constants(f.read_text(errors="ignore"))
+        raw = f.read_text(errors="ignore")
+        text, unresolved = _resolve_name_constants(raw)
         text = _expand_table_loops(text)
         escaped = _escaped(text)
         rel = f.relative_to(root)
@@ -127,17 +235,30 @@ def check_postgres_rls(root: pathlib.Path) -> list[str]:
                 "cannot resolve; use a string literal or a module-level string constant"
             )
         tables = set(CREATE_TABLE.findall(text)) | set(SQL_CREATE_TABLE.findall(text))
+        upgrade, unreadable = _upgrade_source(raw)
+        if unreadable:
+            if tables - escaped:
+                findings.append(f"{rel}: upgrade() cannot be read: {unreadable}")
+            upgrade = ""
+        # The statements upgrade() runs, with the same name resolution and loop expansion.
+        constants = dict(NAME_CONSTANT.findall(raw))
+        upgrade = _expand_table_loops(_resolve_name_constants(upgrade or "", constants)[0])
+        created = set(CREATE_TABLE.findall(upgrade)) | set(SQL_CREATE_TABLE.findall(upgrade))
+        restored = _downgrade_tables(raw, constants) - created
+        policy_re = r"CREATE POLICY\s+\w+\s+ON\s+{t}\b(.*?)[\"']\s*\)"
         for t in sorted(tables):
             if t in escaped:
                 continue
-            if not re.search(rf"ALTER TABLE\s+{t}\s+ENABLE ROW LEVEL SECURITY", text, re.I):
-                findings.append(f"{rel}: table '{t}' has no ENABLE ROW LEVEL SECURITY")
-            if not re.search(rf"ALTER TABLE\s+{t}\s+FORCE ROW LEVEL SECURITY", text, re.I):
-                findings.append(f"{rel}: table '{t}' has no FORCE ROW LEVEL SECURITY")
-            policy_re = rf"CREATE POLICY\s+\w+\s+ON\s+{t}\b(.*?)[\"']\s*\)"
-            policies = re.findall(policy_re, text, re.I | re.S)
-            if not policies:
-                findings.append(f"{rel}: table '{t}' has no CREATE POLICY")
+            # A table is protected only by what upgrade() runs, unless downgrade() alone
+            # (re)creates it: it then does not exist after the upgrade and is read as before.
+            scope, where = (text, "") if t in restored else (upgrade, " in upgrade()")
+            if not re.search(rf"ALTER TABLE\s+{t}\s+ENABLE ROW LEVEL SECURITY", scope, re.I):
+                findings.append(f"{rel}: table '{t}' has no ENABLE ROW LEVEL SECURITY{where}")
+            if not re.search(rf"ALTER TABLE\s+{t}\s+FORCE ROW LEVEL SECURITY", scope, re.I):
+                findings.append(f"{rel}: table '{t}' has no FORCE ROW LEVEL SECURITY{where}")
+            if not re.search(policy_re.format(t=t), scope, re.I | re.S):
+                findings.append(f"{rel}: table '{t}' has no CREATE POLICY{where}")
+            policies = re.findall(policy_re.format(t=t), text, re.I | re.S)
             for body in policies:
                 if re.search(r"USING\s*\(\s*true\s*\)", body, re.I):
                     findings.append(f"{rel}: table '{t}' has an allow-all policy USING (true)")

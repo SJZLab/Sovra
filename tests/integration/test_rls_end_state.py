@@ -36,6 +36,8 @@ EXERCISES = ("apps.api.alembic",)
 
 FAILURES: list[str] = []
 APP = es.APP_ROLE
+WORKER, SWEEPER = "sovra_worker", "sovra_upload_sweeper"
+assert (APP, WORKER, SWEEPER) == es.APP_ROLES
 
 
 def check(description: str, condition: bool) -> None:
@@ -67,7 +69,96 @@ _OWN = (
     "CREATE TABLE {n} (organization_id uuid){tail}; ALTER TABLE {n} ENABLE ROW LEVEL SECURITY; "
     "ALTER TABLE {n} FORCE ROW LEVEL SECURITY; "
 )
-FAULTS = [
+
+
+# GOV-F13: the restricted logins of migration 0069, as it makes them (column grants only).
+# Each is made only if the migrations have not made it already, so the cases hold before and
+# after 0069 (no "; " inside the DO block: _apply splits statements there).
+def _ensure(role: str) -> str:
+    return (
+        f"DO $$BEGIN IF to_regrole('{role}') IS NULL THEN CREATE ROLE {role} LOGIN NOINHERIT;"
+        "END IF;END$$; "
+    )
+
+
+_W = (
+    _ensure(WORKER) + f"GRANT USAGE ON SCHEMA public TO {WORKER}; "
+    f"GRANT SELECT ({{c}}) ON {{t}} TO {WORKER}; "
+)
+_S = (
+    _ensure(SWEEPER) + f"GRANT USAGE ON SCHEMA public TO {SWEEPER}; "
+    f"GRANT SELECT ({{c}}) ON {{t}} TO {SWEEPER}; "
+)
+# A table no migration made, policied like a tenant table, that no role holds anything on yet.
+_FRESH = (
+    _OWN.format(n="end_state_fresh", tail="")
+    + f"CREATE POLICY fresh ON end_state_fresh USING (organization_id = NULLIF({_CTX}, '')::uuid); "
+)
+WORKER_FAULTS = [
+    (_W + f"ALTER ROLE {WORKER} BYPASSRLS", f"the application role {WORKER} has BYPASSRLS"),
+    (_S + f"ALTER ROLE {SWEEPER} SUPERUSER", f"the application role {SWEEPER} is a superuser"),
+    (_W + f"ALTER ROLE {WORKER} CREATEDB", f"the application role {WORKER} has CREATEDB"),
+    (
+        _W + f"GRANT CREATE ON SCHEMA public TO {WORKER}",
+        f"the application role {WORKER} may CREATE in schema public",
+    ),
+    (_W + f"GRANT {APP} TO {WORKER}", f"the application role {WORKER} is a member of {APP}"),
+    (
+        _S + _ensure(WORKER) + f"GRANT {WORKER} TO {SWEEPER}",
+        f"the application role {SWEEPER} is a member of {WORKER}",
+    ),
+    (
+        "CREATE ROLE sovra_other LOGIN",
+        "role sovra_other can log in and is not a reviewed login role",
+    ),
+    (
+        _W + f"GRANT TRUNCATE ON {{t}} TO {WORKER}",
+        f"{{t}}: the application role {WORKER} holds TRUNCATE",
+    ),
+    (
+        _W + f"GRANT SELECT ON pg_authid TO {WORKER}",
+        f"the application role {WORKER} holds SELECT on pg_authid",
+    ),
+    (
+        _S + f"GRANT SELECT (version_num) ON alembic_version TO {SWEEPER}",
+        f"alembic_version: exempt table, but {SWEEPER} holds SELECT",
+    ),
+    # the column grant is probed as the role: an allow-all policy reads every row
+    (
+        _W + _SWAP + "USING (true OR ({u}))",
+        f"{{t}}: readable by the application role {WORKER} with no row filter in its plan",
+    ),
+    (
+        _SIDE + _ensure(WORKER) + f"GRANT USAGE ON SCHEMA end_state_side TO {WORKER}; "
+        f"GRANT SELECT (organization_id) ON end_state_side.rows TO {WORKER}",
+        f"end_state_side.rows: readable by the application role {WORKER} with no row filter in "
+        "its plan: Seq Scan",
+    ),
+    (
+        _SIDE + _ensure(WORKER) + f""
+        f"GRANT SELECT (organization_id) ON end_state_side.rows TO {WORKER}",
+        f"end_state_side.rows: readable by the application role {WORKER} with no row filter in "
+        "its plan: PLAN-ERROR",
+    ),
+    (
+        _SIDE + _ensure(WORKER) + f"GRANT USAGE ON SCHEMA end_state_side TO {WORKER}; "
+        f"GRANT DELETE ON end_state_side.rows TO {WORKER}",
+        f"end_state_side.rows: deletable by the application role {WORKER} with no row filter in "
+        "its plan: Delete",
+    ),
+    (
+        _SIDE + _ensure(WORKER) + f"GRANT USAGE ON SCHEMA end_state_side TO {WORKER}; "
+        f"GRANT UPDATE (organization_id) ON end_state_side.rows TO {WORKER}",
+        f"end_state_side.rows: updatable by the application role {WORKER} with no row filter in "
+        "its plan: Update",
+    ),
+    # the sweeper given table-level SELECT on a table whose policy allows every row
+    (
+        _ensure(SWEEPER) + _SWAP + "USING (true OR ({u})); " f"GRANT SELECT ON {{t}} TO {SWEEPER}",
+        f"{{t}}: readable by the application role {SWEEPER} with no row filter in its plan",
+    ),
+]
+FAULTS = WORKER_FAULTS + [
     # -- the table itself --
     ("ALTER TABLE {t} NO FORCE ROW LEVEL SECURITY", "{t}: row-level security is not forced"),
     ("ALTER TABLE {t} DISABLE ROW LEVEL SECURITY", "{t}: row-level security is not enabled"),
@@ -827,6 +918,16 @@ ALLOWED = [
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
     "CREATE ROLE end_state_reader NOLOGIN",
+    # GOV-F13: sovra_worker as migration 0069 makes it: a column SELECT and a narrow column
+    # UPDATE (for SELECT ... FOR SHARE) on a policied table, USAGE on a sequence
+    _W + f"GRANT UPDATE ({{c}}) ON {{t}} TO {WORKER}; CREATE SEQUENCE end_state_seq; "
+    f"GRANT USAGE ON SEQUENCE end_state_seq TO {WORKER}",
+    # sovra_upload_sweeper: column SELECT on two policied tables, no write
+    _S + f"GRANT SELECT ({{c2}}) ON {{t2}} TO {SWEEPER}",
+    # a role that may only INSERT reads no row: not probed, not reported
+    _FRESH + _ensure(WORKER) + f"GRANT INSERT ON end_state_fresh TO {WORKER}",
+    # all three at once
+    _W.rstrip("; ") + "; " + _S.rstrip("; "),
 ]
 
 
@@ -837,6 +938,17 @@ def _apply(engine, sql: str) -> list[str]:
             for statement in sql.split("; "):
                 connection.execute(text(statement))
             return es.violations(es.collect(connection))
+        finally:
+            connection.rollback()
+
+
+def _state(engine, sql: str) -> dict:
+    """The collected end state after `sql`, rolled back."""
+    with engine.connect() as connection:
+        try:
+            for statement in sql.split("; "):
+                connection.execute(text(statement))
+            return es.collect(connection)
         finally:
             connection.rollback()
 
@@ -871,10 +983,12 @@ def main() -> None:
 
     migrations = len(list((API_ROOT / "alembic" / "versions").glob("[0-9]*.py")))
     judged = [t["name"] for t in state["tables"] if t["name"] not in es.EXEMPT_TABLES]
+    plans = state["rights"].get(APP, {}).get("plans", {})
     print(
         f"end state after {migrations} migrations: {len(judged)} tables, "
-        f"{len(state['policies'])} policies, {len(state['plans'])} plans read as {APP}"
+        f"{len(state['policies'])} policies, {len(plans)} plans read as {APP}"
     )
+    print(es.coverage(state))
     found = es.violations(state)
     check("the migrated database has no Law 18 violation:\n  " + "\n  ".join(found), not found)
     check(
@@ -886,9 +1000,8 @@ def main() -> None:
         APP in [r["name"] for r in state["roles"]],
     )
     check(
-        f"the application role's plan was read for the tables it may read ({len(state['plans'])})",
-        len(state["plans"]) >= 1
-        and not any(p.startswith("PLAN-ERROR") for p in state["plans"].values()),
+        f"the application role's plan was read for the tables it may read ({len(plans)})",
+        len(plans) >= 1 and not any(p.startswith("PLAN-ERROR") for p in plans.values()),
     )
     settings_seen = {
         s
@@ -903,23 +1016,29 @@ def main() -> None:
     )
 
     # Shown able to fail on the real catalog: open each surface, require it named, roll back.
-    if not found and state["plans"]:
-        table = sorted(state["plans"])[0]
+    if not found and plans:
+        table, table2 = sorted(plans)[:2]
         policy = next(p for p in state["policies"] if p["table"] == table and p["command"] == "*")
         with engine.connect() as connection:
-            column = connection.execute(
-                text(
-                    "SELECT quote_ident(column_name) FROM information_schema.columns "
-                    "WHERE table_schema = 'public' AND table_name = :t ORDER BY ordinal_position"
-                ),
-                {"t": table},
-            ).scalar()
+            column, column2 = (
+                connection.execute(
+                    text(
+                        "SELECT quote_ident(column_name) FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = :t "
+                        "ORDER BY ordinal_position"
+                    ),
+                    {"t": name},
+                ).scalar()
+                for name in (table, table2)
+            )
             connection.rollback()
         fill = {
             "t": table,
             "p": policy["name"],
             "u": policy["using"],
             "c": column,
+            "t2": table2,
+            "c2": column2,
             "d": url.rsplit("/", 1)[-1].split("?")[0],
             "m": state["migration_role"],
         }
@@ -940,6 +1059,37 @@ def main() -> None:
             except Exception as exc:  # noqa: BLE001
                 reported = [f"could not apply: {type(exc).__name__}: {str(exc)[:200]}"]
             check(f"`{sql}` only narrows access and is not reported; got {reported}", not reported)
+        # GOV-F13: a column grant is probed on exactly its columns, never skipped; a role that
+        # does not exist is skipped and named; one that may only INSERT is counted, not probed
+        fresh = _state(
+            engine,
+            _FRESH
+            + _ensure(WORKER)
+            + _ensure(SWEEPER)
+            + f"GRANT SELECT (organization_id) ON end_state_fresh TO {WORKER}; "
+            + f"GRANT INSERT ON end_state_fresh TO {SWEEPER}",
+        )
+        worker, sweeper = fresh["rights"].get(WORKER, {}), fresh["rights"].get(SWEEPER, {})
+        line = es.coverage(fresh)
+        check(
+            f"{WORKER}'s column SELECT is probed as a read, on its column only: {line}",
+            worker.get("probes", {}).get("end_state_fresh") == "read"
+            and "current_setting" in worker.get("plans", {}).get("end_state_fresh", ""),
+        )
+        check(
+            f"an INSERT-only role is counted, with the reason, not probed: {line}",
+            sweeper.get("skipped", {}).get("end_state_fresh")
+            == "holds only INSERT: no row is read through it"
+            and "end_state_fresh" not in sweeper.get("plans", {}),
+        )
+        check(f"no role is named absent once all exist: {line}", "absent" not in line)
+        base = es.coverage(state)
+        for role in (WORKER, SWEEPER):
+            made = role in state["rights"]
+            check(
+                f"{role} is named absent exactly when no migration made it: {base}",
+                (f"{role} absent (skipped" in base) is not made,
+            )
         after = _apply(engine, "SELECT 1")
         check(f"the database is clean again after every rollback: {after}", not after)
 

@@ -18,11 +18,16 @@ Tables (ordinary and partitioned; `EXEMPT_TABLES` aside):
 
 * row-level security is ENABLED and FORCED, and the table has at least one policy;
 * the owner is the migration role, so no other role can lift FORCE or drop a policy;
-* the application role holds no TRUNCATE, REFERENCES or TRIGGER on it (TRUNCATE is not subject
+* no application role holds TRUNCATE, REFERENCES or TRIGGER on it (TRUNCATE is not subject
   to row-level security);
-* where the application role may SELECT, the plan of `SELECT *` run as that role carries a row
-  filter that reads the request's context (an expression the planner folds to `true` leaves a
-  bare scan);
+* each application role that holds any privilege on it is probed as that role (`SET LOCAL
+  ROLE`), and the plan must carry a row filter that reads the request's context (an expression
+  the planner folds to `true` leaves a bare scan). The probe is the first row-reading path the
+  role holds: `SELECT *` with table-level SELECT, `SELECT <the columns it may read>` with
+  column-level SELECT only, else `DELETE FROM`, else `UPDATE ... SET <a column it may update> =
+  DEFAULT`. A role whose only privileges read no row (INSERT; TRUNCATE, REFERENCES and TRIGGER
+  are reported anyway) is not probed on that table, and one with no privilege at all on it is
+  not either: both are counted, with the reason, in `coverage`;
 * it has no rewrite rule (a rule runs with the table owner's rights);
 * a foreign table cannot carry row-level security at all and is refused.
 
@@ -73,21 +78,25 @@ policy grants access, so each of its expressions must:
   about its answer for the application role;
 * and the policy must reference at least one column of its table.
 
-Roles:
+Roles. The application roles are `APP_ROLES` (GOV-F13: the API's `sovra_app`, and the
+restricted `sovra_worker` and `sovra_upload_sweeper` logins); `sovra_app` must exist, and one of
+the others that does not exist is skipped (it cannot log in, so it leaks nothing) and named in
+`coverage`. Every rule below runs for each application role that exists:
 
-* the application role exists, is not a superuser, has no BYPASSRLS, REPLICATION, CREATEROLE or
+* it is not a superuser, has no BYPASSRLS, REPLICATION, CREATEROLE or
   CREATEDB, may not CREATE in any schema or in the database, holds nothing on an exempt table,
   and has been granted nothing on a system function or catalog (`pg_read_binary_file`,
   `pg_authid`);
 * no other role created after initdb, the migration role aside, can log in (`REVIEWED_LOGIN_ROLES`),
-  is a superuser or has BYPASSRLS or REPLICATION, and none of them is a member of any role: every
-  grant is then judged through the one role that can reach the database;
+  is a superuser or has BYPASSRLS or REPLICATION, and none of them, an application role included,
+  is a member of any role: every grant is then judged through the roles that can reach the
+  database, each on its own;
 * no setting is stored for any role or database (a default tenant; a search path for the
   migration role), and no default privileges are defined (they would grant on tables not yet
   made).
 
 Built-in objects: no built-in function made SECURITY DEFINER, `current_setting` still STABLE (made
-IMMUTABLE, a cached plan keeps the first tenant it saw), and the application role cannot read a
+IMMUTABLE, a cached plan keeps the first tenant it saw), and no application role can read a
 secret-bearing catalog (`pg_authid`, `pg_statistic`, `pg_statistic_ext_data`, `pg_user_mapping`,
 `pg_largeobject`, `pg_subscription.subconninfo`), whether the grant names it or PUBLIC.
 
@@ -134,7 +143,11 @@ import secrets
 import uuid
 from typing import Any
 
-APP_ROLE = "sovra_app"
+# The roles that log in to read and write tenant data. `sovra_app` is the API's and must exist;
+# the others are restricted logins (FTF-R008-P3c, migration 0069) judged by every same rule when
+# they exist. All of them are under the same FORCE'd policies (no policy has a TO clause).
+APP_ROLES = ("sovra_app", "sovra_worker", "sovra_upload_sweeper")
+APP_ROLE = APP_ROLES[0]
 # Tables that carry no tenant data and that the application role cannot touch at all.
 EXEMPT_TABLES = frozenset({"alembic_version"})
 REVIEWED_DEFINER_FUNCTIONS: frozenset[str] = frozenset()
@@ -144,7 +157,7 @@ REVIEWED_SETTINGS = frozenset(
 )
 
 # Roles created by a migration that may log in. Every other role is judged as unreachable.
-REVIEWED_LOGIN_ROLES = frozenset({APP_ROLE})
+REVIEWED_LOGIN_ROLES = frozenset(APP_ROLES)
 
 # polcmd values (pg_policy): r SELECT, a INSERT, w UPDATE, d DELETE, * ALL.
 _READS_ROWS = frozenset({"r", "w", "d", "*"})
@@ -235,15 +248,38 @@ _NAME = (
     "CASE WHEN n.nspname = 'public' THEN quote_ident({rel}) "
     "ELSE quote_ident(n.nspname) || '.' || quote_ident({rel}) END"
 )
+_TABLE_FILTER = "c.relkind IN ('r', 'p', 'f') AND c.oid >= 16384 AND c.relpersistence <> 't'"
 TABLES_SQL = f"""
 SELECT {_NAME.format(rel="c.relname")}, c.relkind::text, c.relrowsecurity,
-       c.relforcerowsecurity, pg_get_userbyid(c.relowner),
-       ARRAY(SELECT p FROM unnest(ARRAY['TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p
-             WHERE has_table_privilege(to_regrole(:role)::oid, c.oid, p)),
-       COALESCE(has_table_privilege(to_regrole(:role)::oid, c.oid, 'SELECT'), false),
-       quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+       c.relforcerowsecurity, pg_get_userbyid(c.relowner)
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE c.relkind IN ('r', 'p', 'f') AND c.oid >= 16384 AND c.relpersistence <> 't'
+WHERE {_TABLE_FILTER}
+ORDER BY 1
+"""
+# What one application role may do on each table: the privileges reported outright, table-level
+# SELECT, the columns it may SELECT (a column grant or the table's), DELETE, the first column it
+# may UPDATE, and every privilege it holds of any kind (table- or column-level).
+_ATTRIBUTES = "pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped"
+TABLE_RIGHTS_SQL = f"""
+SELECT {_NAME.format(rel="c.relname")},
+       ARRAY(SELECT p FROM unnest(ARRAY['TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p
+             WHERE has_table_privilege(r.oid, c.oid, p)),
+       has_table_privilege(r.oid, c.oid, 'SELECT'),
+       ARRAY(SELECT quote_ident(a.attname) FROM {_ATTRIBUTES}
+               AND has_column_privilege(r.oid, c.oid, a.attnum, 'SELECT') ORDER BY a.attnum),
+       has_table_privilege(r.oid, c.oid, 'DELETE'),
+       (SELECT quote_ident(a.attname) FROM {_ATTRIBUTES} AND a.attgenerated = ''
+          AND has_column_privilege(r.oid, c.oid, a.attnum, 'UPDATE') ORDER BY a.attnum LIMIT 1),
+       ARRAY(SELECT p FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
+             WHERE has_any_column_privilege(r.oid, c.oid, p)
+             UNION
+             SELECT p FROM unnest(ARRAY['DELETE', 'TRUNCATE', 'TRIGGER']) AS p
+             WHERE has_table_privilege(r.oid, c.oid, p)
+             ORDER BY 1),
+       quote_ident(n.nspname) || '.' || quote_ident(c.relname), c.relkind::text
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+     (SELECT to_regrole(:role)::oid AS oid) AS r
+WHERE {_TABLE_FILTER} AND r.oid IS NOT NULL
 ORDER BY 1
 """
 POLICIES_SQL = f"""
@@ -375,36 +411,15 @@ def collect(connection: Any) -> dict[str, Any]:
     def rows(sql: str, **params: str) -> list[tuple[Any, ...]]:
         return [tuple(r) for r in connection.execute(text(sql), params)]
 
-    tables = []
-    readable: list[tuple[str, str]] = []
-    for name, kind, rls, force, owner, privileges, selectable, quoted in rows(
-        TABLES_SQL, role=APP_ROLE
-    ):
-        tables.append(
-            {
-                "name": name,
-                "kind": kind,
-                "rls": bool(rls),
-                "force": bool(force),
-                "owner": owner,
-                "app_privileges": sorted(privileges),
-            }
-        )
-        if selectable and kind != "f" and name not in EXEMPT_TABLES:
-            readable.append((name, quoted))
-
-    # What the application role's own SELECT would run: the row filter, or its absence.
-    plans: dict[str, str] = {}
-    for name, quoted in readable:
-        savepoint = connection.begin_nested()
-        try:
-            connection.execute(text(f'SET LOCAL ROLE "{APP_ROLE}"'))
-            plan = connection.exec_driver_sql(f"EXPLAIN (COSTS OFF) SELECT * FROM {quoted}")
-            plans[name] = "\n".join(r[0] for r in plan)
-        except Exception as exc:  # noqa: BLE001 - an unreadable plan is reported, not skipped
-            plans[name] = f"PLAN-ERROR {type(exc).__name__}: {str(exc).splitlines()[0][:120]}"
-        finally:
-            savepoint.rollback()
+    tables = [
+        {"name": name, "kind": kind, "rls": bool(rls), "force": bool(force), "owner": owner}
+        for name, kind, rls, force, owner in rows(TABLES_SQL)
+    ]
+    roles = rows(ROLES_SQL)
+    existing = {r[0] for r in roles}
+    rights = {
+        role: _collect_rights(connection, rows, role) for role in APP_ROLES if role in existing
+    }
 
     policies = []
     for t, n, c, perm, u, w, quoted, alias, depends, col in rows(POLICIES_SQL):
@@ -430,6 +445,7 @@ def collect(connection: Any) -> dict[str, Any]:
     return {
         "migration_role": rows("SELECT current_user")[0][0],
         "tables": tables,
+        "rights": rights,
         "policies": policies,
         "roles": [
             {
@@ -441,26 +457,108 @@ def collect(connection: Any) -> dict[str, Any]:
                 "createdb": bool(cd),
                 "login": bool(login),
             }
-            for n, s, b, r, cr, cd, login in rows(ROLES_SQL)
+            for n, s, b, r, cr, cd, login in roles
         ],
         "memberships": [(r[0], r[1]) for r in rows(MEMBERSHIPS_SQL)],
         "settings": [r[0] for r in rows(SETTINGS_SQL)],
-        "system_grants": [r[0] for r in rows(SYSTEM_GRANTS_SQL, role=APP_ROLE)],
         "altered_builtins": [r[0] for r in rows(ALTERED_BUILTINS_SQL)],
         "rules": [r[0] for r in rows(RULES_SQL)],
         "foreign_servers": [r[0] for r in rows(FOREIGN_SERVERS_SQL)],
         "leakproof_functions": [r[0] for r in rows(LEAKPROOF_SQL)],
-        "create_grants": [r[0] for r in rows(CREATE_GRANTS_SQL, role=APP_ROLE)],
         "default_privileges": [r[0] for r in rows(DEFAULT_PRIVILEGES_SQL)],
-        "plans": plans,
         "views": [r[0] for r in rows(VIEWS_SQL)],
         "definer_functions": [r[0] for r in rows(DEFINER_SQL)],
+    }
+
+
+def _probe_sql(quoted: str, right: dict[str, Any]) -> tuple[str, str] | None:
+    """The first row-reading statement a role's privileges allow on a table, as (kind, SQL), or
+    None when they read no row."""
+    if right["select_all"]:
+        return "read", f"SELECT * FROM {quoted}"
+    if right["select_columns"]:
+        return "read", f"SELECT {', '.join(right['select_columns'])} FROM {quoted}"
+    if right["delete"]:
+        return "delete", f"DELETE FROM {quoted}"
+    if right["update_column"]:
+        return "update", f"UPDATE {quoted} SET {right['update_column']} = DEFAULT"
+    return None
+
+
+def _collect_rights(connection: Any, rows: Any, role: str) -> dict[str, Any]:
+    """What one application role holds, and the plan of what it may run on each table it holds
+    any privilege on (run as that role, `SET LOCAL ROLE`, in a savepoint rolled back)."""
+    from sqlalchemy import text
+
+    privileges: dict[str, list[str]] = {}
+    plans: dict[str, str] = {}
+    probes: dict[str, str] = {}
+    skipped: dict[str, str] = {}
+    for name, outright, select_all, columns, delete, update, held, quoted, kind in rows(
+        TABLE_RIGHTS_SQL, role=role
+    ):
+        privileges[name] = sorted(outright)
+        if kind == "f" or name in EXEMPT_TABLES:
+            continue  # reported by their own rules
+        right = {
+            "select_all": bool(select_all),
+            "select_columns": list(columns),
+            "delete": bool(delete),
+            "update_column": update,
+        }
+        probe = _probe_sql(quoted, right)
+        if probe is None:
+            skipped[name] = (
+                f"holds only {', '.join(held)}: no row is read through it"
+                if held
+                else "holds no privilege on it"
+            )
+            continue
+        probes[name], statement = probe
+        savepoint = connection.begin_nested()
+        try:
+            connection.execute(text(f'SET LOCAL ROLE "{role}"'))
+            plan = connection.exec_driver_sql(f"EXPLAIN (COSTS OFF) {statement}")
+            plans[name] = "\n".join(r[0] for r in plan)
+        except Exception as exc:  # noqa: BLE001 - an unreadable plan is reported, not skipped
+            plans[name] = f"PLAN-ERROR {type(exc).__name__}: {str(exc).splitlines()[0][:120]}"
+        finally:
+            savepoint.rollback()
+    return {
+        "privileges": privileges,
+        "plans": plans,
+        "probes": probes,
+        "skipped": skipped,
+        "system_grants": [r[0] for r in rows(SYSTEM_GRANTS_SQL, role=role)],
+        "create_grants": [r[0] for r in rows(CREATE_GRANTS_SQL, role=role)],
         "exempt_grants": [
             (table, r[0])
             for table in sorted(EXEMPT_TABLES)
-            for r in rows(EXEMPT_GRANT_SQL, role=APP_ROLE, table=f"public.{table}")
+            for r in rows(EXEMPT_GRANT_SQL, role=role, table=f"public.{table}")
         ],
     }
+
+
+def coverage(state: dict[str, Any]) -> str:
+    """One line on what was judged for each application role, and which were absent."""
+    parts = []
+    for role in APP_ROLES:
+        right = state["rights"].get(role)
+        if right is None:
+            parts.append(f"{role} absent (skipped: it cannot log in)")
+            continue
+        kinds = sorted(set(right.get("probes", {}).values()))
+        counted = ", ".join(
+            f"{sum(1 for k in right.get('probes', {}).values() if k == kind)} {kind}"
+            for kind in kinds
+        )
+        skipped = right.get("skipped", {})
+        none = sum(1 for reason in skipped.values() if reason == "holds no privilege on it")
+        parts.append(
+            f"{role}: {len(right['plans'])} plans ({counted or 'none'}), "
+            f"{none} tables with no privilege, {len(skipped) - none} with no row-reading one"
+        )
+    return "application roles: " + "; ".join(parts)
 
 
 def with_context(expression: str, values: dict[str, str], default: str) -> str | None:
@@ -912,9 +1010,13 @@ def _role_problems(state: dict[str, Any]) -> list[str]:
     app = [r for r in state["roles"] if r["name"] == APP_ROLE]
     if not app:
         found.append(f"the application role {APP_ROLE} does not exist: its rights were not judged")
+    for name in APP_ROLES:
+        exists = any(r["name"] == name for r in state["roles"])
+        if exists and name not in state["rights"]:
+            found.append(f"the application role {name} exists but its rights were not read")
     for role in state["roles"]:
-        is_app = role["name"] == APP_ROLE
-        who = f"the application role {APP_ROLE}" if is_app else f"role {role['name']}"
+        is_app = role["name"] in APP_ROLES
+        who = f"the application role {role['name']}" if is_app else f"role {role['name']}"
         if role["superuser"]:
             found.append(f"{who} is a superuser")
         if role["bypassrls"]:
@@ -928,19 +1030,23 @@ def _role_problems(state: dict[str, Any]) -> list[str]:
         if role["login"] and role["name"] not in REVIEWED_LOGIN_ROLES:
             found.append(f"{who} can log in and is not a reviewed login role")
     for member, group in state["memberships"]:
-        who = f"the application role {APP_ROLE}" if member == APP_ROLE else f"role {member}"
+        who = f"the application role {member}" if member in APP_ROLES else f"role {member}"
         found.append(f"{who} is a member of {group}")
     for setting in state["settings"]:
         found.append(f"a setting is stored for {setting[:100]}")
-    for target in state["create_grants"]:
-        found.append(f"the application role {APP_ROLE} may CREATE in {target}")
-    for grant in state["system_grants"]:
-        found.append(f"the application role {APP_ROLE} holds {grant}")
+    for name, right in state["rights"].items():
+        for target in right["create_grants"]:
+            found.append(f"the application role {name} may CREATE in {target}")
+        for grant in right["system_grants"]:
+            found.append(f"the application role {name} holds {grant}")
     for builtin in state["altered_builtins"]:
         found.append(f"built-in {builtin} (a migration altered it)")
     for entry in state["default_privileges"]:
         found.append(f"default privileges are defined: {entry[:120]}")
     return found
+
+
+_PROBE_VERBS = {"read": "readable", "delete": "deletable", "update": "updatable"}
 
 
 def violations(state: dict[str, Any]) -> list[str]:
@@ -965,16 +1071,18 @@ def violations(state: dict[str, Any]) -> list[str]:
             found.append(f"{name}: owned by {table['owner']}, not the migration role")
         if name not in with_policy:
             found.append(f"{name}: has no policy")
-        for privilege in table["app_privileges"]:
-            found.append(f"{name}: the application role {APP_ROLE} holds {privilege}")
-        plan = state["plans"].get(name)
-        if plan is not None and not (
-            _SETTING.search(_mask(plan)[0]) or plan.strip() == _NO_ROWS_PLAN
-        ):
-            first = plan.splitlines()[0][:100] if plan else ""
-            found.append(
-                f"{name}: readable by the application role with no row filter in its plan: {first}"
-            )
+        for role, right in state["rights"].items():
+            for privilege in right["privileges"].get(name, []):
+                found.append(f"{name}: the application role {role} holds {privilege}")
+            plan = right["plans"].get(name)
+            if plan is not None and not (
+                _SETTING.search(_mask(plan)[0]) or plan.strip() == _NO_ROWS_PLAN
+            ):
+                first = plan.splitlines()[0][:100] if plan else ""
+                # sovra_app keeps the wording its proofs pin; any other role is named
+                who = "the application role" + ("" if role == APP_ROLE else f" {role}")
+                verb = _PROBE_VERBS[right.get("probes", {}).get(name, "read")]
+                found.append(f"{name}: {verb} by {who} with no row filter in its plan: {first}")
 
     for policy in state["policies"]:
         found.extend(_policy_problems(policy))
@@ -985,8 +1093,9 @@ def violations(state: dict[str, Any]) -> list[str]:
     for function in state["definer_functions"]:
         if function not in REVIEWED_DEFINER_FUNCTIONS:
             found.append(f"{function}: SECURITY DEFINER function, not reviewed")
-    for table, privilege in state["exempt_grants"]:
-        found.append(f"{table}: exempt table, but {APP_ROLE} holds {privilege} on it")
+    for role, right in state["rights"].items():
+        for table, privilege in right["exempt_grants"]:
+            found.append(f"{table}: exempt table, but {role} holds {privilege} on it")
     for rule in state["rules"]:
         found.append(f"{rule} (a rewrite rule runs with the table owner's rights)")
     for server in state["foreign_servers"]:
