@@ -974,9 +974,11 @@ def check_live_boundary(tmp: Path) -> None:
             str({s.name for _t, _p, s in exported}),
         )
         # A client-chosen HTTP method is never a label value: it is `other`, counted refused.
+        # TRACE: a standard method outside the closed set (uvicorn's httptools parser, used
+        # whenever it is installed, refuses a non-standard method before the app sees it).
         with socket.create_connection(("127.0.0.1", api.port), 5) as raw_sock:
             raw_sock.sendall(
-                f"{CANARY} {protected} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"TRACE {protected} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                 "Connection: close\r\n\r\n".encode()
             )
             raw_sock.recv(4096)
