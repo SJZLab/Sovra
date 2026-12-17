@@ -193,9 +193,8 @@ def _summarize(entry: object) -> GitHubRepositorySummary:
         raise GitHubConnectionError("GitHub's own repository-list entry is missing full_name")
     default_branch = entry.get("default_branch")
     if not isinstance(default_branch, str) or not default_branch:
-        raise GitHubConnectionError(
-            f"GitHub's own repository-list entry for {full_name!r} is missing default_branch"
-        )
+        # FTF-LOOP-F3: the peer's own full_name is not quoted.
+        raise GitHubConnectionError("GitHub's own repository-list entry is missing default_branch")
     return GitHubRepositorySummary(
         repository_identity=full_name,
         private=bool(entry.get("private", False)),

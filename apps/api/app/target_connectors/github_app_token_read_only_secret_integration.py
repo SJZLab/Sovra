@@ -162,6 +162,21 @@ def describe_connection_failure(exc: BaseException) -> str:
     return str(exc)
 
 
+# FTF-LOOP-F3: a Git object id as GitHub returns it (SHA-1, or SHA-256 for a SHA-256
+# repository), lowercase hex.
+_PEER_SHA_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def validate_peer_sha(value: object, *, what: str) -> str:
+    """FTF-LOOP-F3: a Git object id taken from GitHub's own response, accepted only as 40 or
+    64 lowercase hex characters. Anything else is a typed failure that does not quote the
+    value: an allow-listed id is safe to print in a later error and to place in the next
+    request's URL; an arbitrary string from the peer is neither."""
+    if not isinstance(value, str) or not _PEER_SHA_PATTERN.fullmatch(value):
+        raise GitHubConnectionError(f"GitHub's own {what} is not a real Git object id")
+    return value
+
+
 class InvalidRepositoryIdentityError(GitHubConnectionError):
     """`repository_identity` is not a real `owner/repo`-shaped identity --
     refused before any network request is made."""
@@ -331,9 +346,10 @@ def validate_github_repository_access(
         response: GuardedResponse = fetch(
             url, active_policy, method=_HTTP_METHOD, headers=headers, timeout=timeout
         )
-    except OutboundGuardError as exc:
+    except (OutboundGuardError, http.client.HTTPException) as exc:
+        # FTF-LOOP-F3: the same typed failure as the routed GitHub call sites (FTF-LOOP-F1).
         raise GitHubConnectionError(
-            f"could not reach GitHub to validate {identity!r}: {exc}"
+            f"could not reach GitHub to validate {identity!r}: {describe_connection_failure(exc)}"
         ) from exc
 
     if response.status != 200:
@@ -342,9 +358,10 @@ def validate_github_repository_access(
     payload = _parse_repository_response(response.body)
     full_name = payload.get("full_name")
     if not isinstance(full_name, str) or full_name.lower() != identity.lower():
+        # FTF-LOOP-F3: the peer's own full_name is not quoted.
         raise GitHubConnectionError(
-            f"GitHub's own response full_name {full_name!r} does not match the requested "
-            f"repository identity {identity!r}"
+            f"GitHub's own response full_name does not match the requested repository "
+            f"identity {identity!r}"
         )
     default_branch = payload.get("default_branch")
     if not isinstance(default_branch, str) or not default_branch:
