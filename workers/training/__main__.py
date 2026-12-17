@@ -410,6 +410,14 @@ def _parser() -> argparse.ArgumentParser:
     for flag in ("--organization-id", "--project-id", "--model-version-id", "--approved-root"):
         job_materialise.add_argument(flag, required=True)
     job_materialise.set_defaults(handler=_training_job_materialise)
+    reload_help = (
+        "FTF-0716: reload a materialised factory adapter over its verified base on CPU and answer "
+        "the serving probe's fixed question (a smoke check: it qualifies nothing)"
+    )
+    job_reload = job_ops.add_parser("reload-probe", description=reload_help, help=reload_help)
+    for flag in ("--organization-id", "--project-id", "--model-version-id"):
+        job_reload.add_argument(flag, required=True)
+    job_reload.set_defaults(handler=_training_job_reload_probe)
     prepare_help = (
         "prepare and compile one stored experiment's job on its approved dataset version, under "
         "the same lease `run` needs (FTF-R003-P5b); prints the --job-directory and "
@@ -2193,6 +2201,86 @@ def _training_job_materialise(
         "status": "MATERIALISED" if done.written else "ALREADY_MATERIALISED",
         "location": done.location,
         "weights_digest": done.weights_digest,
+    }, sort_keys=True))  # fmt: skip
+    return EXIT_SUPPORTED
+
+
+def _reload_binding(environ: Mapping[str, str]) -> Any:
+    """FTF-0716-P2: the app-role session factory for `training-job reload-probe`, or why there is
+    none (it reads no object store: the copies it loads are already materialised and verified)."""
+    _api_on_path()
+    from packages.security.boundary_database import create_platform_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
+
+    url = environ.get("SOVRA_DATABASE_URL", "").strip()
+    if not url:
+        return "database_not_configured"
+    engine = create_platform_engine(url)
+    install_tenant_pool_reset_guard(engine)
+    return sessionmaker(bind=engine)
+
+
+# The registry; the task test swaps it for a double.
+RELOAD_BINDING: Callable[[Mapping[str, str]], Any] = _reload_binding
+
+
+def _training_job_reload_probe(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """`training-job reload-probe`: see `workers/training/adapter_reload_probe.py`."""
+    _api_on_path()
+    from app.artifacts.artifact_crud import ActorInfo
+    from workers.training import adapter_reload_probe as arp
+    from workers.training.heartbeat_binding import WORKER_ACTOR_ID
+
+    try:
+        org = _canonical_uuid(args.organization_id)
+        project = _canonical_uuid(args.project_id)
+        version = _canonical_uuid(args.model_version_id)
+        roots = tuple(
+            Path(p) for p in environ.get("SOVRA_SERVING_APPROVED_ROOTS", "").split(os.pathsep) if p
+        )
+        if not roots or not all(r.is_absolute() for r in roots):
+            raise ValueError("SOVRA_SERVING_APPROVED_ROOTS must name absolute serving roots")
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    binding = RELOAD_BINDING(environ)
+    if isinstance(binding, str):
+        print(json.dumps({"status": "BLOCKED", "code": "registry_unconfigured",
+                          "reason": binding}, sort_keys=True))  # fmt: skip
+        return EXIT_BLOCKED
+    actor = ActorInfo(
+        actor_type="worker", actor_id=WORKER_ACTOR_ID, request_id=f"reload-probe-{uuid.uuid4()}"
+    )
+    try:
+        probe = arp.probe_reload_version(
+            binding,
+            organization_id=org,
+            project_id=project,
+            model_version_id=version,
+            serving_roots=roots,
+            actor=actor,
+            interpreter=TRAINING_INTERPRETER(),
+        )
+    except arp.ReloadProbeError as refused:
+        print(json.dumps({"status": "REFUSED", "code": refused.code, "reason": refused.reason},
+                         sort_keys=True))  # fmt: skip
+        return EXIT_BLOCKED
+    print(json.dumps({
+        "status": "RELOADED",
+        "serving_profile": probe.serving_profile,
+        "simulated": probe.simulated,
+        "adapter_weights_digest": probe.adapter_weights_digest,
+        "base_model_version_id": str(probe.base_model_version_id),
+        "base_weights_digest": probe.base_weights_digest,
+        "probe_prompt_sha256": probe.probe_prompt_sha256,
+        "decoding_sha256": probe.decoding_sha256,
+        "answer_sha256": probe.answer_sha256,
+        "base_answer_sha256": probe.base_answer_sha256,
+        "max_logit_delta": probe.max_logit_delta,
     }, sort_keys=True))  # fmt: skip
     return EXIT_SUPPORTED
 
