@@ -14,6 +14,11 @@ S  tests/security/async_handler_check.py on the real app: 151 routes, 131 async 
    problem; each of the eight is `truly_async` (listed so); its own body awaits exactly one
    `run_in_threadpool` call and makes no blocking call itself; that call's first argument is the
    router's plain-`def` `_<name>_off_loop`, and that function does the database work.
+L  the locked reads and the duplicate create, without a database: budget `revise` and project
+   `update` read their row through the fetch with `for_update=True`, and only that fetch emits
+   FOR UPDATE (the other callers keep a plain read); a budget create whose flush hits
+   `uq_budget_policies_project_id` is `BudgetPolicyStateError` (the route's 409), any other
+   integrity error propagates unchanged.
 
 The behaviour on a real server and PostgreSQL (a held row lock per handler, another organization
 answered meanwhile, a saturation case past the pool size) is
@@ -127,8 +132,195 @@ def part_s() -> None:
         )
 
 
+class _Rows:
+    def __init__(self, row: object) -> None:
+        self.row = row
+
+    def scalars(self) -> _Rows:
+        return self
+
+    def one_or_none(self) -> object:
+        return self.row
+
+
+class _Stop(Exception):
+    pass
+
+
+def _sql(statement: Any) -> str:
+    from sqlalchemy.dialects import postgresql
+
+    return str(statement.compile(dialect=postgresql.dialect()))
+
+
+def part_l() -> None:
+    import uuid
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.budget import budget_policy_crud as bc
+    from app.budget.budget_policy_schema import BudgetPolicy
+    from app.db.tenant_context import TenantContext
+    from app.projects import project_crud as pc
+
+    ctx = TenantContext(organization_id=uuid.uuid4())
+    pid, polid = uuid.uuid4(), uuid.uuid4()
+    project = SimpleNamespace(id=pid, budget_policy_id=polid)
+    policy = SimpleNamespace(id=polid, project_id=pid)
+    seen: list[str] = []
+
+    def fake_exec(_session: object, _org: object, statement: Any, _p: object = None) -> _Rows:
+        seen.append(_sql(statement))
+        entity = statement.column_descriptions[0]["entity"]
+        return _Rows(policy if entity is BudgetPolicy else project)
+
+    saved = (bc.execute_tenant_scoped, bc.authorize_resource_ownership)
+    saved_p = (pc.execute_tenant_scoped, pc.authorize_resource_ownership)
+    bc.execute_tenant_scoped = fake_exec  # type: ignore[assignment]
+    bc.authorize_resource_ownership = lambda *a, **k: None
+    pc.execute_tenant_scoped = fake_exec  # type: ignore[assignment]
+    pc.authorize_resource_ownership = lambda *a, **k: None
+    try:
+        for flag in (True, False):
+            seen.clear()
+            bc._fetch_policy_or_raise(None, ctx, pid, for_update=flag)  # type: ignore[arg-type]
+            locked = ["FOR UPDATE" in q for q in seen]
+            check(
+                "L",
+                f"budget policy fetch for_update={flag}: statements lock {locked} "
+                "(the project read never; the policy read only when asked)",
+                locked == [False, flag],
+            )
+            seen.clear()
+            pc._fetch_or_raise(None, ctx, pid, for_update=flag)  # type: ignore[arg-type]
+            locked = ["FOR UPDATE" in q for q in seen]
+            check("L", f"project fetch for_update={flag}: locks {locked}", locked == [flag])
+    finally:
+        bc.execute_tenant_scoped, bc.authorize_resource_ownership = saved
+        pc.execute_tenant_scoped, pc.authorize_resource_ownership = saved_p
+
+    calls: list[dict[str, object]] = []
+
+    def record(*_a: object, **k: object) -> object:
+        calls.append(k)
+        raise _Stop
+
+    actor = bc.ActorInfo(actor_type="user", actor_id="a", request_id="r")
+    saved_f = bc._fetch_policy_or_raise
+    bc._fetch_policy_or_raise = record  # type: ignore[assignment]
+    try:
+        try:
+            bc.revise_budget_policy(
+                None,  # type: ignore[arg-type]
+                ctx,
+                pid,
+                total_amount=None,
+                scopes=None,
+                expected_row_version=1,
+                actor=actor,
+            )
+        except _Stop:
+            pass
+        reserve_calls = len(calls)
+        try:
+            bc.reserve_budget_allocation(
+                None,  # type: ignore[arg-type]
+                ctx,
+                pid,
+                amount=bc.Decimal("1"),
+                scope="training",
+                actor=actor,
+            )
+        except _Stop:
+            pass
+    finally:
+        bc._fetch_policy_or_raise = saved_f
+    check(
+        "L",
+        f"budget revise reads its policy with {calls[:1]}; reserve with {calls[reserve_calls:]}",
+        calls[:1] == [{"for_update": True}] and calls[reserve_calls:] == [{}],
+    )
+
+    calls.clear()
+    saved_pf = pc._fetch_or_raise
+    pc._fetch_or_raise = record  # type: ignore[assignment]
+    try:
+        try:
+            pc.update_project(
+                None,  # type: ignore[arg-type]
+                ctx,
+                pid,
+                description="x",
+                expected_row_version=1,
+                actor=pc.ActorInfo(actor_type="user", actor_id="a", request_id="r"),
+            )
+        except _Stop:
+            pass
+        try:
+            pc.save_ui_state(
+                None,  # type: ignore[arg-type]
+                ctx,
+                pid,
+                ui_state={},
+                actor=pc.ActorInfo(actor_type="user", actor_id="a", request_id="r"),
+            )
+        except _Stop:
+            pass
+    finally:
+        pc._fetch_or_raise = saved_pf
+    check(
+        "L",
+        f"project update reads its row with {calls[:1]}; ui_state with {calls[1:]}",
+        calls == [{"for_update": True}, {}],
+    )
+
+    def integrity(name: str) -> IntegrityError:
+        orig = SimpleNamespace(diag=SimpleNamespace(constraint_name=name))
+        return IntegrityError("INSERT", {}, orig)  # type: ignore[arg-type]
+
+    class _Session:
+        def __init__(self, exc: Exception) -> None:
+            self.exc = exc
+
+        def add(self, _obj: object) -> None:
+            pass
+
+        def flush(self) -> None:
+            raise self.exc
+
+    saved_pr = bc._fetch_project_or_raise
+    bc._fetch_project_or_raise = lambda *a, **k: SimpleNamespace(budget_policy_id=None)  # type: ignore[assignment]
+    try:
+        for name, want in (
+            ("uq_budget_policies_project_id", bc.BudgetPolicyStateError),
+            ("uq_budget_policies_organization_id_id", IntegrityError),
+        ):
+            try:
+                bc.create_budget_policy(
+                    _Session(integrity(name)),  # type: ignore[arg-type]
+                    ctx,
+                    project_id=pid,
+                    total_amount=bc.Decimal("5"),
+                    currency="USD",
+                    scopes=["training"],
+                    actor=actor,
+                )
+                got: object = None
+            except Exception as exc:  # noqa: BLE001 - the type is what is checked
+                got = type(exc)
+            check(
+                "L",
+                f"budget create whose flush hits {name}: {getattr(got, '__name__', got)}",
+                got is want,
+            )
+    finally:
+        bc._fetch_project_or_raise = saved_pr
+
+
 def main() -> int:
     part_s()
+    part_l()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1
