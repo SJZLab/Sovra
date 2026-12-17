@@ -79,7 +79,8 @@ No Factory process resolves a public name. Every service built from the Factory'
 - **Provided hosts.** The identity provider and the LiteLLM gateway must resolve without DNS: name them by IP address. A hosts entry (`extra_hosts`) on a Factory service is refused by the static proofs (`tests/tasks/test_ftf_0803.py`, `tests/tasks/test_ftf_h027p3c3a.py`), because it is another way to resolve a name.
 - **Do not remove the option from a Factory service.** `factory-api` and `factory-web` join `edge`, the one network that is not internal; without the option the engine forwards their lookups to the host's resolvers.
 - **The reused engines** set no resolver option while they join internal networks only. The one exception is `seaweedfs-upload`, the upload store's front door: it joins `upload-edge`, which is not internal, so it carries the same option. Its image has no interpreter to ask the resolver from, so for it the option is pinned by the static proofs only, not by PB10.
-- **Proof.** `tests/tasks/test_ftf_h027p3c3a.py` checks the compose file; PB10 in `tests/integration/test_internal_placement.py` asks the resolver from inside each Factory service.
+- **Engine version.** The loopback resolver relies on Docker Engine 28.0 or later (the host requirement above): a `dns` server the operator sets replaces the host's resolvers, and Docker 28 resolves `127.0.0.1` inside the container's own namespace, where nothing listens. On an internal network the embedded resolver has no route out either; PB10 shows that live for MLflow, a reused engine that sets no option.
+- **Proof.** `tests/tasks/test_ftf_h027p3c3a.py` checks the compose file; PB10 in `tests/integration/test_internal_placement.py` asks the resolver from inside each Factory service and inside MLflow.
 
 ### The browser origin (`browser`)
 
