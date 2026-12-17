@@ -1158,7 +1158,7 @@ def binding_suite() -> None:
     bdb_any.create_platform_engine = engine
     guards_any.install_tenant_pool_reset_guard = lambda engine: None
     env = {
-        "SOVRA_DATABASE_URL": "  postgresql+psycopg://sovra_app:x@db:5432/sovra \t",
+        "SOVRA_DATABASE_URL": "  postgresql+psycopg://sovra_app@db:5432/sovra \t",
         "SOVRA_STORAGE_S3_SCHEME": "http",
         "SOVRA_STORAGE_S3_HOST": "s3",
         "SOVRA_STORAGE_S3_PORT": "8333",
@@ -1176,7 +1176,7 @@ def binding_suite() -> None:
         guards_any.install_tenant_pool_reset_guard = real_guard
     check(
         f"B1 the binding: the URL without surrounding blanks, the package storage ({urls})",
-        urls == ["postgresql+psycopg://sovra_app:x@db:5432/sovra"]
+        urls == ["postgresql+psycopg://sovra_app@db:5432/sovra"]
         and isinstance(bound, tuple)
         and isinstance(bound[1], apr.PackageStorage)
         and bound[1].bucket == "sovra-training",
