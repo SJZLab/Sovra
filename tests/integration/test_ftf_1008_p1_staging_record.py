@@ -148,6 +148,16 @@ class World:
                     ),
                     {"i": str(connection), "o": str(org.id), "n": f"c-{self.tag}-{label}"},
                 )
+                if label == "a":
+                    # a second project of org a (same organization, so no foreign key refuses it)
+                    other_project = Project(
+                        organization_id=org.id, workspace_id=ws.id, name="p2",
+                        project_type="generic_model_tuning", status="active",
+                        security_profile="standard", row_version=1, created_by="seed",
+                    )  # fmt: skip
+                    s.add(other_project)
+                    s.flush()
+                    self.project2 = other_project.id
                 self.org[label], self.project[label] = org.id, project.id
                 self.version[label], self.connection[label] = version, connection
             # another version of org a's project (an insert or update naming it is a mismatch)
@@ -165,7 +175,7 @@ class World:
     def ctx(self, label: str = "a") -> TenantContext:
         return TenantContext(organization_id=self.org[label])
 
-    def deployment(self, label: str = "a") -> uuid.UUID:
+    def deployment(self, label: str = "a", *, with_key: bool = True) -> uuid.UUID:
         deployment = uuid.uuid4()
         with self.owner.begin() as conn:
             conn.execute(
@@ -180,7 +190,7 @@ class World:
                     "v": str(self.version[label]), "k": f"d-{secrets.token_hex(4)}", "sha": "1" * 64,
                     "wd": "sha256:" + "2" * 64, "ep": f"127.0.0.1:{20000 + secrets.randbelow(40000)}",
                     "hep": f"h-{secrets.token_hex(4)}",
-                    "ref": f"openbao://kv/serving/deployments/{deployment}/key",
+                    "ref": f"openbao://kv/serving/deployments/{deployment}/key" if with_key else None,
                 },
             )  # fmt: skip
         return deployment
@@ -876,6 +886,7 @@ def section_trigger(w: World) -> None:
         ("another engine key reference", {"ref": "openbao://other"}),
         ("another gateway model id", {"g": "sovra-other"}),
         ("another alias", {"a": "staging/other"}),
+        ("another project of the same organization", {"p": str(w.project2)}),
         (
             "a binding of another deployment (its own alias and model id)",
             {"b": str(sibling), "a": sibling_alias, "g": sibling_model},
@@ -885,6 +896,14 @@ def section_trigger(w: World) -> None:
             f"S7: an insert with {label} is refused as an identity mismatch",
             probe(w, None, app_insert(w, deployment, binding, **over)),
         )
+
+    # a deployment with no engine key reference (NULL): a staging naming one is still a mismatch
+    keyless = w.deployment(with_key=False)
+    keyless_binding = w.binding(keyless)
+    check(
+        "S7: an insert naming an engine key reference its keyless deployment does not have is refused (NULL-safe compare)",
+        probe(w, None, app_insert(w, keyless, keyless_binding, ref="openbao://other")),
+    )
 
     # the store maps that refusal (a check violation, an IntegrityError on the driver) to its code
     store_module: Any = ds  # the proof swaps the store's binding read for a doctored one
