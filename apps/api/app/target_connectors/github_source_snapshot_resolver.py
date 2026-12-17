@@ -99,6 +99,7 @@ from app.target_connectors.github_app_token_read_only_secret_integration import 
     GitHubRepositoryAccessDeniedError,
     default_github_connector_policy,
     describe_connection_failure,
+    validate_peer_sha,
 )
 from app.target_connectors.github_branch_ref_resolver import (
     InvalidRefError,
@@ -283,7 +284,7 @@ def fetch_commit_tree_sha(
             f"GitHub's own commit object for {commit_sha!r} in {repository_identity!r} carries "
             "no usable tree.sha"
         )
-    return tree_sha
+    return validate_peer_sha(tree_sha, what="commit object's tree.sha")
 
 
 def _parse_tree_entry(entry: object) -> GitHubTreeEntry:
@@ -296,13 +297,13 @@ def _parse_tree_entry(entry: object) -> GitHubTreeEntry:
     if not isinstance(path, str) or not path:
         raise GitHubConnectionError("GitHub's own tree entry is missing a real path")
     if entry_type not in ("blob", "tree", "commit"):
-        raise GitHubConnectionError(
-            f"GitHub's own tree entry has an unexpected type: {entry_type!r}"
-        )
+        # FTF-LOOP-F3: the peer's own value is not quoted.
+        raise GitHubConnectionError("GitHub's own tree entry has an unexpected type")
     if not isinstance(mode, str) or not mode:
         raise GitHubConnectionError("GitHub's own tree entry is missing a real mode")
     if not isinstance(sha, str) or not sha:
         raise GitHubConnectionError("GitHub's own tree entry is missing a real sha")
+    validate_peer_sha(sha, what="tree entry sha")
     size = entry.get("size")
     if size is not None and not isinstance(size, int):
         raise GitHubConnectionError("GitHub's own tree entry has a non-integer size")
@@ -314,13 +315,12 @@ def _parse_tree_entry(entry: object) -> GitHubTreeEntry:
 
 def _validate_entry_path_safety(path: str) -> None:
     if path.startswith("/") or "\x00" in path:
+        # FTF-LOOP-F3: the peer's own path is not quoted.
         raise UnsafeSourceTreeEntryError(
-            f"tree entry path is unsafe (absolute or contains a NUL byte): {path!r}"
+            "a tree entry path is unsafe (absolute or contains a NUL byte)"
         )
     if any(segment == ".." for segment in path.split("/")):
-        raise UnsafeSourceTreeEntryError(
-            f"tree entry path is unsafe (contains a '..' segment): {path!r}"
-        )
+        raise UnsafeSourceTreeEntryError("a tree entry path is unsafe (contains a '..' segment)")
 
 
 def list_tree_recursive(

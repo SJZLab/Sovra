@@ -891,12 +891,12 @@ _GITHUB_REASON = (
     "no run reaches api.github.com"
 )
 
-#: The GitHub routers answer `detail=str(exc)`: a fixed message naming the unroutable host, then
-#: the host resolver's own errno text (`[Errno -2] Name or service not known` here; another libc
-#: words it differently). Only that tail is a pattern; everything else is literal.
+#: The GitHub routers answer `detail=str(exc)`: a fixed message, then the failure named by its
+#: class only (FTF-LOOP-F3: the resolver's own DNS/TLS text, the unroutable host and its errno,
+#: never reaches a client answer). The whole detail is literal.
 _GITHUB_DNS = (
-    r"could not reach GitHub to resolve ref 'main' in 'acme/idor-repo': DNS resolution failed "
-    r"for 'github-api\.invalid': \[Errno -?\d+\] [^\n]+"
+    r"could not reach GitHub to resolve ref 'main' in 'acme/idor-repo': the connection failed "
+    r"\(OutboundGuardError\)"
 )
 
 _ARGILLA_REASON = (
