@@ -183,6 +183,11 @@ class LiteLLMConnection(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     base_url: Mapped[str] = mapped_column(String(BASE_URL_MAX_LENGTH), nullable=False)
     secret_ref: Mapped[str] = mapped_column(String(SECRET_REF_MAX_LENGTH), nullable=False)
+    # FTF-1006-P3a: the reference of a proxy_admin user's key, used only to register and
+    # unregister models with the gateway; never the inference key and never echoed
+    management_secret_ref: Mapped[str | None] = mapped_column(
+        String(SECRET_REF_MAX_LENGTH), nullable=True
+    )
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="active")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
@@ -206,6 +211,8 @@ class LiteLLMConnection(Base):
             kwargs["base_url"] = validate_base_url(kwargs["base_url"])
         if "secret_ref" in kwargs:
             kwargs["secret_ref"] = validate_secret_ref(kwargs["secret_ref"])
+        if kwargs.get("management_secret_ref") is not None:
+            kwargs["management_secret_ref"] = validate_secret_ref(kwargs["management_secret_ref"])
         if "status" in kwargs and kwargs["status"] not in ALLOWED_STATUSES:
             raise LiteLLMConnectionValidationError(
                 f"status must be one of {ALLOWED_STATUSES}: {kwargs['status']!r}"

@@ -1,0 +1,186 @@
+"""Gateway alias bindings: the record of each registration of a served deployment in the
+organization's LiteLLM gateway (FTF-1006-P3a; migration 0068).
+
+Every call runs in the caller's one tenant-scoped transaction, so another organization's binding,
+deployment or connection is invisible by row-level security. A binding never holds a key.
+
+- `begin_binding`: inserts a `registering` row for (deployment, connection, alias, the
+  deployment's RECORDED engine endpoint). A second live binding of the same deployment on the
+  connection, or of the same alias, is `binding_in_use` (the partial unique indexes).
+- `finish_binding`: one conditional UPDATE from the observed state (`registering` ->
+  `registered` with the gateway's model id, or `failed` / `blocked` with a typed code;
+  `registered` -> `unregistered` or `unregister_failed`). The database trigger refuses any other
+  transition (`transition_refused`); a lost race is `state_changed`.
+- `live_bindings`: the deployment's `registered` / `unregister_failed` bindings, for unregister.
+
+Each refusal is a `GatewayAliasBindingError` carrying its stable code only. Audit rows are
+content-free.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import datetime
+from typing import Final
+
+from sqlalchemy import DateTime, String, func, select, update
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.orm import Mapped, Session, mapped_column
+
+from app.auth.audit_event_writer import write_audit_event
+from app.auth.organization_workspace_schema import Base
+from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
+from app.db.tenant_context import TenantContext
+from app.serving.serving_deployment_store import ServingDeploymentActor
+
+__all__ = [
+    "ALIAS",
+    "GatewayAliasBinding",
+    "GatewayAliasBindingError",
+    "begin_binding",
+    "finish_binding",
+    "live_bindings",
+]
+
+ALIAS: Final = re.compile(r"[a-z0-9][a-z0-9._/-]{0,127}")
+_CODE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_FINISH: Final = {
+    "registering": {"registered": False, "failed": True, "blocked": True},
+    "registered": {"unregistered": False, "unregister_failed": True},
+    "unregister_failed": {"unregistered": False, "unregister_failed": True},
+}
+
+
+class GatewayAliasBindingError(Exception):
+    """A refusal; its text is the stable code only."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class GatewayAliasBinding(Base):
+    __tablename__ = "gateway_alias_bindings"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    deployment_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    connection_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    alias: Mapped[str] = mapped_column(String(128), nullable=False)
+    engine_endpoint: Mapped[str] = mapped_column(String(128), nullable=False)
+    gateway_model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+def _audit(
+    session: Session,
+    context: TenantContext,
+    actor: ServingDeploymentActor,
+    action: str,
+    binding: uuid.UUID,
+) -> None:
+    write_audit_event(
+        session,
+        organization_id=context.organization_id,
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        action=action,
+        resource_type="gateway_alias_binding",
+        resource_id=str(binding),
+        request_id=actor.request_id,
+    )
+
+
+def begin_binding(
+    session: Session,
+    context: TenantContext,
+    actor: ServingDeploymentActor,
+    *,
+    project_id: uuid.UUID,
+    deployment_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    alias: str,
+    engine_endpoint: str,
+) -> GatewayAliasBinding:
+    if type(alias) is not str or ALIAS.fullmatch(alias) is None:
+        raise GatewayAliasBindingError("invalid_alias")
+    binding = GatewayAliasBinding(
+        id=uuid.uuid4(),
+        organization_id=context.organization_id,
+        project_id=project_id,
+        deployment_id=deployment_id,
+        connection_id=connection_id,
+        alias=alias,
+        engine_endpoint=engine_endpoint,
+        state="registering",
+        created_by=f"{actor.actor_type}:{actor.actor_id}",
+    )
+    try:
+        with session.begin_nested():
+            session.add(binding)
+            session.flush()
+    except IntegrityError as exc:
+        if "uq_gateway_alias_bindings_live" in str(exc.orig):
+            raise GatewayAliasBindingError("binding_in_use") from None
+        raise
+    _audit(session, context, actor, "gateway_alias_binding.begin", binding.id)
+    return binding
+
+
+def finish_binding(
+    session: Session,
+    context: TenantContext,
+    actor: ServingDeploymentActor,
+    *,
+    binding_id: uuid.UUID,
+    observed: str,
+    state: str,
+    failure_code: str | None = None,
+    gateway_model_id: str | None = None,
+) -> None:
+    needs_code = _FINISH.get(observed, {}).get(state)
+    if needs_code is None or needs_code != (failure_code is not None):
+        raise GatewayAliasBindingError("invalid_request")
+    if failure_code is not None and _CODE.fullmatch(failure_code) is None:
+        raise GatewayAliasBindingError("invalid_request")
+    values: dict[str, object] = {"state": state, "failure_code": failure_code}
+    if gateway_model_id is not None:
+        values["gateway_model_id"] = gateway_model_id
+    statement = (
+        update(GatewayAliasBinding)
+        .filter_by(organization_id=context.organization_id, id=binding_id, state=observed)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    try:
+        with session.begin_nested():
+            result = execute_tenant_scoped(session, context.organization_id, statement)
+    except DBAPIError as exc:
+        if "gateway_alias_binding_transition_refused" in str(exc.orig):
+            raise GatewayAliasBindingError("transition_refused") from None
+        raise
+    if result.rowcount != 1:
+        raise GatewayAliasBindingError("state_changed")
+    _audit(session, context, actor, f"gateway_alias_binding.{state}", binding_id)
+
+
+def live_bindings(
+    session: Session, context: TenantContext, deployment_id: uuid.UUID
+) -> list[GatewayAliasBinding]:
+    statement = select(GatewayAliasBinding).where(
+        GatewayAliasBinding.organization_id == context.organization_id,
+        GatewayAliasBinding.deployment_id == deployment_id,
+        GatewayAliasBinding.state.in_(("registered", "unregister_failed")),
+    )
+    return list(execute_tenant_scoped(session, context.organization_id, statement).scalars())

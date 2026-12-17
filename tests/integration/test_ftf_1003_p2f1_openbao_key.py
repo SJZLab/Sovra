@@ -5,8 +5,10 @@ LIVE OpenBao server (the pinned build CI already makes), on the live path: `serv
 against live Postgres with the stand-in engine (the GPU host is the recorded FTF-0705 double, as in
 test_ftf_1003_p2_serving.py). Proves:
 
-  * the key written to OpenBao is the key the engine receives (its environment) and the key the
-    controller's authenticated readiness probe uses -- the record reaches `ready`;
+  * FTF-1006-P3a: the engine's key is the deployment's OWN key, minted at start and written to
+    OpenBao at `<host path>/deployments/<deployment id>` (never the host's shared key); the record
+    carries exactly that reference; the controller's authenticated readiness probe uses it -- the
+    record reaches `ready`; after the deployment stops the key is gone from OpenBao;
   * a reference to a field OpenBao does not hold is BLOCKED `secret_unavailable`: nothing leased,
     no record, exit 3.
 
@@ -180,16 +182,26 @@ def main() -> None:
             with owner.connect() as conn:
                 row = conn.execute(
                     text(
-                        f"SELECT id, state FROM {p2i.TABLE} WHERE deployment_key = 'openbao-key' AND state = 'ready'"
+                        f"SELECT id, state, engine_key_ref FROM {p2i.TABLE} WHERE deployment_key = 'openbao-key' AND state = 'ready'"
                     )
                 ).first()
             time.sleep(0.3)
         check("the record reaches ready (the probe authenticated with the OpenBao key)", row)
         if row is not None:
             record = json.loads((run_dir / str(row[0]) / "stand-in-record.json").read_text())
+            own_ref = f"openbao://secret/sovra/serving/support/deployments/{row[0]}/api-key"
             check(
-                "the engine received exactly the key written to OpenBao",
-                record["env"].get("VLLM_API_KEY") == key,
+                f"the record carries the deployment's own key reference ({row[2]})",
+                row[2] == own_ref,
+            )
+            try:
+                minted = smi.resolve_secret_ref(own_ref, config=config)
+            except Exception as exc:  # noqa: BLE001 -- reported
+                minted = f"<{type(exc).__name__}>"
+            engine_key = record["env"].get("VLLM_API_KEY")
+            check(
+                "the engine received exactly the deployment's own key as written to OpenBao, never the host key",
+                engine_key == minted and bool(engine_key) and engine_key != key,
             )
             check(
                 "the controller's authenticated requests carried that key",
@@ -213,8 +225,76 @@ def main() -> None:
             )
             answer = json.loads(done.stdout.splitlines()[-1])
             check(f"stop -> TERMINATED ({answer})", answer.get("status") == "TERMINATED")
+            # FTF-1006-P3a: the stop also unregisters the deployment's gateway bindings (none here)
+            check(
+                f"the stop answer reports its gateway unregistration ({answer.get('gateway')})",
+                answer.get("gateway") == [],
+            )
         output, _ = proc.communicate(timeout=60)
-        check("the key never appears in the controller's output", key not in output)
+        check(
+            "neither the host key nor the deployment's key appears in the controller's output",
+            key not in output and (row is None or engine_key not in output),
+        )
+        if row is not None:
+            try:
+                smi.resolve_secret_ref(own_ref, config=config)
+                gone = False
+            except Exception:  # noqa: BLE001 -- not found is the expected answer
+                gone = True
+            check("after the deployment ends its key is deleted from OpenBao", gone)
+            check("the host key is untouched", smi.resolve_secret_ref(ref, config=config) == key)
+        # FTF-1006-P3a: a controller that is gone (killed) -- `serving stop` takes over the
+        # deployment and deletes its key, which the dead controller never did
+        import signal
+
+        lost = start("openbao-lost", env)
+        lost_row = None
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and lost_row is None:
+            with owner.connect() as conn:
+                lost_row = conn.execute(
+                    text(
+                        f"SELECT id, engine_key_ref FROM {p2i.TABLE} WHERE deployment_key = 'openbao-lost' AND state = 'ready'"
+                    )
+                ).first()
+            time.sleep(0.3)
+        check("a second deployment reaches ready", lost_row)
+        if lost_row is not None:
+            lost.send_signal(signal.SIGKILL)
+            lost.wait(timeout=30)
+            check(
+                "while its controller is gone, the deployment's key is still in OpenBao",
+                smi.resolve_secret_ref(lost_row[1], config=config) not in ("", key),
+            )
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    str(p2i.HARNESS),
+                    "serving",
+                    "stop",
+                    *scope,
+                    "--deployment-id",
+                    str(lost_row[0]),
+                ],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            answer = json.loads(done.stdout.splitlines()[-1])
+            try:
+                smi.resolve_secret_ref(lost_row[1], config=config)
+                gone = False
+            except Exception:  # noqa: BLE001 -- not found is the expected answer
+                gone = True
+            check(
+                f"stop of a deployment whose controller is gone -> FAILED controller_lost (the certified answer), its key deleted, its gateway bindings unregistered ({answer.get('status')} {answer.get('code')}, {gone}, {answer.get('gateway')})",
+                answer.get("status") == "FAILED"
+                and answer.get("code") == "controller_lost"
+                and gone
+                and answer.get("gateway") == [],
+            )
         # a field OpenBao does not hold: BLOCKED secret_unavailable before anything is leased
         missing = {**env, "SOVRA_SERVING_API_KEY_REF": ref.rsplit("/", 1)[0] + "/no-such-field"}
         proc = start("openbao-missing", missing)
