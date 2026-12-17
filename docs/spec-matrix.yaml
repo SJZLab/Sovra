@@ -10068,15 +10068,46 @@ FTF-0710:
   proving_symbol: check_preflight_memory
   proving_test: tests/tasks/test_ftf_0710_p1.py
 FTF-0711:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Numeric metric reporting
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0006, FTF-0701, FTF-0710
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: bc34951fda92233c382b073ae47a06eb51374c63
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0006, FTF-0701,
+    FTF-0710. A training run's numeric metrics, bound to the worker generation that measured them.
+    P1 (PR #1384, merge 5fc01bea, migration 0065 training_run_metrics):
+    apps/api/app/training/run_metrics_store.py record_run_metrics validates int and float values
+    only, finite and in bounds (loss, learning rate, gradient norm, supervised tokens, steps,
+    evaluations, preflight peak memory per device), and a BEFORE INSERT guard refuses a write unless
+    the lease is active and the holder, fencing epoch, job binding and generation are current
+    (stale_epoch, lease_not_active, stale_generation); ENABLE and FORCE row-level security, SELECT
+    and INSERT only for the application role. P2 (PR #1392, merge 884b5d1a, migration 0067):
+    workers/training/run_metrics_ingest.py MetricsIngest writes each published checkpoint's points
+    while the run runs, per attempt, with an end row written before the lease's beating stops; the
+    reader takes the latest attempt. P3 (PR #1401, merge bc34951f): GET
+    .../projects/{project_id}/training/runs/{job_id}/metrics (run_metrics_routes.py,
+    read_run_metrics in run_metrics_view.py, mounted by app.main) answers every member role, with an
+    identical 404 for a missing, foreign-project or foreign-organization run; the cost is each
+    lease's latest FTF-0807 ledger row, an unreconciled lease is never zero, totals are per
+    currency, and the bounds refuse, never truncate. Live caller of record_run_metrics:
+    `training-job run` (workers/training/__main__.py) through MetricsIngest and
+    heartbeat_binding.SqlHeartbeatStore. Metrics never change a run's status, exit code or receipt.
+    Certified whole task 2026-12-17 by session_01TEaAUwd5Rwr9hiZo4p2t8v on bc34951f (PR #1401, head
+    5f6fb3d0), clause by clause: acceptance 1 (bounded numeric loss, learning rate, steps, GPU and
+    cost metrics tied to the current worker generation) met across P1 to P3, the cuda measurement on
+    a real GPU owed under the owner's GPU rule (docs/certifications/gpu-owed.md, FTF-0711 row);
+    acceptance 2 (independent review, exact merged commits P1 5fc01bea, P2 884b5d1a, P3 bc34951f,
+    real integration and negative evidence) met; the negative acceptance (raw examples or prompts
+    and stale worker progress cannot enter accepted telemetry or change the final status) met by
+    numeric-only columns, the store's validation and the guard's live refusals. Law 18: 0065 and
+    0067 pass the end-state judge. Holds: FTF-0711-P1, P2, FTF-1504, FTF-0701, FTF-R003-P4, P5b,
+    P5c, FTF-0713, FTF-0710. Follow-ups: FTF-0711-F1 (a lease lost during the load-back check reads
+    artifact_load_failed, not lease_lost; it fails closed), FTF-0711-P1-F1 (the D5 fixture flake),
+    FTF-0711-P3-A1 and A2.
+  proof_state: L2-CERTIFIED
+  proving_symbol: record_run_metrics
+  proving_test: tests/tasks/test_ftf_0711_p1.py, tests/tasks/test_ftf_0711_p2.py, tests/tasks/test_ftf_0711_p3.py, tests/integration/test_ftf_0711_p1_metrics.py, tests/integration/test_ftf_0711_p2_attempts.py, tests/integration/test_ftf_0711_p3_route.py, tests/integration/test_ftf_0711_p3_backfill_owner.py
 FTF-0712:
   certification_state: NONE
   criticality: MUST
