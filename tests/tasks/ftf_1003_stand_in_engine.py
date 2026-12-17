@@ -42,6 +42,12 @@ real-GPU evidence.
   tool_wrong_name  the call names another function
   tool_bad_args    the call's arguments are not the advertised schema
   tool_no_consume  the tool result is answered with another call
+  tool_json_text   the call comes back as bare JSON text in `content` (a text-JSON impersonation of
+                   the protocol: what a template that never reaches the parser produces)
+  tool_switch      (FTF-1006-P3b) answers as `serve` until a file `tool-mode` exists in its working
+                   directory, then as the tool mode that file names, for EVERY caller alike: the
+                   engine's tool behaviour changed after the readiness round trip passed (an engine
+                   restarted with another parser or template behind the same address)
 
 A chat body may carry `"stand_in": {"hold": s, "chunks": n, "delay": s}` (FTF-1003-P3 front tests):
 hold s seconds before answering, or stream n SSE chunks `delay` apart. A request whose client
@@ -101,6 +107,8 @@ def tool_answer(mode: str, body: dict[str, Any]) -> tuple[dict[str, Any], str]:
     if mode == "tool_bad_args":
         arguments["include_history"] = "yes"
     text = json.dumps({"name": name, "arguments": arguments})
+    if mode == "tool_json_text":
+        return {"role": "assistant", "content": text}, "stop"
     as_text = mode == "tool_text" or (
         mode == "tool_text_auto" and body.get("tool_choice") == "auto"
     )
@@ -240,7 +248,13 @@ def main() -> None:
                 if not tool_options:
                     self._send(400, {"error": "tool_choice_requires_a_tool_call_parser"})
                     return
-                message, finish = tool_answer(mode, body)
+                switched = Path("tool-mode")
+                current = (
+                    switched.read_text().strip()
+                    if mode == "tool_switch" and switched.exists()
+                    else mode
+                )
+                message, finish = tool_answer(current, body)
                 self._send(200, {"id": "chatcmpl-stand-in", "model": route,
                                  "choices": [{"index": 0, "finish_reason": finish,
                                               "message": message}],
