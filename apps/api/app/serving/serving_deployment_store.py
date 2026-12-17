@@ -250,9 +250,9 @@ def _local_copy(
         return artifact.source_uri
     location = materialised_location(artifact.source_uri)
     if (
-        artifact.source_type != "private_s3"
+        # a `private_s3` source exactly (`is_adapter_package` refuses every other source type)
+        not is_adapter_package(artifact.source_type, artifact.source_uri)
         or version.origin != "factory_trained"
-        or not is_adapter_package(artifact.source_type, artifact.source_uri)
         or location is None
     ):
         return None

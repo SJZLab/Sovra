@@ -163,14 +163,15 @@ def _manifest(
         raise MaterialiseError(refused.code, refused.reason) from None
     except (ValueError, RecursionError):
         raise MaterialiseError("package_verify_failed", "stored_manifest_unreadable") from None
-    package_id = manifest_uri.rsplit("/", 2)[-2]
     if (
         type(document) is not dict
         # the bytes FTF-0715-P2 stored are the canonical serialisation: any other byte is a change
         or json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii") != body
         or document.get("schema") != PACKAGE_SCHEMA
         or not _same(document.get("manifest_sha256"), manifest_sha256(document))
-        or str(uuid.UUID(hex=str(document["manifest_sha256"])[:32])) != package_id
+        # its package id is the one the key names (the URI is canonical: `_manifest_key`)
+        or uuid.UUID(hex=str(document["manifest_sha256"])[:32])
+        != uuid.UUID(manifest_uri.rsplit("/", 2)[-2])
     ):
         raise MaterialiseError("package_verify_failed", "stored_manifest_is_not_this_package")
     if not _same(document.get("weights_digest"), weights_digest):
@@ -230,7 +231,7 @@ def _root(approved_root: Path) -> Path:
     try:
         if approved_root.is_symlink() or not approved_root.is_dir():
             raise OSError
-        return approved_root.resolve(strict=True)
+        return approved_root.resolve()  # a directory that exists (checked just above)
     except OSError:
         raise MaterialiseError("approved_root_unusable", "root_is_not_a_plain_directory") from None
 

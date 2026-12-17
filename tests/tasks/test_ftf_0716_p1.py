@@ -428,6 +428,29 @@ def _escape_and_rename() -> None:
         )
     finally:
         ari_any.os.rename = rename
+    real_mkdir = Path.mkdir
+
+    def refusing(prefix: str) -> Callable[..., None]:
+        def mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self.name.startswith(prefix):
+                raise PermissionError(13, "Permission denied")
+            real_mkdir(self, *args, **kwargs)
+
+        return mkdir
+
+    for label, prefix in (("a level", "adapter-packages"), ("the staging tree", ".staging-")):
+        root = scratch("unwritable")
+        path_any: Any = Path
+        path_any.mkdir = refusing(prefix)
+        try:
+            expect(
+                f"S7 a root where {label} cannot be made is not writable",
+                functools.partial(materialise, world, root),
+                "approved_root_unusable",
+                "root_is_not_writable",
+            )
+        finally:
+            path_any.mkdir = real_mkdir
     root = scratch("disk-full")
     write_tree0 = ari._write_tree
 
@@ -519,6 +542,10 @@ def gate_suite() -> None:
         ("a private_s3 source that is not a package", version,
          _Row("private_s3", "s3://b/organizations/x/artifacts/y/m.json"), (root,)),
         ("another source type", version, _Row("huggingface", world.manifest_uri), (root,)),
+        ("a source type in another case", version,
+         _Row("PRIVATE_S3 ", world.manifest_uri, world.weights_digest), (root,)),
+        ("an origin in another case", _Version(" Factory_Trained", world.weights_digest),
+         artifact, (root,)),
     ):  # fmt: skip
         loose: Any = sds._local_copy
         check(f"G3 {label}: not served", loose(ver, row, roots) is None)
@@ -951,11 +978,184 @@ def command_suite(
         )
 
 
+def _forged(world: Stored, change: Callable[[dict[str, Any]], object]) -> tuple[str, str]:
+    """A stored manifest changed by `change`, re-hashed and stored under its OWN package id: a
+    self-consistent canonical document (hash, id and key agree) whose content is the change."""
+    from workers.training.adapters.axolotl_adapter.checkpoint_manifest import manifest_sha256
+
+    document = json.loads(_s3_manifest(world))
+    change(document)
+    document["manifest_sha256"] = manifest_sha256(document)
+    package_id = str(uuid.UUID(hex=document["manifest_sha256"][:32]))
+    key = f"organizations/{ORG}/adapter-packages/{package_id}/manifest.json"
+    body = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+    world.s3.put_object(
+        world.storage.bucket, key, body, sse_c_headers=world.storage.sse_c_headers()
+    )
+    return f"s3://{world.storage.bucket}/{key}", document["weights_digest"]
+
+
+def forged_suite() -> None:
+    """A forged manifest that is canonical and keeps its own hash and id (rewritten rows): the
+    file-list check refuses it by itself."""
+    world = stored_package()
+
+    def size_as_text(doc: dict[str, Any]) -> None:
+        doc["files"][0][1] = str(doc["files"][0][1])
+
+    def short_row(doc: dict[str, Any]) -> None:
+        doc["files"][0] = doc["files"][0][:2]
+
+    def not_a_list(doc: dict[str, Any]) -> None:
+        doc["files"] = {row[0]: row for row in doc["files"]}
+
+    def extra_file(doc: dict[str, Any]) -> None:
+        doc["files"].append(["extra.bin", 1, "0" * 64])
+
+    for label, change in (
+        ("a size written as text", size_as_text),
+        ("a row of two fields", short_row),
+        ("files that are not a list", not_a_list),
+        ("a sixth file", extra_file),
+    ):
+        uri, digest = _forged(world, change)
+        root = scratch("forged")
+        expect(
+            f"F1 a self-consistent forged manifest with {label} is refused by the file check",
+            functools.partial(ari._manifest, world.storage, uri, ORG, digest, world.s3),
+            "package_verify_failed",
+            "stored_manifest_files_are_not_a_package",
+        )
+        del root
+
+
+def registry_rows_suite() -> None:
+    """`_registered` on each condition alone (the stand-in session and readers): an adapter,
+    factory-trained exactly, adapter-only, a package artifact, the version's digest a string;
+    a version with no artifact is refused without reading any artifact."""
+    from types import SimpleNamespace
+
+    world = stored_package()
+    good = {
+        "trainable_artifact_id": uuid.uuid4(),
+        "import_kind": "adapter",
+        "origin": "factory_trained",
+        "adapter_only": True,
+        "weights_digest": world.weights_digest,
+    }
+    art = {"source_type": "private_s3", "source_uri": world.manifest_uri}
+    reads: list[Any] = []
+
+    @contextlib.contextmanager
+    def session(factory: Any, context: Any) -> Iterator[Any]:
+        yield object()
+
+    names = ("tenant_scoped_session_for", "get_model_version", "get_artifact")
+    saved = tuple(getattr(ari, n) for n in names)
+    ari_any: Any = ari
+
+    def attempt(version: dict[str, Any], artifact: dict[str, Any]) -> object:
+        ari_any.get_model_version = lambda *a: SimpleNamespace(**version)
+
+        def get_artifact(*a: Any) -> Any:
+            reads.append(a[-1])
+            return SimpleNamespace(weights_digest=world.weights_digest, **artifact)
+
+        ari_any.get_artifact = get_artifact
+        return ari._registered(None, None, uuid.uuid4(), uuid.uuid4())  # type: ignore[arg-type]
+
+    ari_any.tenant_scoped_session_for = session
+    try:
+        check(
+            "N0 the stand-in accepts a factory adapter package version",
+            attempt(good, art) == (world.manifest_uri, world.weights_digest),
+        )
+        for label, over, art_over in (
+            ("an imported adapter", {"origin": "imported_weights"}, {}),
+            ("an origin in another case", {"origin": " Factory_Trained"}, {}),
+            ("a merged (not adapter) version", {"import_kind": "merged"}, {}),
+            ("not adapter-only", {"adapter_only": False}, {}),
+            ("a local_filesystem artifact", {}, {"source_type": "local_filesystem"}),
+            ("a digest that is not a string", {"weights_digest": None}, {}),
+        ):
+            expect(
+                f"N1 {label} is not a factory adapter package",
+                functools.partial(attempt, {**good, **over}, {**art, **art_over}),
+                "not_a_factory_adapter",
+                "no_factory_adapter_package_version",
+            )
+        reads.clear()
+        expect(
+            "N2 a version with no artifact is refused",
+            functools.partial(attempt, {**good, "trainable_artifact_id": None}, art),
+            "not_a_factory_adapter",
+            "no_factory_adapter_package_version",
+        )
+        check(f"N2 ...without reading any artifact ({reads})", reads == [])
+    finally:
+        for name, value in zip(names, saved, strict=True):
+            setattr(ari_any, name, value)
+
+
+def binding_suite() -> None:
+    """`training-job materialise`'s binding: the database URL as configured (surrounding blanks
+    dropped) and the package storage of `training-job run`."""
+    import base64
+    import secrets as _secrets
+
+    import packages.security.boundary_database as bdb
+
+    import app.auth.tenant_isolation_query_guards as guards
+
+    urls: list[str] = []
+    real_engine, real_guard = bdb.create_platform_engine, guards.install_tenant_pool_reset_guard
+    bdb_any: Any = bdb
+    guards_any: Any = guards
+
+    def engine(url: str) -> object:
+        urls.append(url)
+        return object()
+
+    bdb_any.create_platform_engine = engine
+    guards_any.install_tenant_pool_reset_guard = lambda engine: None
+    env = {
+        "SOVRA_DATABASE_URL": "  postgresql+psycopg://sovra_app:x@db:5432/sovra \t",
+        "SOVRA_STORAGE_S3_SCHEME": "http",
+        "SOVRA_STORAGE_S3_HOST": "s3",
+        "SOVRA_STORAGE_S3_PORT": "8333",
+        "SOVRA_STORAGE_S3_REGION": "us-east-1",
+        "SOVRA_STORAGE_S3_ACCESS_KEY": "a",
+        "SOVRA_STORAGE_S3_SECRET_KEY": "b",
+        "SOVRA_TRAINING_OBJECT_STORE_BUCKET": "sovra-training",
+        "SOVRA_ADAPTER_PACKAGE_SSE_C_KEY": base64.b64encode(_secrets.token_bytes(32)).decode(),
+    }
+    try:
+        bound = cli._materialise_binding(env)
+        missing = cli._materialise_binding({**env, "SOVRA_DATABASE_URL": " \t "})
+    finally:
+        bdb_any.create_platform_engine = real_engine
+        guards_any.install_tenant_pool_reset_guard = real_guard
+    check(
+        f"B1 the binding: the URL without surrounding blanks, the package storage ({urls})",
+        urls == ["postgresql+psycopg://sovra_app:x@db:5432/sovra"]
+        and isinstance(bound, tuple)
+        and isinstance(bound[1], apr.PackageStorage)
+        and bound[1].bucket == "sovra-training",
+    )
+    check(
+        f"B2 a blank URL is database_not_configured ({missing})",
+        missing == "database_not_configured",
+    )
+
+
 def main() -> None:
     location_suite()
     materialise_suite()
     gate_suite()
     version_suite()
+    forged_suite()
+    registry_rows_suite()
+    binding_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)
