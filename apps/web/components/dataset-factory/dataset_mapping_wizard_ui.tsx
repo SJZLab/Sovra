@@ -48,6 +48,8 @@ import {
   type StatusState,
   type UiError,
   accessError,
+  isDatabaseBusy,
+  serverError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -1492,6 +1494,11 @@ export function replyError(
   const access = accessError(code, locale);
   if (access) return { error: access, code };
   const known = code !== null ? errorText(code, locale) : null;
+  // FTF-LOOP-2-T-W: a busy database is the shared busy text (retry, every field kept), never the
+  // raw code. Every other answer keeps this screen's wording.
+  if (known === null && isDatabaseBusy(reply.status, code)) {
+    return { error: serverError(reply.status, code, locale), code };
+  }
   // 5xx (and anything unexpected) is retryable and keeps every field (Law 17): never terminal.
   let kind = reply.status >= 500 ? "retry" : kindForStatus(reply.status);
   if (code !== null && VALIDATION_CODES.has(code) && reply.status < 500) kind = "input";

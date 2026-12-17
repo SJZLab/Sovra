@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from packages.security.boundary_database import create_platform_engine
-from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
@@ -27,6 +27,7 @@ from app.serving.gateway_alias_binding_store import (
     binding_of,
     finish_binding,
     live_bindings,
+    lock_binding,
     residue_bindings,
 )
 from app.serving.serving_deployment_store import (
@@ -37,7 +38,13 @@ from app.serving.serving_deployment_store import (
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import StoreUnavailable
 from workers.deploy.serving_store_binding import DATABASE_URL_ENV, _row
 
-__all__ = ["BindingValue", "ConnectionValue", "LiveBinding", "SqlRegistrationStore"]
+__all__ = [
+    "BindingValue",
+    "ConnectionValue",
+    "HeldBinding",
+    "LiveBinding",
+    "SqlRegistrationStore",
+]
 
 
 @dataclass(frozen=True)
@@ -66,6 +73,17 @@ class LiveBinding:
     connection_id: uuid.UUID
     gateway_model_id: str | None
     state: str
+
+
+_LOCK_BOUNDS = frozenset({"55P03", "57014", "25P03"})
+
+
+@dataclass(frozen=True)
+class HeldBinding:
+    """A binding row held under its lock (FTF-1006-P3a-F2): audits written through it commit with
+    the lock, in the same transaction."""
+
+    audit: Callable[[str], None]
 
 
 class SqlRegistrationStore:
@@ -134,6 +152,37 @@ class SqlRegistrationStore:
             return BindingValue(
                 row.id, row.connection_id, row.gateway_model_id, row.state, row.failure_code, age
             )
+
+    @contextlib.contextmanager
+    def locked(
+        self, binding_id: uuid.UUID, *, wait_s: float, hold_s: float
+    ) -> Iterator[HeldBinding]:
+        """The binding row under `SELECT ... FOR UPDATE` until the block ends (see
+        `lock_binding`). A lock not granted within `wait_s`, or a holder idle past `hold_s`, is
+        StoreUnavailable and nothing in the block is committed."""
+        try:
+            with self._session() as session:
+                lock_binding(
+                    session,
+                    self._context,
+                    binding_id,
+                    wait_ms=int(wait_s * 1000),
+                    hold_ms=int(hold_s * 1000),
+                )
+
+                def audit(action: str) -> None:
+                    audit_binding(
+                        session, self._context, self._actor, binding_id=binding_id, action=action
+                    )
+
+                yield HeldBinding(audit)
+        except DBAPIError as exc:
+            # the lock's own bounds: not granted in time (55P03), the wait's statement cap
+            # (57014), or the holder ended by the server for idling past its hold (25P03, an
+            # InternalError). Nothing in the block committed.
+            if getattr(exc.orig, "sqlstate", None) in _LOCK_BOUNDS:
+                raise StoreUnavailable from None
+            raise
 
     def residues(self, deployment_id: uuid.UUID) -> list[uuid.UUID]:
         with self._session() as session:

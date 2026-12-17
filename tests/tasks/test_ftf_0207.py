@@ -203,13 +203,25 @@ def _generate_trusted_server_cert() -> tuple[Path, Path]:
             str(ca_crt),
             "-subj",
             "/CN=FTF-0207 Test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext",
+            "subjectKeyIdentifier=hash",
         ]
     )
     _run_openssl(["genrsa", "-out", str(leaf_key), "2048"])
     _run_openssl(
         ["req", "-new", "-key", str(leaf_key), "-out", str(leaf_csr), "-subj", "/CN=127.0.0.1"]
     )
-    leaf_ext.write_text("subjectAltName=IP:127.0.0.1\n")
+    leaf_ext.write_text(
+        "subjectAltName=IP:127.0.0.1\n"
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "authorityKeyIdentifier=keyid\n"
+    )
     _run_openssl(
         [
             "x509",

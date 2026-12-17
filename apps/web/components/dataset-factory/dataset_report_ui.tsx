@@ -44,6 +44,8 @@ import {
   uiError,
   type UiError,
   accessError,
+  isDatabaseBusy,
+  serverError,
 } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
 import { journeyHref } from "./journey_href";
@@ -529,6 +531,12 @@ function replyError(lead: string, reply: Reply, locale: Locale): ReportError {
   // The shared text names the refusal; the raw code is not repeated to the user.
   if (access) return { ...access, message: `${lead} ${access.message}` };
   const reason = code ? errorText(code, locale) : null;
+  // FTF-LOOP-2-T-W: a busy database is the shared busy text, its next step included -- never the
+  // code as a reference. Every other answer keeps this screen's wording.
+  if (!reason && isDatabaseBusy(reply.status, code)) {
+    const server = serverError(reply.status, code, locale);
+    return { ...server, message: `${lead} ${server.message}` };
+  }
   if (code && !reason) {
     // A code this screen does not know: say so in the user's language, keep the code as a
     // reference, and never advise "check your connection" -- the server did answer.

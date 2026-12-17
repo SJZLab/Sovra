@@ -2,6 +2,24 @@
 export type Locale = "en" | "ar";
 
 export const PHRASES = {
+  // FTF-LOOP-2-T-W: the API's 503 `database_busy` (a lock wait past its bound, or no free database
+  // connection) and any other server-side failure (5xx) -- standard error copy, both languages.
+  databaseBusy: {
+    en: "The service is busy right now and could not finish this.",
+    ar: "الخدمة مشغولة الآن ولم تتمكن من إكمال هذا.",
+  },
+  databaseBusyNext: {
+    en: "Wait a few seconds, then try again.",
+    ar: "انتظر بضع ثوانٍ ثم حاول مرة أخرى.",
+  },
+  serverProblem: {
+    en: "The service had a problem ({status}).",
+    ar: "واجهت الخدمة مشكلة ({status}).",
+  },
+  serverProblemNext: {
+    en: "Wait a minute, then try again.",
+    ar: "انتظر دقيقة ثم حاول مرة أخرى.",
+  },
   abandonDraft: { en: "Abandon draft", ar: "تجاهل المسودة" },
   keepDraft: { en: "Keep draft", ar: "الاحتفاظ بالمسودة" },
   abandonDraftAction: {

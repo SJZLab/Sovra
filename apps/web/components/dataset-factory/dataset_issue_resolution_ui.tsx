@@ -40,7 +40,15 @@
 
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { Button, EmptyState, rbacText, useFocusNext, useRequestAnnouncer } from "../ui";
+import {
+  Button,
+  EmptyState,
+  rbacText,
+  isDatabaseBusy,
+  serverFailureText,
+  useFocusNext,
+  useRequestAnnouncer,
+} from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
 import { error0516, t0516, vocab0516, type M0516Key } from "./strings_0516";
 
@@ -159,7 +167,9 @@ export function resolveUrl(base: string): string {
 // `cause` (network errors only): what kind of failure it was, said in words in both languages --
 // never the browser's or the JSON parser's own text (FTF-0516-F2 r1: English as well as Arabic).
 type ErrorView =
-  | { code: string }
+  // FTF-LOOP-2-T-W: `status` is kept for a busy database (5xx database_busy), which renders the
+  // shared busy text rather than the code.
+  | { code: string; status?: number }
   | {
       key: M0516Key;
       vars?: Record<string, string>;
@@ -169,7 +179,11 @@ type ErrorView =
 async function readErrorDetail(response: Response): Promise<ErrorView> {
   try {
     const body: unknown = await response.json();
-    if (isRecord(body) && typeof body.detail === "string") return { code: body.detail };
+    if (isRecord(body) && typeof body.detail === "string") {
+      return isDatabaseBusy(response.status, body.detail)
+        ? { code: body.detail, status: response.status }
+        : { code: body.detail };
+    }
   } catch {
     // fall through to the generic message
   }
@@ -548,6 +562,8 @@ export function DatasetIssueResolutionUI({
     value === null || value === undefined || value === "" ? tr("notRecorded") : data(String(value));
   const renderError = (e: ErrorView): ReactNode => {
     if ("code" in e) {
+      // FTF-LOOP-2-T-W: a busy database is the shared busy text (wait a few seconds, retry).
+      if (e.status !== undefined) return serverFailureText(e.status, e.code, lang);
       const known = error0516(e.code, lang);
       if (known !== null) return known;
       // FTF-UX07 (N1): an access refusal names its recovery from the shared map, never "retry".

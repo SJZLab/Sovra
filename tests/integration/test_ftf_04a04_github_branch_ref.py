@@ -81,6 +81,16 @@ from app.target_connectors.target_application_connection_schema import (  # noqa
     TargetApplicationConnection,
 )
 
+# FTF-LOOP-F3-F1: CI selection (scripts/ci_policy.py reads dotted module names from the files a
+# job runs). This suite reaches these through the routes it imports, so a change to any of them
+# selects this job (FTF-LOOP-F3 changed the resolvers and CI skipped it).
+EXERCISES = (
+    "apps.api.app.target_connectors.github_branch_ref_resolver",
+    "apps.api.app.target_connectors.github_branch_ref_crud",
+    "apps.api.app.target_connectors.github_app_token_read_only_secret_integration",
+    "apps.api.app.target_connectors.github_threads",
+    "apps.api.app.target_connectors.target_application_connection_crud",
+)
 FAILURES: list[str] = []
 
 
@@ -260,13 +270,25 @@ def _generate_trusted_server_cert() -> tuple[Path, Path]:
             str(ca_crt),
             "-subj",
             "/CN=FTF-04A04 Integration Test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext",
+            "subjectKeyIdentifier=hash",
         ]
     )
     _run_openssl(["genrsa", "-out", str(leaf_key), "2048"])
     _run_openssl(
         ["req", "-new", "-key", str(leaf_key), "-out", str(leaf_csr), "-subj", "/CN=127.0.0.1"]
     )
-    leaf_ext.write_text("subjectAltName=IP:127.0.0.1\n")
+    leaf_ext.write_text(
+        "subjectAltName=IP:127.0.0.1\n"
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "authorityKeyIdentifier=keyid\n"
+    )
     _run_openssl(
         [
             "x509",
