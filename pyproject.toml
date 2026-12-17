@@ -92,8 +92,9 @@ constraint-dependencies = ["fastmcp>=4.2.6", "semver>=3.1.3", "joserfc>=1.7.6"]
 # tests/tasks/test_ftf_r003_p1.py fails if gradio, trackio or orjson reappear in uv.lock.
 exclude-dependencies = ["lm-eval", "gradio", "trackio"]
 # Axolotl 0.21.1's own exact pins hold vulnerable versions, so they are overridden:
-# - pillow 12.3.0 (axolotl 0.21.1's own pin, which gradio==6.29.1 also capped below 13 before
-#   DEP-F1 excluded gradio; 58 advisories, all fixed in 13.0.0);
+# - pillow 12.3.0 (gradio==6.29.1 capped pillow < 13; 58 advisories, all fixed in 13.0.0). Since
+#   DEP-F1 excluded gradio (axolotl 0.21.1 itself does not require pillow), this override is a
+#   floor kept against a regression, not a fix for a current pin;
 # - fsspec 2025.10.0 (GHSA-27vj-qcqg-25rc / PYSEC-2026-4217, fixed in 2026.6.0), held there by
 #   axolotl's `s3fs==2025.10.0` and `gcsfs==2025.10.0`, which pin fsspec to their own version.
 # tests/tasks/test_ftf_r003_p1.py runs the pinned release's config schema on this set; the real
