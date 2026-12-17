@@ -45,6 +45,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -53,6 +54,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from packages.litellm_client.secret_manager_integration import (  # noqa: E402
     OpenBaoConfig,
+    SecretBackendError,
     SecretManagerConfigurationError,
 )
 
@@ -170,6 +172,15 @@ def _optional_str(payload: dict[str, Any], key: str) -> str | None:
     return value
 
 
+# FTF-LOOP-F2: the database's unique (project, display name) constraint (migration 0011).
+_DISPLAY_NAME_UNIQUE = "uq_target_application_connections_project_id_display_name"
+
+
+def _is_display_name_conflict(exc: IntegrityError) -> bool:
+    diag = getattr(exc.orig, "diag", None)
+    return getattr(diag, "constraint_name", None) == _DISPLAY_NAME_UNIQUE
+
+
 def build_target_application_connection_router(
     session_factory: Callable[[], Session],
     *,
@@ -227,6 +238,15 @@ def build_target_application_connection_router(
             raise HTTPException(status_code=404, detail="project_not_found") from exc
         except TargetApplicationConnectionConfigurationError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except SecretBackendError as exc:
+            # FTF-LOOP-F2: the secret manager failed (unreachable, refused, malformed): a typed
+            # outage, never an untyped 500 (Law 17). No row was written.
+            raise HTTPException(status_code=503, detail="secret_manager_unavailable") from exc
+        except IntegrityError as exc:
+            # FTF-LOOP-F2: the display name is already used in this project.
+            if _is_display_name_conflict(exc):
+                raise HTTPException(status_code=409, detail="display_name_taken") from exc
+            raise
         except (ValueError, TargetApplicationConnectionValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(body, status_code=201)

@@ -58,6 +58,7 @@ FTF-04A02/FTF-04A03.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import urllib.parse
@@ -76,6 +77,7 @@ from app.target_connectors.github_app_token_read_only_secret_integration import 
     GitHubRateLimitExceededError,
     GitHubRepositoryAccessDeniedError,
     default_github_connector_policy,
+    describe_connection_failure,
 )
 
 __all__ = [
@@ -328,9 +330,13 @@ def list_branches(
         response: GuardedResponse = fetch(
             url, active_policy, method=_HTTP_METHOD, headers=_headers(credential), timeout=timeout
         )
-    except OutboundGuardError as exc:
+    except (OutboundGuardError, http.client.HTTPException) as exc:
+        # FTF-LOOP-F1: a connection GitHub dropped (http.client.RemoteDisconnected) is an
+        # HTTPException the outbound guard re-raises unwrapped: the same typed failure, named by
+        # class only, since its message can quote (reflected) request bytes.
         raise GitHubConnectionError(
-            f"could not reach GitHub to list branches for {identity!r}: {exc}"
+            f"could not reach GitHub to list branches for {identity!r}: "
+            f"{describe_connection_failure(exc)}"
         ) from exc
 
     if response.status != 200:
@@ -397,9 +403,13 @@ def resolve_ref_to_commit(
         response: GuardedResponse = fetch(
             url, active_policy, method=_HTTP_METHOD, headers=_headers(credential), timeout=timeout
         )
-    except OutboundGuardError as exc:
+    except (OutboundGuardError, http.client.HTTPException) as exc:
+        # FTF-LOOP-F1: a connection GitHub dropped (http.client.RemoteDisconnected) is an
+        # HTTPException the outbound guard re-raises unwrapped: the same typed failure, named by
+        # class only, since its message can quote (reflected) request bytes.
         raise GitHubConnectionError(
-            f"could not reach GitHub to resolve ref {validated_ref!r} in {identity!r}: {exc}"
+            f"could not reach GitHub to resolve ref {validated_ref!r} in {identity!r}: "
+            f"{describe_connection_failure(exc)}"
         ) from exc
 
     if response.status != 200:
