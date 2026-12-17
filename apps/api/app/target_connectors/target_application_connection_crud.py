@@ -60,7 +60,6 @@ if str(_REPO_ROOT) not in sys.path:
 
 from packages.litellm_client.secret_manager_integration import (  # noqa: E402
     OpenBaoConfig,
-    SecretManagerError,
     build_secret_ref,
     delete_secret_ref,
     store_secret_ref,
@@ -288,10 +287,10 @@ def _discard_credential(secret_manager_config: OpenBaoConfig, ref: str) -> None:
     """FTF-LOOP-F3: best-effort removal of a credential this create wrote (or may have written)
     before it failed. The path is this connection's own id, so nothing else lives there; a path
     already gone is not an error. A failure to remove it never replaces the create's own error:
-    it is logged, by ref only (never the value)."""
+    it is logged, by ref and exception class only (never the value or the exception's text)."""
     try:
         delete_secret_ref(ref, config=secret_manager_config)
-    except (SecretManagerError, OSError) as exc:
+    except Exception as exc:  # noqa: BLE001 -- any failure here must not replace the create's
         _LOGGER.warning(
             "could not remove the credential of a failed target connection create (%s): %s",
             ref,
@@ -384,6 +383,8 @@ def create_target_application_connection(
             resource_id=str(connection.id),
             request_id=actor.request_id,
         )
+        # The audit row too, so only the caller's final COMMIT is outside this cleanup.
+        session.flush()
     except BaseException:
         # A planned ref means the write was the first thing attempted here; a write that failed
         # (or timed out) may still have landed, so it is removed too.

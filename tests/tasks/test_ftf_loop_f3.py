@@ -92,17 +92,25 @@ def _caught(call: Any) -> Any:
 
 
 class _Session:
-    def __init__(self, events: list[str], flush_error: BaseException | None) -> None:
+    def __init__(
+        self,
+        events: list[str],
+        flush_error: BaseException | None,
+        late_error: BaseException | None = None,
+    ) -> None:
         self.events = events
         self.flush_error = flush_error
+        self.late_error = late_error
 
     def add(self, _row: Any) -> None:
         self.events.append("add")
 
     def flush(self) -> None:
+        first = "flush" not in self.events
         self.events.append("flush")
-        if self.flush_error is not None:
-            raise self.flush_error
+        error = self.flush_error if first else self.late_error
+        if error is not None:
+            raise error
 
 
 def part_o() -> None:
@@ -139,11 +147,16 @@ def part_o() -> None:
     for name, value in replaced.items():
         setattr(crud, name, value)
 
-    def create(*, flush_error: BaseException | None = None, credential: str | None = "ghp_x"):
+    def create(
+        *,
+        flush_error: BaseException | None = None,
+        late_error: BaseException | None = None,
+        credential: str | None = "ghp_x",
+    ) -> Any:
         events.clear()
         return _caught(
             lambda: crud.create_target_application_connection(
-                _Session(events, flush_error),  # type: ignore[arg-type]
+                _Session(events, flush_error, late_error),  # type: ignore[arg-type]
                 context,
                 project_id=uuid.UUID(int=41),
                 connector_type="github" if credential else "local_repository",
@@ -164,7 +177,7 @@ def part_o() -> None:
         check(
             "O",
             f"a create flushes the row before writing the secret, then audits: {events}",
-            [e.split(" ")[0] for e in events] == ["add", "flush", "store", "audit"]
+            [e.split(" ")[0] for e in events] == ["add", "flush", "store", "audit", "flush"]
             and stores == [f"store target-connections/{context.organization_id}/{row.id}"]
             and row.credential_secret_ref
             == f"openbao://secret/target-connections/{context.organization_id}/{row.id}/credential",
@@ -207,6 +220,28 @@ def part_o() -> None:
             "O",
             f"a removal that fails never replaces the create's own error ({type(got).__name__})",
             got is knobs["audit_error"] and events[-1].startswith("delete "),
+        )
+        knobs["audit_error"] = knobs["delete_error"] = None
+
+        late = IntegrityError("INSERT", {}, _Orig("audit_events_pkey"))
+        got = create(late_error=late)
+        check(
+            "O",
+            f"the audit row is flushed inside the cleanup, so its failure removes the secret "
+            f"({type(got).__name__}): {events}",
+            got is late
+            and [e.split(" ")[0] for e in events]
+            == ["add", "flush", "store", "audit", "flush", "delete"],
+        )
+
+        knobs["audit_error"] = RuntimeError("audit write failed")
+        knobs["delete_error"] = http.client.IncompleteRead(b"", 10)
+        got = create()
+        check(
+            "O",
+            f"a removal failing with any error (here {type(knobs['delete_error']).__name__}) never "
+            f"replaces the create's own ({type(got).__name__})",
+            got is knobs["audit_error"],
         )
         knobs["audit_error"] = knobs["delete_error"] = None
 
@@ -255,7 +290,7 @@ def part_o() -> None:
         check(
             "O",
             f"a create without a credential never touches the secret manager: {events}",
-            events == ["add", "flush", "audit"] and row.credential_secret_ref is None,
+            events == ["add", "flush", "audit", "flush"] and row.credential_secret_ref is None,
         )
 
         events.clear()

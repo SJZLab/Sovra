@@ -6,8 +6,8 @@ The FTF-LOOP-F1F2 pre-review advisories, made live:
 
 O1 a create with a display name already used answers 409 `display_name_taken` and leaves no
    secret behind: the KV store holds exactly the paths of the rows that exist.
-O2 eight creates with one new display name at once: one 201, seven 409, one row, and exactly one
-   new secret path (the winner's) -- the losers wrote nothing.
+O2 eight creates with one new display name at once: one 201, seven 409, one row, exactly one
+   new secret path (the winner's), and one secret write in all -- the losers wrote nothing.
 O3 a secret write that lands but whose answer is dropped (the KV store keeps the write and closes
    the connection without replying): 503 `secret_manager_unavailable`, no row, and the landed
    secret is removed.
@@ -91,6 +91,7 @@ class KeyValueStore(BaseHTTPRequestHandler):
     paths: ClassVar[dict[str, dict[str, object]]] = {}
     lock: ClassVar[threading.Lock] = threading.Lock()
     drop_after_write: ClassVar[bool] = False
+    writes: ClassVar[list[str]] = []
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass
@@ -109,6 +110,7 @@ class KeyValueStore(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path.startswith(PREFIX):
             with self.lock:
+                self.writes.append(path[len(PREFIX) :])
                 self.paths[path[len(PREFIX) :]] = dict(json.loads(raw or b"{}").get("data", {}))
         if self.drop_after_write:
             self.close_connection = True
@@ -272,6 +274,7 @@ def _run(migration_url: str, app_url: str) -> None:
         # O2: eight creates with one new display name at once.
         racing = f"lf3-race-{suffix}"
         before = secrets()
+        writes_before = len(KeyValueStore.writes)
         with ThreadPoolExecutor(8) as pool:
             answers = list(
                 pool.map(
@@ -284,13 +287,16 @@ def _run(migration_url: str, app_url: str) -> None:
             for a in answers
         )
         new_paths = secrets() - before
+        written = len(KeyValueStore.writes) - writes_before
         check(
-            f"O2 eight creates at once: {shape}; one row ({len(row_ids(racing))}) and exactly "
-            f"one new secret path, the winner's ({len(new_paths)})",
+            f"O2 eight creates at once: {shape}; one row ({len(row_ids(racing))}), exactly "
+            f"one new secret path, the winner's ({len(new_paths)}), and one secret write in all "
+            f"({written}): the losers wrote nothing",
             shape.count((201, None)) == 1
             and all(s == (409, "display_name_taken") for s in shape if s != (201, None))
             and new_paths == row_ids(racing)
             and len(new_paths) == 1
+            and written == 1
             and secrets() == row_ids(),
         )
 
