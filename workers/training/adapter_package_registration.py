@@ -79,6 +79,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.artifacts.adapter_package_identity import ADAPTER_PACKAGE_RESOURCE
 from app.artifacts.artifact_crud import ActorInfo
 from app.artifacts.artifact_schema import TrainableArtifact
 from app.artifacts.license_acceptance_workflow import evaluate_license_gate
@@ -110,12 +111,13 @@ __all__ = [
     "StoredPackage",
     "check_registrable",
     "package_and_register",
+    "record_package_failure",
     "read_package_manifest",
     "register_adapter_version",
     "store_adapter_package",
 ]
 
-RESOURCE_TYPE: Final = "adapter-packages"
+RESOURCE_TYPE: Final = ADAPTER_PACKAGE_RESOURCE
 MANIFEST_FILE: Final = "manifest.json"
 MAX_OBJECT_BYTES: Final = 1 << 30
 AUDIT_REGISTERED: Final = "adapter_package.register"
@@ -551,7 +553,7 @@ def _register(
         return _registered(version, artifact, parent.id, package.weights_digest, True)
 
 
-def _record_failure(
+def record_package_failure(
     session_factory: Callable[[], Session],
     *,
     organization_id: uuid.UUID,
@@ -617,7 +619,7 @@ def package_and_register(
             actor=actor,
         )
     except (PackagingError, AdapterRegistrationError) as exc:
-        _record_failure(
+        record_package_failure(
             session_factory,
             organization_id=organization_id,
             project_id=project_id,

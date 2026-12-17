@@ -22,7 +22,11 @@ from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_gua
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from app.litellm.connection_crud import get_connection
 from app.serving.gateway_alias_binding_store import begin_binding, finish_binding, live_bindings
-from app.serving.serving_deployment_store import ServingDeploymentActor, get_deployment
+from app.serving.serving_deployment_store import (
+    ServingDeploymentActor,
+    get_deployment,
+    tool_calls_of,
+)
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import StoreUnavailable
 from workers.deploy.serving_store_binding import DATABASE_URL_ENV, _row
 
@@ -95,6 +99,12 @@ class SqlRegistrationStore:
     def finish(self, binding_id: uuid.UUID, **fields: Any) -> None:
         with self._session() as session:
             finish_binding(session, self._context, self._actor, binding_id=binding_id, **fields)
+
+    def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str:
+        """FTF-1006-P3b: `served` / `not_served` for the deployment's model version (its recorded
+        tool-call parser), read in this organization only."""
+        with self._session() as session:
+            return tool_calls_of(session, self._context, project_id, model_version_id)
 
     def live(self, deployment_id: uuid.UUID) -> list[LiveBinding]:
         with self._session() as session:

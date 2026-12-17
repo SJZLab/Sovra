@@ -445,8 +445,9 @@ def section_resume(job: Job, uninterrupted: dict[int, float]) -> None:
         and len({r[3:] for r in recorded}) == len(recorded),
     )
     check(
-        f"L2 the lease's heartbeat states, in order: starting then running ({watch.seen})",
-        watch.states() == ["starting", "running"],
+        f"L2 the lease's heartbeat states, in order: starting, running, then one finishing "
+        f"before the adapter package (FTF-0715-P3) ({watch.seen})",
+        watch.states() == ["starting", "running", "finishing"],
     )
     last = watch.seen[-1] if watch.seen else None
     time.sleep(6)  # one more heartbeat interval (5 s, the store's minimum) and a margin

@@ -33,6 +33,7 @@ socket -- identical to FTF-04A02.
 
 from __future__ import annotations
 
+import http.client
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -48,6 +49,7 @@ from app.target_connectors.github_app_token_read_only_secret_integration import 
     GitHubDestinationRefusedError,
     GitHubRateLimitExceededError,
     default_github_connector_policy,
+    describe_connection_failure,
 )
 
 __all__ = [
@@ -237,8 +239,13 @@ def list_accessible_repositories(
         response: GuardedResponse = fetch(
             url, active_policy, method=_HTTP_METHOD, headers=headers, timeout=timeout
         )
-    except OutboundGuardError as exc:
-        raise GitHubConnectionError(f"could not reach GitHub to list repositories: {exc}") from exc
+    except (OutboundGuardError, http.client.HTTPException) as exc:
+        # FTF-LOOP-F1: a connection GitHub dropped (http.client.RemoteDisconnected) is an
+        # HTTPException the outbound guard re-raises unwrapped: the same typed failure, named by
+        # class only, since its message can quote (reflected) request bytes.
+        raise GitHubConnectionError(
+            f"could not reach GitHub to list repositories: {describe_connection_failure(exc)}"
+        ) from exc
 
     if response.status != 200:
         _raise_for_non_200_status(response)
