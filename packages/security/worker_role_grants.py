@@ -192,8 +192,10 @@ _MENTION = re.compile(rf"\b({_ROLE_PATTERN})\b")
 _ROLE_CONSTANT_NAMES = frozenset({"WORKER_ROLE", "UPLOAD_SWEEPER_ROLE", "WORKER_ROLE_NAME"})
 _GRANT = re.compile(
     r"^\s*GRANT\s+(?P<privs>[A-Z ,()_a-z0-9]+?)\s+ON\s+(?:(?P<kind>TABLE|SEQUENCE|SCHEMA)\s+)?"
-    rf"(?P<obj>[a-z_][a-z0-9_]*)\s+TO\s+\"?(?P<role>{_ROLE_PATTERN})\"?\s*;?\s*$"
+    rf"(?P<obj>[A-Za-z_][A-Za-z0-9_]*)\s+TO\s+\"?(?P<role>{_ROLE_PATTERN})\"?\s*;?\s*$"
 )
+# What may stand between two privileges of one GRANT: spaces and commas only.
+_SEPARATOR = re.compile(r"[ ,]*")
 _PRIV = re.compile(
     r"(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|USAGE)(?:\s*\(([^)]*)\))?"
 )
@@ -218,22 +220,20 @@ def parse_grant(statement: str) -> list[GrantRow] | None:
         return None
     kind, obj, role = match["kind"], match["obj"], match["role"]
     if kind == "SCHEMA":
-        if match["privs"].strip() != "USAGE" or obj != SCHEMA_USAGE:
-            return None
-        return []
+        return [] if (match["privs"], obj) == ("USAGE", SCHEMA_USAGE) else None
     target = f"sequence:{obj}" if kind == "SEQUENCE" else obj
     privs = match["privs"]
     rows: list[GrantRow] = []
     position = 0
     for item in _PRIV.finditer(privs):
-        if privs[position : item.start()].strip(" ,"):
+        if not _SEPARATOR.fullmatch(privs[position : item.start()]):
             return None
         position = item.end()
         columns = [c.strip() for c in item[2].split(",")] if item[2] else [None]
         if any(c is not None and not re.fullmatch(r"[a-z_][a-z0-9_]*", c) for c in columns):
             return None
         rows.extend((role, target, item[1], c) for c in columns)
-    if privs[position:].strip(" ,") or not rows:
+    if not _SEPARATOR.fullmatch(privs[position:]) or not rows:
         return None
     return rows
 
@@ -242,22 +242,15 @@ def _string_constants(source: str, name: str) -> tuple[list[str], list[str]]:
     """The plain string constants of a migration (its module docstring aside) and findings for
     any formatted string that names a restricted role (its value cannot be read statically)."""
     tree = ast.parse(source, filename=name)
-    docstring = None
-    if tree.body and isinstance(tree.body[0], ast.Expr):
-        value = tree.body[0].value
-        if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            docstring = value
+    # The module docstring is prose, skipped by its text (a GRANT never equals it).
+    docstring = ast.get_docstring(tree, clean=False)
     constants: list[str] = []
     found: list[str] = []
     formatted_parts: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.JoinedStr):
             formatted_parts |= {id(v) for v in node.values}
-            text = "".join(
-                v.value
-                for v in node.values
-                if isinstance(v, ast.Constant) and isinstance(v.value, str)
-            )
+            text = ast.unparse(node)
             names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
             if _MENTION.search(text) or names & _ROLE_CONSTANT_NAMES:
                 found.append(f"{name}: a formatted string names a restricted role")
@@ -265,7 +258,7 @@ def _string_constants(source: str, name: str) -> tuple[list[str], list[str]]:
         if (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
-            and node is not docstring
+            and node.value != docstring
             and id(node) not in formatted_parts
         ):
             constants.append(node.value)

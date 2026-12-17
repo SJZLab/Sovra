@@ -48,6 +48,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 API = ROOT / "apps" / "api"
@@ -185,6 +186,69 @@ def static_checks() -> None:
         found = wrg.migration_grant_findings(texts)
         check("P3C1", f"fault '{label}' -> RED ({found[:1]})", bool(found))
 
+    # P3C1: the statement reader itself -- what it reads exactly, and what it refuses to read.
+    W = wrg.WORKER_ROLE
+    parsed_cases: list[tuple[str, list[wrg.GrantRow] | None]] = [
+        (f"GRANT USAGE ON SCHEMA public TO {W}", []),
+        (f"GRANT CREATE ON SCHEMA public TO {W}", None),
+        (f"GRANT USAGE ON SCHEMA other TO {W}", None),
+        (f"GRANT USAGE ON SCHEMA PUBLIC TO {W}", None),
+        (f"GRANT SELECT (a , b) ON t TO {W}", [(W, "t", "SELECT", "a"), (W, "t", "SELECT", "b")]),
+        (f"GRANT SELECT, INSERT ON t TO {W}", [(W, "t", "SELECT", None), (W, "t", "INSERT", None)]),
+        (f"GRANT USAGE ON SEQUENCE s TO {W}", [(W, "sequence:s", "USAGE", None)]),
+        (f"GRANT SELECT ON MEMBERSHIPS TO {W}", [(W, "MEMBERSHIPS", "SELECT", None)]),
+        (f"GRANT SELECT (1a) ON t TO {W}", None),
+        (f"GRANT junk SELECT ON t TO {W}", None),
+        (f"GRANT SELECT junk ON t TO {W}", None),
+        (f"GRANT , ON t TO {W}", None),
+        ("GRANT SELECT ON t TO sovra_app", None),
+    ]
+    for statement, want in parsed_cases:
+        got = wrg.parse_grant(statement)
+        check("P3C1", f"parse_grant({statement!r}) -> {want} ({got})", got == want)
+    texts = sources()
+    renamed = {
+        ("0069_WORKER_ROLES.py" if k == wrg.OWNING_MIGRATION else k): v for k, v in texts.items()
+    }
+    found = wrg.migration_grant_findings(renamed)
+    check(
+        "P3C1",
+        f"the owning migration is named exactly: an upper-case copy is another migration ({found[:2]})",
+        "0069_WORKER_ROLES.py names a restricted role (0069_worker_roles.py alone may)" in found
+        and "0069_worker_roles.py is missing" in found,
+    )
+    probes: list[tuple[str, str, Callable[[list[str]], bool]]] = [
+        (
+            "a first statement that is no docstring (an import) is read, not skipped",
+            'import os\n"""prose"""\nX = "GRANT SELECT ON memberships TO sovra_worker"\n',
+            lambda f: "sovra_worker holds an undeclared SELECT on memberships" in f,
+        ),
+        (
+            "a call as first statement is read too",
+            'op.execute("GRANT SELECT ON memberships TO sovra_worker")\n',
+            lambda f: "sovra_worker holds an undeclared SELECT on memberships" in f,
+        ),
+        (
+            "a role constant inside a formatted string",
+            'X = f"GRANT SELECT ON t TO {WORKER_ROLE}"\n',
+            lambda f: any("a formatted string names a restricted role" in x for x in f),
+        ),
+        (
+            "a role name inside a formatted string",
+            'Y = 1\nX = f"GRANT SELECT ON t TO sovra_worker{Y}"\n',
+            lambda f: any("a formatted string names a restricted role" in x for x in f),
+        ),
+    ]
+    for label, prefix, judge in probes:
+        mixed = dict(texts)
+        mixed[wrg.OWNING_MIGRATION] = prefix + texts[wrg.OWNING_MIGRATION]
+        try:
+            found = wrg.migration_grant_findings(mixed)
+            ok = judge(found)
+        except Exception as e:  # a reader that crashes is no reader
+            found, ok = [f"{type(e).__name__}: {e}"], False
+        check("P3C1", f"{label} ({found[:1]})", ok)
+
     # P3C2: the row judge, both ways, other roles ignored.
     rows = [
         (role, obj, priv, col)
@@ -192,6 +256,23 @@ def static_checks() -> None:
         for obj, priv, col in grants
     ]
     check("P3C2", "the declaration judges itself clean", wrg.grant_findings(rows) == [])
+    check(
+        "P3C2",
+        "a role name is exact (SOVRA_WORKER is another role, not judged)",
+        wrg.grant_findings([*rows, ("SOVRA_WORKER", "memberships", "SELECT", None)]) == [],
+    )
+    both = wrg.grant_findings(
+        [*rows, (wrg.WORKER_ROLE, "x", "SELECT", None), (wrg.WORKER_ROLE, "x", "SELECT", "a")]
+    )
+    check(
+        "P3C2",
+        f"a table-level and a column-level grant on one table are both reported, in order ({both})",
+        both
+        == [
+            "sovra_worker holds an undeclared SELECT on x",
+            "sovra_worker holds an undeclared SELECT on x(a)",
+        ],
+    )
     check(
         "P3C2",
         "another role's grants are not judged",
@@ -247,6 +328,63 @@ def static_checks() -> None:
         "P3C3",
         f"0069 is the single head and chains on the previous one ({tips}, {heads.get('0069_worker_roles')})",
         tips == ["0069_worker_roles"] and heads.get("0069_worker_roles") in previous,
+    )
+    # The migration's own functions, run against a recording stand-in for alembic's `op`.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("p3c_migration_0069", MIGRATION)
+    assert spec is not None and spec.loader is not None
+    migration: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    class _Result:
+        def __init__(self, rows: list[tuple[str, int]]) -> None:
+            self.rows = rows
+
+        def all(self) -> list[tuple[str, int]]:
+            return self.rows
+
+    class _Op:
+        def __init__(self, sessions: list[tuple[str, int]]) -> None:
+            self.executed: list[str] = []
+            self.sessions = sessions
+
+        def execute(self, statement: object) -> None:
+            self.executed.append(str(statement))
+
+        def get_bind(self) -> object:
+            sessions = self.sessions
+            return type("Bind", (), {"execute": lambda _self, _q: _Result(sessions)})()
+
+    up = _Op([])
+    migration.op = up
+    migration.upgrade()
+    up_rows = [r for stmt in up.executed for r in (wrg.parse_grant(stmt) or [])]
+    check(
+        "P3C3",
+        f"upgrade() creates both roles and grants exactly ROLE_GRANTS ({len(up.executed)} statements)",
+        sum(stmt.startswith("CREATE ROLE ") for stmt in up.executed) == 2
+        and wrg.grant_findings(up_rows) == [],
+    )
+    busy = _Op([("sovra_worker", 1)])
+    migration.op = busy
+    try:
+        migration.downgrade()
+        refused = False
+    except RuntimeError as e:
+        refused = "0069 downgrade refused" in str(e)
+    check(
+        "P3C3",
+        f"downgrade() refuses with a worker session open and drops nothing ({busy.executed})",
+        refused and busy.executed == [],
+    )
+    idle = _Op([])
+    migration.op = idle
+    migration.downgrade()
+    check(
+        "P3C3",
+        f"downgrade() with no session revokes and drops both roles ({idle.executed})",
+        idle.executed == list(migration.DROP_ROLES),
     )
     text = MIGRATION.read_text(encoding="utf-8")
     check(
