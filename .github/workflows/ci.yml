@@ -4329,6 +4329,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0715_p2.py
       - name: Prove the adapter package on the training job's own path (base facts, run, refusals) (FTF-0715-P3)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0715_p3.py
+      - name: Prove the registered adapter package materialised, verified, under an approved serving root (FTF-0716-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p1.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
@@ -6428,6 +6430,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0711_f1.py
       - name: Prove prepare, a real CPU run, the package in SeaweedFS and the version on PostgreSQL (FTF-0715-P3)
         run: uv run --no-sync python3 tests/integration/test_ftf_0715_p3_real_run.py
+      - name: Prove materialise and serving approval from the verified copy on SeaweedFS and PostgreSQL (FTF-0716-P1)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0716_p1_materialise.py
 
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity

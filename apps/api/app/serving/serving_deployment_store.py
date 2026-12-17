@@ -35,9 +35,10 @@ from __future__ import annotations
 import hmac
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Final
 
 from sqlalchemy import DateTime, String, func, select, update
@@ -45,7 +46,12 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from app.artifacts.adapter_package_identity import is_adapter_package, materialised_location
 from app.artifacts.artifact_schema import TrainableArtifact
+from app.artifacts.local_artifact_resolver import (
+    LocalArtifactResolutionError,
+    resolve_local_artifact,
+)
 from app.auth.audit_event_writer import write_audit_event
 from app.auth.organization_workspace_schema import Base
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
@@ -227,16 +233,57 @@ class ApprovedServingAdapter:
     version: ModelVersion
     artifact: TrainableArtifact
     base_weights_digest: str
+    # FTF-0716: where serving finds the adapter's files under an approved root, as a relative
+    # `local_filesystem` path: the artifact's own `source_uri` for a local artifact, the verified
+    # materialised copy's location for a factory package.
+    local_source_uri: str
+
+
+def _local_copy(
+    version: ModelVersion, artifact: TrainableArtifact, approved_roots: Sequence[Path]
+) -> str | None:
+    """The relative location serving reads the adapter from, or None. A `local_filesystem`
+    artifact is its own `source_uri`. A factory-trained package (`private_s3`, FTF-0715) is served
+    only from its materialised copy (FTF-0716 `artifact_reload_inference`): found under exactly ONE
+    approved root and resolving, now, to the version's `weights_digest`."""
+    if artifact.source_type == "local_filesystem":
+        return artifact.source_uri
+    location = materialised_location(artifact.source_uri)
+    if (
+        # a `private_s3` source exactly (`is_adapter_package` refuses every other source type)
+        not is_adapter_package(artifact.source_type, artifact.source_uri)
+        or version.origin != "factory_trained"
+        or location is None
+    ):
+        return None
+    found = [root for root in approved_roots if (Path(root) / location).exists()]
+    if len(found) != 1:
+        return None
+    try:
+        resolved = resolve_local_artifact(found[0], location)
+    except (LocalArtifactResolutionError, OSError, ValueError):
+        return None
+    digest = f"sha256:{resolved.manifest_sha256}"
+    if not hmac.compare_digest(digest.encode(), str(version.weights_digest).encode()):
+        return None
+    return location
 
 
 def approve_adapter_for_serving(
-    session: Session, context: TenantContext, project_id: uuid.UUID, adapter_version_id: uuid.UUID
+    session: Session,
+    context: TenantContext,
+    project_id: uuid.UUID,
+    adapter_version_id: uuid.UUID,
+    *,
+    approved_roots: Sequence[Path] = (),
 ) -> ApprovedServingAdapter:
     """FTF-1004: the gate for one adapter served on top of a base, by version id only. A missing
     version, another project's or organization's (row-level security), one that is not an adapter,
     not validated, with no active role (never assigned, or revoked), whose artifact is not ready,
     licensed and local, or whose base version cannot be read: ONE answer, `adapter_not_approved`,
-    so the refusal tells a caller nothing about what exists elsewhere."""
+    so the refusal tells a caller nothing about what exists elsewhere. "Local" (FTF-0716) is a
+    `local_filesystem` artifact, or a factory-trained package whose verified materialised copy is
+    under exactly one of `approved_roots` with the version's digest, re-checked here."""
     if not isinstance(project_id, uuid.UUID) or not isinstance(adapter_version_id, uuid.UUID):
         raise ServingDeploymentError("invalid_request")
     refused = ServingDeploymentError("adapter_not_approved")
@@ -258,8 +305,10 @@ def approve_adapter_for_serving(
         artifact is None
         or not _weights_artifact_usable(version, artifact)
         or not _license_accepted(artifact)
-        or artifact.source_type != "local_filesystem"
     ):
+        raise refused
+    local_source_uri = _local_copy(version, artifact, approved_roots)
+    if local_source_uri is None:
         raise refused
     try:
         base = get_model_version(session, context, project_id, version.parent_model_version_id)
@@ -268,7 +317,10 @@ def approve_adapter_for_serving(
     if not base.weights_digest:
         raise refused
     return ApprovedServingAdapter(
-        version=version, artifact=artifact, base_weights_digest=str(base.weights_digest)
+        version=version,
+        artifact=artifact,
+        base_weights_digest=str(base.weights_digest),
+        local_source_uri=local_source_uri,
     )
 
 
