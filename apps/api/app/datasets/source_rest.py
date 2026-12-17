@@ -349,7 +349,7 @@ def validate_rest_source_config(config: object, *, source_type: str) -> RestSour
         record_key = _field(record_key)
     trace = None
     if fields_required:
-        if not _TRACE_KEYS <= set(config):
+        if _TRACE_KEYS - set(config):
             raise SourceIngestionError("source_config_invalid")
         trace = _trace_spec(config, chosen or (), names | {cursor_param, page_size_param})
     elif _TRACE_KEYS & set(config):

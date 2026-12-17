@@ -112,7 +112,8 @@ VALID: dict[str, tuple[dict[str, Any], str]] = {
     "database": (PG_CONFIG, PG_CREDENTIAL),
     "api": (API_CONFIG, REST_CREDENTIAL),
     "agent_traces": (TRACE_CONFIG, REST_CREDENTIAL),
-    "production_conversations": (TRACE_CONFIG, REST_CREDENTIAL),
+    # every optional key present at once (record_key and the trace keys): accepted, not refused
+    "production_conversations": ({**TRACE_CONFIG, "record_key": "id"}, REST_CREDENTIAL),
 }
 
 
