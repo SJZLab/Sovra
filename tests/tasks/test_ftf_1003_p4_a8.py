@@ -13,7 +13,8 @@ the address and the key on stdin (`exec -i`), as test_ftf_1004_p3_real_gpu_byoc.
         `.get`, `.pop`, `os.getenv` of an upper-case *_KEY / *_TOKEN / *_SECRET / *_PASSWORD
         name) or a secret reader's result (`resolve_secret_ref(...)` and the like) -- and every
         name it taints, to a fixed point, per function and at module level (assignments, lists,
-        concatenation, f-strings, subscripts, `+=`, `.append`/`.extend`, string-building calls;
+        concatenation, f-strings, subscripts, `+=`, `.append`/`.extend`, string-building calls
+        and splits (`shlex.split`, `str.split`; FTF-1003-P4-A8-F2);
         never an arbitrary call's result). A throwaway literal the harness makes up itself (an
         OpenBao dev root token, a kind token minted in the test, a key-setting NAME passed with
         `docker -e`) is not a credential: its exposure on an ephemeral CI container's command line
@@ -150,6 +151,8 @@ PASS_THROUGH = {
     "str", "repr", "format", "join", "replace", "strip", "lstrip", "rstrip", "encode", "decode",
     "quote", "lower", "upper", "removeprefix", "removesuffix", "get", "getenv", "pop", "list",
     "tuple", "shlex_quote", "dumps",
+    # FTF-1003-P4-A8-F2: a split keeps every piece of its input (`shlex.split`, `str.split`)
+    "split", "rsplit", "splitlines",
 }  # fmt: skip
 
 
@@ -511,6 +514,34 @@ subprocess.check_call(["tool", os.environ["SOVRA_API_KEY"]])
 import os, subprocess
 subprocess.call(["tool", os.environ["SOVRA_API_KEY"]])
 """,
+    "shlex.split of a string carrying the key (F2)": """
+import os, shlex, subprocess
+subprocess.run(shlex.split("curl -H " + os.environ["SOVRA_API_KEY"]))
+""",
+    "shlex.split of an f-string with a tainted name (F2)": """
+import os, shlex, subprocess
+def main():
+    key_value = os.environ["SOVRA_API_KEY"]
+    subprocess.run(shlex.split(f"curl -H {key_value} u"))
+""",
+    "shlex.split of a tainted command variable (F2)": """
+import os, shlex, subprocess
+def main():
+    cmd = "curl -H " + os.environ["SOVRA_API_KEY"]
+    subprocess.run(shlex.split(cmd))
+""",
+    "str.split of a string carrying the key (F2)": """
+import os, subprocess
+subprocess.run(("curl -H " + os.environ["SOVRA_API_KEY"]).split())
+""",
+    "str.rsplit of a string carrying the key (F2)": """
+import os, subprocess
+subprocess.run(("curl -H " + os.environ["SOVRA_API_KEY"]).rsplit(" "))
+""",
+    "str.splitlines of a string carrying the key (F2)": """
+import os, subprocess
+subprocess.run(("tool\\n" + os.environ["SOVRA_API_KEY"]).splitlines())
+""",
     "subprocess.getoutput (F1)": """
 import os, subprocess
 subprocess.getoutput("tool " + os.environ["SOVRA_API_KEY"])
@@ -609,6 +640,17 @@ def check_scan() -> None:
     check(
         "A2-real-proof-name-seed-fault-red (a key-named value in a real-GPU proof's command line)",
         bool(scan_real_gpu(named, BYOC.name)) and scan_real_gpu(real, BYOC.name) == [],
+    )
+    # FTF-1003-P4-A8-F2: the key pasted into a shlex.split command line in the real proof
+    shlexed = real.replace(
+        call,
+        call
+        + '        subprocess.run(shlex.split("kubectl annotate pod x k=" + '
+        + 'os.environ["SOVRA_FTF1003_API_KEY"]))\n',
+    )
+    check(
+        "A2-real-proof-shlex-fault-red",
+        shlexed != real and bool(leaks(shlexed, BYOC.name)),
     )
     check(
         "A2-real-proof-cmd-variable-fault-red",
