@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -263,7 +264,26 @@ def build_model_catalog_mapping_router(
         _check_model_name(model_name)
         artifact_id, expected_version = await _read_post_body(request)
         tenant_context = TenantContext.from_authorized_context(ctx)
+        # FTF-LOOP1B2: only the body read runs on the loop; the rest (database, gateway, Argilla,
+        # secret manager, storage) is one call in the threadpool.
+        return await run_in_threadpool(
+            _write_mapping_off_loop,
+            ctx,
+            connection_id,
+            model_name,
+            artifact_id,
+            expected_version,
+            tenant_context,
+        )
 
+    def _write_mapping_off_loop(
+        ctx: AuthorizedContext,
+        connection_id: uuid.UUID,
+        model_name: str,
+        artifact_id: uuid.UUID | None,
+        expected_version: int | None,
+        tenant_context: TenantContext,
+    ) -> JSONResponse:
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
                 connection = get_connection(session, tenant_context, connection_id)

@@ -27,8 +27,15 @@ function originOf(name, value) {
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error(`${name} must be an http or https URL`);
   }
+  // The API base is compiled into the client bundle as written, so credentials in it would ship
+  // to every browser; the parsed origin drops them, so this is the only check that sees them.
   if (url.username || url.password || value.includes("@")) {
     throw new Error(`${name} must not carry credentials`);
+  }
+  // FTF-H027-P3c-3c: a fully qualified name with its trailing dot is another origin to a browser
+  // (`https://api.corp.` is not `https://api.corp`); one host has one spelling here.
+  if (url.hostname.endsWith(".")) {
+    throw new Error(`${name} must name its host without a trailing dot`);
   }
   // The parsed origin is what is written into the header, so it is the parsed origin that must be
   // a plain host: a percent-encoded `*`, `;` or `,` in the value decodes into the host.
@@ -53,6 +60,16 @@ export function uploadOrigin(env) {
   const value = env.NEXT_PUBLIC_UPLOAD_ORIGIN ?? "";
   if (value === "") return "";
   const origin = originOf("NEXT_PUBLIC_UPLOAD_ORIGIN", value);
+  // FTF-H027-P3c-3c: the browser sends dataset parts there under a presigned URL. With an https API
+  // base the upload origin must be https too: the app is then served over TLS, and every shipped
+  // placement's upload store serves TLS only (compact: seaweedfs-upload; chart: the provided store).
+  // The build cannot tell which placement it is for, so the rule follows the API base: only an
+  // all-plain-http build (a local or test build with no TLS anywhere, such as the live-build proof's
+  // http run) may name an http upload origin. An http upload from an https page would be mixed
+  // content, which a browser blocks anyway.
+  if (apiOrigin(env).startsWith("https://") && !origin.startsWith("https://")) {
+    throw new Error("NEXT_PUBLIC_UPLOAD_ORIGIN must be https when the API base is https");
+  }
   if (origin !== value) {
     throw new Error(
       "NEXT_PUBLIC_UPLOAD_ORIGIN must be one bare origin (scheme, host and port; no path, no " +
