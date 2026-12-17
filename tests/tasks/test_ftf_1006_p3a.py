@@ -396,6 +396,10 @@ class Store:
         self.tool_call_lookups.append((project_id, model_version_id))
         return self.tool_calls_value
 
+    def residues(self, deployment_id: uuid.UUID) -> list[uuid.UUID]:
+        # FTF-1006-P3a-F1: no residue binding unless a check sets one
+        return []
+
 
 @dataclass
 class Calls:
@@ -729,6 +733,8 @@ def test_unregister_best_effort() -> None:
         store=store,
         resolve=calls.resolve,
         gateway_unregister=gateway_unregister,
+        gateway_remove=lambda **_: gmr.GatewayAnswer("unregistered"),
+        gateway_listed=lambda **_: False,
         deployment_id=DEPLOYMENT,
     )
     check(
@@ -781,6 +787,8 @@ def test_unregister_best_effort() -> None:
         store=store,
         resolve=Calls(secret_error=True).resolve,
         gateway_unregister=gateway_unregister,
+        gateway_remove=lambda **_: gmr.GatewayAnswer("unregistered"),
+        gateway_listed=lambda **_: False,
         deployment_id=DEPLOYMENT,
     )
     check(
@@ -2124,7 +2132,7 @@ def test_gateway_ports() -> None:
     try:
         env = {"SOVRA_OPENBAO_ADDR": "https://bao.example", "SOVRA_OPENBAO_TOKEN": "t"}
         given = ConnectionPolicy(name="given", allowed_schemes=frozenset({"https"}))
-        store, resolve, detect, register, unregister, probe, remove = cli._gateway_ports(
+        store, resolve, detect, register, unregister, probe, remove, listed = cli._gateway_ports(
             env, uuid.uuid4(), "the-store", given
         )
         check("the injected store is used", store == "the-store")
@@ -2149,7 +2157,7 @@ def test_gateway_ports() -> None:
             unregister(gateway_model_id="m") == "unregistered-answer"
             and seen[-1] == ("unregister", {"policy": given, "gateway_model_id": "m"}),
         )
-        _, _, _, register, _, _, _ = cli._gateway_ports(env, uuid.uuid4(), "the-store", None)
+        _, _, _, register, _, _, _, _ = cli._gateway_ports(env, uuid.uuid4(), "the-store", None)
         register(alias="a")
         policy = seen[-1][1]["policy"]
         check(
@@ -2224,6 +2232,8 @@ def test_states_compared_exactly() -> None:
         store=store,
         resolve=Calls().resolve,
         gateway_unregister=lambda **_: gmr.GatewayAnswer("UNREGISTERED"),
+        gateway_remove=lambda **_: gmr.GatewayAnswer("unregistered"),
+        gateway_listed=lambda **_: False,
         deployment_id=DEPLOYMENT,
     )
     check(
