@@ -24,7 +24,6 @@ Run on the GPU host (no host double, no stand-in engine):
   SOVRA_DATABASE_URL=... SOVRA_APP_DB_PASSWORD=... \\
   SOVRA_FTF1003_MODEL_DIR=/approved/models/<small tool-capable chat model> \\
   SOVRA_OPENBAO_ADDR=... SOVRA_OPENBAO_TOKEN=... SOVRA_SERVING_API_KEY_REF=openbao://... \\
-  SOVRA_FTF1003_API_KEY=<the key that reference resolves to> \\
   uv run --no-sync python3 tests/integration/test_ftf_1006_p2b_real_gpu.py
 
 The model's chat template must read `tools` and carry the call markup of exactly one row of the
@@ -49,7 +48,6 @@ INPUTS = (
     "SOVRA_APP_DB_PASSWORD",
     "SOVRA_FTF1003_MODEL_DIR",
     "SOVRA_SERVING_API_KEY_REF",
-    "SOVRA_FTF1003_API_KEY",
     "SOVRA_OPENBAO_ADDR",
     "SOVRA_OPENBAO_TOKEN",
 )
@@ -162,7 +160,19 @@ def main() -> None:
         ready and start.poll() is None,
     )
     if ready and start.poll() is None:
-        live.KEY = os.environ["SOVRA_FTF1003_API_KEY"]
+        # since FTF-1006-P3a the engine serves the deployment's OWN key, minted at start under the
+        # host reference's `deployments/` path: the client reads it through the recorded reference
+        from packages.litellm_client.secret_manager_integration import (
+            OpenBaoConfig,
+            resolve_secret_ref,
+        )
+
+        with owner.connect() as conn:
+            key_ref = conn.execute(
+                p2i.text(f"SELECT engine_key_ref FROM {p2i.TABLE} WHERE id = :d"),
+                {"d": str(deployment_id)},
+            ).scalar()
+        live.KEY = resolve_secret_ref(key_ref, config=OpenBaoConfig.from_env(os.environ))
         live.BASE = str(p2i.SERVING["served_model_name"])
         status, call = live.client_tool_call(port)
         arguments = call.get("function", {}).get("arguments")
