@@ -59,8 +59,10 @@ after `serving start` reports ready. The rollout flow will call it (follow-up FT
   affects serving. `serving unregister`, and `serving stop` best effort, delete the gateway's
   model and record `unregistered` or `unregister_failed`.
 - **Tool calls through the gateway (FTF-1006-P3b).** When the deployment's model version serves
-  tool calls, registration then makes one tool-call round trip THROUGH the gateway on the alias:
-  a `tool_choice` auto call, a forced call and the tool result, judged on the structured
+  tool calls, registration then makes one tool-call round trip THROUGH the gateway, addressed to
+  the gateway model id it has just registered (not the alias: the gateway balances an alias over
+  every model that shares it, so only the id is sure to reach this deployment): a `tool_choice`
+  auto call, a forced call and the tool result, judged on the structured
   `tool_calls` only (text JSON or markup in content, a truncated call, another name or arguments
   off the schema all fail). The alias is `registered` (`tool_calls: verified`) only when it
   passes. Otherwise the gateway model is deleted and the deletion verified against the gateway's

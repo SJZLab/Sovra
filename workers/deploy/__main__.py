@@ -405,9 +405,9 @@ def _gateway_ports(
     def gateway_unregister(**fields: Any) -> Any:
         return unregister_model(policy=policy, **fields)
 
-    def gateway_probe(base_url: str, alias: str, management_key: str) -> Any:
+    def gateway_probe(base_url: str, model: str, management_key: str) -> Any:
         return ToolCallCompatibility(http=gateway_http(policy)).check_gateway(
-            base_url=base_url, alias=alias, api_key=management_key
+            base_url=base_url, model=model, api_key=management_key
         )
 
     def gateway_remove(**fields: Any) -> Any:

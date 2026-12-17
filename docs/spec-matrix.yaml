@@ -11656,7 +11656,7 @@ FTF-1006:
     readiness_probe) needs one auto call, one forced call and a consumed tool result through the
     serving address. FTF-1006-P3b: the LITELLM half is wired: `serving register`
     (workers/deploy/gateway_registration.py) runs ToolCallCompatibility.check_gateway through the
-    organization's gateway on the alias it has just registered and read back (the same auto call,
+    organization's gateway on the gateway model id it has just registered and read back (the same auto call,
     forced call and tool result, tagged as the registration probe, over the connection's outbound
     policy); the alias is registered only when it passes, otherwise the gateway model is removed and
     the removal verified against the gateway's own model list (gateway_tool_call_unverified, or

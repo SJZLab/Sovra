@@ -122,7 +122,7 @@ class Chat:
 
 def probe(chat: Chat, base: str = BASE) -> tcv.TargetReport:
     return tcv.ToolCallCompatibility(http=chat).check_gateway(
-        base_url=base, alias=ALIAS, api_key=KEY
+        base_url=base, model=ALIAS, api_key=KEY
     )
 
 
@@ -422,8 +422,8 @@ def test_register_probe_passes() -> None:
         == ["detect", "resolve", "resolve", "models", "register", "probe"],
     )
     check(
-        "the probe goes to the connection's gateway, on the ALIAS, with the management key",
-        calls.log[-1] == ("probe", (BASE, ALIAS, KEY)),
+        "the probe goes to the connection's gateway, on the gateway MODEL ID just registered (never the shared alias), with the management key",
+        calls.log[-1] == ("probe", (BASE, model_id, KEY)),
     )
     check(
         "the version's tool calls are read for the deployment's own model version",
@@ -528,13 +528,16 @@ def test_register_probe_fails() -> None:
 
 
 def test_register_which_versions_are_probed() -> None:
-    for value in ("served", "SERVED", "unknown", ""):
+    for value in ("served", "SERVED", "unknown", "", "NOT_SERVED", " not_served", "not_served "):
         store = p3a.Store(tool_calls_value=value)
         calls = p3a.Calls(probe_report=Report(True))
         p3a.run_register(store, calls)
+        outcome = p3a.run_register(
+            p3a.Store(tool_calls_value=value), p3a.Calls(probe_report=Report(True))
+        )
         check(
-            f"a version whose tool calls read {value!r} is probed (only exactly not_served skips it)",
-            "probe" in [k for k, _ in calls.log],
+            f"a version whose tool calls read {value!r} is probed (only exactly not_served skips it) and says verified",
+            "probe" in [k for k, _ in calls.log] and outcome.tool_calls == "verified",
         )
     store = p3a.Store(tool_calls_value="not_served")
     calls = p3a.Calls(probe_report=Report(False, "never"))
@@ -552,8 +555,8 @@ def test_register_which_versions_are_probed() -> None:
         store, calls = served(gateway_answer=answer, probe_report=Report(True))
         p3a.run_register(store, calls)
         check(
-            f"a registration answered {answer.state} {answer.code} is never probed and the version never read",
-            "probe" not in [k for k, _ in calls.log] and store.tool_call_lookups == [],
+            f"a registration answered {answer.state} {answer.code} is never probed",
+            "probe" not in [k for k, _ in calls.log],
         )
     store, calls = served(
         gateway_answer=gmr.GatewayAnswer("failed", "gateway_model_residue"),
@@ -572,6 +575,98 @@ def test_register_which_versions_are_probed() -> None:
             "failure_code": "gateway_model_residue",
             "gateway_model_id": model_id,
         },
+    )
+
+
+def test_register_reads_tool_calls_before_any_write() -> None:
+    class Down(p3a.Store):
+        def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str:
+            raise RuntimeError("store unavailable")
+
+    store, calls = Down(), p3a.Calls(probe_report=Report(True))
+    try:
+        p3a.run_register(store, calls)
+        raised = False
+    except RuntimeError:
+        raised = True
+    check(
+        "a store that cannot read the version's tool calls stops registration before any row or gateway write",
+        raised and store.begun == [] and store.finished == [] and calls.log == [],
+    )
+    store, calls = served(probe_report=Report(True))
+    p3a.run_register(store, calls)
+    check(
+        "the version's tool calls are read once, before the binding is begun",
+        len(store.tool_call_lookups) == 1 and len(store.begun) == 1,
+    )
+
+
+def test_register_probe_that_raises() -> None:
+    class Calls(p3a.Calls):
+        def gateway_probe(self, base_url: str, model: str, key: str) -> Any:
+            self.log.append(("probe", (base_url, model, key)))
+            raise OSError("probe broke")
+
+    store, calls = p3a.Store(tool_calls_value="served"), Calls()
+    outcome = p3a.run_register(store, calls)
+    check(
+        "a probe that cannot run is a failed probe: FAILED gateway_tool_call_unverified, cause tool_call_probe_error, the model removed",
+        outcome.code == "gateway_tool_call_unverified"
+        and outcome.cause == "tool_call_probe_error"
+        and calls.log[-1][0] == "remove"
+        and store.finished[-1][1]["state"] == "failed",
+    )
+
+
+def test_register_residue_code_is_exact() -> None:
+    for code in ("GATEWAY_MODEL_RESIDUE", " gateway_model_residue"):
+        store, calls = served(gateway_answer=gmr.GatewayAnswer("failed", code))
+        outcome = p3a.run_register(store, calls)
+        check(
+            f"a gateway code {code!r} (not exactly the residue code) is recorded as given, without a model id",
+            outcome.gateway_model_id is None
+            and "gateway_model_id" not in store.finished[-1][1]
+            and store.finished[-1][1]["failure_code"] == code,
+        )
+
+
+def test_answer_states_are_exact() -> None:
+    saved = (gmr.remove_model, gmr.unregister_model)
+    reg = dict(
+        base_url="https://gw.example/",
+        management_key=KEY,
+        policy=p3a.POLICY,
+        engine_key=p3a.ENGINE_KEY,
+        **p3a.REG,
+    )
+    try:
+        gmr.remove_model = lambda **_: gmr.GatewayAnswer("UNREGISTERED")
+        with p3a.scripted(p3a.Gateway((200, {}), (200, {"data": []}))):
+            got = gmr.register_model(**reg)
+        check(
+            "a removal answered UNREGISTERED (not exactly unregistered) after an unconfirmed read-back is that answer, never the clean unverified code",
+            got == gmr.GatewayAnswer("UNREGISTERED"),
+        )
+        gmr.remove_model = saved[0]
+        gmr.unregister_model = lambda **_: gmr.GatewayAnswer("UNREGISTERED")
+        got, gateway = removal(listing())
+        check(
+            "a delete answered UNREGISTERED (not exactly unregistered) is the residue, the list never read",
+            got == gmr.GatewayAnswer("failed", "gateway_model_residue") and gateway.calls == [],
+        )
+    finally:
+        gmr.remove_model, gmr.unregister_model = saved
+    gateway = p3a.Gateway((200, {}), listing("Sovra-ABC"))
+    with p3a.scripted(gateway):
+        got = gmr.remove_model(
+            base_url="https://gw.example",
+            management_key=KEY,
+            policy=p3a.POLICY,
+            gateway_model_id="Sovra-ABC",
+        )
+    check(
+        "a mixed-case id still listed exactly is the residue (ids are compared exactly)",
+        got == gmr.GatewayAnswer("failed", "gateway_model_residue"),
     )
 
 
@@ -611,10 +706,11 @@ def test_ports_bind_probe_and_removal() -> None:
     with p3a.scripted(fetch):
         report = gateway_probe(BASE, ALIAS, KEY)
     check(
-        "the command's probe runs check_gateway over gateway_fetch under the connection's policy",
+        "the command's probe runs check_gateway over gateway_fetch under the connection's policy, with the management key",
         report.ok is True
         and report.target == "litellm"
         and len(seen) == 3
+        and all(kw["headers"]["Authorization"] == f"Bearer {KEY}" for _, _, kw in seen)
         and all(
             policy is given and url == f"{BASE}/v1/chat/completions" for url, policy, _ in seen
         ),

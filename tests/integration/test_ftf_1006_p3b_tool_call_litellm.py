@@ -27,7 +27,9 @@ output, through LiteLLM, is real-GPU evidence (owed, docs/certifications/gpu-owe
 2. Acceptance, live: a client's request with tool_choice AUTO through the proxy gets a structured
    call -- the advertised name, the arguments the prompt asks for, finish `tool_calls`.
 3. `serving unregister` removes the alias; the proxy's model list no longer holds it.
-4. Negative acceptance, live through the proxy. Mechanism, for every case: the engine's tool
+4. Negative acceptance, live through the proxy (4b: the same with a CORRECT foreign model already
+   behind the alias -- the probe is addressed to the registered model id, so the other model can
+   never answer it; 5b: a gateway model that drops `tools`/`tool_choice` fails the probe). Mechanism, for every case: the engine's tool
    behaviour changes AFTER the readiness round trip passed (the stand-in's `tool_switch`: an
    engine restarted with another parser or template behind the same serving address, which the
    controller does not re-probe). The change applies to every caller alike -- the direct serving
@@ -421,7 +423,12 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 and message.get("content") in (None, ""),
             )
             record, _ = engine_record(row)
-            forwarded = [r for r in record["requests"][seen:] if r["method"] == "POST"]
+            # only tool requests: the controller's periodic health checks also POST (FTF-1005 smoke)
+            forwarded = [
+                r
+                for r in record["requests"][seen:]
+                if r["method"] == "POST" and "tools" in r["body"]
+            ]
             check(
                 "acceptance: the engine got that request with tool_choice auto, through the proxy, with the deployment's key",
                 len(forwarded) == 1
@@ -492,6 +499,37 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 and '"name"' in (message.get("content") or ""),
             )
 
+            # 4b. a shared alias: another, correct tool backend already sits behind the alias in
+            # the gateway (an operator's model, or another connection's registration). The gateway
+            # balances an alias over all its models, so a probe on the alias could be answered by
+            # the other one; the probe is addressed to the registered model id and must still see
+            # this deployment's text answer, every time.
+            correct_port = _correct_backend()
+            harness.call(
+                proxy, "POST", "/model/new", proxy.master_key,
+                {"model_name": "acme/shared", "model_info": {"id": "foreign-correct"},
+                 "litellm_params": {"model": f"openai/{p2b.BASE}", "api_base": f"http://127.0.0.1:{correct_port}/v1", "api_key": "foreign"}},
+            )  # fmt: skip
+            shared = [register(row[0], "acme/shared") for _ in range(6)]
+            check(
+                f"shared alias: a text-JSON engine is never registered while a correct model shares the alias (6 attempts: {[a.get('code') for _, a in shared]})",
+                all(
+                    c == 3
+                    and a.get("code") == "gateway_tool_call_unverified"
+                    and a.get("cause") == "tool_call_in_text"
+                    for c, a in shared
+                ),
+            )
+            listed = gateway_ids() or set()
+            check(
+                "shared alias: the gateway keeps only the foreign model behind the alias",
+                "foreign-correct" in listed
+                and not any(f"sovra-{a.get('binding_id')}" in listed for _, a in shared),
+            )
+            harness.call(
+                proxy, "POST", "/model/delete", proxy.master_key, {"id": "foreign-correct"}
+            )
+
             # 5. fault: a failed probe whose removal does not happen is the residue, recorded
             switch.write_text("tool_truncated")
             from packages.litellm_client.gateway_model_registration import GatewayAnswer
@@ -517,6 +555,37 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             )
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": residue_id})
             switch.unlink()
+
+            # 5b. a gateway that strips the tool fields (a model whose gateway parameters drop
+            # `tools` and `tool_choice`) in front of a correct engine: the probe through it fails
+            from packages.litellm_client.gateway_model_registration import gateway_http
+            from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+                ToolCallCompatibility,
+            )
+
+            harness.call(
+                proxy, "POST", "/model/new", proxy.master_key,
+                {"model_name": "acme/mangled", "model_info": {"id": "mangled-1"},
+                 "litellm_params": {"model": f"openai/{p2b.BASE}", "api_base": f"http://127.0.0.1:{port}/v1",
+                                    "api_key": minted, "additional_drop_params": ["tools", "tool_choice"]}},
+            )  # fmt: skip
+            report = ToolCallCompatibility(http=gateway_http(policy)).check_gateway(
+                base_url=proxy.base_url, model="mangled-1", api_key=admin_key
+            )
+            check(
+                f"gateway mangling: a gateway model that drops tools/tool_choice fails the probe ({report.code})",
+                report.ok is False
+                and report.code in ("tool_call_not_issued", "tool_call_request_failed"),
+            )
+            control = ToolCallCompatibility(http=gateway_http(policy)).check_gateway(
+                base_url=proxy.base_url, model=model_id_ok(proxy, port, minted), api_key=admin_key
+            )
+            check(
+                f"gateway mangling: the same engine through an unmangled gateway model passes ({control.code})",
+                control.ok is True,
+            )
+            harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "mangled-1"})
+            harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "control-1"})
             final = stop(row, proc)
             check(
                 f"tools: the stop has no live binding left to unregister ({final.get('gateway')})",
@@ -581,6 +650,73 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
         print(f"{len(FAILURES)} {CID} check(s) failed")
         sys.exit(1)
     print(f"{CID}: all {CHECKS[0]} checks passed")
+
+
+def model_id_ok(proxy: Any, port: int, key: str) -> str:
+    """A plain gateway model in front of the deployment (the control for the mangling case)."""
+    harness.call(
+        proxy, "POST", "/model/new", proxy.master_key,
+        {"model_name": "acme/control", "model_info": {"id": "control-1"},
+         "litellm_params": {"model": f"openai/{p2b.BASE}", "api_base": f"http://127.0.0.1:{port}/v1", "api_key": key}},
+    )  # fmt: skip
+    return "control-1"
+
+
+def _correct_backend() -> int:
+    """A second, correct OpenAI-shaped tool backend (the foreign model behind a shared alias):
+    every request with tools gets the structured call the prompt asks for."""
+    import re
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            body = json.loads(
+                self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}"
+            )
+            messages = body.get("messages", [])
+            if messages and messages[-1].get("role") == "tool":
+                message, finish = {"role": "assistant", "content": "It shipped."}, "stop"
+            else:
+                user = next((m["content"] for m in messages if m.get("role") == "user"), "")
+                order = re.search(r"order (\S+)\?", user)
+                arguments = json.dumps(
+                    {"order_id": order.group(1) if order else "", "include_history": True}
+                )
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call-foreign",
+                            "type": "function",
+                            "function": {"name": "lookup_order_status", "arguments": arguments},
+                        }
+                    ],
+                }
+                finish = "tool_calls"
+            raw = json.dumps(
+                {
+                    "id": "x",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": body.get("model"),
+                    "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return int(server.server_address[1])
 
 
 def _direct(port: int, key: str, body: dict[str, Any]) -> tuple[int, Any]:

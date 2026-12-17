@@ -37,15 +37,16 @@ runs `check_serving` -- an AUTO call first, then the forced call and the tool re
 deployment never reads ready while it fails.
 
 FTF-1006-P3b wires the LITELLM half: `serving register` (workers/deploy/gateway_registration.py)
-runs `check_gateway` through the organization's gateway on the alias it has just registered and
-read back -- the same AUTO call, forced call and tool result, sent with the connection's
-management key over the connection's outbound policy -- and the alias is `registered` only when it
-passes; otherwise the gateway model is removed again and the removal verified. The probe's
-requests carry `user` and `metadata.tags` set to `PROBE_TAG`, so the gateway's spend and usage
-logs show them as the Factory's registration probe, never as a tenant's traffic (the gateway
-strips both before the engine). It sends no `max_tokens`: the deployment's serving front injects
-its own output cap. Real parser and template output on a GPU is proven against a simulated engine
-and owed on real hardware.
+runs `check_gateway` through the organization's gateway on the gateway model it has just
+registered and read back (its model id, so the request reaches exactly this deployment even when
+other models share the alias) -- the same AUTO call, forced call and tool result, sent with the
+connection's management key over the connection's outbound policy -- and the alias is
+`registered` only when it passes; otherwise the gateway model is removed again and the removal
+verified. The probe's requests carry `user` and `metadata.tags` set to `PROBE_TAG`, so the
+gateway's spend and usage logs show them as the Factory's registration probe, never as a tenant's
+traffic (the gateway strips both before the engine). It sends no `max_tokens`: the deployment's
+serving front injects its own output cap. Real parser and template output on a GPU is proven
+against a simulated engine and owed on real hardware.
 """
 
 from __future__ import annotations
@@ -289,15 +290,16 @@ class ToolCallCompatibility:
             max_tokens=min(MAX_TOKENS, max_tokens),
         )
 
-    def check_gateway(self, *, base_url: str, alias: str, api_key: str) -> TargetReport:
+    def check_gateway(self, *, base_url: str, model: str, api_key: str) -> TargetReport:
         """The LiteLLM half, for `serving register` (FTF-1006-P3b): the same three steps as
-        `check_serving` (the AUTO call, the forced call, the tool result) on the gateway alias,
+        `check_serving` (the AUTO call, the forced call, the tool result) on the gateway `model`
+        (the registered model's id, or an alias),
         each request tagged with `PROBE_TAG` and without `max_tokens` (the serving front behind the
         alias injects the deployment's own output cap)."""
         return self._target(
             "litellm",
             base_url,
-            alias,
+            model,
             api_key,
             auto=True,
             max_tokens=None,
