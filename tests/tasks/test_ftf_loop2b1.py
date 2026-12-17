@@ -18,7 +18,12 @@ L  the locked reads and the duplicate create, without a database: budget `revise
    `update` read their row through the fetch with `for_update=True`, and only that fetch emits
    FOR UPDATE (the other callers keep a plain read); a budget create whose flush hits
    `uq_budget_policies_project_id` is `BudgetPolicyStateError` (the route's 409), any other
-   integrity error propagates unchanged.
+   integrity error propagates unchanged (the constraint name compared exactly); the fetches keep
+   their refusals (a non-UUID id, an ownership refusal, no row, a policy of another project).
+R  every moved handler keeps its contract after the move, through FastAPI's TestClient with the
+   session and the store call replaced: its success status and body, the store call made on a
+   worker thread with the body's fields and the tenant, and every typed error mapped to its status
+   and detail.
 
 The behaviour on a real server and PostgreSQL (a held row lock per handler, another organization
 answered meanwhile, a saturation case past the pool size) is
@@ -32,7 +37,7 @@ import inspect
 import sys
 import textwrap
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -159,11 +164,13 @@ def part_l() -> None:
 
     from sqlalchemy.exc import IntegrityError
 
-    from app.budget import budget_policy_crud as bc
+    from app.budget import budget_policy_crud as _bc
     from app.budget.budget_policy_schema import BudgetPolicy
     from app.db.tenant_context import TenantContext
-    from app.projects import project_crud as pc
+    from app.projects import project_crud as _pc
 
+    bc: Any = _bc
+    pc: Any = _pc
     ctx = TenantContext(organization_id=uuid.uuid4())
     pid, polid = uuid.uuid4(), uuid.uuid4()
     project = SimpleNamespace(id=pid, budget_policy_id=polid)
@@ -177,14 +184,14 @@ def part_l() -> None:
 
     saved = (bc.execute_tenant_scoped, bc.authorize_resource_ownership)
     saved_p = (pc.execute_tenant_scoped, pc.authorize_resource_ownership)
-    bc.execute_tenant_scoped = fake_exec  # type: ignore[assignment]
+    bc.execute_tenant_scoped = fake_exec
     bc.authorize_resource_ownership = lambda *a, **k: None
-    pc.execute_tenant_scoped = fake_exec  # type: ignore[assignment]
+    pc.execute_tenant_scoped = fake_exec
     pc.authorize_resource_ownership = lambda *a, **k: None
     try:
         for flag in (True, False):
             seen.clear()
-            bc._fetch_policy_or_raise(None, ctx, pid, for_update=flag)  # type: ignore[arg-type]
+            bc._fetch_policy_or_raise(None, ctx, pid, for_update=flag)
             locked = ["FOR UPDATE" in q for q in seen]
             check(
                 "L",
@@ -193,7 +200,7 @@ def part_l() -> None:
                 locked == [False, flag],
             )
             seen.clear()
-            pc._fetch_or_raise(None, ctx, pid, for_update=flag)  # type: ignore[arg-type]
+            pc._fetch_or_raise(None, ctx, pid, for_update=flag)
             locked = ["FOR UPDATE" in q for q in seen]
             check("L", f"project fetch for_update={flag}: locks {locked}", locked == [flag])
     finally:
@@ -208,11 +215,11 @@ def part_l() -> None:
 
     actor = bc.ActorInfo(actor_type="user", actor_id="a", request_id="r")
     saved_f = bc._fetch_policy_or_raise
-    bc._fetch_policy_or_raise = record  # type: ignore[assignment]
+    bc._fetch_policy_or_raise = record
     try:
         try:
             bc.revise_budget_policy(
-                None,  # type: ignore[arg-type]
+                None,
                 ctx,
                 pid,
                 total_amount=None,
@@ -225,7 +232,7 @@ def part_l() -> None:
         reserve_calls = len(calls)
         try:
             bc.reserve_budget_allocation(
-                None,  # type: ignore[arg-type]
+                None,
                 ctx,
                 pid,
                 amount=bc.Decimal("1"),
@@ -244,11 +251,11 @@ def part_l() -> None:
 
     calls.clear()
     saved_pf = pc._fetch_or_raise
-    pc._fetch_or_raise = record  # type: ignore[assignment]
+    pc._fetch_or_raise = record
     try:
         try:
             pc.update_project(
-                None,  # type: ignore[arg-type]
+                None,
                 ctx,
                 pid,
                 description="x",
@@ -259,7 +266,7 @@ def part_l() -> None:
             pass
         try:
             pc.save_ui_state(
-                None,  # type: ignore[arg-type]
+                None,
                 ctx,
                 pid,
                 ui_state={},
@@ -277,7 +284,7 @@ def part_l() -> None:
 
     def integrity(name: str) -> IntegrityError:
         orig = SimpleNamespace(diag=SimpleNamespace(constraint_name=name))
-        return IntegrityError("INSERT", {}, orig)  # type: ignore[arg-type]
+        return IntegrityError("INSERT", {}, cast(Any, orig))
 
     class _Session:
         def __init__(self, exc: Exception) -> None:
@@ -290,7 +297,7 @@ def part_l() -> None:
             raise self.exc
 
     saved_pr = bc._fetch_project_or_raise
-    bc._fetch_project_or_raise = lambda *a, **k: SimpleNamespace(budget_policy_id=None)  # type: ignore[assignment]
+    bc._fetch_project_or_raise = lambda *a, **k: SimpleNamespace(budget_policy_id=None)
     try:
         for name, want in (
             ("uq_budget_policies_project_id", bc.BudgetPolicyStateError),
@@ -298,7 +305,7 @@ def part_l() -> None:
         ):
             try:
                 bc.create_budget_policy(
-                    _Session(integrity(name)),  # type: ignore[arg-type]
+                    _Session(integrity(name)),
                     ctx,
                     project_id=pid,
                     total_amount=bc.Decimal("5"),
@@ -318,9 +325,458 @@ def part_l() -> None:
         bc._fetch_project_or_raise = saved_pr
 
 
+def part_l2() -> None:
+    """The fetches' refusals and the create's existing-policy refusal (no database)."""
+    import uuid
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.auth.resource_authorization import ResourceAuthorizationError
+    from app.budget import budget_policy_crud as _bc
+    from app.budget.budget_policy_schema import BudgetPolicy
+    from app.db.tenant_context import TenantContext
+    from app.projects import project_crud as _pc
+
+    bc: Any = _bc
+    pc: Any = _pc
+    ctx = TenantContext(organization_id=uuid.uuid4())
+    pid, polid = uuid.uuid4(), uuid.uuid4()
+    state: dict[str, Any] = {}
+    sql: list[str] = []
+
+    def fake_exec(_s: object, _o: object, statement: Any, _p: object = None) -> _Rows:
+        sql.append(_sql(statement))
+        entity = statement.column_descriptions[0]["entity"]
+        return _Rows(state["policy"] if entity is BudgetPolicy else state["project"])
+
+    def authorize(*_a: object, **_k: object) -> None:
+        if state.get("refuse"):
+            raise ResourceAuthorizationError("not yours")
+
+    def outcome(fn: Any) -> str:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - the type is what is checked
+            return type(exc).__name__
+        return "returned"
+
+    saved = (
+        bc.execute_tenant_scoped,
+        bc.authorize_resource_ownership,
+        pc.execute_tenant_scoped,
+        pc.authorize_resource_ownership,
+    )
+    bc.execute_tenant_scoped = pc.execute_tenant_scoped = fake_exec
+    bc.authorize_resource_ownership = pc.authorize_resource_ownership = authorize
+    good_project = SimpleNamespace(id=pid, budget_policy_id=polid)
+    good_policy = SimpleNamespace(id=polid, project_id=pid)
+    try:
+        cases = [
+            (
+                "policy: the project has none",
+                {"project": SimpleNamespace(budget_policy_id=None)},
+                "BudgetPolicyNotFoundError",
+            ),
+            (
+                "policy: ownership refused",
+                {"project": good_project, "refuse": True},
+                "ProjectNotFoundError",
+            ),
+            (
+                "policy: no row",
+                {"project": good_project, "policy": None},
+                "BudgetPolicyNotFoundError",
+            ),
+            (
+                "policy: a row of another project",
+                {
+                    "project": good_project,
+                    "policy": SimpleNamespace(id=polid, project_id=uuid.uuid4()),
+                },
+                "BudgetPolicyNotFoundError",
+            ),
+            ("policy: found", {"project": good_project, "policy": good_policy}, "returned"),
+        ]
+        for label, st, want in cases:
+            state.clear()
+            state.update(cast(dict[str, Any], st))
+            sql.clear()
+            got = outcome(lambda: bc._fetch_policy_or_raise(None, ctx, pid))
+            check("L", f"{label}: {got}", got == want)
+        state.clear()
+        state.update({"project": good_project, "policy": good_policy})
+        sql.clear()
+        bc._fetch_policy_or_raise(None, ctx, pid)
+        check(
+            "L",
+            f"policy read selects by the project's policy id: {sql[-1][-60:]!r}",
+            "budget_policies.id = " in sql[-1] and "!=" not in sql[-1],
+        )
+
+        state.clear()
+        state.update({"project": good_project})
+        sql.clear()
+        check(
+            "L",
+            "project fetch of a non-UUID id refuses",
+            outcome(lambda: pc._fetch_or_raise(None, ctx, str(pid))) == "ProjectNotFoundError",
+        )
+        state["refuse"] = True
+        check(
+            "L",
+            "project fetch refused by ownership is ProjectNotFoundError",
+            outcome(lambda: pc._fetch_or_raise(None, ctx, pid)) == "ProjectNotFoundError",
+        )
+        state.clear()
+        state["project"] = None
+        check(
+            "L",
+            "project fetch with no row is ProjectNotFoundError",
+            outcome(lambda: pc._fetch_or_raise(None, ctx, pid)) == "ProjectNotFoundError",
+        )
+        state["project"] = good_project
+        sql.clear()
+        got_row = pc._fetch_or_raise(None, ctx, pid)
+        check(
+            "L",
+            f"project fetch returns the row, selected by id: {sql[-1][-50:]!r}",
+            got_row is good_project and "projects.id = " in sql[-1] and "!=" not in sql[-1],
+        )
+    finally:
+        (
+            bc.execute_tenant_scoped,
+            bc.authorize_resource_ownership,
+            pc.execute_tenant_scoped,
+            pc.authorize_resource_ownership,
+        ) = saved
+
+    class _Session:
+        def add(self, _obj: object) -> None:
+            raise AssertionError("no insert when the project already has a policy")
+
+    actor = bc.ActorInfo(actor_type="user", actor_id="a", request_id="r")
+    saved_pr = bc._fetch_project_or_raise
+    bc._fetch_project_or_raise = lambda *a, **k: SimpleNamespace(budget_policy_id=polid)
+    try:
+        got = outcome(
+            lambda: bc.create_budget_policy(
+                _Session(),
+                ctx,
+                project_id=pid,
+                total_amount=bc.Decimal("5"),
+                currency="USD",
+                scopes=["training"],
+                actor=actor,
+            )
+        )
+    finally:
+        bc._fetch_project_or_raise = saved_pr
+    check(
+        "L",
+        f"budget create for a project that already has a policy: {got}",
+        got == "BudgetPolicyStateError",
+    )
+
+    class _Flush:
+        def add(self, _obj: object) -> None:
+            pass
+
+        def flush(self) -> None:
+            orig = SimpleNamespace(
+                diag=SimpleNamespace(constraint_name="UQ_BUDGET_POLICIES_PROJECT_ID ")
+            )
+            raise IntegrityError("INSERT", {}, cast(Any, orig))
+
+    bc._fetch_project_or_raise = lambda *a, **k: SimpleNamespace(budget_policy_id=None)
+    try:
+        got = outcome(
+            lambda: bc.create_budget_policy(
+                _Flush(),
+                ctx,
+                project_id=pid,
+                total_amount=bc.Decimal("5"),
+                currency="USD",
+                scopes=["training"],
+                actor=actor,
+            )
+        )
+    finally:
+        bc._fetch_project_or_raise = saved_pr
+    check(
+        "L",
+        f"a constraint name that only differs in case and spaces is not mapped: {got}",
+        got == "IntegrityError",
+    )
+
+
+def _router_case(
+    module: Any,
+    build: str,
+    store: str,
+    method: str,
+    path: str,
+    body: dict[str, Any],
+    success: int,
+    errors: list[tuple[BaseException, int, str]],
+    expect_kwargs: dict[str, Any],
+) -> None:
+    import contextlib
+    import threading
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+
+    calls: list[dict[str, Any]] = []
+    outcome: dict[str, BaseException | None] = {"raise": None}
+
+    @contextlib.contextmanager
+    def session_for(_factory: Any, _ctx: Any) -> Any:
+        yield object()
+
+    def fake_store(_session: Any, ctx: Any, *args: Any, **kwargs: Any) -> str:
+        calls.append(
+            {
+                **kwargs,
+                "_args": args,
+                "_org": ctx.organization_id,
+                "_thread": threading.current_thread(),
+            }
+        )
+        if outcome["raise"] is not None:
+            raise outcome["raise"]
+        return "stored-row"
+
+    replaced = {
+        "tenant_scoped_session_for": session_for,
+        store: fake_store,
+        "_serialize": lambda row: {"row": row},
+    }
+    saved = {name: getattr(module, name) for name in replaced}
+    for name, value in replaced.items():
+        setattr(module, name, value)
+    try:
+        app = FastAPI()
+        app.include_router(
+            getattr(module, build)(
+                lambda: None,
+                principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+            )
+        )
+        client = TestClient(app)
+        answer = client.request(method, path, json=body)
+        call = calls[-1] if calls else {}
+        passed = {k: call.get(k) for k in expect_kwargs}
+        check(
+            "R",
+            f"{module.__name__.rsplit('.', 1)[-1]}.{store}: {method} answers {answer.status_code} "
+            f"{answer.json()}, on a worker thread ({getattr(call.get('_thread'), 'name', None)}), "
+            f"passing {passed}",
+            answer.status_code == success
+            and answer.json() == {"row": "stored-row"}
+            and call.get("_thread") not in (None, threading.main_thread())
+            and call.get("_org") is not None
+            and passed == expect_kwargs,
+        )
+        for exc, status, detail in errors:
+            outcome["raise"] = exc
+            answer = client.request(method, path, json=body)
+            check(
+                "R",
+                f"  {type(exc).__name__} is {answer.status_code} {answer.json()} "
+                f"(expected {status} {detail!r})",
+                answer.status_code == status and answer.json() == {"detail": detail},
+            )
+        outcome["raise"] = None
+        answer = client.request(
+            method, path, content=b"[]", headers={"Content-Type": "application/json"}
+        )
+        check("R", f"  a non-object body is {answer.status_code}", answer.status_code == 400)
+    finally:
+        for name, value in saved.items():
+            setattr(module, name, value)
+
+
+def part_r() -> None:
+    import uuid
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from app.auth.tenant_isolation_query_guards import TenantContextError
+    from app.budget import budget_policy_crud as _bc
+    from app.budget import budget_policy_routes as br
+    from app.budget.budget_policy_schema import BudgetPolicyValidationError
+    from app.costs import cost_profile_routes as cr
+    from app.costs.cost_profile_schema import CostProfileValidationError
+    from app.projects import project_crud as _pc
+    from app.projects import project_routes as prt
+
+    bc: Any = _bc
+    pc: Any = _pc
+    org, project, space = uuid.UUID(int=21), uuid.UUID(int=22), uuid.UUID(int=23)
+    projects = f"/api/v1/organizations/{org}/projects"
+    budget = f"{projects}/{project}/budget-policy"
+    tce = TenantContextError("x")
+
+    _router_case(
+        prt,
+        "build_project_router",
+        "create_project",
+        "POST",
+        projects,
+        {"workspace_id": str(space), "name": "n", "project_type": "generic_model_tuning"},
+        201,
+        [
+            (pc.WorkspaceNotFoundError("x"), 404, "workspace_not_found"),
+            (tce, 404, "workspace_not_found"),
+            (pc.ProjectNameConflictError("x"), 409, "project_name_conflict"),
+            (ValueError("bad"), 400, "bad"),
+        ],
+        {"workspace_id": space, "name": "n", "security_profile": "standard"},
+    )
+    _router_case(
+        prt,
+        "build_project_router",
+        "update_project",
+        "PATCH",
+        f"{projects}/{project}",
+        {"name": "m", "expected_row_version": 3},
+        200,
+        [
+            (pc.ProjectNotFoundError("x"), 404, "not_found"),
+            (tce, 404, "not_found"),
+            (pc.ProjectConcurrencyError("stale"), 409, "stale"),
+            (pc.ProjectNameConflictError("x"), 409, "project_name_conflict"),
+            (pc.ProjectStateError("archived"), 409, "archived"),
+            (ValueError("bad"), 400, "bad"),
+        ],
+        {"_args": (project,), "name": "m", "expected_row_version": 3},
+    )
+    _router_case(
+        prt,
+        "build_project_router",
+        "save_ui_state",
+        "POST",
+        f"{projects}/{project}/ui-state",
+        {"ui_state": {"tab": "a"}},
+        200,
+        [
+            (pc.ProjectNotFoundError("x"), 404, "not_found"),
+            (tce, 404, "not_found"),
+            (pc.ProjectStateError("archived"), 409, "archived"),
+            (ValueError("bad"), 400, "bad"),
+        ],
+        {"_args": (project,), "ui_state": {"tab": "a"}},
+    )
+    _router_case(
+        prt,
+        "build_project_router",
+        "save_ui_state",
+        "POST",
+        f"{projects}/{project}/ui-state",
+        {},
+        200,
+        [],
+        {"ui_state": {}},
+    )
+    _router_case(
+        cr,
+        "build_cost_profile_router",
+        "create_cost_profile",
+        "POST",
+        f"/api/v1/organizations/{org}/cost-profiles",
+        {
+            "profile_type": "provider",
+            "label": "l",
+            "rate_unit": "per_input_token",
+            "rate_amount": "0.5",
+            "currency": "USD",
+            "source": "s",
+            "rate_recorded_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+        },
+        201,
+        [
+            (tce, 404, "organization_not_found"),
+            (ValueError("bad"), 400, "bad"),
+            (CostProfileValidationError("bad rate"), 400, "bad rate"),
+        ],
+        {"label": "l", "rate_amount": Decimal("0.5"), "expires_at": None},
+    )
+    not_found = [
+        (bc.BudgetPolicyNotFoundError("x"), 404, "not_found"),
+        (bc.ProjectNotFoundError("x"), 404, "not_found"),
+        (tce, 404, "not_found"),
+    ]
+    invalid = [(ValueError("bad"), 400, "bad"), (BudgetPolicyValidationError("v"), 400, "v")]
+    _router_case(
+        br,
+        "build_budget_policy_router",
+        "create_budget_policy",
+        "POST",
+        budget,
+        {"total_amount": "9.5", "currency": "USD", "scopes": ["training"]},
+        201,
+        [
+            (bc.ProjectNotFoundError("x"), 404, "project_not_found"),
+            (tce, 404, "project_not_found"),
+            (bc.BudgetPolicyStateError("has one"), 409, "has one"),
+            *invalid,
+        ],
+        {"project_id": project, "total_amount": Decimal("9.5"), "scopes": ["training"]},
+    )
+    _router_case(
+        br,
+        "build_budget_policy_router",
+        "revise_budget_policy",
+        "PATCH",
+        budget,
+        {"total_amount": "7", "expected_row_version": 2},
+        200,
+        [
+            *not_found,
+            (bc.BudgetPolicyStateError("below"), 409, "below"),
+            (bc.BudgetPolicyConcurrencyError("stale"), 409, "stale"),
+            *invalid,
+        ],
+        {"_args": (project,), "total_amount": Decimal("7"), "expected_row_version": 2},
+    )
+    _router_case(
+        br,
+        "build_budget_policy_router",
+        "reserve_budget_allocation",
+        "POST",
+        budget + "/reserve",
+        {"amount": "2", "scope": "training"},
+        200,
+        [
+            *not_found,
+            (bc.BudgetPolicyInsufficientReservationError("full"), 409, "full"),
+            (bc.BudgetPolicyScopeError("scope"), 400, "scope"),
+            *invalid,
+        ],
+        {"_args": (project,), "amount": Decimal("2"), "scope": "training"},
+    )
+    _router_case(
+        br,
+        "build_budget_policy_router",
+        "release_budget_allocation",
+        "POST",
+        budget + "/release",
+        {"amount": "2", "scope": "training"},
+        200,
+        [*not_found, (bc.BudgetPolicyInsufficientReservationError("none"), 409, "none"), *invalid],
+        {"_args": (project,), "amount": Decimal("2"), "scope": "training"},
+    )
+
+
 def main() -> int:
     part_s()
     part_l()
+    part_l2()
+    part_r()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1
