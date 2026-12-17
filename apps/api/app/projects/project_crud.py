@@ -148,7 +148,12 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _fetch_or_raise(session: Session, context: TenantContext, project_id: uuid.UUID) -> Project:
+def _fetch_or_raise(
+    session: Session, context: TenantContext, project_id: uuid.UUID, *, for_update: bool = False
+) -> Project:
+    """`for_update` reads the project row FOR UPDATE, so a read-check-write (the row_version
+    check of `update_project`) holds the row until it commits and a second writer reads the
+    committed row (FTF-LOOP2-B1: the handlers now run concurrently in the threadpool)."""
     if not isinstance(project_id, uuid.UUID):
         raise ProjectNotFoundError(f"project_id must be a uuid.UUID, got {project_id!r}")
     try:
@@ -156,6 +161,8 @@ def _fetch_or_raise(session: Session, context: TenantContext, project_id: uuid.U
     except ResourceAuthorizationError as exc:
         raise ProjectNotFoundError(str(exc)) from exc
     statement = select(Project).where(Project.id == project_id)
+    if for_update:
+        statement = statement.with_for_update()
     result = execute_tenant_scoped(session, context.organization_id, statement)
     row = result.scalars().one_or_none()
     if row is None:
@@ -356,7 +363,7 @@ def update_project(
     negative_acceptance made real: a project field, or a direct API call,
     cannot relax an inherited organization security policy by editing an
     existing project any more than it can by creating a new one."""
-    project = _fetch_or_raise(session, context, project_id)
+    project = _fetch_or_raise(session, context, project_id, for_update=True)
     if security_profile is not None:
         organization_default_security_profile = _organization_default_security_profile(
             session, context
@@ -394,7 +401,9 @@ def save_ui_state(
     ui_state: dict[str, object],
     actor: ActorInfo,
 ) -> Project:
-    project = _fetch_or_raise(session, context, project_id)
+    # FOR UPDATE: the archived refusal must read the committed status, never a row an archive
+    # is about to change (FTF-LOOP2-B1).
+    project = _fetch_or_raise(session, context, project_id, for_update=True)
     apply_ui_state_save(project, ui_state=ui_state)
     write_audit_event(
         session,

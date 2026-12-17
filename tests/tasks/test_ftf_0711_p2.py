@@ -144,6 +144,66 @@ def steps_of(calls: list[dict[str, Any]]) -> list[int]:
     return [p[0] for c in calls for p in c["train"]]
 
 
+def part_g_poll_orders() -> None:
+    """FTF-0711-F1 (the FTF-0711-P1 D5 flake): the stored evaluations are the final checkpoint's
+    logged evaluations, each step once, whether or not a watcher poll lands between two
+    checkpoints. Both orders are forced: (A) a poll while only checkpoint 4 is published, then
+    checkpoint 8, a poll and the end; (B) both published, no poll, then the end."""
+    source = synthetic()
+    final = json.loads((source / "checkpoint-8" / "trainer_state.json").read_text())["log_history"]
+    logged_evals = [(h["step"], h["eval_loss"]) for h in final if "eval_loss" in h]
+    receipt = SimpleNamespace(
+        publication_generation=1,
+        global_step=8,
+        metrics=tuple(
+            SimpleNamespace(
+                step=h["step"],
+                epoch=h["epoch"],
+                loss=h["loss"],
+                learning_rate=h["learning_rate"],
+                grad_norm=h["grad_norm"],
+                trainable_tokens=h["tokens/trainable"],
+            )
+            for h in final
+            if "loss" in h
+        ),
+        eval_metrics=tuple(SimpleNamespace(step=s, eval_loss=v) for s, v in logged_evals),
+        gpu_indices=(),
+        preflight_memory=SimpleNamespace(device="cpu", peak_bytes=(321,)),
+    )
+
+    def stored_evals(store: Writes) -> list[tuple[int, float]]:
+        return [tuple(e) for c in store.calls for e in c["evals"]]
+
+    for order, mid_poll in (("A (a poll between checkpoints)", True), ("B (no poll)", False)):
+        output = t3.scratch("ord") / "output"
+        output.mkdir(parents=True)
+        shutil.copytree(source / "checkpoint-4", output / "checkpoint-4")
+        store = Writes()
+        run = ingest(store, output)
+        if mid_poll:
+            run.poll()
+        shutil.copytree(source / "checkpoint-8", output / "checkpoint-8")
+        if mid_poll:
+            run.poll()
+        ended = run.finish(receipt)
+        evals = stored_evals(store)
+        check(
+            "G18",
+            f"order {order}: the stored evaluations are the final checkpoint's logged ones, each step "
+            f"once ({evals} vs {logged_evals}; {ended.get('status')}, {len(store.calls)} writes)",
+            evals == logged_evals
+            and len({s for s, _v in evals}) == len(evals)
+            and ended.get("status") == "RECORDED"
+            and (len(store.calls) == 3) is mid_poll,
+        )
+    check(
+        "G19",
+        f"the fixture's log_history is cumulative: checkpoint 8 logs both evaluations ({logged_evals})",
+        logged_evals == [(4, 4.1), (8, 4.1)],
+    )
+
+
 def part_g_ingest() -> None:
     source = synthetic()
     output = t3.scratch("out") / "output"
@@ -965,6 +1025,7 @@ def main() -> None:
     part_i_generations()
     part_j_store()
     part_g_ingest()
+    part_g_poll_orders()
     part_h_run()
     part_k_migration()
     if FAILURES:
