@@ -485,6 +485,7 @@ def build_litellm_connection_router(
                     name=_optional_str(payload, "name"),
                     base_url=_optional_str(payload, "base_url"),
                     secret_ref=_optional_str(payload, "secret_ref"),
+                    management_secret_ref=_optional_str(payload, "management_secret_ref"),
                     actor=_actor_from(ctx, request),
                 )
                 body = _serialize(connection)
@@ -494,7 +495,7 @@ def build_litellm_connection_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)
 
     @router.delete(_ITEM_PATH)
     async def revoke(

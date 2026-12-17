@@ -107,6 +107,13 @@ class FixedSecret:
     def resolve(self, reference: str) -> str:
         return os.environ["FTF1003_TEST_API_KEY"]
 
+    def deployment_key(self, reference: str, deployment_id: str) -> tuple[str, str]:
+        head, _, field = reference.rpartition("/")
+        return f"{head}/deployments/{deployment_id}/{field}", self.resolve(reference)
+
+    def delete(self, reference: str) -> None:
+        return None
+
 
 def ftf_1005_problems(report: Any) -> list[str]:
     """FTF-1005's real-engine row, as checks on one fresh probe round (a new ServingHealthChecks):
