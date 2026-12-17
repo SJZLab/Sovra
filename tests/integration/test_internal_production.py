@@ -119,6 +119,21 @@ worker under the log-redacting supervisor (tests/integration/argilla_log_redacti
 behaviour against a stand-in child keeps every form of the password out of stdout and stderr
 (split, unterminated), forwards SIGTERM and SIGINT and keeps the exit status; it runs before the
 render too, with its faults.
+Static R19 (FTF-R008-P3b): the chart's files/openbao/snapshot.sh is the compact operator script
+byte for byte and holds every rule of tests/integration/openbao_snapshot.py (restore never passes
+-force; rebuild is the only -force path, refused for another cluster id and for a non-fresh target,
+checked after; the stale and --restore-older checks; 0600 files, never printed; secrets on stdin
+only); no ci.yml upload-artifact path can match a snapshot; no template mounts or names the script
+or a snapshot directory. It runs before the render too, with its faults.
+Live L25 (FTF-R008-P3b): the snapshot script through `kubectl exec` into openbao-0: a kv secret A,
+save, secret B; the PVC and its pod removed (StatefulSet scaled to zero, the claim deleted, scaled
+back: a new, empty claim); rebuild onto the uninitialised node, unsealed with L12's key on stdin:
+A reads back, B does not, the cluster id is the sidecar's. Restore rolls back, refuses a stale
+snapshot (typed) and a wrong --restore-older index, takes the exact one (logged), refuses a
+world-readable snapshot, and OpenBao's HTTP 400 for a snapshot from a throwaway OpenBao pod is the
+typed OTHER_CLUSTER refusal; rebuild refuses another cluster's id and a non-fresh target before
+-force. The script's faults (-force in restore, freshness, cluster-id, stale and --restore-older
+checks removed, world-readable) are each RED against throwaway pods.
 Live L24 (FTF-R008-P3a): the Argilla server rolled to a pod whose `redis` resolves to its own
 loopback (hostAliases; the chart's Secret, start script, supervisor and URL otherwise), so Redis
 refuses at once and Argilla's configure_redis raises its error with the whole URL; the server
@@ -2196,8 +2211,10 @@ def check_files() -> list[str]:
         found += argv_secret_findings(str(path.relative_to(ROOT)), path.read_text(encoding="utf-8"))
     from argilla_log_redaction import supervisor_findings
 
-    return ["R13: " + f for f in found] + supervisor_findings(
-        (CHART / "files/argilla/start.sh").read_text(encoding="utf-8"), "R18"
+    return (
+        ["R13: " + f for f in found]
+        + supervisor_findings((CHART / "files/argilla/start.sh").read_text(encoding="utf-8"), "R18")
+        + snapshot_script_findings()
     )
 
 
@@ -3760,11 +3777,68 @@ def argilla_supervisor_selftest() -> int:
             "no signal forwarded",
             "SIGHUP not forwarded",
             "the hold-back one byte short (longest - 2)",
+            "the PID-1 SIGKILL escalation after 600 s, not 10 s (P3a-A2)",
         ),
     ):
         print(f"ok   fault '{label}' -> RED (R18)" if hit else f"FAIL fault '{label}' not detected")
         missed += 0 if hit else 1
     return missed
+
+
+def snapshot_script_findings(
+    script: str | None = None, templates: dict[str, str] | None = None
+) -> list[str]:
+    """R19 (FTF-R008-P3b): the chart's copy of the operator's OpenBao snapshot script holds every
+    rule of tests/integration/openbao_snapshot.py and is the compact script byte for byte; no
+    ci.yml upload-artifact path can match a snapshot; no template mounts or names the script or a
+    snapshot directory."""
+    import openbao_snapshot as snap
+
+    text = snap.CHART_SCRIPT.read_text(encoding="utf-8") if script is None else script
+    if templates is None:
+        templates = {
+            str(path.relative_to(CHART)): path.read_text(encoding="utf-8")
+            for path in sorted((CHART / "templates").glob("*"))
+        }
+    return (
+        snap.script_findings(text, "R19")
+        + snap.copies_findings("R19")
+        + snap.ci_artifact_findings(
+            (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"), "R19"
+        )
+        + snap.placement_findings(templates, "R19")
+    )
+
+
+def snapshot_script_selftest() -> int:
+    """Static (no helm): R19 holds, and each snapshot-script fault and a template that mounts a
+    snapshot directory turn it RED."""
+    import openbao_snapshot as snap
+
+    found = snapshot_script_findings()
+    print(f"{'ok  ' if not found else 'FAIL'} R19 the OpenBao snapshot script {found}")
+    missed = 1 if found else 0
+    text = snap.CHART_SCRIPT.read_text(encoding="utf-8")
+    for label, old, new in snap.FAULTS:
+        hit = any(
+            f.startswith("R19:") for f in snapshot_script_findings(snap.mutate(text, old, new))
+        )
+        print(f"ok   fault '{label}' -> RED (R19)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    template = (CHART / "templates/openbao.yaml").read_text(encoding="utf-8")
+    mounted = template.replace(
+        "            - {name: data, mountPath: /openbao/data}\n",
+        "            - {name: data, mountPath: /openbao/data}\n            - {name: data, mountPath: /openbao-snapshots, subPath: snapshots}\n",
+    )
+    hit = mounted != template and bool(
+        snapshot_script_findings(templates={"templates/openbao.yaml": mounted})
+    )
+    print(
+        "ok   fault 'the OpenBao pod mounts a snapshot directory' -> RED (R19)"
+        if hit
+        else "FAIL fault 'the OpenBao pod mounts a snapshot directory' not detected"
+    )
+    return missed + (0 if hit else 1)
 
 
 def run_static() -> int:
@@ -3780,6 +3854,7 @@ def run_static() -> int:
         + argilla_redis_bounds_selftest()
         + support_inventory_selftest(inventory_text)
         + argilla_supervisor_selftest()
+        + snapshot_script_selftest()
     )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
@@ -9318,6 +9393,105 @@ def availability_live(
     )
 
 
+# L25 (FTF-R008-P3b): the throwaway "other cluster" OpenBao pods run the pinned image's own
+# server-mode config as its user.
+L25_POD_SPEC = {"securityContext": {"runAsUser": 65534, "runAsGroup": 65534, "fsGroup": 65534}}
+
+
+def openbao_snapshot_live(root: str | None, unseal_key: str | None, tag: str) -> None:
+    """L25 (FTF-R008-P3b): the operator's snapshot script (the chart's files/openbao copy) through
+    `kubectl exec` into openbao-0: save; the PVC and its pod removed (the StatefulSet scaled to
+    zero, the claim deleted, scaled back: a new, empty volume); rebuild onto the uninitialised
+    node with L12's unseal key on stdin; then restore's rollback and its refusals, rebuild's
+    refusals, and the script's faults against throwaway OpenBao pods
+    (tests/integration/openbao_snapshot.py)."""
+    import openbao_snapshot as snap
+
+    if not root or not unseal_key:
+        live_check("L25", "L12 left the operator's root token and unseal key", False)
+        return
+    kubectl = ["kubectl", "--context", f"kind-{CLUSTER}", "-n", NAMESPACE]
+    claims: list[tuple[str, str]] = []
+
+    def claim_uid() -> str:
+        return kube("get", "pvc", "data-openbao-0", "-o", "jsonpath={.metadata.uid}").stdout.strip()
+
+    def lose() -> None:
+        old = claim_uid()
+        kube("scale", "statefulset/openbao", "--replicas=0", timeout=60)
+        kube("wait", "--for=delete", "pod/openbao-0", "--timeout=180s", timeout=200)
+        kube("delete", "pvc", "data-openbao-0", "--wait=true", timeout=180)
+        kube("scale", "statefulset/openbao", "--replicas=1", timeout=60)
+        for _ in range(90):
+            if (
+                kube("get", "pod", "openbao-0", "-o", "jsonpath={.status.phase}").stdout.strip()
+                == "Running"
+            ):
+                break
+            time.sleep(2)
+        claims.append((old, claim_uid()))
+
+    main = snap.Cluster(
+        name="openbao-0",
+        prefix=[*kubectl, "exec", "-i", "openbao-0", "--"],
+        addr="https://127.0.0.1:8200",
+        cacert="/etc/sovra/placement-ca/ca.crt",
+        tls_name="openbao",
+        lose=lose,
+        token=root,
+        key=unseal_key,
+    )
+
+    def make_other(suffix: str) -> snap.Cluster:
+        name = f"openbao-p3b-{suffix}"
+        kube("delete", "pod", name, "--ignore-not-found", "--wait=true", timeout=120)
+        kube(
+            "run",
+            name,
+            "--restart=Never",
+            *probe_overrides(
+                name,
+                [
+                    f"--image={BUILT['openbao']}:{tag}",
+                    "--image-pull-policy=Never",
+                    f"--overrides={json.dumps({'spec': L25_POD_SPEC})}",
+                ],
+            ),
+            timeout=120,
+        )
+        kube(
+            "wait",
+            "--for=jsonpath={.status.phase}=Running",
+            f"pod/{name}",
+            "--timeout=180s",
+            timeout=200,
+        )
+
+        def destroy() -> None:
+            kube("delete", "pod", name, "--ignore-not-found", "--wait=false", timeout=60)
+
+        other = snap.Cluster(
+            name=name, prefix=[*kubectl, "exec", "-i", name, "--"], destroy=destroy
+        )
+        other.status()
+        return other
+
+    for label, ok, detail in snap.scenario(snap.CHART_SCRIPT, main, make_other):
+        live_check("L25", label, ok, detail)
+    live_check(
+        "L25",
+        "the data was lost with its PVC: the claim after the rebuild is a new one",
+        len(claims) == 1 and all(claims[0]) and claims[0][0] != claims[0][1],
+        claims,
+    )
+    kube("wait", "--for=condition=Ready", "pod/openbao-0", "--timeout=180s", timeout=200)
+    live_check(
+        "L25",
+        "OpenBao is Ready again with L12's keys (unsealed by the rebuild)",
+        openbao_ready() == "True",
+    )
+
+
 def run_live() -> int:
     tag = os.environ.setdefault(
         "SOVRA_TAG", "proof-" + hashlib.sha256(str(time.time()).encode()).hexdigest()[:12]
@@ -9351,6 +9525,8 @@ def run_live() -> int:
         availability_live(root, unseal_key, creds)
         # FTF-R008-P3a: after L23 (it takes Redis down again), before L10's regenerate.
         argilla_redaction_live(creds)
+        # FTF-R008-P3b: before L10's regenerate; OpenBao ends unsealed with L12's root and key.
+        openbao_snapshot_live(root, unseal_key, tag)
         tls_upgrade(tag, extra, creds)
         # Last: it advertises a simulated GPU and saturates the GPU node.
         serving_protection_live(tag, extra)
