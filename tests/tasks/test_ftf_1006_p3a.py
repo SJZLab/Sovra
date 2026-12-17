@@ -89,6 +89,10 @@ REG = {
 }
 
 
+# FTF-1006-P3b: the gateway's model list without the id (a removal verified)
+GONE = (200, {"data": [{"model_name": "other", "model_info": {"id": "sovra-other"}}]})
+
+
 def info(**over: Any) -> dict[str, Any]:
     entry = {
         "model_name": REG["alias"],
@@ -209,7 +213,7 @@ def test_register_read_back_is_exact() -> None:
             },
         ),
     ):
-        gateway = Gateway((200, {}), (200, {"data": [{**entry, **change}]}), (200, {}))
+        gateway = Gateway((200, {}), (200, {"data": [{**entry, **change}]}), (200, {}), GONE)
         with scripted(gateway):
             answer = gmr.register_model(
                 base_url="https://gw.example",
@@ -254,14 +258,15 @@ def test_register_refusals() -> None:
         ("model_info not an object", (200, {"data": [{**info()["data"][0], "model_info": "x"}]})),
         ("an entry not an object", (200, {"data": ["x"]})),
     ):
-        gateway = Gateway((200, {}), second, (200, {}))
+        gateway = Gateway((200, {}), second, (200, {}), GONE)
         answer = do_register(gateway)
         check(
-            f"a read-back with {label} is failed gateway_registration_unverified, never registered, and the unconfirmed model is deleted again",
+            f"a read-back with {label} is failed gateway_registration_unverified, never registered, and the unconfirmed model is deleted again (verified gone)",
             answer == gmr.GatewayAnswer("failed", "gateway_registration_unverified")
-            and len(gateway.calls) == 3
+            and len(gateway.calls) == 4
             and gateway.calls[2]["url"] == "https://gw.example/model/delete"
-            and json.loads(gateway.calls[2]["body"]) == {"id": "sovra-abc"},
+            and json.loads(gateway.calls[2]["body"]) == {"id": "sovra-abc"}
+            and gateway.calls[3]["url"] == "https://gw.example/model/info",
         )
     for exc, code in (
         (OutboundPolicyError("denied"), "gateway_destination_denied"),
@@ -271,11 +276,11 @@ def test_register_refusals() -> None:
             f"a {type(exc).__name__} on /model/new is blocked {code}",
             do_register(Gateway(exc)) == gmr.GatewayAnswer("blocked", code),
         )
-        gateway = Gateway((200, {}), exc, (200, {}))
+        gateway = Gateway((200, {}), exc, (200, {}), GONE)
         check(
-            f"a {type(exc).__name__} on the read-back is blocked {code}, and the model is deleted again",
+            f"a {type(exc).__name__} on the read-back is blocked {code}, and the model is deleted again (verified gone)",
             do_register(gateway) == gmr.GatewayAnswer("blocked", code)
-            and len(gateway.calls) == 3
+            and len(gateway.calls) == 4
             and gateway.calls[2]["url"] == "https://gw.example/model/delete",
         )
         gateway = Gateway(exc)
@@ -329,6 +334,7 @@ class Deployment:
     serving_provider: str = "local_nvidia"
     engine_key_ref: str | None = "openbao://kv/serving/deployments/d/key"
     endpoint: str = "10.0.0.5:8000"
+    model_version_id: str = "6f1c1b7e-6f0e-4a57-9d2a-0a6c1d0e9b11"
 
 
 @dataclass
@@ -347,6 +353,9 @@ class Store:
     live_rows: list[Any] = field(default_factory=list)
     binding: uuid.UUID = field(default_factory=uuid.uuid4)
     connections: dict[Any, Connection] = field(default_factory=dict)
+    # FTF-1006-P3b: the version's tool calls (P3a's checks: a version without tool calls)
+    tool_calls_value: str = "not_served"
+    tool_call_lookups: list[tuple[uuid.UUID, uuid.UUID]] = field(default_factory=list)
 
     def deployment(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> Deployment:
         return self.deployment_row
@@ -364,6 +373,10 @@ class Store:
     def live(self, deployment_id: uuid.UUID) -> list[Any]:
         return self.live_rows
 
+    def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str:
+        self.tool_call_lookups.append((project_id, model_version_id))
+        return self.tool_calls_value
+
 
 @dataclass
 class Calls:
@@ -371,6 +384,9 @@ class Calls:
     gateway_answer: gmr.GatewayAnswer = gmr.GatewayAnswer("registered")
     served: str | None = "served-base"
     secret_error: bool = False
+    # FTF-1006-P3b: the gateway probe's report and the verified removal's answer
+    probe_report: Any = None
+    remove_answer: gmr.GatewayAnswer = gmr.GatewayAnswer("unregistered")
     log: list[tuple[str, Any]] = field(default_factory=list)
 
     def resolve(self, reference: str) -> str:
@@ -391,6 +407,14 @@ class Calls:
         self.log.append(("models", (endpoint, key)))
         return self.served
 
+    def gateway_probe(self, base_url: str, alias: str, key: str) -> Any:
+        self.log.append(("probe", (base_url, alias, key)))
+        return self.probe_report
+
+    def gateway_remove(self, **fields: Any) -> gmr.GatewayAnswer:
+        self.log.append(("remove", fields))
+        return self.remove_answer
+
 
 PROJECT, DEPLOYMENT, CONNECTION = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
 
@@ -403,6 +427,8 @@ def run_register(
         resolve=calls.resolve,
         detect=calls.detect,
         gateway_register=calls.gateway_register,
+        gateway_probe=calls.gateway_probe,
+        gateway_remove=calls.gateway_remove,
         engine_models=calls.engine_models,
         project_id=PROJECT,
         deployment_id=DEPLOYMENT,
@@ -419,7 +445,12 @@ def test_register_happy_path() -> None:
         "a ready local deployment with a capable management key is REGISTERED with its binding and model id",
         outcome
         == gr.RegistrationOutcome(
-            "REGISTERED", None, str(store.binding), "acme/candidate-1", model_id
+            "REGISTERED",
+            None,
+            str(store.binding),
+            "acme/candidate-1",
+            model_id,
+            tool_calls="not_served",
         )
         and outcome.ok,
     )
@@ -477,6 +508,7 @@ def test_register_happy_path() -> None:
             "binding_id": str(store.binding),
             "alias": "acme/candidate-1",
             "gateway_model_id": model_id,
+            "tool_calls": "not_served",
         }
         and ENGINE_KEY not in text
         and MGMT_KEY not in text
@@ -2073,7 +2105,7 @@ def test_gateway_ports() -> None:
     try:
         env = {"SOVRA_OPENBAO_ADDR": "https://bao.example", "SOVRA_OPENBAO_TOKEN": "t"}
         given = ConnectionPolicy(name="given", allowed_schemes=frozenset({"https"}))
-        store, resolve, detect, register, unregister = cli._gateway_ports(
+        store, resolve, detect, register, unregister, probe, remove = cli._gateway_ports(
             env, uuid.uuid4(), "the-store", given
         )
         check("the injected store is used", store == "the-store")
@@ -2098,7 +2130,7 @@ def test_gateway_ports() -> None:
             unregister(gateway_model_id="m") == "unregistered-answer"
             and seen[-1] == ("unregister", {"policy": given, "gateway_model_id": "m"}),
         )
-        _, _, _, register, _ = cli._gateway_ports(env, uuid.uuid4(), "the-store", None)
+        _, _, _, register, _, _, _ = cli._gateway_ports(env, uuid.uuid4(), "the-store", None)
         register(alias="a")
         policy = seen[-1][1]["policy"]
         check(

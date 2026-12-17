@@ -34,9 +34,18 @@ job.
 FTF-1006-P2b wires the SERVING half into live serving: `ToolCallReadinessProbe` (chosen by the
 controller's `readiness_probe` in both placements whenever a tool-call parser is compiled in)
 runs `check_serving` -- an AUTO call first, then the forced call and the tool result -- and the
-deployment never reads ready while it fails. The two-target `check` (serving and LiteLLM) has no
-running caller yet; disclosed in docs/spec-matrix.yaml. Real parser and template output on a GPU
-is proven against a simulated engine and owed on real hardware.
+deployment never reads ready while it fails.
+
+FTF-1006-P3b wires the LITELLM half: `serving register` (workers/deploy/gateway_registration.py)
+runs `check_gateway` through the organization's gateway on the alias it has just registered and
+read back -- the same AUTO call, forced call and tool result, sent with the connection's
+management key over the connection's outbound policy -- and the alias is `registered` only when it
+passes; otherwise the gateway model is removed again and the removal verified. The probe's
+requests carry `user` and `metadata.tags` set to `PROBE_TAG`, so the gateway's spend and usage
+logs show them as the Factory's registration probe, never as a tenant's traffic (the gateway
+strips both before the engine). It sends no `max_tokens`: the deployment's serving front injects
+its own output cap. Real parser and template output on a GPU is proven against a simulated engine
+and owed on real hardware.
 """
 
 from __future__ import annotations
@@ -61,6 +70,7 @@ __all__ = [
     "AUTO_STEP",
     "MAX_TOKENS",
     "PROBE_STEPS",
+    "PROBE_TAG",
     "TOOL_ARGUMENTS_SCHEMA",
     "TOOL_NAME",
     "TargetReport",
@@ -84,6 +94,8 @@ TOOL_ARGUMENTS_SCHEMA: Final[Mapping[str, object]] = {
 MAX_TOKENS: Final = 256
 PROBE_STEPS: Final = ("tool_call", "tool_result")
 AUTO_STEP: Final = "tool_call_auto"
+# the marker on every request of the gateway probe (`user` and `metadata.tags`), FTF-1006-P3b
+PROBE_TAG: Final = "sovra-registration-probe"
 
 # the Python type each property of TOOL_ARGUMENTS_SCHEMA must have (a bool is not an int here)
 _PROPERTY_TYPES: Final[Mapping[str, type]] = {"order_id": str, "include_history": bool}
@@ -277,6 +289,21 @@ class ToolCallCompatibility:
             max_tokens=min(MAX_TOKENS, max_tokens),
         )
 
+    def check_gateway(self, *, base_url: str, alias: str, api_key: str) -> TargetReport:
+        """The LiteLLM half, for `serving register` (FTF-1006-P3b): the same three steps as
+        `check_serving` (the AUTO call, the forced call, the tool result) on the gateway alias,
+        each request tagged with `PROBE_TAG` and without `max_tokens` (the serving front behind the
+        alias injects the deployment's own output cap)."""
+        return self._target(
+            "litellm",
+            base_url,
+            alias,
+            api_key,
+            auto=True,
+            max_tokens=None,
+            extra={"user": PROBE_TAG, "metadata": {"tags": [PROBE_TAG]}},
+        )
+
     def _target(
         self,
         target: str,
@@ -285,11 +312,14 @@ class ToolCallCompatibility:
         api_key: str,
         *,
         auto: bool = False,
-        max_tokens: int = MAX_TOKENS,
+        max_tokens: int | None = MAX_TOKENS,
+        extra: Mapping[str, object] | None = None,
     ) -> TargetReport:
         steps: list[tuple[str, int]] = []
         try:
-            self._run(base, model, api_key, steps, auto=auto, max_tokens=max_tokens)
+            self._run(
+                base, model, api_key, steps, auto=auto, max_tokens=max_tokens, extra=extra or {}
+            )
         except _Refused as refused:
             return TargetReport(target, False, refused.code, tuple(steps))
         return TargetReport(target, True, "compatible", tuple(steps))
@@ -317,7 +347,8 @@ class ToolCallCompatibility:
         steps: list[tuple[str, int]],
         *,
         auto: bool = False,
-        max_tokens: int = MAX_TOKENS,
+        max_tokens: int | None = MAX_TOKENS,
+        extra: Mapping[str, object],
     ) -> None:
         parts = urlsplit(base)
         if (
@@ -335,12 +366,15 @@ class ToolCallCompatibility:
             "role": "user",
             "content": f"What is the status of order {nonce}? Include its history.",
         }
+        # a bound the caller gives travels in every request; None leaves it to the target
+        bound = {} if max_tokens is None else {"max_tokens": max_tokens}
         first = {
+            **extra,
             "model": model,
             "messages": [question],
             "tools": _tools(),
             "tool_choice": {"type": "function", "function": {"name": TOOL_NAME}},
-            "max_tokens": max_tokens,
+            **bound,
             "temperature": 0,
         }
         if auto:
@@ -350,6 +384,7 @@ class ToolCallCompatibility:
         message, finish = _message(self._chat("tool_call", base, api_key, first, steps), model)
         call = _issued_call(message, finish, nonce)
         second = {
+            **extra,
             "model": model,
             "messages": [
                 question,
@@ -361,7 +396,7 @@ class ToolCallCompatibility:
                 },
             ],
             "tools": _tools(),
-            "max_tokens": max_tokens,
+            **bound,
             "temperature": 0,
         }
         message, finish = _message(self._chat("tool_result", base, api_key, second, steps), model)

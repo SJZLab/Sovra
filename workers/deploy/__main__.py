@@ -363,14 +363,24 @@ def _byoc(
 
 def _gateway_ports(
     environ: Mapping[str, str], organization_id: uuid.UUID, store: Any, policy: Any
-) -> tuple[Any, Any, Any, Any, Any]:
-    """The registration store, secret resolver, capability check and gateway calls."""
-    from packages.litellm_client.gateway_model_registration import register_model, unregister_model
+) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    """The registration store, secret resolver, capability check and gateway calls (register,
+    unregister, the tool-call probe through the alias, and the verified removal)."""
+    from packages.litellm_client.gateway_model_registration import (
+        gateway_http,
+        register_model,
+        remove_model,
+        unregister_model,
+    )
     from packages.litellm_client.litellm_registration_capability_detection import (
         default_capability_detection_policy,
         detect_registration_capability,
     )
     from packages.litellm_client.secret_manager_integration import OpenBaoConfig
+
+    from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+        ToolCallCompatibility,
+    )
 
     if store is None:
         from workers.deploy.gateway_registration_binding import SqlRegistrationStore
@@ -395,7 +405,23 @@ def _gateway_ports(
     def gateway_unregister(**fields: Any) -> Any:
         return unregister_model(policy=policy, **fields)
 
-    return store, secrets_source.resolve, detect, gateway_register, gateway_unregister
+    def gateway_probe(base_url: str, alias: str, management_key: str) -> Any:
+        return ToolCallCompatibility(http=gateway_http(policy)).check_gateway(
+            base_url=base_url, alias=alias, api_key=management_key
+        )
+
+    def gateway_remove(**fields: Any) -> Any:
+        return remove_model(policy=policy, **fields)
+
+    return (
+        store,
+        secrets_source.resolve,
+        detect,
+        gateway_register,
+        gateway_unregister,
+        gateway_probe,
+        gateway_remove,
+    )
 
 
 def _gateway_command(
@@ -412,15 +438,23 @@ def _gateway_command(
     from workers.deploy import gateway_registration
 
     deployment_id = _uuid(args.deployment_id)
-    store, resolve, detect, gateway_register, gateway_unregister = _gateway_ports(
-        environ, organization_id, options.get("store"), options.get("policy")
-    )
+    (
+        store,
+        resolve,
+        detect,
+        gateway_register,
+        gateway_unregister,
+        gateway_probe,
+        gateway_remove,
+    ) = _gateway_ports(environ, organization_id, options.get("store"), options.get("policy"))
     # a proof's harness may stand in for the secret backend or the gateway calls (never the
     # command line or the environment)
     resolve = options.get("resolve", resolve)
     detect = options.get("detect", detect)
     gateway_register = options.get("gateway_register", gateway_register)
     gateway_unregister = options.get("gateway_unregister", gateway_unregister)
+    gateway_probe = options.get("gateway_probe", gateway_probe)
+    gateway_remove = options.get("gateway_remove", gateway_remove)
     try:
         if args.registering:
             outcome = gateway_registration.register(
@@ -428,6 +462,8 @@ def _gateway_command(
                 resolve=resolve,
                 detect=detect,
                 gateway_register=gateway_register,
+                gateway_probe=gateway_probe,
+                gateway_remove=gateway_remove,
                 **(
                     {"engine_models": options["engine_models"]}
                     if "engine_models" in options
@@ -477,7 +513,7 @@ def _unregister_after_stop(
     from workers.deploy import gateway_registration
 
     try:
-        store, resolve, _, _, gateway_unregister = _gateway_ports(
+        store, resolve, _, _, gateway_unregister, _, _ = _gateway_ports(
             environ, organization_id, options.get("store"), options.get("policy")
         )
         resolve = options.get("resolve", resolve)
