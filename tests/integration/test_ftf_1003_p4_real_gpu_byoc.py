@@ -81,7 +81,9 @@ def cli(*args: str) -> tuple[int, dict]:
     return done.returncode, (lines[-1] if lines else {})
 
 
-def from_client(script: str) -> str:
+def from_client(script: str, payload: object) -> str:
+    """Run `script` in the declared client pod. The script is the command; `payload` (the address
+    and the key) goes in on stdin as one JSON line, never on a command line (FTF-1003-P4-A8)."""
     namespace, pod = os.environ["SOVRA_FTF1003_CLIENT"].split("/", 1)
     done = subprocess.run(
         [
@@ -91,12 +93,14 @@ def from_client(script: str) -> str:
             "-n",
             namespace,
             "exec",
+            "-i",
             pod,
             "--",
             "python",
             "-c",
             script,
         ],
+        input=json.dumps(payload) + "\n",
         capture_output=True,
         text=True,
         timeout=900,
@@ -107,7 +111,7 @@ def from_client(script: str) -> str:
 LOAD = """
 import json, sys, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
-url, key = sys.argv[1], sys.argv[2]
+url, key = json.loads(sys.stdin.readline())
 body = json.dumps({"model": "support-agent-v7", "messages": [{"role": "user", "content": "Count to fifty in words."}], "max_tokens": 256}).encode()
 def one(_):
     r = urllib.request.Request(url + "/v1/chat/completions", data=body, method="POST", headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
@@ -173,14 +177,7 @@ def main() -> None:
     deployment = started.get("deployment") or {}
     if started.get("status") == "STARTED":
         url = "http://" + deployment["endpoint"]
-        statuses = json.loads(
-            from_client(
-                LOAD.replace(
-                    "sys.argv[1], sys.argv[2]", f"{url!r}, {os.environ['SOVRA_FTF1003_API_KEY']!r}"
-                )
-            )
-            or "[]"
-        )
+        statuses = json.loads(from_client(LOAD, [url, os.environ["SOVRA_FTF1003_API_KEY"]]) or "[]")
         check(
             f"front load from the declared client: served or the front's typed 503 ({statuses})",
             bool(statuses) and set(statuses) <= {200, 503} and 200 in statuses,
