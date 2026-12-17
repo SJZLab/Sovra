@@ -171,6 +171,7 @@ SOURCES = {
     "factory_api": INTERNAL / "factory/api.sh",
     "factory_worker": INTERNAL / "factory/worker.sh",
     "factory_sweeper": INTERNAL / "factory/sweeper.sh",
+    "factory_upload_sweeper": INTERNAL / "factory/upload_sweeper.sh",
     "factory_upload_bucket": INTERNAL / "factory/upload_bucket.py",
     "boundary": INTERNAL / "boundary.json",
     "upload_identities": INTERNAL / "seaweedfs/upload-s3-identity.json",
@@ -270,6 +271,21 @@ UPLOAD_API_SECRETS = frozenset({"sovra_s3_upload_api_access_key", "sovra_s3_uplo
 UPLOAD_READER_SECRETS = frozenset(
     {"sovra_s3_upload_reader_access_key", "sovra_s3_upload_reader_secret_key"}
 )
+# FTF-R008-P3c: the upload sweeper's identity (list and write on sovra-uploads; no read).
+UPLOAD_SWEEPER_SECRETS = frozenset(
+    {"sovra_s3_upload_sweeper_access_key", "sovra_s3_upload_sweeper_secret_key"}
+)
+UPLOAD_SECRETS = UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS | UPLOAD_SWEEPER_SECRETS
+# FTF-R008-P3c: the restricted database role of each Factory process other than the API (migration
+# 0069; packages/security/worker_role_grants.py declares every grant each holds).
+WORKER_ROLE = "sovra_worker"
+UPLOAD_SWEEPER_ROLE = "sovra_upload_sweeper"
+FACTORY_DB_ROLES = {
+    "training-worker": WORKER_ROLE,
+    "evaluation-worker": WORKER_ROLE,
+    "orphan-sweeper": WORKER_ROLE,
+    "upload-sweeper": UPLOAD_SWEEPER_ROLE,
+}
 
 Texts = dict[str, str]
 
@@ -933,38 +949,53 @@ def check_static(t: Texts) -> list[str]:
                         f"{e['id']}: a plaintext front door must default to the host's loopback",
                     )
 
-    # S09 (P1b): every Factory runtime service connects as the API's runtime role (the one its
-    # migration creates) with that role's secret only -- never the migration owner -- and its entry
-    # script reads exactly that secret into PGPASSWORD.
+    # S09 (P1b): the API connects as its runtime role (the one its migration creates) with that
+    # role's secret only -- never the migration owner -- and its entry script reads exactly that
+    # secret into PGPASSWORD. FTF-R008-P3c: every other Factory process connects the same way as its
+    # own restricted role (FACTORY_DB_ROLES), never the API's.
     factory_db = next((e.get("database") or {} for e in entries if e["id"] == "factory-api"), {})
     runtime_roles = sorted(factory_db.get("migration_roles") or {})
     runtime = runtime_roles[0] if len(runtime_roles) == 1 else None
     check("S09", runtime is not None, "factory-api has no single runtime role")
     db_secrets = {n for n in (compose.get("secrets") or {}) if n.startswith("sovra_db_")}
-    for name in ("factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"):
+    for name, role in {"factory-api": runtime, **FACTORY_DB_ROLES}.items():
         svc = services.get(name) or {}
         url = str((svc.get("environment") or {}).get("SOVRA_DATABASE_URL", ""))
         own = {str(x) for x in svc.get("secrets") or []} & db_secrets
         check(
             "S09",
-            url == f"postgresql+psycopg://{runtime}@postgres:5432/factory"
-            and own == {f"sovra_db_{runtime}"},
-            f"{name} does not connect as {runtime} with only its secret (url {url!r}, {sorted(own)})",
+            url == f"postgresql+psycopg://{role}@postgres:5432/factory"
+            and own == {f"sovra_db_{role}"},
+            f"{name} does not connect as {role} with only its secret (url {url!r}, {sorted(own)})",
         )
-    for key in ("factory_api", "factory_worker", "factory_sweeper"):
+    # No other service names a Factory runtime role's database secret.
+    runtime_secrets = {f"sovra_db_{r}" for r in {runtime, WORKER_ROLE, UPLOAD_SWEEPER_ROLE}}
+    holders = sorted(
+        n
+        for n, svc in services.items()
+        if {str(x) for x in (svc or {}).get("secrets") or []} & runtime_secrets
+        and n not in {"factory-api", "factory-migrate", *FACTORY_DB_ROLES}
+    )
+    check("S09", not holders, f"services beyond the Factory's hold a runtime role's secret: {holders}")
+    for key, role in (
+        ("factory_api", runtime),
+        ("factory_worker", WORKER_ROLE),
+        ("factory_sweeper", WORKER_ROLE),
+        ("factory_upload_sweeper", UPLOAD_SWEEPER_ROLE),
+    ):
         check(
             "S09",
-            f"PGPASSWORD=$(secret sovra_db_{runtime})\n" in t[key]
+            f"PGPASSWORD=$(secret sovra_db_{role})\n" in t[key]
             and t[key].count("PGPASSWORD=") == 1
             and "factory_migrate" not in t[key],
-            f"{key}: PGPASSWORD is not exactly the {runtime} secret",
+            f"{key}: PGPASSWORD is not exactly the {role} secret",
         )
     migrate_svc = services.get("factory-migrate") or {}
     check(
         "S09",
         {str(x) for x in migrate_svc.get("secrets") or []}
-        == {"sovra_db_factory_migrate", f"sovra_db_{runtime}"},
-        "factory-migrate holds a secret other than the migration owner's and the runtime role's",
+        == {"sovra_db_factory_migrate"} | runtime_secrets,
+        "factory-migrate holds a secret other than the migration owner's and the runtime roles'",
     )
 
     # S10 (P1b): the Factory's MLflow user is never an admin, on creation and on every restart.
@@ -1154,33 +1185,33 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
         "S19",
         store.get("command") == ["upload"]
         and store.get("entrypoint") == ["/bin/sh", "/etc/sovra/start.sh"]
-        and {str(x) for x in store.get("secrets") or []}
-        == UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS
+        and {str(x) for x in store.get("secrets") or []} == UPLOAD_SECRETS
         and sorted(store.get("networks") or []) == ["upload", "upload-edge"],
         "seaweedfs-upload is not its own instance with only the upload identities, on upload and upload-edge",
     )
     holders = {
         name: {str(x) for x in (svc or {}).get("secrets") or []}
-        & (UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS)
+        & UPLOAD_SECRETS
         for name, svc in services.items()
     }
     check(
         "S19",
         {n: h for n, h in holders.items() if h}
         == {
-            "seaweedfs-upload": UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS,
+            "seaweedfs-upload": UPLOAD_SECRETS,
             "factory-api": UPLOAD_API_SECRETS,
             "upload-bucket": UPLOAD_API_SECRETS,
+            "upload-sweeper": UPLOAD_SWEEPER_SECRETS,
         },
-        f"an upload identity's secret is held beyond the store, the API and its CORS job: {sorted(n for n, h in holders.items() if h)}",
+        f"an upload identity's secret is held beyond the store, the API, its CORS job and the sweeper: {sorted(n for n, h in holders.items() if h)}",
     )
     on_upload = sorted(
         n for n, svc in services.items() if "upload" in ((svc or {}).get("networks") or [])
     )
     check(
         "S19",
-        on_upload == ["factory-api", "seaweedfs-upload", "upload-bucket"],
-        f"the upload network's members are {on_upload}, not the API, its CORS job and the store",
+        on_upload == ["factory-api", "seaweedfs-upload", "upload-bucket", "upload-sweeper"],
+        f"the upload network's members are {on_upload}, not the API, its CORS job, the sweeper and the store",
     )
     # The identities are the committed declaration scripts/data_exposure_check.py inventories:
     # exactly upload-api (read, write, list) and upload-reader (read, list) on sovra-uploads, each
@@ -1196,6 +1227,8 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
         == [
             ("upload-api", ["Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"]),
             ("upload-reader", ["Read:sovra-uploads", "List:sovra-uploads"]),
+            # FTF-R008-P3c: list and abort (Write); no Read, so no upload's content.
+            ("upload-sweeper", ["List:sovra-uploads", "Write:sovra-uploads"]),
         ]
         and all(
             i.get("credentials")
@@ -1207,7 +1240,7 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
             ]
             for i in declared_ids
         ),
-        "the upload store's identities are not exactly upload-api (read, write, list) and upload-reader (read, list) on sovra-uploads",
+        "the upload store's identities are not exactly upload-api (read, write, list), upload-reader (read, list) and upload-sweeper (list, write) on sovra-uploads",
     )
     fills = re.findall(r"identities=\$\{identities//(@UPLOAD_[A-Z_]+@)/\$(\w+)\}", seaweed)
     check(
@@ -1220,6 +1253,8 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
             ("@UPLOAD_API_SECRET_KEY@", "api_key"),
             ("@UPLOAD_READER_ACCESS_KEY@", "reader_access"),
             ("@UPLOAD_READER_SECRET_KEY@", "reader_key"),
+            ("@UPLOAD_SWEEPER_ACCESS_KEY@", "sweeper_access"),
+            ("@UPLOAD_SWEEPER_SECRET_KEY@", "sweeper_key"),
         ]
         and "*@UPLOAD_*) echo" in seaweed
         and "./seaweedfs/upload-s3-identity.json:/etc/sovra/upload-s3-identity.json:ro"
@@ -2164,8 +2199,54 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "a worker reads the migration owner's password",
         _sub(
             "factory_worker",
-            "PGPASSWORD=$(secret sovra_db_sovra_app)",
+            "PGPASSWORD=$(secret sovra_db_sovra_worker)",
             "PGPASSWORD=$(secret sovra_db_factory_migrate)",
+        ),
+        "S09",
+    ),
+    # FTF-R008-P3c: the workers' own restricted roles.
+    (
+        "a worker reads the API's password",
+        _sub(
+            "factory_worker",
+            "PGPASSWORD=$(secret sovra_db_sovra_worker)",
+            "PGPASSWORD=$(secret sovra_db_sovra_app)",
+        ),
+        "S09",
+    ),
+    (
+        "the training worker connects as the API's role",
+        _sub(
+            "compose",
+            "      SOVRA_FACTORY_ROLE: training\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_worker@",
+            "      SOVRA_FACTORY_ROLE: training\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@",
+        ),
+        "S09",
+    ),
+    (
+        "the upload sweeper connects as the workers' role",
+        _sub(
+            "compose",
+            "SOVRA_DATABASE_URL: postgresql+psycopg://sovra_upload_sweeper@",
+            "SOVRA_DATABASE_URL: postgresql+psycopg://sovra_worker@",
+        ),
+        "S09",
+    ),
+    (
+        "the upload sweeper reads the workers' password",
+        _sub(
+            "factory_upload_sweeper",
+            "PGPASSWORD=$(secret sovra_db_sovra_upload_sweeper)",
+            "PGPASSWORD=$(secret sovra_db_sovra_worker)",
+        ),
+        "S09",
+    ),
+    (
+        "the orphan sweeper also holds the upload sweeper's password",
+        _sub(
+            "compose",
+            "    secrets: [sovra_db_sovra_worker]\n    tmpfs:",
+            "    secrets: [sovra_db_sovra_worker, sovra_db_sovra_upload_sweeper]\n    tmpfs:",
         ),
         "S09",
     ),
@@ -2173,7 +2254,7 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "the evaluation worker connects as the migration owner",
         _sub(
             "compose",
-            "      SOVRA_FACTORY_ROLE: evaluation\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@",
+            "      SOVRA_FACTORY_ROLE: evaluation\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_worker@",
             "      SOVRA_FACTORY_ROLE: evaluation\n      SOVRA_DATABASE_URL: postgresql+psycopg://factory_migrate@",
         ),
         "S09",
@@ -2332,8 +2413,26 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "a Factory identity accepted at the upload door",
         _sub(
             "compose",
-            "      - sovra_s3_upload_reader_secret_key\n    volumes:\n      - ./seaweedfs/start.sh",
-            "      - sovra_s3_upload_reader_secret_key\n      - sovra_s3_factory_access_key\n    volumes:\n      - ./seaweedfs/start.sh",
+            "      - sovra_s3_upload_sweeper_secret_key\n    volumes:\n      - ./seaweedfs/start.sh",
+            "      - sovra_s3_upload_sweeper_secret_key\n      - sovra_s3_factory_access_key\n    volumes:\n      - ./seaweedfs/start.sh",
+        ),
+        "S19",
+    ),
+    (
+        "the upload sweeper's identity may read uploads",
+        _sub(
+            "upload_identities",
+            '"actions": ["List:sovra-uploads", "Write:sovra-uploads"]',
+            '"actions": ["Read:sovra-uploads", "List:sovra-uploads", "Write:sovra-uploads"]',
+        ),
+        "S19",
+    ),
+    (
+        "the upload sweeper holds the API's upload identity",
+        _sub(
+            "compose",
+            "      - sovra_db_sovra_upload_sweeper\n      - sovra_s3_upload_sweeper_access_key\n      - sovra_s3_upload_sweeper_secret_key\n",
+            "      - sovra_db_sovra_upload_sweeper\n      - sovra_s3_upload_api_access_key\n      - sovra_s3_upload_api_secret_key\n",
         ),
         "S19",
     ),

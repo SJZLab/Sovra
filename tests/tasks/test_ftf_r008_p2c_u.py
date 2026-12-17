@@ -534,6 +534,8 @@ def test_inventory() -> None:
         == {
             "upload-api": ["Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"],
             "upload-reader": ["Read:sovra-uploads", "List:sovra-uploads"],
+            # FTF-R008-P3c: the upload sweeper lists and aborts; it cannot read an upload.
+            "upload-sweeper": ["List:sovra-uploads", "Write:sovra-uploads"],
         }
         and all(i.get("credentials") for i in doc["identities"]),
     )

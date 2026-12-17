@@ -117,6 +117,8 @@ services:
       - sovra_s3_upload_api_secret_key
       - sovra_s3_upload_reader_access_key
       - sovra_s3_upload_reader_secret_key
+      - sovra_s3_upload_sweeper_access_key
+      - sovra_s3_upload_sweeper_secret_key
     volumes:
       - ./seaweedfs/start.sh:/etc/sovra/start.sh:ro
       - ./seaweedfs/upload-s3-identity.json:/etc/sovra/upload-s3-identity.json:ro
@@ -314,7 +316,9 @@ services:
     build: &factory-build {context: ../.., dockerfile: infra/internal/factory/Dockerfile}
     environment:
       SOVRA_FACTORY_ROLE: migrate
-    secrets: [sovra_db_factory_migrate, sovra_db_sovra_app]
+    # FTF-R008-P3c: the two restricted worker roles' passwords too (0069 creates the roles with
+    # none; migrate.py grants CONNECT and applies each password from its own secret).
+    secrets: [sovra_db_factory_migrate, sovra_db_sovra_app, sovra_db_sovra_worker, sovra_db_sovra_upload_sweeper]
     depends_on:
       postgres: {condition: service_healthy}
     networks: [data]
@@ -434,7 +438,7 @@ services:
     user: "10001:10001"
     environment:
       SOVRA_FACTORY_ROLE: training
-      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_worker@postgres:5432/factory
       SOVRA_TRAINING_WORKER_ID: ${SOVRA_TRAINING_WORKER_ID:-training-worker}
       SOVRA_TRAINING_WORK_DIR: /var/lib/sovra/training-work
       SOVRA_TRAINING_OBJECT_STORE_BUCKET: sovra-training
@@ -447,7 +451,7 @@ services:
       - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
     # FTF-0715-P3: the adapter package key is the training worker's own (never the evaluation's).
     secrets:
-      - sovra_db_sovra_app
+      - sovra_db_sovra_worker
       - sovra_s3_factory_access_key
       - sovra_s3_factory_secret_key
       - sovra_adapter_package_sse_c_key
@@ -457,7 +461,7 @@ services:
 
   # FTF-0809-P3: the orphan sweeper, an independent periodic process (Section 70.3, every 60 s):
   # the never-beaten local device leases of SOVRA_SWEEP_ORGANIZATIONS are claimed, released through
-  # FTF-0808's verified path and recorded, as sovra_app. It holds no device and sees no trainer
+  # FTF-0808's verified path and recorded, as sovra_worker (FTF-R008-P3c). It holds no device and sees no trainer
   # process (GPU-host co-location is FTF-R008-P2), so its GPU-process check answers BLOCKED_EXTERNAL
   # here. With no organization configured every pass is BLOCKED and the service reports unhealthy
   # (nothing depends on its health). A frozen process is unhealthy, not restarted; a pass that
@@ -467,14 +471,14 @@ services:
     user: "10001:10001"
     environment:
       SOVRA_FACTORY_ROLE: sweeper
-      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_worker@postgres:5432/factory
       SOVRA_SWEEP_ORGANIZATIONS: ${SOVRA_SWEEP_ORGANIZATIONS:-}
       SOVRA_SWEEP_EVERY_SECONDS: ${SOVRA_SWEEP_EVERY_SECONDS:-60}
       SOVRA_SWEEP_LIVENESS_FILE: /run/sovra-sweeper/liveness.json
       SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
     volumes:
       - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
-    secrets: [sovra_db_sovra_app]
+    secrets: [sovra_db_sovra_worker]
     tmpfs: ["/run/sovra-sweeper:size=64k,mode=0700,uid=10001,gid=10001"]
     depends_on:
       factory-migrate: {condition: service_completed_successfully}
@@ -488,13 +492,44 @@ services:
       retries: 2
       start_period: 60s
 
+  # FTF-R008-P3c: the upload sweeper (Section 67.5: an abandoned upload lives at most 24 hours).
+  # One sweep every SOVRA_UPLOAD_SWEEP_EVERY_SECONDS (default 900) as `sovra_upload_sweeper`, which
+  # may read only the id, tenant and expiry columns that date an upload, and with its own identity
+  # on the upload store (list and abort on sovra-uploads; no read, so no upload's content). A sweep
+  # that fails or leaves an upload undated ends the process with its code, so the restart policy
+  # shows it (Law 17); it holds nothing else.
+  upload-sweeper:
+    build: *factory-build
+    user: "10001:10001"
+    environment:
+      SOVRA_FACTORY_ROLE: upload-sweeper
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_upload_sweeper@postgres:5432/factory
+      SOVRA_UPLOAD_S3_ENDPOINT: https://seaweedfs-upload:8333
+      SOVRA_UPLOAD_S3_BUCKET: sovra-uploads
+      SOVRA_UPLOAD_SWEEP_EVERY_SECONDS: ${SOVRA_UPLOAD_SWEEP_EVERY_SECONDS:-900}
+      SOVRA_UPLOAD_CA_FILE: /etc/sovra/upload-ca/ca.pem
+      SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
+    secrets:
+      - sovra_db_sovra_upload_sweeper
+      - sovra_s3_upload_sweeper_access_key
+      - sovra_s3_upload_sweeper_secret_key
+    volumes:
+      - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
+      - seaweedfs_upload_ca:/etc/sovra/upload-ca:ro
+    depends_on:
+      factory-migrate: {condition: service_completed_successfully}
+      seaweedfs-upload: {condition: service_healthy}
+    networks: [data, upload]
+    dns: ["127.0.0.1"]
+    restart: unless-stopped
+
   evaluation-worker:
     build: *factory-build
     profiles: [jobs]
     user: "10001:10001"
     environment:
       SOVRA_FACTORY_ROLE: evaluation
-      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@postgres:5432/factory
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_worker@postgres:5432/factory
       SOVRA_EVALUATION_WORKER_ID: ${SOVRA_EVALUATION_WORKER_ID:-evaluation-worker}
       SOVRA_EVALUATION_S3_ENDPOINT: http://seaweedfs-factory:8333
       SOVRA_EVALUATION_S3_BUCKET: sovra-evaluation
@@ -503,7 +538,7 @@ services:
     volumes:
       - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
     secrets:
-      - sovra_db_sovra_app
+      - sovra_db_sovra_worker
       - sovra_s3_factory_access_key
       - sovra_s3_factory_secret_key
       - sovra_evaluation_sse_c_key
@@ -576,6 +611,8 @@ secrets:
   sovra_db_superuser: {environment: SOVRA_DB_SUPERUSER_PASSWORD}
   sovra_db_factory_migrate: {environment: SOVRA_DB_FACTORY_MIGRATE_PASSWORD}
   sovra_db_sovra_app: {environment: SOVRA_DB_SOVRA_APP_PASSWORD}
+  sovra_db_sovra_worker: {environment: SOVRA_DB_SOVRA_WORKER_PASSWORD}
+  sovra_db_sovra_upload_sweeper: {environment: SOVRA_DB_SOVRA_UPLOAD_SWEEPER_PASSWORD}
   sovra_db_temporal: {environment: SOVRA_DB_TEMPORAL_PASSWORD}
   sovra_db_mlflow: {environment: SOVRA_DB_MLFLOW_PASSWORD}
   sovra_db_argilla: {environment: SOVRA_DB_ARGILLA_PASSWORD}
@@ -587,6 +624,8 @@ secrets:
   sovra_s3_upload_api_secret_key: {environment: SOVRA_S3_UPLOAD_API_SECRET_KEY}
   sovra_s3_upload_reader_access_key: {environment: SOVRA_S3_UPLOAD_READER_ACCESS_KEY}
   sovra_s3_upload_reader_secret_key: {environment: SOVRA_S3_UPLOAD_READER_SECRET_KEY}
+  sovra_s3_upload_sweeper_access_key: {environment: SOVRA_S3_UPLOAD_SWEEPER_ACCESS_KEY}
+  sovra_s3_upload_sweeper_secret_key: {environment: SOVRA_S3_UPLOAD_SWEEPER_SECRET_KEY}
   sovra_mlflow_admin_password: {environment: SOVRA_MLFLOW_ADMIN_PASSWORD}
   sovra_mlflow_factory_password: {environment: SOVRA_MLFLOW_FACTORY_PASSWORD}
   sovra_mlflow_flask_secret_key: {environment: SOVRA_MLFLOW_FLASK_SECRET_KEY}

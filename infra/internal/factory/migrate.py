@@ -8,6 +8,9 @@ CREATEROLE only; infra/internal/postgres/init-databases.sh):
    with the password from SOVRA_APP_DB_PASSWORD.
 2. Grants `sovra_app` CONNECT on the factory database (it is REVOKEd from PUBLIC), sets its
    connection limit and re-applies its password, so a rotated secret takes effect on the next run.
+   FTF-R008-P3c: the same for the two restricted roles migration 0069 creates with no password --
+   `sovra_worker` (every worker process) and `sovra_upload_sweeper` (the upload sweeper) -- each
+   from its own secret, so neither can authenticate until its placement supplies one.
 
 Passwords come from Docker secret files and reach libpq through PGPASSWORD and the migration
 through SOVRA_APP_DB_PASSWORD, never a URL, a file in the image or a log line. Any failure exits
@@ -26,6 +29,13 @@ from psycopg import sql
 
 APP_ROLE = "sovra_app"
 APP_ROLE_CONNECTION_LIMIT = 40
+# Each runtime role, its secret file and its connection limit (FTF-R008-P3c: the workers and the
+# upload sweeper no longer share the API's role).
+RUNTIME_ROLES = (
+    (APP_ROLE, "sovra_db_sovra_app", APP_ROLE_CONNECTION_LIMIT),
+    ("sovra_worker", "sovra_db_sovra_worker", 20),
+    ("sovra_upload_sweeper", "sovra_db_sovra_upload_sweeper", 2),
+)
 DATABASE = "factory"
 MIGRATION_OWNER = "factory_migrate"
 # The database host: the compact placement's `postgres` service, or the organisation's provided
@@ -68,22 +78,18 @@ def main() -> int:
         password=env["PGPASSWORD"],
         autocommit=True,
     ) as conn:
-        role = sql.Identifier(APP_ROLE)
-        conn.execute(
-            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(DATABASE), role)
-        )
-        conn.execute(
-            sql.SQL("ALTER ROLE {} CONNECTION LIMIT {}").format(
-                role, sql.Literal(APP_ROLE_CONNECTION_LIMIT)
+        for name, secret_file, limit in RUNTIME_ROLES:
+            role = sql.Identifier(name)
+            password = _secret(secret_file)
+            conn.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(DATABASE), role)
             )
-        )
-        conn.execute(
-            sql.SQL("ALTER ROLE {} PASSWORD {}").format(
-                role, sql.Literal(env["SOVRA_APP_DB_PASSWORD"])
+            conn.execute(
+                sql.SQL("ALTER ROLE {} CONNECTION LIMIT {}").format(role, sql.Literal(limit))
             )
-        )
-    limit = APP_ROLE_CONNECTION_LIMIT
-    print(f"factory-migrate: schema at head; {APP_ROLE} may connect (limit {limit})")
+            conn.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(role, sql.Literal(password)))
+    roles = ", ".join(f"{name} (limit {limit})" for name, _, limit in RUNTIME_ROLES)
+    print(f"factory-migrate: schema at head; may connect: {roles}")
     return 0
 
 

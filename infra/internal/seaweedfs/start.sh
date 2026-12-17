@@ -42,11 +42,16 @@ if [ "$owner" = upload ]; then
 	identities=${identities//@UPLOAD_READER_ACCESS_KEY@/$reader_access}
 	reader_key=$(secret sovra_s3_upload_reader_secret_key)
 	identities=${identities//@UPLOAD_READER_SECRET_KEY@/$reader_key}
+	# FTF-R008-P3c: the upload sweeper's identity (list and abort; no read of any upload).
+	sweeper_access=$(secret sovra_s3_upload_sweeper_access_key)
+	identities=${identities//@UPLOAD_SWEEPER_ACCESS_KEY@/$sweeper_access}
+	sweeper_key=$(secret sovra_s3_upload_sweeper_secret_key)
+	identities=${identities//@UPLOAD_SWEEPER_SECRET_KEY@/$sweeper_key}
 	case "$identities" in
 	*@UPLOAD_*) echo "upload identities: a key is not filled in" >&2; exit 1 ;;
 	esac
 	printf '%s\n' "$identities" > /tmp/s3-identities.json
-	unset identities api_access api_key reader_access reader_key
+	unset identities api_access api_key reader_access reader_key sweeper_access sweeper_key
 else
 	access=$(secret "sovra_s3_${owner}_access_key")
 	key=$(secret "sovra_s3_${owner}_secret_key")

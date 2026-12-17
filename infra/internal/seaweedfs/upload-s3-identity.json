@@ -9,6 +9,11 @@
       "name": "upload-reader",
       "credentials": [{"accessKey": "@UPLOAD_READER_ACCESS_KEY@", "secretKey": "@UPLOAD_READER_SECRET_KEY@"}],
       "actions": ["Read:sovra-uploads", "List:sovra-uploads"]
+    },
+    {
+      "name": "upload-sweeper",
+      "credentials": [{"accessKey": "@UPLOAD_SWEEPER_ACCESS_KEY@", "secretKey": "@UPLOAD_SWEEPER_SECRET_KEY@"}],
+      "actions": ["List:sovra-uploads", "Write:sovra-uploads"]
     }
   ]
 }

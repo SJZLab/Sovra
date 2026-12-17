@@ -218,8 +218,26 @@ entries:
     notes: >-
       FTF-0809-P3: the orphan sweeper as an independent periodic process (`device-lease sweep` every
       SOVRA_SWEEP_EVERY_SECONDS, default 60) for the organizations in SOVRA_SWEEP_ORGANIZATIONS, as
-      sovra_app. It holds no device and sees no trainer process; GPU-host co-location and the BYOC
-      sweep are FTF-R008-P2.
+      sovra_worker (FTF-R008-P3c: the workers' own restricted role, migration 0069). It holds no
+      device and sees no trainer process; GPU-host co-location and the BYOC sweep are FTF-R008-P2.
+  - id: upload-sweeper
+    kind: factory_process
+    owner: factory
+    provision: deployed
+    placement: isolated
+    compose_services: [upload-sweeper]
+    listens: {upload-sweeper: []}
+    envelope: {upload-sweeper: {cpu_percent: 150, memory_mib: 128, connections: 10, basis: {cpu_percent: 48.47, memory_mib: 60.23, connections: 2}}}
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (aborts expired multipart uploads; its state is the upload store's own)
+    license: proprietary
+    notes: >-
+      FTF-R008-P3c: the upload sweeper (Section 67.5: an abandoned upload lives at most 24 hours),
+      one sweep every SOVRA_UPLOAD_SWEEP_EVERY_SECONDS (default 900), as sovra_upload_sweeper (SELECT
+      on the id, tenant and expiry columns that date an upload, nothing else; migration 0069) with
+      its own upload-store identity (list and write on sovra-uploads, no read). A failed or
+      incomplete sweep stops the process with its code, so it is seen.
 
   # -- Supporting dependencies (Section 79.1) ------------------------------------------------------
   - id: postgres
