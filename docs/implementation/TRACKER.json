@@ -1183,9 +1183,11 @@
       "blockers": []
     },
     "FTF-0711": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "bc34951fda92233c382b073ae47a06eb51374c63"
+      ],
       "independent_review": null,
       "blockers": []
     },
