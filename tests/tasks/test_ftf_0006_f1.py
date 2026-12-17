@@ -86,9 +86,11 @@ def free_port() -> int:
 class Receiver:
     """Accepts OTLP/HTTP trace posts on loopback and keeps each raw body."""
 
-    def __init__(self) -> None:
+    def __init__(self, status: int = 200) -> None:
         bodies: list[tuple[str, str, bytes]] = []
         self.bodies = bodies
+        self.status = status
+        receiver = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802
@@ -96,7 +98,9 @@ class Receiver:
                 bodies.append(
                     (self.path, self.headers.get("Content-Type", ""), self.rfile.read(length))
                 )
-                self.send_response(200)
+                self.send_response(receiver.status)
+                if 300 <= receiver.status < 400:
+                    self.send_header("Location", "http://127.0.0.1:9/v1/traces")
                 self.send_header("Content-Type", "application/x-protobuf")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -294,6 +298,253 @@ def sample(text: str, name: str, **labels: str) -> float:
     return 0.0
 
 
+def non_loopback_addresses() -> list[str]:
+    """This host's own non-loopback IPv4 addresses (the route's source address, the hostname's)."""
+    found: set[str] = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))  # no packet is sent for a UDP connect
+            found.add(probe.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        found.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    return sorted(a for a in found if not a.startswith("127.") and a != "0.0.0.0")
+
+
+# --- I1: in process ---------------------------------------------------------------------------
+
+
+async def _drive(obs: ot.Observability, app: Any, method: str = "GET") -> None:
+    middleware = ot.ObservabilityMiddleware(app, obs)
+    scope = {"type": "http", "method": method, "path": "/x", "headers": []}
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message: Any) -> None:
+        return None
+
+    try:
+        await middleware(scope, receive, send)
+    except RuntimeError:
+        pass
+
+
+def _answering(status: int) -> Any:
+    async def app(_scope: Any, _receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    return app
+
+
+async def _raising(_scope: Any, _receive: Any, _send: Any) -> None:
+    raise RuntimeError("handler failed")
+
+
+def registry_text(obs: ot.Observability) -> str:
+    from prometheus_client import generate_latest
+
+    return generate_latest(obs.metrics.registry).decode("utf-8")
+
+
+def check_in_process(tmp: Path) -> None:
+    import asyncio
+
+    # The listener is bound to the parsed loopback host, and gone after stop().
+    obs = ot.configure_observability(None, {"SOVRA_METRICS_BIND": "127.0.0.1:0"})
+    obs.start(frozenset())
+    address = obs.metrics_address
+    check(
+        "I1-listener-bound-loopback",
+        address is not None and address[0] == "127.0.0.1",
+        repr(address),
+    )
+    port = address[1] if address else 0
+    check("I1-listener-serves", "sovra_http_server_requests" in scrape(port))
+    for other in non_loopback_addresses():
+        try:
+            socket.create_connection((other, port), 2).close()
+            check("I1-listener-loopback-only", False, f"reachable on {other}")
+        except OSError:
+            check("I1-listener-loopback-only", True)
+    obs.stop()
+    try:
+        scrape(port)
+        check("I1-listener-stops", False, "still serving after stop()")
+    except OSError:
+        check("I1-listener-stops", True)
+    # The address in use: typed, never a bare OSError.
+    holder = ot.configure_observability(None, {"SOVRA_METRICS_BIND": "127.0.0.1:0"})
+    holder.start(frozenset())
+    held = holder.metrics_address[1] if holder.metrics_address else 0
+    clash = ot.configure_observability(None, {"SOVRA_METRICS_BIND": f"127.0.0.1:{held}"})
+    try:
+        clash.start(frozenset())
+        check("I1-listener-in-use", False, "a second listener started")
+        clash.stop()
+    except ot.MetricsListenerUnavailableError as exc:
+        check("I1-listener-in-use", exc.code == "metrics_listener_unavailable")
+    holder.stop()
+
+    # A 5xx answer and an unhandled exception are error spans with their error code.
+    receiver = Receiver()
+    try:
+        obs = ot.configure_observability(
+            None, {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{receiver.port}"}
+        )
+        for app in (_answering(200), _answering(503), _raising):
+            asyncio.run(_drive(obs, app))
+        assert obs.tracer_provider is not None
+        obs.tracer_provider.force_flush()
+        spans = [s for _t, _p, s in receiver.spans()]
+        by_code = {
+            tuple((kv.key, kv.value.string_value) for kv in s.attributes): s.status.code
+            for s in spans
+        }
+        error = spans[0].status.STATUS_CODE_ERROR if spans else -1
+        ok = spans[0].status.STATUS_CODE_OK if spans else -1
+        check("I1-span-ok", by_code.get(()) == ok, repr(by_code))
+        check("I1-span-5xx", by_code.get((("error.type", "http_5xx"),)) == error, repr(by_code))
+        check(
+            "I1-span-exception",
+            by_code.get((("error.type", "unhandled_exception"),)) == error,
+            repr(by_code),
+        )
+        text = registry_text(obs)
+        check(
+            "I1-5xx-counted",
+            sample(
+                text,
+                "sovra_http_server_requests_total",
+                method="GET",
+                route="unmatched",
+                status_class="5xx",
+            )
+            == 2,
+            text[-600:],
+        )
+        obs.stop()
+    finally:
+        receiver.close()
+
+    # A label value outside its closed set: route `unmatched`, method/status `other`, counted.
+    metrics = ot._Metrics()
+    metrics.set_routes(frozenset({"/declared"}))
+    metrics.observe_request("GET", "/not/declared", 200, 0.01)
+    metrics.observe_request("BREW", "/declared", 999, 0.01)
+    from prometheus_client import generate_latest
+
+    text = generate_latest(metrics.registry).decode("utf-8")
+    check(
+        "I1-route-unmatched",
+        sample(
+            text,
+            "sovra_http_server_requests_total",
+            method="GET",
+            route="unmatched",
+            status_class="2xx",
+        )
+        == 1,
+        text[-600:],
+    )
+    check(
+        "I1-method-status-other",
+        sample(
+            text,
+            "sovra_http_server_requests_total",
+            method="other",
+            route="/declared",
+            status_class="other",
+        )
+        == 1,
+    )
+    for metric in ("route", "method", "status_class"):
+        check(
+            "I1-refused-counted-" + metric,
+            sample(text, "sovra_metric_labels_refused_total", metric=metric) == 1,
+        )
+    check("I1-no-raw-values", "/not/declared" not in text and "BREW" not in text)
+
+    # The unbounded guard policy admits only the endpoint's own private literal, never metadata.
+    import ipaddress as _ip
+
+    policy = ot._guard_policy("http://127.0.0.1:4318/v1/traces")
+    check(
+        "I1-policy-literal",
+        policy.explicit_private_allowlist == (_ip.ip_network("127.0.0.1/32"),)
+        and policy.allowed_ports == frozenset({4318}),
+    )
+    for metadata in ("http://169.254.169.254:80/v1/traces", "http://[fe80::1]:4318/v1/traces"):
+        check(
+            "I1-policy-no-metadata",
+            ot._guard_policy(metadata).explicit_private_allowlist == (),
+            metadata,
+        )
+    check(
+        "I1-policy-name",
+        ot._guard_policy("http://localhost:4318/v1/traces").explicit_private_allowlist == (),
+    )
+
+    # A guard refusal (a name resolving to loopback, not admitted) is counted refused, not failed.
+    receiver = Receiver()
+    try:
+        obs = ot.configure_observability(
+            None, {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://localhost:{receiver.port}"}
+        )
+        asyncio.run(_drive(obs, _answering(200)))
+        assert obs.tracer_provider is not None
+        obs.tracer_provider.force_flush()
+        text = registry_text(obs)
+        check(
+            "I1-refused-counted",
+            sample(text, "sovra_trace_export_batches_total", outcome="refused") == 1
+            and sample(text, "sovra_trace_export_batches_total", outcome="failed") == 0
+            and not receiver.bodies,
+            text[-400:],
+        )
+        obs.stop()
+    finally:
+        receiver.close()
+
+    # A collector that answers 500 or a redirect: a counted failure, never "exported" (Law 17),
+    # with no boundary (the H006 guard) and through the boundary.
+    for status in (500, 302):
+        for bounded in (False, True):
+            receiver = Receiver(status)
+            try:
+                boundary = (
+                    pb.load_private_boundary(manifest(tmp / f"c{status}.yaml", receiver.port))
+                    if bounded
+                    else None
+                )
+                obs = ot.configure_observability(
+                    boundary, {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{receiver.port}"}
+                )
+                asyncio.run(_drive(obs, _answering(200)))
+                assert obs.tracer_provider is not None
+                obs.tracer_provider.force_flush()
+                text = registry_text(obs)
+                label = f"{status} {'boundary' if bounded else 'guard'}"
+                check("I1-collector-reached", len(receiver.bodies) == 1, label)
+                check(
+                    "I1-collector-failed",
+                    sample(text, "sovra_trace_export_batches_total", outcome="failed") == 1,
+                    label,
+                )
+                check(
+                    "I1-collector-not-exported",
+                    sample(text, "sovra_trace_export_batches_total", outcome="exported") == 0,
+                    label,
+                )
+                obs.stop()
+            finally:
+                receiver.close()
+
+
 # --- E1, E2 ---------------------------------------------------------------------------------------
 
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -437,7 +688,12 @@ def check_config(tmp: Path) -> None:
         "C1-url-slash",
         ot.traces_url("https://c.internal:4318/otlp/") == "https://c.internal:4318/otlp/v1/traces",
     )
+    longest = "http://c.internal/" + "p" * (2048 - len("http://c.internal/"))
+    check("C1-url-longest", ot.traces_url(longest) == f"{longest}/v1/traces")
     for bad in (
+        None,
+        longest + "p",
+        "HTTP://c:4318",
         "ftp://c:21",
         "http://u:p@c:4318",
         "http://c:4318/?a=1",
@@ -478,7 +734,11 @@ def check_config(tmp: Path) -> None:
     )
     check("C1-bind-v6", ot.parse_metrics_bind("[::1]:9464") == ("::1", 9464))
     check("C1-bind-ephemeral", ot.parse_metrics_bind("127.0.0.1:0") == ("127.0.0.1", 0))
-    for bad in (
+    check("C1-bind-top-port", ot.parse_metrics_bind("127.0.0.1:65535") == ("127.0.0.1", 65535))
+    check("C1-bind-loopback-range", ot.parse_metrics_bind("127.8.9.10:9") == ("127.8.9.10", 9))
+    bad_binds: tuple[object, ...] = (
+        None,
+        9464,
         "0.0.0.0:9464",
         "10.0.0.5:9464",
         "[::]:9464",
@@ -489,10 +749,11 @@ def check_config(tmp: Path) -> None:
         ":9464",
         "[::ffff:127.0.0.1]:9464",
         "",
-    ):
+    )
+    for bad_bind in bad_binds:
         try:
-            ot.parse_metrics_bind(bad)
-            check("C1-bind-refused", False, repr(bad))
+            ot.parse_metrics_bind(bad_bind)
+            check("C1-bind-refused", False, repr(bad_bind))
         except ot.MetricsBindRefusedError as exc:
             check("C1-bind-refused", exc.code == "metrics_bind_not_loopback")
     # C2: the boundary rule, in process.
@@ -663,7 +924,39 @@ def check_live_boundary(tmp: Path) -> None:
             {s.name for _t, _p, s in exported} <= {"http_get", "http_post", "http_options"},
             str({s.name for _t, _p, s in exported}),
         )
+        # A client-chosen HTTP method is never a label value: it is `other`, counted refused.
+        with socket.create_connection(("127.0.0.1", api.port), 5) as raw_sock:
+            raw_sock.sendall(
+                f"{CANARY} {protected} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Connection: close\r\n\r\n".encode()
+            )
+            raw_sock.recv(4096)
         text = scrape(metrics_port)
+        check(
+            "L1-method-other",
+            sample(
+                text,
+                "sovra_http_server_requests_total",
+                method="other",
+                route="/api/v1/organizations/{organization_id}/projects",
+                status_class="4xx",
+            )
+            >= 1,
+            "\n".join(line for line in text.splitlines() if "requests_total{" in line),
+        )
+        check(
+            "L1-method-refused-counted",
+            sample(text, "sovra_metric_labels_refused_total", metric="method") >= 1,
+        )
+        methods = set(re.findall(r'method="([^"]*)"', text))
+        check("L1-method-closed", methods <= set(ot.HTTP_METHODS) | {"other"}, str(methods))
+        # Not reachable on any non-loopback address of this host.
+        for address in non_loopback_addresses():
+            try:
+                socket.create_connection((address, metrics_port), 2).close()
+                check("L1-listener-loopback-only", False, f"reachable on {address}")
+            except OSError:
+                check("L1-listener-loopback-only", True)
         check("L1-metrics-no-canary", CANARY not in text)
         check(
             "L1-metrics-route-template",
@@ -830,6 +1123,7 @@ def main() -> int:
         check_boundary_send(tmp)
         check_config(tmp)
         check_traceparent_parse()
+        check_in_process(tmp)
         check_live_boundary(tmp)
         check_start_refusals(tmp)
         check_live_unbounded()

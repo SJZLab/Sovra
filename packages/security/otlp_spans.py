@@ -65,7 +65,7 @@ class ExportSpan:
 
 
 def _hex_id(value: object, pattern: re.Pattern[str]) -> bytes:
-    if type(value) is not str or not pattern.fullmatch(value) or not value.strip("0"):
+    if type(value) is not str or not pattern.fullmatch(value) or value == "0" * len(value):
         raise InvalidExportSpanError()
     return bytes.fromhex(value)
 

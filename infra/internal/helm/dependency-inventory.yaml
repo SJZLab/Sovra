@@ -31,9 +31,11 @@ entries:
     license: proprietary
     notes: >-
       Two replicas over two nodes with a PodDisruptionBudget; TLS at the pod (uvicorn ssl, 8443);
-      runs as sovra_app under the declared private boundary. FTF-0006-F1: Prometheus metrics on the
-      pod's loopback only (127.0.0.1:9464; no Service port, NetworkPolicy opening or ingress route);
-      no OTLP trace export (no collector declared on the boundary's `telemetry` surface).
+      runs as sovra_app under the declared private boundary. FTF-0006-F1 (old: no metrics endpoint;
+      new: Prometheus metrics on the pod's loopback only, 127.0.0.1:9464, with no Service port,
+      NetworkPolicy opening or ingress route, and no OTLP trace export since no collector is declared
+      on the boundary's `telemetry` surface; why: FTF-0006 names Prometheus endpoints and no scraper
+      is deployed yet).
   - id: factory-web
     kind: factory_process
     owner: factory

@@ -156,9 +156,10 @@ entries:
     backup: Postgres database factory
     license: proprietary
     notes: >-
-      FTF-0006-F1: serves Prometheus metrics on 127.0.0.1:9464 inside its own container only (loopback, so not a
-      `listens` entry and unreachable from the host or any network; the API refuses a non-loopback
-      SOVRA_METRICS_BIND); no OTLP trace export (no collector declared on the boundary's `telemetry` surface).
+      FTF-0006-F1 (old: no metrics endpoint, no trace export; new: Prometheus metrics on 127.0.0.1:9464 inside its
+      own container only, loopback, so not a `listens` entry and unreachable from the host or any network, and the
+      API refuses a non-loopback SOVRA_METRICS_BIND; OTLP trace export stays off, no collector declared on the
+      boundary's `telemetry` surface; why: FTF-0006 names Prometheus endpoints and no scraper is deployed yet).
       One of the declared front doors (with factory-web and seaweedfs-upload; Control-plane ruling (A)). Grants CORS
       to exactly the web front door's origin. Runs as `sovra_app`, the non-owner role migration 0001 creates,
       so FORCE row-level security binds it. Plain HTTP on the operator's host address; TLS

@@ -9,8 +9,8 @@ the real API (`uvicorn app.main:create_app --factory`) under an enforced private
 declares the web origin on `browser` and a loopback OTLP/HTTP receiver on `telemetry`. No
 database is needed: without a session the API answers 401, which the page shows.
 
-  W1  the browser's API request carries a well-formed traceparent, and no request to another
-      origin does;
+  W1  the browser's API request carries a well-formed traceparent (that no request to another
+      origin carries one is proven by apps/web/tests/ftf_0006_f1.spec.ts);
   W2  the API exports a server span in that trace whose parent is the browser's span id, so one
       trace crosses from the web app into the API;
   W3  the page shows the API's real answer (the session-required alert), the CORS preflight

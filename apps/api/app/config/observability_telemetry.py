@@ -76,6 +76,7 @@ __all__ = [
     "TelemetryEndpointNotPermittedError",
     "TelemetrySettingUnsupportedError",
     "MetricsBindRefusedError",
+    "MetricsListenerUnavailableError",
     "Observability",
     "ObservabilityMiddleware",
     "BoundarySpanExporter",
@@ -144,6 +145,13 @@ class TelemetrySettingUnsupportedError(TelemetryConfigError):
     message = "an OTLP setting this exporter does not honour is set"
 
 
+class MetricsListenerUnavailableError(TelemetryConfigError):
+    """The loopback metrics address is already in use (another process or API worker holds it)."""
+
+    code = "metrics_listener_unavailable"
+    message = "the metrics listener address is already in use"
+
+
 class MetricsBindRefusedError(TelemetryConfigError):
     code = "metrics_bind_not_loopback"
     message = "the metrics listener address must be a loopback literal with a port"
@@ -155,7 +163,10 @@ class MetricsBindRefusedError(TelemetryConfigError):
 def traces_url(endpoint: object) -> str:
     """The OTLP/HTTP traces URL for `OTEL_EXPORTER_OTLP_ENDPOINT` (the base, `/v1/traces`
     appended, per the OTLP exporter specification), or `TelemetryEndpointInvalidError`."""
-    if type(endpoint) is not str or not endpoint or len(endpoint) > _MAX_URL:
+    if type(endpoint) is not str:
+        raise TelemetryEndpointInvalidError()
+    # The scheme exactly as written, lower case (the boundary compares it exactly).
+    if len(endpoint) > _MAX_URL or not endpoint.startswith(("http://", "https://")):
         raise TelemetryEndpointInvalidError()
     if any(ch.isspace() or not ch.isprintable() for ch in endpoint):
         raise TelemetryEndpointInvalidError()
@@ -164,9 +175,7 @@ def traces_url(endpoint: object) -> str:
         port = parts.port
     except ValueError:
         raise TelemetryEndpointInvalidError() from None
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise TelemetryEndpointInvalidError()
-    if "@" in parts.netloc or parts.query or parts.fragment or (port is not None and port == 0):
+    if not parts.hostname or "@" in parts.netloc or parts.query or parts.fragment or port == 0:
         raise TelemetryEndpointInvalidError()
     return f"{endpoint.rstrip('/')}/v1/traces"
 
@@ -184,7 +193,7 @@ def require_telemetry_endpoint_in_boundary(url: str, boundary: Any) -> None:
 def parse_metrics_bind(value: object) -> tuple[str, int]:
     """`host:port` (IPv6 as `[::1]:port`) with a loopback literal host and a port 0..65535 (0:
     an ephemeral port, for tests), or `MetricsBindRefusedError`."""
-    if type(value) is not str or not value or len(value) > 64:
+    if type(value) is not str:
         raise MetricsBindRefusedError()
     match = re.fullmatch(r"\[([0-9a-fA-F:.]+)\]:([0-9]{1,5})|([0-9.]+):([0-9]{1,5})", value)
     if match is None:
@@ -197,7 +206,7 @@ def parse_metrics_bind(value: object) -> tuple[str, int]:
         raise MetricsBindRefusedError() from None
     # Plain loopback only: an IPv4-mapped spelling (::ffff:127.0.0.1) is refused too.
     mapped = isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None
-    if not address.is_loopback or mapped or port > 65535 or str(address) != host:
+    if not address.is_loopback or mapped or port > 65535:
         raise MetricsBindRefusedError()
     return host, port
 
@@ -221,7 +230,7 @@ def parse_traceparent(headers: Sequence[tuple[bytes, bytes]]) -> tuple[str, str]
     if match is None:
         return "malformed"
     trace_id, span_id = match.group(1), match.group(2)
-    if not trace_id.strip("0") or not span_id.strip("0"):
+    if trace_id == "0" * 32 or span_id == "0" * 16:
         return "zero_id"
     return trace_id, span_id
 
@@ -333,7 +342,12 @@ def _guard_policy(url: str) -> ConnectionPolicy:
         address = ipaddress.ip_address(parts.hostname or "")
     except ValueError:
         address = None
-    if address is not None and (address.is_private or address.is_loopback):
+    # Never a link-local (cloud metadata) literal, whatever the guard itself does with it.
+    if (
+        address is not None
+        and (address.is_private or address.is_loopback)
+        and not address.is_link_local
+    ):
         allow = (ipaddress.ip_network(f"{address}/{address.max_prefixlen}"),)
     return ConnectionPolicy(
         name="otlp-trace-export",
@@ -437,9 +451,13 @@ class Observability:
         """Serve the registry on the loopback listener (app start)."""
         self.metrics.set_routes(routes)
         host, port = self.metrics_bind
-        server, thread = start_http_server(port, addr=host, registry=self.metrics.registry)
+        try:
+            server, thread = start_http_server(port, addr=host, registry=self.metrics.registry)
+        except OSError:
+            raise MetricsListenerUnavailableError() from None
         self._server, self._thread = server, thread
-        self.metrics_address = (host, server.server_port)
+        # The address the socket is actually bound to (proofs check it is the loopback host).
+        self.metrics_address = (str(server.server_address[0]), server.server_port)
         _log.info("metrics listener on loopback port %d", server.server_port)
 
     def stop(self) -> None:
