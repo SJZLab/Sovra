@@ -451,6 +451,29 @@ def _escape_and_rename() -> None:
             )
         finally:
             path_any.mkdir = real_mkdir
+
+    class _FilesRefused:
+        """The SSE-C stand-in, refusing every read but the manifest's."""
+
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def get_object(self, bucket: str, key: str, **kwargs: Any) -> Any:
+            if not key.endswith("/manifest.json"):
+                raise OSError("connection reset")
+            return self.inner.get_object(bucket, key, **kwargs)
+
+    root = scratch("files-refused")
+    expect(
+        "S9 the store refusing a file read (after the manifest) is package_storage_unavailable",
+        functools.partial(materialise, world, root, client=_FilesRefused(world.s3)),
+        "package_storage_unavailable",
+        "object_store_refused_a_file_read",
+    )
+    check(
+        f"S9 ...and nothing is written ({tree(root)})",
+        not (root / f"adapter-packages/{ORG}/{world.package_id}").exists(),
+    )
     root = scratch("disk-full")
     write_tree0 = ari._write_tree
 
@@ -1029,6 +1052,21 @@ def forged_suite() -> None:
         del root
 
 
+def _other_schema(doc: dict[str, Any]) -> None:
+    doc["schema"] = "ftf.adapter_package.v2"
+
+
+def forged_schema_suite() -> None:
+    world = stored_package()
+    uri, digest = _forged(world, _other_schema)
+    expect(
+        "F2 a self-consistent forged manifest of another schema is refused",
+        functools.partial(ari._manifest, world.storage, uri, ORG, digest, world.s3),
+        "package_verify_failed",
+        "stored_manifest_is_not_this_package",
+    )
+
+
 def registry_rows_suite() -> None:
     """`_registered` on each condition alone (the stand-in session and readers): an adapter,
     factory-trained exactly, adapter-only, a package artifact, the version's digest a string;
@@ -1073,6 +1111,7 @@ def registry_rows_suite() -> None:
         for label, over, art_over in (
             ("an imported adapter", {"origin": "imported_weights"}, {}),
             ("an origin in another case", {"origin": " Factory_Trained"}, {}),
+            ("an import kind in another case", {"import_kind": " Adapter"}, {}),
             ("a merged (not adapter) version", {"import_kind": "merged"}, {}),
             ("not adapter-only", {"adapter_only": False}, {}),
             ("a local_filesystem artifact", {}, {"source_type": "local_filesystem"}),
@@ -1146,6 +1185,11 @@ def binding_suite() -> None:
         f"B2 a blank URL is database_not_configured ({missing})",
         missing == "database_not_configured",
     )
+    del env["SOVRA_ADAPTER_PACKAGE_SSE_C_KEY"]
+    check(
+        "B3 no package key: package_key_missing, no engine",
+        cli._materialise_binding(env) == "package_key_missing" and len(urls) == 1,
+    )
 
 
 def main() -> None:
@@ -1154,6 +1198,7 @@ def main() -> None:
     gate_suite()
     version_suite()
     forged_suite()
+    forged_schema_suite()
     registry_rows_suite()
     binding_suite()
     if FAILURES:

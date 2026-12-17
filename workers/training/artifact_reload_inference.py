@@ -167,7 +167,7 @@ def _manifest(
         type(document) is not dict
         # the bytes FTF-0715-P2 stored are the canonical serialisation: any other byte is a change
         or json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii") != body
-        or document.get("schema") != PACKAGE_SCHEMA
+        or document.get("schema") not in (PACKAGE_SCHEMA,)
         or not _same(document.get("manifest_sha256"), manifest_sha256(document))
         # its package id is the one the key names (the URI is canonical: `_manifest_key`)
         or uuid.UUID(hex=str(document["manifest_sha256"])[:32])
@@ -205,7 +205,7 @@ def _read_files(
             )
         except (S3Error, OSError):
             raise MaterialiseError(
-                "package_storage_unavailable", "object_store_refused_the_read"
+                "package_storage_unavailable", "object_store_refused_a_file_read"
             ) from None
         if len(body) != size or not _same(hashlib.sha256(body).hexdigest(), sha):
             raise MaterialiseError("package_verify_failed", "stored_object_differs_from_manifest")
