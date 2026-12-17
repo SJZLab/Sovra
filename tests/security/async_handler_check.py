@@ -157,9 +157,9 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "create": _AWB, "get_one": _DB, "list_all": _DB, "revoke": _DB, "update": _AWB,
         },
         "app/litellm/model_catalog_mapping_routes.py": {
-            "read_changes": _DB, "read_mapping": _DB, "write_mapping": _AWB,
+            "read_changes": _DB, "read_mapping": _DB, "write_mapping": _OK,
         },
-        "app/litellm/model_catalog_routes.py": {"probe": _AWB},
+        "app/litellm/model_catalog_routes.py": {"probe": _OK},
         "app/model_versions/model_import_routes.py": {
             "enqueue": _AWB, "get_one": _DB, "list_all": _DB,
         },
@@ -174,10 +174,10 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "update": _AWB,
         },
         "app/reviews/review_export_routes.py": {
-            "create_export": _AWB, "get_export": _DB, "list_exports": _DB,
+            "create_export": _OK, "get_export": _DB, "list_exports": _DB,
         },
         "app/reviews/review_queue_routes.py": {
-            "create_queue": _AWB, "get_queue": _DB, "list_queues": _DB, "respond": _AWB,
+            "create_queue": _OK, "get_queue": _DB, "list_queues": _DB, "respond": _AWB,
         },
         "app/target_connectors/agent_manifest_routes.py": {
             "create": _AWB, "get_one": _DB, "list_all": _DB, "lock_endpoint": _AWB,
