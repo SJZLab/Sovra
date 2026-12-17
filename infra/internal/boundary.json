@@ -41,9 +41,7 @@
     "telemetry": [],
     "identity": [],
     "gateway": [],
-    "secrets": [
-      {"name": "openbao", "scheme": "http", "host": "openbao", "port": 8200, "network": "10.231.4.0/24"}
-    ],
+    "secrets": [],
     "review": [
       {"name": "argilla", "scheme": "http", "host": "argilla-server", "port": 6900, "network": "10.231.0.0/22"}
     ]

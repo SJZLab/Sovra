@@ -73,10 +73,10 @@ A call site's `route` is computed from the transports it uses:
 
 The map is written for the committed manifest: boundary `sovra-local-stack`, profile `zero_egress`.
 
-- **Declared endpoints.** The API is declared on the `preview` surface. Object
+- **Declared endpoints.** Object
   storage is declared on `data`, `training` and `registry`, Postgres on `data`, and Temporal on
   `history`.
-- **Empty surfaces.** `source`, `embedding`, `judge`, `telemetry`, `identity` and `gateway` declare
+- **Empty surfaces.** `source`, `preview` (FTF-H027-P3c-3b: nothing dials it), `embedding`, `judge`, `telemetry`, `identity` and `gateway` declare
   nothing. Under this profile every call on those surfaces is refused before a socket opens.
 - **Browser origins (FTF-H027-P3c-1a).** `browser` lists the origins a browser may call the API from
   (exactly `SOVRA_OIDC_ALLOWED_ORIGIN`); it is ingress, never dialled. This manifest declares none,
@@ -441,10 +441,10 @@ profile:
   manifest: infra/policies/private_data_plane.yaml
   boundary_id: sovra-local-stack
   profile: zero_egress
-  digest: b79611fb603826458d27ed42bd92b4d8be5e5e3933ff59840254ea13b8e52c39
+  digest: 925f6dd53c40ed206a3d2e3aedca5dad113ab1364f592a945829793f91799245
 surfaces:
   source: {category: source, effect_surface: source, crosses: content, trust_boundary: TB3, endpoints: []}
-  preview: {category: data, effect_surface: data, crosses: content, trust_boundary: TB1, endpoints: [api]}
+  preview: {category: data, effect_surface: data, crosses: content, trust_boundary: TB1, endpoints: []}
   data: {category: data, effect_surface: data, crosses: content, trust_boundary: TB3, endpoints: [object-store, postgres]}
   embedding: {category: model, effect_surface: model, crosses: content, trust_boundary: TB4, endpoints: []}
   training: {category: model, effect_surface: model, crosses: content, trust_boundary: TB3, endpoints: [object-store]}
@@ -463,7 +463,7 @@ flows:
   F03: {category: control, from: api, to: pg, surface: null, trust_boundary: TB2, crosses: content, summary: "Tenant-scoped rows under FORCE row-level security and the non-superuser app role"}
   F04: {category: data, from: api, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Dataset uploads, reads and review exports through the platform storage client"}
   F05: {category: source, from: api, to: datasrc, surface: source, trust_boundary: TB3, crosses: content, summary: "Reads of a customer dataset source: S3 or MinIO objects, REST JSON and agent-trace pages and PostgreSQL tables during ingestion, and REST trace source validation"}
-  F06: {category: source, from: api, to: datasrc, surface: preview, trust_boundary: TB1, crosses: content, summary: "S3 or MinIO source metadata preview"}
+  F06: {category: source, from: api, to: datasrc, surface: source, trust_boundary: TB3, crosses: content, summary: "S3 or MinIO source metadata preview"}
   F07: {category: source, from: api, to: github, surface: null, trust_boundary: TB5, crosses: reference_only, summary: "GitHub repository listing, branch refs and snapshot trees, read by reference"}
   F08: {category: model, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Model calls; catalog discovery, connection validation, capability probes and route attestation"}
   F09: {category: model, from: evalw, to: gateway, surface: judge, trust_boundary: TB4, crosses: content, summary: "LLM judge grading of candidate output (library-only today)"}
@@ -578,7 +578,7 @@ call_sites:
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: trace_source_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: source, flow: F05, wiring: library-only}
   - {module: app.datasets.database_api_trace_source_contract_and_fail_closed_validation, symbol: validate_and_preview_postgres_source, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: library-only, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
   - {module: app.datasets.dataset_source_ingestion_service, symbol: IngestionRuntime, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
-  - {module: app.datasets.s3_minio_source_validation_metadata_preview, symbol: preview_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: preview, flow: F06, wiring: live}
+  - {module: app.datasets.s3_minio_source_validation_metadata_preview, symbol: preview_fetch, transports: [guarded_fetch_in_boundary], route: boundary, surface: source, flow: F06, wiring: live}
   - {module: app.datasets.source_postgres, symbol: connect_source, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
   - {module: app.datasets.source_postgres, symbol: postgres_extract_chunks, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}
   - {module: app.datasets.source_postgres, symbol: snapshot_postgres_source, transports: [psycopg.connect], route: raw, surface: null, flow: F05, wiring: live, loopback_proof: "not proven: the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-H012-F1 (one guarded database-connect helper in packages/security for the PostgreSQL source)}

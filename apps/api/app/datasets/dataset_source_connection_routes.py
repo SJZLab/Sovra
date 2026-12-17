@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -226,6 +227,16 @@ def build_dataset_source_connection_router(
     ) -> JSONResponse:
         del organization_id
         payload = await _read_json_body(request)
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(_create_off_loop, ctx, project_id, payload, request)
+
+    def _create_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        payload: dict[str, Any],
+        request: Request,
+    ) -> JSONResponse:
         tenant_context = TenantContext.from_authorized_context(ctx)
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:

@@ -454,6 +454,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p6.py
       - name: LOOP-0 negative-test proof (every dependency reachable from a route walked and classified, none blocking the event loop; the real require_role and my-role guard on a real uvicorn loop with one organization's role lookup held -- other requests answered within the bound, RED with the lookup on the loop; tenant context explicit on the threadpool; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_loop_0.py
+      - name: FTF-LOOP1B1 negative-test proof (the nine storage and mapping handlers read the body on the loop and hand the rest to run_in_threadpool, each listed truly_async; the check follows a handler's unawaited calls into its router's closure functions, so an off-loop body called inline is awaits_then_blocks; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop1b1.py
+      - name: FTF-LOOP1B2 negative-test proof (the four LiteLLM and Argilla handlers read the body on the loop and hand the rest to one run_in_threadpool call, each listed truly_async, none calling its off-loop body itself; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop1b2.py
       - name: FTF-0206 negative-test proof (`/model_group/info` enrichment, no DB required)
         # Same watchdog finding as FTF-0205 above -- this is the FTF-0206
         # half of that gap, now closeable since this task's test file
@@ -796,6 +800,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p3c2.py
       - name: FTF-H027-P3c-3a negative-test proof (DNS forwarding closed in the compact placement -- every service built from the Factory's own images forwards no name (its DNS server is its own loopback), no reused engine joins an external network or sets a resolver option, and the live placement proof asks the resolver inside every Factory service; faults applied to copies in memory, no Docker required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027p3c3a.py
+      - name: FTF-H027-P3c-3b negative-test proof (wiring agrees with the declared boundary -- the S3/MinIO metadata preview goes through the boundary on `source` like the ingestion fetches, the chart declares nothing on `preview`, the identity-provider and gateway stand-ins are TLS peers with a certificate from the proof CA so the chart evidence reaches them, the data-flow map on `source`; faults applied to copies in memory, no Docker required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027p3c3b.py
+      - name: FTF-H027-P3c-3c negative-test proof (FTF-H027 closure -- the closure table names every slice, every clause with its proof or an open follow-up, every per-deployment destination and the folded advisories; csp.mjs refuses credentials in the API base, a trailing-dot host and a plain-http upload origin; faults applied to copies, no Docker required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027p3c3c.py
       - name: FTF-H027-P4c-B2 negative-test proof (component-binding health checks through the boundary on the component kind's surface -- MLflow on registry, Argilla on review, LiteLLM on gateway, Temporal on history; an unmapped kind refused while the boundary is enforced; a refusal typed as not permitted by the private boundary, never unhealthy, with the stored health state and audit trail unchanged and 403 at the route; fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_b2.py
       - name: FTF-H027-P4c-B3 negative-test proof (component health of declared plain-http components -- under an enforced boundary http only to an endpoint declared on the component kind's own surface, refused by the boundary with its event otherwise, https-only with no boundary; a caller-policy denial (port, userinfo) is destination_denied with no boundary event; enforcement decided once from the loaded boundary; the write path admits http only when declared, typed approved_endpoint_http_not_declared otherwise, create and update alike; fault-injected module copies, no DB required)
@@ -1517,6 +1525,8 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0201_litellm_connection_crud.py
       - name: FTF-LOOP1A network-reaching handlers off the event loop on a real uvicorn server (one handler per peer kind -- secret manager, LLM gateway, component health, object store, Argilla -- with the peer held at the transport boundary; the other organization answered within the bound)
         run: uv run python3 tests/integration/test_ftf_loop1a_off_loop.py
+      - name: FTF-LOOP1B2 LiteLLM and Argilla handlers off the event loop (real uvicorn, PostgreSQL 16 as sovra_app, each handler's gateway or OpenBao peer held at the transport boundary while another organization's request is answered within 2 s; a failure once released)
+        run: uv run python3 tests/integration/test_ftf_loop1b2_off_loop.py
 
   litellm-access-guard-integration:
     # FTF-H004: real Postgres authorized-access-guard evidence --
@@ -6108,6 +6118,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the dataset mapping routes against PostgreSQL 16 and SeaweedFS
         run: uv run python3 tests/integration/test_ftf_h011_routes_postgres_s3.py
+      - name: FTF-LOOP1B1 storage and mapping handlers off the event loop (real uvicorn, PostgreSQL 16 as sovra_app, each handler's S3 or OpenBao peer held at the transport boundary while another organization's request is answered within 2 s; a typed failure once released)
+        run: uv run python3 tests/integration/test_ftf_loop1b1_off_loop.py
 
   model-import-integration:
     # FTF-H010-P1: real Postgres evidence for the model import fields +
