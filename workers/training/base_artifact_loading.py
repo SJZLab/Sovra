@@ -100,6 +100,7 @@ from packages.security.privacy_boundary import (
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
 from tokenizers import Tokenizer
 
+from app.artifacts.adapter_package_identity import is_adapter_package
 from app.artifacts.artifact_schema import TrainableArtifact
 from app.artifacts.base_model_revision_digest_resolver import (
     DigestMismatchError,
@@ -167,6 +168,7 @@ ERROR_CODES: Final = (
     "artifact_location_denied",
     "artifact_mismatch",
     "artifact_not_approved",
+    "base_is_adapter_package",
     "config_integrity_failed",
     "config_invalid",
     "digest_mismatch",
@@ -318,6 +320,9 @@ def _check_job_against_record(
             raise _fail("config_integrity_failed", "config_sha256_mismatch")
         if type(job_artifact_id) is not str or job_artifact_id != str(artifact.id):
             raise _fail("artifact_mismatch", "job_names_another_artifact")
+    if is_adapter_package(artifact.source_type, artifact.source_uri):
+        # FTF-0715-P3: a Factory adapter package is never the base of a training job.
+        raise _fail("base_is_adapter_package", "adapter_package_is_not_base_weights")
     if artifact.status != "ready":
         raise _fail("artifact_not_approved", "artifact_not_ready")
     try:

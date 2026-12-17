@@ -11654,10 +11654,18 @@ FTF-1006:
     model version (model_versions.tool_call_parser), `serving start` in both placements compiles it
     in only when the verified template still derives it, and readiness (ToolCallReadinessProbe via
     readiness_probe) needs one auto call, one forced call and a consumed tool result through the
-    serving address. The LITELLM half is still UNWIRED, disclosed: nothing calls the two-target
-    check on a live route yet, so there is no proving_symbol for the task. Real parser and template
-    output on a GPU is proven against a simulated engine and owed on real hardware (gpu-owed rows in
-    the PR descriptions).
+    serving address. FTF-1006-P3b: the LITELLM half is wired: `serving register`
+    (workers/deploy/gateway_registration.py) runs ToolCallCompatibility.check_gateway through the
+    organization's gateway on the gateway model id it has just registered and read back (the same auto call,
+    forced call and tool result, tagged as the registration probe, over the connection's outbound
+    policy); the alias is registered only when it passes, otherwise the gateway model is removed and
+    the removal verified against the gateway's own model list (gateway_tool_call_unverified, or
+    gateway_model_residue with the model id kept on the row). Proven live against the real LiteLLM
+    proxy, real OpenBao and real Postgres with the stand-in engine
+    (tests/integration/test_ftf_1006_p3b_tool_call_litellm.py), including a client's auto tool
+    request through the proxy. Real parser and template output on a GPU, through serving and
+    LiteLLM, is proven against a simulated engine and owed on real hardware (gpu-owed rows in the PR
+    descriptions).
   proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1006.py

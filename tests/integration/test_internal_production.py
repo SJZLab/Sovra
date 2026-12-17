@@ -1592,6 +1592,8 @@ WORKER_SECRETS = {
         ("database", "sovra_app"),
         ("objectStoreFactory", "access_key"),
         ("objectStoreFactory", "secret_key"),
+        # FTF-0715-P3: the adapter package key, the training worker's own (never evaluation's)
+        ("adapterPackage", "sse_c_key"),
     },
     "evaluation-worker": {
         ("database", "sovra_app"),
@@ -4264,6 +4266,7 @@ def create_secrets() -> dict[str, dict[str, str]]:
         "sovra-opensearch": {"admin_password": pw(), "argilla_password": pw()},
         "sovra-api": {"oidc_client_secret": pw(), "session_signing_key": secrets.token_hex(32)},
         "sovra-evaluation": {"sse_c_key": base64.b64encode(secrets.token_bytes(32)).decode()},
+        "sovra-adapter-package": {"sse_c_key": base64.b64encode(secrets.token_bytes(32)).decode()},
         # FTF-R008-P2c-U: the upload store's two identities (the chart reads the API's only; the
         # stand-in store holds both).
         UPLOAD_KEYRING: {
