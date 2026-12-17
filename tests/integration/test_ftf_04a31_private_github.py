@@ -407,21 +407,41 @@ def _build_app(session_factory: Any, principals: _Principals, bao_config: Any) -
         build_target_application_connection_router,
     )
 
-    auth = {
-        "principal_resolver": principals.principal_resolver,
-        "role_lookup": principals.role_lookup,
-    }
+    resolve, lookup = principals.principal_resolver, principals.role_lookup
     app = FastAPI()
     app.include_router(
         build_target_application_connection_router(
-            session_factory, secret_manager_config_factory=lambda: bao_config, **auth
+            session_factory,
+            principal_resolver=resolve,
+            role_lookup=lookup,
+            secret_manager_config_factory=lambda: bao_config,
         )
     )
-    app.include_router(build_github_repository_listing_router(session_factory, **auth))
-    app.include_router(build_github_branch_ref_router(session_factory, **auth))
-    app.include_router(build_github_source_snapshot_router(session_factory, **auth))
-    app.include_router(build_discovered_agent_candidate_router(session_factory, **auth))
-    app.include_router(build_discovered_agent_candidate_selection_router(session_factory, **auth))
+    app.include_router(
+        build_github_repository_listing_router(
+            session_factory, principal_resolver=resolve, role_lookup=lookup
+        )
+    )
+    app.include_router(
+        build_github_branch_ref_router(
+            session_factory, principal_resolver=resolve, role_lookup=lookup
+        )
+    )
+    app.include_router(
+        build_github_source_snapshot_router(
+            session_factory, principal_resolver=resolve, role_lookup=lookup
+        )
+    )
+    app.include_router(
+        build_discovered_agent_candidate_router(
+            session_factory, principal_resolver=resolve, role_lookup=lookup
+        )
+    )
+    app.include_router(
+        build_discovered_agent_candidate_selection_router(
+            session_factory, principal_resolver=resolve, role_lookup=lookup
+        )
+    )
     return app
 
 

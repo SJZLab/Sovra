@@ -17,7 +17,7 @@ GitHub App credentials. This proof shows, without them and without a network:
             minutes; a key that is not an RSA private key is refused
   WALK      the live proof's own `_walk`, driven against scripted Factory and GitHub answers (the
             create answer runs the real route's payload validation), passes on correct answers
-            and flags each of 12 wrong ones; a copy with any check weakened fails this
+            and flags each of 22 wrong ones; a copy with any check weakened fails this
   WIRING    the live proof checks the host and the repository before any call, checks GitHub's
             grant, checks `private` on the listing's own entry, and builds every router with its
             production defaults (no GitHub base-URL or policy override)
@@ -309,6 +309,14 @@ def _scene(**over: Any) -> dict[str, Any]:
         "captured": 1,
         "candidates": {"total": 0, "items": []},
         "foreign": 401,
+        "access_mode": None,
+        "has_credential": True,
+        "echo_token": False,
+        "bao_ref": _BAO_REF,
+        "resolve_status": 200,
+        "snapshot_status": 201,
+        "candidates_status": 200,
+        "capture_method": "github_resolved_commit",
     }
     scene.update(over)
     return scene
@@ -337,7 +345,7 @@ class _Conn:
 
     def execute(self, sql: str, params: dict[str, Any]) -> _Result:
         if "credential_secret_ref" in sql:
-            return _Result(_BAO_REF if params["i"] == _CONN else None)
+            return _Result(self.scene["bao_ref"] if params["i"] == _CONN else None)
         if "selected_branch" in sql:
             return _Result(self.scene["selected_branch"] if params["i"] == _CONN else None)
         if "from target_source_snapshots" in sql:
@@ -375,7 +383,7 @@ def _factory_call(scene: dict[str, Any]) -> Callable[..., tuple[int, Any]]:
         if method == "POST" and path == "/p":
             try:
                 _validate_connector_shape(
-                    connector_type=body.get("connector_type"),
+                    connector_type=str(body.get("connector_type")),
                     repository_url_redacted=validate_repository_url_or_none(
                         body.get("repository_url_redacted")
                     ),
@@ -383,11 +391,14 @@ def _factory_call(scene: dict[str, Any]) -> Callable[..., tuple[int, Any]]:
                 )
             except TargetApplicationConnectionValidationError as exc:
                 return 400, {"detail": str(exc)}
-            return 201, {
+            created = {
                 "id": _CONN,
-                "access_mode": body.get("access_mode"),
-                "has_credential": True,
+                "access_mode": scene["access_mode"] or body.get("access_mode"),
+                "has_credential": scene["has_credential"],
             }
+            if scene["echo_token"]:
+                created["credential"] = body.get("credential")
+            return 201, created
         if path == "/p/github-repositories":
             if body.get("credential") != _TOKEN:
                 return scene["foreign"], {}
@@ -397,16 +408,16 @@ def _factory_call(scene: dict[str, Any]) -> Callable[..., tuple[int, Any]]:
                 "has_next_page": False,
             }
         if path == "/p/github-resolve-ref" and body.get("ref") == _REF:
-            return 200, {"resolved_commit_sha": scene["resolved"]}
+            return scene["resolve_status"], {"resolved_commit_sha": scene["resolved"]}
         if path == f"/p/{_CONN}/github-source-snapshot" and body.get("ref") == scene["resolved"]:
-            return 201, {
+            return scene["snapshot_status"], {
                 "id": _SNAP,
                 "commit_sha": scene["snapshot_commit"],
                 "tree_hash": scene["snapshot_tree"],
-                "capture_method": "github_resolved_commit",
+                "capture_method": scene["capture_method"],
             }
         if path == f"/p/{_CONN}/snapshots/{_SNAP}/candidates":
-            return 200, scene["candidates"]
+            return scene["candidates_status"], scene["candidates"]
         return 404, {}
 
     return call
@@ -432,7 +443,7 @@ class _Smi:
         self.scene = scene
 
     def resolve_secret_ref(self, ref: str, *, config: Any) -> str | None:
-        return self.scene["secret"] if ref == _BAO_REF else None
+        return self.scene["secret"] if ref == self.scene["bao_ref"] else None
 
 
 def walk_problems(module: Any = None, **over: Any) -> list[str]:
@@ -485,6 +496,16 @@ WRONG_ANSWERS: list[tuple[str, dict[str, Any]]] = [
     ("a selection is recorded", {"selections": 1}),
     ("the capture record is not seen", {"captured": 0}),
     ("a foreign credential is accepted", {"foreign": 200}),
+    ("the create answer echoes the token", {"echo_token": True}),
+    ("the connection is not read-only", {"access_mode": "read_write"}),
+    ("the connection has no credential", {"has_credential": False}),
+    ("the stored ref is not an OpenBao ref", {"bao_ref": "vault://secret/conn-04a31"}),
+    ("the stored ref holds the token", {"bao_ref": f"openbao://secret/{_TOKEN}"}),
+    ("the resolved sha is not 40 hex", {"resolved": "A" * 40, "github_commit": "A" * 40}),
+    ("resolve-ref answers 201, not 200", {"resolve_status": 201}),
+    ("the snapshot answers 200, not 201", {"snapshot_status": 200}),
+    ("the snapshot capture method differs", {"capture_method": "local_copy"}),
+    ("the candidates listing answers 201, not 200", {"candidates_status": 201}),
 ]
 
 
@@ -609,9 +630,9 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
         "a router with a base-URL override",
         lambda: wiring_problems(
             TEXT.replace(
-                "build_github_repository_listing_router(session_factory, **auth)",
-                "build_github_repository_listing_router(session_factory,"
-                " github_api_base_url_factory=lambda: 'https://x', **auth)",
+                "build_github_repository_listing_router(\n",
+                "build_github_repository_listing_router(\n"
+                " github_api_base_url_factory=lambda: 'https://x',\n",
             )
         ),
     ),
