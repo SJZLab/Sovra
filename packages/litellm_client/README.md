@@ -78,6 +78,20 @@ after `serving start` reports ready. The rollout flow will call it (follow-up FT
   that cannot be read is `failed` `gateway_alias_unverified`, never taken as free. Two
   registrations of one alias racing between that read and the write are not excluded (the binding
   table's live-alias index excludes them per connection only).
+- **Recovery (FTF-1006-P3a-F1).** `python -m workers.deploy serving reconcile --organization-id O
+  --project-id P --deployment-id D --binding-id B` finishes one binding:
+  - a binding left `registering` (its process ended mid-registration) more than 15 minutes ago:
+    its gateway model `sovra-<binding>` is removed, verified against the gateway's model list, and
+    the binding is `failed` `gateway_registration_interrupted`, or `gateway_model_residue` with the
+    id when it cannot be shown gone;
+  - a younger one is refused (`binding_within_grace`), so a registration still running is never
+    touched;
+  - a `gateway_model_residue` binding has its model removed again while the gateway still lists it
+    (CLEARED once gone; audited, the row stays `failed`).
+
+  A second run on a finished binding changes nothing and gives the same answer. `serving start`
+  ending its own deployment (the engine exited, the startup timed out, a signal stopped it) now
+  unregisters it best effort, as `serving stop` does.
 - **Probe traffic is tagged.** Every probe request carries `user` and `metadata.tags` set to
   `sovra-registration-probe`, so the gateway's spend and usage logs show it as the Factory's
   registration probe, not as a tenant's traffic (the gateway strips both before the engine). It

@@ -12,12 +12,14 @@ info:
     FTF-0701-P3 implements and mounts in `apps/api/app/main.py`
     (`apps/api/app/training/training_experiment_routes.py`): create, list and
     get; and the one `training/estimate` operation FTF-0703-P1 implements and
-    mounts there (`apps/api/app/training/training_estimate_routes.py`).
+    mounts there (`apps/api/app/training/training_estimate_routes.py`); and the
+    one `training/runs/{job_id}/metrics` read FTF-0711-P3 implements and mounts
+    there (`apps/api/app/training/run_metrics_routes.py`).
     FTF-0701-P1 froze the domain contract with zero paths (the FTF-0902
-    precedent). Every other phase-07 route (`/training/runs/{id}`, `/metrics`,
-    `/cancel`, `/engine`) belongs to its own owner task (FTF-0711/0717,
-    FTF-0718, FTF-R003), which extends this file under the same `contracts:07`
-    lock. Declaring any of them now would be a placeholder endpoint (Law 11).
+    precedent). Every other phase-07 route (`/training/runs/{id}`, `/cancel`,
+    `/engine`) belongs to its own owner task (FTF-0717, FTF-0718, FTF-R003),
+    which extends this file under the same `contracts:07` lock. Declaring any
+    of them now would be a placeholder endpoint (Law 11).
 
     `TrainingConfigV1` and its nested shapes in `07-domain.schema.json` are the
     exact enums, bounds, allow-lists and error codes the module enforces; the
@@ -215,6 +217,67 @@ paths:
           $ref: '#/components/responses/Refused'
         '500':
           $ref: '#/components/responses/Refused'
+  /api/v1/organizations/{organization_id}/projects/{project_id}/training/runs/{job_id}/metrics:
+    parameters:
+      - name: organization_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: project_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Read one training run's numeric metrics and its actual cost
+      operationId: getTrainingRunMetrics
+      description: >-
+        Every member role may read. The job is the run until a training-run
+        table exists. Per publication generation the latest attempt (largest
+        fencing epoch, then latest write) is the generation's, `completed` only
+        when it recorded its end row; the other attempts are listed as partial
+        progress. Values are the trainer's own logged numbers only. The cost is
+        projected from the actual-cost ledger for every lease the run used; a
+        lease with no ledger row yet is `unreconciled`, never a zero cost. A
+        missing run, a run of another project or organization and a missing
+        project are the same 404 `not_found`. More stored points than the bound
+        is 422 `too_many_points` (ask for one `generation`).
+      parameters:
+        - name: generation
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000000
+      responses:
+        '200':
+          description: The run's generations and its cost.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrainingRunMetrics'
+        '400':
+          $ref: '#/components/responses/Refused'
+        '401':
+          $ref: '#/components/responses/NotAuthenticated'
+        '403':
+          $ref: '#/components/responses/Refused'
+        '404':
+          $ref: '#/components/responses/Refused'
+        '422':
+          $ref: '#/components/responses/Refused'
+        '500':
+          $ref: '#/components/responses/Refused'
 components:
   schemas:
     TrainingConfigV1:
@@ -237,6 +300,8 @@ components:
       $ref: './../jsonschema/07-domain.schema.json#/$defs/TrainingEstimateRequest'
     TrainingEstimate:
       $ref: './../jsonschema/07-domain.schema.json#/$defs/TrainingEstimate'
+    TrainingRunMetrics:
+      $ref: './../jsonschema/07-domain.schema.json#/$defs/TrainingRunMetrics'
   responses:
     NotAuthenticated:
       description: No authenticated session.

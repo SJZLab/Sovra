@@ -16,7 +16,8 @@ epoch.
   receipt's remaining steps and evaluations, the preflight peak memory and the attempt's `end`
   row (step = the last global step), all in one write.
 - A refusal (`stale_epoch`, `lease_not_active`, `attempt_complete`, ...), a database or
-  transport fault (`metrics_store_unavailable`, its class logged, never its content) or any other
+  transport fault (`metrics_store_unavailable`: an OperationalError or InterfaceError of the
+  driver or an OSError, its class logged, never its content) or any other
   error (`metrics_internal_error`) stops the attempt's reporting; it is reported as `metrics`
   (REFUSED / FAILED, typed, content-free) and never changes the run's status, exit code or
   receipt. A run that FAILED keeps what it reported
@@ -34,7 +35,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from workers.training import worker_heartbeat as wh
 from workers.training.adapters.axolotl_adapter.supervisor import (
@@ -149,8 +150,12 @@ class MetricsIngest:
         except wh.HeartbeatRefused as refused:
             self.stopped = {"status": "REFUSED", "code": f"metrics_{refused.code}"}
             return
-        except (SQLAlchemyError, OSError) as fault:
-            # A9: the database or the connection to it -- the class only, never its content.
+        except (OperationalError, InterfaceError, OSError) as fault:
+            # A9: the database or the connection to it (an operational or interface error of the
+            # driver, or the socket) -- the class only, never its content. Any other database
+            # error (a ProgrammingError, an IntegrityError such as a foreign key) is a defect of
+            # this worker or its schema, never an outage: it falls through to
+            # metrics_internal_error below (FTF-0711-P2 certification, P2-A1).
             _LOG.warning("run metrics store unavailable: %s", type(fault).__name__)
             self.stopped = {"status": "FAILED", "code": "metrics_store_unavailable"}
             return

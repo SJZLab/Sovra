@@ -56,7 +56,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 API_ROOT = ROOT / "apps" / "api"
 
 # Routes create_app() registers. A change is a reviewed edit here, never a silent loss.
-EXPECTED_ROUTES = 150
+EXPECTED_ROUTES = 151
 
 CLASSES = frozenset({"no_await_db", "no_await_net", "awaits_then_blocks", "truly_async"})
 
