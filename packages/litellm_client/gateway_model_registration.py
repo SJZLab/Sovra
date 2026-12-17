@@ -54,6 +54,7 @@ from packages.security.url_policy import ConnectionPolicy
 __all__ = [
     "GatewayAnswer",
     "gateway_http",
+    "model_listed",
     "register_model",
     "registration_body",
     "remove_model",
@@ -264,6 +265,19 @@ def remove_model(
     if status == 200 and _listed(info, gateway_model_id) is False:
         return GatewayAnswer("unregistered")
     return GatewayAnswer("failed", MODEL_RESIDUE)
+
+
+def model_listed(
+    *, base_url: str, management_key: str, policy: ConnectionPolicy, gateway_model_id: str
+) -> bool | None:
+    """FTF-1006-P3a-F1: whether the gateway's own model list holds this id (`GET /model/info`);
+    None when the list cannot be read. Read-only: `serving reconcile` asks before it deletes, so a
+    second run on a removed model deletes nothing."""
+    try:
+        status, info = _call(base_url, _INFO, policy, management_key)
+    except (OutboundPolicyError, OutboundGuardError, HTTPException):
+        return None
+    return _listed(info, gateway_model_id) if status == 200 else None
 
 
 def gateway_http(policy: ConnectionPolicy) -> Callable[..., tuple[int, bytes]]:

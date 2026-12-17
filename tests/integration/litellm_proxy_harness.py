@@ -55,6 +55,7 @@ class Proxy:
     master_key: str
     ca_bundle: Path  # the system bundle plus this run's CA
     port: int
+    database: str = ""  # the proxy's own database URL (FTF-1006-P3a-F1: its spend logs)
 
 
 def free_port() -> int:
@@ -159,7 +160,9 @@ def running_proxy(directory: Path, admin_dsn: str) -> Iterator[Proxy]:
     log = open(directory / "proxy.log", "wb")  # noqa: SIM115 -- closed in finally
     name = f"sovra-litellm-{secrets.token_hex(4)}"
     process: subprocess.Popen[bytes] | None = None
-    proxy = Proxy(f"https://127.0.0.1:{port}", master_key, _bundle(tls["ca"], directory), port)
+    proxy = Proxy(
+        f"https://127.0.0.1:{port}", master_key, _bundle(tls["ca"], directory), port, database
+    )
     try:
         if image:
             command = [
