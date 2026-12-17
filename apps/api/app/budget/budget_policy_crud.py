@@ -245,11 +245,11 @@ def create_budget_policy(
     )
     session.add(policy)
     try:
-        with session.begin_nested():
-            session.flush()
+        session.flush()
     except IntegrityError as exc:
         # Two creates for one project at once: both saw no policy, the unique constraint lets one
-        # in, and the other is the same refusal as a create after the fact (FTF-LOOP2-B1).
+        # in, and the other is the same refusal as a create after the fact (FTF-LOOP2-B1). The
+        # request's transaction is rolled back as the refusal leaves the session scope.
         name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
         if name == "uq_budget_policies_project_id":
             raise BudgetPolicyStateError(
