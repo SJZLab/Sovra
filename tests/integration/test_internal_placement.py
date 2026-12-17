@@ -136,6 +136,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -4455,7 +4456,8 @@ EOF""",
 
     # P11 (FTF-R008-P1b) the workers run from the Factory image as command-line jobs: the training
     # worker reaches its own object store and still reports BLOCKED without an NVIDIA GPU (exit 3,
-    # never faked); the evaluation worker reaches Postgres as sovra_app and refuses an unknown suite.
+    # never faked); the evaluation worker reaches Postgres as sovra_worker (FTF-R008-P3c) and refuses an
+    # unknown suite.
     run = compose(
         env,
         "run",
@@ -4541,7 +4543,7 @@ EOF""",
     )
     live_check(
         "P11",
-        "evaluation worker: reads the suite through Postgres as sovra_app; an unknown one is not_found (exit 3, blocked)",
+        "evaluation worker: reads the suite through Postgres as sovra_worker; an unknown one is not_found (exit 3, blocked)",
         run.returncode == 3
         and '"code": "not_found"' in run.stdout
         and '"status": "blocked"' in run.stdout,
@@ -4566,9 +4568,140 @@ EOF""",
     # store's refusals; P15 its CSP, CORS rule and egress.
     upload_live_checks(env, secrets_env)
 
+    # P19 (FTF-R008-P3c) the workers' and the upload sweeper's own roles, from their own images;
+    # the deployed upload sweeper aborts an expired upload and keeps a current one. It needs P14's
+    # upload session as its organisation, so it runs after P14.
+    worker_roles_live_checks(env)
+
     # P17 (FTF-R008-P3a) Argilla started with Redis stopped keeps the password out of its log; the
     # supervisor removed, it does not (RED). It stops Redis, so it runs last.
     argilla_redaction_live_checks(env, secrets_env)
+
+
+def worker_roles_live_checks(env: dict[str, str]) -> None:
+    """P19 (FTF-R008-P3c): each probe runs in the deployed service's own image, with its own
+    secret files and networks (`docker compose run --no-deps`), so it proves what that process can
+    do. The fixture rows are written by the cluster's superuser over its own socket."""
+    import worker_roles_live as wl
+
+    base = ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE)]
+
+    def run_py(service: str, code: str, extra: dict[str, str]) -> str:
+        args = [*base, "run", "--rm", "--no-deps", "-T"]
+        for k, v in extra.items():
+            args += ["-e", f"{k}={v}"]
+        out = sh([*args, "--entrypoint", "python", service, "-c", code], env=env, timeout=300)
+        return out.stdout + out.stderr
+
+    for service, role in (
+        ("training-worker", WORKER_ROLE),
+        ("upload-sweeper", UPLOAD_SWEEPER_ROLE),
+    ):
+        output = run_py(
+            service,
+            wl.DB_PROBE,
+            {
+                "SOVRA_PROBE_ROLE": role,
+                "SOVRA_PROBE_SECRET": f"/run/secrets/sovra_db_{role}",
+                "SOVRA_PROBE_HOST": "postgres",
+                "SOVRA_PROBE_CASES": json.dumps(wl.db_cases(role)),
+            },
+        )
+        for label, ok, detail in wl.judge_db(role, output):
+            live_check("P19", f"{service}: {label}", ok, detail)
+
+    def psql(statement: str) -> subprocess.CompletedProcess[str]:
+        return compose(
+            env,
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "factory",
+            "-At",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            statement,
+            timeout=120,
+        )
+
+    # The running service: up, never restarted, and its sweeps report.
+    cid = running_containers(env).get("upload-sweeper")
+    state = (
+        sh(
+            ["docker", "inspect", "-f", "{{.RestartCount}} {{.State.Status}}", cid],
+            env=env,
+            timeout=60,
+        )
+        if cid
+        else None
+    )
+    logs = compose(env, "logs", "--no-color", "upload-sweeper", timeout=120)
+    live_check(
+        "P19",
+        "the upload sweeper runs, has not restarted, and its sweep reported",
+        state is not None
+        and state.stdout.strip() == "0 running"
+        and "upload sweeper: listed=" in logs.stdout,
+        ((state.stdout if state else None), logs.stdout[-600:]),
+    )
+    # An existing organisation's upload (P14's), its project and source connection.
+    found = psql(
+        "SELECT organization_id, project_id, dataset_source_connection_id, object_key FROM dataset_upload_sessions WHERE created_by <> 'p3c-live' LIMIT 1"
+    )
+    parts = found.stdout.strip().split("|")
+    if found.returncode != 0 or len(parts) != 4:
+        live_check(
+            "P19",
+            "an upload session exists to stage the sweep against (P14 ran)",
+            False,
+            (found.stdout, found.stderr),
+        )
+        return
+    org, project, connection, object_key = parts
+    for label, ok, detail in wl.judge_s3(
+        run_py("upload-sweeper", wl.S3_PROBE, {"SOVRA_PROBE_KEY": object_key})
+    ):
+        live_check("P19", label, ok, detail)
+    expired, fresh = str(uuid.uuid4()), str(uuid.uuid4())
+    made = psql(wl.session_rows_sql(org, project, connection, expired, fresh))
+    keys = [wl.session_key(org, project, expired), wl.session_key(org, project, fresh)]
+    staged = run_py("factory-api", wl.STAGE_UPLOADS, {"SOVRA_PROBE_KEYS": json.dumps(keys)})
+    live_check(
+        "P19",
+        "fixture: an expired and a current upload session, each with a multipart upload in progress",
+        made.returncode == 0 and f'"listed": {json.dumps(sorted(keys))}' in staged,
+        (made.stderr[-300:], staged[-600:]),
+    )
+    once = sh(
+        [
+            *base,
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "-e",
+            "SOVRA_UPLOAD_SWEEP_ONCE=1",
+            "upload-sweeper",
+        ],
+        env=env,
+        timeout=300,
+    )
+    after = run_py("factory-api", wl.LIST_UPLOADS, {})
+    live_check(
+        "P19",
+        "one sweep as the deployed service aborts the expired upload and keeps the current one",
+        once.returncode == 0
+        and "aborted=" in once.stdout
+        and "aborted=0 " not in once.stdout
+        and keys[0] not in after
+        and keys[1] in after,
+        (once.returncode, once.stdout[-400:], once.stderr[-400:], after[-600:]),
+    )
 
 
 def argilla_redaction_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None:

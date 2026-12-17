@@ -4909,6 +4909,139 @@ def upload_live(creds: dict[str, dict[str, str]], tag: str) -> None:
     )
 
 
+# -- L26 (FTF-R008-P3c): the restricted worker roles, from the deployed pods ------------------------
+
+
+def worker_roles_live() -> None:
+    """L26 (FTF-R008-P3c): each probe runs in a deployed pod with that pod's own Secret files,
+    environment (libpq's TLS settings) and NetworkPolicy position: sovra_worker from the orphan
+    sweeper (the role every worker template mounts), sovra_upload_sweeper and the sweeper's upload
+    identity from the upload sweeper. The fixture rows are written by the stand-in's superuser over
+    its own socket; the sweep runs once in the upload sweeper's own pod."""
+    import uuid
+
+    import worker_roles_live as wl
+
+    def run_py(target: str, code: str, extra: dict[str, str], timeout: float = 180) -> str:
+        args = [f"{k}={v}" for k, v in extra.items()]
+        out = kube(
+            "exec",
+            "-i",
+            f"deploy/{target}",
+            "--",
+            "env",
+            *args,
+            "python",
+            "-",
+            inp=code,
+            timeout=timeout,
+        )
+        return out.stdout + out.stderr
+
+    for target, role in (
+        ("orphan-sweeper", "sovra_worker"),
+        ("upload-sweeper", "sovra_upload_sweeper"),
+    ):
+        output = run_py(
+            target,
+            wl.DB_PROBE,
+            {
+                "SOVRA_PROBE_ROLE": role,
+                "SOVRA_PROBE_SECRET": f"/run/secrets/sovra_db_{role}",
+                "SOVRA_PROBE_CASES": json.dumps(wl.db_cases(role)),
+            },
+        )
+        for label, ok, detail in wl.judge_db(role, output):
+            live_check("L26", f"{target}: {label}", ok, detail)
+
+    def psql(statement: str) -> subprocess.CompletedProcess[str]:
+        return kube(
+            "exec",
+            "-i",
+            "statefulset/postgres",
+            "--",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "factory",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-At",
+            inp=statement,
+            timeout=120,
+        )
+
+    ready = kube("rollout", "status", "deploy/upload-sweeper", "--timeout=180s")
+    restarts = kube(
+        "get",
+        "pods",
+        "-l",
+        f"app.kubernetes.io/instance={RELEASE},app.kubernetes.io/name=upload-sweeper",
+        "-o",
+        "jsonpath={.items[*].status.containerStatuses[*].restartCount}",
+    )
+    logs = kube("logs", "deploy/upload-sweeper", "--tail=40")
+    live_check(
+        "L26",
+        "the upload sweeper rolled out, has not restarted, and its sweep reported",
+        ready.returncode == 0
+        and restarts.stdout.strip() == "0"
+        and "upload sweeper: listed=" in logs.stdout,
+        (ready.stdout[-200:], restarts.stdout, logs.stdout[-600:]),
+    )
+    found = psql(
+        "SELECT organization_id, project_id, dataset_source_connection_id, object_key "
+        "FROM dataset_upload_sessions WHERE created_by <> 'p3c-live' AND status = 'verified' LIMIT 1;"
+    )
+    parts = found.stdout.strip().split("|")
+    if found.returncode != 0 or len(parts) != 4:
+        live_check(
+            "L26",
+            "a verified upload session exists to stage the sweep against (L19 ran)",
+            False,
+            (found.stdout, found.stderr),
+        )
+        return
+    org, project, connection, object_key = parts
+    for label, ok, detail in wl.judge_s3(
+        run_py("upload-sweeper", wl.S3_PROBE, {"SOVRA_PROBE_KEY": object_key})
+    ):
+        live_check("L26", label, ok, detail)
+    expired, fresh = str(uuid.uuid4()), str(uuid.uuid4())
+    made = psql(wl.session_rows_sql(org, project, connection, expired, fresh))
+    keys = [wl.session_key(org, project, expired), wl.session_key(org, project, fresh)]
+    staged = run_py("factory-api", wl.STAGE_UPLOADS, {"SOVRA_PROBE_KEYS": json.dumps(keys)})
+    live_check(
+        "L26",
+        "fixture: an expired and a current upload session, each with a multipart upload in progress",
+        made.returncode == 0 and f'"listed": {json.dumps(sorted(keys))}' in staged,
+        (made.stderr[-300:], staged[-600:]),
+    )
+    # One sweep in the upload sweeper's own pod: its entry script, its secrets, its egress.
+    once = kube(
+        "exec",
+        "deploy/upload-sweeper",
+        "--",
+        "env",
+        "SOVRA_UPLOAD_SWEEP_ONCE=1",
+        "/bin/sh",
+        "/srv/sovra/infra/internal/factory/upload_sweeper.sh",
+        timeout=300,
+    )
+    after = run_py("factory-api", wl.LIST_UPLOADS, {})
+    live_check(
+        "L26",
+        "one sweep in the deployed upload sweeper aborts the expired upload and keeps the current one",
+        once.returncode == 0
+        and "aborted=" in once.stdout
+        and "aborted=0 " not in once.stdout
+        and keys[0] not in after
+        and keys[1] in after,
+        (once.returncode, once.stdout[-400:], once.stderr[-400:], after[-600:]),
+    )
+
+
 # -- L22 (FTF-R008-P2c-MA): a real browser's upload under the shipped CSP ---------------------------
 
 L22_OUTSIDE = "https://sovra-outside.invalid:8333"
@@ -9450,6 +9583,8 @@ def run_live() -> int:
         install(tag, extra)
         live(creds)
         upload_live(creds, tag)
+        # FTF-R008-P3c: after L19 (it stages its sweep against L19's upload session).
+        worker_roles_live()
         browser_upload_live(creds)
         provided_links()
         dns_live()

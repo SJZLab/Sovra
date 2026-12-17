@@ -41,6 +41,11 @@ if [ -n "${SOVRA_UPLOAD_CA_FILE:-}" ]; then
 	export SSL_CERT_FILE
 fi
 cd /srv/sovra/apps/api
+# SOVRA_UPLOAD_SWEEP_ONCE=1: one sweep, exiting with its code (an operator's own scheduler, or a
+# check that runs one sweep on demand).
+if [ "${SOVRA_UPLOAD_SWEEP_ONCE:-}" = 1 ]; then
+	exec python -m app.datasets.upload_sweeper
+fi
 while :; do
 	code=0
 	python -m app.datasets.upload_sweeper || code=$?
