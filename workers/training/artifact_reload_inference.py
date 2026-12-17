@@ -37,7 +37,9 @@ factory-trained, whose artifact is a `private_s3` package: anything else is `not
 the approved root it is given only when it is one of the serving roots, refuses when a copy of the
 package already sits under ANOTHER serving root (`materialised_copy_ambiguous`: approval needs
 exactly one), and records the outcome as one content-free audit event (`adapter_package.materialise`
-or `adapter_package.materialise_failed`) by the training worker.
+or `adapter_package.materialise_failed`) by the training worker. A refusal stands even when the
+database will not take its audit event; a success whose audit event is not written is
+`registry_unavailable` (the verified copy stays and a re-run reuses it).
 """
 
 from __future__ import annotations
@@ -53,6 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.artifacts.adapter_package_identity import is_adapter_package, materialised_location
@@ -94,6 +97,7 @@ MATERIALISE_ERROR_CODES: Final = (
     "package_invalid",
     "package_storage_unavailable",
     "package_verify_failed",
+    "registry_unavailable",
 )
 _FILE_MODE: Final = 0o640
 AUDIT_MATERIALISED: Final = "adapter_package.materialise"
@@ -356,26 +360,32 @@ def materialise_version(
             client=client,
         )
     except MaterialiseError as refused:
+        # the refusal stands even when the database does not take its audit event
+        with contextlib.suppress(SQLAlchemyError):
+            _audit(
+                session_factory,
+                context,
+                actor,
+                AUDIT_MATERIALISE_FAILED,
+                model_version_id,
+                {"project_id": str(project_id), "failure_code": refused.code},
+            )
+        raise
+    try:
         _audit(
             session_factory,
             context,
             actor,
-            AUDIT_MATERIALISE_FAILED,
+            AUDIT_MATERIALISED,
             model_version_id,
-            {"project_id": str(project_id), "failure_code": refused.code},
+            {
+                "project_id": str(project_id),
+                "location": done.location,
+                "weights_digest": done.weights_digest,
+                "written": done.written,
+            },
         )
-        raise
-    _audit(
-        session_factory,
-        context,
-        actor,
-        AUDIT_MATERIALISED,
-        model_version_id,
-        {
-            "project_id": str(project_id),
-            "location": done.location,
-            "weights_digest": done.weights_digest,
-            "written": done.written,
-        },
-    )
+    except SQLAlchemyError:
+        # the copy is verified and stays (a re-run reuses it); the outcome is not reported done
+        raise MaterialiseError("registry_unavailable", "audit_event_not_written") from None
     return done

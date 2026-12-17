@@ -586,6 +586,30 @@ def version_suite() -> None:
                     f"V2 {label}: one materialise_failed audit event with the code",
                     len(after) == failed + 1 and after[-1].details_json.get("failure_code") == code,
                 )
+        real_audit = ari._audit
+
+        def unwritable(*args: Any, **kwargs: Any) -> None:
+            from sqlalchemy.exc import OperationalError
+
+            raise OperationalError("INSERT", {}, Exception("database gone"))
+
+        ari_any: Any = ari
+        ari_any._audit = unwritable
+        try:
+            expect(
+                "V4 a refusal whose audit the database will not take is still the refusal",
+                functools.partial(run, approved_root=scratch("x")),
+                "approved_root_not_a_serving_root",
+                "root_is_not_configured",
+            )
+            expect(
+                "V5 a success whose audit is not written is not reported done",
+                run,
+                "registry_unavailable",
+                "audit_event_not_written",
+            )
+        finally:
+            ari_any._audit = real_audit
         shutil.copytree(root / done.location, other / done.location)
         expect(
             "V3 a copy under another serving root makes it ambiguous",
