@@ -235,10 +235,8 @@ class Store:
         latest = next(
             (a for b, a in reversed(self.audits) if b == row.id and a in gr_audit_only()), None
         )
-        if row.failure_code == gr.MODEL_RESIDUE:
+        if row.failure_code in (gr.MODEL_RESIDUE, gr.INTERRUPTED):
             return [] if latest == gr.RESIDUE_CLEARED else [row.id]
-        if row.failure_code == gr.INTERRUPTED and latest == gr.RESIDUE_REMAINS:
-            return [row.id]
         return []
 
 
@@ -340,8 +338,11 @@ def test_reconcile_interrupted() -> None:
     gateway.log.clear()
     second = run(store, gateway)
     check(
-        "a second run on the finished binding: the same answer, nothing touched (no gateway call, no write)",
-        second == first and gateway.log == [] and len(store.finished) == 1 and store.audits == [],
+        "a second run on the finished binding: the same answer, nothing touched (no gateway call, no write); the first run recorded residue_cleared once (F2)",
+        second == first
+        and gateway.log == []
+        and len(store.finished) == 1
+        and store.audits == [(row.id, gr.RESIDUE_CLEARED)],
     )
     row = Binding(uuid.uuid4())
     store, gateway = Store(row), Gateway({"other"})

@@ -207,10 +207,12 @@ def residue_bindings(
     retried by unregister, stop and reconcile.
 
     FTF-1006-P3a-F2 (ADV-3): `failed` is final, so a residue's progress is in its audit rows. A
-    `gateway_model_residue` binding is pending until its latest residue audit is `residue_cleared`;
-    an interrupted binding is pending only while its latest residue audit is `residue_remains` (a
-    reconcile that claimed it could not show its model gone). Read as the tenant-scoped app role:
-    another organization's bindings and audit rows are invisible by row-level security."""
+    `gateway_model_residue` or interrupted binding is pending until its latest residue audit is
+    `residue_cleared`: a model is only ever taken as gone once a removal or a parsed gateway list
+    showed it, so a reconcile that claimed a row and then failed (a crash, a store or gateway
+    error) before showing it gone leaves the row pending, never silently finished (Law 17). Read
+    as the tenant-scoped app role: another organization's bindings and audit rows are invisible by
+    row-level security."""
     statement = select(GatewayAliasBinding.id, GatewayAliasBinding.failure_code).where(
         GatewayAliasBinding.organization_id == context.organization_id,
         GatewayAliasBinding.deployment_id == deployment_id,
@@ -221,7 +223,7 @@ def residue_bindings(
     )
     rows = list(execute_tenant_scoped(session, context.organization_id, statement))
     pending: list[uuid.UUID] = []
-    for binding_id, failure_code in rows:
+    for binding_id, _failure_code in rows:
         latest = execute_tenant_scoped(
             session,
             context.organization_id,
@@ -235,10 +237,7 @@ def residue_bindings(
             .order_by(AuditEvent.created_at.desc())
             .limit(1),
         ).scalar()
-        if failure_code == "gateway_model_residue":
-            if latest != "gateway_alias_binding.residue_cleared":
-                pending.append(binding_id)
-        elif latest == "gateway_alias_binding.residue_remains":
+        if latest != "gateway_alias_binding.residue_cleared":
             pending.append(binding_id)
     return pending
 

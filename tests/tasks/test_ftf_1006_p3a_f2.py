@@ -271,6 +271,7 @@ def test_adv2_reconcile_claims_first() -> None:
 class RegisterStore:
     final_lost: bool = False
     refuse_lost: bool = False
+    tool_calls_value: str = gr.NOT_SERVED
     finished: list[dict[str, Any]] = field(default_factory=list)
 
     def deployment(self, project_id: Any, deployment_id: Any) -> Any:
@@ -280,7 +281,7 @@ class RegisterStore:
         return _connection()
 
     def tool_calls(self, project_id: Any, model_version_id: Any) -> str:
-        return gr.NOT_SERVED
+        return self.tool_calls_value
 
     def begin(self, **fields: Any) -> uuid.UUID:
         return BINDING
@@ -438,22 +439,115 @@ def test_adv3_cleared_not_rechecked() -> None:
         and store.audits == [(gone.id, gr.RESIDUE_CLEARED)]
         and store.residues(DEPLOYMENT) == [],
     )
-    interrupted = f1.Binding(uuid.uuid4(), state="failed", failure_code=gr.INTERRUPTED, age_s=0.0)
-    store, gateway = f1.Store(interrupted), f1.Gateway({f"sovra-{interrupted.id}"})
+    cleared = f1.Binding(uuid.uuid4(), state="failed", failure_code=gr.INTERRUPTED, age_s=0.0)
+    store, gateway = f1.Store(cleared), f1.Gateway({f"sovra-{cleared.id}"})
+    store.audits.append((cleared.id, gr.RESIDUE_CLEARED))
     check(
-        "ADV-3: an interrupted row with no pending residue is RECONCILED, nothing touched",
+        "ADV-3: an interrupted row already cleared (residue_cleared) is RECONCILED, nothing touched",
         f1.run(store, gateway)
-        == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(interrupted.id))
+        == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(cleared.id))
         and gateway.log == [],
     )
-    store.audits.append((interrupted.id, gr.RESIDUE_REMAINS))
-    outcome = f1.run(store, gateway)
+    for latest in (None, gr.RESIDUE_REMAINS):
+        interrupted = f1.Binding(
+            uuid.uuid4(), state="failed", failure_code=gr.INTERRUPTED, age_s=0.0
+        )
+        model = f"sovra-{interrupted.id}"
+        store, gateway = f1.Store(interrupted), f1.Gateway({model})
+        if latest is not None:
+            store.audits.append((interrupted.id, latest))
+        check(
+            f"ADV-3: an interrupted row with no residue_cleared (latest residue audit {latest}) is pending",
+            store.residues(DEPLOYMENT) == [interrupted.id],
+        )
+        outcome = f1.run(store, gateway)
+        check(
+            f"ADV-3: ... and is retried: its model removed, RECONCILED, residue_cleared recorded (latest {latest})",
+            outcome == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(interrupted.id))
+            and model not in gateway.ids
+            and store.audits[-1] == (interrupted.id, gr.RESIDUE_CLEARED)
+            and store.residues(DEPLOYMENT) == [],
+        )
+
+
+def test_claim_then_failure_is_retried() -> None:
+    """Pre-review round 1 (blocking): a reconcile that claims the row and then fails before it
+    shows the model gone (a store, secret or gateway error, or the process killed) must leave the
+    row pending, so the next run retries the gateway instead of answering RECONCILED (Law 17)."""
+
+    class Flaky(f1.Store):
+        failures = 1
+
+        def connection(self, connection_id: Any) -> f1.Connection:
+            if Flaky.failures:
+                Flaky.failures -= 1
+                raise RuntimeError("store_unavailable")
+            return super().connection(connection_id)
+
+    row = f1.Binding(uuid.uuid4())
+    model = f"sovra-{row.id}"
+    store, gateway = Flaky(row), f1.Gateway({model})
+    try:
+        f1.run(store, gateway)
+        check("claim then failure: the first reconcile fails after its claim", False)
+    except RuntimeError:
+        check(
+            "claim then failure: the first reconcile fails after its claim (row claimed interrupted, model still in the gateway)",
+            row.state == "failed" and row.failure_code == gr.INTERRUPTED and model in gateway.ids,
+        )
     check(
-        "ADV-3: an interrupted row whose latest residue audit is residue_remains is retried: removed and CLEARED",
-        outcome.status == "CLEARED"
-        and f"sovra-{interrupted.id}" not in gateway.ids
-        and store.audits[-1] == (interrupted.id, gr.RESIDUE_CLEARED)
-        and store.residues(DEPLOYMENT) == [],
+        "claim then failure: the claimed row is pending (no residue_cleared yet)",
+        store.residues(DEPLOYMENT) == [row.id],
+    )
+    second = f1.run(store, gateway)
+    check(
+        "claim then failure: the next reconcile retries the gateway: the model is removed, RECONCILED, residue_cleared",
+        second == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(row.id))
+        and model not in gateway.ids
+        and store.audits == [(row.id, gr.RESIDUE_CLEARED)],
+    )
+    # the same when the residue audit itself cannot be written, or the list raises
+    for label in ("audit write fails", "list raises"):
+        row = f1.Binding(uuid.uuid4())
+        model = f"sovra-{row.id}"
+
+        @dataclass
+        class Broken(f1.Store):
+            fail_audit: bool = False
+
+            def audit(self, binding_id: uuid.UUID, action: str) -> None:
+                if self.fail_audit and action == gr.RESIDUE_REMAINS:
+                    raise RuntimeError("store_unavailable")
+                super().audit(binding_id, action)
+
+        broken = Broken(row, fail_audit=label == "audit write fails")
+        gateway = f1.Gateway({model}, delete_works=False)
+        listed = gateway.listed
+        if label == "list raises":
+            gateway.listed = lambda **kw: (_ for _ in ()).throw(ValueError("boom"))  # type: ignore[method-assign]
+        try:
+            f1.run(broken, gateway)
+        except (RuntimeError, ValueError):
+            pass
+        gateway.listed = listed  # type: ignore[method-assign]
+        check(
+            f"claim then failure ({label}): the claimed row stays pending, so unregister, stop and reconcile retry it",
+            broken.residues(DEPLOYMENT) == [row.id],
+        )
+
+
+def test_register_lost_residue_keeps_code() -> None:
+    outcome, removed = _register(
+        RegisterStore(refuse_lost=True, tool_calls_value="served"),
+        remove_state="failed",
+        gateway_probe=lambda *a: (_ for _ in ()).throw(RuntimeError("probe down")),
+    )
+    check(
+        "a failed probe whose removal fails, then a finish lost to a reconcile claim: FAILED gateway_model_residue with the model id (the known residue is not dropped)",
+        outcome.status == "FAILED"
+        and outcome.code == gr.MODEL_RESIDUE
+        and outcome.gateway_model_id == f"sovra-{BINDING}"
+        and removed == [f"sovra-{BINDING}"],
     )
 
 
@@ -464,6 +558,8 @@ def main() -> None:
         test_adv2_register_backs_out,
         test_grace_bound,
         test_adv3_cleared_not_rechecked,
+        test_claim_then_failure_is_retried,
+        test_register_lost_residue_keeps_code,
     ):
         fn()
     if FAILURES:

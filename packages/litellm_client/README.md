@@ -91,8 +91,9 @@ after `serving start` reports ready. The rollout flow will call it (follow-up FT
     touched. The 15 minutes stay at least 5 minutes above the longest a registration can run
     (three probe requests of 120 s and eight other gateway calls of 15 s: 8 minutes), pinned by a
     test against the client's own timeouts;
-  - a pending residue (a `gateway_model_residue` binding, or an interrupted one with a
-    `residue_remains` audit) has its model removed again while the gateway still lists it (CLEARED
+  - a pending residue (a `gateway_model_residue` or interrupted binding without a
+    `residue_cleared` audit: a reconcile that failed after its claim is retried, never taken as
+    done) has its model removed again while the gateway still lists it (CLEARED
     once gone, with a `residue_cleared` audit; the row stays `failed`). Once cleared it is never
     re-checked by unregister, stop or reconcile.
 

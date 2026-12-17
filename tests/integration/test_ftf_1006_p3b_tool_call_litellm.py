@@ -52,8 +52,7 @@ output, through LiteLLM, is real-GPU evidence (owed, docs/certifications/gpu-owe
    `failed gateway_registration_interrupted`; a second run on either gives the same answer; a
    registration inside the grace period is refused and untouched.
 5d. FTF-1006-P3a-F2 (ADV-3), on Postgres as the app role: a residue is pending until a
-   `residue_cleared` audit follows it; an interrupted binding only while its latest residue audit
-   is `residue_remains`; another organization sees neither the residue nor the binding, and its
+   `residue_cleared` audit follows it, an interrupted (claimed) binding too; another organization sees neither the residue nor the binding, and its
    audit cannot clear this organization's residue. A cleared residue is not retried by the stop.
 6. A version without a recorded parser is REGISTERED without the probe (`tool_calls:
    not_served`; no tool request reached the engine); `serving unregister` removes it.
@@ -704,12 +703,12 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             )
             claimed = failed_row("gateway_registration_interrupted", "acme/claimed")
             check(
-                "ADV-3: an interrupted binding with no residue audit is not pending",
-                claimed not in store1.residues(row[0]),
+                "ADV-3: a claimed (interrupted) binding with no residue_cleared is pending: a reconcile that failed after its claim is retried, never taken as done",
+                claimed in store1.residues(row[0]),
             )
             store1.audit(claimed, gr.RESIDUE_REMAINS)
             check(
-                "ADV-3: an interrupted binding whose latest residue audit is residue_remains is pending",
+                "ADV-3: residue_remains keeps the interrupted binding pending",
                 claimed in store1.residues(row[0]),
             )
             store1.audit(claimed, gr.RESIDUE_CLEARED)

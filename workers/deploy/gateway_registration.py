@@ -227,7 +227,12 @@ def register(
         except Exception as exc:
             if not _lost_race(exc):
                 raise
-            # FTF-1006-P3a-F2: a reconcile claimed the row (interrupted) and owns its cleanup
+            # FTF-1006-P3a-F2: a reconcile claimed the row (interrupted); the row stays pending
+            # until a removal shows its model gone. A known residue keeps its code and model id.
+            if code == MODEL_RESIDUE:
+                return RegistrationOutcome(
+                    "FAILED", MODEL_RESIDUE, str(binding), alias, model_id, cause=cause
+                )
             return RegistrationOutcome("FAILED", INTERRUPTED, str(binding), alias, cause=cause)
         return RegistrationOutcome(status, code, str(binding), alias, cause=cause)
 
@@ -413,14 +418,16 @@ def reconcile(
       `gateway_registration_interrupted`, conditional; a registration that finished meanwhile wins
       and the answer is BLOCKED `binding_not_pending`), then its gateway model (`sovra-<binding>`)
       is removed with the verified removal: RECONCILED when shown gone, FAILED residue with a
-      `residue_remains` audit when not.
-    - a pending residue (`failed` `gateway_model_residue`, or an interrupted row whose latest
-      residue audit is `residue_remains`; `failed` is final, so audit only): when the gateway lists
+      `residue_remains` audit when not; either way it is shown gone only with a `residue_cleared`
+      audit.
+    - a pending residue (`failed` `gateway_model_residue` or interrupted, until a `residue_cleared`
+      audit; `failed` is final, so audit only): when the gateway lists
       the model it is removed again; CLEARED once the gateway's list no longer holds it (a model
       already gone is not deleted again), with a `residue_cleared` audit, after which the residue
       is no longer pending; FAILED residue while it is held or the list cannot be read.
-    - a residue already cleared: CLEARED; an interrupted row with no pending residue: RECONCILED;
-      nothing touched.
+    - a residue already cleared: CLEARED; an interrupted row already cleared: RECONCILED; nothing
+      touched. A claimed row whose reconcile failed before its model was shown gone is still
+      pending, so the next run retries it.
     - any other state: BLOCKED `binding_not_pending`.
     A second run on a finished binding gives the same answer and changes nothing.
     """
@@ -479,9 +486,11 @@ def reconcile(
             gone = removed.state == "unregistered"
         del management_key
     if gone:
-        if residue:
-            # once cleared, the residue is never re-checked (ADV-3)
-            store.audit(binding.id, RESIDUE_CLEARED)
+        # shown gone: the claim (or residue) is cleared and never re-checked (ADV-3). Until this
+        # audit exists the claimed row stays pending, so a reconcile that failed after its claim
+        # is retried instead of answering RECONCILED with the model still in the gateway.
+        store.audit(binding.id, RESIDUE_CLEARED)
+        if binding.failure_code == MODEL_RESIDUE:
             return RegistrationOutcome(
                 "CLEARED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id
             )
