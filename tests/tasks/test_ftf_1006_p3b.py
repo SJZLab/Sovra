@@ -711,6 +711,23 @@ def test_alias_in_use_is_refused() -> None:
         and [c["url"] for c in gateway.calls][:2]
         == ["https://gw.example/model/info", "https://gw.example/model/new"],
     )
+    mixed = {**p3a.REG, "alias": "Acme/Candidate-1"}
+    gateway = p3a.Gateway(
+        names("acme/candidate-1"), (200, {}), (200, p3a.info(model_name="Acme/Candidate-1"))
+    )
+    gateway.pre_list = None
+    with p3a.scripted(gateway):
+        got = gmr.register_model(
+            base_url="https://gw.example/",
+            management_key=KEY,
+            policy=p3a.POLICY,
+            engine_key=p3a.ENGINE_KEY,
+            **mixed,
+        )
+    check(
+        "a requested alias is compared as given: 'Acme/Candidate-1' is free while only 'acme/candidate-1' is listed",
+        got == gmr.GatewayAnswer("registered"),
+    )
     got, gateway = alias_check(names(), (200, {}), (200, p3a.info()))
     check("an empty gateway list leaves the alias free", got == gmr.GatewayAnswer("registered"))
     for label, answer in (
