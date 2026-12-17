@@ -20,10 +20,17 @@ needs about 7.5 h and 200 GiB. `detect_split_leakage_streaming` returns the same
           features rebuilt by `_features_from_parts` (a bounded cache of them), and FTF-0518's
           thresholds and dispositions are applied as `detect_split_leakage` applies them.
 
-What stays in memory: the manifest the caller already holds, one 4-byte partner counter per
-record, the current hash/LSH/group bucket (about 620 B per member: a bucket holding every record
-of a 1M split peaks near 0.6 GB) and a bounded feature cache. Nothing else grows with N; in the
-common case, many small buckets, the scan's peak does not grow with N at all.
+Memory: peak <= max(verifier, base + c x largest bucket).
+  verifier  the scan first runs FTF-0512's `verify_manifest` over the manifest the caller already
+            holds in memory. That is O(N) in the manifest: about 0.45x the manifest's own size
+            (1M records: a 399 MiB manifest, a 187 MiB verifier peak). FTF-0512-F1, streaming
+            manifest verification, removes it; it is needed only beyond Section 50's scale.
+  scan      after verification: a fixed base (a 16 MiB SQLite page cache; no mmap, SQLite's
+            default mmap_size 0; the read-ahead of 2 x `processes` batches; a 64-entry feature
+            cache), one 4-byte partner counter per record, and the current hash/LSH/group
+            bucket at about 620 B per member (a bucket holding every record of a 1M split peaks
+            near 0.6 GB). With many small
+            buckets, the common case, the scan's own peak does not grow with N.
 
 Signature: the LSH bands come from FTF-0513's own `_minhash_signature`, so the candidate set,
 and with it the report, is the in-memory scan's by construction. (A one-permutation MinHash, about

@@ -543,8 +543,13 @@ def part_disk(work: Path) -> None:
                 "SELECT role_index, rid, grp FROM ranked ORDER BY role_index, rid",
             ):
                 plans += scan.db.execute(f"EXPLAIN QUERY PLAN {query}").fetchall()
+            # The scan's fixed memory base: a 16 MiB page cache, no memory-mapped file.
+            cache = scan.db.execute("PRAGMA cache_size").fetchone()[0]
+            mapped = scan.db.execute("PRAGMA mmap_size").fetchone()[0]
         finally:
             scan.close()
+    check("MEMORY", f"SQLite page cache is 16 MiB (cache_size {cache})", cache == -16384)
+    check("MEMORY", f"SQLite maps no file into memory (mmap_size {mapped})", mapped == 0)
     text = " ".join(str(row[-1]) for row in plans)
     check("DISK", f"no query uses a temporary B-tree ({text[:120]})", "TEMP B-TREE" not in text)
     source = Path(ss.__file__).read_text(encoding="utf-8")

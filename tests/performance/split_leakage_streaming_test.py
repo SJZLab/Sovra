@@ -6,9 +6,11 @@ size, its memory at two sizes and its time at N.
                        (same report and `report_sha256`, or the same error), both proofs green.
     --planted N        a seeded corpus of N records with planted cross-role near-duplicates:
                        the streaming report equals the in-memory one.
-    --memory A,B       peak RSS of a streaming scan above its own baseline (the kernel's
-                       high-water mark reset first) at A and B records: B costs less than
-                       RSS_SLACK_BYTES more than A, and neither scan stopped early.
+    --memory A,B       the two memory bounds at A and B records with --processes workers and
+                       the same largest LSH bucket: the scan's peak after verification (the
+                       kernel's high-water mark reset first) grows less than SCAN_SLACK_BYTES,
+                       and FTF-0512's verify_manifest peaks at most VERIFY_RATIO_LIMIT x the
+                       manifest's own size.
     --scale A,B        time, CPU time and peak RSS of a streaming scan of A and of B unrelated
                        ~2 KiB records (plus planted copies) with --processes workers (default:
                        the CPUs this process may use, cgroup quota included): every planted copy
@@ -18,7 +20,7 @@ size, its memory at two sizes and its time at N.
     --json PATH        writes every measurement.
 
 Run: `uv run python3 tests/performance/split_leakage_streaming_test.py --equivalence
---planted 20000 --memory 10000,100000 --scale 10000,100000 --processes 4 --json reports/x.json`.
+--planted 20000 --memory 10000,200000 --scale 10000,100000 --processes 4 --json reports/x.json`.
 """
 
 from __future__ import annotations
@@ -48,7 +50,9 @@ from workers.data import split_leakage_detector as sl  # noqa: E402
 from workers.data import streaming_split_leakage as ss  # noqa: E402
 from workers.data.group_aware_split_engine import SplitRecord, allocate_splits  # noqa: E402
 
-RSS_SLACK_BYTES = 48 << 20  # declared: the larger scan may peak at most this much higher
+RSS_SLACK_BYTES = 48 << 20  # declared: the larger duplicate group may peak this much higher
+SCAN_SLACK_BYTES = 16 << 20  # declared: the scan after verification, same largest bucket
+VERIFY_RATIO_LIMIT = 0.6  # declared: verify_manifest's peak over the manifest's own size
 TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
 FAILURES: list[str] = []
 
@@ -261,21 +265,49 @@ def measure_duplicates(total: int, work: Path) -> dict[str, Any]:
 
 def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[str, Any]:
     """One scan in this process: peak RSS above the baseline taken after the manifest is
-    built (the caller's input, not the scan's), and the time."""
+    built (the caller's input, not the scan's), and the time. The peak is also split in two:
+    FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller already
+    holds, and the scan itself after it (high-water mark reset in between). It also reports the
+    manifest's own size, the largest LSH bucket and the worker processes' peak RSS."""
+    before_manifest = _status("VmRSS")
     manifest = manifest_of(total, planted_pairs)
-    Path("/proc/self/clear_refs").write_text("5")
-    before = _status("VmRSS")
-    cpu_before = _cpu_seconds()
-    started = time.monotonic()
-    report = ss.detect_split_leakage_streaming(
-        manifest,
-        stream(total, planted_pairs),
-        route=t18.ROUTE,
-        work_dir=work,
-        processes=processes,
-    )
-    seconds = time.monotonic() - started
-    cpu = _cpu_seconds() - cpu_before
+    manifest_bytes = _status("VmRSS") - before_manifest
+    parts: dict[str, int] = {}
+    verify, findings = ss._verify_manifest, ss._findings
+
+    def timed_verify(checked: Any) -> None:
+        start = _status("VmRSS")
+        verify(checked)
+        parts["verify_peak_rss_bytes"] = _status("VmHWM") - start
+        Path("/proc/self/clear_refs").write_text("5")
+        parts["after_verify_baseline"] = _status("VmRSS")
+
+    def sized_findings(scan: Any, *args: Any) -> Any:
+        parts["largest_bucket"] = scan.db.execute(
+            "SELECT coalesce(max(c), 0) FROM (SELECT count(*) AS c FROM band GROUP BY k)"
+        ).fetchone()[0]
+        return findings(scan, *args)
+
+    setattr(ss, "_verify_manifest", timed_verify)  # noqa: B010 -- measurement hook
+    setattr(ss, "_findings", sized_findings)  # noqa: B010 -- measurement hook
+    try:
+        Path("/proc/self/clear_refs").write_text("5")
+        before = _status("VmRSS")
+        cpu_before = _cpu_seconds()
+        started = time.monotonic()
+        report = ss.detect_split_leakage_streaming(
+            manifest,
+            stream(total, planted_pairs),
+            route=t18.ROUTE,
+            work_dir=work,
+            processes=processes,
+        )
+        seconds = time.monotonic() - started
+        cpu = _cpu_seconds() - cpu_before
+        baseline = parts.pop("after_verify_baseline")
+        after_verify_peak = _status("VmHWM") - baseline
+    finally:
+        ss._verify_manifest, ss._findings = verify, findings
     found = {
         frozenset({f.record_id_a, f.record_id_b})
         for f in report.findings
@@ -294,7 +326,13 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
         "ms_per_record": round(seconds / (total + planted_pairs) * 1000, 3),
         "cpu_seconds": round(cpu, 1),
         "cpu_ms_per_record": round(cpu / (total + planted_pairs) * 1000, 3),
-        "scan_peak_rss_bytes": _status("VmHWM") - before,
+        "scan_peak_rss_bytes": max(
+            parts["verify_peak_rss_bytes"], baseline - before + after_verify_peak
+        ),
+        "manifest_bytes": manifest_bytes,
+        "after_verify_peak_rss_bytes": after_verify_peak,
+        "worker_peak_rss_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024,
+        **parts,
     }
 
 
@@ -321,21 +359,49 @@ def measured_in_child(
     return result
 
 
-def memory(sizes: tuple[int, int], work: Path) -> dict[str, Any]:
-    small, large = (measured_in_child(n, work, 1, 0) for n in sizes)
-    ran = all(m.get("status") in ("clear", "leakage_found") for m in (small, large))
+def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]:
+    """The two memory bounds, at two sizes with the same planted copies (so the same largest
+    LSH bucket): peak <= max(verifier, base + c x largest bucket).
+      - The scan after verification: with the largest bucket fixed, the larger size peaks less
+        than SCAN_SLACK_BYTES higher. An O(N) term (a dict or list over the records) breaks it.
+      - FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller
+        already holds: its peak is at most VERIFY_RATIO_LIMIT x the manifest's own size."""
+    small, large = (measured_in_child(n, work, processes, 100) for n in sizes)
+    ran = all(m.get("status") == "leakage_found" for m in (small, large))
     check("MEMORY", f"both scans completed ({small.get('status')}, {large.get('status')})", ran)
     if ran:
-        grow = large["scan_peak_rss_bytes"] - small["scan_peak_rss_bytes"]
         check(
             "MEMORY",
-            f"{sizes[1]} records peak {grow / 2**20:+.1f} MiB vs {sizes[0]} "
-            f"({small['scan_peak_rss_bytes'] >> 20} -> {large['scan_peak_rss_bytes'] >> 20} MiB),"
-            f" declared slack {RSS_SLACK_BYTES >> 20} MiB",
-            grow < RSS_SLACK_BYTES,
+            f"the largest LSH bucket is the same at both sizes "
+            f"({small['largest_bucket']}, {large['largest_bucket']})",
+            small["largest_bucket"] == large["largest_bucket"],
         )
+        grow = large["after_verify_peak_rss_bytes"] - small["after_verify_peak_rss_bytes"]
+        check(
+            "MEMORY",
+            f"scan after verification: {sizes[1]} records peak {grow / 2**20:+.1f} MiB vs "
+            f"{sizes[0]} ({small['after_verify_peak_rss_bytes'] >> 20} -> "
+            f"{large['after_verify_peak_rss_bytes'] >> 20} MiB), declared slack "
+            f"{SCAN_SLACK_BYTES >> 20} MiB",
+            grow < SCAN_SLACK_BYTES,
+        )
+        for run in (small, large):
+            ratio = run["verify_peak_rss_bytes"] / run["manifest_bytes"]
+            check(
+                "MEMORY",
+                f"{run['records']} records: verify_manifest peak "
+                f"{run['verify_peak_rss_bytes'] / 2**20:.1f} MiB is x{ratio:.2f} of the "
+                f"manifest's own {run['manifest_bytes'] / 2**20:.1f} MiB "
+                f"(limit x{VERIFY_RATIO_LIMIT})",
+                ratio <= VERIFY_RATIO_LIMIT,
+            )
     check("MEMORY", "no work directory is left behind", not any(work.iterdir()))
-    return {"small": small, "large": large, "slack_bytes": RSS_SLACK_BYTES}
+    return {
+        "small": small,
+        "large": large,
+        "scan_slack_bytes": SCAN_SLACK_BYTES,
+        "verify_ratio_limit": VERIFY_RATIO_LIMIT,
+    }
 
 
 def duplicates(sizes: tuple[int, int], work: Path) -> dict[str, Any]:
@@ -418,7 +484,7 @@ def main() -> None:
             results["planted"] = planted(args.planted, work)
         if args.memory:
             a, b = (int(x) for x in args.memory.split(","))
-            results["memory"] = memory((a, b), work)
+            results["memory"] = memory((a, b), args.processes, work)
         if args.duplicates:
             a, b = (int(x) for x in args.duplicates.split(","))
             results["duplicates"] = duplicates((a, b), work)
