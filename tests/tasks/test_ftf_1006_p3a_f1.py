@@ -900,7 +900,8 @@ def test_store_functions() -> None:
     )
     written: list[Any] = []
     saved = bs.write_audit_event
-    bs.write_audit_event = lambda session, **kw: written.append(kw)
+    # the written event (FTF-1006-P3a-F3 stamps its created_at after the row lock)
+    bs.write_audit_event = lambda session, **kw: written.append(kw) or SimpleNamespace()
     try:
         bs.audit_binding(
             "s",
