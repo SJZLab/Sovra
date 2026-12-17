@@ -257,15 +257,27 @@ def main() -> None:
                 return CommandResult(0, "", "")
             return CommandResult(None, "", "unexpected")
 
+    class RecordingPackager:
+        """FTF-0715-P3: the run's adapter packager where this proof is about the lease: it
+        records each call and registers nothing (the package store and registry are
+        tests/integration/test_ftf_0715_p3_real_run.py's)."""
+
+        def check(self, job: Any, request: Any) -> None:
+            return None
+
+        def package(self, job: Any, request: Any) -> dict[str, Any]:
+            return {"model_version_id": "recorded-by-the-packager-double"}
+
     def cli(*argv: str) -> tuple[int, dict[str, Any]]:
         out, err = io.StringIO(), io.StringIO()
-        saved = cli_module.BYOC_IDENTITY_KEY
+        saved = cli_module.BYOC_IDENTITY_KEY, cli_module.ADAPTER_PACKAGER
         cli_module.BYOC_IDENTITY_KEY = lambda environ: server_key  # the secret manager, swapped
+        cli_module.ADAPTER_PACKAGER = lambda environ: RecordingPackager()
         try:
             with redirect_stdout(out), redirect_stderr(err):
                 rc = cli_module.main(list(argv), cli_env, host=cast(Any, SimulatedGpuHost()))
         finally:
-            cli_module.BYOC_IDENTITY_KEY = saved
+            cli_module.BYOC_IDENTITY_KEY, cli_module.ADAPTER_PACKAGER = saved
         try:
             return rc, json.loads(out.getvalue())
         except ValueError:
@@ -307,11 +319,15 @@ def main() -> None:
             "status": "ALREADY_PUBLISHED",
             "code": "publication_complete",
             "receipt": {"publication_generation": 1},
+            # FTF-0715-P3: a complete publication's adapter package is registered (here by the
+            # recording packager) and reported.
+            "version": {"model_version_id": "recorded-by-the-packager-double"},
         },
     )
     beat = beats_of(held.lease_id)
     check(
-        f"...one real beat (`starting`) bound the lease to this project, job and worker ({beat})",
+        f"...real beats bound the lease to this project, job and worker: the first (`starting`), "
+        f"then one `finishing` before the adapter package (FTF-0715-P3), the row's latest ({beat})",
         len(beat) == 1
         and (
             beat[0]["p"],
@@ -321,7 +337,7 @@ def main() -> None:
             beat[0]["holder_ref"],
             beat[0]["last_state"],
         )
-        == (project, job, "worker-r003p4", "local_nvidia", "holder-r003p4", "starting"),
+        == (project, job, "worker-r003p4", "local_nvidia", "holder-r003p4", "finishing"),
     )
     first_seq = beat[0]["seq"]
     rc, again = run()
