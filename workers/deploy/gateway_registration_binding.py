@@ -21,7 +21,13 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from app.litellm.connection_crud import get_connection
-from app.serving.gateway_alias_binding_store import begin_binding, finish_binding, live_bindings
+from app.serving.gateway_alias_binding_store import (
+    audit_binding,
+    begin_binding,
+    binding_of,
+    finish_binding,
+    live_bindings,
+)
 from app.serving.serving_deployment_store import (
     ServingDeploymentActor,
     get_deployment,
@@ -30,7 +36,7 @@ from app.serving.serving_deployment_store import (
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import StoreUnavailable
 from workers.deploy.serving_store_binding import DATABASE_URL_ENV, _row
 
-__all__ = ["ConnectionValue", "LiveBinding", "SqlRegistrationStore"]
+__all__ = ["BindingValue", "ConnectionValue", "LiveBinding", "SqlRegistrationStore"]
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,18 @@ class ConnectionValue:
     base_url: str
     status: str
     management_secret_ref: str | None
+
+
+@dataclass(frozen=True)
+class BindingValue:
+    """One binding for `serving reconcile` (FTF-1006-P3a-F1): `age_s` by the database clock."""
+
+    id: uuid.UUID
+    connection_id: uuid.UUID
+    gateway_model_id: str | None
+    state: str
+    failure_code: str | None
+    age_s: float
 
 
 @dataclass(frozen=True)
@@ -105,6 +123,20 @@ class SqlRegistrationStore:
         tool-call parser), read in this organization only."""
         with self._session() as session:
             return tool_calls_of(session, self._context, project_id, model_version_id)
+
+    def binding(self, deployment_id: uuid.UUID, binding_id: uuid.UUID) -> BindingValue | None:
+        with self._session() as session:
+            found = binding_of(session, self._context, deployment_id, binding_id)
+            if found is None:
+                return None
+            row, age = found
+            return BindingValue(
+                row.id, row.connection_id, row.gateway_model_id, row.state, row.failure_code, age
+            )
+
+    def audit(self, binding_id: uuid.UUID, action: str) -> None:
+        with self._session() as session:
+            audit_binding(session, self._context, self._actor, binding_id=binding_id, action=action)
 
     def live(self, deployment_id: uuid.UUID) -> list[LiveBinding]:
         with self._session() as session:

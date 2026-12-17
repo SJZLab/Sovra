@@ -2124,7 +2124,7 @@ def test_gateway_ports() -> None:
     try:
         env = {"SOVRA_OPENBAO_ADDR": "https://bao.example", "SOVRA_OPENBAO_TOKEN": "t"}
         given = ConnectionPolicy(name="given", allowed_schemes=frozenset({"https"}))
-        store, resolve, detect, register, unregister, probe, remove = cli._gateway_ports(
+        store, resolve, detect, register, unregister, probe, remove, listed = cli._gateway_ports(
             env, uuid.uuid4(), "the-store", given
         )
         check("the injected store is used", store == "the-store")
@@ -2149,7 +2149,7 @@ def test_gateway_ports() -> None:
             unregister(gateway_model_id="m") == "unregistered-answer"
             and seen[-1] == ("unregister", {"policy": given, "gateway_model_id": "m"}),
         )
-        _, _, _, register, _, _, _ = cli._gateway_ports(env, uuid.uuid4(), "the-store", None)
+        _, _, _, register, _, _, _, _ = cli._gateway_ports(env, uuid.uuid4(), "the-store", None)
         register(alias="a")
         policy = seen[-1][1]["policy"]
         check(

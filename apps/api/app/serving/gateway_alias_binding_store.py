@@ -12,6 +12,11 @@ deployment or connection is invisible by row-level security. A binding never hol
   `registered` -> `unregistered` or `unregister_failed`). The database trigger refuses any other
   transition (`transition_refused`); a lost race is `state_changed`.
 - `live_bindings`: the deployment's `registered` / `unregister_failed` bindings, for unregister.
+- `binding_of` (FTF-1006-P3a-F1): one binding of the deployment, with its age measured on the
+  DATABASE clock (`now() - created_at`), for `serving reconcile`; `None` when the deployment has no
+  such binding.
+- `audit_binding` (FTF-1006-P3a-F1): a content-free audit row about a binding without a state
+  change (a residue removal retried by `serving reconcile`: `failed` is final).
 
 Each refusal is a `GatewayAliasBindingError` carrying its stable code only. Audit rows are
 content-free.
@@ -40,9 +45,15 @@ __all__ = [
     "GatewayAliasBinding",
     "GatewayAliasBindingError",
     "begin_binding",
+    "audit_binding",
+    "binding_of",
     "finish_binding",
     "live_bindings",
 ]
+# audit actions a reconcile may record without a state change
+AUDIT_ONLY: Final = frozenset(
+    {"gateway_alias_binding.residue_cleared", "gateway_alias_binding.residue_remains"}
+)
 
 ALIAS: Final = re.compile(r"[a-z0-9][a-z0-9._/-]{0,127}")
 _CODE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -184,3 +195,30 @@ def live_bindings(
         GatewayAliasBinding.state.in_(("registered", "unregister_failed")),
     )
     return list(execute_tenant_scoped(session, context.organization_id, statement).scalars())
+
+
+def binding_of(
+    session: Session, context: TenantContext, deployment_id: uuid.UUID, binding_id: uuid.UUID
+) -> tuple[GatewayAliasBinding, float] | None:
+    """The binding and its age in seconds by the database clock, or None."""
+    age = func.extract("epoch", func.now() - GatewayAliasBinding.created_at)
+    statement = select(GatewayAliasBinding, age).where(
+        GatewayAliasBinding.organization_id == context.organization_id,
+        GatewayAliasBinding.deployment_id == deployment_id,
+        GatewayAliasBinding.id == binding_id,
+    )
+    row = execute_tenant_scoped(session, context.organization_id, statement).first()
+    return None if row is None else (row[0], float(row[1]))
+
+
+def audit_binding(
+    session: Session,
+    context: TenantContext,
+    actor: ServingDeploymentActor,
+    *,
+    binding_id: uuid.UUID,
+    action: str,
+) -> None:
+    if action not in AUDIT_ONLY:
+        raise GatewayAliasBindingError("invalid_request")
+    _audit(session, context, actor, action, binding_id)

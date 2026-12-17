@@ -46,6 +46,11 @@ output, through LiteLLM, is real-GPU evidence (owed, docs/certifications/gpu-owe
 5. Fault (Law 17): a failed probe whose removal does not happen (the removal answers residue; a
    gateway that refuses the delete) is FAILED `gateway_model_residue`, the row keeps the gateway
    model id, and the proxy really still holds that model -- the record is true, never "clean".
+5c. FTF-1006-P3a-F1, `serving reconcile` on the real proxy and Postgres: the residue is removed
+   (CLEARED, audited once, the row stays failed); an interrupted registration (a `registering` row
+   past the grace period whose model is in the gateway) has its model removed and is finished
+   `failed gateway_registration_interrupted`; a second run on either gives the same answer; a
+   registration inside the grace period is refused and untouched.
 6. A version without a recorded parser is REGISTERED without the probe (`tool_calls:
    not_served`; no tool request reached the engine); `serving unregister` removes it.
 7. Neither the management key, the client key nor the minted engine key is in any command's
@@ -574,7 +579,93 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 binding_row(binding) == ("failed", "gateway_model_residue", residue_id)
                 and residue_id in (gateway_ids() or set()),
             )
-            harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": residue_id})
+
+            # FTF-1006-P3a-F1: `serving reconcile` clears the residue (audit only; `failed` is final)
+            def reconcile(binding_id: str) -> tuple[int, dict[str, Any]]:
+                return gateway(
+                    ["reconcile", "--deployment-id", str(row[0]), "--binding-id", binding_id]
+                )
+
+            code, cleared = reconcile(binding)
+            check(
+                f"reconcile: the residue is removed from the real proxy -> CLEARED, the row unchanged ({code}, {cleared})",
+                code == 0
+                and cleared.get("status") == "CLEARED"
+                and gone(residue_id)
+                and binding_row(binding) == ("failed", "gateway_model_residue", residue_id),
+            )
+            code, again = reconcile(binding)
+            check(
+                f"reconcile: a second run on the cleared residue gives the same answer ({again})",
+                (code, again) == (0, cleared),
+            )
+            audits = p3a._tenant_rows(
+                app_url, org1,
+                "SELECT action FROM audit_events WHERE resource_id = :b AND action LIKE 'gateway_alias_binding.residue%'",
+                {"b": binding},
+            )  # fmt: skip
+            check(
+                f"reconcile: the clearing is audited once ({[a[0] for a in audits]})",
+                [a[0] for a in audits] == ["gateway_alias_binding.residue_cleared"],
+            )
+
+            # an interrupted registration: its process ended after the gateway write, before the
+            # row was finished (a binding left `registering`, past the grace period, its model in
+            # the gateway)
+            stuck = uuid.uuid4()
+            with owner.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO gateway_alias_bindings (id, organization_id, project_id, deployment_id, connection_id, "
+                        "alias, engine_endpoint, state, created_by, created_at, updated_at) VALUES (:i, :o, :p, :d, :c, "
+                        "'acme/interrupted', :e, 'registering', 'worker:gateway-registration', now() - interval '20 minutes', "
+                        "now() - interval '20 minutes')"
+                    ),
+                    {"i": str(stuck), "o": str(org1), "p": str(project), "d": str(row[0]), "c": connection_id, "e": f"127.0.0.1:{port}"},
+                )  # fmt: skip
+            harness.call(
+                proxy, "POST", "/model/new", proxy.master_key,
+                {"model_name": "acme/interrupted", "model_info": {"id": f"sovra-{stuck}"},
+                 "litellm_params": {"model": f"openai/{p2b.BASE}", "api_base": f"http://127.0.0.1:{port}/v1", "api_key": minted}},
+            )  # fmt: skip
+            code, done = reconcile(str(stuck))
+            check(
+                f"reconcile: an interrupted registration -> its model removed from the real proxy, RECONCILED gateway_registration_interrupted ({code}, {done})",
+                code == 0
+                and done.get("status") == "RECONCILED"
+                and done.get("code") == "gateway_registration_interrupted"
+                and gone(f"sovra-{stuck}")
+                and binding_row(str(stuck)) == ("failed", "gateway_registration_interrupted", None),
+            )
+            code, again = reconcile(str(stuck))
+            check(
+                f"reconcile: a second run on the finished binding gives the same answer ({again})",
+                (code, again) == (0, done),
+            )
+            fresh = uuid.uuid4()
+            with owner.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO gateway_alias_bindings (id, organization_id, project_id, deployment_id, connection_id, "
+                        "alias, engine_endpoint, state, created_by) VALUES (:i, :o, :p, :d, :c, 'acme/fresh', :e, "
+                        "'registering', 'worker:gateway-registration')"
+                    ),
+                    {"i": str(fresh), "o": str(org1), "p": str(project), "d": str(row[0]), "c": connection_id, "e": f"127.0.0.1:{port}"},
+                )  # fmt: skip
+            code, refused = reconcile(str(fresh))
+            check(
+                f"reconcile: a registration still inside the grace period is refused binding_within_grace, untouched ({code}, {refused})",
+                code == 3
+                and refused.get("code") == "binding_within_grace"
+                and binding_row(str(fresh)) == ("registering", None, None),
+            )
+            with owner.begin() as conn:  # rows are never deleted; close it (one live binding each)
+                conn.execute(
+                    text(
+                        "UPDATE gateway_alias_bindings SET state = 'failed', failure_code = 'proof_cleanup' WHERE id = :i"
+                    ),
+                    {"i": str(fresh)},
+                )
             switch.unlink()
 
             # 5b. a gateway that strips the tool fields (a model whose gateway parameters drop

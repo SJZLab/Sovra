@@ -50,7 +50,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
-__all__ = ["RegistrationOutcome", "register", "served_model_name", "unregister"]
+__all__ = [
+    "RECONCILE_GRACE_S",
+    "RegistrationOutcome",
+    "reconcile",
+    "register",
+    "served_model_name",
+    "unregister",
+]
 
 LOCAL_PROVIDER: Final = "local_nvidia"
 _CAPABILITY_CODES: Final = {
@@ -62,13 +69,19 @@ _CAPABILITY_CODES: Final = {
 TOOL_CALL_UNVERIFIED: Final = "gateway_tool_call_unverified"
 MODEL_RESIDUE: Final = "gateway_model_residue"
 NOT_SERVED: Final = "not_served"
+# FTF-1006-P3a-F1: `serving reconcile` leaves a `registering` binding younger than this alone (by
+# the database clock), so it can never race a registration still running. A registration's longest
+# path is the capability check, the engine's model list, the gateway write and read-back and the
+# three-step probe (each bounded at PROBE_TIMEOUT_S = 120 s), far inside it.
+RECONCILE_GRACE_S: Final = 900.0
+INTERRUPTED: Final = "gateway_registration_interrupted"
 
 
 @dataclass(frozen=True)
 class RegistrationOutcome:
     """The command's answer: never a key, never an endpoint credential."""
 
-    status: str  # REGISTERED | UNREGISTERED | BLOCKED | FAILED
+    status: str  # REGISTERED | UNREGISTERED | BLOCKED | FAILED | RECONCILED | CLEARED
     code: str | None = None
     binding_id: str | None = None
     alias: str | None = None
@@ -78,7 +91,7 @@ class RegistrationOutcome:
 
     @property
     def ok(self) -> bool:
-        return self.status in ("REGISTERED", "UNREGISTERED")
+        return self.status in ("REGISTERED", "UNREGISTERED", "RECONCILED", "CLEARED")
 
     def to_dict(self) -> dict[str, object]:
         body: dict[str, object] = {"status": self.status}
@@ -282,3 +295,86 @@ def unregister(
             )
             outcomes.append(RegistrationOutcome("FAILED", code, str(binding.id)))
     return outcomes
+
+
+def reconcile(
+    *,
+    store: Any,
+    resolve: Callable[[str], str],
+    gateway_remove: Callable[..., Any],
+    gateway_listed: Callable[..., bool | None],
+    deployment_id: uuid.UUID,
+    binding_id: uuid.UUID,
+) -> RegistrationOutcome:
+    """`serving reconcile` (FTF-1006-P3a-F1): one binding of the deployment, by its recorded state.
+
+    - `registering` younger than RECONCILE_GRACE_S: BLOCKED `binding_within_grace`, nothing touched.
+    - `registering` older: the registration was interrupted (its process ended before it finished).
+      Its gateway model (`sovra-<binding>`) is removed with the verified removal, then the binding
+      is finished `failed` `gateway_registration_interrupted`, or `failed` `gateway_model_residue`
+      with the model id kept when the model cannot be shown gone.
+    - `failed` `gateway_model_residue` (final, so no state change; audit only): when the gateway
+      still lists the model it is removed again; CLEARED once the gateway's list no longer holds it
+      (a model already gone is not deleted again), FAILED residue while it does.
+    - `failed` `gateway_registration_interrupted`: RECONCILED again, nothing touched.
+    - any other state: BLOCKED `binding_not_pending`.
+    A second run on a finished binding gives the same answer and changes nothing.
+    """
+    binding = store.binding(deployment_id, binding_id)
+    if binding is None:
+        return RegistrationOutcome("BLOCKED", "binding_not_found")
+    model_id = f"sovra-{binding.id}"
+    if binding.state == "failed" and binding.failure_code == INTERRUPTED:
+        return RegistrationOutcome("RECONCILED", INTERRUPTED, str(binding.id))
+    residue = binding.state == "failed" and binding.failure_code == MODEL_RESIDUE
+    if not residue and binding.state != "registering":
+        return RegistrationOutcome("BLOCKED", "binding_not_pending", str(binding.id))
+    if not residue and binding.age_s < RECONCILE_GRACE_S:
+        return RegistrationOutcome("BLOCKED", "binding_within_grace", str(binding.id))
+    gateway_model_id = binding.gateway_model_id or model_id
+    connection = store.connection(binding.connection_id)
+    management_key = None
+    if connection.management_secret_ref:
+        try:
+            management_key = resolve(connection.management_secret_ref)
+        except Exception:  # noqa: BLE001 -- no key: the model cannot be shown gone
+            management_key = None
+    gone = False
+    removed_now = False
+    if management_key is not None:
+        listed = gateway_listed(
+            base_url=connection.base_url,
+            management_key=management_key,
+            gateway_model_id=gateway_model_id,
+        )
+        if listed is False:
+            gone = True
+        elif listed is True:
+            removed = gateway_remove(
+                base_url=connection.base_url,
+                management_key=management_key,
+                gateway_model_id=gateway_model_id,
+            )
+            gone = removed_now = removed.state == "unregistered"
+        del management_key
+    if residue:
+        if removed_now:
+            store.audit(binding.id, "gateway_alias_binding.residue_cleared")
+        elif not gone:
+            store.audit(binding.id, "gateway_alias_binding.residue_remains")
+        if gone:
+            return RegistrationOutcome(
+                "CLEARED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id
+            )
+        return RegistrationOutcome("FAILED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id)
+    if gone:
+        store.finish(binding.id, observed="registering", state="failed", failure_code=INTERRUPTED)
+        return RegistrationOutcome("RECONCILED", INTERRUPTED, str(binding.id))
+    store.finish(
+        binding.id,
+        observed="registering",
+        state="failed",
+        failure_code=MODEL_RESIDUE,
+        gateway_model_id=gateway_model_id,
+    )
+    return RegistrationOutcome("FAILED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id)
