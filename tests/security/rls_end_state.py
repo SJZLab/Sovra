@@ -45,10 +45,10 @@ policy grants access, so each of its expressions must:
   setting's type allows it), and must then either fold to no rows or keep a per-row condition
   that compares a column for equality with a value that was set (`col = '<value>'`, at most
   cast: naming the value in `(name || '<value>') <> ''`, `col <> '<value>'` or a wrapper such
-  as `(...) IS TRUE` or `COALESCE(...)` restricts nothing). Rows under an anti join are the
-  ones that do not match and never restrict or tie; a bare `SubPlan N` counts only if the
-  planner's tree shows it is an EXISTS test (a scalar `(SELECT count(*) >= 0 ...)` prints the
-  same). Every top-level OR branch of
+  as `(...) IS TRUE` or `COALESCE(...)` restricts nothing). Nothing under an anti join, on
+  either side or in its own condition, restricts or ties; a bare `SubPlan N` counts only if
+  the planner's tree shows it is an EXISTS test (a scalar `(SELECT count(*) >= 0 ...)` prints
+  the same). Every top-level OR branch of
   that condition must restrict the row this way (an AND needs one restricting term): a branch
   that only checks that a setting is present or that holds for every row
   (`org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)`) opens the table to any request
@@ -104,9 +104,14 @@ narrowed. `org = <ctx> OR EXISTS (correlated membership)` (or `... OR org IN (SE
 is reported although sound: with no subject the EXISTS becomes an InitPlan the no-rows rule
 does not read through. Write it as two permissive policies, one per branch. The second
 value for the organization is a UUID too (it is compared as one), so a test on the shape of the
-organization setting (`length(<org>) <> 36`) is not caught. Nor does it see a
-built-in
-function marked LEAKPROOF by a migration: there is no record of the initdb marks to compare with.
+organization setting (`length(<org>) <> 36`) is not caught; and a test that excludes both
+shapes of a subject or issuer (`length(<subject>) NOT IN (13, 36)`) dodges the second probe.
+`col = ANY (...)` against a context value is reported although it may be sound (the planner
+folds `string_to_array(<ctx>, ',')` to an array literal too): write `=`. A member-and-not-banned
+policy written as one permissive policy with `AND NOT EXISTS (...)` is reported although sound
+(nothing under an anti join counts): put the exclusion in a separate RESTRICTIVE policy. Nor
+does it see a built-in function marked LEAKPROOF by a migration: there is no record of the
+initdb marks to compare with.
 Nor that an expression compares the right column: it can pass every rule above and still
 compare the wrong one (`m.status = t.status`), or that an OR inside a tied subquery
 (`... WHERE m.subject = <ctx> OR m.role IS NOT NULL`) still filters. For wrong-column and
@@ -204,9 +209,12 @@ _EQUALITY = re.compile(rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_COLUMN}")
 # anything else (`(name || '...') <> ''`, `id::text <> '...'`, `(... ) IS TRUE`) does not
 # restrict the row to it.
 _LITERAL_CAST = r"\(?''(?:::[a-z][a-z0-9_ ]*)?\)?(?:::[a-z][a-z0-9_ ]*)?"
+# PostgreSQL 16 prints `a IS NOT DISTINCT FROM b` as `NOT (a IS DISTINCT FROM b)`.
 _VALUE_EQUALITY = re.compile(
     rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_LITERAL_CAST}"
     rf"|{_LITERAL_CAST} (?:=|IS NOT DISTINCT FROM) {_COLUMN}"
+    rf"|NOT \({_COLUMN} IS DISTINCT FROM {_LITERAL_CAST}\)"
+    rf"|NOT \({_LITERAL_CAST} IS DISTINCT FROM {_COLUMN}\)"
 )
 
 
@@ -761,6 +769,8 @@ def _context_filters_rows(
     nodes = _plan_nodes(plan)
     correlated: set[str] = set()
     for node in nodes:
+        if node["anti"]:
+            continue  # nothing under an anti join ties, its own condition included
         for condition, _ in node["conditions"]:
             for term in _conjuncts(condition):
                 equality = _EQUALITY.fullmatch(term)
