@@ -272,11 +272,10 @@ def _store_credential(
     organization_id: uuid.UUID,
     connection_id: uuid.UUID,
     credential: str,
-) -> str:
-    """The one place this task ever writes to the real secret backend. Returns the resulting
-    `credential_secret_ref`."""
+) -> None:
+    """The one place this task ever writes to the real secret backend."""
     path = f"{_SECRET_PATH_PREFIX}/{organization_id}/{connection_id}"
-    return store_secret_ref(
+    store_secret_ref(
         config=secret_manager_config,
         mount=_SECRET_MOUNT,
         path=path,
@@ -364,20 +363,17 @@ def create_target_application_connection(
     # inserting: the unique index makes this flush wait for it) fails here, before any secret
     # is written, so a refused create leaves nothing in the secret manager.
     session.flush()
-    written = False
     try:
         if credential is not None and secret_manager_config is not None:
-            written = True  # a write that times out may still have landed
-            stored = _store_credential(
+            # The ref was planned above from the same mount, path and field, so it is the ref
+            # this write produces (`build_secret_ref`, the same function `store_secret_ref`
+            # returns through).
+            _store_credential(
                 secret_manager_config=secret_manager_config,
                 organization_id=context.organization_id,
                 connection_id=connection_id,
                 credential=credential,
             )
-            if stored != credential_ref:
-                raise TargetApplicationConnectionConfigurationError(
-                    "the secret manager stored the credential under an unexpected ref"
-                )
         write_audit_event(
             session,
             organization_id=context.organization_id,
@@ -389,7 +385,9 @@ def create_target_application_connection(
             request_id=actor.request_id,
         )
     except BaseException:
-        if written and secret_manager_config is not None and credential_ref is not None:
+        # A planned ref means the write was the first thing attempted here; a write that failed
+        # (or timed out) may still have landed, so it is removed too.
+        if credential_ref is not None and secret_manager_config is not None:
             _discard_credential(secret_manager_config, credential_ref)
         raise
     return connection

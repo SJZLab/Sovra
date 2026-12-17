@@ -317,7 +317,7 @@ def build_target_application_connection_router(
             raise
         except (ValueError, TargetApplicationConnectionValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)  # 200, JSONResponse's own default
 
     @router.delete(_ITEM_PATH)
     async def revoke(

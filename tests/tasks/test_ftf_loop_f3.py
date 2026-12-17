@@ -114,10 +114,10 @@ def part_o() -> None:
 
     def store(**kwargs: Any) -> str:
         events.append(f"store {kwargs['path']}")
+        knobs["stored_value"] = kwargs["value"]
         if knobs.get("store_error") is not None:
             raise knobs["store_error"]
-        ref = build_secret_ref(mount=kwargs["mount"], path=kwargs["path"], field=kwargs["field"])
-        return str(knobs.get("store_ref") or ref)
+        return build_secret_ref(mount=kwargs["mount"], path=kwargs["path"], field=kwargs["field"])
 
     def delete(ref: str, *, config: Any) -> None:
         events.append(f"delete {ref}")
@@ -210,16 +210,46 @@ def part_o() -> None:
         )
         knobs["audit_error"] = knobs["delete_error"] = None
 
-        knobs["store_ref"] = "openbao://secret/elsewhere#credential"
-        got = create()
+        create()
         check(
             "O",
-            f"a store answering an unexpected ref is refused and the planned path removed "
-            f"({type(got).__name__}): {events[-1]}",
-            isinstance(got, crud.TargetApplicationConnectionConfigurationError)
-            and events[-1].startswith("delete openbao://secret/target-connections/"),
+            f"the credential written is the caller's own ({knobs.get('stored_value')!r})",
+            knobs.get("stored_value") == "ghp_x",
         )
-        knobs["store_ref"] = None
+
+        knobs["audit_error"] = RuntimeError("audit write failed")
+        got = create(credential=None)
+        check(
+            "O",
+            f"a failed create without a credential removes nothing ({type(got).__name__}): "
+            f"{events}",
+            got is knobs["audit_error"] and events == ["add", "flush", "audit"],
+        )
+        knobs["audit_error"] = None
+
+        events.clear()
+        shape = _caught(
+            lambda: crud.create_target_application_connection(
+                _Session(events, None),  # type: ignore[arg-type]
+                context,
+                project_id=uuid.UUID(int=41),
+                connector_type="github",
+                display_name="widgets",
+                repository_identity="acme/widgets",
+                repository_url_redacted=None,
+                default_branch=None,
+                selected_branch=None,
+                credential="ghp_x",
+                secret_manager_config=config,
+                actor=actor,
+            )
+        )
+        check(
+            "O",
+            f"a GitHub connection without its repository URL is refused before any row or "
+            f"secret ({type(shape).__name__}): {events}",
+            isinstance(shape, crud.TargetApplicationConnectionValidationError) and events == [],
+        )
 
         row = create(credential=None)
         check(
@@ -313,10 +343,34 @@ def part_p() -> None:
             f"another constraint escapes as the IntegrityError itself ({type(escaped).__name__})",
             escaped is other,
         )
+        for label, exc, status, detail in (
+            (
+                "a connection that is not found",
+                crud.TargetApplicationConnectionNotFoundError("gone"),
+                404,
+                "not_found",
+            ),
+            (
+                "a revoked connection",
+                crud.TargetApplicationConnectionStateError("revoked"),
+                409,
+                "revoked",
+            ),
+            ("an invalid edit", ValueError("display_name is blank"), 400, "display_name is blank"),
+        ):
+            outcome["raise"] = exc
+            got = client.patch(path, json={"display_name": "x"})
+            check(
+                "P",
+                f"{label} answers {got.status_code} {got.json()}",
+                got.status_code == status and got.json() == {"detail": detail},
+            )
         outcome["raise"] = None
         got = client.patch(path, json={"display_name": "fresh"})
         check(
-            "P", f"a rename that succeeds is still 200 ({got.status_code})", got.status_code == 200
+            "P",
+            f"a rename that succeeds is still 200 ({got.status_code} {got.json()})",
+            got.status_code == 200 and got.json() == {"row": "updated-row"},
         )
     finally:
         for name, value in saved.items():
@@ -469,6 +523,96 @@ def part_g() -> None:
         == [("acme/w", "main")],
     )
 
+    exact = (
+        (
+            "resolve",
+            lambda: refs.resolve_ref_to_commit(
+                repository_identity="acme/widgets", ref="main", fetch=_answer({"sha": "z"}), **kw
+            ),
+            "GitHub's own commit-resolution sha is not a real Git object id",
+        ),
+        (
+            "tree.sha",
+            lambda: snapshots.fetch_commit_tree_sha(
+                repository_identity="acme/widgets",
+                commit_sha=sha1,
+                fetch=_answer({"tree": {"sha": "z"}}),
+                **kw,
+            ),
+            "GitHub's own commit object's tree.sha is not a real Git object id",
+        ),
+    )
+    for label, call, message in exact:
+        got = _caught(call)
+        check("G", f"{label}: the refusal names what was wrong ({got})", str(got) == message)
+
+    branch_cases: tuple[tuple[object, str], ...] = (
+        ("not-an-object", "GitHub's own branch-list entry was not a JSON object"),
+        ({"commit": {"sha": sha1}}, "GitHub's own branch-list entry is missing name"),
+        ({"name": "", "commit": {"sha": sha1}}, "GitHub's own branch-list entry is missing name"),
+        ({"name": 7, "commit": {"sha": sha1}}, "GitHub's own branch-list entry is missing name"),
+        (
+            {"name": "main", "commit": {"sha": ""}},
+            "GitHub's own branch-list entry is missing commit.sha",
+        ),
+        (
+            {"name": "main", "commit": {"sha": 7}},
+            "GitHub's own branch-list entry is missing commit.sha",
+        ),
+    )
+    for entry, message in branch_cases:
+        got = _caught(
+            lambda entry=entry: refs.list_branches(
+                repository_identity="acme/widgets", fetch=_answer([entry]), **kw
+            )
+        )
+        check(
+            "G",
+            f"branches: entry {str(entry)[:40]} is refused with {str(got)!r}",
+            isinstance(got, GitHubConnectionError) and str(got) == message,
+        )
+
+    def raw(body: bytes) -> Any:
+        def fetch(*_a: Any, **_k: Any) -> GuardedResponse:
+            return GuardedResponse(
+                status=200, headers={}, body=body, final_url="https://api.github.com/x"
+            )
+
+        return fetch
+
+    commit_cases: tuple[tuple[bytes, str], ...] = (
+        (b"{not json", "GitHub's own commit-resolution response was not valid JSON"),
+        (b"[1]", "GitHub's own commit-resolution response was not a JSON object"),
+        (b"{}", "GitHub's own commit-resolution response is missing sha"),
+        (b'{"sha": ""}', "GitHub's own commit-resolution response is missing sha"),
+        (b'{"sha": 7}', "GitHub's own commit-resolution response is missing sha"),
+    )
+    for body, message in commit_cases:
+        got = _caught(
+            lambda body=body: refs.resolve_ref_to_commit(
+                repository_identity="acme/widgets", ref="main", fetch=raw(body), **kw
+            )
+        )
+        check(
+            "G",
+            f"resolve: {body!r} is refused with {str(got)!r}",
+            isinstance(got, GitHubConnectionError) and str(got) == message,
+        )
+
+    spaced = snapshots.list_tree_recursive(
+        repository_identity="acme/widgets",
+        tree_sha=sha1,
+        fetch=_answer(
+            {"tree": [{"path": "a/ ../b", "type": "blob", "mode": "100644", "sha": sha1}]}
+        ),
+        **kw,
+    )
+    check(
+        "G",
+        "snapshot: only a segment that is exactly '..' is unsafe ('a/ ../b' parses)",
+        [e.path for e in spaced[0]] == ["a/ ../b"],
+    )
+
     good_tree = snapshots.list_tree_recursive(
         repository_identity="acme/widgets",
         tree_sha=sha1,
@@ -512,7 +656,9 @@ def part_g() -> None:
             f"({str(got)[-60:]!r})",
             _clean(got)
             and got.__cause__ is broken
-            and str(got).endswith(f"({type(broken).__name__})"),
+            and str(got).endswith(
+                f"the connection broke before a complete answer ({type(broken).__name__})"
+            ),
         )
 
 
