@@ -14,8 +14,8 @@ F1  for every source type the API reads from, a source created through the form;
 F2  direct upload: created with no settings and no credential
 N1  an unshipped type: the form does not offer it, and the API refuses it when forced (400)
 N2  a malformed setting per type: the form refuses it field by field and sends nothing; forced past
-    the form, the API stores it and the ingestion start refuses it (422 source_config_invalid);
-    a direct-upload connection forced into an ingestion is 409 not_an_ingestion_source
+    the form, the API refuses it at create (422 source_config_invalid, FTF-H012-P5-F1) and stores
+    nothing; a direct-upload connection forced into an ingestion is 409 not_an_ingestion_source
 N3  a role without the permission (viewer): the refusal shown, nothing stored
 N4  another organization's project: the refusal shown, nothing stored there
 J1  one composed journey: an S3 source created through the form on the real SeaweedFS source

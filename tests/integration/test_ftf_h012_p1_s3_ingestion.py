@@ -65,7 +65,10 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 import yaml  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
-from packages.litellm_client.secret_manager_integration import OpenBaoConfig  # noqa: E402
+from packages.litellm_client.secret_manager_integration import (  # noqa: E402
+    OpenBaoConfig,
+    store_secret_ref,
+)
 from packages.security.privacy_boundary import parse_private_boundary  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.exc import DBAPIError  # noqa: E402
@@ -696,6 +699,38 @@ def _run(migration_url: str, app_password: str) -> None:
         )
 
         # ---- I4: refusals that store nothing -------------------------------------------------------
+        def legacy_config(config: dict[str, Any]) -> str:
+            connection = connect("org1", p1_id, "s3")
+            store_secret_ref(
+                config=secret_config,
+                mount="secret",
+                path=f"dataset-sources/{org_ids['org1']}/{connection}",
+                field="config_json",
+                value=json.dumps(config, sort_keys=True),
+            )
+            return connection
+
+        # FTF-H012-P5-F1: the same malformed config is refused at create, nothing stored.
+        status, created = route(
+            "POST",
+            sources("org1", p1_id),
+            {
+                "source_type": "s3",
+                "display_name": f"bad-{uuid.uuid4().hex[:8]}",
+                "allowed_purposes": ["training"],
+                "security_classification": "internal",
+                "connection_config": {
+                    "endpoint": endpoint.base_url,
+                    "bucket": source_bucket,
+                    "prefix": "train/",
+                },
+            },
+            who("org1"),
+        )
+        check(
+            f"I4 a malformed config is refused at create, 422 source_config_invalid ({status})",
+            status == 422 and created == {"detail": "source_config_invalid"},
+        )
         before = ingestion_count()
         client.put_object(flat_bucket, "train/a.jsonl", c)
         refusals = [
@@ -718,16 +753,12 @@ def _run(migration_url: str, app_password: str) -> None:
                 "source_unavailable",
             ),
             (
-                "bad config",
-                connect(
-                    "org1",
-                    p1_id,
-                    "s3",
-                    config={
-                        "endpoint": endpoint.base_url,
-                        "bucket": source_bucket,
-                        "prefix": "train/",
-                    },
+                # FTF-H012-P5-F1: the create refuses a malformed config, so a config stored before
+                # that check existed is stood in by a valid connection whose stored config is then
+                # replaced in OpenBao; the ingestion start still refuses it.
+                "a malformed config stored before the create check",
+                legacy_config(
+                    {"endpoint": endpoint.base_url, "bucket": source_bucket, "prefix": "train/"}
                 ),
                 422,
                 "source_config_invalid",
