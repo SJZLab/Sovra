@@ -420,6 +420,18 @@ def gate_suite() -> None:
         "G4 a copy changed on disk before approval: the digest re-check at approval refuses it",
         sds._local_copy(version, artifact, (root,)) is None,
     )
+    world_b = stored_package()
+    root_b = scratch("gate-redigest")
+    copy_b = materialise(world_b, root_b)
+    (root_b / copy_b.location / "adapter_config.json").write_bytes(b'{"r": 64}')
+    redigested = f"sha256:{resolve_local_artifact(root_b, copy_b.location).manifest_sha256}"
+    row_b: Any = _Row("private_s3", world_b.manifest_uri, redigested)
+    version_b: Any = _Version("factory_trained", world_b.weights_digest)
+    check(
+        "G5 a changed copy whose artifact row was re-digested to match it: refused, the version's "
+        "digest (immutable) is the one approval checks, never the artifact row's",
+        sds._local_copy(version_b, row_b, (root_b,)) is None,
+    )
     compile_suite()
 
 
@@ -618,6 +630,57 @@ def version_suite() -> None:
             "copy_under_another_root",
         )
     command_suite(db, where, world, project, version)
+    redigested_suite()
+
+
+def redigested_suite() -> None:
+    """FTF-0715's certification condition: the digest materialisation binds to is the version's
+    (`model_versions`, immutable to the app role), never the artifact row's (sovra_app may UPDATE
+    it). A copy changed on disk whose artifact row was re-digested to match it is refused, and
+    nothing is read or written."""
+    from app.artifacts.artifact_schema import TrainableArtifact
+    from app.model_versions.model_version_schema import ModelVersion
+
+    db = p2.World()
+    where, world, project, version = _registered(db)
+    root = scratch("v6-root")
+    with registry(db):
+        done = ari.materialise_version(
+            db.factory, world.storage, organization_id=where.org, project_id=project,
+            model_version_id=version, approved_root=root, serving_roots=(root,), actor=ACTOR,
+            client=world.s3,
+        )  # fmt: skip
+        changed = root / done.location / "adapter_config.json"
+        changed.write_bytes(b'{"r": 64}')
+        redigested = f"sha256:{resolve_local_artifact(root, done.location).manifest_sha256}"
+        with db.factory() as session:
+            row = session.get(ModelVersion, version)
+            artifact = session.get(TrainableArtifact, row.trainable_artifact_id)
+            artifact.weights_digest = redigested
+            session.commit()
+        before = tree(root)
+        expect(
+            "V6 a changed copy whose artifact row was re-digested to match it is refused against "
+            "the version's digest",
+            functools.partial(
+                ari.materialise_version,
+                db.factory,
+                world.storage,
+                organization_id=where.org,
+                project_id=project,
+                model_version_id=version,
+                approved_root=root,
+                serving_roots=(root,),
+                actor=ACTOR,
+                client=world.s3,
+            ),  # fmt: skip
+            "package_verify_failed",
+            "artifact_row_differs_from_the_version",
+        )
+        check(
+            "V6 ...and the tree under the root is as it was (nothing written or removed)",
+            tree(root) == before and changed.read_bytes() == b'{"r": 64}',
+        )
 
 
 class _ClientStorage(apr.PackageStorage):

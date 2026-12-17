@@ -11,6 +11,8 @@ registered on real PostgreSQL 16 as the restricted `sovra_app` role under row-le
     without an approved root the factory package is refused; with the root holding its verified
     copy it is approved from that copy; the serving store hands the controller that location;
   - G2 a copy changed on disk after materialising is refused at approval;
+  - T3 the app role re-digests the artifact row to the changed copy's digest (it may UPDATE that
+    row): materialise and approval both still refuse, bound to the version's digest;
   - T1 another organization's worker cannot materialise this organization's version (row-level
     security: not_a_factory_adapter, nothing written);
   - T2 a stored object changed in the real store after registration is refused on a fresh root
@@ -55,6 +57,7 @@ from workers.training import adapter_package_registration as apr  # noqa: E402
 from workers.training import artifact_reload_inference as ari  # noqa: E402
 
 from app.artifacts.artifact_crud import ActorInfo  # noqa: E402
+from app.artifacts.local_artifact_resolver import resolve_local_artifact  # noqa: E402
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
 from app.model_versions.model_role_crud import assign_role  # noqa: E402
 from app.model_versions.model_version_crud import ActorInfo as RoleActor  # noqa: E402
@@ -231,6 +234,46 @@ def _sections(
         "G2 a copy changed on disk after materialising is refused at approval",
         refusal(lambda: approve((root,))) == "adapter_not_approved",
     )
+    # T3 (FTF-0715's certification condition): sovra_app may UPDATE the artifact row, so the
+    # changed copy's own digest is written there, as the app role under the tenant. The version
+    # row (immutable to that role) is what both checks bind to.
+    redigested = f"sha256:{resolve_local_artifact(root, done.location).manifest_sha256}"
+
+    def set_artifact_digest(value: str) -> None:
+        with tenant_scoped_session_for(factory, context) as session:
+            session.execute(
+                text(
+                    "UPDATE trainable_artifacts SET weights_digest = :d WHERE id = "
+                    "(SELECT trainable_artifact_id FROM model_versions WHERE id = :v)"
+                ),
+                {"d": value, "v": version},
+            )
+
+    set_artifact_digest(redigested)
+    try:
+        with owner.connect() as conn:
+            row_now = conn.execute(
+                text(
+                    "SELECT a.weights_digest FROM trainable_artifacts a JOIN model_versions v "
+                    "ON v.trainable_artifact_id = a.id WHERE v.id = :v"
+                ),
+                {"v": version},
+            ).scalar_one()
+        check(
+            "T3 the app role re-digested the artifact row to the changed copy's digest",
+            row_now == redigested != digest,
+        )
+        check(
+            "T3 materialise refuses the re-digested row against the version's digest",
+            refusal(lambda: materialise())
+            == ("package_verify_failed", "artifact_row_differs_from_the_version"),
+        )
+        check(
+            "T3 approval refuses the changed copy although the artifact row now matches it",
+            refusal(lambda: approve((root,))) == "adapter_not_approved",
+        )
+    finally:
+        set_artifact_digest(digest)
 
     outsider = reg.scene(owner).organization_id  # a real second organization
     fresh = Path(tempfile.mkdtemp(prefix="ftf0716-t1-"))

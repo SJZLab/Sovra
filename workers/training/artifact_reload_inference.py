@@ -33,7 +33,10 @@ Every refusal is a typed `MaterialiseError` (`code`, `reason`); nothing is left 
 `materialise_version` is the worker's entry (`training-job materialise`): it reads the version and
 its artifact as the restricted app role under the tenant's row-level security (an adapter,
 factory-trained, whose artifact is a `private_s3` package: anything else is `not_a_factory_adapter`
--- one answer for a version that does not exist, is another tenant's or is not a package), takes
+-- one answer for a version that does not exist, is another tenant's or is not a package). The
+digest every check binds to is the version's `weights_digest` (`model_versions` rows are immutable
+to the app role); an artifact row whose digest differs from it (sovra_app may UPDATE that row, say
+re-digested to match a changed copy) is `package_verify_failed`, before anything is read. It takes
 the approved root it is given only when it is one of the serving roots, refuses when a copy of the
 package already sits under ANOTHER serving root (`materialised_copy_ambiguous`: approval needs
 exactly one), and records the outcome as one content-free audit event (`adapter_package.materialise`
@@ -296,10 +299,14 @@ def _registered(
             or version.origin != "factory_trained"
             or not version.adapter_only
             or not is_adapter_package(artifact.source_type, artifact.source_uri)
-            or artifact.weights_digest != version.weights_digest
             or type(version.weights_digest) is not str
         ):
             raise refused
+        # The digest that binds is the version's (`model_versions` is immutable to the app role);
+        # the artifact row is not (sovra_app may UPDATE it), so a row re-digested to match a
+        # changed copy is refused here, before any read or load, and is never the reference.
+        if not _same(artifact.weights_digest, version.weights_digest):
+            raise MaterialiseError("package_verify_failed", "artifact_row_differs_from_the_version")
         return artifact.source_uri, version.weights_digest
 
 
