@@ -197,6 +197,7 @@ from app.tools.critical_behavior_requirement_routes import (
     build_critical_behavior_requirement_router,
 )
 from app.tools.tool_definition_routes import build_tool_definition_router
+from app.training.run_metrics_routes import build_run_metrics_router
 from app.training.training_estimate_routes import build_training_estimate_router
 from app.training.training_experiment_routes import build_training_experiment_router
 
@@ -452,6 +453,12 @@ def create_app() -> FastAPI:
     # FTF-0703-P1: the training estimate (Section 70.3 paid-start verdict; writes nothing).
     app.include_router(
         build_training_estimate_router(
+            session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
+        )
+    )
+    # FTF-0711-P3: a training run's numeric metrics and its cost from the actual-cost ledger.
+    app.include_router(
+        build_run_metrics_router(
             session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
         )
     )
