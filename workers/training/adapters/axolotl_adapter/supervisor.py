@@ -375,6 +375,15 @@ def _lease_lost() -> AxolotlRunError:
     return _fail("lease_lost", "the_worker_no_longer_holds_its_lease")
 
 
+def _reraise_lease_lost(error: AxolotlRunError) -> None:
+    """FTF-0711-F1: a child's wait ends `lease_lost` when the worker's lease is gone (a refused or
+    unconfirmed beat). That is the run's true cause, whatever the child was checking, so it is
+    raised as is, never relabelled as the check's own failure (`artifact_load_failed`,
+    `gpu_unavailable`, `partial_checkpoint`)."""
+    if error.code == "lease_lost":
+        raise error
+
+
 def _beat_until(beat: Callable[[], bool], lease_deadline: float) -> bool:
     """One beat in its own thread, waited for at most until the lease deadline: a beat that hangs
     (a stalled database) is a lost lease at the deadline, never a trainer kept running past it."""
@@ -744,7 +753,8 @@ def _load_back(
             log_path=report,
             seconds=_remaining(deadline, LOAD_CHECK_SECONDS),
         )
-    except AxolotlRunError:
+    except AxolotlRunError as error:
+        _reraise_lease_lost(error)
         raise _fail("artifact_load_failed", "load_check_timed_out") from None
     result: object = None
     for line in reversed(report.read_text("utf-8", errors="replace").splitlines()):
@@ -789,7 +799,8 @@ def _observe_devices(
             log_path=report,
             seconds=DEVICE_PROBE_SECONDS,
         )
-    except AxolotlRunError:
+    except AxolotlRunError as error:
+        _reraise_lease_lost(error)
         raise _gpu_unavailable("device_probe_timed_out") from None
     result: Any = None
     for line in reversed(report.read_text("utf-8", errors="replace").splitlines()):
@@ -1116,7 +1127,8 @@ def _check_checkpoints(
             log_path=report,
             seconds=_remaining(deadline, CHECKPOINT_CHECK_SECONDS),
         )
-    except AxolotlRunError:
+    except AxolotlRunError as error:
+        _reraise_lease_lost(error)
         raise _content_refused(code, "check_timed_out") from None
     result: Any = None
     for line in reversed(report.read_text("utf-8", errors="replace").splitlines()):
