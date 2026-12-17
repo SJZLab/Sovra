@@ -95,6 +95,7 @@ this repository allowed to open an outbound socket.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 from collections.abc import Callable
@@ -147,6 +148,18 @@ class GitHubConnectionError(ValueError):
     """Base class for every real defect this module raises validating a
     GitHub repository connection -- never caught and silently converted
     to a fabricated success anywhere in this module."""
+
+
+def describe_connection_failure(exc: BaseException) -> str:
+    """The text a typed GitHub connection failure carries for ``exc`` (FTF-LOOP-F1).
+
+    An ``http.client.HTTPException`` (a dropped connection, a garbled status line, a header
+    flood) is named by its class only: its own message can quote the bytes the peer sent, and a
+    peer that reflects the request would put the ``Authorization`` header we sent into the API
+    answer. Every other failure (the outbound guard's own errors) keeps its message."""
+    if isinstance(exc, http.client.HTTPException):
+        return f"the connection broke before a complete answer ({type(exc).__name__})"
+    return str(exc)
 
 
 class InvalidRepositoryIdentityError(GitHubConnectionError):
