@@ -251,7 +251,7 @@ def test_check_gateway_refusals() -> None:
             f"{label}: refused {code}, never compatible",
             report.ok is False and report.code == code and report.target == "litellm",
         )
-    for base in ("gw.example", "https://user:pw@gw.example", "ftp://gw.example"):
+    for base in ("gw.example", "https://user:<pw>@gw.example", "ftp://gw.example"):
         chat = Chat()
         report = probe(chat, base)
         check(
