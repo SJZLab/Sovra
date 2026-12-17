@@ -72,6 +72,8 @@ import {
   PendingView,
   rbacText,
   useFocusNext,
+  serverFailureText,
+  isDatabaseBusy,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 import {
@@ -269,6 +271,10 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<stri
       }
       if (locale !== "ar" && body.detail === "project_not_found") {
         return phrase("detailProjectNotFound", "en");
+      }
+      // FTF-LOOP-2-T-W: a busy database is the shared busy text, never the raw code.
+      if (isDatabaseBusy(response.status, body.detail)) {
+        return serverFailureText(response.status, body.detail, locale);
       }
       return locale === "ar" ? translateServerDetailToArabic(body.detail) : body.detail;
     }

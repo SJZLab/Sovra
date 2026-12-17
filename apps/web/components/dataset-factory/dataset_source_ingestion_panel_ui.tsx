@@ -322,6 +322,14 @@ export function DatasetSourceIngestionPanel({
           setSteps((n) => n + 1);
           return;
         }
+        if (detail === "database_busy") {
+          // FTF-LOOP-2-T-W: a busy database changed nothing (503): say so, re-read, and try the
+          // step again after the gap -- never stop the import for it.
+          setMessage(t6("busyRetrying", locale));
+          await reread(current.id);
+          setSteps((n) => n + 1);
+          return;
+        }
         setMessage(
           detail === null
             ? phrase("requestFailedRetryable", locale)

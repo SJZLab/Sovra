@@ -117,6 +117,8 @@ import {
   rbacText,
   isRbacCode,
   mayTakeFocus,
+  serverFailureText,
+  isDatabaseBusy,
 } from "../ui";
 import { dirFor, resolveLocale, t0602, type Locale } from "./strings_0602";
 
@@ -387,18 +389,23 @@ async function readFailure(response: Response, locale: Locale | string = "en"): 
   // this build does not recognize degrades to the generic, already-localized `errGeneric` message.
   // FTF-UX07 (N1): an access refusal names its recovery from the shared map.
   const access = rbacText(detail, locale);
+  // FTF-LOOP-2-T-W: a busy database (503 database_busy) gets the shared busy text, which names its
+  // own next step -- never the raw code. Every other answer keeps this screen's wording.
+  const server = !access && !key && isDatabaseBusy(response.status, detail);
   const message = access
     ? access
     : key
       ? t0602(key, locale)
-      : detail && resolveLocale(locale) === "en"
-        ? detail
-        : t0602("errGeneric", locale, { status: response.status });
+      : server
+        ? serverFailureText(response.status, detail, resolveLocale(locale))
+        : detail && resolveLocale(locale) === "en"
+          ? detail
+          : t0602("errGeneric", locale, { status: response.status });
   return {
     message,
     fieldErrors,
     restricted: detail === "final_suite_content_restricted",
-    recovery: recoveryFor(detail, response.status),
+    recovery: server ? "recoverIncluded" : recoveryFor(detail, response.status),
   };
 }
 

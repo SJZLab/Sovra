@@ -81,6 +81,11 @@ export const MH012P6 = {
     en: "Another step of this import is running elsewhere; this page will check again.",
     ar: "تعمل خطوة أخرى من هذا الاستيراد في مكان آخر؛ ستتحقق هذه الصفحة مجددًا.",
   },
+  // FTF-LOOP-2-T-W: the API answered 503 database_busy to a step; the step changed nothing.
+  busyRetrying: {
+    en: "The service is busy right now; this page will try the step again in a few seconds.",
+    ar: "الخدمة مشغولة الآن؛ ستعيد هذه الصفحة محاولة الخطوة خلال بضع ثوانٍ.",
+  },
   retry: { en: "Try again", ar: "إعادة المحاولة" },
   blockedStopped: {
     en: "The import stopped because the source could not be read. Choose Continue import to try again.",
@@ -356,6 +361,11 @@ export const INGESTION_CODES: Readonly<Record<string, Msg>> = {
   internal_error: {
     en: "The import step failed unexpectedly; continue the import to try again.",
     ar: "فشلت خطوة الاستيراد بشكل غير متوقع؛ تابع الاستيراد للمحاولة مجددًا.",
+  },
+  // FTF-LOOP-2-T-W: a busy database (the API's 503, or a step recorded blocked for it).
+  database_busy: {
+    en: "The service is busy right now; wait a few seconds, then continue the import.",
+    ar: "الخدمة مشغولة الآن؛ انتظر بضع ثوانٍ ثم تابع الاستيراد.",
   },
 };
 
