@@ -220,6 +220,22 @@ entries:
       SOVRA_SWEEP_EVERY_SECONDS, default 60) for the organizations in SOVRA_SWEEP_ORGANIZATIONS, as
       sovra_app. It holds no device and sees no trainer process; GPU-host co-location and the BYOC
       sweep are FTF-R008-P2.
+  - id: workflow-worker
+    kind: factory_process
+    owner: factory
+    provision: deployed
+    placement: isolated
+    compose_services: [workflow-worker]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    backup: none (workflow state is in Temporal's history)
+    license: proprietary
+    notes: >-
+      FTF-0801-P1: the Temporal client of the Factory's workflows, with its own client certificate
+      (CN sovra-workflow). In P1 a one-shot (`check-temporal`) proves the mTLS connection and the
+      `sovra` namespace; the long-running worker is FTF-0801-P2. The compact placement has no
+      per-namespace permission claims: any holder of a client certificate the compact CA issued is
+      a full client, so the issued set is pinned (tests/tasks/test_ftf_0801_p1.py).
 
   # -- Supporting dependencies (Section 79.1) ------------------------------------------------------
   - id: postgres
@@ -424,7 +440,9 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (the CA key never leaves the one-shot container; reissue on rotation)
     license: Apache-2.0
-    notes: One-shot; issues Temporal's server and Factory client certificates.
+    notes: >-
+      One-shot; issues Temporal's server certificate and exactly three client certificates, one per
+      caller (sovra-factory, sovra-workflow, sovra-temporal-admin; FTF-0801-P1 ruling A).
   - id: temporal-schema
     kind: one_shot_job
     owner: temporal
@@ -434,6 +452,16 @@ entries:
     image: temporalio/admin-tools@sha256:63fdd51071c1ae5abcb96df309607905ad47ab9e656b9e58d22be91b20fd4820
     auth: {method: not_a_network_service}
     backup: none (creates or upgrades the schema and exits)
+    license: MIT
+  - id: temporal-namespace
+    kind: one_shot_job
+    owner: temporal
+    provision: deployed
+    placement: not_applicable
+    compose_services: [temporal-namespace]
+    image: temporalio/admin-tools@sha256:63fdd51071c1ae5abcb96df309607905ad47ab9e656b9e58d22be91b20fd4820
+    auth: {method: not_a_network_service}
+    backup: none (creates the `sovra` namespace once and exits)
     license: MIT
   - id: identity-provider
     kind: identity_provider

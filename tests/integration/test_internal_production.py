@@ -6166,6 +6166,50 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             "worker_errors": worker_errors[:3],
         },
     )
+
+    # FTF-0801-P1: the Factory's own Temporal client (workers.workflow.client, `check-temporal`) in
+    # the API pod: the API's client certificate (mutual TLS), the boundary on `history`, the
+    # content-free converter, and a token the client mints from OpenBao for its configured role.
+    # The minting identity is the test's `minter` (the API's own OpenBao policy is not widened in
+    # P1). Accepted with sovra-write; refused with no token and with another namespace's token.
+    def check_temporal(role: str) -> str:
+        settings = {
+            "SOVRA_TEMPORAL_ADDRESS": "temporal:7233",
+            "SOVRA_TEMPORAL_NAMESPACE": "sovra",
+            "SOVRA_TEMPORAL_TLS_CERT_FILE": "/etc/sovra/temporal-client/tls.crt",
+            "SOVRA_TEMPORAL_TLS_KEY_FILE": "/etc/sovra/temporal-client/tls.key",
+            "SOVRA_TEMPORAL_TLS_CA_FILE": "/etc/sovra/temporal-client/ca.crt",
+        }
+        if role:
+            settings["SOVRA_TEMPORAL_TOKEN_ROLE"] = role
+        return exec_py(
+            "factory-api",
+            "import os\n"
+            "os.environ.pop('SOVRA_TEMPORAL_TOKEN_ROLE', None)\n"
+            f"os.environ.update({settings!r})\n"
+            f"os.environ['SOVRA_OPENBAO_TOKEN'] = {login.stdout.strip()!r}\n"
+            "from workers.workflow.__main__ import main\n"
+            "raise SystemExit(main(['check-temporal']))\n",
+        )
+
+    client_write = check_temporal("temporal-sovra-write")
+    client_none = check_temporal("")
+    client_other = check_temporal("temporal-other-write")
+    live_check(
+        "L15",
+        "FTF-0801-P1: the Factory's Temporal client in the API pod, with the token it mints for "
+        "sovra-write, is answered for the sovra namespace",
+        client_write.splitlines()[-1:] == ["temporal_ok namespace=sovra"],
+        client_write[-400:],
+    )
+    live_check(
+        "L15",
+        "FTF-0801-P1: the same client with no token, or with another namespace's token, is refused",
+        client_none.splitlines()[-1:] == ["temporal_refused code=temporal_rpc_refused"]
+        and client_other.splitlines()[-1:] == ["temporal_refused code=temporal_rpc_refused"],
+        (client_none[-300:], client_other[-300:]),
+    )
+
     # A seal and Temporal's keys (README, "Limits"). Temporal refetches the issuer's keys every
     # minute (start.sh) and, as pinned (1.24.2, common/authorization/default_token_key_provider.go),
     # does not check the HTTP status: a sealed OpenBao's 503 error body decodes as an empty key

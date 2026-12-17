@@ -49,6 +49,37 @@ Keep the unseal keys and the raft snapshots outside the deployment.
 
 Never seal OpenBao on a live placement without first stopping Temporal's clients; within one key refresh (1m) every Temporal call is refused until one refresh after the unseal.
 
+## Temporal clients (FTF-0801-P1)
+
+Temporal requires a client certificate (mutual TLS) on every connection. Plaintext, no certificate,
+and a certificate from another CA are all refused. The one-shot `temporal-tls` creates a CA and
+issues the server certificate and exactly three client certificates, one per caller. The CA key is
+then deleted:
+
+| Volume | Client certificate (CN) | Used by | Owner |
+|---|---|---|---|
+| `temporal_tls_workflow` | `sovra-workflow` | `workflow-worker` only | uid 10001 |
+| `temporal_tls_admin` | `sovra-temporal-admin` | `temporal-namespace` only (creates the `sovra` namespace once) | uid 1000 |
+| `temporal_tls_factory` | `sovra-factory` | no service yet (reserved for the API's own client) | uid 10001 |
+
+Each key file is 0600 and owned by its caller's uid. No other service mounts a client certificate
+or key (`tests/tasks/test_ftf_0801_p1.py` pins this).
+
+**The compact placement has no per-namespace permission claims.** Temporal's token authorizer
+needs OpenBao, which this placement keeps on a network no Factory process joins. So any holder of
+a client certificate the compact CA issued is a full client of the cluster: it can call any
+Temporal API on any namespace, including namespace and cluster administration. Access is bounded only by who holds a
+certificate, which is the pinned set above. The production chart adds a signed `permissions`
+token per caller on top of mutual TLS (FTF-R008-P2b).
+
+Check the worker's connection and the namespace:
+
+```sh
+docker compose -f infra/internal/compose.yaml --profile jobs run --rm workflow-worker check-temporal
+```
+
+It prints `temporal_ok namespace=sovra`, or `temporal_refused code=<code>` and exits 2.
+
 ## Private boundary (FTF-H027-P3b)
 
 The placement runs with the private boundary enforced. `boundary.json` is the committed manifest:
@@ -66,7 +97,7 @@ The placement runs with the private boundary enforced. `boundary.json` is the co
 | `review` | `argilla-server:6900` | `data` + `review` + `control` (10.231.0.0/22) |
 | `secrets` | none (FTF-H027-P3c-3b): no Factory process calls OpenBao in this placement, and none joins its network | |
 
-**Which processes enforce it.** These services read the manifest at `/etc/sovra/boundary.json` (`SOVRA_PRIVATE_BOUNDARY`): `factory-api`, `training-worker`, `evaluation-worker` and `orphan-sweeper`. The manifest is mounted read-only from `${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}`.
+**Which processes enforce it.** These services read the manifest at `/etc/sovra/boundary.json` (`SOVRA_PRIVATE_BOUNDARY`): `factory-api`, `training-worker`, `evaluation-worker`, `orphan-sweeper` and `workflow-worker`. The manifest is mounted read-only from `${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}`.
 
 **Which ones do not.** Some containers are covered at the network level only:
 - The one-shot setup jobs: `factory-migrate` (psycopg), `factory-buckets` and `upload-bucket` (boto3). Their clients are not routed.
@@ -74,7 +105,7 @@ The placement runs with the private boundary enforced. `boundary.json` is the co
 
 ### Name resolution (FTF-H027-P3c-3a)
 
-No Factory process resolves a public name. Every service built from the Factory's own images (`factory-api`, `factory-web`, `factory-migrate`, `factory-buckets`, `upload-bucket`, `training-worker`, `evaluation-worker`, `orphan-sweeper`) sets `dns: ["127.0.0.1"]`. Docker's embedded resolver still answers the placement's own service names; every other name is forwarded to the container's own loopback, where nothing listens, so a public name gets no answer and no query leaves the container. No resolver service is added.
+No Factory process resolves a public name. Every service built from the Factory's own images (`factory-api`, `factory-web`, `factory-migrate`, `factory-buckets`, `upload-bucket`, `training-worker`, `evaluation-worker`, `orphan-sweeper`, `workflow-worker`) sets `dns: ["127.0.0.1"]`. Docker's embedded resolver still answers the placement's own service names; every other name is forwarded to the container's own loopback, where nothing listens, so a public name gets no answer and no query leaves the container. No resolver service is added.
 
 - **Provided hosts.** The identity provider and the LiteLLM gateway must resolve without DNS: name them by IP address. A hosts entry (`extra_hosts`) on a Factory service is refused by the static proofs (`tests/tasks/test_ftf_0803.py`, `tests/tasks/test_ftf_h027p3c3a.py`), because it is another way to resolve a name.
 - **Do not remove the option from a Factory service.** `factory-api` and `factory-web` join `edge`, the one network that is not internal; without the option the engine forwards their lookups to the host's resolvers.

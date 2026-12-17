@@ -208,6 +208,7 @@ flowchart LR
 flowchart LR
   api[Factory API] -->|F21| temporal[(Temporal history)]
   api -->|F34| temporal
+  wfw[Workflow worker] -->|F38| temporal
   api -->|F22| logs[Process logs and telemetry]
 ```
 
@@ -386,9 +387,12 @@ These are the limits of this map. They are not claims about the product.
   - **Subprocesses that open their own sockets.**
   - **Calls a third-party library makes on its own.** The Inspect runtime guard (C-EVAL-01) and
     network policy (FTF-0902, FTF-H027-P3a) are the controls for those.
-- **Temporal.** No production module imports `temporalio` yet. F21 is the declared history path. It
-  has no caller in code until the workflow tasks land, and the test fails when one appears without
-  a map entry.
+- **Temporal.** Since FTF-0801-P1 the Factory's one Temporal client is `workers.workflow.client`
+  (F38): mutual TLS with the caller's own certificate, the content-free data converter
+  (`workers.workflow.content_free`), and the connection admitted on `history` before any socket.
+  Its one caller in P1 is `python -m workers.workflow check-temporal`. F21, the API's own history
+  path, still has no caller in code; the test fails when a module imports `temporalio` without a
+  map entry.
 - **Deployment settings.** The committed verdict is computed with one setting:
   `SOVRA_PRIVATE_BOUNDARY` names the committed manifest, as the CI jobs set it (FTF-H027-P4
   ruling 4). The repository commits no other setting for the product API. The same function checks
@@ -492,6 +496,7 @@ flows:
   F32: {category: control, from: api, to: argilla, surface: review, trust_boundary: TB8, crosses: content, summary: "Health check of an Argilla component binding, through the boundary on review"}
   F33: {category: control, from: api, to: gateway, surface: gateway, trust_boundary: TB4, crosses: content, summary: "Health check of a LiteLLM component binding, through the boundary on gateway"}
   F34: {category: control, from: api, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "Health check of a Temporal component binding over HTTP, through the boundary on history"}
+  F38: {category: history, from: wfw, to: temporal, surface: history, trust_boundary: TB7, crosses: content, summary: "The Factory's Temporal client (FTF-0801): its own client certificate, the content-free converter, admitted on history"}
   F37: {category: model, from: deployw, to: vllm, surface: null, trust_boundary: TB4, crosses: content, summary: "Client inference requests the serving controller's bounded front relays to the engine on loopback (FTF-1003-P3)"}
   F26: {category: data, from: ops, to: objstore, surface: data, trust_boundary: TB3, crosses: content, summary: "Expired direct uploads removed by the sweeper"}
 # FTF-H027-P3c-2: boundary measurements. The evidence collector is an operator-run command, never
@@ -561,6 +566,7 @@ entry_points:
   - {module: workers.training.adapters.axolotl_adapter.load_check, commands: [], local: "loads a model locally to check it; no network"}
   - {module: workers.training.adapters.axolotl_adapter.preflight_step, commands: [], local: "builds the trainer from local files and runs one forward and backward pass; no network"}
   - {module: workers.training.adapters.axolotl_adapter.trainer_guard, commands: [], local: "the trainer's parent-death guard leader (FTF-0802-F1); starts the trainer locally only after its identity is recorded; no network"}
+  - {module: workers.workflow.__main__, commands: [], flows: [F38]}
 call_sites:
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_and_verify_huggingface_artifact, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
   - {module: app.artifacts.hugging_face_artifact_resolver, symbol: resolve_huggingface_snapshot, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F11, wiring: live}
@@ -657,7 +663,7 @@ call_sites:
 cluster_clients:
   - {module: app.services.environment_preflight, flow: null, note: "runs kubectl version --client only; contacts no cluster"}
   - {module: workers.training.provisioning_security_policies, flow: F18}
-temporal_clients: []
+temporal_clients: [workers.workflow.__main__, workers.workflow.client, workers.workflow.content_free]
 strict_privacy:
   verdict: blocked
   count: 6

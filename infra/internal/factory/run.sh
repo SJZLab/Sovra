@@ -14,8 +14,11 @@ buckets) exec python "$here/buckets.py" ;;
 upload-bucket) exec python "$here/upload_bucket.py" ;;
 training | evaluation) exec /bin/sh "$here/worker.sh" "$role" "$@" ;;
 sweeper) exec /bin/sh "$here/sweeper.sh" ;;
+# FTF-0801: the workflow worker's commands (workers/workflow/__main__.py); it holds no database or
+# store credential in this slice, only its own Temporal client certificate.
+workflow) cd /srv/sovra && exec python -m workers.workflow "$@" ;;
 *)
-	echo "SOVRA_FACTORY_ROLE must be api, migrate, buckets, upload-bucket, training, evaluation or sweeper" >&2
+	echo "SOVRA_FACTORY_ROLE must be api, migrate, buckets, upload-bucket, training, evaluation, sweeper or workflow" >&2
 	exit 2
 	;;
 esac

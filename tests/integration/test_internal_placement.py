@@ -3983,7 +3983,8 @@ print('none=%s' % g()); print('wrong=%s' % g('argilla.apikey.wrong')); print('ow
             'H="temporal operator cluster health --address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.pem"; echo "cert=$($H --tls-cert-path /f/client.pem --tls-key-path /f/client.key 2>&1 | tail -n 1)"; echo "nocert=$($H 2>&1 | tail -n 1)"; echo "plain=$(temporal operator cluster health --address temporal:7233 2>&1 | tail -n 1)"',
         ],
         volumes=(f"{PROJECT}_temporal_tls_factory:/f:ro",),
-        user="65534:65534",
+        # FTF-0801-P1: the Factory certificate's key is 0600, owned by the Factory's uid.
+        user="10001:10001",
         entrypoint="",
     )
     lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
@@ -4024,6 +4025,29 @@ EOF""",
         "Temporal: a client certificate from another CA is refused",
         "UNKNOWN_CA" in out.upper() or "rogue=read 0" in out,
         out,
+    )
+
+    # P08b (FTF-0801-P1) the workflow worker's own client certificate, through the Factory's own
+    # Temporal client (mTLS, the boundary on `history`, the content-free converter), against the
+    # namespace temporal-namespace created; the API's start waited for that job.
+    run = compose(
+        env,
+        "--profile",
+        "jobs",
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "workflow-worker",
+        "check-temporal",
+        timeout=300,
+    )
+    printed = run.stdout.strip().splitlines()
+    live_check(
+        "P08b",
+        "Temporal: the workflow worker's own certificate is answered and the namespace exists",
+        run.returncode == 0 and (printed[-1] if printed else "") == "temporal_ok namespace=sovra",
+        (run.returncode, run.stdout[-400:], run.stderr[-400:]),
     )
 
     # P09 no published port
@@ -5331,6 +5355,7 @@ DNS_OWN_NAMES = {
     "training-worker": ("postgres", "seaweedfs-factory"),
     "evaluation-worker": ("postgres", "seaweedfs-factory"),
     "orphan-sweeper": ("postgres",),
+    "workflow-worker": ("temporal",),
 }
 # FTF-H027-P3c-3c: a reused engine that joins internal networks only and sets no resolver option
 # (MLflow: `data` and `control`). Docker's embedded resolver has no route out of an internal

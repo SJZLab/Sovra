@@ -107,6 +107,8 @@ SOURCE_DIRS = (
     "workers/deploy",
     "workers/evaluation",
     "workers/training",
+    # FTF-0801-P1: the Temporal client, its content-free converter and its command line.
+    "workers/workflow",
 )
 SOURCE_FILES = ("packages/__init__.py", "workers/__init__.py")
 SCAN_ROOTS = ("apps/api/app", "packages", "workers")
@@ -388,6 +390,9 @@ RUNTIME_LIBRARIES: Mapping[str, str] = {
     "inspect_ai": "the evaluation runtime; its own calls are governed by the Inspect runtime "
     "guard (C-EVAL-01)",
     "uvicorn": "the inbound ASGI server; this map documents outbound paths",
+    # FTF-0801-P1: every module importing it is listed under temporal_clients (its own rule); the
+    # one connection it opens is workers.workflow.client's, admitted on `history` (F38).
+    "temporalio": "the Temporal SDK; covered by temporal_clients and the history flow F38",
 }
 # Libraries judged by a closed list instead of name by name: only these names open a
 # connection, so everything else they export is not a network use.

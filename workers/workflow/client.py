@@ -13,6 +13,12 @@ Settings come from the environment, read once, and fail closed with a typed code
   `SOVRA_OPENBAO_TOKEN`) for each connection; a sealed or unreachable OpenBao is the typed
   `temporal_token_unavailable`, never a connection without the token.
 
+Where a private boundary applies (`SOVRA_PRIVATE_BOUNDARY`, FTF-H027-P3b), the address must be
+the `tcp` endpoint declared on the boundary's `history` surface: it is admitted before any socket
+(`admit_tcp_destination`) and only the one validated address is dialled, with the declared name
+kept as the TLS server name. A refusal is `temporal_not_permitted`; a declared name that does not
+resolve is `temporal_unreachable` (an outage, never a refusal).
+
 The connection carries the content-free data converter (`content_free.data_converter`): no
 payload reaches the history unless a declared schema admits it.
 """
@@ -21,6 +27,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +42,7 @@ from temporalio.client import Client, TLSConfig
 from workers.workflow.content_free import data_converter
 
 __all__ = [
+    "HISTORY_SURFACE",
     "TemporalClientError",
     "TemporalSettings",
     "connect",
@@ -43,6 +51,8 @@ __all__ = [
 _ADDRESS = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?:[1-9][0-9]{0,4}$")
 _NAMESPACE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 _ROLE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+HISTORY_SURFACE = "history"
+_BOUNDARY_ENV_VAR = "SOVRA_PRIVATE_BOUNDARY"
 
 
 class TemporalClientError(Exception):
@@ -106,20 +116,51 @@ def _token(settings: TemporalSettings, env: Mapping[str, str]) -> str | None:
         raise TemporalClientError("temporal_token_unavailable") from None
 
 
+def _pinned_target(settings: TemporalSettings) -> tuple[str, str | None]:
+    """(the address to dial, the TLS server name): the configured address unchanged with no
+    boundary; with one, the validated address of the declared `history` endpoint and its name."""
+    if (
+        "packages.security.privacy_boundary" not in sys.modules
+        and _BOUNDARY_ENV_VAR not in os.environ
+    ):
+        return settings.address, None
+    from packages.security.privacy_boundary import (
+        BOUNDARY_REFUSALS,
+        BoundaryTransportError,
+        admit_tcp_destination,
+        runtime_private_boundary,
+    )
+
+    boundary = runtime_private_boundary()
+    if boundary is None:
+        return settings.address, None
+    host, port = settings.address.rsplit(":", 1)
+    try:
+        pinned = admit_tcp_destination(boundary, HISTORY_SURFACE, host, int(port))
+    except BoundaryTransportError:
+        raise TemporalClientError("temporal_unreachable") from None
+    except BOUNDARY_REFUSALS:
+        raise TemporalClientError("temporal_not_permitted") from None
+    literal = pinned if ":" not in pinned else f"[{pinned}]"
+    return f"{literal}:{port}", host
+
+
 async def connect(env: Mapping[str, str] | None = None) -> Client:
     """A connected client with mTLS, the token where one is configured, and the content-free
     converter. Every refusal is a `TemporalClientError` with a stable code."""
     source = os.environ if env is None else env
     settings = TemporalSettings.from_env(source)
+    target, server_name = _pinned_target(settings)
     token = _token(settings, source)
     tls = TLSConfig(
         server_root_ca_cert=settings.ca,
+        domain=server_name,
         client_cert=settings.cert,
         client_private_key=settings.key,
     )
     try:
         return await Client.connect(
-            settings.address,
+            target,
             namespace=settings.namespace,
             tls=tls,
             api_key=token,

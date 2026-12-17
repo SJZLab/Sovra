@@ -191,7 +191,7 @@ With `tls.existingSecrets.temporal`, the chart cannot check your certificates: m
 
 **History shards.** `temporal.numHistoryShards` (512 by default) is fixed when the cluster first starts. It cannot be changed afterwards (see "Limits").
 
-Temporal is deployed and reachable only with the API's client certificate, but no Factory workflow runs on it yet: the Factory has no Temporal client in this release. The in-cluster workflow check is owed by FTF-0801, which adds the Temporal SDK and the first workflow.
+Temporal is reachable only with the API's client certificate. Since FTF-0801-P1 the Factory has one Temporal client (`workers.workflow.client`): mutual TLS with that certificate, a token it mints from OpenBao for its configured role (`SOVRA_TEMPORAL_TOKEN_ROLE`, read from `identity/oidc/token/<role>` with the caller's own OpenBao token), the boundary on `history`, and a content-free data converter. `python -m workers.workflow check-temporal`, run in the API pod, describes the `sovra` namespace (live check L15). The API's own OpenBao policy does not yet allow minting a Temporal token, and no workflow runs yet: both come with FTF-0801-P2.
 
 ## Workload classes, workers and the sweeper
 
