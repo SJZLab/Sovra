@@ -9,7 +9,8 @@
   ADV-2  `serving reconcile` claims a `registering` row (conditional, `failed` interrupted) before
          it touches the gateway; a registration that finished meanwhile wins and nothing is
          removed. A registration whose final finish loses to that claim removes its own model
-         (verified) and answers FAILED interrupted (or residue).
+         (verified) and answers FAILED interrupted, or, when the removal fails, FAILED residue with a
+         `residue_remains` audit, so a row the reconcile already cleared is pending again.
   GRACE  RECONCILE_GRACE_S stays at least 300 s above the worst-case registration, computed from the
          gateway client's own timeouts (never a typed-in number).
   ADV-3  a residue is retried only while pending: a cleared residue is never re-checked, so
@@ -273,9 +274,13 @@ class RegisterStore:
     refuse_lost: bool = False
     tool_calls_value: str = gr.NOT_SERVED
     finished: list[dict[str, Any]] = field(default_factory=list)
+    audits: list[tuple[uuid.UUID, str]] = field(default_factory=list)
 
     def deployment(self, project_id: Any, deployment_id: Any) -> Any:
         return _deployment()
+
+    def audit(self, binding_id: uuid.UUID, action: str) -> None:
+        self.audits.append((binding_id, action))
 
     def connection(self, connection_id: Any) -> Any:
         return _connection()
@@ -355,10 +360,20 @@ def test_adv2_register_backs_out() -> None:
         == gr.RegistrationOutcome("FAILED", gr.INTERRUPTED, str(BINDING), "support-agent", model)
         and removed == [model],
     )
-    outcome, removed = _register(RegisterStore(final_lost=True), remove_state="failed")
+    store = RegisterStore(final_lost=True)
+    outcome, removed = _register(store, remove_state="failed")
     check(
-        "ADV-2: ... and when its model cannot be shown gone it answers FAILED gateway_model_residue (the reconcile's residue audit owns the retry)",
-        outcome.status == "FAILED" and outcome.code == gr.MODEL_RESIDUE and removed == [model],
+        "ADV-2: ... and when its model cannot be shown gone it answers FAILED gateway_model_residue and audits residue_remains (the row stays pending)",
+        outcome.status == "FAILED"
+        and outcome.code == gr.MODEL_RESIDUE
+        and removed == [model]
+        and store.audits == [(BINDING, gr.RESIDUE_REMAINS)],
+    )
+    store = RegisterStore(final_lost=True)
+    _register(store)
+    check(
+        "ADV-2: a lost finish whose removal is verified writes no residue audit",
+        store.audits == [],
     )
     outcome, _ = _register(
         RegisterStore(refuse_lost=True),
@@ -537,17 +552,71 @@ def test_claim_then_failure_is_retried() -> None:
 
 
 def test_register_lost_residue_keeps_code() -> None:
+    store = RegisterStore(refuse_lost=True, tool_calls_value="served")
     outcome, removed = _register(
-        RegisterStore(refuse_lost=True, tool_calls_value="served"),
+        store,
         remove_state="failed",
         gateway_probe=lambda *a: (_ for _ in ()).throw(RuntimeError("probe down")),
     )
     check(
-        "a failed probe whose removal fails, then a finish lost to a reconcile claim: FAILED gateway_model_residue with the model id (the known residue is not dropped)",
+        "a failed probe whose removal fails, then a finish lost to a reconcile claim: FAILED gateway_model_residue with the model id and residue_remains audited (the known residue is not dropped)",
         outcome.status == "FAILED"
         and outcome.code == gr.MODEL_RESIDUE
         and outcome.gateway_model_id == f"sovra-{BINDING}"
-        and removed == [f"sovra-{BINDING}"],
+        and removed == [f"sovra-{BINDING}"]
+        and store.audits == [(BINDING, gr.RESIDUE_REMAINS)],
+    )
+
+
+def test_stalled_register_after_cleared_claim() -> None:
+    """Pre-review round 2 advisory, fixed at the Control plane's ruling: a registration stalls past
+    the grace period before its gateway write. A reconcile claims the row, lists the gateway (no
+    model yet) and records `residue_cleared`. The registration then writes its model, loses its
+    finish and cannot remove the model. Its `residue_remains` audit must make the row pending
+    again, so the next reconcile removes the model instead of leaving a hidden residue (Law 17)."""
+    model = f"sovra-{BINDING}"
+    row = f1.Binding(BINDING)
+    shared = f1.Store(row)
+    gateway = f1.Gateway(set(), delete_works=False)
+    first = f1.run(shared, gateway)
+    check(
+        "stalled register: the reconcile claims the row, sees no model, answers RECONCILED and records residue_cleared",
+        first == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(BINDING))
+        and shared.audits == [(BINDING, gr.RESIDUE_CLEARED)]
+        and shared.residues(DEPLOYMENT) == [],
+    )
+
+    @dataclass
+    class Late(RegisterStore):
+        def audit(self, binding_id: uuid.UUID, action: str) -> None:
+            shared.audit(binding_id, action)
+
+    def write(**kw: Any) -> gmr.GatewayAnswer:
+        gateway.ids.add(kw["gateway_model_id"])
+        return gmr.GatewayAnswer("registered")
+
+    outcome, _ = _register(
+        Late(final_lost=True),
+        gateway_register=write,
+        gateway_remove=gateway.remove,
+    )
+    check(
+        "stalled register: the late registration writes its model, loses its finish, cannot remove it: FAILED gateway_model_residue, model still listed",
+        outcome.status == "FAILED" and outcome.code == gr.MODEL_RESIDUE and model in gateway.ids,
+    )
+    check(
+        "stalled register: residue_remains follows residue_cleared, so the binding is pending again (residue_bindings returns it)",
+        shared.audits[-1] == (BINDING, gr.RESIDUE_REMAINS)
+        and shared.residues(DEPLOYMENT) == [BINDING],
+    )
+    gateway.delete_works = True
+    again = f1.run(shared, gateway)
+    check(
+        "stalled register: the next reconcile retries it: the model is removed, RECONCILED, residue_cleared",
+        again == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(BINDING))
+        and model not in gateway.ids
+        and shared.audits[-1] == (BINDING, gr.RESIDUE_CLEARED)
+        and shared.residues(DEPLOYMENT) == [],
     )
 
 
@@ -560,6 +629,7 @@ def main() -> None:
         test_adv3_cleared_not_rechecked,
         test_claim_then_failure_is_retried,
         test_register_lost_residue_keeps_code,
+        test_stalled_register_after_cleared_claim,
     ):
         fn()
     if FAILURES:

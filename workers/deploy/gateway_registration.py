@@ -144,6 +144,8 @@ class RegistrationStore(Protocol):
 
     def binding(self, deployment_id: uuid.UUID, binding_id: uuid.UUID) -> Any: ...
 
+    def audit(self, binding_id: uuid.UUID, action: str) -> None: ...
+
 
 def _routable(endpoint: str) -> bool:
     host = endpoint.rsplit(":", 1)[0].strip("[]")
@@ -228,8 +230,12 @@ def register(
             if not _lost_race(exc):
                 raise
             # FTF-1006-P3a-F2: a reconcile claimed the row (interrupted); the row stays pending
-            # until a removal shows its model gone. A known residue keeps its code and model id.
+            # until a removal shows its model gone. A known residue keeps its code and model id,
+            # and is audited as remaining: the reconcile may already have shown the row cleared
+            # (it listed before this registration wrote its model), and a model left behind must
+            # stay pending so unregister, stop and reconcile retry it (Law 17).
             if code == MODEL_RESIDUE:
+                store.audit(binding, RESIDUE_REMAINS)
                 return RegistrationOutcome(
                     "FAILED", MODEL_RESIDUE, str(binding), alias, model_id, cause=cause
                 )
@@ -306,8 +312,14 @@ def register(
             gateway_model_id=model_id,
         )
         del management_key
-        code = INTERRUPTED if removed.state == "unregistered" else MODEL_RESIDUE
-        return RegistrationOutcome("FAILED", code, str(binding), alias, model_id)
+        if removed.state == "unregistered":
+            return RegistrationOutcome("FAILED", INTERRUPTED, str(binding), alias, model_id)
+        # The claim may have come from a reconcile that listed the gateway before this model was
+        # written and already recorded `residue_cleared`. The model is live, so the row must be
+        # pending again: a later `residue_remains` makes unregister, stop and reconcile retry it
+        # instead of leaving a hidden residue (Law 17).
+        store.audit(binding, RESIDUE_REMAINS)
+        return RegistrationOutcome("FAILED", MODEL_RESIDUE, str(binding), alias, model_id)
     del management_key
     return RegistrationOutcome(
         "REGISTERED",
