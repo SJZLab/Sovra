@@ -115,6 +115,8 @@ GUARD_SQL = (
     "AND hb.job_id = NEW.job_id) THEN " + _raise("not_this_job") + " END IF; "
     # One writer per job at a time: the head is read only after the lock, so the compare-and-swap
     # below cannot be raced by two writers that saw the same head.
+    # Holds under READ COMMITTED (the tenant session's default): FTF-0712-P3 must not open a
+    # REPEATABLE READ or SERIALIZABLE session for advance_pointer.
     "PERFORM pg_advisory_xact_lock(hashtextextended("
     "NEW.organization_id::text || ':' || NEW.job_id::text, 0)); "
     "SELECT generation, step, manifest_sha256 INTO h "
