@@ -808,39 +808,109 @@ def test_lock_bounds() -> None:
     )
 
 
-def lock_paths(root: Path = ROOT) -> dict[str, list[str]]:
-    """Where the binding row lock can be taken from, by static scan of the product code: the API
-    modules that import `workers.deploy`, the callers of `lock_binding` and of `.locked(...)`, and
-    the constructors of `SqlRegistrationStore`."""
+# Where the binding row lock is allowed: its definition, its one caller (the worker's SQL store),
+# the registration module that asks for it, and the CLI that builds that store.
+LOCK_DEFINED = "apps/api/app/serving/gateway_alias_binding_store.py"
+LOCK_CALLER = "workers/deploy/gateway_registration_binding.py"
+LOCK_ASKER = "workers/deploy/gateway_registration.py"
+STORE_BUILDER = "workers/deploy/__main__.py"
+# Product code the API process can load (directly or as a library), and everything else walked.
+API_LOADED = ("apps/api/", "packages/")
+WALKED = ("apps/api/app", "workers", "packages", "scripts", "tools")
+
+
+def _deploy_module(name: str) -> bool:
+    return name == "workers.deploy" or name.startswith("workers.deploy.")
+
+
+def lock_paths(root: Path = ROOT, overlay: dict[str, str] | None = None) -> dict[str, list[str]]:
+    """Where the binding row lock can be reached from, by static scan of the product code
+    (apps/api/app, workers, packages, scripts, tools; never tests). `overlay` adds or replaces
+    files (relative path -> source) for the scan's own fault shapes.
+
+    - `api_imports`: a module the API process loads (apps/api, packages) that imports
+      `workers.deploy` in any form: `import workers.deploy...`, `from workers.deploy... import`,
+      `from workers import deploy`, or `importlib.import_module(...)` / `__import__(...)` of a
+      string naming it. A dynamic import of a computed name cannot be pinned statically.
+    - `lock_binding`: any reference to `lock_binding` (a call, an alias import, a bare reference
+      such as `functools.partial(lock_binding, ...)`, a module attribute) outside its definition.
+    - `locked`: callers of `.locked(...)`. `store`: constructors of `SqlRegistrationStore`.
+    - `raw_lock`: a row lock on the binding table outside `lock_binding`'s module: `FOR UPDATE`
+      in a string, or `.with_for_update()`, in a file that names the binding table."""
     import ast
 
-    found: dict[str, list[str]] = {"api_imports": [], "lock_binding": [], "locked": [], "store": []}
-    for path in sorted(root.glob("apps/api/app/**/*.py")) + sorted(root.glob("workers/**/*.py")):
-        if ".venv" in path.parts or "tests" in path.parts:
-            continue
-        rel = str(path.relative_to(root))
-        tree = ast.parse(path.read_text(encoding="utf-8"), rel)
+    sources: dict[str, str] = {}
+    for top in WALKED:
+        for path in sorted((root / top).rglob("*.py")):
+            if {".venv", "tests", "node_modules", "__pycache__"} & set(path.parts):
+                continue
+            sources[str(path.relative_to(root))] = path.read_text(encoding="utf-8")
+    sources.update(overlay or {})
+    found: dict[str, list[str]] = {
+        "api_imports": [],
+        "lock_binding": [],
+        "locked": [],
+        "store": [],
+        "raw_lock": [],
+    }
+    for rel, text in sources.items():
+        tree = ast.parse(text, rel)
+        api_loaded = rel.startswith(API_LOADED)
+        names_table = "gateway_alias_binding" in text or "GatewayAliasBinding" in text
+        # a bare string statement (a docstring or a comment-like string) runs nothing
+        prose = {
+            id(n.value)
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+        }
         for node in ast.walk(tree):
-            if rel.startswith("apps/api/"):
-                names = (
-                    [a.name for a in node.names]
-                    if isinstance(node, ast.Import)
-                    else [node.module or ""]
-                    if isinstance(node, ast.ImportFrom)
-                    else []
-                )
-                if any(n == "workers.deploy" or n.startswith("workers.deploy.") for n in names):
+            if api_loaded:
+                hit = False
+                if isinstance(node, ast.Import):
+                    hit = any(_deploy_module(a.name) for a in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    module = node.module or ""
+                    hit = _deploy_module(module) or (
+                        module == "workers" and any(a.name == "deploy" for a in node.names)
+                    )
+                elif isinstance(node, ast.Call):
+                    func = node.func
+                    called = (
+                        func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                    )
+                    hit = called in ("import_module", "__import__") and any(
+                        isinstance(a, ast.Constant)
+                        and isinstance(a.value, str)
+                        and _deploy_module(a.value)
+                        for a in node.args
+                    )
+                if hit:
                     found["api_imports"].append(rel)
+            if rel != LOCK_DEFINED:
+                if isinstance(node, ast.Name) and node.id == "lock_binding":
+                    found["lock_binding"].append(rel)
+                elif isinstance(node, ast.Attribute) and node.attr == "lock_binding":
+                    found["lock_binding"].append(rel)
+                elif isinstance(node, ast.alias) and node.name.split(".")[-1] == "lock_binding":
+                    found["lock_binding"].append(rel)
+                if names_table and (
+                    (
+                        isinstance(node, ast.Constant)
+                        and isinstance(node.value, str)
+                        and id(node) not in prose
+                        and "for update" in node.value.lower()
+                    )
+                    or (isinstance(node, ast.Attribute) and node.attr == "with_for_update")
+                ):
+                    found["raw_lock"].append(rel)
             if isinstance(node, ast.Call):
                 func = node.func
                 name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-                if name == "lock_binding":
-                    found["lock_binding"].append(rel)
-                elif name == "locked":
+                if name == "locked":
                     found["locked"].append(rel)
-                elif name in ("SqlRegistrationStore", "from_environment") and (
-                    name == "SqlRegistrationStore"
-                    or getattr(getattr(func, "value", None), "id", "") == "SqlRegistrationStore"
+                elif name == "SqlRegistrationStore" or (
+                    name == "from_environment"
+                    and getattr(getattr(func, "value", None), "id", "") == "SqlRegistrationStore"
                 ):
                     found["store"].append(rel)
     return {k: sorted(set(v)) for k, v in found.items()}
@@ -849,51 +919,96 @@ def lock_paths(root: Path = ROOT) -> dict[str, list[str]]:
 def test_lock_stays_off_the_api() -> None:
     """Control-plane check: the 60 s hold and 90 s wait are for the `workers.deploy` CLI (its own
     engine), never the API process (LOOP-2-T's 5 s bound for a pooled connection and a threadpool
-    token). Pinned statically: no API module imports `workers.deploy`; the lock is taken only by
-    the worker's SQL store, whose only constructor is the `workers.deploy` CLI."""
+    token). Pinned statically: nothing the API loads imports `workers.deploy`; the lock is taken
+    only by the worker's SQL store, whose only constructor is the `workers.deploy` CLI; no other
+    row lock on the binding table exists. (A dynamic import of a computed name is out of reach of
+    a static scan.)"""
     paths = lock_paths()
     check(
-        f"lock paths: no API module imports workers.deploy (register/reconcile/unregister and the lock are unreachable from an API route) ({paths['api_imports']})",
+        f"lock paths: nothing the API loads (apps/api, packages) imports workers.deploy ({paths['api_imports']})",
         paths["api_imports"] == [],
     )
     check(
-        f"lock paths: lock_binding is called only by the worker's SQL store ({paths['lock_binding']})",
-        paths["lock_binding"] == ["workers/deploy/gateway_registration_binding.py"],
+        f"lock paths: lock_binding is referenced only by the worker's SQL store ({paths['lock_binding']})",
+        paths["lock_binding"] == [LOCK_CALLER],
     )
     check(
         f"lock paths: the row lock is asked for only by the registration module ({paths['locked']})",
-        paths["locked"] == ["workers/deploy/gateway_registration.py"],
+        paths["locked"] == [LOCK_ASKER],
     )
     check(
         f"lock paths: the SQL registration store is built only by the workers.deploy CLI ({paths['store']})",
-        paths["store"] == ["workers/deploy/__main__.py"],
+        paths["store"] == [STORE_BUILDER],
     )
-    # the scan sees each path it pins (a fault in a scratch copy of the tree is RED)
-    import shutil
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = Path(tmp)
-        for rel in ("apps/api/app", "workers"):
-            shutil.copytree(
-                ROOT / rel,
-                copy / rel,
-                ignore=shutil.ignore_patterns(".venv", "__pycache__", "node_modules"),
-            )
-        route = copy / "apps/api/app/serving/lock_fault_route.py"
-        route.write_text(
-            "from workers.deploy import gateway_registration\n"
-            "from app.serving.gateway_alias_binding_store import lock_binding\n"
-            "def handler(session, context, binding_id):\n"
-            "    lock_binding(session, context, binding_id, wait_ms=90000, hold_ms=60000)\n",
-            encoding="utf-8",
-        )
-        faulted = lock_paths(copy)
     check(
-        "lock paths: an API module importing workers.deploy and taking the lock is caught (RED)",
-        faulted["api_imports"] == ["apps/api/app/serving/lock_fault_route.py"]
-        and "apps/api/app/serving/lock_fault_route.py" in faulted["lock_binding"],
+        f"lock paths: no other row lock on the binding table ({paths['raw_lock']})",
+        paths["raw_lock"] == [],
     )
+    # each shape the scan pins is caught (RED), one fault module per shape
+    route = "apps/api/app/serving/lock_fault_route.py"
+    shapes: dict[str, tuple[str, str, str]] = {
+        "from workers import deploy": (route, "from workers import deploy\n", "api_imports"),
+        "from workers import deploy as d": (
+            route,
+            "from workers import deploy as d\n",
+            "api_imports",
+        ),
+        "import workers.deploy.gateway_registration as g": (
+            route,
+            "import workers.deploy.gateway_registration as g\n",
+            "api_imports",
+        ),
+        "importlib.import_module": (
+            route,
+            "import importlib\nm = importlib.import_module('workers.deploy.gateway_registration')\n",
+            "api_imports",
+        ),
+        "__import__": (route, "m = __import__('workers.deploy')\n", "api_imports"),
+        "a library (packages/) importing workers.deploy": (
+            "packages/lock_fault_lib.py",
+            "from workers.deploy import gateway_registration\n",
+            "api_imports",
+        ),
+        "lock_binding called": (
+            route,
+            "from app.serving.gateway_alias_binding_store import lock_binding\n"
+            "def handler(s, c, b):\n    lock_binding(s, c, b, wait_ms=90000, hold_ms=60000)\n",
+            "lock_binding",
+        ),
+        "lock_binding aliased": (
+            route,
+            "from app.serving.gateway_alias_binding_store import lock_binding as lb\n"
+            "def handler(s, c, b):\n    lb(s, c, b, wait_ms=1, hold_ms=1)\n",
+            "lock_binding",
+        ),
+        "lock_binding by reference (partial)": (
+            route,
+            "import functools\nfrom app.serving import gateway_alias_binding_store as g\n"
+            "take = functools.partial(g.lock_binding, wait_ms=1, hold_ms=1)\n",
+            "lock_binding",
+        ),
+        "lock_binding from packages/": (
+            "packages/lock_fault_lib.py",
+            "from app.serving.gateway_alias_binding_store import lock_binding\n",
+            "lock_binding",
+        ),
+        "raw FOR UPDATE in scripts/": (
+            "scripts/lock_fault_script.py",
+            "from sqlalchemy import text\n"
+            "Q = text('SELECT id FROM gateway_alias_bindings WHERE id = :i FOR UPDATE')\n",
+            "raw_lock",
+        ),
+        "with_for_update in tools/": (
+            "tools/lock_fault_tool.py",
+            "from sqlalchemy import select\n"
+            "from app.serving.gateway_alias_binding_store import GatewayAliasBinding\n"
+            "Q = select(GatewayAliasBinding).with_for_update()\n",
+            "raw_lock",
+        ),
+    }
+    for label, (rel, source, key) in shapes.items():
+        faulted = lock_paths(overlay={rel: source})
+        check(f"lock paths: {label} is caught (RED) ({faulted[key]})", rel in faulted[key])
 
 
 def main() -> None:
