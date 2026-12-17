@@ -158,6 +158,10 @@ from app.datasets.dataset_source_ingestion_routes import build_dataset_source_in
 from app.datasets.dataset_split_manifest_routes import build_dataset_split_manifest_router
 from app.datasets.direct_object_storage_upload import require_upload_endpoint_in_boundary
 from app.datasets.direct_object_storage_upload_routes import build_direct_upload_router
+from app.db.database_busy import (  # noqa: E402
+    api_engine_connect_args,
+    install_database_busy_handler,
+)
 from app.evaluation.evaluation_case_routes import build_evaluation_case_router
 from app.evaluation.evaluation_run_routes import build_evaluation_run_router
 from app.evaluation.evaluation_suite_routes import build_evaluation_suite_router
@@ -197,6 +201,7 @@ from app.tools.critical_behavior_requirement_routes import (
     build_critical_behavior_requirement_router,
 )
 from app.tools.tool_definition_routes import build_tool_definition_router
+from app.training.run_metrics_routes import build_run_metrics_router
 from app.training.training_estimate_routes import build_training_estimate_router
 from app.training.training_experiment_routes import build_training_experiment_router
 
@@ -239,11 +244,17 @@ def create_app() -> FastAPI:
     client_secret = os.environ["SOVRA_OIDC_CLIENT_SECRET_VALUE"]
     signing_key = os.environ["SOVRA_SESSION_SIGNING_KEY_VALUE"].encode("utf-8")
 
-    engine = create_platform_engine(app_settings.database_url)
+    # FTF-LOOP-2-T: every session of the API process's own engine runs under lock_timeout, so a
+    # lock wait ends (503 database_busy) instead of pinning a connection and a thread.
+    api_connect = api_engine_connect_args()
+    engine = create_platform_engine(app_settings.database_url, connect_args=api_connect)
     install_tenant_pool_reset_guard(engine)
     session_factory = sessionmaker(bind=engine)
 
     app = FastAPI(title="Sovra Factory API")
+    # FTF-LOOP-2-T: a lock wait past the bound, or no free pooled connection, is 503
+    # database_busy with Retry-After -- never an untyped 500 or a hang.
+    install_database_busy_handler(app)
     # FTF-R008-P1b (Control-plane ruling, front door (A)): the web UI and the API are two front
     # doors, so the browser calls the API cross-origin. Exactly one origin may read the API's
     # answers with the session cookie: the web front door's own, the validated OIDC allowed origin
@@ -452,6 +463,12 @@ def create_app() -> FastAPI:
     # FTF-0703-P1: the training estimate (Section 70.3 paid-start verdict; writes nothing).
     app.include_router(
         build_training_estimate_router(
+            session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
+        )
+    )
+    # FTF-0711-P3: a training run's numeric metrics and its cost from the actual-cost ledger.
+    app.include_router(
+        build_run_metrics_router(
             session_factory, principal_resolver=principal_resolver, role_lookup=role_lookup
         )
     )

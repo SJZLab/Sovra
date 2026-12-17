@@ -64,7 +64,7 @@ def part_s() -> None:
         "S",
         f"the real app: {walked} routes, {len(ahc.ASYNC_HANDLERS)} async handlers {counts}, every "
         f"one listed with its class {problems[:3]}",
-        walked == 150 and problems == [] and len(ahc.ASYNC_HANDLERS) == 131,
+        walked == 151 and problems == [] and len(ahc.ASYNC_HANDLERS) == 131,
     )
     check(
         "S",
