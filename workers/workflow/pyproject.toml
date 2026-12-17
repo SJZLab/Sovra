@@ -1,0 +1,24 @@
+[project]
+name = "sovra-worker-workflow"
+version = "0.0.0"
+description = "Sovra workflow worker (FTF-0801): the Temporal client, its content-free payload converter and the durable workflows"
+requires-python = ">=3.11.5"
+dependencies = [
+    # FTF-0801-P1: the Temporal Python SDK, the client of the self-hosted Temporal service fixed in
+    # docs/architecture/REFERENCE_REPOSITORIES.md (server temporalio/server 1.24.2, pinned by digest
+    # in infra/internal/compose.yaml and the chart). The newest release older than two weeks at the
+    # time of pinning; its wheels are manylinux_2_17 (glibc) for x86_64 and aarch64, which the
+    # Factory image's Debian Python base satisfies. Compatibility with the pinned server is proven
+    # live (tests/integration/test_ftf_0801_p1_temporal_client.py), not assumed.
+    "temporalio==1.37.0",
+    # The SDK's own type-stub dependency, held to a release older than two weeks (the resolver
+    # otherwise took one published two days before this pin).
+    "types-protobuf==7.35.1.20261122",
+]
+
+[tool.uv]
+package = false
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

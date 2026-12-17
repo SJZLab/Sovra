@@ -109,6 +109,7 @@ __all__ = [
     "build_secret_ref",
     "delete_secret_ref",
     "describe_secret_ref",
+    "mint_identity_token",
     "parse_secret_ref",
     "resolve_secret_ref",
     "rotate_secret_ref",
@@ -505,6 +506,27 @@ def resolve_secret_ref(ref: str, *, config: OpenBaoConfig, now: datetime | None 
     if not isinstance(value, str):
         raise SecretBackendError(f"field {parsed.field!r} at {ref} is not a string value")
     return value
+
+
+_IDENTITY_ROLE_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+
+
+def mint_identity_token(role: str, *, config: OpenBaoConfig) -> str:
+    """FTF-0801-P1: a signed identity token for `role`, minted by OpenBao's identity secrets
+    engine (`GET /v1/identity/oidc/token/<role>`), presented by the caller's own OpenBao token.
+    The production Temporal frontend verifies it against OpenBao's published keys (FTF-R008-P2b).
+    Every failure is one of this module's named errors (a denial, a missing role, a sealed or
+    unreachable backend, a malformed answer); the token itself is never logged."""
+    if type(role) is not str or _IDENTITY_ROLE_RE.fullmatch(role) is None:
+        raise SecretRefFormatError("identity role must be a lower-case name")
+    payload = _request(config, "GET", f"/v1/identity/oidc/token/{role}")
+    data_block = payload.get("data")
+    token = data_block.get("token") if isinstance(data_block, dict) else None
+    if not isinstance(token, str) or not token:
+        raise SecretBackendError(
+            "secret backend answered an identity token request without a token"
+        )
+    return token
 
 
 def _validate_value(value: object) -> str:
