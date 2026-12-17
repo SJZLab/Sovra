@@ -324,7 +324,7 @@ def build_budget_policy_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, BudgetPolicyValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)
 
     @router.post(_RESERVE_PATH)
     async def reserve(
@@ -365,7 +365,7 @@ def build_budget_policy_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (ValueError, BudgetPolicyValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)
 
     @router.post(_RELEASE_PATH)
     async def release(
@@ -404,7 +404,7 @@ def build_budget_policy_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, BudgetPolicyValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)
 
     @router.get(_HISTORY_PATH)
     async def history(

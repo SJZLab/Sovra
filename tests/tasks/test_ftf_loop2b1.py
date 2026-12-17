@@ -350,8 +350,8 @@ def part_l2() -> None:
         entity = statement.column_descriptions[0]["entity"]
         return _Rows(state["policy"] if entity is BudgetPolicy else state["project"])
 
-    def authorize(*_a: object, **_k: object) -> None:
-        if state.get("refuse"):
+    def authorize(*a: object, **_k: object) -> None:
+        if state.get("refuse") in (True, a[2]):
             raise ResourceAuthorizationError("not yours")
 
     def outcome(fn: Any) -> str:
@@ -382,6 +382,11 @@ def part_l2() -> None:
                 "policy: ownership refused",
                 {"project": good_project, "refuse": True},
                 "ProjectNotFoundError",
+            ),
+            (
+                "policy: ownership of the policy (not the project) refused",
+                {"project": good_project, "policy": good_policy, "refuse": _bc._TABLE},
+                "BudgetPolicyNotFoundError",
             ),
             (
                 "policy: no row",
