@@ -54,7 +54,11 @@ from workers.data import streaming_split_leakage as ss  # noqa: E402
 from workers.data.group_aware_split_engine import SplitRecord, allocate_splits  # noqa: E402
 
 RSS_SLACK_BYTES = 48 << 20  # declared: the larger duplicate group may peak this much higher
-SCAN_TRACED_SLACK_BYTES = 4 << 20  # declared: the scan's traced peak may grow this much
+# declared: the scan's traced peak may grow this much. Its largest fixed term is the worker
+# results unpickled but not yet consumed (at most 2 x processes batches of 512, ~21 MiB at the
+# peak), whose fill at the peak moment varies by a few MiB between runs; an O(N) id set adds
+# ~16 MiB at 200k records and fails it.
+SCAN_TRACED_SLACK_BYTES = 8 << 20
 SCAN_RSS_CEILING_BYTES = 128 << 20  # declared: coarse RSS ceiling of the scan after verification
 VERIFY_RATIO_LIMIT = 2.5  # declared: verify_manifest's peak over the manifest's own size
 WORKER_SLACK_BYTES = 8 << 20  # declared: a worker process may peak this much higher
