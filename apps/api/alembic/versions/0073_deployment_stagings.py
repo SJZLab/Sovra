@@ -15,8 +15,8 @@ its states are Section 37's staging prefix, never `serving_deployments` states.
     created_by and created_at. At insert the trigger requires that identity to be exactly the
     deployment's and the binding's (the binding belongs to the deployment), and the row to start
     `created` with no failure code and no smoke evidence.
-  - A failure code exactly when `failed` or `blocked`; smoke evidence (a SHA-256) required once
-    `qualified`, and immutable once set.
+  - A failure code exactly when `failed` or `blocked`; smoke evidence (a SHA-256) exactly when
+    `qualified` or `withdrawn`, and immutable once set.
   - Composite foreign keys keep every reference inside the organisation: project, model version,
     serving deployment and gateway alias binding (`uq_gateway_alias_bindings_org_id` is added as
     the target of the last).
@@ -187,7 +187,7 @@ def upgrade() -> None:
             name="ck_deployment_stagings_failure",
         ),
         sa.CheckConstraint(
-            "(state NOT IN ('qualified', 'withdrawn') OR smoke_evidence_sha256 IS NOT NULL) "
+            "(state IN ('qualified', 'withdrawn')) = (smoke_evidence_sha256 IS NOT NULL) "
             "AND (smoke_evidence_sha256 IS NULL OR smoke_evidence_sha256 ~ '^[0-9a-f]{64}$')",
             name="ck_deployment_stagings_smoke",
         ),

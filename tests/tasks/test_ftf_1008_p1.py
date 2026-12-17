@@ -303,8 +303,9 @@ def part_b_create() -> None:
             "staging_in_use",
         ),
         (
+            # ERRCODE 23514 reaches psycopg as a CheckViolation: an IntegrityError, as on PostgreSQL
             "the guard's identity refusal",
-            db_error(DBAPIError, "deployment_staging_identity_mismatch"),
+            db_error(IntegrityError, "deployment_staging_identity_mismatch"),
             "identity_mismatch",
         ),
     ):
@@ -579,7 +580,7 @@ TABLE_LINES = [
     "CONSTRAINT fk_deployment_stagings_binding FOREIGN KEY(organization_id, gateway_alias_binding_id) REFERENCES gateway_alias_bindings (organization_id, id) ON DELETE RESTRICT,",
     "CONSTRAINT ck_deployment_stagings_state CHECK (state IN ('created', 'staging', 'qualified', 'failed', 'blocked', 'withdrawn')),",
     "CONSTRAINT ck_deployment_stagings_failure CHECK ((state IN ('failed', 'blocked')) = (failure_code IS NOT NULL) AND (failure_code IS NULL OR failure_code ~ '^[a-z][a-z0-9_]{0,63}$')),",
-    "CONSTRAINT ck_deployment_stagings_smoke CHECK ((state NOT IN ('qualified', 'withdrawn') OR smoke_evidence_sha256 IS NOT NULL) AND (smoke_evidence_sha256 IS NULL OR smoke_evidence_sha256 ~ '^[0-9a-f]{64}$')),",
+    "CONSTRAINT ck_deployment_stagings_smoke CHECK ((state IN ('qualified', 'withdrawn')) = (smoke_evidence_sha256 IS NOT NULL) AND (smoke_evidence_sha256 IS NULL OR smoke_evidence_sha256 ~ '^[0-9a-f]{64}$')),",
     "CONSTRAINT ck_deployment_stagings_identity CHECK (serving_config_sha256 ~ '^[0-9a-f]{64}$' AND weights_digest ~ '^sha256:[0-9a-f]{64}$' AND alias ~ '^[a-z0-9][a-z0-9._/-]{0,127}$' AND length(gateway_model_id) > 0 AND length(engine_key_ref) > 0)",
 ]
 IDENTITY = (

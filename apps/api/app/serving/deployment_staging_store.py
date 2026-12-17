@@ -13,7 +13,9 @@ deployment or binding is invisible by row-level security.
 
 - `create_staging`: inserts a `created` staging for a deployment and one of its bindings, copying
   their identity (the database trigger checks the copy). A second live staging of the deployment
-  is `staging_in_use`.
+  is `staging_in_use`. It does not require the deployment `ready` or the binding `registered`:
+  that gate, with the licence and the model version's role, is `serving stage`'s (FTF-1008-P2),
+  re-read in the transaction that qualifies.
 - `transition_staging`: one conditional UPDATE from the observed state; the database trigger
   refuses any other transition and any identity change (`transition_refused`); a lost race is
   `state_changed`. `failed` / `blocked` carry a typed code; `qualified` carries the smoke
@@ -194,10 +196,10 @@ def create_staging(
             session.add(staging)
             session.flush()
     except IntegrityError as exc:
+        # the live index and the guard's identity refusal (ERRCODE 23514, a check violation) both
+        # reach the driver as integrity errors
         if "uq_deployment_stagings_live_deployment" in str(exc.orig):
             raise DeploymentStagingError("staging_in_use") from None
-        raise
-    except DBAPIError as exc:
         if "deployment_staging_identity_mismatch" in str(exc.orig):
             raise DeploymentStagingError("identity_mismatch") from None
         raise

@@ -42,6 +42,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -65,9 +66,13 @@ def _load(name: str, rel: str) -> Any:
 
 
 p2 = _load("ftf0803p2_for_1008p1", "tests/integration/test_ftf_0803_p2_device_leases.py")
+MIG = _load("mig0073_for_1008p1", "apps/api/alembic/versions/0073_deployment_stagings.py")
+TRANSITION_REFUSED = "deployment_staging_transition_refused"
+MISMATCH = "deployment_staging_identity_mismatch"
 
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.engine import Connection, Engine  # noqa: E402
+from sqlalchemy.exc import DBAPIError  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 
 from app.auth.organization_workspace_schema import Organization, Workspace  # noqa: E402
@@ -145,6 +150,16 @@ class World:
                 )
                 self.org[label], self.project[label] = org.id, project.id
                 self.version[label], self.connection[label] = version, connection
+            # another version of org a's project (an insert or update naming it is a mismatch)
+            self.version2 = uuid.uuid4()
+            s.execute(
+                text(
+                    "INSERT INTO model_versions (id, organization_id, project_id, version_number, import_kind, origin, "
+                    "created_by, adapter_only, external_provider_model_ref) "
+                    "VALUES (:id, :o, :p, 2, 'endpoint', 'external_endpoint', 'seed', false, 'provider/model')"
+                ),
+                {"id": str(self.version2), "o": str(self.org["a"]), "p": str(self.project["a"])},
+            )
             s.commit()
 
     def ctx(self, label: str = "a") -> TenantContext:
@@ -202,6 +217,8 @@ class World:
                 return result.id if isinstance(result, ds.DeploymentStaging) else result
         except ds.DeploymentStagingError as exc:
             return exc.code
+        except DBAPIError as exc:  # an unmapped database refusal: reported, never a code
+            return f"unmapped {type(exc).__name__}"
 
     def staged(self, state: str = "created") -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
         """A fresh deployment, its registered binding, and a staging moved to `state`."""
@@ -254,6 +271,17 @@ def refused(conn: Connection, sql: str, params: dict[str, Any]) -> bool:
             return result.rowcount == 0
     except Exception:  # noqa: BLE001 -- any refusal by the database counts
         return True
+
+
+def refused_by(conn: Connection, sql: str, params: dict[str, Any], marker: str) -> bool:
+    """True only when the database refuses the statement for the guard's own reason `marker` (a
+    privilege, CHECK or key refusal does not count)."""
+    try:
+        with conn.begin_nested():
+            conn.execute(text(sql), params)
+        return False
+    except Exception as exc:  # noqa: BLE001 -- the marker decides
+        return marker in str(exc)
 
 
 def probe(w: World, fault: str | None, run: Callable[[Connection], bool]) -> bool:
@@ -615,6 +643,18 @@ def section_checks(w: World) -> None:
         ),
     )
     check(
+        "S5: smoke evidence on a staging that is not qualified is refused",
+        probe(
+            w,
+            None,
+            owner_guard_off(
+                raw_insert(
+                    w, state="staging", deployment=deployment, binding=binding, evidence=SMOKE
+                )
+            ),
+        ),
+    )
+    check(
         "S5: a malformed smoke evidence digest is refused",
         probe(
             w,
@@ -668,6 +708,221 @@ def section_checks(w: World) -> None:
     )
 
 
+def owner_identity_change(
+    staging: uuid.UUID, column: str, value_sql: str
+) -> Callable[[Connection], bool]:
+    """As the owner (no privilege in the way), a LEGAL transition (staging -> qualified) that also
+    changes one identity column: only the guard's identity clause can refuse it."""
+
+    def run(conn: Connection) -> bool:
+        return refused_by(
+            conn,
+            f"UPDATE {TABLE} SET state = 'qualified', smoke_evidence_sha256 = :e, {column} = {value_sql} WHERE id = :i",
+            {"e": SMOKE, "i": str(staging)},
+            TRANSITION_REFUSED,
+        )
+
+    return run
+
+
+def owner_legal(staging: uuid.UUID) -> Callable[[Connection], bool]:
+    def run(conn: Connection) -> bool:
+        return not refused(
+            conn,
+            f"UPDATE {TABLE} SET state = 'qualified', smoke_evidence_sha256 = :e WHERE id = :i",
+            {"e": SMOKE, "i": str(staging)},
+        )
+
+    return run
+
+
+def evidence_change(staging: uuid.UUID) -> Callable[[Connection], bool]:
+    """As the owner, qualified -> withdrawn (legal) with the smoke evidence changed."""
+
+    def run(conn: Connection) -> bool:
+        return refused_by(
+            conn,
+            f"UPDATE {TABLE} SET state = 'withdrawn', smoke_evidence_sha256 = :e WHERE id = :i",
+            {"e": "cd" * 32, "i": str(staging)},
+            TRANSITION_REFUSED,
+        )
+
+    return run
+
+
+def updated_at_forced(staging: uuid.UUID) -> Callable[[Connection], bool]:
+    """As the owner, a legal transition that names an old updated_at: the guard writes now()."""
+
+    def run(conn: Connection) -> bool:
+        conn.execute(
+            text(
+                f"UPDATE {TABLE} SET state = 'qualified', smoke_evidence_sha256 = :e, "
+                "updated_at = '2000-01-01T00:00:00Z' WHERE id = :i"
+            ),
+            {"e": SMOKE, "i": str(staging)},
+        )
+        stamped = conn.execute(
+            text(f"SELECT updated_at FROM {TABLE} WHERE id = :i"), {"i": str(staging)}
+        ).scalar()
+        return stamped is not None and stamped.year > 2000
+
+    return run
+
+
+def app_insert(
+    w: World, deployment: uuid.UUID, binding: uuid.UUID, **over: str
+) -> Callable[[Connection], bool]:
+    """As sovra_app, a `created` insert whose identity is the deployment's and binding's except for
+    `over`; True when the guard refuses it as an identity mismatch."""
+
+    def run(conn: Connection) -> bool:
+        alias, gateway_model_id = conn.execute(
+            text("SELECT alias, gateway_model_id FROM gateway_alias_bindings WHERE id = :i"),
+            {"i": str(binding)},
+        ).one()
+        values = {
+            "o": str(w.org["a"]), "p": str(w.project["a"]), "v": str(w.version["a"]), "d": str(deployment),
+            "b": str(binding), "a": alias, "g": gateway_model_id, "sha": "1" * 64, "wd": "sha256:" + "2" * 64,
+            "prov": "local_nvidia", "vllm": "0.11.0", "ref": f"openbao://kv/serving/deployments/{deployment}/key",
+        }  # fmt: skip
+        values.update(over)
+        as_app(conn, w.org["a"])
+        return refused_by(
+            conn,
+            f"INSERT INTO {TABLE} (organization_id, project_id, model_version_id, serving_deployment_id, "
+            "gateway_alias_binding_id, alias, gateway_model_id, serving_config_sha256, weights_digest, "
+            "serving_provider, vllm_version, engine_key_ref, created_by) "
+            "VALUES (:o, :p, :v, :d, :b, :a, :g, :sha, :wd, :prov, :vllm, :ref, 'probe')",
+            values,
+            MISMATCH,
+        )
+
+    return run
+
+
+def section_trigger(w: World) -> None:
+    """The guard's own clauses, each probed so that only that clause can refuse."""
+    staging = w.staged("staging")[2]
+    other_deployment = w.deployment()
+    other_binding = w.binding(other_deployment)
+    check(
+        "S7: baseline: a legal transition with no identity change is admitted (as the owner)",
+        probe(w, None, owner_legal(staging)),
+    )
+    changes = {
+        "id": f"'{uuid.uuid4()}'",
+        "organization_id": f"'{w.org['b']}'",
+        "project_id": f"'{w.project['b']}'",
+        "model_version_id": f"'{w.version2}'",
+        "serving_deployment_id": f"'{other_deployment}'",
+        "gateway_alias_binding_id": f"'{other_binding}'",
+        "alias": "'staging/other'",
+        "gateway_model_id": "'sovra-other'",
+        "serving_config_sha256": f"'{'3' * 64}'",
+        "weights_digest": f"'sha256:{'3' * 64}'",
+        "serving_provider": "'byoc_kubernetes'",
+        "vllm_version": "'0.12.0'",
+        "engine_key_ref": "'openbao://other'",
+        "created_by": "'other'",
+        "created_at": "created_at - interval '1 day'",
+    }
+    check(
+        "S7: every immutable identity column of the migration is probed",
+        set(changes) == set(MIG.IDENTITY),
+    )
+    for column, value in changes.items():
+        check(
+            f"S7: a legal transition that also changes {column} is refused by the guard (transition_refused), as the owner",
+            probe(w, None, owner_identity_change(staging, column, value)),
+        )
+    qualified = w.staged("qualified")[2]
+    check(
+        "S7: qualified -> withdrawn is admitted with the evidence unchanged (baseline)",
+        not probe(
+            w,
+            None,
+            lambda conn: refused(
+                conn, f"UPDATE {TABLE} SET state = 'withdrawn' WHERE id = :i", {"i": str(qualified)}
+            ),
+        ),
+    )
+    check(
+        "S7: ... and refused when it changes the smoke evidence",
+        probe(w, None, evidence_change(qualified)),
+    )
+    check(
+        "S7: the guard stamps updated_at itself (a written old value is replaced by now())",
+        probe(w, None, updated_at_forced(staging)),
+    )
+
+    deployment = w.deployment()
+    binding = w.binding(deployment)
+    sibling = w.binding(w.deployment())
+    with w.owner.connect() as conn:
+        sibling_alias, sibling_model = conn.execute(
+            text("SELECT alias, gateway_model_id FROM gateway_alias_bindings WHERE id = :i"),
+            {"i": str(sibling)},
+        ).one()
+    check(
+        "S7: baseline: the exact identity is admitted as sovra_app",
+        not probe(w, None, app_insert(w, deployment, binding)),
+    )
+    for label, over in (
+        ("another model version", {"v": str(w.version2)}),
+        ("another serving config", {"sha": "3" * 64}),
+        ("another weights digest", {"wd": "sha256:" + "3" * 64}),
+        ("another serving provider", {"prov": "byoc_kubernetes"}),
+        ("another vLLM version", {"vllm": "0.12.0"}),
+        ("another engine key reference", {"ref": "openbao://other"}),
+        ("another gateway model id", {"g": "sovra-other"}),
+        ("another alias", {"a": "staging/other"}),
+        (
+            "a binding of another deployment (its own alias and model id)",
+            {"b": str(sibling), "a": sibling_alias, "g": sibling_model},
+        ),
+    ):
+        check(
+            f"S7: an insert with {label} is refused as an identity mismatch",
+            probe(w, None, app_insert(w, deployment, binding, **over)),
+        )
+
+    # the store maps that refusal (a check violation, an IntegrityError on the driver) to its code
+    store_module: Any = ds  # the proof swaps the store's binding read for a doctored one
+    real = store_module._binding
+
+    def loose(session: Any, ctx: Any, binding_id: uuid.UUID) -> Any:
+        found: Any = real(session, ctx, binding_id)
+        return SimpleNamespace(
+            id=found.id, deployment_id=found.deployment_id, alias=f"{found.alias}-x",
+            gateway_model_id=found.gateway_model_id, state=found.state,
+        )  # fmt: skip
+
+    fresh = w.deployment()
+    fresh_binding = w.binding(fresh)
+    store_module._binding = loose
+    try:
+        got = w.store(ds.create_staging, actor=ACTOR, deployment_id=fresh, binding_id=fresh_binding)
+    finally:
+        store_module._binding = real
+    check(
+        f"S7: through the store, the guard's identity refusal is identity_mismatch ({got})",
+        got == "identity_mismatch",
+    )
+
+
+GUARD = MIG.GUARD_SQL.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+_EVIDENCE_CLAUSE = (
+    "OR (OLD.smoke_evidence_sha256 IS NOT NULL "
+    "AND NEW.smoke_evidence_sha256 IS DISTINCT FROM OLD.smoke_evidence_sha256) "
+)
+_MISMATCH_RAISE = "RAISE EXCEPTION 'deployment_staging_identity_mismatch' USING ERRCODE = '23514';"
+
+
+def _without(fragment: str, replacement: str = "") -> str:
+    assert GUARD.count(fragment) == 1, fragment
+    return GUARD.replace(fragment, replacement)
+
+
 def section_faults(w: World) -> None:
     """Each fault from the FTF-1008-P1 list, applied in a rolled-back owner transaction: the same
     probe that is GREEN above turns RED."""
@@ -676,6 +931,8 @@ def section_faults(w: World) -> None:
     deployment = w.deployment()
     binding = w.binding(deployment)
     b_deployment = w.deployment("b")
+    b_binding = w.binding(b_deployment, "b")
+    qualified = w.staged("qualified")[2]
     faults: list[tuple[str, str, Callable[[Connection], bool]]] = [
         (
             "transition trigger removed",
@@ -683,9 +940,39 @@ def section_faults(w: World) -> None:
             bad_transition(w, staging, "withdrawn"),
         ),
         (
-            "identity-column UPDATE allowed",
-            f'GRANT UPDATE ON {TABLE} TO "sovra_app"; DROP TRIGGER deployment_stagings_guard ON {TABLE}',
-            identity_update(w, staging),
+            "the guard's identity clause removed",
+            _without(f"IF {MIG._CHANGED} OR NOT", "IF NOT"),
+            owner_identity_change(staging, "alias", "'staging/other'"),
+        ),
+        (
+            "identity-column UPDATE granted to sovra_app",
+            f'GRANT UPDATE ON {TABLE} TO "sovra_app"',
+            lambda conn: not conn.execute(
+                text("SELECT has_column_privilege('sovra_app', :t, 'alias', 'UPDATE')"),
+                {"t": TABLE},
+            ).scalar(),
+        ),
+        (
+            "smoke evidence immutability removed",
+            _without(_EVIDENCE_CLAUSE),
+            evidence_change(qualified),
+        ),
+        (
+            "the insert identity check removed",
+            _without(_MISMATCH_RAISE, "NULL;"),
+            app_insert(w, deployment, binding, a="staging/other"),
+        ),
+        (
+            "updated_at not stamped by the guard",
+            _without("NEW.updated_at := now(); "),
+            updated_at_forced(staging),
+        ),
+        (
+            "cross-organisation binding FK accepted",
+            f"ALTER TABLE {TABLE} DROP CONSTRAINT fk_deployment_stagings_binding",
+            owner_guard_off(
+                raw_insert(w, state="created", deployment=deployment, binding=b_binding)
+            ),
         ),
         (
             "allow-all policy",
@@ -747,6 +1034,7 @@ def main() -> None:
     section_privileges(world)
     section_isolation(world)
     section_checks(world)
+    section_trigger(world)
     section_faults(world)
     finish()
 
