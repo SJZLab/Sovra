@@ -235,6 +235,7 @@ LINKS = {
     ("evaluation-worker", "postgres", 5432),
     ("evaluation-worker", "seaweedfs-factory", 8333),
     ("orphan-sweeper", "postgres", 5432),
+    ("upload-sweeper", "postgres", 5432),
     ("mlflow", "postgres", 5432),
     ("mlflow", "seaweedfs-mlflow", 8333),
     ("mlflow-bucket", "seaweedfs-mlflow", 8333),
@@ -262,6 +263,8 @@ CI_PROVIDED_LINKS = {
     # release): the API and its CORS job, an ipBlock of the store's own network, its port only.
     ("factory-api", "cidr:10.244.0.0/16", 8333),
     ("upload-bucket", "cidr:10.244.0.0/16", 8333),
+    # FTF-R008-P3c: the upload sweeper, the same way.
+    ("upload-sweeper", "cidr:10.244.0.0/16", 8333),
 }
 # The render refusal of a resolver that is not an IP address (FTF-H027-P3c-3a, -3c).
 NOT_AN_IP = "clusterDns.nameservers must be IP addresses"
@@ -280,6 +283,7 @@ PROVIDED_LINKS = {
             "training-worker",
             "evaluation-worker",
             "orphan-sweeper",
+            "upload-sweeper",
             "mlflow",
             "argilla",
             "argilla-worker",
@@ -314,7 +318,7 @@ PROVIDED_LINKS = {
             "cidr:" + _P["objectStore"]["upload"]["network"],
             int(_P["objectStore"]["upload"]["port"]),
         )
-        for src in ("factory-api", "upload-bucket")
+        for src in ("factory-api", "upload-bucket", "upload-sweeper")
     ),
 }
 # Section 79.1 / 79.2: every supporting kind the inventory must list (as provided, deployed or
@@ -363,7 +367,13 @@ from packages.security import privacy_boundary as pb
 observed, detail = pbe._routed_check("secrets", pb.runtime_private_boundary())
 print("SECRETS_ROUTED=" + json.dumps([observed, detail.get("results")]))
 """
-BOUNDARY_PROCESSES = {"factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"}
+BOUNDARY_PROCESSES = {
+    "factory-api",
+    "training-worker",
+    "evaluation-worker",
+    "orphan-sweeper",
+    "upload-sweeper",
+}
 FORBIDDEN_POD_KEYS = ("hostNetwork", "hostPID", "hostIPC")
 # FTF-H027-P3c-3a: the resolver the release's pods use (the values this proof installs with): a
 # non-forwarding stand-in outside the release, at a fixed Service address.
@@ -940,6 +950,7 @@ def check_rendered(docs: Docs) -> list[str]:
         "training-worker",
         "evaluation-worker",
         "orphan-sweeper",
+        "upload-sweeper",
     }
     for name, c in containers.items():
         e = env_of(c)
@@ -1423,6 +1434,11 @@ def boundary_text(docs: Docs) -> str:
 CI_VALUES = yaml.safe_load(VALUES.read_text(encoding="utf-8"))
 UPLOAD_KEYRING = "sovra-object-store-upload"  # values.yaml secrets.objectStoreUpload
 UPLOAD_KEYS = {(UPLOAD_KEYRING, "api_access_key"), (UPLOAD_KEYRING, "api_secret_key")}
+# FTF-R008-P3c: the upload sweeper's own identity on the store (list and write; no read).
+UPLOAD_SWEEPER_KEYS = {
+    (UPLOAD_KEYRING, "sweeper_access_key"),
+    (UPLOAD_KEYRING, "sweeper_secret_key"),
+}
 
 
 def rendered_boundary(docs: Docs) -> Any:
@@ -1461,7 +1477,12 @@ def check_upload_store(docs: Docs, values: dict[str, Any]) -> list[str]:
             errors.append(f"R15: {name} is an object store the chart deploys")
     for d in docs:
         n = str((d.get("metadata") or {}).get("name", ""))
-        if "upload" in n and d.get("kind") in ("StatefulSet", "Deployment", "Service", "Pod"):
+        # The upload sweeper (FTF-R008-P3c) is a client of the store, not the store.
+        if (
+            "upload" in n
+            and n not in ("upload-sweeper", "sovra-upload-sweeper")
+            and d.get("kind") in ("StatefulSet", "Deployment", "Service", "Pod")
+        ):
             errors.append(
                 f"R15: the chart renders {d.get('kind')} {n} (the upload store is provided)"
             )
@@ -1495,15 +1516,34 @@ def check_upload_store(docs: Docs, values: dict[str, Any]) -> list[str]:
         if where != ["data"]:
             errors.append(f"R15: the upload store is declared on {where}, not on data alone")
     holders = {
-        n: secret_refs(t["spec"])
-        & {(UPLOAD_KEYRING, k) for k in ("*", "api_access_key", "api_secret_key")}
+        n: secret_refs(t["spec"]) & ({(UPLOAD_KEYRING, "*")} | UPLOAD_KEYS | UPLOAD_SWEEPER_KEYS)
         for n, t in workloads(docs)
     }
     held = {n: h for n, h in holders.items() if h}
-    if held != {"factory-api": UPLOAD_KEYS, "upload-bucket": UPLOAD_KEYS}:
+    if held != {
+        "factory-api": UPLOAD_KEYS,
+        "upload-bucket": UPLOAD_KEYS,
+        "upload-sweeper": UPLOAD_SWEEPER_KEYS,
+    }:
         errors.append(
-            f"R15: the upload identity's keys are held by {sorted(held)}, not the API and its CORS job"
+            f"R15: the upload identities' keys are held by {held}, not the API and its CORS job "
+            "(upload-api) and the upload sweeper (its own)"
         )
+    sweeper = next((t for n, t in workloads(docs) if n == "upload-sweeper"), None)
+    if sweeper is None:
+        errors.append("R15: the upload sweeper is not rendered")
+    else:
+        w = env_of(sweeper["spec"]["containers"][0])
+        if (
+            w.get("SOVRA_FACTORY_ROLE") != "upload-sweeper"
+            or w.get("SOVRA_UPLOAD_S3_ENDPOINT") != endpoint
+            or w.get("SOVRA_UPLOAD_S3_BUCKET") != "sovra-uploads"
+            or w.get("SOVRA_UPLOAD_CA_FILE") != "/etc/sovra/upload-ca/ca.crt"
+            or any(k in w for k in ("SOVRA_UPLOAD_S3_ACCESS_KEY", "SOVRA_UPLOAD_S3_SECRET_KEY"))
+        ):
+            errors.append(
+                "R15: the upload sweeper does not reach exactly the declared upload store"
+            )
     j = env_of(job["spec"]["containers"][0])
     if (
         j.get("SOVRA_FACTORY_ROLE") != "upload-bucket"
@@ -1512,7 +1552,9 @@ def check_upload_store(docs: Docs, values: dict[str, Any]) -> list[str]:
         or j.get("AWS_CA_BUNDLE") != "/etc/sovra/upload-ca/ca.crt"
     ):
         errors.append("R15: the CORS job does not write exactly the web origin to the upload store")
-    for n, t in (("factory-api", api), ("upload-bucket", job)):
+    for n, t in (("factory-api", api), ("upload-bucket", job), ("upload-sweeper", sweeper)):
+        if t is None:
+            continue
         vols = {v["name"]: v for v in t["spec"].get("volumes") or []}
         mounted = ((vols.get("upload-ca") or {}).get("secret") or {}).get("secretName")
         if ca_secret and mounted != ca_secret:
@@ -1574,19 +1616,25 @@ WORKLOAD_CLASS = {"training-worker": "training", "evaluation-worker": "evaluatio
 # Each worker template's Secret files: its compact-placement service's own (FTF-R008-P2c-QW (4)).
 WORKER_SECRETS = {
     "training-worker": {
-        ("database", "sovra_app"),
+        ("database", "sovra_worker"),
         ("objectStoreFactory", "access_key"),
         ("objectStoreFactory", "secret_key"),
         # FTF-0715-P3: the adapter package key, the training worker's own (never evaluation's)
         ("adapterPackage", "sse_c_key"),
     },
     "evaluation-worker": {
-        ("database", "sovra_app"),
+        ("database", "sovra_worker"),
         ("objectStoreFactory", "access_key"),
         ("objectStoreFactory", "secret_key"),
         ("evaluation", "sse_c_key"),
     },
-    "orphan-sweeper": {("database", "sovra_app")},
+    "orphan-sweeper": {("database", "sovra_worker")},
+    # FTF-R008-P3c: its own role and its own upload-store identity, nothing else.
+    "upload-sweeper": {
+        ("database", "sovra_upload_sweeper"),
+        ("objectStoreUpload", "sweeper_access_key"),
+        ("objectStoreUpload", "sweeper_secret_key"),
+    },
 }
 
 
@@ -1723,6 +1771,25 @@ def check_classes(docs: Docs) -> list[str]:
             errors.append(f"R14: {wl} mounts Secrets {sorted(mounted)}, not {sorted(want_mounts)}")
         if wl in ("training-worker", "orphan-sweeper") and spec.get("nodeSelector") != gpu_nodes:
             errors.append(f"R14: {wl} is not on the GPU nodes ({spec.get('nodeSelector')})")
+    # FTF-R008-P3c: the upload sweeper runs as its own token-less ServiceAccount and can read only
+    # its own database role's and upload identity's keys.
+    upload_sweeper = dict(workloads(docs)).get("upload-sweeper")
+    if upload_sweeper is None:
+        errors.append("R14: the upload sweeper is not rendered")
+    else:
+        spec = upload_sweeper["spec"]
+        if (
+            spec.get("serviceAccountName") != "sovra-upload-sweeper"
+            or (accounts.get("sovra-upload-sweeper") or {}).get("automountServiceAccountToken")
+            is not False
+        ):
+            errors.append("R14: the upload sweeper does not run as its own token-less account")
+        mounted = {ref for ref in secret_refs(spec) if ref[1] != "ca.crt"}
+        want_mounts = {(values[s], k) for s, k in WORKER_SECRETS["upload-sweeper"]}
+        if mounted != want_mounts:
+            errors.append(
+                f"R14: upload-sweeper mounts Secrets {sorted(mounted)}, not {sorted(want_mounts)}"
+            )
     for wl, tmpl in templates.items():
         found = ftf0805_pod_findings(tmpl, 1 if wl == "training-worker" else 0)
         if found:
@@ -3149,6 +3216,40 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
             -1
         ]["projected"]["sources"][0]["secret"]["items"][0].update(key="temporal"),
     ),
+    # FTF-R008-P3c: the upload sweeper's own role, identity, account and boundary.
+    (
+        "R14",
+        "the upload sweeper with the workers' database role",
+        lambda d: _first(d, "Deployment", "upload-sweeper")["spec"]["template"]["spec"]["volumes"][
+            -1
+        ]["projected"]["sources"][0]["secret"]["items"][0].update(key="sovra_worker"),
+    ),
+    (
+        "R14",
+        "the upload sweeper as the workers' account",
+        lambda d: _first(d, "Deployment", "upload-sweeper")["spec"]["template"]["spec"].update(
+            serviceAccountName="sovra-worker"
+        ),
+    ),
+    (
+        "R15",
+        "the upload sweeper with the API's upload identity",
+        lambda d: _first(d, "Deployment", "upload-sweeper")["spec"]["template"]["spec"]["volumes"][
+            -1
+        ]["projected"]["sources"][1]["secret"]["items"][0].update(key="api_access_key"),
+    ),
+    (
+        "R15",
+        "the upload sweeper at another store",
+        lambda d: _set_env(
+            d, "Deployment", "upload-sweeper", "SOVRA_UPLOAD_S3_ENDPOINT", "https://elsewhere:8333"
+        ),
+    ),
+    (
+        "R09",
+        "the upload sweeper outside the boundary",
+        lambda d: _drop_env(d, "Deployment", "upload-sweeper", "SOVRA_PRIVATE_BOUNDARY"),
+    ),
     (
         "R14",
         "a privileged worker template (FTF-0805's pod check)",
@@ -4166,7 +4267,17 @@ def create_secrets() -> dict[str, dict[str, str]]:
     values = {
         "sovra-database": {
             k: pw()
-            for k in ("superuser", "factory_migrate", "sovra_app", "temporal", "mlflow", "argilla")
+            for k in (
+                "superuser",
+                "factory_migrate",
+                "sovra_app",
+                # FTF-R008-P3c: the workers' and the upload sweeper's own roles
+                "sovra_worker",
+                "sovra_upload_sweeper",
+                "temporal",
+                "mlflow",
+                "argilla",
+            )
         },
         "sovra-object-store-factory": {
             "access_key": "AK" + secrets.token_hex(8),
@@ -4199,6 +4310,9 @@ def create_secrets() -> dict[str, dict[str, str]]:
             "api_secret_key": pw(),
             "reader_access_key": "AK" + secrets.token_hex(8),
             "reader_secret_key": pw(),
+            # FTF-R008-P3c: the upload sweeper's own identity (list and write; no read)
+            "sweeper_access_key": "AK" + secrets.token_hex(8),
+            "sweeper_secret_key": pw(),
         },
     }
     run(["kubectl", "--context", f"kind-{CLUSTER}", "create", "namespace", NAMESPACE], check=True)
@@ -4482,7 +4596,7 @@ SEAWEEDFS = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))[
 # FTF-R008-P2c-U: the organisation's upload store, stood in by ONE SeaweedFS pod outside the
 # release, created here and labelled provided-stand-in (the chart never deploys an object store of
 # its own). It runs the compact placement's own start script and identity declaration, so it holds
-# only sovra-uploads and the two upload identities; its certificate is from a CA made here, given
+# only sovra-uploads and the upload identities (FTF-R008-P3c: three); its certificate is from a CA made here, given
 # to the chart as provided.objectStore.upload.caSecret. A headless Service, so the name resolves to
 # the pod's own address (the network the chart is installed with).
 UPLOAD_MANIFEST = f"""
@@ -4534,6 +4648,8 @@ spec:
                 - {{key: api_secret_key, path: sovra_s3_upload_api_secret_key}}
                 - {{key: reader_access_key, path: sovra_s3_upload_reader_access_key}}
                 - {{key: reader_secret_key, path: sovra_s3_upload_reader_secret_key}}
+                - {{key: sweeper_access_key, path: sovra_s3_upload_sweeper_access_key}}
+                - {{key: sweeper_secret_key, path: sovra_s3_upload_sweeper_secret_key}}
 ---
 apiVersion: v1
 kind: Service

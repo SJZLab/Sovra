@@ -1000,7 +1000,9 @@ def check_static(t: Texts) -> list[str]:
         if {str(x) for x in (svc or {}).get("secrets") or []} & runtime_secrets
         and n not in {"factory-api", "factory-migrate", *FACTORY_DB_ROLES}
     )
-    check("S09", not holders, f"services beyond the Factory's hold a runtime role's secret: {holders}")
+    check(
+        "S09", not holders, f"services beyond the Factory's hold a runtime role's secret: {holders}"
+    )
     for key, role in (
         ("factory_api", runtime),
         ("factory_worker", WORKER_ROLE),
@@ -1214,8 +1216,7 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
         "seaweedfs-upload is not its own instance with only the upload identities, on upload and upload-edge",
     )
     holders = {
-        name: {str(x) for x in (svc or {}).get("secrets") or []}
-        & UPLOAD_SECRETS
+        name: {str(x) for x in (svc or {}).get("secrets") or []} & UPLOAD_SECRETS
         for name, svc in services.items()
     }
     check(
