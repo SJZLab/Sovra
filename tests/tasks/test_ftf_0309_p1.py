@@ -282,6 +282,10 @@ def _artifact(**overrides: Any) -> SimpleNamespace:
         "weights_digest": _DIGEST,
         "license_accepted_at": _NOW,
         "minimum_gpu_profile_json": {"gpu": "a100", "vram_gb": 40},
+        # FTF-0715-P3 made the classifier read the artifact's source (an adapter package is never
+        # trainable): a real base model's source, so these fixtures keep testing what they did.
+        "source_type": "huggingface",
+        "source_uri": "https://huggingface.co/meta-llama/Llama-3-8B",
     }
     values.update(overrides)
     return SimpleNamespace(**values)
