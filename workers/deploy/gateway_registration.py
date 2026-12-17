@@ -49,6 +49,7 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
@@ -72,11 +73,59 @@ TOOL_CALL_UNVERIFIED: Final = "gateway_tool_call_unverified"
 MODEL_RESIDUE: Final = "gateway_model_residue"
 NOT_SERVED: Final = "not_served"
 # FTF-1006-P3a-F1: `serving reconcile` leaves a `registering` binding younger than this alone (by
-# the database clock), so it can never race a registration still running. A registration's longest
-# path is the capability check, the engine's model list, the gateway write and read-back and the
-# three-step probe (each bounded at PROBE_TIMEOUT_S = 120 s), far inside it.
+# the database clock), so it can never race a registration still running. FTF-1006-P3a-F2: the
+# margin over `worst_case_register_s()` is pinned by a test (at least 300 s), and a reconcile that
+# does meet a late registration claims the row first, so the registration backs out its own model.
 RECONCILE_GRACE_S: Final = 900.0
 INTERRUPTED: Final = "gateway_registration_interrupted"
+# A registration's bounded steps: the gateway's probe requests (each PROBE_TIMEOUT_S) and its other
+# HTTP calls (each the gateway client's per-call timeout): the capability check, the engine's model
+# list, the alias list, the write, the read-back, the list re-read, and on a failed probe the
+# removal and its verifying list read.
+REGISTER_PROBE_REQUESTS: Final = 3
+REGISTER_OTHER_CALLS: Final = 8
+RESIDUE_REMAINS: Final = "gateway_alias_binding.residue_remains"
+RESIDUE_CLEARED: Final = "gateway_alias_binding.residue_cleared"
+# FTF-1006-P3a-F2 (row lock): a reconcile holds the binding row's lock from its gateway list to its
+# residue audit; a registration's `residue_remains` takes the same lock first, so the two audits
+# never land out of order. The holder's gateway calls (the list, the delete and the verifying list)
+# are each bounded by the client's per-call timeout; the server ends a holder idle longer than
+# `reconcile_hold_s()`, and a waiter waits `lock_wait_s()`, always longer than any hold.
+RECONCILE_GATEWAY_CALLS: Final = 3
+HOLD_MARGIN_S: Final = 15.0
+WAIT_MARGIN_S: Final = 30.0
+
+
+def worst_case_register_s() -> float:
+    """The longest a registration can run, from the gateway client's own timeouts."""
+    from packages.litellm_client.gateway_model_registration import (
+        _TIMEOUT_S,
+        PROBE_TIMEOUT_S,
+    )
+
+    return REGISTER_PROBE_REQUESTS * PROBE_TIMEOUT_S + REGISTER_OTHER_CALLS * _TIMEOUT_S
+
+
+def reconcile_hold_s() -> float:
+    """The longest a reconcile may hold the binding row's lock (its gateway calls, plus margin)."""
+    from packages.litellm_client.gateway_model_registration import _TIMEOUT_S
+
+    return RECONCILE_GATEWAY_CALLS * _TIMEOUT_S + HOLD_MARGIN_S
+
+
+def lock_wait_s() -> float:
+    """How long a writer waits for the binding row's lock: longer than any holder may keep it, so a
+    registration's `residue_remains` is never refused while a reconcile is still deciding."""
+    return reconcile_hold_s() + WAIT_MARGIN_S
+
+
+def _held(store: Any, binding_id: uuid.UUID) -> AbstractContextManager[Any]:
+    return store.locked(binding_id, wait_s=lock_wait_s(), hold_s=reconcile_hold_s())
+
+
+def _lost_race(exc: Exception) -> bool:
+    """The store's conditional finish found the row already moved by another process."""
+    return getattr(exc, "code", None) == "state_changed"
 
 
 @dataclass(frozen=True)
@@ -118,6 +167,14 @@ class RegistrationStore(Protocol):
     def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str: ...
 
     def residues(self, deployment_id: uuid.UUID) -> list[uuid.UUID]: ...
+
+    def binding(self, deployment_id: uuid.UUID, binding_id: uuid.UUID) -> Any: ...
+
+    def audit(self, binding_id: uuid.UUID, action: str) -> None: ...
+
+    def locked(
+        self, binding_id: uuid.UUID, *, wait_s: float, hold_s: float
+    ) -> AbstractContextManager[Any]: ...
 
 
 def _routable(endpoint: str) -> bool:
@@ -185,17 +242,35 @@ def register(
     model_id = f"sovra-{binding}"
 
     def refused(status: str, code: str, cause: str | None = None) -> RegistrationOutcome:
-        if code == MODEL_RESIDUE:
-            # the gateway may still hold the model: the row keeps its id
-            store.finish(
-                binding,
-                observed="registering",
-                state="failed",
-                failure_code=code,
-                gateway_model_id=model_id,
-            )
-            return RegistrationOutcome("FAILED", code, str(binding), alias, model_id, cause=cause)
-        store.finish(binding, observed="registering", state=status.lower(), failure_code=code)
+        try:
+            if code == MODEL_RESIDUE:
+                # the gateway may still hold the model: the row keeps its id
+                store.finish(
+                    binding,
+                    observed="registering",
+                    state="failed",
+                    failure_code=code,
+                    gateway_model_id=model_id,
+                )
+                return RegistrationOutcome(
+                    "FAILED", code, str(binding), alias, model_id, cause=cause
+                )
+            store.finish(binding, observed="registering", state=status.lower(), failure_code=code)
+        except Exception as exc:
+            if not _lost_race(exc):
+                raise
+            # FTF-1006-P3a-F2: a reconcile claimed the row (interrupted); the row stays pending
+            # until a removal shows its model gone. A known residue keeps its code and model id,
+            # and is audited as remaining: the reconcile may already have shown the row cleared
+            # (it listed before this registration wrote its model), and a model left behind must
+            # stay pending so unregister, stop and reconcile retry it (Law 17).
+            if code == MODEL_RESIDUE:
+                with _held(store, binding) as held:
+                    held.audit(RESIDUE_REMAINS)
+                return RegistrationOutcome(
+                    "FAILED", MODEL_RESIDUE, str(binding), alias, model_id, cause=cause
+                )
+            return RegistrationOutcome("FAILED", INTERRUPTED, str(binding), alias, cause=cause)
         return RegistrationOutcome(status, code, str(binding), alias, cause=cause)
 
     if deployment.serving_provider != LOCAL_PROVIDER:
@@ -252,8 +327,33 @@ def register(
             del management_key
             code = TOOL_CALL_UNVERIFIED if removed.state == "unregistered" else MODEL_RESIDUE
             return refused("FAILED", code, cause=cause)
+    lost = False
+    try:
+        store.finish(binding, observed="registering", state="registered", gateway_model_id=model_id)
+    except Exception as exc:
+        if not _lost_race(exc):
+            raise
+        lost = True
+    if lost:
+        # FTF-1006-P3a-F2: a reconcile claimed this row while the registration ran past the grace
+        # period. The row is no longer this registration's, so its model must not stay behind.
+        removed = gateway_remove(
+            base_url=connection.base_url,
+            management_key=management_key,
+            gateway_model_id=model_id,
+        )
+        del management_key
+        if removed.state == "unregistered":
+            return RegistrationOutcome("FAILED", INTERRUPTED, str(binding), alias, model_id)
+        # The claim may have come from a reconcile that listed the gateway before this model was
+        # written and already recorded `residue_cleared`. The model is live, so the row must be
+        # pending again: a later `residue_remains` makes unregister, stop and reconcile retry it
+        # instead of leaving a hidden residue (Law 17). The row lock orders it after any audit of
+        # a reconcile still holding the row.
+        with _held(store, binding) as held:
+            held.audit(RESIDUE_REMAINS)
+        return RegistrationOutcome("FAILED", MODEL_RESIDUE, str(binding), alias, model_id)
     del management_key
-    store.finish(binding, observed="registering", state="registered", gateway_model_id=model_id)
     return RegistrationOutcome(
         "REGISTERED",
         None,
@@ -281,6 +381,7 @@ def unregister(
     for binding in store.live(deployment_id):
         connection = store.connection(binding.connection_id)
         answer: Any = None
+        absent = False
         if connection.management_secret_ref:
             try:
                 management_key = resolve(connection.management_secret_ref)
@@ -292,15 +393,44 @@ def unregister(
                     management_key=management_key,
                     gateway_model_id=binding.gateway_model_id,
                 )
+                if answer.state != "unregistered":
+                    # FTF-1006-P3a-F2 (ADV-1): a concurrent unregister (stop and the ending start)
+                    # may have deleted it first. Only a list the gateway answered and that parsed
+                    # (False) shows it gone; an error or an unreadable list (None) stays unknown.
+                    absent = (
+                        gateway_listed(
+                            base_url=connection.base_url,
+                            management_key=management_key,
+                            gateway_model_id=binding.gateway_model_id,
+                        )
+                        is False
+                    )
                 del management_key
-        if answer is not None and answer.state == "unregistered":
-            store.finish(binding.id, observed=binding.state, state="unregistered")
+        gone = answer is not None and (answer.state == "unregistered" or absent)
+        code = None if gone else (answer.code if answer is not None else None)
+        code = code or (None if gone else "gateway_unregister_failed")
+        try:
+            if gone:
+                store.finish(binding.id, observed=binding.state, state="unregistered")
+            else:
+                store.finish(
+                    binding.id, observed=binding.state, state="unregister_failed", failure_code=code
+                )
+        except Exception as exc:
+            if not _lost_race(exc):
+                raise
+            # another process finished the row first: report what the row now says
+            now = store.binding(deployment_id, binding.id)
+            if now is not None and now.state == "unregistered":
+                outcomes.append(RegistrationOutcome("UNREGISTERED", None, str(binding.id)))
+            else:
+                outcomes.append(
+                    RegistrationOutcome("FAILED", "binding_state_changed", str(binding.id))
+                )
+            continue
+        if gone:
             outcomes.append(RegistrationOutcome("UNREGISTERED", None, str(binding.id)))
         else:
-            code = answer.code if answer is not None else "gateway_unregister_failed"
-            store.finish(
-                binding.id, observed=binding.state, state="unregister_failed", failure_code=code
-            )
             outcomes.append(RegistrationOutcome("FAILED", code, str(binding.id)))
     for residue in store.residues(deployment_id):
         outcomes.append(
@@ -328,14 +458,21 @@ def reconcile(
     """`serving reconcile` (FTF-1006-P3a-F1): one binding of the deployment, by its recorded state.
 
     - `registering` younger than RECONCILE_GRACE_S: BLOCKED `binding_within_grace`, nothing touched.
-    - `registering` older: the registration was interrupted (its process ended before it finished).
-      Its gateway model (`sovra-<binding>`) is removed with the verified removal, then the binding
-      is finished `failed` `gateway_registration_interrupted`, or `failed` `gateway_model_residue`
-      with the model id kept when the model cannot be shown gone.
-    - `failed` `gateway_model_residue` (final, so no state change; audit only): when the gateway
-      still lists the model it is removed again; CLEARED once the gateway's list no longer holds it
-      (a model already gone is not deleted again), FAILED residue while it does.
-    - `failed` `gateway_registration_interrupted`: RECONCILED again, nothing touched.
+    - `registering` older: the registration was interrupted (its process ended, or it outlived the
+      grace period). FTF-1006-P3a-F2: the row is claimed first (`failed`
+      `gateway_registration_interrupted`, conditional; a registration that finished meanwhile wins
+      and the answer is BLOCKED `binding_not_pending`), then its gateway model (`sovra-<binding>`)
+      is removed with the verified removal: RECONCILED when shown gone, FAILED residue with a
+      `residue_remains` audit when not; either way it is shown gone only with a `residue_cleared`
+      audit.
+    - a pending residue (`failed` `gateway_model_residue` or interrupted, until a `residue_cleared`
+      audit; `failed` is final, so audit only): when the gateway lists
+      the model it is removed again; CLEARED once the gateway's list no longer holds it (a model
+      already gone is not deleted again), with a `residue_cleared` audit, after which the residue
+      is no longer pending; FAILED residue while it is held or the list cannot be read.
+    - a residue already cleared: CLEARED; an interrupted row already cleared: RECONCILED; nothing
+      touched. A claimed row whose reconcile failed before its model was shown gone is still
+      pending, so the next run retries it.
     - any other state: BLOCKED `binding_not_pending`.
     A second run on a finished binding gives the same answer and changes nothing.
     """
@@ -343,14 +480,35 @@ def reconcile(
     if binding is None:
         return RegistrationOutcome("BLOCKED", "binding_not_found")
     model_id = f"sovra-{binding.id}"
-    if binding.state == "failed" and binding.failure_code == INTERRUPTED:
-        return RegistrationOutcome("RECONCILED", INTERRUPTED, str(binding.id))
-    residue = binding.state == "failed" and binding.failure_code == MODEL_RESIDUE
+    gateway_model_id = binding.gateway_model_id or model_id
+    failed = binding.state == "failed" and binding.failure_code in (INTERRUPTED, MODEL_RESIDUE)
+    # FTF-1006-P3a-F2 (ADV-3): a residue is pending until a `residue_cleared` audit follows it
+    residue = failed and binding.id in store.residues(deployment_id)
+    if failed and not residue:
+        # already settled: `failed` holds exactly one of the two codes, so a table, not a match
+        settled = {
+            INTERRUPTED: RegistrationOutcome("RECONCILED", INTERRUPTED, str(binding.id)),
+            MODEL_RESIDUE: RegistrationOutcome(
+                "CLEARED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id
+            ),
+        }
+        return settled[binding.failure_code]
     if not residue and binding.state != "registering":
         return RegistrationOutcome("BLOCKED", "binding_not_pending", str(binding.id))
     if not residue and binding.age_s < RECONCILE_GRACE_S:
         return RegistrationOutcome("BLOCKED", "binding_within_grace", str(binding.id))
-    gateway_model_id = binding.gateway_model_id or model_id
+    if not residue:
+        # FTF-1006-P3a-F2 (ADV-2): claim the row before touching the gateway. A registration that
+        # finished meanwhile wins, and nothing of it is removed; one still running loses its own
+        # conditional finish and backs out its model itself.
+        try:
+            store.finish(
+                binding.id, observed="registering", state="failed", failure_code=INTERRUPTED
+            )
+        except Exception as exc:
+            if not _lost_race(exc):
+                raise
+            return RegistrationOutcome("BLOCKED", "binding_not_pending", str(binding.id))
     connection = store.connection(binding.connection_id)
     management_key = None
     if connection.management_secret_ref:
@@ -358,42 +516,38 @@ def reconcile(
             management_key = resolve(connection.management_secret_ref)
         except Exception:  # noqa: BLE001 -- no key: the model cannot be shown gone
             management_key = None
-    gone = False
-    removed_now = False
-    if management_key is not None:
-        listed = gateway_listed(
-            base_url=connection.base_url,
-            management_key=management_key,
-            gateway_model_id=gateway_model_id,
-        )
-        if listed is False:
-            gone = True
-        elif listed is True:
-            removed = gateway_remove(
+    # The row lock is held from the gateway list to the audit: a registration that loses its
+    # finish and keeps its model writes `residue_remains` under the same lock, so it can never land
+    # before this run's `residue_cleared`. An error (or the hold bound) inside the block commits no
+    # audit, and the row stays pending.
+    with _held(store, binding.id) as held:
+        gone = False
+        if management_key is not None:
+            listed = gateway_listed(
                 base_url=connection.base_url,
                 management_key=management_key,
                 gateway_model_id=gateway_model_id,
             )
-            gone = removed_now = removed.state == "unregistered"
-        del management_key
-    if residue:
-        if removed_now:
-            store.audit(binding.id, "gateway_alias_binding.residue_cleared")
-        elif not gone:
-            store.audit(binding.id, "gateway_alias_binding.residue_remains")
-        if gone:
+            if listed is False:
+                gone = True
+            elif listed is True:
+                removed = gateway_remove(
+                    base_url=connection.base_url,
+                    management_key=management_key,
+                    gateway_model_id=gateway_model_id,
+                )
+                gone = removed.state == "unregistered"
+            del management_key
+        # shown gone: the claim (or residue) is cleared and never re-checked (ADV-3). Until this
+        # audit exists the claimed row stays pending, so a reconcile that failed after its claim
+        # is retried instead of answering RECONCILED with the model still in the gateway. Not
+        # shown gone: the row is final (`failed`), so the residue is an audit row, retried by
+        # unregister, stop and reconcile until a removal shows it gone.
+        held.audit(RESIDUE_CLEARED if gone else RESIDUE_REMAINS)
+    if gone:
+        if binding.failure_code == MODEL_RESIDUE:
             return RegistrationOutcome(
                 "CLEARED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id
             )
-        return RegistrationOutcome("FAILED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id)
-    if gone:
-        store.finish(binding.id, observed="registering", state="failed", failure_code=INTERRUPTED)
         return RegistrationOutcome("RECONCILED", INTERRUPTED, str(binding.id))
-    store.finish(
-        binding.id,
-        observed="registering",
-        state="failed",
-        failure_code=MODEL_RESIDUE,
-        gateway_model_id=gateway_model_id,
-    )
     return RegistrationOutcome("FAILED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id)

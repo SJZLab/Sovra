@@ -734,7 +734,7 @@ def test_unregister_best_effort() -> None:
         resolve=calls.resolve,
         gateway_unregister=gateway_unregister,
         gateway_remove=lambda **_: gmr.GatewayAnswer("unregistered"),
-        gateway_listed=lambda **_: False,
+        gateway_listed=lambda **_: None,  # the list unreadable: unknown, never gone
         deployment_id=DEPLOYMENT,
     )
     check(
@@ -788,7 +788,7 @@ def test_unregister_best_effort() -> None:
         resolve=Calls(secret_error=True).resolve,
         gateway_unregister=gateway_unregister,
         gateway_remove=lambda **_: gmr.GatewayAnswer("unregistered"),
-        gateway_listed=lambda **_: False,
+        gateway_listed=lambda **_: None,  # the list unreadable: unknown, never gone
         deployment_id=DEPLOYMENT,
     )
     check(
@@ -2233,7 +2233,7 @@ def test_states_compared_exactly() -> None:
         resolve=Calls().resolve,
         gateway_unregister=lambda **_: gmr.GatewayAnswer("UNREGISTERED"),
         gateway_remove=lambda **_: gmr.GatewayAnswer("unregistered"),
-        gateway_listed=lambda **_: False,
+        gateway_listed=lambda **_: None,  # the list unreadable: unknown, never gone
         deployment_id=DEPLOYMENT,
     )
     check(

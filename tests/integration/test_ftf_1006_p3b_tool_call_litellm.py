@@ -51,8 +51,17 @@ output, through LiteLLM, is real-GPU evidence (owed, docs/certifications/gpu-owe
    past the grace period whose model is in the gateway) has its model removed and is finished
    `failed gateway_registration_interrupted`; a second run on either gives the same answer; a
    registration inside the grace period is refused and untouched.
+5d. FTF-1006-P3a-F2 (ADV-3), on Postgres as the app role: a residue is pending until a
+   `residue_cleared` audit follows it, an interrupted (claimed) binding too; another organization sees neither the residue nor the binding, and its
+   audit cannot clear this organization's residue. A cleared residue is not retried by the stop.
+5e. FTF-1006-P3a-F2 (row lock): a registration's residue_remains waits for the reconcile holding
+   the binding row and lands after its residue_cleared (the binding pending again), past an
+   engine's own shorter statement_timeout; tenant B cannot lock the row; a lock not granted in time
+   writes nothing; a holder idle past its bound is ended and its residue_cleared never lands.
 6. A version without a recorded parser is REGISTERED without the probe (`tool_calls:
    not_served`; no tool request reached the engine); `serving unregister` removes it.
+8. FTF-1006-P3a-F2 (ADV-4): a `serving start` ended by its signal unregisters its own deployment
+   from the real proxy (binding `unregistered`, model no longer listed).
 7. Neither the management key, the client key nor the minted engine key is in any command's
    output or any Factory table.
 
@@ -70,6 +79,7 @@ import io
 import ipaddress
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -260,13 +270,15 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             scope = ["--organization-id", str(org1), "--project-id", str(project)]
             outputs: list[str] = []
 
-            def start(key: str, version: Any, mode: str) -> subprocess.Popen[str]:
+            def start(
+                key: str, version: Any, mode: str, extra: dict[str, str] | None = None
+            ) -> subprocess.Popen[str]:
                 proc = subprocess.Popen(
                     [sys.executable, str(p2i.HARNESS), "serving", "start", *scope,
                      "--model-version-id", str(version), "--deployment-key", key,
                      "--config", str(serving_config), "--min-free-storage-gb", "1"],
                     cwd=str(ROOT),
-                    env={**env, "FTF1003_ENGINE_COMMAND": json.dumps([sys.executable, str(p2i.STAND_IN), mode])},
+                    env={**env, **(extra or {}), "FTF1003_ENGINE_COMMAND": json.dumps([sys.executable, str(p2i.STAND_IN), mode])},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -642,6 +654,206 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 [a[0] for a in audits] == ["gateway_alias_binding.residue_cleared"],
             )
 
+            # FTF-1006-P3a-F2 (ADV-3): the store's pending-residue rule over real rows and audit
+            # rows, read as the tenant-scoped app role; another organization sees none of it
+            from workers.deploy import gateway_registration as gr
+            from workers.deploy.gateway_registration_binding import SqlRegistrationStore
+
+            store1 = SqlRegistrationStore(
+                sessionmaker(bind=create_engine(app_url)), org1, request_id="p3b-adv3"
+            )
+            store2 = SqlRegistrationStore(
+                sessionmaker(bind=create_engine(app_url)), ids["org2"], request_id="p3b-adv3"
+            )
+            check(
+                "ADV-3: the cleared residue is no longer pending for its organization",
+                uuid.UUID(binding) not in store1.residues(row[0]),
+            )
+
+            def failed_row(code: str, alias_name: str) -> uuid.UUID:
+                new = uuid.uuid4()
+                with owner.begin() as conn:
+                    conn.execute(
+                        text(
+                            "INSERT INTO gateway_alias_bindings (id, organization_id, project_id, deployment_id, connection_id, "
+                            "alias, engine_endpoint, gateway_model_id, state, failure_code, created_by) VALUES (:i, :o, :p, :d, :c, "
+                            ":a, :e, :g, 'failed', :f, 'worker:gateway-registration')"
+                        ),
+                        {"i": str(new), "o": str(org1), "p": str(project), "d": str(row[0]), "c": connection_id,
+                         "a": alias_name, "e": f"127.0.0.1:{port}", "g": f"sovra-{new}", "f": code},
+                    )  # fmt: skip
+                return new
+
+            pending = failed_row("gateway_model_residue", "acme/pending-residue")
+            check(
+                "ADV-3: an uncleared gateway_model_residue binding is pending for its own organization",
+                pending in store1.residues(row[0]),
+            )
+            check(
+                "ADV-3: tenant B (another organization's app-role store) sees neither the residue nor the binding",
+                store2.residues(row[0]) == [] and store2.binding(row[0], pending) is None,
+            )
+            store2.audit(pending, gr.RESIDUE_CLEARED)
+            check(
+                "ADV-3: tenant B's residue_cleared audit about the binding does not clear tenant A's residue",
+                pending in store1.residues(row[0]),
+            )
+            store1.audit(pending, gr.RESIDUE_REMAINS)
+            check("ADV-3: residue_remains keeps it pending", pending in store1.residues(row[0]))
+            store1.audit(pending, gr.RESIDUE_CLEARED)
+            check(
+                "ADV-3: the organization's own residue_cleared ends it: no longer pending",
+                pending not in store1.residues(row[0]),
+            )
+            claimed = failed_row("gateway_registration_interrupted", "acme/claimed")
+            check(
+                "ADV-3: a claimed (interrupted) binding with no residue_cleared is pending: a reconcile that failed after its claim is retried, never taken as done",
+                claimed in store1.residues(row[0]),
+            )
+            store1.audit(claimed, gr.RESIDUE_REMAINS)
+            check(
+                "ADV-3: residue_remains keeps the interrupted binding pending",
+                claimed in store1.residues(row[0]),
+            )
+            store1.audit(claimed, gr.RESIDUE_CLEARED)
+            check(
+                "ADV-3: ... until a residue_cleared follows it",
+                claimed not in store1.residues(row[0]) and store1.residues(row[0]) == [],
+            )
+
+            # 5e. FTF-1006-P3a-F2 (row lock), on Postgres as the app role: a reconcile holds the
+            # binding row (SELECT ... FOR UPDATE) from its gateway list to its audit; a
+            # registration's residue_remains takes the same lock, waits, and lands after.
+            import threading
+
+            from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
+                StoreUnavailable,
+            )
+
+            # the engine's own statement_timeout is shorter than the lock wait: the lock's
+            # transaction-local bounds must override it (a worker or API engine with a 1 s cap)
+            capped = SqlRegistrationStore(
+                sessionmaker(
+                    bind=create_engine(
+                        app_url, connect_args={"options": "-c statement_timeout=1000"}
+                    )
+                ),
+                org1,
+                request_id="p3b-lock",
+            )
+            locked_row = failed_row("gateway_registration_interrupted", "acme/locked")
+            holding, release = threading.Event(), threading.Event()
+            landed: dict[str, float] = {}
+
+            def reconcile_holder() -> None:
+                with store1.locked(locked_row, wait_s=10, hold_s=30) as held:
+                    holding.set()
+                    release.wait(15)
+                    held.audit(gr.RESIDUE_CLEARED)
+
+            def late_register() -> None:
+                with capped.locked(locked_row, wait_s=20, hold_s=30) as held:
+                    held.audit(gr.RESIDUE_REMAINS)
+                landed["at"] = time.monotonic()
+
+            holder = threading.Thread(target=reconcile_holder)
+            holder.start()
+            holding.wait(10)
+            waiter = threading.Thread(target=late_register)
+            waiter.start()
+            time.sleep(2.5)
+            check(
+                "row lock: while the reconcile holds the row, the registration's residue_remains waits (past the engine's own 1 s statement_timeout)",
+                waiter.is_alive() and "at" not in landed,
+            )
+            released = time.monotonic()
+            release.set()
+            holder.join(15)
+            waiter.join(25)
+            with owner.connect() as conn:
+                actions = [
+                    a
+                    for (a,) in conn.execute(
+                        text(
+                            "SELECT action FROM audit_events WHERE resource_id = :r AND action IN "
+                            "(:c, :m) ORDER BY created_at"
+                        ),
+                        {"r": str(locked_row), "c": gr.RESIDUE_CLEARED, "m": gr.RESIDUE_REMAINS},
+                    )
+                ]
+            check(
+                f"row lock: residue_remains lands after the reconcile's residue_cleared ({actions})",
+                landed.get("at", 0) >= released
+                and actions == [gr.RESIDUE_CLEARED, gr.RESIDUE_REMAINS],
+            )
+            check(
+                "row lock: the binding is pending again (residue_bindings returns it)",
+                locked_row in store1.residues(row[0]),
+            )
+            from app.serving.gateway_alias_binding_store import GatewayAliasBindingError
+
+            def audit_count() -> int:
+                with owner.connect() as conn:
+                    return int(
+                        conn.execute(
+                            text("SELECT count(*) FROM audit_events WHERE resource_id = :r"),
+                            {"r": str(locked_row)},
+                        ).scalar()
+                    )
+
+            before = audit_count()
+            invisible = False
+            try:
+                with store2.locked(locked_row, wait_s=1, hold_s=5) as held:
+                    held.audit(gr.RESIDUE_CLEARED)
+            except GatewayAliasBindingError as exc:
+                invisible = exc.code == "not_found"
+            check(
+                "row lock: tenant B cannot take tenant A's row lock (the row is invisible to it), nothing written",
+                invisible and audit_count() == before,
+            )
+            # a lock not granted in time is StoreUnavailable and writes nothing
+            holding.clear()
+            release.clear()
+            holder = threading.Thread(target=reconcile_holder)
+            holder.start()
+            holding.wait(10)
+            before = audit_count()
+            refused_wait = False
+            try:
+                with capped.locked(locked_row, wait_s=1, hold_s=30) as held:
+                    held.audit(gr.RESIDUE_CLEARED)
+            except StoreUnavailable:
+                refused_wait = True
+            written_while_refused = audit_count() - before
+            release.set()
+            holder.join(15)
+            check(
+                "row lock: a lock not granted within its wait is StoreUnavailable, nothing written",
+                refused_wait and written_while_refused == 0,
+            )
+            store1.audit(locked_row, gr.RESIDUE_REMAINS)
+            # a holder idle past its bound is ended by the server: its residue_cleared never
+            # commits, the row stays pending (retried), and the lock is free again
+            hold_ended = False
+            try:
+                with store1.locked(locked_row, wait_s=5, hold_s=1) as held:
+                    time.sleep(2.5)
+                    held.audit(gr.RESIDUE_CLEARED)
+            except StoreUnavailable:
+                hold_ended = True
+            check(
+                "row lock: a reconcile idle past its hold bound is ended (StoreUnavailable) and its residue_cleared never lands: the binding stays pending",
+                hold_ended and locked_row in store1.residues(row[0]),
+            )
+            started = time.monotonic()
+            with capped.locked(locked_row, wait_s=5, hold_s=30) as held:
+                held.audit(gr.RESIDUE_CLEARED)
+            check(
+                "row lock: ... and its lock was released with it (taken again at once)",
+                time.monotonic() - started < 2 and locked_row not in store1.residues(row[0]),
+            )
+
             # an interrupted registration: its process ended after the gateway write, before the
             # row was finished (a binding left `registering`, past the grace period, its model in
             # the gateway)
@@ -728,16 +940,13 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "mangled-1"})
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "control-1"})
             final = stop(row, proc)
-            # no live binding is left; the stop retries the residue binding as unregister does
-            # (FTF-1006-P3a-F1), here from the harness process with the default policy, which
-            # refuses the proxy's loopback address: the residue stays visible, never "clean"
+            # no live binding is left, and every residue of this deployment was cleared above:
+            # FTF-1006-P3a-F2 (ADV-3) a cleared residue is never retried, so the stop has nothing
+            # to answer for (before F2 it re-checked the cleared residue and, from this process's
+            # default policy, answered it FAILED again)
             check(
-                f"tools: the stop has no live binding left to unregister; only the residue binding is retried ({final.get('gateway')})",
-                bool(final.get("gateway"))
-                and all(
-                    entry.get("code") == "gateway_model_residue"
-                    for entry in final.get("gateway", [])
-                ),
+                f"tools: the stop has no live binding and no pending residue left to retry ({final.get('gateway')})",
+                final.get("gateway") == [],
             )
 
             # 6. a version without a recorded parser: registered without the probe
@@ -775,6 +984,44 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 check(
                     f"plain: the stop has no live binding left ({final.get('gateway')})",
                     final.get("gateway") == [],
+                )
+            else:
+                proc.kill()
+
+            # 8. FTF-1006-P3a-F2 (ADV-4): a `serving start` that ends its own deployment (its signal)
+            # unregisters it from the real proxy. The start's gateway calls get the loopback policy
+            # from the TEST harness only (FTF1006_TEST_GATEWAY_PORT); production code is unchanged.
+            proc = start(
+                "p3b-ending",
+                ids["unrecorded"],
+                "serve",
+                {"FTF1006_TEST_GATEWAY_PORT": str(proxy.port)},
+            )
+            row = ready_row("p3b-ending")
+            check("ending: the deployment reaches ready", row is not None)
+            if row is not None:
+                code, answer = register(row[0], "acme/ending-1")
+                ending_model = answer.get("gateway_model_id")
+                ending_binding = answer.get("binding_id", "")
+                check(
+                    f"ending: REGISTERED and listed by the proxy ({code}, {answer})",
+                    code == 0
+                    and answer.get("status") == "REGISTERED"
+                    and ending_model in (gateway_ids() or set()),
+                )
+                proc.send_signal(signal.SIGTERM)
+                out = proc.communicate(timeout=180)[0]
+                lines = [json.loads(x) for x in out.splitlines() if x.startswith("{")]
+                last = lines[-1] if lines else {}
+                outputs.append(out)
+                check(
+                    f"ADV-4: the start ended by its signal says it unregistered its deployment ({last.get('status')}, {last.get('gateway')})",
+                    [b.get("status") for b in last.get("gateway", [])] == ["UNREGISTERED"],
+                )
+                check(
+                    f"ADV-4: the binding is unregistered and the real proxy no longer lists the model ({binding_row(ending_binding)})",
+                    (binding_row(ending_binding) or ("",))[0] == "unregistered"
+                    and gone(ending_model),
                 )
             else:
                 proc.kill()
