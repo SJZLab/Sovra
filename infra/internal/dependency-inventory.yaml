@@ -423,7 +423,14 @@ entries:
     envelope: {openbao: {cpu_percent: 125, memory_mib: 192, connections: 10, basis: {cpu_percent: 36.42, memory_mib: 100.5, connections: 0}}}
     image: build:infra/internal/openbao
     auth: {method: vault_token, tls: false}
-    backup: raft snapshot (`bao operator raft snapshot save`) kept with the unseal keys, outside the deployment
+    backup: >-
+      raft snapshots by infra/internal/openbao/snapshot.sh (FTF-R008-P3b; runbook in README.md,
+      "OpenBao snapshots"): `save` writes each snapshot and its sidecar (cluster id, raft index, time)
+      0600 in the operator's 0700 directory outside the deployment, kept with the unseal keys;
+      `restore` rolls a running cluster back (never -force; stale and other-cluster snapshots refused,
+      typed); `rebuild` recovers lost storage (the only -force path, onto a fresh cluster of the
+      named id). Proofs: P18 (tests/integration/test_internal_placement.py), S23, and
+      tests/tasks/test_ftf_r008_p3b.py
     license: MPL-2.0
     notes: >-
       Server mode only (Control-plane ruling GAP C); starts sealed; dev mode is refused. Before it

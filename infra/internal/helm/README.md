@@ -134,6 +134,63 @@ After a certificate rotation (`tls.rotate`, or a deleted TLS Secret), OpenBao ke
 
 **After any other restart** (a node drain, an eviction), OpenBao is sealed again. The raft data survives on the PVC. Unseal it with the threshold number of keys; until then it is NotReady and secret-needing calls are refused.
 
+## OpenBao snapshots (FTF-R008-P3b)
+
+`files/openbao/snapshot.sh` is a byte-for-byte copy of the compact placement's script. It runs on the operator's machine and reaches the pod through `kubectl exec`. The chart neither mounts nor runs it.
+
+Tokens and keys go on the script's stdin, never on its command line. L25 in `tests/integration/test_internal_production.py` proves this runbook live.
+
+```sh
+export SOVRA_BAO_EXEC="kubectl -n <namespace> exec -i openbao-0 --"
+export SOVRA_BAO_ADDR=https://127.0.0.1:8200
+export SOVRA_BAO_CACERT=/etc/sovra/placement-ca/ca.crt
+export SOVRA_BAO_TLS_SERVER_NAME=openbao
+export SOVRA_SNAPSHOT_DIR=~/.sovra/openbao-snapshots
+
+infra/internal/helm/files/openbao/snapshot.sh save < token-file
+infra/internal/helm/files/openbao/snapshot.sh restore <snapshot> < token-file
+infra/internal/helm/files/openbao/snapshot.sh restore <older snapshot> --restore-older <its raft_index> < token-file
+```
+
+**Lost PVC** (the `data-openbao-0` claim is gone or empty; the pod comes back uninitialised and NotReady):
+
+1. Let the StatefulSet start `openbao-0` on its new, empty claim. Do not initialise it.
+2. Run:
+   ```sh
+   infra/internal/helm/files/openbao/snapshot.sh rebuild <newest snapshot> --cluster-id <cluster_id from its .meta> < original-unseal-key-file
+   ```
+3. `rebuild` initialises the node with a throwaway key, held in memory inside the pod and never printed or written. It checks that the node is fresh, restores with `-force`, and unseals the node with your original key. It then checks the cluster id.
+4. The pod turns Ready. The API's scoped token from step 5 works again if it was created before the snapshot.
+5. **If `rebuild` fails after its init**, the node is initialised with a throwaway key that nobody holds; the refusal says so. Delete the PVC and the pod again (scale the StatefulSet to 0, delete `data-openbao-0`, scale back to 1), then rerun `rebuild`.
+
+**Which subcommand serves which incident.**
+
+| Incident | Subcommand | What it does |
+|---|---|---|
+| Routine backup | `save` | Snapshots the running, unsealed cluster. |
+| Bad writes or deleted secrets on a running cluster | `restore` | Rolls that same cluster back. It never passes `-force`. |
+| Lost storage (OpenBao starts uninitialised) | `rebuild` | Restores onto a fresh, empty cluster. It is the only path that passes `-force`. |
+
+**What the script refuses.** Each refusal prints `snapshot.sh: refused (<KIND>): ...` and exits with that kind's code:
+
+| Code | Kind | Meaning |
+|---|---|---|
+| 3 | `STALE` | The snapshot is not the newest saved for its cluster (by raft index). To restore an older one on purpose, pass `--restore-older <raft-index>` with that snapshot's exact recorded index. The choice is logged in `operator.log`. |
+| 4 | `WRONG_INDEX` | `--restore-older` named another index. |
+| 5 | `OTHER_CLUSTER` | OpenBao refused, with HTTP 400, a snapshot sealed with another cluster's unseal keys: "could not verify hash file, possibly the snapshot is using a different set of unseal keys; use the snapshot-force API to bypass this check". Do not force it. |
+| 6 | `CLUSTER_MISMATCH` | `rebuild`: the snapshot's sidecar names another cluster than `--cluster-id`. |
+| 7 | `NOT_FRESH` | `rebuild`: the target is not fresh. It holds a mount, an auth method, a policy, an entry in the presented token's cubbyhole or in identity, or any token other than the presented one (each token has a cubbyhole only it can list). Or its raft index is above 30: 29 was measured right after init and unseal, and a restart and re-unseal already reaches 33. `rebuild` never overwrites a cluster in use. |
+| 8 | `POSTCHECK` | After the restore, the cluster is not the snapshot's: it did not seal, the original key did not unseal it, or the cluster id differs. |
+| 9 | `FILE` | The snapshot, its sidecar or the directory is missing, altered or not private. |
+| 10 | `BAO` | OpenBao is unreachable or sealed, or failed another way. |
+
+**Files.**
+
+- Snapshots and their sidecars live in `SOVRA_SNAPSHOT_DIR` (default `~/.sovra/openbao-snapshots`). The directory is 0700 and owned by the operator; each file is 0600. The script refuses anything else.
+- Keep that directory off any shared or world-readable volume, and never attach it to a CI run or a ticket.
+- The script never prints a snapshot's bytes.
+- Keep the snapshots with the unseal keys, outside the deployment.
+
 ## Argilla, Redis and OpenSearch
 
 Argilla (FTF-R008-P2a2b) is the compact placement's pinned image (v2.8.0): the server and its background worker. The server answers HTTPS only, at the pod, on `argilla:6900`, and only the Factory API may reach it. Every link it has is TLS:

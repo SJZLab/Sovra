@@ -298,7 +298,14 @@ entries:
     workloads: [openbao]
     image: build:infra/internal/openbao
     auth: {method: vault_token, principals: [factory-api], tls: true}
-    backup: raft snapshot (`bao operator raft snapshot save`) kept with the unseal keys, outside the deployment
+    backup: >-
+      raft snapshots by files/openbao/snapshot.sh through `kubectl exec` (FTF-R008-P3b; runbook in
+      README.md, "OpenBao snapshots"): `save` writes each snapshot and its sidecar (cluster id, raft
+      index, time) 0600 in the operator's 0700 directory outside the cluster, kept with the unseal
+      keys; `restore` rolls a running cluster back (never -force; stale and other-cluster snapshots
+      refused, typed); `rebuild` recovers a lost PVC (the only -force path, onto a fresh cluster of
+      the named id). Proofs: L25 (tests/integration/test_internal_production.py), R19, and
+      tests/tasks/test_ftf_r008_p3b.py
     license: MPL-2.0
     availability:
       replicas: 1
