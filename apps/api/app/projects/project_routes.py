@@ -41,6 +41,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -211,6 +212,15 @@ def build_project_router(
     ) -> JSONResponse:
         del organization_id
         payload = await _read_json_body(request)
+        # FTF-LOOP2-B1: only the body read runs on the loop; the database work is one
+        # call in the threadpool.
+        return await run_in_threadpool(_create_off_loop, request, payload, ctx)
+
+    def _create_off_loop(
+        request: Request,
+        payload: dict[str, Any],
+        ctx: AuthorizedContext,
+    ) -> JSONResponse:
         tenant_context = TenantContext.from_authorized_context(ctx)
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
@@ -271,6 +281,16 @@ def build_project_router(
     ) -> JSONResponse:
         del organization_id
         payload = await _read_json_body(request)
+        # FTF-LOOP2-B1: only the body read runs on the loop; the database work is one
+        # call in the threadpool.
+        return await run_in_threadpool(_update_off_loop, request, payload, project_id, ctx)
+
+    def _update_off_loop(
+        request: Request,
+        payload: dict[str, Any],
+        project_id: uuid.UUID,
+        ctx: AuthorizedContext,
+    ) -> JSONResponse:
         tenant_context = TenantContext.from_authorized_context(ctx)
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
@@ -307,6 +327,16 @@ def build_project_router(
     ) -> JSONResponse:
         del organization_id
         payload = await _read_json_body(request)
+        # FTF-LOOP2-B1: only the body read runs on the loop; the database work is one
+        # call in the threadpool.
+        return await run_in_threadpool(_ui_state_off_loop, request, payload, project_id, ctx)
+
+    def _ui_state_off_loop(
+        request: Request,
+        payload: dict[str, Any],
+        project_id: uuid.UUID,
+        ctx: AuthorizedContext,
+    ) -> JSONResponse:
         tenant_context = TenantContext.from_authorized_context(ctx)
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
