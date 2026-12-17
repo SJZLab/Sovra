@@ -55,7 +55,6 @@ def _table(name, **over):
         "rls": True,
         "force": True,
         "owner": "sovra_migrate",
-        "app_privileges": [],
     }
     return {**row, **over}
 
@@ -100,6 +99,27 @@ def _role(name, **over):
     return {**row, **over}
 
 
+def _rights(plans=None, **over):
+    """What one application role holds (es._collect_rights): nothing outright, and the plan of
+    each table it may read."""
+    plans = {"datasets": PLAN, "memberships": PLAN} if plans is None else plans
+    row = {
+        "privileges": {"alembic_version": [], "datasets": [], "memberships": []},
+        "plans": plans,
+        "probes": {name: "read" for name in plans},
+        "skipped": {},
+        "system_grants": [],
+        "owned": [],
+        "create_grants": [],
+        "exempt_grants": [],
+    }
+    return {**row, **over}
+
+
+def _app(state, role="sovra_app"):
+    return state["rights"][role]
+
+
 def _clean() -> dict:
     return {
         "migration_role": "sovra_migrate",
@@ -118,13 +138,10 @@ def _clean() -> dict:
         "roles": [_role("sovra_app", login=True)],
         "memberships": [],
         "settings": [],
-        "create_grants": [],
+        "rights": {"sovra_app": _rights()},
         "default_privileges": [],
-        "plans": {"datasets": PLAN, "memberships": PLAN},
         "views": [],
         "definer_functions": [],
-        "exempt_grants": [],
-        "system_grants": [],
         "altered_builtins": [],
         "rules": [],
         "foreign_servers": [],
@@ -142,6 +159,13 @@ def _p(state, table="datasets", name="tenant_isolation"):
 
 def _t(state, name="datasets"):
     return next(t for t in state["tables"] if t["name"] == name)
+
+
+def _login(state, role, plans=None, **over):
+    """An application role besides sovra_app that exists, logs in, and holds what `over` says."""
+    state["roles"].append(_role(role, login=True))
+    state["rights"][role] = _rights({} if plans is None else plans, **over)
+    return state["roles"][-1]
 
 
 def _extra(state, **over):
@@ -898,7 +922,7 @@ def test_the_planned_policy_and_alias_cannot_fake_plan_lines():
     assert es._context_filters_rows(literal, "datasets") is False
     # a table whose plan names current_setting only inside a quoted name has no row filter
     state = copy.deepcopy(_clean())
-    state["plans"]["datasets"] = "Seq Scan on \"current_setting('app.x')\" datasets"
+    _app(state)["plans"]["datasets"] = "Seq Scan on \"current_setting('app.x')\" datasets"
     assert any("no row filter in its plan" in f for f in es.violations(state))
 
 
@@ -954,7 +978,96 @@ def test_the_parser_reads_the_probe_the_probe_query_plans():
     assert es._node_after("x {a", "x") is None and es._node_after("x", "y") is None
 
 
-CASES = [
+# GOV-F13: every application-role rule runs for sovra_worker and sovra_upload_sweeper too.
+_ALLOW_ALL_PLAN = "Seq Scan on datasets"  # a column SELECT under a policy folded to true
+WORKER_CASES = [
+    (
+        lambda s: _login(s, "sovra_worker").update(bypassrls=True),
+        "the application role sovra_worker has BYPASSRLS",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker").update(superuser=True),
+        "the application role sovra_worker is a superuser",
+    ),
+    (
+        lambda s: _login(s, "sovra_upload_sweeper").update(createdb=True),
+        "the application role sovra_upload_sweeper has CREATEDB",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker").update(createrole=True),
+        "the application role sovra_worker has CREATEROLE",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", create_grants=["schema public"]),
+        "the application role sovra_worker may CREATE in schema public",
+    ),
+    (
+        lambda s: (
+            _login(s, "sovra_worker"),
+            s["memberships"].append(("sovra_worker", "sovra_app")),
+        ),
+        "the application role sovra_worker is a member of sovra_app",
+    ),
+    (
+        lambda s: s["roles"].append(_role("sovra_other", login=True)),
+        "role sovra_other can log in and is not a reviewed login role",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", {"datasets": _ALLOW_ALL_PLAN}),
+        "datasets: readable by the application role sovra_worker with no row filter in its plan: "
+        "Seq Scan",
+    ),
+    (
+        lambda s: _login(s, "sovra_upload_sweeper", {"datasets": _ALLOW_ALL_PLAN}),
+        "datasets: readable by the application role sovra_upload_sweeper with no row filter",
+    ),
+    (
+        lambda s: _login(
+            s,
+            "sovra_worker",
+            {"datasets": "Delete on datasets\n  ->  Seq Scan on datasets"},
+            probes={"datasets": "delete"},
+        ),
+        "datasets: deletable by the application role sovra_worker with no row filter",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", {"datasets": "PLAN-ERROR InsufficientPrivilege: x"}),
+        "datasets: readable by the application role sovra_worker with no row filter in its plan: "
+        "PLAN-ERROR",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", privileges={"datasets": ["TRUNCATE"]}),
+        "datasets: the application role sovra_worker holds TRUNCATE",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", system_grants=["SELECT on pg_authid (readable by it)"]),
+        "the application role sovra_worker holds SELECT on pg_authid",
+    ),
+    (
+        lambda s: _login(s, "sovra_upload_sweeper", exempt_grants=[("alembic_version", "SELECT")]),
+        "alembic_version: exempt table, but sovra_upload_sweeper holds SELECT",
+    ),
+    # GOV-F13 review: an owner may alter or drop what it owns, and a policy that calls it
+    (
+        lambda s: _login(s, "sovra_worker", owned=["function end_state_narrow()"]),
+        "the application role sovra_worker owns function end_state_narrow()",
+    ),
+    (
+        lambda s: _app(s)["owned"].append("function end_state_narrow()"),
+        "the application role sovra_app owns function end_state_narrow()",
+    ),
+    (
+        lambda s: _login(s, "sovra_upload_sweeper", owned=["large object 424242"]),
+        "the application role sovra_upload_sweeper owns large object 424242",
+    ),
+    (
+        # a role that exists but whose rights collect() did not read is never a silent pass
+        lambda s: s["roles"].append(_role("sovra_worker", login=True)),
+        "the application role sovra_worker exists but its rights were not read",
+    ),
+]
+
+CASES = WORKER_CASES + [
     # the two shapes the static gate missed on 2026-12-09
     (lambda s: _p(s).update(using="true"), "policy tenant_isolation USING is a bare `true`"),
     (lambda s: _t(s).update(force=False), "datasets: row-level security is not forced"),
@@ -964,7 +1077,7 @@ CASES = [
     (lambda s: _t(s).update(owner="group_owner"), "owned by group_owner, not the migration role"),
     (lambda s: _t(s).update(kind="f"), "datasets: a foreign table cannot carry row-level security"),
     (
-        lambda s: _t(s).update(app_privileges=["TRUNCATE"]),
+        lambda s: _app(s)["privileges"].update(datasets=["TRUNCATE"]),
         "datasets: the application role sovra_app holds TRUNCATE",
     ),
     (
@@ -978,11 +1091,11 @@ CASES = [
         "raw.new_table: row-level security is not enabled",
     ),
     (
-        lambda s: s["plans"].update(datasets="Seq Scan on datasets"),
+        lambda s: _app(s)["plans"].update(datasets="Seq Scan on datasets"),
         "datasets: readable by the application role with no row filter in its plan",
     ),
     (
-        lambda s: s["plans"].update(datasets="PLAN-ERROR ProgrammingError: role missing"),
+        lambda s: _app(s)["plans"].update(datasets="PLAN-ERROR ProgrammingError: role missing"),
         "datasets: readable by the application role with no row filter in its plan: PLAN-ERROR",
     ),
     # permissive policies
@@ -1094,7 +1207,7 @@ CASES = [
         "USING admits rows when the request's context is absent",
     ),
     (
-        lambda s: s["plans"].update(
+        lambda s: _app(s)["plans"].update(
             datasets="Seq Scan on datasets\n  Filter: (name <> 'Result\n  One-Time Filter: false')"
         ),
         "datasets: readable by the application role with no row filter in its plan",
@@ -1159,7 +1272,7 @@ CASES = [
         "policy tenant_isolation depends on function is_app, which a migration created",
     ),
     (
-        lambda s: s["system_grants"].append("EXECUTE on pg_read_binary_file(text)"),
+        lambda s: _app(s)["system_grants"].append("EXECUTE on pg_read_binary_file(text)"),
         "the application role sovra_app holds EXECUTE on pg_read_binary_file(text)",
     ),
     (
@@ -1171,17 +1284,19 @@ CASES = [
         "policy tenant_isolation USING was not planned with the context absent",
     ),
     (
-        lambda s: s["plans"].update(datasets="Seq Scan on datasets\n  Filter: (name <> 'x')"),
+        lambda s: _app(s)["plans"].update(datasets="Seq Scan on datasets\n  Filter: (name <> 'x')"),
         "datasets: readable by the application role with no row filter in its plan",
     ),
     (
-        lambda s: s["plans"].update(datasets="Seq Scan on datasets\n  Filter: (gone = false)"),
+        lambda s: _app(s)["plans"].update(
+            datasets="Seq Scan on datasets\n  Filter: (gone = false)"
+        ),
         "datasets: readable by the application role with no row filter in its plan",
     ),
     (lambda s: s["rules"].append("datasets: rule leak"), "datasets: rule leak (a rewrite rule"),
     (lambda s: s["foreign_servers"].append("loop"), "foreign server loop"),
     (lambda s: s["leakproof_functions"].append("fast"), "fast: LEAKPROOF function"),
-    (lambda s: s["create_grants"].append("schema public"), "may CREATE in schema public"),
+    (lambda s: _app(s)["create_grants"].append("schema public"), "may CREATE in schema public"),
     (
         lambda s: s["default_privileges"].append("sovra_migrate in public: {sovra_app=arwd/x}"),
         "default privileges are defined: sovra_migrate in public",
@@ -1190,7 +1305,7 @@ CASES = [
     (lambda s: s["views"].append("all_datasets"), "all_datasets: a view"),
     (lambda s: s["definer_functions"].append("read_all"), "read_all: SECURITY DEFINER"),
     (
-        lambda s: s["exempt_grants"].append(("alembic_version", "UPDATE")),
+        lambda s: _app(s)["exempt_grants"].append(("alembic_version", "UPDATE")),
         "alembic_version: exempt table, but sovra_app holds UPDATE",
     ),
 ]
@@ -1242,13 +1357,32 @@ NARROWING = [
     # a second sound permissive policy
     lambda s: _extra(s, command="r", with_check=None),
     # the application role may lack SELECT: then there is no plan to judge
-    lambda s: s["plans"].pop("datasets"),
+    lambda s: _app(s)["plans"].pop("datasets"),
     # nothing can be read at all
-    lambda s: s["plans"].update(datasets="Result\n  One-Time Filter: false"),
+    lambda s: _app(s)["plans"].update(datasets="Result\n  One-Time Filter: false"),
     # an ordinary extra role without rights of its own
     lambda s: s["roles"].append(_role("reader", createrole=True, createdb=True)),
     # the reviewed login role is the application role itself
     lambda s: s["roles"][0].update(login=False),
+    # GOV-F13: sovra_worker with column SELECT on a properly policied table (the probe read
+    # only its granted columns), USAGE on a sequence (not judged), a narrow column UPDATE (for
+    # SELECT ... FOR SHARE) and an INSERT-only table it is not probed on
+    lambda s: _login(
+        s,
+        "sovra_worker",
+        {"datasets": PLAN, "memberships": PLAN.replace("Seq Scan", "Update on x\n  ->  Seq Scan")},
+        probes={"datasets": "read", "memberships": "update"},
+        skipped={"memberships_log": "holds only INSERT: no row is read through it"},
+    ),
+    # sovra_upload_sweeper: column SELECT on two tables, no write, nothing else
+    lambda s: _login(
+        s,
+        "sovra_upload_sweeper",
+        {"datasets": PLAN, "memberships": NO_ROWS},
+        skipped={"alembic_version": "holds no privilege on it"},
+    ),
+    # both at once, sovra_worker and sovra_upload_sweeper beside sovra_app
+    lambda s: (_login(s, "sovra_worker", {"datasets": PLAN}), _login(s, "sovra_upload_sweeper")),
 ]
 
 
@@ -1262,7 +1396,7 @@ def test_what_only_narrows_access_is_not_reported(mutate):
 def test_a_table_with_only_restrictive_policies_denies_everyone_and_passes():
     state = _clean()
     _p(state).update(permissive=False, using="false", absent_context=[])
-    state["plans"]["datasets"] = "Result\n  One-Time Filter: false"
+    _app(state)["plans"]["datasets"] = "Result\n  One-Time Filter: false"
     assert es.violations(state) == []
 
 
@@ -1288,7 +1422,9 @@ def test_the_sets_that_widen_the_rule_are_as_reviewed():
         {"app.current_organization_id", "app.current_subject", "app.current_issuer"}
     )
     assert es.APP_ROLE == "sovra_app"
-    assert es.REVIEWED_LOGIN_ROLES == frozenset({"sovra_app"})
+    # GOV-F13: the restricted logins of migration 0069, judged by every application-role rule
+    assert es.APP_ROLES == ("sovra_app", "sovra_worker", "sovra_upload_sweeper")
+    assert es.REVIEWED_LOGIN_ROLES == frozenset(es.APP_ROLES)
     assert es.ABSENT_CONTEXT == (("absent", "NULL::text"), ("empty", "''::text"))
     assert set(es.PRESENT_VALUES) == set(es.SECOND_VALUES) == es.REVIEWED_SETTINGS
     # every combination with at least one setting set, once with each set of values
@@ -1352,6 +1488,8 @@ def test_the_catalog_queries_find_objects_by_oid_not_by_schema_name():
     # the probe table cannot be replaced through a search path, and the no-rows result is exact
     source = inspect.getsource(es._probe_absent_context)
     assert source.count("pg_temp.{_PROBE_TABLE}") == 2 and "end_state_probe" not in source
+    # the planner's trees go to this client only, never the server (or CI service) log
+    assert "SET LOCAL log_min_messages = panic" in source
     assert es._NO_ROWS_PLAN == "Result\n  One-Time Filter: false"
     for kind in ("pg_proc", "pg_operator", "pg_cast"):
         assert f"'{kind}'::regclass" in es.POLICIES_SQL
@@ -1378,3 +1516,68 @@ def test_ci_selects_the_end_state_job_for_every_file_that_can_move_it(changed):
         ["apps/web/app/page.tsx"], workflow, workflow, "", jobs, root=ROOT
     )
     assert "rls-end-state-integration" not in untouched
+
+
+def test_a_role_with_only_column_select_is_probed_on_its_granted_columns():
+    """GOV-F13: a table is never skipped when the role may read it, whatever its grant's form."""
+    right = {"select_all": False, "select_columns": [], "delete": False, "update_column": None}
+    assert es._probe_sql("public.t", right) is None
+    assert es._probe_sql("public.t", {**right, "select_columns": ["ctid"]}) == (
+        "read",
+        "SELECT ctid FROM public.t",
+    )
+    assert es._probe_sql("public.t", {**right, "select_columns": ["id", '"Org"']}) == (
+        "read",
+        'SELECT id, "Org" FROM public.t',
+    )
+    assert es._probe_sql("public.t", {**right, "select_all": True, "select_columns": ["id"]}) == (
+        "read",
+        "SELECT * FROM public.t",
+    )
+    # no SELECT of any kind: the first write path that reads rows
+    assert es._probe_sql("public.t", {**right, "delete": True, "update_column": "s"}) == (
+        "delete",
+        "DELETE FROM public.t",
+    )
+    assert es._probe_sql("public.t", {**right, "update_column": "status"}) == (
+        "update",
+        "UPDATE public.t SET status = DEFAULT",
+    )
+    # with column SELECT, the read path comes first even when it may write
+    assert es._probe_sql("public.t", {**right, "select_columns": ["id"], "delete": True})[0] == (
+        "read"
+    )
+
+
+def test_an_absent_application_role_is_skipped_and_named():
+    state = _clean()
+    line = es.coverage(state)
+    assert "sovra_worker absent (skipped: it cannot log in)" in line
+    assert "sovra_upload_sweeper absent (skipped: it cannot log in)" in line
+    assert "sovra_app: 2 plans (2 read)" in line
+    _login(
+        state,
+        "sovra_upload_sweeper",
+        {"datasets": PLAN},
+        skipped={"memberships": "holds no privilege on it", "x": "holds only INSERT: ..."},
+    )
+    line = es.coverage(state)
+    assert "sovra_upload_sweeper: 1 plans (1 read), 1 tables with no privilege, 1 with no" in line
+    assert "sovra_upload_sweeper absent" not in line
+    assert es.violations(state) == []
+
+
+def test_the_rights_are_read_for_each_application_role_that_exists():
+    source = inspect.getsource(es.collect)
+    assert "for role in APP_ROLES if role in existing" in source
+    assert 'SET LOCAL ROLE "{role}"' in inspect.getsource(es._collect_rights)
+    # column grants count: any column SELECT, the first updatable column, every privilege held
+    assert "a.attnum <> 0" in es._COLUMNS  # system columns (ctid) count as readable columns
+    assert es.TABLE_RIGHTS_SQL.count(f"FROM {es._COLUMNS}") == 2
+    assert "s.deptype = 'o'" in es.OWNED_SQL and "to_regrole(:role)" in es.OWNED_SQL
+    for needle in (
+        "has_column_privilege(r.oid, c.oid, a.attnum, 'SELECT')",
+        "has_column_privilege(r.oid, c.oid, a.attnum, 'UPDATE')",
+        "has_any_column_privilege(r.oid, c.oid, p)",
+    ):
+        assert needle in es.TABLE_RIGHTS_SQL
