@@ -119,6 +119,8 @@ _WORKER_APPEND = (
 
 
 def _worker_grants() -> frozenset[Grant]:
+    # The lease table's BEFORE INSERT trigger draws fencing_epoch with nextval() on this sequence,
+    # as the inserting role (no SECURITY DEFINER), so an inserter needs USAGE on it (0044, 0058).
     grants: set[Grant] = {("sequence:compute_device_lease_epoch_seq", "USAGE", None)}
     grants |= {(t, "SELECT", None) for t in _WORKER_READ_ONLY}
     for table in _WORKER_APPEND:

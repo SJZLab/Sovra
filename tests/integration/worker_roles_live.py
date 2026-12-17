@@ -9,7 +9,8 @@ can do: nothing here connects from the host.
   (JSON: label -> SQL) under one organisation's tenant context, printing JSON: the role it is, and
   per label "ok", "refused" (insufficient privilege) or the error class.
 * `S3_PROBE` uses the upload sweeper's own identity on the upload store: it lists the bucket's
-  multipart uploads (allowed) and writes to another bucket (refused). SeaweedFS lists multipart
+  multipart uploads (allowed); writing, reading or listing another bucket and creating a bucket
+  (an Admin action) are refused. SeaweedFS lists multipart
   uploads only for Read, so the identity holds Read on sovra-uploads; its scope is that one bucket.
 * `STAGE_UPLOADS` (the API's upload identity) starts one multipart upload at each given session key.
 * `judge_db`, `judge_s3`: the expected outcome of each, as (label, ok, detail) rows.
@@ -171,6 +172,10 @@ def attempt(label, call):
         out[label] = "error:" + type(e).__name__
 attempt("list uploads", lambda: client.list_multipart_uploads("sovra-uploads", prefix="tenants/"))
 attempt("write other bucket", lambda: client.put_object("sovra-other", "probe", b"x"))
+attempt("read other bucket", lambda: client.get_object("sovra-other", "probe"))
+attempt("list other bucket", lambda: client.list_object_versions("sovra-other"))
+# An Admin action: creating a bucket (the identity holds no Admin).
+attempt("admin: create bucket", lambda: client.create_bucket("sovra-probe-admin"))
 print("S3PROBE=" + json.dumps(out))
 """
 
@@ -186,8 +191,16 @@ def judge_s3(output: str) -> list[tuple[str, bool, str]]:
             json.dumps(probe),
         ),
         (
-            "the sweeper's identity cannot write another bucket",
-            str(probe.get("write other bucket", "")).startswith("refused:"),
+            "the sweeper's identity is refused on any other bucket (write, read, list)",
+            all(
+                str(probe.get(k, "")).startswith("refused:")
+                for k in ("write other bucket", "read other bucket", "list other bucket")
+            ),
+            json.dumps(probe),
+        ),
+        (
+            "the sweeper's identity is refused an Admin action (creating a bucket)",
+            str(probe.get("admin: create bucket", "")).startswith("refused:"),
             json.dumps(probe),
         ),
     ]

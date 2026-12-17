@@ -347,6 +347,32 @@ def _live(admin_url: str, db: str, passwords: dict[str, str]) -> None:
     # As the placements do (init-databases.sh, migrate.py): the database is REVOKEd from PUBLIC and
     # each role is given CONNECT and its password at deploy time.
     owner.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(db)))
+    # Unprovisioned: 0069 gives neither role a password, so neither can log in until migrate.py
+    # applies one (with CONNECT granted, to isolate the password).
+    for role in wrg.RESTRICTED_ROLES:
+        owner.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                sql.Identifier(db), sql.Identifier(role)
+            )
+        )
+        try:
+            psycopg.connect(
+                psycopg.conninfo.make_conninfo(
+                    admin_url, dbname=db, user=role, password="guess-" + secrets.token_hex(4)
+                ),
+                connect_timeout=10,
+            ).close()
+            outcome = "connected"
+        except psycopg.OperationalError as e:
+            outcome = "refused" if "authentication failed" in str(e) else "error:" + str(e)[:80]
+        nopw = owner.execute(
+            "SELECT rolpassword IS NULL FROM pg_authid WHERE rolname = %s", (role,)
+        ).fetchone()
+        check(
+            "P3C5",
+            f"{role}: unprovisioned (no password) it cannot log in ({outcome}, {nopw})",
+            outcome == "refused" and nopw == (True,),
+        )
     for role, password in passwords.items():
         owner.execute(
             sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
