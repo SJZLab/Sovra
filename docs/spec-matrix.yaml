@@ -11675,39 +11675,47 @@ FTF-1005:
   proving_symbol: ServingHealthChecks
   proving_test: tests/tasks/test_ftf_1005.py
 FTF-1006:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Tool-call compatibility validation
-  evidence_hash: ''
+  evidence_hash: 33b1d1be7541016c234060431052333dbdb1e367
   implementation_state: IMPLEMENTED
   notes: >-
-    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0707, FTF-1001, FTF-1004,
-    FTF-1005. workers/deploy/adapters/vllm_adapter/tool_call_compatibility_validation.py:
-    ToolCallCompatibility sends one bounded synthetic request that advertises a fixed tool and forces
-    it, to the engine and to the LiteLLM alias, and judges only the structured tool_calls (text JSON or
-    markup in content, a truncated call, a wrong name, arguments that are not a schema-exact JSON
-    string carrying the per-check nonce, and an unconsumed tool result all fail); capable only when both
-    targets pass; the alias is not bound to the engine here (FTF-1008 binds it) and the second turn
-    proves the template renders a tool result, not comprehension. FTF-1006-P2a/P2b: the SERVING half
-    is wired: import validation records the engine tool-call parser of the verified template on the
-    model version (model_versions.tool_call_parser), `serving start` in both placements compiles it
-    in only when the verified template still derives it, and readiness (ToolCallReadinessProbe via
-    readiness_probe) needs one auto call, one forced call and a consumed tool result through the
-    serving address. FTF-1006-P3b: the LITELLM half is wired: `serving register`
-    (workers/deploy/gateway_registration.py) runs ToolCallCompatibility.check_gateway through the
-    organization's gateway on the gateway model id it has just registered and read back (the same auto call,
-    forced call and tool result, tagged as the registration probe, over the connection's outbound
-    policy); the alias is registered only when it passes, otherwise the gateway model is removed and
-    the removal verified against the gateway's own model list (gateway_tool_call_unverified, or
-    gateway_model_residue with the model id kept on the row). Proven live against the real LiteLLM
-    proxy, real OpenBao and real Postgres with the stand-in engine
-    (tests/integration/test_ftf_1006_p3b_tool_call_litellm.py), including a client's auto tool
-    request through the proxy. Real parser and template output on a GPU, through serving and
-    LiteLLM, is proven against a simulated engine and owed on real hardware (gpu-owed rows in the PR
-    descriptions).
-  proof_state: L1-PROVEN
-  proving_symbol: ''
-  proving_test: tests/tasks/test_ftf_1006.py
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0707, FTF-1001,
+    FTF-1004, FTF-1005. A model's tool calls are checked end to end before a deployment reads ready
+    and before its gateway alias is registered.
+    workers/deploy/adapters/vllm_adapter/tool_call_compatibility_validation.py:
+    ToolCallCompatibility sends one bounded synthetic request that advertises a fixed tool and
+    judges only the structured tool_calls (text JSON or markup in content, a truncated call, a wrong
+    name, arguments that are not a schema-exact JSON string carrying the per-check nonce, and an
+    unconsumed tool result all fail). Slices: P1 (PR #1292, merge 9c169233) the library; P2a (PR
+    #1357, merge a0366592, migration 0062) import validation records the engine tool-call parser of
+    the verified template on the model version; P2b (PR #1358, merge 9d3afb5d) `serving start` in
+    both placements compiles the parser in only when the verified template still derives it, and
+    readiness (ToolCallReadinessProbe) needs one auto call, one forced call and a consumed tool
+    result through the serving address; P3a (PR #1405, merge dbe80e15, migration 0068) the LiteLLM
+    half on a live route with a per-deployment engine key; P3b (PR #1409, merge 2958a693) `serving
+    register` (workers/deploy/gateway_registration.py, called from workers/deploy/__main__.py) runs
+    ToolCallCompatibility.check_gateway through the organization's gateway on the model id it has
+    just registered and read back, registers the alias only when it passes, otherwise removes the
+    gateway model and verifies the removal (gateway_tool_call_unverified, gateway_model_residue),
+    and refuses a model joining an alias already in use (gateway_alias_in_use); P3b-G (PR #1414,
+    merge 33b1d1be) the real-GPU proofs tests/integration/test_ftf_1006_p2b_real_gpu.py and
+    test_ftf_1006_p3b_real_gpu.py run the real engine with no stand-in and exit 2 BLOCKED_EXTERNAL
+    without a GPU (asserted in CI by test_ftf_1006_p3b.py, with a fault). Certified whole task
+    2026-12-17 by session_01TEaAUyKM91Js4Fk17U4Hqk on 33b1d1be (PR #1414, head fcbca5c8), clause by
+    clause: acceptance 1 (tool calls verified through serving and LiteLLM) met on the live path for
+    every non-GPU part, against the real LiteLLM proxy, real OpenBao and real PostgreSQL; the real
+    parser and template output on a real NVIDIA GPU is owed under the owner's GPU rule
+    (docs/certifications/gpu-owed.md, two FTF-1006 rows); acceptance 2 (independent review, exact
+    merged commit, real integration and negative evidence) met; the negative acceptance (text JSON
+    impersonating the tool protocol, truncation or a wrong parser fails) met at serving readiness
+    and at gateway registration. Holds: FTF-1006-P1, P2a, P2b, P3a, P3b, FTF-1003, FTF-1004,
+    FTF-1005, FTF-0201. Follow-ups: FTF-1006-P3a-F1 (PR #1419), FTF-1006-P3a-F2, FTF-1006-F3,
+    FTF-1003-P4-A8.
+  proof_state: L2-CERTIFIED
+  proving_symbol: ToolCallCompatibility
+  proving_test: tests/tasks/test_ftf_1006.py, tests/tasks/test_ftf_1006_p2a.py, tests/tasks/test_ftf_1006_p2b.py, tests/tasks/test_ftf_1006_p3a.py, tests/tasks/test_ftf_1006_p3b.py
 FTF-1007:
   certification_state: NONE
   criticality: MUST

@@ -9,7 +9,8 @@ F1 `http.client.RemoteDisconnected` (GitHub accepted the connection and dropped 
    answer as a typed 502, the same as a timeout. A fetch that raises it yields that error with the
    original as its cause; an unrelated error (a ValueError) still propagates unchanged. An
    HTTPException is named by its class only (its message can quote peer bytes, and a peer that
-   reflects the request would echo the Authorization header); the guard's own text is kept.
+   reflects the request would echo the Authorization header); so is the outbound guard's own
+   failure (FTF-LOOP-F3: its socket/TLS text has no place in a client answer).
 F2 target connection `create`, through FastAPI's TestClient with the session and the CRUD call
    replaced: `SecretBackendError` is 503 `secret_manager_unavailable`; an IntegrityError on the
    display-name unique constraint is 409 `display_name_taken`; an IntegrityError on any other
@@ -129,6 +130,7 @@ def part_f1() -> None:
             and str(echoed).endswith("(BadStatusLine)")
             and echoed.__cause__ is reflected,
         )
+        # FTF-LOOP-F3 (Control plane): the guard's socket/TLS text is not passed through either.
         guard = OutboundGuardError("connection to 'api.github.com' failed: timed out")
         try:
             call(_raising(guard))
@@ -137,9 +139,10 @@ def part_f1() -> None:
             guarded = exc
         check(
             "F1",
-            f"{name}: the outbound guard's own failure keeps its text ({str(guarded)[-50:]!r})",
+            f"{name}: the outbound guard's failure is named by class only ({str(guarded)[-50:]!r})",
             isinstance(guarded, GitHubConnectionError)
-            and str(guarded).endswith("connection to 'api.github.com' failed: timed out"),
+            and "timed out" not in str(guarded)
+            and str(guarded).endswith("the connection failed (OutboundGuardError)"),
         )
         # Every HTTPException the guard re-raises (not only RemoteDisconnected) is the typed
         # failure: a truncated body, an over-long header line, a garbled status line.

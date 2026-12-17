@@ -78,6 +78,7 @@ from app.target_connectors.github_app_token_read_only_secret_integration import 
     GitHubRepositoryAccessDeniedError,
     default_github_connector_policy,
     describe_connection_failure,
+    validate_peer_sha,
 )
 
 __all__ = [
@@ -289,9 +290,8 @@ def _summarize_branch(entry: object) -> GitHubBranchSummary:
     commit = entry.get("commit")
     sha = commit.get("sha") if isinstance(commit, dict) else None
     if not isinstance(sha, str) or not sha:
-        raise GitHubConnectionError(
-            f"GitHub's own branch-list entry for {name!r} is missing commit.sha"
-        )
+        # FTF-LOOP-F3: the peer's own branch name is not quoted.
+        raise GitHubConnectionError("GitHub's own branch-list entry is missing commit.sha")
     return GitHubBranchSummary(name=name, list_time_commit_sha=sha)
 
 
@@ -365,7 +365,7 @@ def _parse_commit_response(body: bytes) -> str:
     sha = payload.get("sha")
     if not isinstance(sha, str) or not sha:
         raise GitHubConnectionError("GitHub's own commit-resolution response is missing sha")
-    return sha
+    return validate_peer_sha(sha, what="commit-resolution sha")
 
 
 def resolve_ref_to_commit(
