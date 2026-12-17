@@ -58,6 +58,7 @@ FTF-04A02/FTF-04A03.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import urllib.parse
@@ -328,7 +329,9 @@ def list_branches(
         response: GuardedResponse = fetch(
             url, active_policy, method=_HTTP_METHOD, headers=_headers(credential), timeout=timeout
         )
-    except OutboundGuardError as exc:
+    except (OutboundGuardError, http.client.HTTPException) as exc:
+        # FTF-LOOP-F1: a connection GitHub dropped (http.client.RemoteDisconnected) is an
+        # HTTPException the outbound guard re-raises unwrapped: the same typed failure.
         raise GitHubConnectionError(
             f"could not reach GitHub to list branches for {identity!r}: {exc}"
         ) from exc
@@ -397,7 +400,9 @@ def resolve_ref_to_commit(
         response: GuardedResponse = fetch(
             url, active_policy, method=_HTTP_METHOD, headers=_headers(credential), timeout=timeout
         )
-    except OutboundGuardError as exc:
+    except (OutboundGuardError, http.client.HTTPException) as exc:
+        # FTF-LOOP-F1: a connection GitHub dropped (http.client.RemoteDisconnected) is an
+        # HTTPException the outbound guard re-raises unwrapped: the same typed failure.
         raise GitHubConnectionError(
             f"could not reach GitHub to resolve ref {validated_ref!r} in {identity!r}: {exc}"
         ) from exc

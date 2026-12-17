@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import base64
 import fnmatch
+import http.client
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -231,7 +232,9 @@ def _get(
         response: GuardedResponse = fetch(
             url, policy, method=_HTTP_METHOD, headers=_headers(credential), timeout=timeout
         )
-    except OutboundGuardError as exc:
+    except (OutboundGuardError, http.client.HTTPException) as exc:
+        # FTF-LOOP-F1: a connection GitHub dropped (http.client.RemoteDisconnected) is an
+        # HTTPException the outbound guard re-raises unwrapped: the same typed failure.
         raise GitHubConnectionError(f"could not reach GitHub {context}: {exc}") from exc
     if response.status != 200:
         _raise_for_non_200_status(response, context=context)
