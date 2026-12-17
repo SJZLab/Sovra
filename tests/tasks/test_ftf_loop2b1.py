@@ -230,7 +230,8 @@ def part_l() -> None:
             )
         except _Stop:
             pass
-        reserve_calls = len(calls)
+        revise_seen = list(calls)
+        calls.clear()
         try:
             bc.reserve_budget_allocation(
                 None,
@@ -246,8 +247,8 @@ def part_l() -> None:
         bc._fetch_policy_or_raise = saved_f
     check(
         "L",
-        f"budget revise reads its policy with {calls[:1]}; reserve with {calls[reserve_calls:]}",
-        calls[:1] == [{"for_update": True}] and calls[reserve_calls:] == [{"for_update": True}],
+        f"budget revise reads its policy with {revise_seen}; reserve with {calls}",
+        revise_seen == [{"for_update": True}] and calls == [{"for_update": True}],
     )
 
     calls.clear()
@@ -516,6 +517,103 @@ def part_l2() -> None:
     )
 
 
+def part_l3() -> None:
+    """Budget reserve's own checks and its conditional UPDATE (no database)."""
+    import uuid
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from app.budget import budget_policy_crud as _bc
+    from app.db.tenant_context import TenantContext
+
+    bc: Any = _bc
+    ctx = TenantContext(organization_id=uuid.uuid4())
+    pid, polid = uuid.uuid4(), uuid.uuid4()
+    actor = bc.ActorInfo(actor_type="user", actor_id="a", request_id="r")
+    state: dict[str, Any] = {}
+    sql: list[str] = []
+    audits: list[dict[str, Any]] = []
+
+    class _Result:
+        def first(self) -> object:
+            return state["row"]
+
+    def fetch(*_a: object, **_k: object) -> object:
+        return state["policy"]
+
+    def fake_exec(_s: object, _o: object, statement: Any, _p: object = None) -> _Result:
+        sql.append(_sql(statement))
+        return _Result()
+
+    def reserve(scope: str) -> str:
+        audits.clear()
+        sql.clear()
+        try:
+            got = bc.reserve_budget_allocation(
+                None, ctx, pid, amount=Decimal("2"), scope=scope, actor=actor
+            )
+        except Exception as exc:  # noqa: BLE001 - the type is what is checked
+            return type(exc).__name__
+        return f"returned reserved={got.reserved_amount}"
+
+    names = (
+        "_fetch_policy_or_raise",
+        "execute_tenant_scoped",
+        "write_audit_event",
+        "BUDGET_SCOPES",
+    )
+    saved = {n: getattr(bc, n) for n in names}
+    bc._fetch_policy_or_raise = fetch
+    bc.execute_tenant_scoped = fake_exec
+    bc.write_audit_event = lambda *_a, **k: audits.append(k)
+    try:
+        state.update(
+            policy=SimpleNamespace(id=polid, scopes_json=["training"], reserved_amount=0),
+            row=(Decimal("7"),),
+        )
+        got = reserve("TRAINING")
+        check(
+            "L3",
+            f"reserve of a scope outside BUDGET_SCOPES (case differs): {got}",
+            got == "BudgetPolicyValidationError",
+        )
+        got = reserve("evaluation")
+        check(
+            "L3",
+            f"reserve of a scope the policy does not authorize: {got}",
+            got == "BudgetPolicyScopeError" and sql == [],
+        )
+        bc.BUDGET_SCOPES = ("Training",)
+        got = reserve("Training")
+        bc.BUDGET_SCOPES = saved["BUDGET_SCOPES"]
+        check(
+            "L3",
+            f"the policy's scopes are matched exactly (Training vs training): {got}",
+            got == "BudgetPolicyScopeError",
+        )
+        got = reserve("training")
+        check(
+            "L3",
+            f"an authorized reserve: {got}, one conditional UPDATE by the policy id "
+            f"({sql[-1][:70] if sql else None!r}), audit {[a.get('action') for a in audits]}",
+            got == "returned reserved=7"
+            and len(sql) == 1
+            and "budget_policies.id = " in sql[0]
+            and "budget_policies.id !=" not in sql[0]
+            and [a.get("action") for a in audits] == ["budget_policy.reserve"],
+        )
+        state["row"] = None
+        got = reserve("training")
+        check(
+            "L3",
+            f"no headroom (the UPDATE matched no row): {got}, audit {audits}",
+            got == "BudgetPolicyInsufficientReservationError" and audits == [],
+        )
+    finally:
+        for n, v in saved.items():
+            setattr(bc, n, v)
+
+
 def _router_case(
     module: Any,
     build: str,
@@ -782,6 +880,7 @@ def main() -> int:
     part_s()
     part_l()
     part_l2()
+    part_l3()
     part_r()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
