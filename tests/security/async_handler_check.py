@@ -24,7 +24,9 @@ Classes (`classify`, from the handler's own body; a nested function's body is no
   (network, secret manager, object store, Argilla, DNS) that is not awaited (FTF-LOOP2N-1: a
   network peer on the loop is never filed with the database-only rows).
 * `awaits_then_blocks` -- awaits, and also makes a blocking database call that is not awaited,
-  and no `NET_CALLS` call.
+  and no `NET_CALLS` call. (For a DEPENDENCY, `classify_dependency` still files any awaited
+  blocking call here: a dependency may only be `truly_async` or `inert`, so its label never
+  decides anything.)
 * `truly_async` -- awaits, and every blocking step it makes is awaited (e.g. handed to
   `run_in_threadpool`).
 

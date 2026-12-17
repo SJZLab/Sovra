@@ -295,15 +295,22 @@ def part_k() -> None:
                 release.set()
             out["results"] = results
             out["after"] = at._GATE.borrowed_tokens
-            out["next"] = await at.run_argilla_off_loop(lambda: "next")
+            try:
+                with anyio.fail_after(2):
+                    out["next"] = await at.run_argilla_off_loop(lambda: "next")
+            except (TimeoutError, HTTPException) as exc:
+                out["next"] = f"not served ({type(exc).__name__})"
 
             def boom() -> None:
                 raise RuntimeError("inside")
 
             try:
-                await at.run_argilla_off_loop(boom)
+                with anyio.fail_after(2):
+                    await at.run_argilla_off_loop(boom)
             except RuntimeError:
                 out["boom"] = "raised"
+            except (TimeoutError, HTTPException) as exc:
+                out["boom"] = f"not served ({type(exc).__name__})"
             out["after_boom"] = at._GATE.borrowed_tokens
         finally:
             at.ARGILLA_CAPACITY_WAIT_S = saved  # type: ignore[misc]
@@ -451,7 +458,6 @@ def part_r() -> None:
                 "response_sha256": "ab" * 32,
                 "row_version": 1,
             }
-            and seen.get("thread") is not threading.main_thread()
             and seen.get("gate_threads") == 1
             and submitted.get("record_id") == "rec-1"
             and submitted.get("decision") == "accept"

@@ -607,6 +607,9 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 - the Argilla and OpenBao clients and the session are per request;
 - the session principal resolver's revocation set is already behind a lock (FTF-0101);
 - no module-level mutable object, `app.state`, `functools` cache, `ContextVar`, `threading.local` or `request.state` is reachable.
+- beyond Python state: on the loop, one process ran `respond` one at a time. On threads, two responds now run at once, and the stores' own race handling covers them:
+  - two responds on the same item queue on `submit_review_response`'s FOR UPDATE, which is held across its Argilla write. The second answers 503 `database_busy` after `lock_timeout` if the first is still writing: typed, never a 500;
+  - two first responds by a reviewer not yet provisioned both enter `ensure_reviewer_identity`. The loser's Argilla create conflicts and it polls the database for 1 s (20 × 0.05 s), while the winner writes the key to OpenBao (5 s client timeout) before its INSERT. A slow OpenBao write can make the loser answer 403 `reviewer_not_authorized` to an entitled reviewer: follow-up F3.
 
 **Proofs.**
 - `tests/tasks/test_ftf_loop2n1.py`:
@@ -620,4 +623,5 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 
 **Follow-ups.**
 - FTF-LOOP2N-1-F1: route every Argilla-reaching review handler through the same gate, so one stuck Argilla cannot drain the shared limiter. That covers `create_queue` and `create_export` (FTF-LOOP1B2, shared limiter) and the plain-`def` review handlers (sync_reviewers, reconcile, revoke, and the three from LOOP1A).
+- FTF-LOOP2N-1-F3 (found by the pre-review): `ensure_reviewer_identity`'s conflict poll (1 s) is shorter than the winner's OpenBao write (5 s timeout), so a concurrent first respond can be refused 403. Fix: make the poll window cover the write, or answer an exhausted poll with a transient 503. Separately, and not caused by the move: a failed OpenBao write after Argilla's `create_user` leaves an orphan Argilla user, and that reviewer's later responds answer 403.
 - FTF-LOOP2N-1-F2: `respond` keeps its database session, and one PostgreSQL connection idle in a transaction (measured in H), open across the scope's DNS lookup and OpenBao read inside `scope_endpoint`. Moving those calls after the session closes changes the read order, so it is a separate decision.
