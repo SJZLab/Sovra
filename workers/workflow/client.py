@@ -20,7 +20,15 @@ kept as the TLS server name. A refusal is `temporal_not_permitted`; a declared n
 resolve is `temporal_unreachable` (an outage, never a refusal).
 
 The connection carries the content-free data converter (`content_free.data_converter`): no
-payload reaches the history unless a declared schema admits it.
+payload reaches the history unless a declared schema admits it, and then only encrypted by the
+payload codec (`codec.AesGcmPayloadCodec`, FTF-H027 C10):
+
+* `SOVRA_TEMPORAL_CODEC_KEY_REF` (required): the `openbao://<mount>/<path>/<field>` reference of
+  the codec keyring, read with this process's OpenBao token (`SOVRA_OPENBAO_ADDR`,
+  `SOVRA_OPENBAO_TOKEN`) once per process and kept in memory only. Unset, unreadable (sealed,
+  denied, missing) or malformed is a typed refusal (`temporal_codec_key_unavailable`,
+  `temporal_codec_key_ref_invalid`, `temporal_codec_keyring_invalid`): there is no client
+  without the codec.
 """
 
 from __future__ import annotations
@@ -35,10 +43,18 @@ from pathlib import Path
 from packages.litellm_client.secret_manager_integration import (
     OpenBaoConfig,
     SecretManagerError,
+    SecretRefFormatError,
     mint_identity_token,
+    parse_secret_ref,
 )
 from temporalio.client import Client, TLSConfig
 
+from workers.workflow.codec import (
+    AesGcmPayloadCodec,
+    Keyring,
+    TemporalCodecError,
+    load_keyring_from_openbao,
+)
 from workers.workflow.content_free import data_converter
 
 __all__ = [
@@ -145,12 +161,40 @@ def _pinned_target(settings: TemporalSettings) -> tuple[str, str | None]:
     return f"{literal}:{port}", host
 
 
+_KEYRINGS: dict[str, Keyring] = {}
+
+
+def _keyring(env: Mapping[str, str]) -> Keyring:
+    """The codec keyring, read from OpenBao once per process (a failure is not cached)."""
+    ref = env.get("SOVRA_TEMPORAL_CODEC_KEY_REF") or ""
+    if not ref:
+        raise TemporalClientError("temporal_codec_key_unavailable")
+    try:
+        parse_secret_ref(ref)
+    except SecretRefFormatError:
+        raise TemporalClientError("temporal_codec_key_ref_invalid") from None
+    held = _KEYRINGS.get(ref)
+    if held is not None:
+        return held
+    try:
+        config = OpenBaoConfig.from_env(env)
+        keyring = load_keyring_from_openbao(ref, config)
+    except SecretManagerError:
+        raise TemporalClientError("temporal_codec_key_unavailable") from None
+    except TemporalCodecError as exc:
+        raise TemporalClientError(exc.code) from None
+    _KEYRINGS[ref] = keyring
+    return keyring
+
+
 async def connect(env: Mapping[str, str] | None = None) -> Client:
     """A connected client with mTLS, the token where one is configured, and the content-free
-    converter. Every refusal is a `TemporalClientError` with a stable code."""
+    converter followed by the encrypting codec. Every refusal is a `TemporalClientError` with a
+    stable code."""
     source = os.environ if env is None else env
     settings = TemporalSettings.from_env(source)
     target, server_name = _pinned_target(settings)
+    codec = AesGcmPayloadCodec(_keyring(source))
     token = _token(settings, source)
     tls = TLSConfig(
         server_root_ca_cert=settings.ca,
@@ -164,7 +208,7 @@ async def connect(env: Mapping[str, str] | None = None) -> Client:
             namespace=settings.namespace,
             tls=tls,
             api_key=token,
-            data_converter=data_converter(),
+            data_converter=data_converter(codec),
         )
     except RuntimeError:
         raise TemporalClientError("temporal_unreachable") from None

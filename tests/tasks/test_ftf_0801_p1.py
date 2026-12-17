@@ -11,6 +11,14 @@ Control-plane rulings (design approved; compose option A with conditions 1-4):
                `ContentFree` value of a registered schema round-trips; a str, dict, bytes, an
                unregistered schema or a schema reused under another field set is refused; a
                failure carries its stable code only (no message, stack trace, cause or details)
+  codec        (FTF-H027 C10) the content-free converter runs first, then every payload is
+               AES-256-GCM under the keyring's active key id: the stored payload shows only its
+               encoding and key id (a canary digest absent as text, base64, hex and raw bytes),
+               a fresh nonce each time, round-trips and rotation; a wrong key, a tampered byte, a
+               payload moved to another key id (the key id is authenticated), an unknown key id
+               and a plaintext payload are typed refusals; the keyring is parsed exactly and read
+               from OpenBao once per process (sealed or missing: temporal_codec_key_unavailable);
+               no data converter or client without the codec
   client       settings fail closed with typed codes (address, namespace, mTLS files, token
                role); TLS is always on with the client certificate; a configured token role is
                minted and a mint failure is `temporal_token_unavailable`, never a connection
@@ -40,7 +48,7 @@ Control-plane rulings (design approved; compose option A with conditions 1-4):
 DISCLOSED (condition 4): the compact placement has no per-namespace permission claims, so any
 holder of a client certificate is a full client; access is bounded by the issued set pinned here.
 
-Criterion ids FTF-0801-P1-SDK, -CONVERTER, -CLIENT, -MINT, -CLI, -ISSUED, -DISCLOSED, -LIVE.
+Criterion ids FTF-0801-P1-SDK, -CONVERTER, -CODEC, -CLIENT, -MINT, -CLI, -ISSUED, -DISCLOSED, -LIVE.
 Self-injected faults (FAULTS) must each turn it RED. Faults act on in-memory copies only: no file
 is changed.
 Run directly: uv run python3 tests/tasks/test_ftf_0801_p1.py
@@ -49,6 +57,7 @@ Run directly: uv run python3 tests/tasks/test_ftf_0801_p1.py
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import io
 import json
@@ -85,6 +94,7 @@ from temporalio.converter import (  # noqa: E402
 from temporalio.exceptions import ApplicationError  # noqa: E402
 from workers.workflow import __main__ as cli  # noqa: E402
 from workers.workflow import client as wfc  # noqa: E402
+from workers.workflow import codec as cc  # noqa: E402
 from workers.workflow import content_free as cf  # noqa: E402
 
 FAILURES: list[str] = []
@@ -275,7 +285,7 @@ def converter_problems(make: Callable[[], DataConverter]) -> list[str]:
 
 
 def test_converter() -> None:
-    found = converter_problems(cf.data_converter)
+    found = converter_problems(lambda: cf.data_converter(CODEC))
     check(
         "FTF-0801-P1-CONVERTER",
         f"only content-free values and codes reach history ({found})",
@@ -304,6 +314,183 @@ def test_converter() -> None:
     )
 
 
+# --- codec (FTF-H027 C10) ------------------------------------------------------------------
+
+KEY_REF = "openbao://secret/sovra/temporal-codec/keyring"
+_K1, _K2 = bytes(range(32)), bytes(range(1, 33))
+KEYRING = cc.parse_keyring({"active": "k1", "keys": {"k1": base64.b64encode(_K1).decode()}})
+CODEC = cc.AesGcmPayloadCodec(KEYRING)
+# A content-free value can only be ids and digests, so the canary is a digest's hex.
+CANARY_HEX = "c0ffee" + "0123456789abcdef" * 3 + "ba5eba11c0de"
+
+
+def _forms(text: str) -> list[bytes]:
+    raw = text.encode()
+    return [
+        raw,
+        base64.b64encode(raw),
+        raw.hex().encode(),
+        bytes.fromhex(text) if len(text) % 2 == 0 else raw,
+    ]
+
+
+def codec_problems(
+    codec: Any = None, make: Callable[[Any], DataConverter] | None = None
+) -> list[str]:
+    codec = CODEC if codec is None else codec
+    make = cf.data_converter if make is None else make
+    found: list[str] = []
+    cf.register_schema(JOB)
+    conv = make(codec)
+    value = cf.ContentFree(JOB, {**JOB_FIELDS, "digest": CANARY_HEX[:64]})
+    stored = asyncio.run(conv.encode([value]))
+    blob = b"".join(p.SerializeToString() for p in stored)
+    leaked = [f for f in _forms(CANARY_HEX[:64]) if f in blob]
+    if leaked or cf.CONTENT_FREE_ENCODING.encode() in blob or b"ftf0801p1_test_job" in blob:
+        found.append("the stored payload shows the value, its schema or its encoding")
+    if [dict(p.metadata) for p in stored] != [
+        {"encoding": cc.ENCRYPTED_ENCODING, cc.KEY_ID_METADATA: b"k1"}
+    ]:
+        found.append(
+            f"the stored metadata is not exactly the encoding and key id ({stored[0].metadata})"
+        )
+    again = asyncio.run(conv.encode([value]))
+    if again[0].data == stored[0].data:
+        found.append("two encodings of one value are identical (a reused nonce)")
+    if asyncio.run(conv.decode(stored, [cf.ContentFree])) != [value]:
+        found.append("an encrypted value does not round-trip")
+    # rotation: a keyring with k1 kept and k2 active reads k1 payloads, writes k2
+    rotated = cc.AesGcmPayloadCodec(
+        cc.parse_keyring(
+            {
+                "active": "k2",
+                "keys": {
+                    "k1": base64.b64encode(_K1).decode(),
+                    "k2": base64.b64encode(_K2).decode(),
+                },
+            }
+        )
+    )
+    if asyncio.run(rotated.decode(stored))[0] != asyncio.run(codec.decode(stored))[0]:
+        found.append("a rotated keyring cannot read the old key's payloads")
+    if asyncio.run(rotated.encode(stored[:1]))[0].metadata[cc.KEY_ID_METADATA] != b"k2":
+        found.append("a rotated keyring does not write with its active key")
+
+    def refused(target: Any, payloads: list[Payload]) -> str | None:
+        try:
+            asyncio.run(target.decode(payloads))
+        except cc.TemporalCodecError as exc:
+            return exc.code
+        return None
+
+    wrong = cc.AesGcmPayloadCodec(
+        cc.parse_keyring({"active": "k1", "keys": {"k1": base64.b64encode(_K2).decode()}})
+    )
+    tampered = Payload()
+    tampered.CopyFrom(stored[0])
+    tampered.data = stored[0].data[:-1] + bytes([stored[0].data[-1] ^ 1])
+    moved = Payload()
+    moved.CopyFrom(stored[0])
+    moved.metadata[cc.KEY_ID_METADATA] = b"k3"
+    # the same key under a second id: only the authenticated key id refuses the move
+    aliased = cc.AesGcmPayloadCodec(
+        cc.parse_keyring(
+            {
+                "active": "k1",
+                "keys": {
+                    "k1": base64.b64encode(_K1).decode(),
+                    "k3": base64.b64encode(_K1).decode(),
+                },
+            }
+        )
+    )
+    short = Payload(metadata=dict(stored[0].metadata), data=b"x" * 12)
+    plain = cf.SovraPayloadConverter().to_payloads([value])
+    for label, target, payloads, code in (
+        ("a wrong key", wrong, stored, "temporal_codec_payload_invalid"),
+        ("a tampered byte", codec, [tampered], "temporal_codec_payload_invalid"),
+        ("a payload moved to another key id", aliased, [moved], "temporal_codec_payload_invalid"),
+        ("an unknown key id", codec, [moved], "temporal_codec_key_unknown"),
+        ("a nonce-only payload", codec, [short], "temporal_codec_payload_invalid"),
+        ("a plaintext payload", codec, plain, "temporal_codec_payload_plaintext"),
+        (
+            "a non-ascii key id",
+            codec,
+            [
+                Payload(
+                    metadata={"encoding": cc.ENCRYPTED_ENCODING, cc.KEY_ID_METADATA: b"\xff"},
+                    data=b"y" * 40,
+                )
+            ],
+            "temporal_codec_key_unknown",
+        ),
+    ):
+        got = refused(target, payloads)
+        if got != code:
+            found.append(f"{label}: {got}, not {code}")
+    return found
+
+
+def keyring_problems() -> list[str]:
+    found: list[str] = []
+    good = base64.b64encode(_K1).decode()
+    for label, doc in (
+        ("not JSON", "{"),
+        ("a list", "[]"),
+        ("an extra key", {"active": "k1", "keys": {"k1": good}, "x": 1}),
+        ("no keys", {"active": "k1", "keys": {}}),
+        ("the active key missing", {"active": "k9", "keys": {"k1": good}}),
+        ("a 31-byte key", {"active": "k1", "keys": {"k1": base64.b64encode(_K1[:31]).decode()}}),
+        ("a 33-byte key", {"active": "k1", "keys": {"k1": base64.b64encode(_K1 + b"x").decode()}}),
+        ("not base64", {"active": "k1", "keys": {"k1": "!!!!"}}),
+        ("an upper-case key id", {"active": "K1", "keys": {"K1": good}}),
+        ("a key as a number", {"active": "k1", "keys": {"k1": 5}}),
+        ("17 keys", {"active": "k0", "keys": {f"k{i}": good for i in range(17)}}),
+    ):
+        try:
+            cc.parse_keyring(doc)
+            found.append(f"{label} was accepted")
+        except cc.TemporalCodecError as exc:
+            if exc.code != "temporal_codec_keyring_invalid":
+                found.append(f"{label}: {exc.code}")
+    if cc.parse_keyring(json.dumps({"active": "k1", "keys": {"k1": good}})).keys != {"k1": _K1}:
+        found.append("a keyring JSON string is not read")
+    if "0001020304" in repr(KEYRING) or str(list(_K1)) in repr(CODEC):
+        found.append("the keyring's repr prints key material")
+    from packages.litellm_client import secret_manager_integration as smi
+
+    for failure in (smi.SecretBackendError("sealed"), smi.SecretNotFoundError("gone")):
+        with unittest.mock.patch.object(cc, "resolve_secret_ref", side_effect=failure):
+            try:
+                cc.load_keyring_from_openbao(KEY_REF, object())  # type: ignore[arg-type]
+                found.append(f"{type(failure).__name__} gave a keyring")
+            except cc.TemporalCodecError as got:
+                if got.code != "temporal_codec_key_unavailable":
+                    found.append(f"{type(failure).__name__}: {got.code}")
+    with unittest.mock.patch.object(
+        cc, "resolve_secret_ref", return_value=json.dumps({"active": "k1", "keys": {"k1": good}})
+    ) as read:
+        loaded = cc.load_keyring_from_openbao(KEY_REF, "cfg")  # type: ignore[arg-type]
+    if loaded.keys != {"k1": _K1} or read.call_args.args != (KEY_REF,):
+        found.append("the keyring is not read from its reference")
+    try:
+        cf.data_converter(None)  # type: ignore[arg-type]
+        found.append("a data converter without a codec was built")
+    except TypeError:
+        pass
+    return found
+
+
+def test_codec() -> None:
+    found = codec_problems() + keyring_problems()
+    check(
+        "FTF-0801-P1-CODEC",
+        f"every payload is AES-256-GCM ciphertext under a key id; a wrong, unknown or missing key"
+        f" and plaintext are typed refusals ({found})",
+        found == [],
+    )
+
+
 # --- client ----------------------------------------------------------------------------------
 
 
@@ -321,6 +508,9 @@ def _env_files() -> Iterator[dict[str, str]]:
             "SOVRA_TEMPORAL_TLS_CERT_FILE": paths["cert"],
             "SOVRA_TEMPORAL_TLS_KEY_FILE": paths["key"],
             "SOVRA_TEMPORAL_TLS_CA_FILE": paths["ca"],
+            "SOVRA_TEMPORAL_CODEC_KEY_REF": KEY_REF,
+            "SOVRA_OPENBAO_ADDR": "https://openbao:8200",
+            "SOVRA_OPENBAO_TOKEN": "reader-token",
         }
 
 
@@ -364,15 +554,97 @@ def _connect(env: dict[str, str], resolve: dict[str, str] | None = None) -> tupl
             raise socket.gaierror("no such name")
         return real(host, port, *a, **k)
 
+    wfc._KEYRINGS.clear()
     with (
         unittest.mock.patch.object(wfc.Client, "connect", fake_connect),
         unittest.mock.patch("socket.getaddrinfo", getaddrinfo),
+        unittest.mock.patch.object(wfc, "load_keyring_from_openbao", lambda ref, cfg: KEYRING),
     ):
         try:
             asyncio.run(wfc.connect(env))
         except wfc.TemporalClientError as exc:
             return "refused", exc.code
     return "connected", calls[0]
+
+
+def _codec_settings_problems() -> list[str]:
+    """No client without the codec: the keyring reference is required and well formed, an
+    unreadable or malformed keyring is a typed refusal, and it is read once per process."""
+    found: list[str] = []
+    with _env_files() as env:
+        for label, change, code in (
+            (
+                "no keyring reference",
+                {"SOVRA_TEMPORAL_CODEC_KEY_REF": ""},
+                "temporal_codec_key_unavailable",
+            ),
+            (
+                "a malformed reference",
+                {"SOVRA_TEMPORAL_CODEC_KEY_REF": "vault:keyring"},
+                "temporal_codec_key_ref_invalid",
+            ),
+            ("no OpenBao address", {"SOVRA_OPENBAO_ADDR": ""}, "temporal_codec_key_unavailable"),
+        ):
+            got = _connect({**env, **change})
+            if got != ("refused", code):
+                found.append(f"{label}: {got}")
+        for exc, code in (
+            (
+                cc.TemporalCodecError("temporal_codec_key_unavailable"),
+                "temporal_codec_key_unavailable",
+            ),
+            (
+                cc.TemporalCodecError("temporal_codec_keyring_invalid"),
+                "temporal_codec_keyring_invalid",
+            ),
+        ):
+
+            def failing(ref: str, cfg: Any, _e: Exception = exc) -> Any:
+                raise _e
+
+            wfc._KEYRINGS.clear()
+            with (
+                unittest.mock.patch.object(wfc, "load_keyring_from_openbao", failing),
+                unittest.mock.patch.object(
+                    wfc.Client, "connect", side_effect=AssertionError("dialled")
+                ),
+            ):
+                try:
+                    asyncio.run(wfc.connect(env))
+                    got2: object = "connected"
+                except wfc.TemporalClientError as e:
+                    got2 = e.code
+                except AssertionError:
+                    got2 = "dialled"
+            if got2 != code:
+                found.append(f"a keyring failure {code} gave {got2}")
+        reads: list[str] = []
+
+        def counting(ref: str, cfg: Any) -> Any:
+            reads.append(ref)
+            if len(reads) == 1:
+                raise cc.TemporalCodecError("temporal_codec_key_unavailable")
+            return KEYRING
+
+        async def fake_connect(target: str, **kwargs: Any) -> str:
+            return "client"
+
+        wfc._KEYRINGS.clear()
+        with (
+            unittest.mock.patch.object(wfc, "load_keyring_from_openbao", counting),
+            unittest.mock.patch.object(wfc.Client, "connect", fake_connect),
+        ):
+            for _ in range(3):
+                try:
+                    asyncio.run(wfc.connect(env))
+                except wfc.TemporalClientError:
+                    pass
+        if reads != [KEY_REF, KEY_REF]:
+            found.append(
+                f"the keyring is not read once per process, a failure retried ({len(reads)} reads)"
+            )
+    wfc._KEYRINGS.clear()
+    return found
 
 
 def _unloaded_boundary_problems() -> list[str]:
@@ -469,6 +741,7 @@ def client_problems() -> list[str]:
             if (
                 not isinstance(kwargs.get("data_converter"), DataConverter)
                 or kwargs["data_converter"].payload_converter_class is not cf.SovraPayloadConverter
+                or not isinstance(kwargs["data_converter"].payload_codec, cc.AesGcmPayloadCodec)
             ):
                 found.append("the connection does not carry the content-free converter")
         # token role: minted, or refused -- never a connection without it
@@ -547,6 +820,7 @@ def client_problems() -> list[str]:
         if got2 != "temporal_unreachable":
             found.append(f"a connection failure is not temporal_unreachable ({got2})")
     found += _unloaded_boundary_problems()
+    found += _codec_settings_problems()
     if "KEY" in repr(wfc.TemporalSettings("a:1", "n", b"CERT", b"KEY-MATERIAL", b"CA", None)):
         found.append("the settings' repr prints key material")
     return found
@@ -911,6 +1185,39 @@ def _with_client_patch(target: str, value: Any) -> Callable[[], list[str]]:
     return run
 
 
+_REAL_DECODE = cc.AesGcmPayloadCodec.decode
+
+
+async def _passthrough_decode(self: Any, payloads: Any) -> list[Payload]:
+    out = []
+    for p in payloads:
+        if p.metadata.get("encoding") != cc.ENCRYPTED_ENCODING:
+            out.append(p)
+        else:
+            out += await _REAL_DECODE(self, [p])
+    return out
+
+
+async def _leaky_encode(self: Any, payloads: Any) -> list[Payload]:
+    out = await _REAL_ENCODE(self, payloads)
+    for o, p in zip(out, payloads, strict=True):
+        o.metadata["inner"] = p.metadata.get("encoding", b"")
+    return out
+
+
+_REAL_ENCODE = cc.AesGcmPayloadCodec.encode
+
+
+def _codec_with(name: str, replacement: Any) -> list[str]:
+    with unittest.mock.patch.object(cc.AesGcmPayloadCodec, name, replacement):
+        return codec_problems()
+
+
+def _codec_patch(target: Any, name: str, replacement: Any) -> list[str]:
+    with unittest.mock.patch.object(target, name, replacement):
+        return codec_problems()
+
+
 TLS_TEXT = TLS_SH.read_text(encoding="utf-8")
 
 FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
@@ -1016,6 +1323,21 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
     ),
     ("a failed mint connecting without a token", _with_client_patch("_token", lambda *_a: None)),
     (
+        "the client built without the codec",
+        _with_client_patch(
+            "data_converter",
+            lambda codec: DataConverter(payload_converter_class=cf.SovraPayloadConverter),
+        ),
+    ),
+    ("a missing keyring reference tolerated", _with_client_patch("_keyring", lambda env: KEYRING)),
+    (
+        "a plaintext payload decoded as is",
+        lambda: _codec_with("decode", _passthrough_decode),
+    ),
+    ("a constant nonce", lambda: _codec_patch(cc.os, "urandom", lambda n: b"\0" * n)),
+    ("the key id not authenticated", lambda: _codec_patch(cc, "_aad", lambda key_id: b"sovra")),
+    ("the converter's encoding left visible", lambda: _codec_with("encode", _leaky_encode)),
+    (
         "the runbook silent on the missing claims",
         lambda: disclosed_problems(
             RUNBOOK.read_text(encoding="utf-8").replace(DISCLOSURE, ""), __doc__ or ""
@@ -1052,6 +1374,7 @@ def test_faults() -> None:
 def main() -> int:
     test_sdk()
     test_converter()
+    test_codec()
     test_client()
     test_mint()
     test_cli()

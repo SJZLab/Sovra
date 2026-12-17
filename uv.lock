@@ -6045,12 +6045,14 @@ name = "sovra-worker-workflow"
 version = "0.0.0"
 source = { virtual = "workers/workflow" }
 dependencies = [
+    { name = "cryptography" },
     { name = "temporalio" },
     { name = "types-protobuf" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = "==50.0.1" },
     { name = "temporalio", specifier = "==1.37.0" },
     { name = "types-protobuf", specifier = "==7.35.1.20261122" },
 ]

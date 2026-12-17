@@ -14,6 +14,10 @@ dependencies = [
     # The SDK's own type-stub dependency, held to a release older than two weeks (the resolver
     # otherwise took one published two days before this pin).
     "types-protobuf==7.35.1.20261122",
+    # FTF-0801-P1 (FTF-H027 C10): AES-256-GCM for the payload codec. Already in uv.lock at this
+    # version (a transitive dependency of the Factory's other packages): declaring it adds nothing
+    # new to the lock (Control-plane ruling, 2026-12-17).
+    "cryptography==50.0.1",
 ]
 
 [tool.uv]

@@ -42,6 +42,7 @@ from temporalio.converter import (
     DataConverter,
     DefaultFailureConverter,
     EncodingPayloadConverter,
+    PayloadCodec,
     PayloadConverter,
 )
 from temporalio.exceptions import ApplicationError
@@ -153,9 +154,14 @@ class ContentFreeFailureConverter(DefaultFailureConverter):
         failure.ClearField("encoded_attributes")
 
 
-def data_converter() -> DataConverter:
-    """The one data converter for every Factory Temporal client and worker."""
+def data_converter(codec: PayloadCodec) -> DataConverter:
+    """The one data converter for every Factory Temporal client and worker: the content-free
+    converter first (a declared schema, or refused), then `codec` (`codec.AesGcmPayloadCodec`,
+    FTF-H027 C10) over every payload it produced. There is no converter without a codec."""
+    if not isinstance(codec, PayloadCodec):
+        raise TypeError("a payload codec is required")
     return DataConverter(
         payload_converter_class=SovraPayloadConverter,
         failure_converter_class=ContentFreeFailureConverter,
+        payload_codec=codec,
     )
