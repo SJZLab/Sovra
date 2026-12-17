@@ -665,7 +665,7 @@ call_sites:
 cluster_clients:
   - {module: app.services.environment_preflight, flow: null, note: "runs kubectl version --client only; contacts no cluster"}
   - {module: workers.training.provisioning_security_policies, flow: F18}
-temporal_clients: [workers.workflow.__main__, workers.workflow.client, workers.workflow.content_free]
+temporal_clients: [workers.workflow.__main__, workers.workflow.client, workers.workflow.codec, workers.workflow.content_free]
 strict_privacy:
   verdict: blocked
   count: 6

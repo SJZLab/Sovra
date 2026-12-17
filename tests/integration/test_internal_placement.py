@@ -4050,6 +4050,167 @@ EOF""",
         (run.returncode, run.stdout[-400:], run.stderr[-400:]),
     )
 
+    # P08c (FTF-0801-P1, FTF-H027 C10) the payload codec, live. With the keyring file absent the
+    # client refuses, typed; one real workflow (tests/integration/temporal_codec_probe.py, sent on
+    # stdin to the worker's own image) then carries a canary digest in its input, the activity's
+    # input and result, its result and its memo, and neither the raw history (through Temporal's
+    # own API, read with no codec) nor the history and visibility rows in PostgreSQL hold it in
+    # any encoding; every payload is the codec's; a keyring other than the client's is refused.
+    absent = compose(
+        env,
+        "--profile",
+        "jobs",
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "-e",
+        "SOVRA_TEMPORAL_CODEC_KEY_FILE=/etc/sovra/temporal-codec/absent.json",
+        "workflow-worker",
+        "check-temporal",
+        timeout=300,
+    )
+    live_check(
+        "P08c",
+        "Temporal codec: with no keyring the client refuses, typed (no connection without the codec)",
+        absent.stdout.strip().splitlines()[-1:]
+        == ["temporal_refused code=temporal_codec_key_unavailable"],
+        (absent.returncode, absent.stdout[-300:], absent.stderr[-300:]),
+    )
+    canary = secrets.token_hex(32)
+    # another key under the compact key id: authentication fails (a wrong key, not an unknown id)
+    other_keyring = json.dumps(
+        {
+            "active": "compact-1",
+            "keys": {"compact-1": base64.b64encode(secrets.token_bytes(32)).decode()},
+        }
+    )
+    codec_probe = sh(
+        [
+            "docker",
+            "compose",
+            "-p",
+            PROJECT,
+            "-f",
+            str(COMPOSE),
+            "--profile",
+            "jobs",
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "-e",
+            f"PROBE_CANARY={canary}",
+            "-e",
+            f"PROBE_DECODE_WITH={other_keyring}",
+            "--entrypoint",
+            "python",
+            "workflow-worker",
+            "-",
+        ],
+        env=env,
+        timeout=600,
+        inp=(ROOT / "tests" / "integration" / "temporal_codec_probe.py").read_text(
+            encoding="utf-8"
+        ),
+    )
+    said = dict(
+        part.split("=", 1)
+        for line in codec_probe.stdout.splitlines()
+        for part in line.split()
+        if "=" in part
+    )
+    workflow_id = said.get("workflow_id", "")
+    live_check(
+        "P08c",
+        "Temporal codec: a real workflow and activity round-trip through the product's client",
+        "probe_ok" in codec_probe.stdout and said.get("result") == "ok" and bool(workflow_id),
+        (codec_probe.returncode, codec_probe.stdout[-400:], codec_probe.stderr[-600:]),
+    )
+    live_check(
+        "P08c",
+        "Temporal codec: the history read with another keyring is a typed refusal, never plaintext",
+        said.get("wrong_key") == "temporal_codec_payload_invalid",
+        codec_probe.stdout[-300:],
+    )
+    forms = [
+        canary,
+        base64.b64encode(canary.encode()).decode(),
+        canary.encode().hex(),
+        base64.b64encode(bytes.fromhex(canary)).decode(),
+    ]
+    raw = run_in(
+        "control",
+        ADMIN_TOOLS,
+        {},
+        [
+            "sh",
+            "-c",
+            "C='--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.pem"
+            " --tls-cert-path /f/client.pem --tls-key-path /f/client.key';"
+            f" temporal workflow show -n sovra -w {workflow_id} -o json $C;"
+            " echo '===';"
+            f" temporal workflow describe -n sovra -w {workflow_id} -o json $C",
+        ],
+        volumes=(f"{PROJECT}_temporal_tls_factory:/f:ro",),
+        user="10001:10001",
+        entrypoint="",
+    )
+    encodings = set(re.findall(r'"encoding":\s*"([A-Za-z0-9+/=]+)"', raw))
+    live_check(
+        "P08c",
+        "Temporal codec: the raw history and the execution's memo (Temporal's own API, no codec)"
+        " hold no canary in any encoding, and every payload is the codec's",
+        bool(workflow_id)
+        and "WorkflowExecutionStarted" in raw
+        and "memo" in raw.lower()
+        and not any(f in raw for f in forms)
+        and encodings == {base64.b64encode(b"binary/sovra-aes256gcm").decode()},
+        (sorted(encodings), raw[-600:]),
+    )
+
+    def codec_rows(db: str, sql: str) -> subprocess.CompletedProcess[str]:
+        return compose(
+            env,
+            "exec",
+            "-T",
+            "-u",
+            "postgres",
+            "postgres",
+            "psql",
+            "-d",
+            db,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-Atc",
+            sql,
+        )
+
+    codec_history = codec_rows("temporal", "select encode(data, 'hex') from history_node")
+    codec_visibility = codec_rows(
+        "temporal_visibility",
+        "select coalesce(encode(memo, 'hex'), '') || ' ' || coalesce(search_attributes::text, '')"
+        f" from executions_visibility where workflow_id = '{workflow_id}'",
+    )
+    stored = codec_history.stdout + codec_visibility.stdout
+    hex_forms = [f.encode().hex() for f in forms] + [canary]
+    live_check(
+        "P08c",
+        "Temporal codec: the history and visibility rows in PostgreSQL hold no canary in any"
+        " encoding (rows present)",
+        codec_history.returncode == 0
+        and codec_visibility.returncode == 0
+        and len(codec_history.stdout.split()) > 0
+        and len(codec_visibility.stdout.strip()) > 0
+        and not any(f in stored.lower() for f in hex_forms + forms),
+        (
+            codec_history.returncode,
+            len(codec_history.stdout),
+            codec_visibility.stdout[-300:],
+            codec_visibility.stderr[-300:],
+        ),
+    )
+
     # P09 no published port
     ps = compose(env, "ps", "--format", "json")
     published = []

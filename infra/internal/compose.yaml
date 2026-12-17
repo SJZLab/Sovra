@@ -272,6 +272,18 @@ services:
     network_mode: none
     restart: "no"
 
+  # FTF-0801-P1 (FTF-H027 C10, ruling b): the payload-codec keyring, file-held in this placement.
+  temporal-codec-key:
+    image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72 # 3.11-slim
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/etc/sovra/codec-key.sh"]
+    volumes:
+      - ./temporal/codec-key.sh:/etc/sovra/codec-key.sh:ro
+      - temporal_codec_key:/key
+    tmpfs: [/tmp]
+    network_mode: none
+    restart: "no"
+
   temporal-schema:
     image: &temporal-admin-image temporalio/admin-tools@sha256:63fdd51071c1ae5abcb96df309607905ad47ab9e656b9e58d22be91b20fd4820 # 1.24.2-tctl-1.18.1-cli-0.13.2
     entrypoint: ["/bin/sh", "/etc/sovra/schema.sh"]
@@ -414,6 +426,10 @@ services:
       # FTF-0801-P1: the API's workflows run in the `sovra` namespace (and `up --wait` counts a
       # one-shot as done only when a service waits for its successful completion).
       temporal-namespace: {condition: service_completed_successfully}
+      # FTF-0801-P1: the codec keyring exists before any Temporal caller can run (and `up --wait`
+      # needs a dependent to count the one-shot done). The API does not mount it until it is a
+      # Temporal caller (FTF-0801-P2).
+      temporal-codec-key: {condition: service_completed_successfully}
     ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8080:8080"]
     networks: [edge, data, control, upload]
     dns: ["127.0.0.1"]
@@ -461,10 +477,12 @@ services:
       SOVRA_TEMPORAL_TLS_CERT_FILE: /etc/sovra/temporal-client/client.pem
       SOVRA_TEMPORAL_TLS_KEY_FILE: /etc/sovra/temporal-client/client.key
       SOVRA_TEMPORAL_TLS_CA_FILE: /etc/sovra/temporal-client/ca.pem
+      SOVRA_TEMPORAL_CODEC_KEY_FILE: /etc/sovra/temporal-codec/keyring.json
       SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
     volumes:
       - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
       - temporal_tls_workflow:/etc/sovra/temporal-client:ro
+      - temporal_codec_key:/etc/sovra/temporal-codec:ro
     networks: [control]
     dns: ["127.0.0.1"]
     restart: "no"
@@ -615,6 +633,7 @@ volumes:
   temporal_tls_factory:
   temporal_tls_workflow:
   temporal_tls_admin:
+  temporal_codec_key:
   vllm_models:
 
 secrets:

@@ -5959,7 +5959,9 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             "temporal-mint",
             "-",
             token=root,
-            inp='path "identity/oidc/token/temporal-*" { capabilities = ["read"] }',
+            # FTF-0801-P1: the test's Temporal caller identity also reads the codec keyring.
+            inp='path "identity/oidc/token/temporal-*" { capabilities = ["read"] }\n'
+            'path "secret/data/sovra/temporal-codec" { capabilities = ["read"] }',
         ),
     ]
     # F1g: the `temporal` key is dedicated to Temporal's roles: its allowed client IDs are exactly
@@ -6175,24 +6177,45 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     # content-free converter, and a token the client mints from OpenBao for its configured role.
     # The minting identity is the test's `minter` (the API's own OpenBao policy is not widened in
     # P1). Accepted with sovra-write; refused with no token and with another namespace's token.
-    def check_temporal(role: str) -> str:
+    # FTF-0801-P1 (FTF-H027 C10): the payload-codec keyring in OpenBao KV, as the operator puts
+    # it (README); the value reaches bao on stdin. The Temporal caller reads it with its own token.
+    keyring = json.dumps(
+        {
+            "active": "chart-1",
+            "keys": {"chart-1": base64.b64encode(secrets.token_bytes(32)).decode()},
+        }
+    )
+    stored_keyring = bao(
+        "kv", "put", "secret/sovra/temporal-codec", "keyring=-", token=root, inp=keyring
+    )
+
+    def client_settings(role: str) -> dict[str, str]:
         settings = {
             "SOVRA_TEMPORAL_ADDRESS": "temporal:7233",
             "SOVRA_TEMPORAL_NAMESPACE": "sovra",
             "SOVRA_TEMPORAL_TLS_CERT_FILE": "/etc/sovra/temporal-client/tls.crt",
             "SOVRA_TEMPORAL_TLS_KEY_FILE": "/etc/sovra/temporal-client/tls.key",
             "SOVRA_TEMPORAL_TLS_CA_FILE": "/etc/sovra/temporal-client/ca.crt",
+            "SOVRA_TEMPORAL_CODEC_KEY_REF": "openbao://secret/sovra/temporal-codec/keyring",
         }
         if role:
             settings["SOVRA_TEMPORAL_TOKEN_ROLE"] = role
+        return settings
+
+    def in_api(role: str, body: str, extra: dict[str, str] | None = None) -> str:
         return exec_py(
             "factory-api",
             "import os\n"
             "os.environ.pop('SOVRA_TEMPORAL_TOKEN_ROLE', None)\n"
-            f"os.environ.update({settings!r})\n"
-            f"os.environ['SOVRA_OPENBAO_TOKEN'] = {login.stdout.strip()!r}\n"
-            "from workers.workflow.__main__ import main\n"
-            "raise SystemExit(main(['check-temporal']))\n",
+            f"os.environ.update({ {**client_settings(role), **(extra or {})}!r})\n"
+            f"os.environ['SOVRA_OPENBAO_TOKEN'] = {login.stdout.strip()!r}\n" + body,
+            timeout=300,
+        )
+
+    def check_temporal(role: str) -> str:
+        return in_api(
+            role,
+            "from workers.workflow.__main__ import main\nraise SystemExit(main(['check-temporal']))\n",
         )
 
     client_write = check_temporal("temporal-sovra-write")
@@ -6211,6 +6234,98 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         client_none.splitlines()[-1:] == ["temporal_refused code=temporal_rpc_refused"]
         and client_other.splitlines()[-1:] == ["temporal_refused code=temporal_rpc_refused"],
         (client_none[-300:], client_other[-300:]),
+    )
+    # FTF-0801-P1 (FTF-H027 C10): one real workflow through that client (the shared probe, sent on
+    # stdin), a canary digest in its input, activity data, result and memo; the raw history and
+    # the memo, read through Temporal's own API with no codec, hold it in no encoding, and every
+    # payload is the codec's; a keyring other than the one in OpenBao is refused, typed.
+    canary = secrets.token_hex(32)
+    wrong = json.dumps(
+        {
+            "active": "chart-1",
+            "keys": {"chart-1": base64.b64encode(secrets.token_bytes(32)).decode()},
+        }
+    )
+    probe_text = (ROOT / "tests" / "integration" / "temporal_codec_probe.py").read_text(
+        encoding="utf-8"
+    )
+    codec_run = in_api(
+        "temporal-sovra-write",
+        f"exec(compile({probe_text!r}, 'temporal_codec_probe', 'exec'), {{'__name__': '__main__'}})\n",
+        {"PROBE_CANARY": canary, "PROBE_DECODE_WITH": wrong},
+    )
+    said = dict(
+        part.split("=", 1)
+        for line in codec_run.splitlines()
+        for part in line.split()
+        if "=" in part
+    )
+    workflow_id = said.get("workflow_id", "")
+    codec_token = bao(
+        "read",
+        "-field=token",
+        "identity/oidc/token/temporal-sovra-write",
+        token=login.stdout.strip(),
+    ).stdout.strip()
+    kube(
+        "apply",
+        "-f",
+        "-",
+        inp=json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "temporal-codec-token"},
+                "type": "Opaque",
+                "stringData": {"sovra-write": codec_token},
+            }
+        ),
+    )
+    raw = secret_probe_as_api(
+        "temporal-codec-raw",
+        values["images"]["temporalAdminTools"],
+        [
+            "sh",
+            "-c",
+            'printf "env:\\n  default:\\n    api-key: %s\\n" "$(cat /t/sovra-write)" > /tmp/e; '
+            "C='--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.crt"
+            " --tls-cert-path /f/tls.crt --tls-key-path /f/tls.key --env-file /tmp/e';"
+            f" temporal workflow show -n sovra -w {workflow_id} -o json $C; echo '===';"
+            f" temporal workflow describe -n sovra -w {workflow_id} -o json $C; rm -f /tmp/e",
+        ],
+        {f"{RELEASE}-temporal-tls-factory-api": "/f", "temporal-codec-token": "/t"},
+    )
+    kube("delete", "secret", "temporal-codec-token", "--ignore-not-found")
+    forms = [
+        canary,
+        base64.b64encode(canary.encode()).decode(),
+        canary.encode().hex(),
+        base64.b64encode(bytes.fromhex(canary)).decode(),
+    ]
+    encodings = set(re.findall(r'"encoding":\s*"([A-Za-z0-9+/=]+)"', raw))
+    live_check(
+        "L15",
+        "FTF-0801-P1: the keyring is stored in OpenBao KV and a real workflow round-trips through"
+        " the Factory's client in the API pod",
+        stored_keyring.returncode == 0 and "probe_ok" in codec_run and said.get("result") == "ok",
+        (stored_keyring.stderr[-200:], codec_run[-500:]),
+    )
+    live_check(
+        "L15",
+        "FTF-0801-P1: the raw history and the memo (Temporal's own API, no codec) hold no canary in"
+        " any encoding, and every payload is the codec's",
+        bool(workflow_id)
+        and "WorkflowExecutionStarted" in raw
+        and "memo" in raw.lower()
+        and not any(f in raw for f in forms)
+        and encodings == {base64.b64encode(b"binary/sovra-aes256gcm").decode()},
+        (sorted(encodings), raw[-600:]),
+    )
+    live_check(
+        "L15",
+        "FTF-0801-P1: the history read with a keyring other than OpenBao's is a typed refusal",
+        said.get("wrong_key") == "temporal_codec_payload_invalid",
+        codec_run[-300:],
     )
 
     # A seal and Temporal's keys (README, "Limits"). Temporal refetches the issuer's keys every
@@ -6266,6 +6381,9 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
     bao("operator", "seal", token=root)
     # Past one refresh (1m) against the seal: probed until refused (bounded).
     sealed = bounded_poll(lambda: describe("sealed"), sealed_refused)
+    # FTF-0801-P1: a new Temporal caller process cannot read the codec keyring from a sealed
+    # OpenBao, so it refuses, typed, before any connection (no client without the codec).
+    sealed_client = check_temporal("temporal-sovra-write")
     health = kube("exec", "openbao-0", "--", "python3", "-c", OPENBAO_HEALTH).stdout
     unsealed = unseal(unseal_key) if unseal_key else "no unseal key"
     # Past one refresh after the unseal: probed until accepted (bounded).
@@ -6282,6 +6400,12 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         "OpenBao sealed (sys/health 503) past one key refresh: Temporal refuses that token, issued before the seal (fail closed: the sealed issuer's error body empties its keys)",
         "health=503" in health and sealed_refused(sealed),
         health + sealed,
+    )
+    live_check(
+        "L15",
+        "FTF-0801-P1: OpenBao sealed, a new Temporal caller refuses with temporal_codec_key_unavailable",
+        sealed_client.splitlines()[-1:] == ["temporal_refused code=temporal_codec_key_unavailable"],
+        sealed_client[-300:],
     )
     live_check(
         "L15",

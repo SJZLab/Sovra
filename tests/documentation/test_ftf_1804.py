@@ -360,6 +360,9 @@ LOCAL_MODULES: Mapping[str, str] = {
     "xml": "parses XML text (xml.etree, xml.parsers); `xml.sax` and `xml.dom` (whose "
     "DOMBuilder, reachable from minidom, opens a system ID by URL) are network libraries",
     "yaml": "parses YAML text; opens nothing",
+    # FTF-0801-P1 (FTF-H027 C10): the payload codec's primitives.
+    "cryptography": "AES-256-GCM in memory (the Temporal payload codec); opens nothing",
+    "google.protobuf": "protobuf message parsing in memory; opens nothing",
     "jinja2": "renders templates; opens nothing",
     "itsdangerous": "signs and verifies tokens; opens nothing",
     "authlib.jose": "JOSE / JWT cryptography; the OIDC calls go through urlopen_in_boundary",

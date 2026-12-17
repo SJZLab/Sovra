@@ -22,10 +22,15 @@ history and the visibility store hold ciphertext only:
   `temporal_codec_key_unavailable` (the keyring could not be read). Nothing is ever decoded to
   plaintext without authenticating it.
 
-The keyring comes from OpenBao (`load_keyring_from_openbao`): a KV secret field holding
-`{"active": "<id>", "keys": {"<id>": "<base64 of 32 bytes>"}}`, read with the caller's own OpenBao
-token, once per process (`client.py` caches it); a sealed, unreachable or denying OpenBao is
-`temporal_codec_key_unavailable`. The key never sits in an environment variable.
+The keyring is `{"active": "<id>", "keys": {"<id>": "<base64 of 32 bytes>"}}`. In the production
+chart it comes from OpenBao (`load_keyring_from_openbao`): a KV secret field read with the
+caller's own OpenBao token, once per process (`client.py` caches it); a sealed, unreachable or
+denying OpenBao is `temporal_codec_key_unavailable`. In the compact placement no Factory process
+reaches OpenBao (FTF-0803 D198), so it is file-held (`load_keyring_from_file`; Control-plane
+ruling, option b): generated once by the `temporal-codec-key` one-shot into a volume only the
+Temporal callers mount. The key never sits in an environment variable and is never printed.
+Rotation: add a key under a new id and make it active; older ids stay in the keyring, decrypt
+only, until no open workflow needs them.
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ __all__ = [
     "AesGcmPayloadCodec",
     "Keyring",
     "TemporalCodecError",
+    "load_keyring_from_file",
     "load_keyring_from_openbao",
     "parse_keyring",
 ]
@@ -124,6 +130,20 @@ def load_keyring_from_openbao(ref: str, config: OpenBaoConfig) -> Keyring:
         value = resolve_secret_ref(ref, config=config)
     except SecretManagerError:
         raise TemporalCodecError("temporal_codec_key_unavailable") from None
+    return parse_keyring(value)
+
+
+def load_keyring_from_file(path: str) -> Keyring:
+    """The compact placement's keyring (Control-plane ruling, option b): the same JSON, in a file
+    only the Temporal callers mount (0600, their uid). Absent, unreadable or empty is
+    `temporal_codec_key_unavailable`; malformed is `temporal_codec_keyring_invalid`."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            value = handle.read(65536)
+    except (OSError, UnicodeDecodeError):
+        raise TemporalCodecError("temporal_codec_key_unavailable") from None
+    if not value.strip():
+        raise TemporalCodecError("temporal_codec_key_unavailable")
     return parse_keyring(value)
 
 

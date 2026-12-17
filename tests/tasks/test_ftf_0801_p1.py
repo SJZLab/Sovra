@@ -102,6 +102,12 @@ FAILURES: list[str] = []
 COMPOSE = ROOT / "infra" / "internal" / "compose.yaml"
 TLS_SH = ROOT / "infra" / "internal" / "temporal" / "tls.sh"
 NAMESPACE_SH = ROOT / "infra" / "internal" / "temporal" / "namespace.sh"
+CODEC_KEY_SH = ROOT / "infra" / "internal" / "temporal" / "codec-key.sh"
+# FTF-0801-P1 (ruling b): the compact codec keyring volume -> service -> (target, read-only)
+CODEC_KEY_HOLDERS = {
+    "temporal-codec-key": ("/key", False),
+    "workflow-worker": ("/etc/sovra/temporal-codec", True),
+}
 RUNBOOK = ROOT / "infra" / "internal" / "README.md"
 PLACEMENT = ROOT / "tests" / "integration" / "test_internal_placement.py"
 MANIFEST = ROOT / "infra" / "internal" / "boundary.json"
@@ -354,6 +360,13 @@ def codec_problems(
         found.append(
             f"the stored metadata is not exactly the encoding and key id ({stored[0].metadata})"
         )
+    memo = asyncio.run(conv._encode_memo({"probe": value}))
+    if (
+        memo is None
+        or [p.metadata.get("encoding") for p in memo.fields.values()] != [cc.ENCRYPTED_ENCODING]
+        or any(f in memo.SerializeToString() for f in _forms(CANARY_HEX[:64]))
+    ):
+        found.append("a memo value is not the codec's ciphertext")
     again = asyncio.run(conv.encode([value]))
     if again[0].data == stored[0].data:
         found.append("two encodings of one value are identical (a reused nonce)")
@@ -618,6 +631,49 @@ def _codec_settings_problems() -> list[str]:
                     got2 = "dialled"
             if got2 != code:
                 found.append(f"a keyring failure {code} gave {got2}")
+        # the compact source: a file only the Temporal callers mount
+        file_env = {k: v for k, v in env.items() if k != "SOVRA_TEMPORAL_CODEC_KEY_REF"}
+        with tempfile.TemporaryDirectory() as d:
+            good = Path(d) / "keyring.json"
+            good.write_text(
+                json.dumps({"active": "k1", "keys": {"k1": base64.b64encode(_K1).decode()}}),
+                encoding="utf-8",
+            )
+            empty = Path(d) / "empty.json"
+            empty.write_text("", encoding="utf-8")
+            bad = Path(d) / "bad.json"
+            bad.write_text('{"active": "k1"}', encoding="utf-8")
+            for label, change, expect in (
+                ("a keyring file", {"SOVRA_TEMPORAL_CODEC_KEY_FILE": str(good)}, "connected"),
+                (
+                    "an absent file",
+                    {"SOVRA_TEMPORAL_CODEC_KEY_FILE": str(Path(d) / "no")},
+                    "temporal_codec_key_unavailable",
+                ),
+                (
+                    "an empty file",
+                    {"SOVRA_TEMPORAL_CODEC_KEY_FILE": str(empty)},
+                    "temporal_codec_key_unavailable",
+                ),
+                (
+                    "a malformed file",
+                    {"SOVRA_TEMPORAL_CODEC_KEY_FILE": str(bad)},
+                    "temporal_codec_keyring_invalid",
+                ),
+            ):
+                got = _connect({**file_env, **change})
+                outcome = got[0] if got[0] == "connected" else got[1]
+                if outcome != expect:
+                    found.append(f"{label}: {outcome}, not {expect}")
+                if got[0] == "connected":
+                    codec = got[1][1]["data_converter"].payload_codec
+                    if asyncio.run(
+                        codec.decode(asyncio.run(CODEC.encode([Payload(data=b"x")])))
+                    ) != [Payload(data=b"x")]:
+                        found.append("the file's keyring is not the one used")
+            got = _connect({**env, "SOVRA_TEMPORAL_CODEC_KEY_FILE": str(good)})
+            if got != ("refused", "temporal_codec_key_source_ambiguous"):
+                found.append(f"both sources set: {got}")
         reads: list[str] = []
 
         def counting(ref: str, cfg: Any) -> Any:
@@ -1065,6 +1121,52 @@ def issued_problems(compose_text: str, tls: str, namespace: str) -> list[str]:
     return found
 
 
+def codec_key_problems(compose_text: str, script: str) -> list[str]:
+    found: list[str] = []
+    services: dict[str, Any] = yaml.safe_load(compose_text)["services"]
+    holders: dict[str, tuple[str, bool]] = {}
+    for name, svc in services.items():
+        for v in svc.get("volumes") or []:
+            if isinstance(v, str) and v.split(":")[0] == "temporal_codec_key":
+                parts = v.split(":")
+                holders[name] = (parts[1], parts[2:] == ["ro"])
+            elif isinstance(v, dict) and v.get("source") == "temporal_codec_key":
+                holders[name] = (str(v.get("target")), v.get("read_only") is True)
+    if holders != CODEC_KEY_HOLDERS:
+        found.append(f"the codec keyring is mounted by {holders}")
+    generator = services.get("temporal-codec-key") or {}
+    if generator.get("network_mode") != "none":
+        found.append("the keyring is generated with a network")
+    worker = services.get("workflow-worker") or {}
+    env = worker.get("environment") or {}
+    if (
+        env.get("SOVRA_TEMPORAL_CODEC_KEY_FILE") != "/etc/sovra/temporal-codec/keyring.json"
+        or "SOVRA_TEMPORAL_CODEC_KEY_REF" in env
+        or str(worker.get("user")) != "10001:10001"
+    ):
+        found.append("the worker does not read its own keyring file as its owner")
+    for needle, what in (
+        ('chown 10001:10001 "$K"', "owned by the Temporal callers' uid"),
+        ('chmod 600 "$K"', "mode 0600"),
+        ("umask 077", "created private"),
+        ("os.urandom(32)", "32 random bytes"),
+        ('if [ -s "$K" ]; then', "kept once created"),
+    ):
+        if needle not in script:
+            found.append(f"the keyring is not {what}")
+    # never printed or logged: no command that shows a file or a variable, no print in Python
+    for line in script.splitlines():
+        code = line.split("#", 1)[0]
+        if (
+            re.search(r"(^|[|;&]\s*)(cat|head|tail|base64|od|xxd|tee)\b", code.strip())
+            or "print(" in code
+        ):
+            found.append(f"the keyring script can show the key: {line.strip()}")
+        if re.match(r"\s*echo\b", code) and "$" in code:
+            found.append(f"the keyring script echoes a variable: {line.strip()}")
+    return found
+
+
 def test_issued() -> None:
     found = issued_problems(
         COMPOSE.read_text(encoding="utf-8"),
@@ -1074,6 +1176,15 @@ def test_issued() -> None:
     check(
         "FTF-0801-P1-ISSUED",
         f"exactly the named client certificates, each with its one caller ({found})",
+        found == [],
+    )
+    found = codec_key_problems(
+        COMPOSE.read_text(encoding="utf-8"), CODEC_KEY_SH.read_text(encoding="utf-8")
+    )
+    check(
+        "FTF-0801-P1-ISSUED",
+        f"the compact codec keyring: generated offline, 0600, uid 10001, mounted only by the"
+        f" Temporal callers, never printed ({found})",
         found == [],
     )
 
@@ -1089,6 +1200,7 @@ def disclosed_problems(runbook: str, proof: str) -> list[str]:
             DISCLOSURE,
             DISCLOSURE_RULE,
             "Access is bounded only by who holds a certificate",
+            "the keyring is **file-held, not in OpenBao**",
         )
         if needle not in flat
     ]
@@ -1116,6 +1228,23 @@ LIVE_NEEDLES = (
     ('"failed reaching server" in lines.get("plain", "")', "plaintext is refused"),
     ('"UNKNOWN_CA" in out.upper()', "a certificate from another CA is refused"),
     ('user="10001:10001"', "the Factory certificate is read as its owner"),
+    ('"P08c"', "the codec is a live check of its own"),
+    ("temporal_refused code=temporal_codec_key_unavailable", "no keyring is a typed refusal"),
+    ('said.get("wrong_key") == "temporal_codec_payload_invalid"', "another keyring is refused"),
+    ("and not any(f in raw for f in forms)", "the raw history and memo hold no canary"),
+    (
+        'encodings == {base64.b64encode(b"binary/sovra-aes256gcm").decode()}',
+        "every payload is the codec's",
+    ),
+    ("select encode(data, 'hex') from history_node", "the history rows are read from PostgreSQL"),
+    (
+        "from executions_visibility where workflow_id",
+        "the visibility rows are read from PostgreSQL",
+    ),
+    (
+        "and not any(f in stored.lower() for f in hex_forms + forms)",
+        "the stored rows hold no canary",
+    ),
 )
 
 
@@ -1219,6 +1348,17 @@ def _codec_patch(target: Any, name: str, replacement: Any) -> list[str]:
 
 
 TLS_TEXT = TLS_SH.read_text(encoding="utf-8")
+KEY_TEXT = CODEC_KEY_SH.read_text(encoding="utf-8")
+
+
+def _codec_key_with(compose_change: Any = None, script: str | None = None) -> list[str]:
+    compose_text = (
+        _compose_with(compose_change)
+        if compose_change is not None
+        else COMPOSE.read_text(encoding="utf-8")
+    )
+    return codec_key_problems(compose_text, KEY_TEXT if script is None else script)
+
 
 FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
     (
@@ -1290,6 +1430,50 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
         ),
     ),
     (
+        "an extra service mounting the codec keyring",
+        lambda: _codec_key_with(
+            lambda c: c["services"]["orphan-sweeper"]["volumes"].append(
+                "temporal_codec_key:/etc/sovra/temporal-codec:ro"
+            )
+        ),
+    ),
+    (
+        "Temporal itself mounting the codec keyring",
+        lambda: _codec_key_with(
+            lambda c: c["services"]["temporal"]["volumes"].append("temporal_codec_key:/k:ro")
+        ),
+    ),
+    (
+        "the worker mounting the keyring writable",
+        lambda: _codec_key_with(
+            lambda c: c["services"]["workflow-worker"]["volumes"].__setitem__(
+                2, "temporal_codec_key:/etc/sovra/temporal-codec"
+            )
+        ),
+    ),
+    (
+        "the keyring generated with a network",
+        lambda: _codec_key_with(lambda c: c["services"]["temporal-codec-key"].pop("network_mode")),
+    ),
+    (
+        "the keyring printed",
+        lambda: _codec_key_with(
+            script=KEY_TEXT.replace('chmod 600 "$K"\n', 'chmod 600 "$K"\ncat "$K"\n')
+        ),
+    ),
+    (
+        "the keyring world-readable",
+        lambda: _codec_key_with(script=KEY_TEXT.replace('chmod 600 "$K"', 'chmod 644 "$K"')),
+    ),
+    (
+        "the worker given the keyring as an OpenBao reference too",
+        lambda: _codec_key_with(
+            lambda c: c["services"]["workflow-worker"]["environment"].update(
+                SOVRA_TEMPORAL_CODEC_KEY_REF="openbao://secret/x/y"
+            )
+        ),
+    ),
+    (
         "the worker running as another uid",
         lambda: _issued_with(
             _compose_with(lambda c: c["services"]["workflow-worker"].update(user="0:0"))
@@ -1350,6 +1534,14 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
             ROOT_PYPROJECT.read_text(encoding="utf-8"),
             LOCK.read_text(encoding="utf-8"),
             DOCKERFILE.read_text(encoding="utf-8"),
+        ),
+    ),
+    (
+        "the live test without the visibility-store canary check",
+        lambda: live_problems(
+            PLACEMENT.read_text(encoding="utf-8").replace(
+                "from executions_visibility where workflow_id", "from executions where id"
+            )
         ),
     ),
     (

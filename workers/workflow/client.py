@@ -23,10 +23,12 @@ The connection carries the content-free data converter (`content_free.data_conve
 payload reaches the history unless a declared schema admits it, and then only encrypted by the
 payload codec (`codec.AesGcmPayloadCodec`, FTF-H027 C10):
 
-* `SOVRA_TEMPORAL_CODEC_KEY_REF` (required): the `openbao://<mount>/<path>/<field>` reference of
-  the codec keyring, read with this process's OpenBao token (`SOVRA_OPENBAO_ADDR`,
-  `SOVRA_OPENBAO_TOKEN`) once per process and kept in memory only. Unset, unreadable (sealed,
-  denied, missing) or malformed is a typed refusal (`temporal_codec_key_unavailable`,
+* The codec keyring, from exactly one source, read once per process and kept in memory only:
+  `SOVRA_TEMPORAL_CODEC_KEY_REF` (the chart: an `openbao://<mount>/<path>/<field>` reference,
+  read with this process's OpenBao token, `SOVRA_OPENBAO_ADDR` / `SOVRA_OPENBAO_TOKEN`) or
+  `SOVRA_TEMPORAL_CODEC_KEY_FILE` (the compact placement: a file only the Temporal callers
+  mount). Neither, both, unreadable (sealed, denied, missing) or malformed is a typed refusal
+  (`temporal_codec_key_unavailable`, `temporal_codec_key_source_ambiguous`,
   `temporal_codec_key_ref_invalid`, `temporal_codec_keyring_invalid`): there is no client
   without the codec.
 """
@@ -53,6 +55,7 @@ from workers.workflow.codec import (
     AesGcmPayloadCodec,
     Keyring,
     TemporalCodecError,
+    load_keyring_from_file,
     load_keyring_from_openbao,
 )
 from workers.workflow.content_free import data_converter
@@ -165,25 +168,32 @@ _KEYRINGS: dict[str, Keyring] = {}
 
 
 def _keyring(env: Mapping[str, str]) -> Keyring:
-    """The codec keyring, read from OpenBao once per process (a failure is not cached)."""
+    """The codec keyring from its one source, read once per process (a failure is not cached)."""
     ref = env.get("SOVRA_TEMPORAL_CODEC_KEY_REF") or ""
-    if not ref:
+    path = env.get("SOVRA_TEMPORAL_CODEC_KEY_FILE") or ""
+    if ref and path:
+        raise TemporalClientError("temporal_codec_key_source_ambiguous")
+    if not ref and not path:
         raise TemporalClientError("temporal_codec_key_unavailable")
-    try:
-        parse_secret_ref(ref)
-    except SecretRefFormatError:
-        raise TemporalClientError("temporal_codec_key_ref_invalid") from None
-    held = _KEYRINGS.get(ref)
+    if ref:
+        try:
+            parse_secret_ref(ref)
+        except SecretRefFormatError:
+            raise TemporalClientError("temporal_codec_key_ref_invalid") from None
+    source = f"openbao:{ref}" if ref else f"file:{path}"
+    held = _KEYRINGS.get(source)
     if held is not None:
         return held
     try:
-        config = OpenBaoConfig.from_env(env)
-        keyring = load_keyring_from_openbao(ref, config)
+        if ref:
+            keyring = load_keyring_from_openbao(ref, OpenBaoConfig.from_env(env))
+        else:
+            keyring = load_keyring_from_file(path)
     except SecretManagerError:
         raise TemporalClientError("temporal_codec_key_unavailable") from None
     except TemporalCodecError as exc:
         raise TemporalClientError(exc.code) from None
-    _KEYRINGS[ref] = keyring
+    _KEYRINGS[source] = keyring
     return keyring
 
 

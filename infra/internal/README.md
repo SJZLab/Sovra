@@ -80,6 +80,10 @@ docker compose -f infra/internal/compose.yaml --profile jobs run --rm workflow-w
 
 It prints `temporal_ok namespace=sovra`, or `temporal_refused code=<code>` and exits 2.
 
+**Payload encryption (FTF-H027 C10).** Every payload a Factory Temporal caller sends (workflow and activity inputs and results, failure details, memos) is first reduced to declared, content-free fields and then encrypted with AES-256-GCM. The history and the visibility store hold ciphertext only; each payload names its key id. In this placement the keyring is **file-held, not in OpenBao**: no Factory process reaches OpenBao here. The one-shot `temporal-codec-key` generates it once, with no network, as `keyring.json` in the `temporal_codec_key` volume, owned by uid 10001 and mode 0600. Only `workflow-worker` mounts it (read-only); Temporal itself never does. The key is never printed. Without the file every Temporal caller refuses with `temporal_codec_key_unavailable`. **Back up the volume with the database**: without the keyring the history cannot be read.
+
+Rotation (no command yet): add a key under a new id to `"keys"` in `keyring.json` (32 random bytes, base64), set `"active"` to it, and restart the callers. Keep the old ids, which then only decrypt, until no open workflow needs them.
+
 **Upgrading a placement created before FTF-0801-P1.** Its `temporal-tls` volumes lack the worker and admin certificates, so the next `up` issues all the material again under a new CA, the server certificate included. Recreate Temporal with it (`docker compose up -d --force-recreate temporal`), so the server and every client share the new CA.
 
 ## Private boundary (FTF-H027-P3b)

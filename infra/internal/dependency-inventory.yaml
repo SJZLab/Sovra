@@ -453,6 +453,22 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (creates or upgrades the schema and exits)
     license: MIT
+  - id: temporal-codec-key
+    kind: one_shot_job
+    owner: temporal
+    provision: deployed
+    placement: not_applicable
+    compose_services: [temporal-codec-key]
+    image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72
+    auth: {method: not_a_network_service}
+    backup: >-
+      the keyring volume (temporal_codec_key) with the database: without it the history is
+      unreadable
+    license: Apache-2.0
+    notes: >-
+      FTF-0801-P1 (FTF-H027 C10, ruling b): generates the compact placement's payload-codec keyring
+      once, with no network, owned by uid 10001 and mode 0600, in a volume only the Temporal callers
+      mount. File-held here, not OpenBao (no Factory process reaches OpenBao in this placement).
   - id: temporal-namespace
     kind: one_shot_job
     owner: temporal
