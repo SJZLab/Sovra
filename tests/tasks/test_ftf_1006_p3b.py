@@ -911,6 +911,61 @@ def test_sql_store_tool_calls() -> None:
     )
 
 
+def test_real_gpu_proof_is_blocked_here() -> None:
+    """FTF-1006-P3b-G: tests/integration/test_ftf_1006_p3b_real_gpu.py (owed on real hardware) on a
+    host without a GPU or without its inputs answers BLOCKED_EXTERNAL, exit 2 -- never 0 (proven)
+    or 1 (failed). Run as its own process with a PATH that holds no `nvidia-smi` (so it holds on a
+    developer GPU host too), then with a stand-in `nvidia-smi` that lists a device, so each input
+    check is reached."""
+    import subprocess
+    import tempfile
+
+    script = ROOT / "tests" / "integration" / "test_ftf_1006_p3b_real_gpu.py"
+    inputs = (
+        "SOVRA_DATABASE_URL",
+        "SOVRA_APP_DB_PASSWORD",
+        "SOVRA_FTF1003_MODEL_DIR",
+        "SOVRA_SERVING_API_KEY_REF",
+        "SOVRA_OPENBAO_ADDR",
+        "SOVRA_OPENBAO_TOKEN",
+    )
+
+    def run(path: str, **env: str) -> tuple[int, str]:
+        done = subprocess.run(
+            [sys.executable, str(script)],
+            env={"PATH": path, **env},
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        return done.returncode, done.stdout.strip()
+
+    with tempfile.TemporaryDirectory() as empty, tempfile.TemporaryDirectory() as gpu:
+        code, out = run(empty)
+        check(
+            f"the real-GPU proof on a host without nvidia-smi: BLOCKED_EXTERNAL 'no NVIDIA GPU on this host', exit 2 ({code}, {out!r})",
+            (code, out) == (2, "BLOCKED_EXTERNAL: no NVIDIA GPU on this host"),
+        )
+        fake = Path(gpu) / "nvidia-smi"
+        fake.write_text('#!/bin/sh\necho "GPU 0: stand-in (UUID: GPU-0)"\n')
+        fake.chmod(0o755)
+        given: dict[str, str] = {}
+        for name in inputs:
+            code, out = run(gpu, **given)
+            check(
+                f"with a device listed and {name} missing: BLOCKED_EXTERNAL '{name} is not set', exit 2 ({code}, {out!r})",
+                (code, out) == (2, f"BLOCKED_EXTERNAL: {name} is not set"),
+            )
+            given[name] = "set"
+        code, out = run(gpu, **given)
+        check(
+            f"with every input but the gateway: BLOCKED_EXTERNAL naming the LiteLLM inputs, exit 2 ({code}, {out!r})",
+            code == 2
+            and out
+            == "BLOCKED_EXTERNAL: neither SOVRA_LITELLM_PROXY_IMAGE nor SOVRA_LITELLM_PROXY_BIN is set (the LiteLLM gateway)",
+        )
+
+
 def main() -> None:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

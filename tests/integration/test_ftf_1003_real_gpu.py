@@ -9,7 +9,6 @@ Run on the GPU host (no host double, no stand-in engine):
   uv sync --all-packages && uv sync --project workers/deploy/vllm_engine --frozen
   SOVRA_DATABASE_URL=... SOVRA_APP_DB_PASSWORD=... SOVRA_FTF1003_MODEL_DIR=/approved/models/<small chat model> \\
   SOVRA_OPENBAO_ADDR=... SOVRA_OPENBAO_TOKEN=... SOVRA_SERVING_API_KEY_REF=openbao://... \\
-  SOVRA_FTF1003_API_KEY=<the key that reference resolves to, for the load rows> \\
   uv run --no-sync python3 tests/integration/test_ftf_1003_real_gpu.py
 
 SOVRA_FTF1003_MODEL_DIR is a small chat model in safetensors form (config.json, tokenizer files,
@@ -74,9 +73,7 @@ def front_under_load(
     from concurrent.futures import ThreadPoolExecutor
 
     if not key:
-        p2i.check(
-            "SOVRA_FTF1003_API_KEY (the endpoint key the reference resolves to) is set", False
-        )
+        p2i.check("the deployment's own engine key could be read from OpenBao", False)
         return
     long = {
         "model": p2i.SERVING["served_model_name"],
@@ -145,7 +142,6 @@ def main() -> None:
         "SOVRA_APP_DB_PASSWORD",
         "SOVRA_FTF1003_MODEL_DIR",
         "SOVRA_SERVING_API_KEY_REF",
-        "SOVRA_FTF1003_API_KEY",
         "SOVRA_OPENBAO_ADDR",
         "SOVRA_OPENBAO_TOKEN",
     ):
@@ -237,6 +233,23 @@ def main() -> None:
         deployment_id is not None and start.poll() is None,
     )
     if deployment_id is not None and start.poll() is None:
+        # since FTF-1006-P3a the engine serves the deployment's OWN key, minted at start under the
+        # host reference's `deployments/` path: the client rows read it through the recorded
+        # reference (the host key no longer opens the endpoint)
+        from packages.litellm_client.secret_manager_integration import (
+            OpenBaoConfig,
+            resolve_secret_ref,
+        )
+
+        with p2i.create_engine(os.environ["SOVRA_DATABASE_URL"]).connect() as conn:
+            key_ref = conn.execute(
+                p2i.text(f"SELECT engine_key_ref FROM {p2i.TABLE} WHERE id = :d"),
+                {"d": str(deployment_id)},
+            ).scalar()
+        try:
+            key = resolve_secret_ref(key_ref, config=OpenBaoConfig.from_env(os.environ))
+        except Exception:  # noqa: BLE001 -- reported by the checks that need the key
+            key = ""
         args = [
             "--organization-id",
             str(ids["org1"]),
@@ -259,7 +272,7 @@ def main() -> None:
         report = ServingHealthChecks().check(
             f"127.0.0.1:{port}",
             str(p2i.SERVING["served_model_name"]),
-            os.environ.get("SOVRA_FTF1003_API_KEY", ""),
+            key,
             engine=f"127.0.0.1:{env['SOVRA_SERVING_ENGINE_PORT']}",
         )
         # imported only here, after the GPU and input checks: a host without the task doubles'
@@ -276,7 +289,7 @@ def main() -> None:
         p2i.check(f"status ready ({out})", rc == 0 and out[-1]["observed_state"] == "ready")
         front_under_load(
             port,
-            os.environ.get("SOVRA_FTF1003_API_KEY", ""),
+            key,
             real.base,
             deployment_id,
             int(env["SOVRA_SERVING_ENGINE_PORT"]),
