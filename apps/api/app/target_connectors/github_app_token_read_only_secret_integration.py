@@ -151,15 +151,19 @@ class GitHubConnectionError(ValueError):
 
 
 def describe_connection_failure(exc: BaseException) -> str:
-    """The text a typed GitHub connection failure carries for ``exc`` (FTF-LOOP-F1).
+    """The text a typed GitHub connection failure carries for ``exc`` (FTF-LOOP-F1, FTF-LOOP-F3).
 
-    An ``http.client.HTTPException`` (a dropped connection, a garbled status line, a header
-    flood) is named by its class only: its own message can quote the bytes the peer sent, and a
-    peer that reflects the request would put the ``Authorization`` header we sent into the API
-    answer. Every other failure (the outbound guard's own errors) keeps its message."""
+    Named by class only, never by the exception's own message:
+    - an ``http.client.HTTPException`` (a dropped connection, a garbled status line, a header
+      flood) can quote the bytes the peer sent, and a peer that reflects the request would put
+      the ``Authorization`` header we sent into the API answer;
+    - the outbound guard's own errors carry socket and TLS text (a DNS failure with the resolver's
+      detail, a certificate verification message naming the peer's certificate) that has no
+      place in a client answer.
+    The full exception stays the typed error's ``__cause__`` for the server's own logs."""
     if isinstance(exc, http.client.HTTPException):
         return f"the connection broke before a complete answer ({type(exc).__name__})"
-    return str(exc)
+    return f"the connection failed ({type(exc).__name__})"
 
 
 # FTF-LOOP-F3: a Git object id as GitHub returns it (SHA-1, or SHA-256 for a SHA-256

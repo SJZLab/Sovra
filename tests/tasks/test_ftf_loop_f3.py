@@ -13,6 +13,9 @@ G  GitHub's own JSON values are not quoted in the typed failures: names, paths a
    in the next request's URL. `validate_github_repository_access` (FTF-04A02, no route caller)
    gets the routed sites' treatment: an http.client.HTTPException is the typed failure, named
    by class only, and the peer's full_name is not quoted.
+B  the outbound guard's own failure text (a DNS failure with the resolver's detail, a TLS
+   verification message naming the peer's certificate) is not passed through either: every
+   typed GitHub connection failure names the exception by class only.
 
 The live behaviour (a real KV store, PostgreSQL, eight creates at once, a secret write that
 lands but whose answer is dropped) is tests/integration/test_ftf_loop_f3_create_patch.py.
@@ -39,7 +42,7 @@ from packages.litellm_client.secret_manager_integration import (  # noqa: E402
     SecretBackendError,
     build_secret_ref,
 )
-from packages.security.outbound_guard import GuardedResponse  # noqa: E402
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError  # noqa: E402
 from sqlalchemy.exc import IntegrityError  # noqa: E402
 
 from app.auth.rbac_middleware import AuthenticatedPrincipal, Role  # noqa: E402
@@ -425,6 +428,47 @@ def part_g() -> None:
             _clean(got),
         )
 
+    entry_cases: tuple[tuple[object, str], ...] = (
+        ("not-an-object", "GitHub's own repository-list entry was not a JSON object"),
+        ({"default_branch": "main"}, "GitHub's own repository-list entry is missing full_name"),
+        (
+            {"full_name": "", "default_branch": "main"},
+            "GitHub's own repository-list entry is missing full_name",
+        ),
+        (
+            {"full_name": 7, "default_branch": "main"},
+            "GitHub's own repository-list entry is missing full_name",
+        ),
+        (
+            {"full_name": "acme/w", "default_branch": ""},
+            "GitHub's own repository-list entry is missing default_branch",
+        ),
+        (
+            {"full_name": "acme/w", "default_branch": 7},
+            "GitHub's own repository-list entry is missing default_branch",
+        ),
+    )
+    for entry, message in entry_cases:
+        got = _caught(
+            lambda entry=entry: listing.list_accessible_repositories(
+                fetch=_answer({"repositories": [entry]}), **kw
+            )
+        )
+        check(
+            "G",
+            f"listing: entry {str(entry)[:40]} is refused with {str(got)!r}",
+            isinstance(got, GitHubConnectionError) and str(got) == message,
+        )
+    page = listing.list_accessible_repositories(
+        fetch=_answer({"repositories": [{"full_name": "acme/w", "default_branch": "main"}]}), **kw
+    )
+    check(
+        "G",
+        f"listing: a real entry still parses ({page!r})"[:160],
+        [(r.repository_identity, r.default_branch) for r in page.repositories]
+        == [("acme/w", "main")],
+    )
+
     good_tree = snapshots.list_tree_recursive(
         repository_identity="acme/widgets",
         tree_sha=sha1,
@@ -472,10 +516,61 @@ def part_g() -> None:
         )
 
 
+def part_b() -> None:
+    """The outbound guard's socket/TLS text never reaches a typed GitHub failure."""
+    leaky = (
+        OutboundGuardError(
+            "DNS resolution failed for 'api.github.com': [Errno -2] resolver 10.9.8.7 said no"
+        ),
+        OutboundGuardError(
+            "connection to 'api.github.com' failed: [SSL: CERTIFICATE_VERIFY_FAILED] "
+            "hostname 'evil.internal.example' doesn't match"
+        ),
+    )
+    kw: dict[str, Any] = {"token": "t", "security_profile": "standard"}
+    sites = {
+        "list_branches": lambda f: refs.list_branches(
+            repository_identity="acme/widgets", fetch=f, **kw
+        ),
+        "resolve_ref_to_commit": lambda f: refs.resolve_ref_to_commit(
+            repository_identity="acme/widgets", ref="main", fetch=f, **kw
+        ),
+        "list_accessible_repositories": lambda f: listing.list_accessible_repositories(
+            fetch=f, **kw
+        ),
+        "fetch_commit_tree_sha (snapshot _get)": lambda f: snapshots.fetch_commit_tree_sha(
+            repository_identity="acme/widgets", commit_sha="a" * 40, fetch=f, **kw
+        ),
+        "validate_github_repository_access": lambda f: validate_github_repository_access(
+            "acme/widgets", access_mode="read_only", fetch=f, **kw
+        ),
+    }
+    for name, call in sites.items():
+        for exc in leaky:
+
+            def fetch(*_a: Any, exc: BaseException = exc, **_k: Any) -> Any:
+                raise exc
+
+            got = _caught(lambda call=call, fetch=fetch: call(fetch))
+            text = str(got)
+            check(
+                "B",
+                f"{name}: the guard's text is not passed through ({text[-60:]!r})",
+                isinstance(got, GitHubConnectionError)
+                and got.__cause__ is exc
+                and text.endswith("the connection failed (OutboundGuardError)")
+                and "10.9.8.7" not in text
+                and "evil.internal" not in text
+                and "SSL" not in text
+                and "Errno" not in text,
+            )
+
+
 def main() -> int:
     part_o()
     part_p()
     part_g()
+    part_b()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1
