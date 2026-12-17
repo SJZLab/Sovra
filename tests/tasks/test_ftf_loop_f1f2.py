@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import json
 import sys
 import uuid
 from pathlib import Path
@@ -35,7 +36,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from packages.litellm_client.secret_manager_integration import SecretBackendError  # noqa: E402
-from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
+from packages.security.outbound_guard import GuardedResponse, OutboundGuardError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 from sqlalchemy.exc import IntegrityError  # noqa: E402
 
@@ -46,6 +47,10 @@ from app.target_connectors import github_source_snapshot_resolver as snapshots  
 from app.target_connectors import target_application_connection_routes as tr  # noqa: E402
 from app.target_connectors.github_app_token_read_only_secret_integration import (  # noqa: E402
     GitHubConnectionError,
+)
+from app.target_connectors.target_application_connection_crud import (  # noqa: E402
+    ProjectNotFoundError,
+    TargetApplicationConnectionConfigurationError,
 )
 
 CID = "FTF-LOOP-F1F2"
@@ -149,6 +154,53 @@ def part_f1() -> None:
         )
 
 
+def part_f1_page() -> None:
+    """The success and status paths next to the F1 hunk in `list_branches` (no network)."""
+    sha = "a" * 40
+    body = json.dumps([{"name": "main", "commit": {"sha": sha}}]).encode()
+
+    def answering(status: int, headers: dict[str, str]) -> Any:
+        def fetch(*_a: Any, **_k: Any) -> GuardedResponse:
+            return GuardedResponse(
+                status=status, headers=headers, body=body, final_url="https://api.github.com/x"
+            )
+
+        return fetch
+
+    link = '<https://api.github.com/x?page=3>; rel="next"'
+    page = refs.list_branches(
+        token="t",
+        repository_identity="acme/widgets",
+        page=2,
+        per_page=50,
+        fetch=answering(200, {"Link": link}),
+        security_profile="standard",
+    )
+    check(
+        "F1",
+        f"list_branches: a 200 page is parsed ({page!r})"[:160],
+        [(b.name, b.list_time_commit_sha) for b in page.branches] == [("main", sha)]
+        and page.page == 2
+        and page.per_page == 50
+        and page.has_next_page is True,
+    )
+    try:
+        refs.list_branches(
+            token="t",
+            repository_identity="acme/widgets",
+            fetch=answering(404, {}),
+            security_profile="standard",
+        )
+        refused: Any = "returned"
+    except BaseException as exc:  # noqa: BLE001
+        refused = exc
+    check(
+        "F1",
+        f"list_branches: a 404 is a typed failure, never a parsed page ({type(refused).__name__})",
+        isinstance(refused, GitHubConnectionError),
+    )
+
+
 class _Diag:
     def __init__(self, name: str) -> None:
         self.constraint_name = name
@@ -163,12 +215,14 @@ class _Orig(Exception):
 def part_f2() -> None:
     org, project = uuid.UUID(int=30), uuid.UUID(int=31)
     outcome: dict[str, BaseException | None] = {"raise": None}
+    seen: dict[str, Any] = {}
 
     @contextlib.contextmanager
     def session_for(_factory: Any, _ctx: Any) -> Any:
         yield object()
 
-    def create(_session: Any, _ctx: Any, **_kwargs: Any) -> str:
+    def create(_session: Any, _ctx: Any, **kwargs: Any) -> str:
+        seen.update(kwargs)
         if outcome["raise"] is not None:
             raise outcome["raise"]
         return "created-row"
@@ -220,19 +274,54 @@ def part_f2() -> None:
                 500,
                 None,
             ),
+            (
+                "a missing project",
+                ProjectNotFoundError("no such project"),
+                404,
+                {"detail": "project_not_found"},
+            ),
+            (
+                "a configuration error",
+                TargetApplicationConnectionConfigurationError("secret manager not configured"),
+                503,
+                {"detail": "secret manager not configured"},
+            ),
+            ("a validation error", ValueError("display_name is blank"), 400, None),
         ):
             outcome["raise"] = exc
             got = client.post(path, json=body)
-            payload = got.json() if answer is not None else None
+            payload = got.json() if status != 500 else None
+            expected = answer if answer is not None or status == 500 else {"detail": str(exc)}
             check(
                 "F2",
-                f"{label} answers {got.status_code} {payload} (expected {status} {answer})",
-                got.status_code == status and payload == answer,
+                f"{label} answers {got.status_code} {payload} (expected {status} {expected})",
+                got.status_code == status and payload == expected,
             )
+        # The other constraint is re-raised as itself, not lost into a later error.
+        outcome["raise"] = other = IntegrityError("INSERT", {}, _Orig("fk_some_other_constraint"))
+        try:
+            TestClient(app, raise_server_exceptions=True).post(path, json=body)
+            escaped: Any = "returned"
+        except BaseException as exc:  # noqa: BLE001
+            escaped = exc
+        check(
+            "F2",
+            f"another constraint escapes as the IntegrityError itself ({type(escaped).__name__})",
+            escaped is other,
+        )
         outcome["raise"] = None
         got = client.post(path, json=body)
         check(
-            "F2", f"a create that succeeds is still 201 ({got.status_code})", got.status_code == 201
+            "F2",
+            f"a create that succeeds is still 201 ({got.status_code}), access_mode defaulting to "
+            f"{seen.get('access_mode')!r}",
+            got.status_code == 201 and seen.get("access_mode") == "read_only",
+        )
+        got = client.post(path, json={**body, "access_mode": "read_write"})
+        check(
+            "F2",
+            f"an explicit access_mode is passed through ({seen.get('access_mode')!r})",
+            got.status_code == 201 and seen.get("access_mode") == "read_write",
         )
     finally:
         for name, value in saved.items():
@@ -241,6 +330,7 @@ def part_f2() -> None:
 
 def main() -> int:
     part_f1()
+    part_f1_page()
     part_f2()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
