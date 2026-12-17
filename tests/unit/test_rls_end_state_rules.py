@@ -1488,6 +1488,8 @@ def test_the_catalog_queries_find_objects_by_oid_not_by_schema_name():
     # the probe table cannot be replaced through a search path, and the no-rows result is exact
     source = inspect.getsource(es._probe_absent_context)
     assert source.count("pg_temp.{_PROBE_TABLE}") == 2 and "end_state_probe" not in source
+    # the planner's trees go to this client only, never the server (or CI service) log
+    assert "SET LOCAL log_min_messages = panic" in source
     assert es._NO_ROWS_PLAN == "Result\n  One-Time Filter: false"
     for kind in ("pg_proc", "pg_operator", "pg_cast"):
         assert f"'{kind}'::regclass" in es.POLICIES_SQL

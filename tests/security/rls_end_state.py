@@ -129,7 +129,10 @@ compare the wrong one (`m.status = t.status`), or that an OR inside a tied subqu
 OR-branch logic the per-table isolation proofs are the only defence.
 
 The hashed-SubPlan check reads the planner's tree through `debug_print_plan`, which this role can
-only send at LOG: the server log also receives one tree per probe. Its parsing is written for
+only send at LOG. The server log would receive one tree per probe too (thousands per judged
+state, millions of log lines for the integration proof, printed with the CI service container's
+log): when the migration role is a superuser, as in CI, the probes set `log_min_messages` to
+`panic` for their own savepoint, so the trees reach only this client. Its parsing is written for
 PostgreSQL 16 and fails closed on another version: PostgreSQL 17 folds `IS NULL` on a NOT NULL
 column and PostgreSQL 18 prints a hashed SubPlan as `ANY (x = (hashed SubPlan 1).col1)`, so an
 image bump can turn sound policies into reported ones (false positives, never a pass). The
@@ -621,9 +624,6 @@ def _probe_absent_context(
         inner = connection.begin_nested()
         trees.clear()
         try:
-            connection.exec_driver_sql("SET LOCAL client_min_messages = log")
-            connection.exec_driver_sql("SET LOCAL debug_pretty_print = off")
-            connection.exec_driver_sql("SET LOCAL debug_print_plan = on")
             result = connection.exec_driver_sql(
                 f"EXPLAIN (COSTS OFF) SELECT 1 FROM pg_temp.{_PROBE_TABLE} "
                 f"AS {alias} WHERE {probe}"
@@ -642,6 +642,14 @@ def _probe_absent_context(
 
     outer = connection.begin_nested()
     try:
+        # The planner's trees are read from the notices; keep them out of the server log when
+        # the role may say so (a superuser setting, undone with this savepoint).
+        if connection.exec_driver_sql("SELECT current_setting('is_superuser')").scalar() == "on":
+            connection.exec_driver_sql("SET LOCAL log_min_messages = panic")
+        # Set once for every probe of this policy (each probe's own savepoint keeps them).
+        connection.exec_driver_sql("SET LOCAL client_min_messages = log")
+        connection.exec_driver_sql("SET LOCAL debug_pretty_print = off")
+        connection.exec_driver_sql("SET LOCAL debug_print_plan = on")
         connection.exec_driver_sql(
             f"CREATE TABLE pg_temp.{_PROBE_TABLE} (LIKE {quoted_table}) ON COMMIT DROP"
         )
