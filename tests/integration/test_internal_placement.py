@@ -167,6 +167,7 @@ SOURCES = {
     "temporal": INTERNAL / "temporal/start.sh",
     "mlflow_client": ROOT / "packages/integrations/mlflow/client.py",
     "migration0001": ROOT / "apps/api/alembic/versions/0001_org_workspace_schema.py",
+    "migration0069": ROOT / "apps/api/alembic/versions/0069_worker_roles.py",
     "factory_migrate": INTERNAL / "factory/migrate.py",
     "factory_api": INTERNAL / "factory/api.sh",
     "factory_worker": INTERNAL / "factory/worker.sh",
@@ -686,19 +687,35 @@ def check_static(t: Texts) -> list[str]:
         # connection limit by the migration job.
         for role, limit in (db.get("migration_roles") or {}).items():
             check("S09", role not in seen_roles, f"{e['id']}: {role} is also an init role")
-            check(
-                "S09",
-                f'APP_ROLE_NAME = "{role}"' in t["migration0001"]
-                and "NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE" in t["migration0001"],
-                f"{e['id']}: migration 0001 does not create {role} without privileges",
-            )
-            check(
-                "S09",
-                f'APP_ROLE = "{role}"' in t["factory_migrate"]
-                and f"APP_ROLE_CONNECTION_LIMIT = {limit}\n" in t["factory_migrate"]
-                and "CONNECTION LIMIT" in t["factory_migrate"],
-                f"{e['id']}: the migration job does not set {role}'s limit {limit}",
-            )
+            if role in (WORKER_ROLE, UPLOAD_SWEEPER_ROLE):
+                # FTF-R008-P3c: migration 0069 creates each with every attribute pinned and no
+                # password; the migration job grants CONNECT and sets limit and password.
+                check(
+                    "S09",
+                    f"CREATE ROLE {role} WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB "
+                    in t["migration0069"].replace('"\n        "', "")
+                    and "NOCREATEROLE NOREPLICATION NOINHERIT" in t["migration0069"],
+                    f"{e['id']}: migration 0069 does not create {role} without privileges",
+                )
+                check(
+                    "S09",
+                    f'("{role}", "sovra_db_{role}", {limit}),' in t["factory_migrate"],
+                    f"{e['id']}: the migration job does not set {role}'s limit {limit}",
+                )
+            else:
+                check(
+                    "S09",
+                    f'APP_ROLE_NAME = "{role}"' in t["migration0001"]
+                    and "NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE" in t["migration0001"],
+                    f"{e['id']}: migration 0001 does not create {role} without privileges",
+                )
+                check(
+                    "S09",
+                    f'APP_ROLE = "{role}"' in t["factory_migrate"]
+                    and f"APP_ROLE_CONNECTION_LIMIT = {limit}\n" in t["factory_migrate"]
+                    and "CONNECTION LIMIT" in t["factory_migrate"],
+                    f"{e['id']}: the migration job does not set {role}'s limit {limit}",
+                )
             seen_roles.add(role)
         creator = db.get("role_creator")
         if creator:
@@ -955,8 +972,15 @@ def check_static(t: Texts) -> list[str]:
     # own restricted role (FACTORY_DB_ROLES), never the API's.
     factory_db = next((e.get("database") or {} for e in entries if e["id"] == "factory-api"), {})
     runtime_roles = sorted(factory_db.get("migration_roles") or {})
-    runtime = runtime_roles[0] if len(runtime_roles) == 1 else None
+    # FTF-R008-P3c: the API's role is the one migration 0001 creates; the other two are 0069's.
+    api_roles = [r for r in runtime_roles if r not in (WORKER_ROLE, UPLOAD_SWEEPER_ROLE)]
+    runtime = api_roles[0] if len(api_roles) == 1 else None
     check("S09", runtime is not None, "factory-api has no single runtime role")
+    check(
+        "S09",
+        set(runtime_roles) == {runtime, WORKER_ROLE, UPLOAD_SWEEPER_ROLE},
+        f"the Factory's migration roles are not the API's and the two restricted ones: {runtime_roles}",
+    )
     db_secrets = {n for n in (compose.get("secrets") or {}) if n.startswith("sovra_db_")}
     for name, role in {"factory-api": runtime, **FACTORY_DB_ROLES}.items():
         svc = services.get(name) or {}
@@ -2099,7 +2123,35 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     ),
     (
         "the API runs as a role its migration does not create",
-        _sub("inventory", "migration_roles: {sovra_app: 40}", "migration_roles: {sovra_api: 40}"),
+        _sub("inventory", "migration_roles: {sovra_app: 40,", "migration_roles: {sovra_api: 40,"),
+        "S09",
+    ),
+    # FTF-R008-P3c: the restricted roles' attributes and limits.
+    (
+        "the worker role created with BYPASSRLS",
+        _sub(
+            "migration0069",
+            '"CREATE ROLE sovra_worker WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE "',
+            '"CREATE ROLE sovra_worker WITH LOGIN NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE "',
+        ),
+        "S09",
+    ),
+    (
+        "the upload sweeper's limit differs from the inventory",
+        _sub(
+            "factory_migrate",
+            '("sovra_upload_sweeper", "sovra_db_sovra_upload_sweeper", 2),',
+            '("sovra_upload_sweeper", "sovra_db_sovra_upload_sweeper", 20),',
+        ),
+        "S09",
+    ),
+    (
+        "a third restricted role in the inventory",
+        _sub(
+            "inventory",
+            "sovra_worker: 20, sovra_upload_sweeper: 2}",
+            "sovra_worker: 20, sovra_upload_sweeper: 2, sovra_extra: 1}",
+        ),
         "S09",
     ),
     (

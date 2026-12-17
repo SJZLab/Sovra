@@ -113,9 +113,26 @@ entries:
     backup: none (an independent periodic process; its records are in PostgreSQL)
     license: proprietary
     notes: >-
-      FTF-0809-P3 in the chart: one replica on the GPU nodes' selector, the sovra_app role only (shared with the API).
-      With no host process view in a pod (no hostPID), its GPU-process check answers
-      host_process_view_unavailable (FTF-0809-F2 adds the Kubernetes form).
+      FTF-0809-P3 in the chart: one replica on the GPU nodes' selector, the sovra_worker role only
+      (FTF-R008-P3c: the workers' own restricted role, never the API's). With no host process view
+      in a pod (no hostPID), its GPU-process check answers host_process_view_unavailable (FTF-0809-F2
+      adds the Kubernetes form).
+  - id: upload-sweeper
+    kind: factory_process
+    owner: factory
+    provision: deployed
+    placement: isolated
+    workloads: [upload-sweeper]
+    image: build:infra/internal/factory
+    auth: {method: not_a_network_service}
+    ha_owner: placement
+    backup: none (aborts expired multipart uploads; its state is the upload store's own)
+    license: proprietary
+    notes: >-
+      FTF-R008-P3c in the chart: one replica, the sovra_upload_sweeper role only (SELECT on the id,
+      tenant and expiry columns that date an upload; migration 0069) and its own identity on the
+      provided upload store (list and write on sovra-uploads, no read). Egress: PostgreSQL and the
+      upload store's declared network only.
 
   # -- Provided by the organisation (D3) ------------------------------------------------------------
   - id: postgres

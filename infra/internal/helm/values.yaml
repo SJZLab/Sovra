@@ -106,7 +106,9 @@ providedStandIn:
 # The operator's Secrets (created from the organisation's secret store before the install). Each
 # key holds one value; nothing here is a credential.
 secrets:
-  # keys: factory_migrate, sovra_app, temporal, mlflow, argilla (each component's own role);
+  # keys: factory_migrate, sovra_app, sovra_worker, sovra_upload_sweeper (FTF-R008-P3c: the
+  # workers' and the upload sweeper's own restricted roles), temporal, mlflow, argilla (each
+  # component's own role);
   # with the stand-in also superuser
   database: sovra-database
   # keys: access_key, secret_key
@@ -114,7 +116,8 @@ secrets:
   # keys: access_key, secret_key (MLflow's own object-store identity)
   objectStoreMlflow: sovra-object-store-mlflow
   # keys: api_access_key, api_secret_key (FTF-R008-P2c-U: the API's identity on the upload store:
-  # read, list and write on sovra-uploads only)
+  # read, list and write on sovra-uploads only); sweeper_access_key, sweeper_secret_key
+  # (FTF-R008-P3c: the upload sweeper's identity there: list and write, no read)
   objectStoreUpload: sovra-object-store-upload
   # keys: admin_password, factory_password, flask_secret_key, kek_passphrase
   mlflow: sovra-mlflow
@@ -211,6 +214,8 @@ workers:
 sweeper:
   organizations: ""
   everySeconds: 60
+  # FTF-R008-P3c: the upload sweeper's interval (60 to 3600 s; upload_sweeper.sh refuses others).
+  uploadEverySeconds: 900
 
 # TLS on every link (Control-plane ruling, 2026-12-02). By default the chart issues its own
 # placement CA and one certificate per service at render time (Helm genCA / genSignedCert): the CA

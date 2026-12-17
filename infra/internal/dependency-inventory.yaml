@@ -152,7 +152,7 @@ entries:
       databases: [factory]
       roles: {factory_migrate: 5}
       role_creator: factory_migrate
-      migration_roles: {sovra_app: 40}
+      migration_roles: {sovra_app: 40, sovra_worker: 20, sovra_upload_sweeper: 2}
     backup: Postgres database factory
     license: proprietary
     notes: >-

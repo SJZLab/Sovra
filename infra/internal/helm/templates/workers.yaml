@@ -9,13 +9,19 @@ supervisor) will. The placement proof (L18) instantiates them as Jobs to show th
 admits them in the restricted namespace and counts them against their class quota.
 
 Every worker runs as the `sovra-worker` ServiceAccount (no token, no RBAC) with the Secret mounts
-of its compact-placement service: the sovra_app database role (shared with the API, as in the compact placement), the Factory object-store
-identity and, for evaluation, its SSE-C key; no other component's Secret.
+of its compact-placement service: the sovra_worker database role (FTF-R008-P3c: the workers' own
+restricted role, migration 0069; never the API's), the Factory object-store identity and, for
+evaluation, its SSE-C key; no other component's Secret.
 
 The orphan sweeper (FTF-0809-P3) is a Deployment: an independent periodic process. It shares the
 GPU nodes' selector with the training template, holds no device and has no host process view (no
 hostPID, FTF-0803), so its GPU-process check answers `host_process_view_unavailable`, never "no
 GPU" (FTF-0809-F2 adds the Kubernetes form of that check).
+
+The upload sweeper (FTF-R008-P3c) is a Deployment too: one sweep of abandoned uploads every
+sweeper.uploadEverySeconds, as the sovra_upload_sweeper role (SELECT on the columns that date an
+upload, nothing else) with its own identity on the upload store (list and write, no read). A sweep
+that fails or cannot date an upload ends the container with its code, so the restart count shows it.
 */ -}}
 {{- $root := . }}
 {{- $image := include "sovra.factoryImage" (dict "Values" .Values "image" "factory") }}
@@ -62,7 +68,7 @@ template:
         imagePullPolicy: {{ $root.Values.images.pullPolicy }}
         env:
           - {name: SOVRA_FACTORY_ROLE, value: {{ $kind }}}
-          - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_app@%s:%v/factory" $root.Values.provided.postgres.host $root.Values.provided.postgres.port | quote }}}
+          - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_worker@%s:%v/factory" $root.Values.provided.postgres.host $root.Values.provided.postgres.port | quote }}}
           {{- if eq $kind "training" }}
           - {name: SOVRA_TRAINING_WORK_DIR, value: /var/lib/sovra/work}
           - {name: SOVRA_TRAINING_OBJECT_STORE_BUCKET, value: sovra-training}
@@ -101,7 +107,7 @@ template:
       {{- include "sovra.providedCaVolume" $root | nindent 6 }}
       {{- include "sovra.boundaryVolume" $root | nindent 6 }}
       {{- $items := list
-            (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app")
+            (dict "secret" "database" "key" "sovra_worker" "file" "sovra_db_sovra_worker")
             (dict "secret" "objectStoreFactory" "key" "access_key" "file" "sovra_s3_factory_access_key")
             (dict "secret" "objectStoreFactory" "key" "secret_key" "file" "sovra_s3_factory_secret_key") }}
       {{- if eq $kind "evaluation" }}
@@ -149,7 +155,7 @@ spec:
           imagePullPolicy: {{ .Values.images.pullPolicy }}
           env:
             - {name: SOVRA_FACTORY_ROLE, value: sweeper}
-            - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_app@%s:%v/factory" .Values.provided.postgres.host .Values.provided.postgres.port | quote }}}
+            - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_worker@%s:%v/factory" .Values.provided.postgres.host .Values.provided.postgres.port | quote }}}
             - {name: SOVRA_SWEEP_ORGANIZATIONS, value: {{ .Values.sweeper.organizations | quote }}}
             - {name: SOVRA_SWEEP_EVERY_SECONDS, value: {{ .Values.sweeper.everySeconds | quote }}}
             - {name: SOVRA_SWEEP_LIVENESS_FILE, value: /run/sovra-sweeper/liveness.json}
@@ -178,4 +184,76 @@ spec:
         {{- include "sovra.providedCaVolume" . | nindent 8 }}
         {{- include "sovra.boundaryVolume" . | nindent 8 }}
         {{- include "sovra.secretFiles" (dict "root" . "items" (list
-              (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app"))) | nindent 8 }}
+              (dict "secret" "database" "key" "sovra_worker" "file" "sovra_db_sovra_worker"))) | nindent 8 }}
+{{- $up := .Values.provided.objectStore.upload }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sovra-upload-sweeper
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "sovra-upload-sweeper") | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: upload-sweeper
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "upload-sweeper") | nindent 4 }}
+spec:
+  replicas: 1
+  # One sweeper at a time: the old one is gone before a new one starts.
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "sovra.selector" (dict "root" . "name" "upload-sweeper") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sovra.labels" (dict "root" . "name" "upload-sweeper") | nindent 8 }}
+    spec:
+      serviceAccountName: sovra-upload-sweeper
+      automountServiceAccountToken: false
+      priorityClassName: {{ include "sovra.priorityClass" (dict "root" $ "class" "control") }}
+      {{- include "sovra.podDns" $ | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: upload-sweeper
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          env:
+            - {name: SOVRA_FACTORY_ROLE, value: upload-sweeper}
+            - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_upload_sweeper@%s:%v/factory" .Values.provided.postgres.host .Values.provided.postgres.port | quote }}}
+            - {name: SOVRA_UPLOAD_S3_ENDPOINT, value: {{ printf "https://%s:%v" $up.host $up.port | quote }}}
+            - {name: SOVRA_UPLOAD_S3_BUCKET, value: sovra-uploads}
+            - {name: SOVRA_UPLOAD_S3_REGION, value: us-east-1}
+            - {name: SOVRA_UPLOAD_SWEEP_EVERY_SECONDS, value: {{ .Values.sweeper.uploadEverySeconds | quote }}}
+            - {name: SOVRA_UPLOAD_CA_FILE, value: /etc/sovra/upload-ca/ca.crt}
+            {{- include "sovra.pgEnv" . | nindent 12 }}
+            {{- include "sovra.boundaryEnv" . | nindent 12 }}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            {{- include "sovra.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: provided-ca, mountPath: /etc/sovra/provided-ca, readOnly: true}
+            - {name: upload-ca, mountPath: /etc/sovra/upload-ca, readOnly: true}
+            - {name: boundary, mountPath: /etc/sovra/boundary, readOnly: true}
+            - {name: run-secrets, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        {{- include "sovra.providedCaVolume" . | nindent 8 }}
+        {{- include "sovra.uploadCaVolume" . | nindent 8 }}
+        {{- include "sovra.boundaryVolume" . | nindent 8 }}
+        {{- include "sovra.secretFiles" (dict "root" . "items" (list
+              (dict "secret" "database" "key" "sovra_upload_sweeper" "file" "sovra_db_sovra_upload_sweeper")
+              (dict "secret" "objectStoreUpload" "key" "sweeper_access_key" "file" "sovra_s3_upload_sweeper_access_key")
+              (dict "secret" "objectStoreUpload" "key" "sweeper_secret_key" "file" "sovra_s3_upload_sweeper_secret_key"))) | nindent 8 }}
