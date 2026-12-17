@@ -132,12 +132,19 @@ UPLOAD_SWEEPER_GRANTS = (
         "sovra_upload_sweeper"
     ),
 )
-# Revokes every privilege either role holds in this database and on shared objects (the CONNECT
-# migrate.py granted), then drops it.
+# Revokes every privilege either role holds -- on the tables (column grants with them), the
+# sequence, the schema and the database (the CONNECT migrate.py granted) -- then drops it. Each is
+# a REVOKE the migration owner may make: it granted them. DROP OWNED would need the privileges of
+# the dropped role, which a CREATEROLE owner (the placements' factory_migrate) does not have.
 DROP_ROLES = (
-    "DROP OWNED BY sovra_worker",
+    "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM sovra_worker, sovra_upload_sweeper",
+    "REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM sovra_worker, sovra_upload_sweeper",
+    "REVOKE ALL ON SCHEMA public FROM sovra_worker, sovra_upload_sweeper",
+    (
+        "DO $$ BEGIN EXECUTE format('REVOKE ALL ON DATABASE %I FROM "
+        "sovra_worker, sovra_upload_sweeper', current_database()); END $$"
+    ),
     "DROP ROLE sovra_worker",
-    "DROP OWNED BY sovra_upload_sweeper",
     "DROP ROLE sovra_upload_sweeper",
 )
 LIVE_SESSIONS = (

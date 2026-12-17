@@ -205,11 +205,21 @@ _PRIV = re.compile(
 ROLE_ATTRIBUTES = "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT"
 _ROLE_DDL = re.compile(
     rf"^\s*(?:CREATE\s+ROLE\s+\"?({_ROLE_PATTERN})\"?\s+WITH\s+{ROLE_ATTRIBUTES}"
-    rf"|DROP\s+OWNED\s+BY\s+\"?({_ROLE_PATTERN})\"?|DROP\s+ROLE\s+\"?({_ROLE_PATTERN})\"?)\s*;?\s*$"
+    rf"|DROP\s+ROLE\s+\"?({_ROLE_PATTERN})\"?)\s*;?\s*$"
+)
+# The one dynamic statement allowed: revoking the database's privileges (its name is only known
+# at run time) from the restricted roles, exactly this text.
+_DATABASE_REVOKE = (
+    "DO $$ BEGIN EXECUTE format('REVOKE ALL ON DATABASE %I FROM "
+    "sovra_worker, sovra_upload_sweeper', current_database()); END $$"
 )
 # A read of who is connected (0069's downgrade refuses while a restricted role has a session).
 _SESSION_QUERY = re.compile(r"^\s*SELECT\b[^;]*\bFROM\s+pg_stat_activity\b[^;]*$")
-_REVOKE = re.compile(rf"^\s*REVOKE\s+.+\s+FROM\s+\"?({_ROLE_PATTERN})\"?\s*;?\s*$", re.IGNORECASE)
+# A REVOKE from one or more restricted roles (a revoke only narrows).
+_REVOKE = re.compile(
+    rf"^\s*REVOKE\s+[^;]+\s+FROM\s+(?:{_ROLE_PATTERN})(?:\s*,\s*(?:{_ROLE_PATTERN}))*\s*;?\s*$",
+    re.IGNORECASE,
+)
 
 
 def parse_grant(statement: str) -> list[GrantRow] | None:
@@ -277,13 +287,15 @@ def migration_grant_findings(
     owner_seen = False
     for name in sorted(sources):
         text = sources[name]
-        if not _MENTION.search(text):
+        # A mention in the text, or in a string the parser joins (implicit concatenation spells a
+        # role in pieces) or formats.
+        constants, formatted = _string_constants(text, name)
+        if not (_MENTION.search(text) or formatted or any(_MENTION.search(c) for c in constants)):
             continue
         if name != OWNING_MIGRATION:
             found.append(f"{name} names a restricted role ({OWNING_MIGRATION} alone may)")
             continue
         owner_seen = True
-        constants, formatted = _string_constants(text, name)
         found.extend(formatted)
         for constant in constants:
             if not _MENTION.search(constant):
@@ -295,6 +307,7 @@ def migration_grant_findings(
                 _ROLE_DDL.match(constant)
                 or _REVOKE.match(constant)
                 or _SESSION_QUERY.match(constant)
+                or constant == _DATABASE_REVOKE
             ):
                 found.append(
                     f"{name}: a statement naming a restricted role is not a literal grant: "

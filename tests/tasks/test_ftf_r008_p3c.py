@@ -12,8 +12,16 @@ P3C1 packages/security/worker_role_grants.py: `migration_grant_findings` over ev
 P3C2 `grant_findings` judges catalog rows both ways (undeclared and missing) and ignores other
      roles; the declaration gives the upload sweeper column SELECTs only, no write, and the worker
      nothing on the API-only tables.
-P3C3 0069 chains on the single head before it; its downgrade refuses while a restricted role has a
-     session (pinned in its text here, run live below).
+P3C3 0069 chains on 0068 in a single-head chain (a later migration may follow it); upgrade() and
+     downgrade() run against a recording stand-in for alembic's op: the roles and exactly
+     ROLE_GRANTS; the downgrade refuses while a restricted role has a session, otherwise revokes
+     every privilege (no DROP OWNED, which the CREATEROLE owner may not run) and drops both.
+P3C3b infra/internal/factory/upload_sweeper.sh, run with a stand-in sweep that fails: the loop stops
+     with the sweep's own code at once (a swallowed failure, `|| true`, keeps looping: RED).
+
+CI selection: this proof names apps.api.alembic.versions and packages.security.worker_role_grants,
+so any pull request that adds or changes a migration runs it and its --live job (a later migration
+granting either role is RED on that pull request, not on the nightly run).
 P3C4 Wiring: every worker process in both placements connects as sovra_worker and the upload
      sweeper as sovra_upload_sweeper, each with its own secret only, and the API stays sovra_app
      (S09 in the compact static check, R14/R15 in the chart's; their P3c faults are RED there);
@@ -91,6 +99,8 @@ API_ONLY_TABLES = (
     "gateway_alias_bindings",
 )
 UPLOAD_DATING = ("id", "organization_id", "expires_at")
+# The --live migration owner: a CREATEROLE login role, as factory_migrate is in the placements.
+MIGRATION_OWNER = "p3c_migrate"
 
 
 def check(cid: str, what: str, ok: bool) -> None:
@@ -119,8 +129,21 @@ def static_checks() -> None:
         '"""a later table"""\n'
         'def upgrade():\n    op.execute("GRANT SELECT ON new_table TO sovra_worker")\n'
     )
+    pieces = sources()
+    pieces["0070_pieces.py"] = (
+        '"""a later table"""\n'
+        'def upgrade():\n    op.execute("GRANT SELECT ON memberships TO sovra_" "worker")\n'
+    )
     faults: list[tuple[str, dict[str, str]]] = [
         ("a later migration grants sovra_worker a new table", later),
+        ("a later migration spells the role in concatenated pieces", pieces),
+        (
+            "DROP OWNED in 0069's downgrade",
+            mutated(
+                '    "DROP ROLE sovra_worker",\n',
+                '    "DROP OWNED BY sovra_worker",\n    "DROP ROLE sovra_worker",\n',
+            ),
+        ),
         (
             "an extra grant in 0069 (DELETE on audit_events)",
             mutated(
@@ -319,15 +342,10 @@ def static_checks() -> None:
         heads[str(values.get("revision"))] = values.get("down_revision")
     referenced = {d for d in heads.values() if d}
     tips = sorted(r for r in heads if r not in referenced)
-    previous = sorted(
-        r
-        for r in heads
-        if r != "0069_worker_roles" and r not in referenced - {heads.get("0069_worker_roles")}
-    )
     check(
         "P3C3",
-        f"0069 is the single head and chains on the previous one ({tips}, {heads.get('0069_worker_roles')})",
-        tips == ["0069_worker_roles"] and heads.get("0069_worker_roles") in previous,
+        f"0069 chains on 0068 in a single-head chain ({tips}, {heads.get('0069_worker_roles')})",
+        len(tips) == 1 and heads.get("0069_worker_roles") == "0068_gateway_alias_bindings",
     )
     # The migration's own functions, run against a recording stand-in for alembic's `op`.
     import importlib.util
@@ -386,6 +404,7 @@ def static_checks() -> None:
         f"downgrade() with no session revokes and drops both roles ({idle.executed})",
         idle.executed == list(migration.DROP_ROLES),
     )
+    sweeper_loop_checks()
     text = MIGRATION.read_text(encoding="utf-8")
     check(
         "P3C3",
@@ -415,6 +434,79 @@ def static_checks() -> None:
     )
 
 
+SWEEPER_SCRIPT = ROOT / "infra/internal/factory/upload_sweeper.sh"
+
+
+def _run_sweeper_loop(script_text: str, sweep_exit: int) -> tuple[int | None, int]:
+    """Run the start script's loop with its paths moved into a scratch directory and `python` a
+    stand-in whose sweep exits `sweep_exit` (it counts its calls). Returns (exit code or None if
+    still looping after the bound, number of sweeps)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        secrets_dir = root / "secrets"
+        secrets_dir.mkdir()
+        for name in (
+            "sovra_db_sovra_upload_sweeper",
+            "sovra_s3_upload_sweeper_access_key",
+            "sovra_s3_upload_sweeper_secret_key",
+        ):
+            (secrets_dir / name).write_text("probe-value", encoding="utf-8")
+        (root / "api").mkdir()
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        count = root / "count"
+        fake = bin_dir / "python"
+        fake.write_text(f"#!/bin/sh\necho x >> {count}\nexit {sweep_exit}\n", encoding="utf-8")
+        fake.chmod(0o755)
+        text = script_text.replace("/run/secrets/", f"{secrets_dir}/").replace(
+            "cd /srv/sovra/apps/api", f"cd {root / 'api'}"
+        )
+        script = root / "upload_sweeper.sh"
+        script.write_text(text, encoding="utf-8")
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "SOVRA_UPLOAD_SWEEP_EVERY_SECONDS": "60",
+        }
+        try:
+            done = subprocess.run(
+                ["/bin/sh", str(script)], env=env, capture_output=True, text=True, timeout=8
+            )
+            code: int | None = done.returncode
+        except subprocess.TimeoutExpired:
+            code = None
+        calls = len(count.read_text().splitlines()) if count.exists() else 0
+    return code, calls
+
+
+def sweeper_loop_checks() -> None:
+    text = SWEEPER_SCRIPT.read_text(encoding="utf-8")
+    code, calls = _run_sweeper_loop(text, 3)
+    check(
+        "P3C3b",
+        f"a failed sweep (exit 3) stops the loop at once with its code ({code}, {calls} sweep)",
+        code == 3 and calls == 1,
+    )
+    swallowed = text.replace(
+        "python -m app.datasets.upload_sweeper || code=$?",
+        "python -m app.datasets.upload_sweeper || true",
+    )
+    assert swallowed != text
+    code, calls = _run_sweeper_loop(swallowed, 3)
+    check(
+        "P3C3b",
+        f"fault 'the failed sweep swallowed (|| true)' -> RED: it keeps looping ({code}, {calls})",
+        code is None,
+    )
+    code, calls = _run_sweeper_loop(text, 0)
+    check(
+        "P3C3b",
+        f"a clean sweep keeps the loop going ({code}, {calls} sweep)",
+        code is None and calls == 1,
+    )
+
+
 # -- live -----------------------------------------------------------------------------------------
 
 
@@ -424,18 +516,127 @@ def live_checks(admin_url: str) -> None:
 
     db = "p3c_" + secrets.token_hex(4)
     admin = psycopg.connect(admin_url, autocommit=True)
-    admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db)))
+    # As in both placements (init-databases.sh): the migrations run as the database's owner, a
+    # login role with CREATEROLE and nothing else -- never a superuser.
+    owner_password = "p3c-owner-" + secrets.token_hex(12)
+    admin.execute(
+        sql.SQL("CREATE ROLE {} LOGIN CREATEROLE PASSWORD {}").format(
+            sql.Identifier(MIGRATION_OWNER), sql.Literal(owner_password)
+        )
+    )
+    admin.execute(
+        sql.SQL("CREATE DATABASE {} OWNER {}").format(
+            sql.Identifier(db), sql.Identifier(MIGRATION_OWNER)
+        )
+    )
     passwords = {r: "p3c-" + secrets.token_hex(12) for r in wrg.RESTRICTED_ROLES}
     try:
-        _live(admin_url, db, passwords)
+        _live(admin_url, db, passwords, owner_password)
+    finally:
+        admin.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s", (db,)
+        )
+        admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db)))
+        # Roles are cluster-wide: leave none behind for the next run (each on its own, so one
+        # that another database still references does not stop the rest).
+        for role in (*wrg.RESTRICTED_ROLES, "sovra_app", MIGRATION_OWNER):
+            try:
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+            except psycopg.Error as e:
+                print(f"cleanup: role {role} left behind ({type(e).__name__})")
+        admin.close()
+
+
+def judge_phase(admin_url: str) -> None:
+    """P3C9 on its own database, migrated the way the judge's own CI job migrates
+    (rls-end-state-integration: the superuser runs alembic and is the migration role the judge
+    reads as), after the owner phase has dropped its roles (roles are cluster-wide)."""
+    import psycopg
+    from psycopg import sql
+
+    db = "p3c_judge_" + secrets.token_hex(4)
+    admin = psycopg.connect(admin_url, autocommit=True)
+    admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db)))
+    owner_url = psycopg.conninfo.make_conninfo(admin_url, dbname=db)
+    try:
+        done = _alembic(owner_url, "upgrade", "head")
+        check(
+            "P3C9",
+            f"alembic upgrade head as the judge's CI job runs it ({done.stderr[-200:]!r})",
+            done.returncode == 0,
+        )
+        if done.returncode != 0:
+            return
+        su = psycopg.connect(owner_url, autocommit=True)
+        # P3C9 the end-state judge with its probe role set to sovra_worker (the judge's rules as they
+        # are; only its probe role is chosen here).
+        if str(ROOT / "tests" / "security") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tests" / "security"))
+        import rls_end_state as es
+        from sqlalchemy import create_engine
+
+        engine = create_engine(_sa_url(owner_url))
+        pending = {
+            f"{who} {r} can log in and is not a reviewed login role"
+            for r in wrg.RESTRICTED_ROLES
+            for who in ("role", "the application role")
+        }
+
+        def judge_as_worker() -> tuple[dict[str, object], list[str]]:
+            saved = es.APP_ROLE
+            es.APP_ROLE = wrg.WORKER_ROLE
+            try:
+                with engine.connect() as connection:
+                    state = es.collect(connection)
+                    connection.rollback()
+                return state, es.violations(state)
+            finally:
+                es.APP_ROLE = saved
+
+        try:
+            state, found = judge_as_worker()
+            # Exactly the judge's own wording for an unreviewed login role (rls_end_state.py), for
+            # these two roles and nothing else.
+            unexpected = [f for f in found if f not in pending]
+            print("judge findings as sovra_worker: " + "; ".join(found))
+            plans = state["plans"]
+            assert isinstance(plans, dict)
+            check(
+                "P3C9",
+                f"the judge, probing as sovra_worker, read its plans ({len(plans)})",
+                len(plans) >= 10
+                and not any(str(p).startswith("PLAN-ERROR") for p in plans.values()),
+            )
+            check(
+                "P3C9",
+                f"its only findings are the restricted roles' logins it does not yet review ({unexpected})",
+                unexpected == [],
+            )
+            su.execute("ALTER ROLE sovra_worker BYPASSRLS")
+            try:
+                _state, found = judge_as_worker()
+            finally:
+                su.execute("ALTER ROLE sovra_worker NOBYPASSRLS")
+            extra = [f for f in found if f not in pending]
+            check(
+                "P3C9",
+                f"fault 'sovra_worker given BYPASSRLS' -> the judge, probing as it, is RED ({extra})",
+                any("BYPASSRLS" in f for f in extra),
+            )
+        finally:
+            engine.dispose()
+
+        su.close()
     finally:
         admin.execute(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s", (db,)
         )
         admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db)))
         for role in (*wrg.RESTRICTED_ROLES, "sovra_app"):
-            # Roles are cluster-wide: leave none behind for the next run.
-            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+            try:
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+            except psycopg.Error as e:
+                print(f"cleanup: role {role} left behind ({type(e).__name__})")
         admin.close()
 
 
@@ -468,11 +669,16 @@ def _alembic(url: str, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _live(admin_url: str, db: str, passwords: dict[str, str]) -> None:
+def _live(admin_url: str, db: str, passwords: dict[str, str], owner_password: str) -> None:
     import psycopg
     from psycopg import sql
 
-    owner_url = psycopg.conninfo.make_conninfo(admin_url, dbname=db)
+    owner_url = psycopg.conninfo.make_conninfo(
+        admin_url, dbname=db, user=MIGRATION_OWNER, password=owner_password
+    )
+    # The superuser, on this database, only for what no deployment does: reading pg_authid,
+    # writing fixtures with foreign keys off, and one fault (BYPASSRLS).
+    su = psycopg.connect(psycopg.conninfo.make_conninfo(admin_url, dbname=db), autocommit=True)
     done = _alembic(owner_url, "upgrade", "head")
     check(
         "P3C5",
@@ -503,7 +709,7 @@ def _live(admin_url: str, db: str, passwords: dict[str, str]) -> None:
             outcome = "connected"
         except psycopg.OperationalError as e:
             outcome = "refused" if "authentication failed" in str(e) else "error:" + str(e)[:80]
-        nopw = owner.execute(
+        nopw = su.execute(
             "SELECT rolpassword IS NULL FROM pg_authid WHERE rolname = %s", (role,)
         ).fetchone()
         check(
@@ -540,11 +746,21 @@ def _live(admin_url: str, db: str, passwords: dict[str, str]) -> None:
             f"{role}: LOGIN only, NOINHERIT ({attrs})",
             attrs == (True, False, False, False, False, False, False),
         )
-        member = owner.execute(
-            "SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid IN (m.member, m.roleid) WHERE r.rolname = %s",
-            (role,),
+        # A member of no role; and the only membership in it is the one PostgreSQL 16 gives the
+        # role that created it: ADMIN (to manage it) without INHERIT or SET (it cannot act as it).
+        member_of = owner.execute(
+            "SELECT count(*) FROM pg_auth_members m WHERE m.member = to_regrole(%s)", (role,)
         ).fetchone()
-        check("P3C5", f"{role}: a member of no role and no member of it ({member})", member == (0,))
+        members = owner.execute(
+            "SELECT pg_get_userbyid(m.member), m.admin_option, m.inherit_option, m.set_option "
+            "FROM pg_auth_members m WHERE m.roleid = to_regrole(%s)",
+            (role,),
+        ).fetchall()
+        check(
+            "P3C5",
+            f"{role}: a member of no role; only its creator administers it, without INHERIT or SET ({member_of}, {members})",
+            member_of == (0,) and members == [(MIGRATION_OWNER, True, False, False)],
+        )
         creates = owner.execute(
             "SELECT array_agg(nspname ORDER BY nspname) FROM pg_namespace WHERE has_schema_privilege(%s, oid, 'CREATE')",
             (role,),
@@ -596,15 +812,15 @@ def _live(admin_url: str, db: str, passwords: dict[str, str]) -> None:
     projects = [uuid.uuid4(), uuid.uuid4()]
     uploads = [uuid.uuid4(), uuid.uuid4()]
     now = datetime.now(UTC)
-    with owner.transaction():
-        owner.execute("SET LOCAL session_replication_role = replica")
+    with su.transaction():
+        su.execute("SET LOCAL session_replication_role = replica")
         for i in range(2):
-            owner.execute(
+            su.execute(
                 "INSERT INTO projects (id, organization_id, workspace_id, name, project_type, status, created_by) "
                 "VALUES (%s, %s, %s, %s, 'generic_model_tuning', 'active', 'p3c')",
                 (projects[i], orgs[i], uuid.uuid4(), f"p3c project {i}"),
             )
-            owner.execute(
+            su.execute(
                 "INSERT INTO dataset_upload_sessions (id, organization_id, project_id, dataset_source_connection_id, purpose, object_key, "
                 "declared_size_bytes, max_bytes, declared_sha256, declared_content_type, status, created_by, created_at, expires_at, updated_at) "
                 "VALUES (%s, %s, %s, %s, 'training', %s, 10, 100, %s, 'text/plain', 'open', 'p3c', %s, %s, %s)",
@@ -743,63 +959,6 @@ def _live(admin_url: str, db: str, passwords: dict[str, str]) -> None:
         mine is not None and theirs is None,
     )
 
-    # P3C9 the end-state judge with its probe role set to sovra_worker (the judge's rules as they
-    # are; only its probe role is chosen here).
-    if str(ROOT / "tests" / "security") not in sys.path:
-        sys.path.insert(0, str(ROOT / "tests" / "security"))
-    import rls_end_state as es
-    from sqlalchemy import create_engine
-
-    engine = create_engine(_sa_url(owner_url))
-    pending = {
-        f"{who} {r} can log in and is not a reviewed login role"
-        for r in wrg.RESTRICTED_ROLES
-        for who in ("role", "the application role")
-    }
-
-    def judge_as_worker() -> tuple[dict[str, object], list[str]]:
-        saved = es.APP_ROLE
-        es.APP_ROLE = wrg.WORKER_ROLE
-        try:
-            with engine.connect() as connection:
-                state = es.collect(connection)
-                connection.rollback()
-            return state, es.violations(state)
-        finally:
-            es.APP_ROLE = saved
-
-    try:
-        state, found = judge_as_worker()
-        # Exactly the judge's own wording for an unreviewed login role (rls_end_state.py), for
-        # these two roles and nothing else.
-        unexpected = [f for f in found if f not in pending]
-        print("judge findings as sovra_worker: " + "; ".join(found))
-        plans = state["plans"]
-        assert isinstance(plans, dict)
-        check(
-            "P3C9",
-            f"the judge, probing as sovra_worker, read its plans ({len(plans)})",
-            len(plans) >= 10 and not any(str(p).startswith("PLAN-ERROR") for p in plans.values()),
-        )
-        check(
-            "P3C9",
-            f"its only findings are the restricted roles' logins it does not yet review ({unexpected})",
-            unexpected == [],
-        )
-        owner.execute("ALTER ROLE sovra_worker BYPASSRLS")
-        try:
-            _state, found = judge_as_worker()
-        finally:
-            owner.execute("ALTER ROLE sovra_worker NOBYPASSRLS")
-        extra = [f for f in found if f not in pending]
-        check(
-            "P3C9",
-            f"fault 'sovra_worker given BYPASSRLS' -> the judge, probing as it, is RED ({extra})",
-            any("BYPASSRLS" in f for f in extra),
-        )
-    finally:
-        engine.dispose()
-
     # P3C10 the downgrade is refused while a worker session is open.
     holder = as_role(wrg.WORKER_ROLE)
     holder.execute("SELECT 1")
@@ -833,6 +992,7 @@ def _live(admin_url: str, db: str, passwords: dict[str, str]) -> None:
         up.returncode == 0 and back == (2,),
     )
     owner.close()
+    su.close()
 
 
 def main() -> int:
@@ -842,6 +1002,7 @@ def main() -> int:
         check("P3C5", "SOVRA_P3C_ADMIN_URL names a PostgreSQL superuser for --live", bool(admin))
         if admin:
             live_checks(admin)
+            judge_phase(admin)
     failed = [r for r in RESULTS if not r[2]]
     total = len(RESULTS)
     if failed:
