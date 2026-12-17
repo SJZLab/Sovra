@@ -97,12 +97,14 @@ __all__ = [
     "REST_SOURCE_TYPES",
     "TRACE_SOURCE_TYPES",
     "RestSnapshot",
+    "RestSourceConfig",
     "RestSourceGrant",
     "parse_rest_source_grant",
     "rest_extract_chunks",
     "rest_policy",
     "rest_snapshot_from_json",
     "snapshot_rest_source",
+    "validate_rest_source_config",
 ]
 
 TRACE_SOURCE_TYPES = frozenset({"agent_traces", "production_conversations"})
@@ -199,6 +201,27 @@ class TraceSpec:
 
 
 @dataclass(frozen=True)
+class RestSourceConfig:
+    """A connection's checked config: the grant without its credential (FTF-H012-P5-F1)."""
+
+    scheme: str
+    host: str
+    port: int
+    endpoint: str
+    params: tuple[tuple[str, str], ...]
+    records_field: str
+    cursor_field: str
+    cursor_param: str
+    page_size_param: str | None
+    page_size: int
+    version_header: str
+    auth_header: str
+    fields: tuple[str, ...] | None
+    record_key: str | None = None
+    trace: TraceSpec | None = None
+
+
+@dataclass(frozen=True)
 class RestSourceGrant:
     """One approved REST/trace grant, exactly as the secret manager holds it."""
 
@@ -256,30 +279,15 @@ def _text(value: object, limit: int) -> str:
     return value
 
 
-def parse_rest_source_grant(
-    config: object, credential: object, *, source_type: str
-) -> RestSourceGrant:
+def validate_rest_source_config(config: object, *, source_type: str) -> RestSourceConfig:
     """`config` has exactly `endpoint`, `params`, `records_field`, `cursor_field`, `cursor_param`,
     `page_size_param` (or null), `page_size`, `version_header`, `auth_header` and `fields` (a list,
-    or null for an `api` grant); `credential` is a JSON object with exactly `value` (the auth
-    header's value). Anything else is `source_config_invalid`; nothing in either is evaluated."""
+    or null for an `api` grant). Anything else is `source_config_invalid`; nothing in it is
+    evaluated. FTF-H012-P5-F1: the API checks a connection's config with this at create, before
+    anything is stored; ingestion checks it again through `parse_rest_source_grant`."""
     if not isinstance(config, Mapping) or not _CONFIG_KEYS <= set(config) <= (
         _CONFIG_KEYS | _OPTIONAL_KEYS
     ):
-        raise SourceIngestionError("source_config_invalid")
-    try:
-        secret = json.loads(credential) if isinstance(credential, str) else None
-    except ValueError:
-        secret = None
-    if not isinstance(secret, dict) or set(secret) != _CREDENTIAL_KEYS:
-        raise SourceIngestionError("source_config_invalid")
-    value = _text(secret["value"], 4096)
-    try:
-        # An HTTP header value travels as latin-1: anything else cannot be sent at all.
-        value.encode("latin-1")
-    except UnicodeEncodeError:
-        raise SourceIngestionError("source_config_invalid") from None
-    if not value:
         raise SourceIngestionError("source_config_invalid")
     endpoint = _text(config["endpoint"], 2048)
     if not endpoint.startswith("https://"):
@@ -346,7 +354,7 @@ def parse_rest_source_grant(
         trace = _trace_spec(config, chosen or (), names | {cursor_param, page_size_param})
     elif _TRACE_KEYS & set(config):
         raise SourceIngestionError("source_config_invalid")
-    return RestSourceGrant(
+    return RestSourceConfig(
         scheme=parts.scheme,
         host=parts.hostname,
         port=port,
@@ -360,9 +368,48 @@ def parse_rest_source_grant(
         version_header=version_header,
         auth_header=auth_header,
         fields=chosen,
-        credential=value,
         record_key=record_key,
         trace=trace,
+    )
+
+
+def parse_rest_source_grant(
+    config: object, credential: object, *, source_type: str
+) -> RestSourceGrant:
+    """`validate_rest_source_config` and the connection's stored secret (a JSON object with exactly
+    `value`, the auth header's value). Anything else is `source_config_invalid`."""
+    checked = validate_rest_source_config(config, source_type=source_type)
+    try:
+        secret = json.loads(credential) if isinstance(credential, str) else None
+    except ValueError:
+        secret = None
+    if not isinstance(secret, dict) or set(secret) != _CREDENTIAL_KEYS:
+        raise SourceIngestionError("source_config_invalid")
+    value = _text(secret["value"], 4096)
+    try:
+        # An HTTP header value travels as latin-1: anything else cannot be sent at all.
+        value.encode("latin-1")
+    except UnicodeEncodeError:
+        raise SourceIngestionError("source_config_invalid") from None
+    if not value:
+        raise SourceIngestionError("source_config_invalid")
+    return RestSourceGrant(
+        scheme=checked.scheme,
+        host=checked.host,
+        port=checked.port,
+        endpoint=checked.endpoint,
+        params=checked.params,
+        records_field=checked.records_field,
+        cursor_field=checked.cursor_field,
+        cursor_param=checked.cursor_param,
+        page_size_param=checked.page_size_param,
+        page_size=checked.page_size,
+        version_header=checked.version_header,
+        auth_header=checked.auth_header,
+        fields=checked.fields,
+        credential=value,
+        record_key=checked.record_key,
+        trace=checked.trace,
     )
 
 

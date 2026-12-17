@@ -114,6 +114,7 @@ __all__ = [
     "snapshot_from_json",
     "snapshot_s3_source",
     "source_policy",
+    "validate_s3_source_config",
 ]
 
 S3_SOURCE_TYPES = ("s3", "minio")
@@ -155,18 +156,13 @@ def _text(value: object, pattern: re.Pattern[str] | None = None) -> str:
     return value
 
 
-def parse_s3_source_grant(config: object, credential: object) -> S3SourceGrant:
-    """The grant's own endpoint/region/bucket/prefix (exactly those keys) and its key pair (a
-    JSON object with exactly `access_key_id` and `secret_access_key`). Anything else is
-    `source_config_invalid`: an endpoint with a path, query, fragment or user info, a root or
-    traversing prefix, an unknown key."""
+def validate_s3_source_config(config: object) -> tuple[S3Endpoint, str, str]:
+    """The grant's own endpoint/region/bucket/prefix (exactly those keys) as `(endpoint, bucket,
+    prefix)`. Anything else is `source_config_invalid`: an endpoint with a path, query, fragment or
+    user info, a root or traversing prefix, an unknown key. FTF-H012-P5-F1: the API checks a
+    connection's config with this at create, before anything is stored; ingestion checks it again
+    through `parse_s3_source_grant`."""
     if not isinstance(config, Mapping) or set(config) != _CONFIG_KEYS:
-        raise SourceIngestionError("source_config_invalid")
-    try:
-        secret = json.loads(credential) if isinstance(credential, str) else None
-    except ValueError:
-        secret = None
-    if not isinstance(secret, dict) or set(secret) != _CREDENTIAL_KEYS:
         raise SourceIngestionError("source_config_invalid")
     parts = urlsplit(_text(config["endpoint"]))
     default_port = _DEFAULT_PORTS.get(parts.scheme)
@@ -192,12 +188,26 @@ def parse_s3_source_grant(config: object, credential: object) -> S3SourceGrant:
     # Never the bucket root and never a traversal: `_text` already refused a blank prefix.
     if prefix.startswith("/") or ".." in prefix.split("/"):
         raise SourceIngestionError("source_config_invalid")
+    endpoint = S3Endpoint(parts.scheme, parts.hostname, port, _text(config["region"], _REGION))
+    return endpoint, _text(config["bucket"], _BUCKET), prefix
+
+
+def parse_s3_source_grant(config: object, credential: object) -> S3SourceGrant:
+    """`validate_s3_source_config` and its key pair (a JSON object with exactly `access_key_id`
+    and `secret_access_key`). Anything else is `source_config_invalid`."""
+    endpoint, bucket, prefix = validate_s3_source_config(config)
+    try:
+        secret = json.loads(credential) if isinstance(credential, str) else None
+    except ValueError:
+        secret = None
+    if not isinstance(secret, dict) or set(secret) != _CREDENTIAL_KEYS:
+        raise SourceIngestionError("source_config_invalid")
     return S3SourceGrant(
-        endpoint=S3Endpoint(parts.scheme, parts.hostname, port, _text(config["region"], _REGION)),
+        endpoint=endpoint,
         credentials=S3Credentials(
             _text(secret["access_key_id"]), _text(secret["secret_access_key"])
         ),
-        bucket=_text(config["bucket"], _BUCKET),
+        bucket=bucket,
         prefix=prefix,
     )
 

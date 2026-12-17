@@ -62,6 +62,7 @@ from app.auth.tenant_isolation_query_guards import TenantContextError  # noqa: E
 from app.datasets.dataset_source_connection_crud import (  # noqa: E402
     ActorInfo,
     DatasetSourceAuthorizationError,
+    DatasetSourceConnectionConfigInvalidError,
     DatasetSourceConnectionConfigurationError,
     DatasetSourceConnectionNotFoundError,
     DatasetSourceConnectionStateError,
@@ -258,6 +259,9 @@ def build_dataset_source_connection_router(
             raise HTTPException(status_code=404, detail="project_not_found") from exc
         except DatasetSourceConnectionConfigurationError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except DatasetSourceConnectionConfigInvalidError as exc:
+            # FTF-H012-P5-F1: the same code ingestion start uses; nothing was stored.
+            raise HTTPException(status_code=422, detail="source_config_invalid") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(body, status_code=201)

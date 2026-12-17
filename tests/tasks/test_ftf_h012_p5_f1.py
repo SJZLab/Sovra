@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""FTF-H012-P5-F1 -- the API checks a dataset source's config at create, per source type.
+
+From the FTF-H012-P5 review (QUEUE.md): a malformed `connection_config` was stored and refused
+only at the ingestion start (422 `source_config_invalid`). Now:
+
+- VALIDATE: `validate_s3_source_config`, `validate_postgres_source_config` and
+  `validate_rest_source_config` accept exactly what the grant parsers accept (the certified
+  FTF-H012 P1-P3 proofs' own configs) and refuse each malformed vector with
+  `source_config_invalid`. The grant parsers call them, so the two can never disagree: every
+  vector gives the same verdict from the validator and from the parser with a valid credential.
+- GATE: `create_dataset_source_connection` refuses a malformed config with
+  `DatasetSourceConnectionConfigInvalidError` before anything is written: no secret-manager
+  write, no row, no audit event. An absent config is still allowed; a type with no connector
+  (`upload`) is not checked. A valid config is stored as before.
+- ROUTE: the create route maps that refusal to 422 `source_config_invalid` (the code the
+  ingestion start uses), ahead of the generic 400 for other validation errors.
+- LEGACY: the ingestion start still parses the stored config (a config stored before this check
+  is still refused there); the live proof is tests/integration/test_ftf_h012_p1_s3_ingestion.py.
+
+Every fault is a runtime replacement or a change to a copy of the text; nothing on disk changes.
+
+Run directly: uv run python3 tests/tasks/test_ftf_h012_p5_f1.py
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import uuid
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+from packages.litellm_client.secret_manager_integration import build_secret_ref  # noqa: E402
+
+from app.datasets import dataset_source_connection_crud as crud  # noqa: E402
+from app.datasets import source_postgres as pg  # noqa: E402
+from app.datasets import source_rest as rest  # noqa: E402
+from app.datasets import source_s3 as s3  # noqa: E402
+from app.datasets.source_ingestion import SourceIngestionError  # noqa: E402
+
+ROUTES = ROOT / "apps/api/app/datasets/dataset_source_connection_routes.py"
+CRUD = ROOT / "apps/api/app/datasets/dataset_source_connection_crud.py"
+SERVICE = ROOT / "apps/api/app/datasets/dataset_source_ingestion_service.py"
+
+FAILURES: list[str] = []
+
+
+def check(cid: str, description: str, condition: bool) -> None:
+    print(f"{'ok  ' if condition else 'FAIL'} [{cid}] {description}")
+    if not condition:
+        FAILURES.append(f"FAIL [{cid}] {description}")
+
+
+# The certified FTF-H012 proofs' own valid configs and credentials.
+S3_CONFIG: dict[str, Any] = {
+    "endpoint": "https://s3.customer.example:9443",
+    "region": "eu-west-1",
+    "bucket": "corp-data",
+    "prefix": "teams/a/",
+}
+S3_CREDENTIAL = json.dumps({"access_key_id": "AKIDEXAMPLE", "secret_access_key": "SECRETEXAMPLE"})
+PG_CONFIG: dict[str, Any] = {
+    "host": "10.20.0.5",
+    "port": 5432,
+    "database": "crm",
+    "schema": "app",
+    "table": "tickets",
+    "columns": ["id", "subject", "team"],
+    "key_column": "id",
+    "filters": [{"column": "team", "op": "eq", "value": "a"}],
+    "sslmode": "verify-full",
+}
+PG_CREDENTIAL = json.dumps({"username": "reader", "password": "pw-SECRET-77"})
+API_CONFIG: dict[str, Any] = {
+    "endpoint": "https://api.customer.example:8443/v2/conversations",
+    "params": {"from": "2026-11-01", "to": "2026-11-30"},
+    "records_field": "items",
+    "cursor_field": "next",
+    "cursor_param": "after",
+    "page_size_param": "limit",
+    "page_size": 50,
+    "version_header": "X-Snapshot-Id",
+    "auth_header": "Authorization",
+    "fields": ["id", "messages", "label"],
+}
+TRACE_CONFIG: dict[str, Any] = {
+    **API_CONFIG,
+    "time_field": "at",
+    "time_range": {"start": "2026-11-01T00:00:00Z", "end": "2026-12-01T00:00:00Z"},
+    "time_params": {"start": "since", "end": "until"},
+    "trace_schema": {
+        "id": sorted(rest.TRACE_TYPES),
+        "messages": sorted(rest.TRACE_TYPES),
+        "label": sorted(rest.TRACE_TYPES),
+        "at": "string",
+    },
+}
+REST_CREDENTIAL = json.dumps({"value": "Bearer tok-SECRET-55"})
+
+# source type -> (valid config, valid credential)
+VALID: dict[str, tuple[dict[str, Any], str]] = {
+    "s3": (S3_CONFIG, S3_CREDENTIAL),
+    "minio": ({**S3_CONFIG, "endpoint": "http://minio.internal:9000"}, S3_CREDENTIAL),
+    "database": (PG_CONFIG, PG_CREDENTIAL),
+    "api": (API_CONFIG, REST_CREDENTIAL),
+    "agent_traces": (TRACE_CONFIG, REST_CREDENTIAL),
+    "production_conversations": (TRACE_CONFIG, REST_CREDENTIAL),
+}
+
+
+def _without(config: dict[str, Any], key: str) -> dict[str, Any]:
+    return {k: v for k, v in config.items() if k != key}
+
+
+# (source type, label, malformed config)
+MALFORMED: list[tuple[str, str, object]] = [
+    ("s3", "not an object", ["endpoint"]),
+    ("s3", "a missing region", _without(S3_CONFIG, "region")),
+    ("s3", "an unknown key", {**S3_CONFIG, "extra": 1}),
+    ("s3", "an endpoint with a path", {**S3_CONFIG, "endpoint": "https://s3.example/b"}),
+    ("s3", "an endpoint with user info", {**S3_CONFIG, "endpoint": "https://u:p@s3.example"}),
+    ("s3", "port 0", {**S3_CONFIG, "endpoint": "https://s3.example:0"}),
+    ("s3", "a traversing prefix", {**S3_CONFIG, "prefix": "a/../b/"}),
+    ("s3", "a root prefix", {**S3_CONFIG, "prefix": "/x"}),
+    ("s3", "a bad bucket", {**S3_CONFIG, "bucket": "UPPER"}),
+    ("minio", "a missing bucket", _without(S3_CONFIG, "bucket")),
+    ("database", "a missing sslmode", _without(PG_CONFIG, "sslmode")),
+    ("database", "raw SQL as the table", {**PG_CONFIG, "table": "t; DROP TABLE x"}),
+    ("database", "plaintext", {**PG_CONFIG, "sslmode": "disable"}),
+    ("database", "a port out of range", {**PG_CONFIG, "port": 70000}),
+    ("database", "a port as text", {**PG_CONFIG, "port": "5432"}),
+    ("database", "duplicate columns", {**PG_CONFIG, "columns": ["id", "id"]}),
+    (
+        "database",
+        "a filter on a column not granted",
+        {**PG_CONFIG, "filters": [{"column": "secret", "op": "eq", "value": "a"}]},
+    ),
+    ("api", "a plain http endpoint", {**API_CONFIG, "endpoint": "http://api.example/v1"}),
+    ("api", "an endpoint with a query", {**API_CONFIG, "endpoint": "https://api.example/v1?a=1"}),
+    ("api", "a page size of 0", {**API_CONFIG, "page_size": 0}),
+    ("api", "the cursor param among the fixed params", {**API_CONFIG, "cursor_param": "from"}),
+    ("api", "one header for both", {**API_CONFIG, "version_header": "Authorization"}),
+    ("api", "a missing records field", _without(API_CONFIG, "records_field")),
+    ("agent_traces", "no approved fields", {**TRACE_CONFIG, "fields": None}),
+    ("agent_traces", "no time scope", _without(TRACE_CONFIG, "time_field")),
+    ("production_conversations", "an unknown key", {**TRACE_CONFIG, "x": 1}),
+]
+
+
+def _parse(source_type: str, config: object, credential: str) -> object:
+    if source_type in s3.S3_SOURCE_TYPES:
+        return s3.parse_s3_source_grant(config, credential)
+    if source_type in pg.POSTGRES_SOURCE_TYPES:
+        return pg.parse_postgres_source_grant(config, credential)
+    return rest.parse_rest_source_grant(config, credential, source_type=source_type)
+
+
+def _code(fn: Callable[[], object]) -> str | None:
+    try:
+        fn()
+    except crud.DatasetSourceConnectionConfigInvalidError as exc:
+        return f"invalid:{exc}"
+    except SourceIngestionError as exc:
+        return exc.code
+    return None
+
+
+def validate_problems() -> list[str]:
+    found: list[str] = []
+    for source_type, (valid, credential) in VALID.items():
+        code = _code(partial(crud.validate_connection_config, source_type, valid))
+        if code is not None:
+            found.append(f"{source_type}: the valid config is refused ({code})")
+        parsed = _code(partial(_parse, source_type, valid, credential))
+        if parsed is not None:
+            found.append(f"{source_type}: the parser refuses the valid config ({parsed})")
+    for source_type, label, malformed in MALFORMED:
+        code = _code(partial(crud.validate_connection_config, source_type, malformed))
+        if code != "invalid:source_config_invalid":
+            found.append(f"{source_type} {label}: the create check gave {code}")
+        parsed = _code(partial(_parse, source_type, malformed, VALID[source_type][1]))
+        if parsed != "source_config_invalid":
+            found.append(f"{source_type} {label}: the parser gave {parsed} (the two disagree)")
+    for source_type in ("upload", "github_repository"):
+        code = _code(partial(crud.validate_connection_config, source_type, {"x": 1}))
+        if code is not None:
+            found.append(f"{source_type}: a type with no connector is checked ({code})")
+    return found
+
+
+class _Session:
+    def __init__(self) -> None:
+        self.added: list[object] = []
+
+    def add(self, row: object) -> None:
+        self.added.append(row)
+
+    def flush(self) -> None:
+        pass
+
+
+class _Context:
+    organization_id = uuid.UUID("00000000-0000-4000-8000-000000000001")
+
+
+def _create(source_type: str, config: object) -> tuple[str | None, list[str]]:
+    """Run the real create with its database authorization, secret write and audit write
+    recorded instead of performed; return (refusal or None, what was written)."""
+    written: list[str] = []
+    saved = (
+        crud._authorize_project_or_raise,
+        crud._store_credential_and_config,
+        crud.write_audit_event,
+    )
+
+    def store(**kwargs: Any) -> tuple[str | None, str | None]:
+        written.append("secret")
+        ref = build_secret_ref(mount="secret", path="dataset-sources/x", field="credential")
+        cfg = build_secret_ref(mount="secret", path="dataset-sources/x", field="config_json")
+        return (ref if kwargs["credential"] else None), (
+            cfg if kwargs["connection_config"] is not None else None
+        )
+
+    crud._authorize_project_or_raise = lambda *a, **k: None
+    crud._store_credential_and_config = store
+    crud.write_audit_event = lambda *a, **k: written.append("audit")  # type: ignore[assignment]
+    session = _Session()
+    try:
+        crud.create_dataset_source_connection(
+            session,  # type: ignore[arg-type]
+            _Context(),  # type: ignore[arg-type]
+            project_id=uuid.uuid4(),
+            source_type=source_type,
+            display_name="p5-f1",
+            allowed_purposes=["training"],
+            security_classification="internal",
+            credential="c",
+            connection_config=config,  # type: ignore[arg-type]
+            secret_manager_config=None,
+            actor=crud.ActorInfo(actor_type="user", actor_id="u", request_id="r"),
+        )
+        refusal = None
+    except crud.DatasetSourceConnectionConfigInvalidError as exc:
+        refusal = str(exc)
+    finally:
+        (
+            crud._authorize_project_or_raise,
+            crud._store_credential_and_config,
+            crud.write_audit_event,
+        ) = saved
+    written += ["row"] * len(session.added)
+    return refusal, written
+
+
+def gate_problems() -> list[str]:
+    found: list[str] = []
+    for source_type, label, config in MALFORMED[::5]:
+        refusal, written = _create(source_type, config)
+        if refusal != "source_config_invalid" or written:
+            found.append(f"{source_type} {label}: create gave {refusal}, wrote {written}")
+    for source_type, (config, _) in VALID.items():
+        refusal, written = _create(source_type, config)
+        if refusal is not None or written != ["secret", "audit", "row"]:
+            found.append(f"{source_type}: the valid create gave {refusal}, wrote {written}")
+    refusal, written = _create("s3", None)
+    if refusal is not None or "secret" not in written:
+        found.append(f"an absent config: {refusal}, {written}")
+    refusal, written = _create("upload", {"anything": True})
+    if refusal is not None:
+        found.append(f"upload is checked: {refusal}")
+    return found
+
+
+def route_problems(routes: str, crud_text: str, service: str) -> list[str]:
+    found: list[str] = []
+    mapped = (
+        "        except DatasetSourceConnectionConfigInvalidError as exc:\n"
+        "            # FTF-H012-P5-F1: the same code ingestion start uses; nothing was"
+        " stored.\n"
+        '            raise HTTPException(status_code=422, detail="source_config_invalid")'
+        " from exc\n"
+        "        except ValueError as exc:\n"
+        "            raise HTTPException(status_code=400, detail=str(exc)) from exc\n"
+        "        return JSONResponse(body, status_code=201)"
+    )
+    if routes.count(mapped) != 1:
+        found.append("the create route does not map the refusal to 422 ahead of the 400")
+    gate = (
+        "    if connection_config is not None:\n"
+        "        validate_connection_config(source_type, connection_config)\n"
+    )
+    at = crud_text.find(gate)
+    store = crud_text.find("    credential_ref, config_ref = _store_credential_and_config(")
+    if at < 0 or store < 0 or at > store:
+        found.append("the create check does not run before the secret write")
+    for parser in (
+        "parse_s3_source_grant(",
+        "parse_postgres_source_grant(",
+        "parse_rest_source_grant(",
+    ):
+        if parser not in service:
+            found.append(f"the ingestion start no longer parses with {parser}")
+    return found
+
+
+TEXT_FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "routes",
+        "the refusal left to the generic 400",
+        r"status_code=422, detail=\"source_config_invalid\"",
+        'status_code=400, detail="x"',
+    ),
+    (
+        "crud",
+        "the check after the secret write",
+        r"    if connection_config is not None:\n"
+        r"        validate_connection_config\(source_type, connection_config\)\n",
+        "",
+    ),
+    (
+        "service",
+        "the ingestion start no longer parsing the s3 config",
+        r"parse_s3_source_grant\(\*_config",
+        "s3_noop(*_config",
+    ),
+]
+
+
+def _swap(module: Any, name: str, replacement: Any) -> Callable[[], None]:
+    saved = getattr(module, name)
+    setattr(module, name, replacement)
+    return lambda: setattr(module, name, saved)
+
+
+def runtime_faults() -> list[tuple[str, Callable[[], Callable[[], None]]]]:
+    return [
+        (
+            "the create check skipped",
+            lambda: _swap(crud, "validate_connection_config", lambda *a: None),
+        ),
+        (
+            "s3 not checked at create",
+            lambda: _swap(crud, "validate_s3_source_config", lambda c: None),
+        ),
+        (
+            "postgres not checked at create",
+            lambda: _swap(crud, "validate_postgres_source_config", lambda c: None),
+        ),
+        (
+            "rest not checked at create",
+            lambda: _swap(crud, "validate_rest_source_config", lambda c, **k: None),
+        ),
+        (
+            "the s3 validator not used by the parser",
+            lambda: _swap(
+                s3,
+                "validate_s3_source_config",
+                lambda c: (s3.S3Endpoint("https", "h", 443, "eu-west-1"), "corp-data", "teams/a/"),
+            ),
+        ),
+        (
+            "the postgres types not routed to their check",
+            lambda: _swap(crud, "POSTGRES_SOURCE_TYPES", frozenset()),
+        ),
+        (
+            "the trace types not routed to their check",
+            lambda: _swap(crud, "REST_SOURCE_TYPES", frozenset({"api"})),
+        ),
+    ]
+
+
+def main() -> int:
+    found = validate_problems()
+    check(
+        "FTF-H012-P5-F1-VALIDATE",
+        f"validators and parsers agree on every vector ({found[:3]})",
+        not found,
+    )
+    found = gate_problems()
+    check("FTF-H012-P5-F1-GATE", f"create refuses before any write ({found[:3]})", not found)
+    texts = {
+        "routes": ROUTES.read_text(encoding="utf-8"),
+        "crud": CRUD.read_text(encoding="utf-8"),
+        "service": SERVICE.read_text(encoding="utf-8"),
+    }
+    found = route_problems(texts["routes"], texts["crud"], texts["service"])
+    check(
+        "FTF-H012-P5-F1-ROUTE",
+        f"422 at the route, check before the write, legacy parse kept ({found})",
+        not found,
+    )
+    for which, description, pattern, replacement in TEXT_FAULTS:
+        mutated, count = re.subn(pattern, replacement, texts[which])
+        changed = {**texts, which: mutated}
+        reported = (
+            route_problems(changed["routes"], changed["crud"], changed["service"])
+            if count == 1
+            else []
+        )
+        check(
+            "FTF-H012-P5-F1-FAULT",
+            f"fault -> RED: {description} ({count} match; {reported[:1]})",
+            count == 1 and bool(reported),
+        )
+    for description, apply in runtime_faults():
+        restore = apply()
+        try:
+            reported = validate_problems() + gate_problems()
+        finally:
+            restore()
+        check(
+            "FTF-H012-P5-F1-FAULT", f"fault -> RED: {description} ({reported[:1]})", bool(reported)
+        )
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"FTF-H012-P5-F1: {len(FAILURES)} failure(s)")
+        return 1
+    print(
+        f"FTF-H012-P5-F1: all checks passed ({len(TEXT_FAULTS) + len(runtime_faults())} faults RED)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

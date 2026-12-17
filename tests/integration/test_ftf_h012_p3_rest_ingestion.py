@@ -416,7 +416,11 @@ def _run(migration_url: str, app_password: str) -> None:
             return config
 
         def connect(
-            config: dict[str, Any], *, source_type: str = "agent_traces", value: str | None = None
+            config: dict[str, Any],
+            *,
+            source_type: str = "agent_traces",
+            value: str | None = None,
+            refused: bool = False,
         ) -> str:
             if source_type != "api" and "time_field" not in config:
                 # FTF-H012-P4: a trace grant declares its time scope and a schema of what it exports.
@@ -443,6 +447,13 @@ def _run(migration_url: str, app_password: str) -> None:
                 "credential": json.dumps({"value": value or f"Bearer {token}"}),
             }
             status, created = route("POST", sources("org1", p1_id), body, who("org1"))
+            if refused:
+                # FTF-H012-P5-F1: a config the parser refuses is refused at create.
+                check(
+                    f"K4 refused at create, 422 source_config_invalid ({status} {created})",
+                    status == 422 and created == {"detail": "source_config_invalid"},
+                )
+                return ""
             check(
                 f"fixture: {source_type} connection created (got {status} {created})", status == 201
             )
@@ -669,6 +680,10 @@ def _run(migration_url: str, app_password: str) -> None:
 
         # ---- K4: refusals that store nothing --------------------------------------------------------
         before = ingestion_count()
+        # FTF-H012-P5-F1: these never reach an ingestion; the create refuses each.
+        connect(grant(fields=None), refused=True)
+        connect(grant(endpoint=f"https://127.0.0.1:{api.port}/v1/traces?admin=1"), refused=True)
+        connect(grant(endpoint=f"http://127.0.0.1:{plain.port}/v1/traces"), refused=True)
         refusals: list[tuple[str, str, int, str, list[str], dict[str, Any]]] = [
             (
                 "a wrong credential",
@@ -705,34 +720,10 @@ def _run(migration_url: str, app_password: str) -> None:
                 {},
             ),
             (
-                "a trace grant without approved fields",
-                connect(grant(fields=None)),
-                422,
-                "source_config_invalid",
-                [],
-                {},
-            ),
-            (
-                "an endpoint with a query",
-                connect(grant(endpoint=f"https://127.0.0.1:{api.port}/v1/traces?admin=1")),
-                422,
-                "source_config_invalid",
-                [],
-                {},
-            ),
-            (
                 "a closed port",
                 connect(grant(endpoint="https://127.0.0.1:1/v1/traces")),
                 503,
                 "source_unavailable",
-                [],
-                {},
-            ),
-            (
-                "a plain http endpoint (never accepted)",
-                connect(grant(endpoint=f"http://127.0.0.1:{plain.port}/v1/traces")),
-                422,
-                "source_config_invalid",
                 [],
                 {},
             ),

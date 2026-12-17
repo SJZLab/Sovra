@@ -78,12 +78,20 @@ from app.datasets.dataset_source_connection_schema import (  # noqa: E402
     validate_allowed_purposes,
     validate_security_classification,
 )
+from app.datasets.source_ingestion import SourceIngestionError  # noqa: E402
+from app.datasets.source_postgres import (  # noqa: E402
+    POSTGRES_SOURCE_TYPES,
+    validate_postgres_source_config,
+)
+from app.datasets.source_rest import REST_SOURCE_TYPES, validate_rest_source_config  # noqa: E402
+from app.datasets.source_s3 import S3_SOURCE_TYPES, validate_s3_source_config  # noqa: E402
 from app.db.tenant_context import TenantContext  # noqa: E402
 from app.projects.project_schema import Project  # noqa: E402
 
 __all__ = [
     "ActorInfo",
     "DatasetSourceAuthorizationError",
+    "DatasetSourceConnectionConfigInvalidError",
     "DatasetSourceConnectionConfigurationError",
     "DatasetSourceConnectionNotFoundError",
     "DatasetSourceConnectionStateError",
@@ -97,6 +105,7 @@ __all__ = [
     "list_dataset_source_connections",
     "revoke_dataset_source_connection",
     "update_dataset_source_connection",
+    "validate_connection_config",
 ]
 
 _TABLE = DatasetSourceConnection.__table__
@@ -140,6 +149,12 @@ class DatasetSourceConnectionNotFoundError(LookupError):
 class DatasetSourceConnectionStateError(ValueError):
     """The requested operation is not valid for this row's current state
     (e.g. editing an already-`revoked` connection)."""
+
+
+class DatasetSourceConnectionConfigInvalidError(ValueError):
+    """FTF-H012-P5-F1: a supplied `connection_config` is not a valid config for the connection's
+    source type. Its message is the stable code ingestion uses, `source_config_invalid`; nothing
+    is stored."""
 
 
 class DatasetSourceConnectionConfigurationError(RuntimeError):
@@ -265,6 +280,21 @@ def _store_credential_and_config(
     return credential_ref, config_ref
 
 
+def validate_connection_config(source_type: str, connection_config: object) -> None:
+    """FTF-H012-P5-F1: the same config check ingestion runs at start, for the source types that
+    have a connector (`s3`/`minio`, `database`, `api` and the trace types); other types are not
+    checked here. A refusal is `DatasetSourceConnectionConfigInvalidError`."""
+    try:
+        if source_type in S3_SOURCE_TYPES:
+            validate_s3_source_config(connection_config)
+        elif source_type in POSTGRES_SOURCE_TYPES:
+            validate_postgres_source_config(connection_config)
+        elif source_type in REST_SOURCE_TYPES:
+            validate_rest_source_config(connection_config, source_type=source_type)
+    except SourceIngestionError as exc:
+        raise DatasetSourceConnectionConfigInvalidError(exc.code) from None
+
+
 def create_dataset_source_connection(
     session: Session,
     context: TenantContext,
@@ -289,6 +319,10 @@ def create_dataset_source_connection(
     inserted -- if that write fails, no row is created (never a dangling
     connection whose declared `credential_secret_ref` points nowhere)."""
     _authorize_project_or_raise(session, context, project_id)
+    # FTF-H012-P5-F1: a malformed config is refused here, before any secret or row is written
+    # (ingestion start still refuses one stored before this check existed).
+    if connection_config is not None:
+        validate_connection_config(source_type, connection_config)
     connection_id = uuid.uuid4()
     credential_ref, config_ref = _store_credential_and_config(
         secret_manager_config=secret_manager_config,
