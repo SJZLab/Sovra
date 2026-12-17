@@ -52,7 +52,7 @@ from workers.data import streaming_split_leakage as ss  # noqa: E402
 from workers.data.group_aware_split_engine import SplitRecord, allocate_splits  # noqa: E402
 
 RSS_SLACK_BYTES = 48 << 20  # declared: the larger duplicate group may peak this much higher
-SCAN_SLACK_BYTES = 16 << 20  # declared: the scan after verification, same largest bucket
+SCAN_SLACK_BYTES = 16 << 20  # declared: the scan after verification may peak this much higher
 VERIFY_RATIO_LIMIT = 2.5  # declared: verify_manifest's peak over the manifest's own size
 BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
 TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
@@ -372,7 +372,8 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
     """The two memory bounds, at two sizes with the same planted copies: peak <=
     max(verifier, base + c x largest bucket).
       - The scan after verification: with the largest bucket's term negligible (under 1/16 of
-        the slack), the larger size peaks less than SCAN_SLACK_BYTES higher. An O(N) term (a dict or list over the records) breaks it.
+        the slack), the larger size peaks less than SCAN_SLACK_BYTES higher. An O(N) term (a
+        dict or list over the records) breaks it.
       - FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller
         already holds: its peak is at most VERIFY_RATIO_LIMIT x the manifest's own size."""
     small, large = (measured_in_child(n, work, processes, 100) for n in sizes)

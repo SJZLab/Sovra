@@ -24,8 +24,9 @@ Memory: peak <= max(verifier, base + c x largest bucket).
   verifier  the scan first runs FTF-0512's `verify_manifest` over the manifest the caller already
             holds in memory. That is O(N) in the manifest: 2.1-2.4x the manifest's own size in
             Python allocations (1M records: a 160 MiB manifest, a 335 MiB verifier peak; RSS
-            grows 187 MiB, the rest reuses pages the manifest's construction freed). FTF-0512-F1, streaming
-            manifest verification, removes it; it is needed only beyond Section 50's scale.
+            grows 187 MiB, the rest reuses pages the manifest's construction freed).
+            FTF-0512-F1, streaming manifest verification, removes it; it is needed only beyond
+            Section 50's scale.
   scan      after verification: a fixed base (a 16 MiB SQLite page cache; no mmap, SQLite's
             default mmap_size 0; the read-ahead of 2 x `processes` batches; a 64-entry feature
             cache), one 4-byte partner counter per record, and the current hash/LSH/group
