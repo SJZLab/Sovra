@@ -42,7 +42,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -914,6 +914,13 @@ def check_edges() -> None:
             check("X1-service-exact", False, f"{service!r}: encoded")
         except otlp_spans.InvalidExportSpanError:
             check("X1-service-exact", True)
+    # a batch of exactly MAX_SPANS_PER_EXPORT spans is encoded (one more is refused, E1)
+    full = [span(error_code=None)] * otlp_spans.MAX_SPANS_PER_EXPORT
+    try:
+        otlp_spans.encode_spans("sovra-api", full)
+        check("X1-full-batch", True)
+    except otlp_spans.InvalidExportSpanError:
+        check("X1-full-batch", False, "a full batch was refused")
     check(
         "X1-error-message",
         str(otlp_spans.InvalidExportSpanError())
@@ -957,12 +964,16 @@ def check_edges() -> None:
         (199, "failed"),
     ):
         metrics = ot._Metrics()
-        exporter = ot.BoundarySpanExporter("http://127.0.0.1:9/v1/traces", None, metrics)
 
-        def answered(_spans: Any, s: int = status) -> int:
-            return s
+        class Scripted(ot.BoundarySpanExporter):
+            """A collector that answers `status` (the real export path otherwise)."""
 
-        exporter._send = answered  # type: ignore[method-assign,assignment]
+            answer = status
+
+            def _send(self, spans: Sequence[otlp_spans.ExportSpan]) -> int:
+                return self.answer
+
+        exporter = Scripted("http://127.0.0.1:9/v1/traces", None, metrics)
         result = exporter.export(
             [ReadableSpan(name="http_get", context=context, start_time=1, end_time=2)]
         )
@@ -997,6 +1008,22 @@ def check_edges() -> None:
             check("X1-exception-reraised", False, "the handler's exception was swallowed")
         except RuntimeError:
             check("X1-exception-reraised", True)
+        # a non-HTTP scope (lifespan, websocket) passes straight through: not counted, no span
+        quiet = ot.configure_observability(None, {})
+        seen: list[str] = []
+
+        async def lifespan(scope: Any, _receive: Any, _send: Any) -> None:
+            seen.append(scope["type"])
+
+        asyncio.run(
+            ot.ObservabilityMiddleware(lifespan, quiet)({"type": "lifespan"}, receive, send)
+        )
+        counted = registry_text(quiet)
+        check(
+            "X1-non-http-untouched",
+            seen == ["lifespan"] and "sovra_http_server_requests_total{" not in counted,
+            counted[-400:],
+        )
         asyncio.run(_drive(obs, _answering(500)))
         assert obs.tracer_provider is not None
         obs.tracer_provider.force_flush()
