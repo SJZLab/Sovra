@@ -282,6 +282,10 @@ def _artifact(**overrides: Any) -> SimpleNamespace:
         "weights_digest": _DIGEST,
         "license_accepted_at": _NOW,
         "minimum_gpu_profile_json": {"gpu": "a100", "vram_gb": 40},
+        # The classifier reads the source since FTF-0715-P3 (an adapter package is never a
+        # trainable base): this stub is a base model's row, not a package.
+        "source_type": "huggingface",
+        "source_uri": "hf://org/base-model",
     }
     values.update(overrides)
     return SimpleNamespace(**values)
