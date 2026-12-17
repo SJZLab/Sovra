@@ -146,7 +146,12 @@ def _money(value: Decimal | None) -> str | None:
     return None if value is None else format(value, "f")
 
 
-def _cost(session: Session, context: TenantContext, leases: set[uuid.UUID]) -> dict[str, Any]:
+def _cost(
+    session: Session, context: TenantContext, scope: _Scope, leases: set[uuid.UUID]
+) -> dict[str, Any]:
+    """Each lease's LATEST ledger row charged to THIS run (organization, project, job): a row the
+    lease carries for another job or project is never this run's cost (FTF-0711-P3 advisory A2),
+    so a lease with no row of its own here is unreconciled. No lease at all is never settled."""
     entries: list[dict[str, Any]] = []
     unreconciled: list[str] = []
     totals: dict[str, dict[str, Decimal]] = {}
@@ -155,6 +160,8 @@ def _cost(session: Session, context: TenantContext, leases: set[uuid.UUID]) -> d
             select(ComputeCostLedgerEntry)
             .where(
                 ComputeCostLedgerEntry.organization_id == context.organization_id,
+                ComputeCostLedgerEntry.project_id == scope.project_id,
+                ComputeCostLedgerEntry.job_id == str(scope.job_id),
                 ComputeCostLedgerEntry.lease_id == lease,
             )
             .order_by(ComputeCostLedgerEntry.seq.desc())
@@ -260,5 +267,5 @@ def read_run_metrics(
         "job_id": str(job_id),
         "project_id": str(project_id),
         "generations": [_generation_body(v) for v in rm.generations(points)],
-        "cost": _cost(session, context, leases),
+        "cost": _cost(session, context, scope, leases),
     }

@@ -6430,6 +6430,8 @@ jobs:
         run: uv run --no-sync python3 tests/integration/test_ftf_0711_p3_route.py --object-store seaweedfs
       - name: Prove migration 0067's backfill and downgrade run as a NOSUPERUSER NOBYPASSRLS table owner, its FORCE lift exercised (FTF-0711-P3, P2-A2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0711_p3_backfill_owner.py
+      - name: Prove a lease lost while a supervised check child runs is reported lease_lost, never the check's own code (FTF-0711-F1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0711_f1.py
       - name: Prove prepare, a real CPU run, the package in SeaweedFS and the version on PostgreSQL (FTF-0715-P3)
         run: uv run --no-sync python3 tests/integration/test_ftf_0715_p3_real_run.py
       - name: Prove materialise and serving approval from the verified copy on SeaweedFS and PostgreSQL (FTF-0716-P1)
