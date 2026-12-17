@@ -439,3 +439,61 @@ Each value was traced in the code (read-only research, FTF-H012-P4-F1).
 | `app/training/training_experiment_routes.py` | `get_experiment` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
 | `app/training/training_experiment_routes.py` | `list_experiments` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
 | `app/datasets/dataset_source_ingestion_routes.py` | `create` | `truly_async` | body only; the snapshot pin runs in the threadpool | n/a: nothing blocks the loop |
+
+## FTF-LOOP-2-T: a bounded lock wait in the API process
+
+**Change.**
+- The API process's one engine (`apps/api/app/main.py`) connects with `options=-c lock_timeout=5000` (`app/db/database_busy.py`, `api_engine_connect_args`).
+- A lock wait that reaches the bound (SQLSTATE 55P03), or a pool with no free connection within its `pool_timeout` (SQLAlchemy defaults: pool_size 5, max_overflow 10, pool_timeout 30 s), answers 503 `database_busy` with `Retry-After: 5`, through app-level handlers.
+- Any other database error is unchanged (a 500).
+- Not changed:
+  - workers' engines and the shared `create_platform_engine`;
+  - the `sovra_app` role (no `ALTER ROLE`): workers' blocking advisory locks keep waiting, on purpose;
+  - `statement_timeout`: follow-up **FTF-LOOP-2-T-F1** evaluates it (exports and long reads).
+
+**Why.** Before this, nothing bounded a lock wait on an app session: no lock_timeout or statement_timeout on the engine, role or database, so PostgreSQL's default 0 applied. A request behind a stuck transaction kept its pooled connection, and the event loop or a threadpool token, for as long as that transaction lived. LOOP-2 moves DB handlers onto the shared 40-token limiter, which is safe only if a held lock cannot pin a thread indefinitely.
+
+**Lock-wait sweep, every lock wait reachable in the API process.** The effect of a 55P03 after 5 s:
+- Every API path runs inside `tenant_scoped_session_for` (`except BaseException: rollback; raise`), so a timed-out statement rolls back its own transaction.
+- Routes catch typed domain errors only, so a 55P03 reaches the 503 handler. In particular, `OperationalError` is not a `ValueError`.
+- `model_role_crud.assign_role` (:179) and `training_experiment_store` (:608) catch `DBAPIError` but re-raise anything without the expected constraint name, which includes a 55P03.
+
+| Lock site | Entry point (API process) | 55P03 after 5 s | False FAILED? |
+|---|---|---|---|
+| evaluation_case_store `_load_suite`/`_fetch_case` FOR UPDATE | evaluation_case import_batch, patch_one | 503, rolled back | no |
+| evaluation_suite_lock_gate `lock_suite_row` | evaluation_suite lock_endpoint | 503, suite stays draft (the lock comes before the savepoint) | no |
+| training_experiment_store `_locked_project` | create_experiment | 503 | no |
+| model_role_crud `revoke_role` FOR UPDATE, `assign_role` unique insert | model_role revoke, assign | 503 | no |
+| dataset_source_ingestion_store `_fetch` FOR UPDATE: claim | ingestion run (claim) | 503, no lease taken | no |
+| same, `_fenced` (commit_progress / release / complete) | ingestion run (steps) | caught by the service's `except Exception` (dataset_source_ingestion_service.py:879): recorded **blocked**, transient, code `internal_error`, retried by the next run; earlier committed pages kept by design | no: blocked, never failed. Generic label, see below |
+| same, `request_cancel` | ingestion cancel | 503 | no |
+| dataset_split_manifest_store `_fetch_manifest` FOR UPDATE | split_manifest approve, reject | 503 | no |
+| dataset_upload_store `_fetch_session` / `expire_open_sessions` FOR UPDATE | upload finalize / part_urls (also from ingestion completion, review export) | 503. The session stays open and a retry re-verifies idempotently. No rejection or expiry is recorded | no |
+| dataset_quality_store `submit_resolutions` | dataset_quality resolve | 503 | no |
+| dataset_mapping_store `_fetch` FOR UPDATE | dataset_mapping approve, reject | 503 | no |
+| model_catalog_mapping_store `get_entry` FOR UPDATE | write_mapping | 503 | no |
+| artifact_crud `_fetch_or_raise(lock=True)` | artifact update, accept, revoke, ready, archive | 503 | no |
+| review_export_store `_run` FOR UPDATE NOWAIT | review export create | NOWAIT fails at once; already mapped to `export_in_progress` (lock_timeout does not apply) | no |
+| review_export_store `_read` FOR SHARE, upload-session lock, `_record_stop`, `_claim` ON CONFLICT | review export create | `except BaseException` best-effort aborts objects, re-raise → 503; the export stays **pending** (only a non-transient `_Stop` records failed) | no |
+| review_queue_store `_existing_queue` FOR UPDATE; `submit_review_response` FOR UPDATE / FOR SHARE (before the Argilla write) | review queue create, respond | 503, nothing written anywhere | no |
+| review_queue_store `reconcile_review_queue` FOR UPDATE (one transaction per item) | review queue reconcile | 503; items already marked drift stay (they are real drift); the final reconciled audit is not written | no |
+| argilla_identity_store `sync_workspace_membership`: the Argilla add, then INSERT … ON CONFLICT on argilla_workspace_members (the row a `submit_review_response` FOR SHARE can hold across its Argilla call) | review queue sync_reviewers | 503 after 5 s with the Argilla membership added and the row not written; a retried sync converges (the add is idempotent) | no |
+| argilla_identity_store revoke: `UPDATE argilla_reviewer_identities` | review queue revoke | 503 before any external call; nothing changed | no |
+| model_import_validation (:236, :387 advisory, :466) and model_import_weights_validation (:618, :663 advisory) | **no production caller** (tests only) | `_finish` rolls back, so no FAILED. Dormant: `claim_model_import_job`'s `except DBAPIError` (:301) would map a 55P03 to `job_already_claimed`, a wrong refusal but not a failure. Follow-up **FTF-LOOP-2-T-F2** | no (dormant) |
+| dataset_split_manifest_store `_freeze_proposal`; mlflow durable_outbox | no API caller | n/a | no |
+| compute/lease_heartbeat_store, workers/training/adapter_package_registration (advisory) | workers only, on their own engines | unaffected (no lock_timeout) | no |
+
+Implicit waits are bounded too: a plain UPDATE on a locked row, a unique-index insert colliding with an uncommitted row, ON CONFLICT. They follow the same rollback → 503 path. No `LOCK TABLE`, session-level advisory lock, `SKIP LOCKED` or SERIALIZABLE retry exists on the API engine. There is no API-process background task. `upload_sweeper` is a separate CLI with its own engine, running SELECTs only.
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2t.py`: options, constants, main.py wiring, the handlers' mapping, and everything else still a 500.
+- `tests/integration/test_ftf_loop2t_database_busy.py`:
+  - the real `create_app()` engine reports `lock_timeout` 5 s;
+  - a held row lock gives 503 at about 5 s, the row unchanged, then 200;
+  - with the pool exhausted, another organization gets 503 within the pool bound and the holder 503 at the lock bound.
+
+**Follow-ups.**
+- FTF-LOOP-2-T-F1: evaluate `statement_timeout` for the API engine (exports and long reads).
+- FTF-LOOP-2-T-F2: the dormant `except DBAPIError` in `model_import_validation.claim_model_import_job` (:301) maps any database error, a 55P03 included, to `job_already_claimed`.
+- FTF-LOOP-2-T-F3: a busy-database fallback page for the OIDC login callback. It is a top-level navigation, so a 503 there shows raw JSON.
+- FTF-LOOP-2-T-W (the next slice): web screens that show the raw `database_busy` code; the ingestion service's `internal_error` label becomes `database_busy`.
