@@ -598,6 +598,7 @@ call_sites:
   - {module: packages.litellm_client.connection_validation, symbol: _check_management, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.connection_validation, symbol: validate_connection, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.gateway_model_registration, symbol: _call, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
+  - {module: packages.litellm_client.gateway_model_registration, symbol: gateway_http, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.gateway_transport, symbol: gateway_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.gateway_transport, symbol: gateway_stream_fetch, transports: [guarded_stream_fetch, guarded_stream_fetch_in_boundary], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: packages.litellm_client.litellm_registration_capability_detection, symbol: _get_json, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
