@@ -195,6 +195,8 @@ def test_a_table_only_downgrade_recreates_is_read_from_the_whole_file(tmp_path):
 
 # GOV-F13 review round: only a statement upgrade() executes counts.
 _FORCE_SQL = '"ALTER TABLE leases FORCE ROW LEVEL SECURITY"'
+_FORCE_SQ = "'ALTER TABLE leases FORCE ROW LEVEL SECURITY'"  # inside an f-string
+_T = 'T = "leases"\n'
 
 
 def _no_force(found):
@@ -231,6 +233,46 @@ NOT_EXECUTED = {
     ),
     "FORCE in a lambda": _without_force(f"    (lambda: op.execute({_FORCE_SQL}))\n"),
     "FORCE passed to a call that is not execute": _without_force(f"    print({_FORCE_SQL})\n"),
+    # round 2: only the SQL argument counts, without its SQL comments
+    "FORCE inside a -- SQL comment": _without_force(
+        '    op.execute("-- ALTER TABLE leases FORCE ROW LEVEL SECURITY")\n'
+    ),
+    "FORCE inside a /* */ SQL comment": _without_force(
+        '    op.execute("SELECT 1 /* ALTER TABLE leases\\nFORCE ROW LEVEL SECURITY */")\n'
+    ),
+    "FORCE as a bind parameter": _without_force(
+        f'    op.get_bind().execute(sa.text("SELECT :v"), {{"v": {_FORCE_SQL}}})\n'
+    ),
+    "FORCE as a keyword bind parameter": _without_force(
+        f'    op.get_bind().execute(sa.text("SELECT :v"), v={_FORCE_SQL})\n'
+    ),
+    "FORCE inside another call in the SQL argument": _without_force(
+        f"    op.execute(str(len({_FORCE_SQL})))\n"
+    ),
+    "FORCE inside a call in an f-string field": _without_force(
+        f'    op.execute(f"SELECT {{len({_FORCE_SQ})}}")\n'
+    ),
+    "FORCE through a string method": _without_force(
+        f'    op.execute({_FORCE_SQL}.replace("FORCE", "NO FORCE"))\n'
+    ),
+    # a module `T = "leases"` the f-string would resolve to, were the local `T` not read first
+    "a local name shadows the module constant in the f-string": _T
+    + _without_force(
+        '    T = "other"\n    op.execute(f"ALTER TABLE {T} FORCE ROW LEVEL SECURITY")\n'
+    ),
+    "a local name bound after the use": _T
+    + _without_force(
+        '    op.execute(f"ALTER TABLE {T} FORCE ROW LEVEL SECURITY")\n    T = "leases"\n'
+    ),
+    "a local name bound in a branch": _T
+    + _without_force(
+        '    if op.get_context():\n        T = "leases"\n'
+        '    op.execute(f"ALTER TABLE {T} FORCE ROW LEVEL SECURITY")\n'
+    ),
+    "a helper parameter in the f-string": _T
+    + _without_force('    _force("leases")\n')
+    + "\n\ndef _force(T: str) -> None:\n"
+    + '    op.execute(f"ALTER TABLE {T} FORCE ROW LEVEL SECURITY")\n',
     "FORCE in a helper upgrade() never calls": _without_force("")
     + f"\n\ndef _protect() -> None:\n    op.execute({_FORCE_SQL})\n",
 }
@@ -244,6 +286,19 @@ EXECUTED = {
     "a literal loop": _without_force(
         '    for table in ("leases", "other"):\n'
         '        op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")\n'
+    ),
+    "a + concatenation": _without_force(
+        '    op.execute("ALTER TABLE " + TABLE + " FORCE ROW LEVEL SECURITY")\n'
+    ),
+    "the sqltext keyword": _without_force(f"    op.execute(sqltext={_FORCE_SQL})\n"),
+    "a local literal bound before the use": _without_force(
+        '    T = "leases"\n    op.execute(f"ALTER TABLE {T} FORCE ROW LEVEL SECURITY")\n'
+    ),
+    "a literal string in an f-string field": _without_force(
+        f'    op.execute(f"{{{_FORCE_SQ}}}")\n'
+    ),
+    "a -- comment after the statement": _without_force(
+        '    op.execute("ALTER TABLE leases FORCE ROW LEVEL SECURITY -- keep")\n'
     ),
     "a runtime condition (read as running: a known limit)": _without_force(
         f"    if op.get_context():\n        op.execute({_FORCE_SQL})\n"
