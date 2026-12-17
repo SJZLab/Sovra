@@ -470,6 +470,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop2t.py
       - name: FTF-LOOP-2-T-W negative-test proof (an ingestion step that hits a busy database -- 55P03 or a pool timeout -- is recorded blocked as database_busy with a 5 s retry, never failed; any other error stays internal_error with no retry time; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop2t_w.py
+      - name: FTF-LOOP2-B1 negative-test proof (project create/update/ui_state, cost profile create and budget create/revise/reserve/release read the body on the loop and hand the rest to one run_in_threadpool call, each listed truly_async; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop2b1.py
       - name: FTF-0206 negative-test proof (`/model_group/info` enrichment, no DB required)
         # Same watchdog finding as FTF-0205 above -- this is the FTF-0206
         # half of that gap, now closeable since this task's test file
@@ -1563,6 +1565,8 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_loop_f3_create_patch.py
       - name: FTF-LOOP-2-T a bounded lock wait on a real server (the real create_app() engine runs under lock_timeout 5 s; a row lock held past the bound answers 503 database_busy in about 5 s, the row unchanged; an exhausted pool answers 503 database_busy within its bound; PostgreSQL 16 as sovra_app)
         run: uv run python3 tests/integration/test_ftf_loop2t_database_busy.py
+      - name: FTF-LOOP2-B1 project, cost-profile and budget handlers off the event loop (real uvicorn, PostgreSQL 16 as sovra_app, API lock_timeout; each handler held on a row or table lock while another organization is answered within 2 s; concurrent reserve/release, revise, project PATCH, budget create and project create each leave one winner and typed 409s; 20 reserves past the 15-connection pool stay 200 or 503 database_busy)
+        run: uv run python3 tests/integration/test_ftf_loop2b1_off_loop.py
 
   litellm-access-guard-integration:
     # FTF-H004: real Postgres authorized-access-guard evidence --

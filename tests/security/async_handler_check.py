@@ -115,15 +115,15 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
         },
         "app/auth/my_role_routes.py": {"my_role": _DB},
         "app/budget/budget_policy_routes.py": {
-            "create": _AWB, "get_one": _DB, "history": _DB, "release": _AWB, "reserve": _AWB,
-            "revise": _AWB,
+            "create": _OK, "get_one": _DB, "history": _DB, "release": _OK, "reserve": _OK,
+            "revise": _OK,
         },
         "app/component_bindings/component_binding_routes.py": {
             "component_status": _DB, "create": _AWB, "get_one": _DB, "list_all": _DB,
             "update": _AWB,
         },
         "app/costs/cost_profile_routes.py": {
-            "create": _AWB, "get_one": _DB, "list_one": _DB, "search": _DB, "verify": _DB,
+            "create": _OK, "get_one": _DB, "list_one": _DB, "search": _DB, "verify": _DB,
         },
         "app/datasets/dataset_mapping_routes.py": {
             "approve": _OK, "list_mappings": _DB, "preview": _OK, "probe": _OK,
@@ -170,8 +170,8 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "create": _AWB, "get_one": _DB, "list_all": _DB,
         },
         "app/projects/project_routes.py": {
-            "archive": _DB, "create": _AWB, "get_one": _DB, "list_all": _DB, "ui_state": _AWB,
-            "update": _AWB,
+            "archive": _DB, "create": _OK, "get_one": _DB, "list_all": _DB, "ui_state": _OK,
+            "update": _OK,
         },
         "app/reviews/review_export_routes.py": {
             "create_export": _OK, "get_export": _DB, "list_exports": _DB,
