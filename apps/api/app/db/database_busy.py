@@ -51,7 +51,9 @@ DATABASE_BUSY_RETRY_AFTER_SECONDS: Final = API_LOCK_TIMEOUT_MS // 1000
 
 def api_engine_connect_args() -> dict[str, Any]:
     """The libpq options the API process's own engine connects with: every session of that
-    engine runs under ``lock_timeout``. Passed only by ``apps/api/app/main.py``."""
+    engine runs under ``lock_timeout``. Passed only by ``apps/api/app/main.py``. These
+    ``connect_args`` options replace any ``?options=`` in the database URL (none carries one
+    today); a deployment that needs its own libpq options adds them here, not in the URL."""
     return {"options": f"-c lock_timeout={API_LOCK_TIMEOUT_MS}"}
 
 
