@@ -193,6 +193,81 @@ def probe_identity_suite() -> None:
 # -- R: the real child -------------------------------------------------------------------------
 
 
+def independent_answers(
+    base: Path, adapter: Path
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """The probe computed here, not by the child: PARITY_PROMPT rendered by the package's chat
+    template (its own file), then plain greedy argmax decoding of 16 tokens on the base and on the
+    base with the adapter."""
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        tokenizer = AutoTokenizer.from_pretrained(adapter, local_files_only=True)
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "user", "content": lora_loading.PARITY_PROMPT}],
+            chat_template=(adapter / "chat_template.jinja").read_text("utf-8"),
+            add_generation_prompt=True,
+            tokenize=False,
+        )
+        prompt = list(tokenizer(rendered, add_special_tokens=False)["input_ids"])
+        model = AutoModelForCausalLM.from_pretrained(base, local_files_only=True)
+        model.eval()
+
+        def greedy(engine: Any) -> tuple[int, ...]:
+            ids = list(prompt)
+            with torch.no_grad():
+                for _ in range(16):
+                    nxt = int(engine(input_ids=torch.tensor([ids])).logits[0, -1].argmax())
+                    ids.append(nxt)
+                    if nxt == tokenizer.eos_token_id:
+                        break
+            return tuple(ids[len(prompt) :])
+
+        plain = greedy(model)
+        adapted = greedy(PeftModel.from_pretrained(model, adapter, local_files_only=True).eval())
+    return tuple(prompt), plain, adapted
+
+
+def child_report(base: Path, adapter: Path, request: object) -> tuple[int, dict[str, Any]]:
+    """The child run directly on a request: (exit code, its last JSON line)."""
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as tmp:
+        file = Path(tmp) / "request.json"
+        file.write_text(json.dumps(request))
+        done = subprocess.run(
+            [INTERPRETER, "-I", str(arp.PROBE_CHILD), str(base), str(adapter), str(file)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+            check=False,
+            timeout=600,
+        )
+    lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
+    return done.returncode, json.loads(lines[-1]) if lines else {}
+
+
+def request_suite() -> None:
+    """R5: the child refuses a malformed request before loading anything (exit 2, its reason)."""
+    good = {"prompt": "hello", "seed": 0, "max_new_tokens": 16}
+    for label, request in (
+        ("an empty prompt", {**good, "prompt": ""}),
+        ("a prompt that is not text", {**good, "prompt": 3}),
+        ("a seed as text", {**good, "seed": "0"}),
+        ("a seed as a boolean", {**good, "seed": False}),
+        ("no limit", {"prompt": "hello", "seed": 0}),
+        ("a zero limit", {**good, "max_new_tokens": 0}),
+        ("a limit as a float", {**good, "max_new_tokens": 16.0}),
+    ):
+        got = child_report(Path("/nonexistent-base"), Path("/nonexistent-adapter"), request)
+        check(
+            f"R5 {label}: refused, exit 2, nothing loaded ({got})",
+            got == (2, {"loaded": False, "reason": "request_invalid"}),
+        )
+
+
 def real_child_suite() -> None:
     world = World()
     try:
@@ -200,7 +275,8 @@ def real_child_suite() -> None:
         first = arp.probe_reload(
             base_directory=base, adapter_directory=adapter, interpreter=INTERPRETER
         )
-        adapted, base_ids, delta, tensors = first
+        adapted, base_ids = first.adapted_ids, first.base_ids
+        delta, tensors = first.max_logit_delta, first.adapter_tensors
         check(
             f"R1 an applied adapter loads over the base and changes the model "
             f"(delta {delta}, {tensors} tensors)",
@@ -209,6 +285,24 @@ def real_child_suite() -> None:
         check(
             f"R1 each answer is at most 16 new tokens ({len(adapted)}, {len(base_ids)})",
             0 < len(adapted) <= 16 and 0 < len(base_ids) <= 16,
+        )
+        prompt_ids, greedy_base, greedy_adapted = independent_answers(base, adapter)
+        check(
+            f"R1 the child's prompt is PARITY_PROMPT rendered with the package's chat template "
+            f"({first.prompt_ids} vs {prompt_ids})",
+            first.prompt_ids == prompt_ids,
+        )
+        check(
+            f"R1 both answers are the greedy 16-token answers computed outside the child "
+            f"({base_ids}/{greedy_base}, {adapted}/{greedy_adapted})",
+            base_ids == greedy_base and adapted == greedy_adapted,
+        )
+        one = child_report(base, adapter, {"prompt": "hello", "seed": 0, "max_new_tokens": 1})
+        check(
+            f"R1 one new token is a valid limit ({one})",
+            one[0] == 0
+            and one[1].get("loaded") is True
+            and len(one[1].get("adapted_ids", [])) == 1,
         )
         again = arp.probe_reload(
             base_directory=base, adapter_directory=adapter, interpreter=INTERPRETER
@@ -316,7 +410,6 @@ GOOD_REPORT: dict[str, Any] = {
     "base_text": "x",
     "adapted_ids": [5, 6],
     "adapted_text": "y",
-    "finite": True,
     "max_logit_delta": 0.25,
 }
 
@@ -343,8 +436,12 @@ def without(key: str) -> dict[str, Any]:
 
 def report_suite() -> None:
     check(
-        "J0 a well-formed report gives (adapted ids, base ids, delta, tensors)",
-        judged(GOOD_REPORT) == ((5, 6), (3, 4), 0.25, 4),
+        "J0 a well-formed report gives (prompt ids, adapted ids, base ids, delta, tensors)",
+        judged(GOOD_REPORT) == arp.ChildAnswers((1, 2), (5, 6), (3, 4), 0.25, 4),
+    )
+    check(
+        "J0 one adapter tensor is enough",
+        judged({**GOOD_REPORT, "adapter_tensors": 1}).adapter_tensors == 1,
     )
     failed = ("reload_failed", "adapter_did_not_load_over_the_base")
     invalid = ("reload_failed", "reload_probe_report_invalid")
@@ -362,10 +459,9 @@ def report_suite() -> None:
         ("no tensors", {**GOOD_REPORT, "adapter_tensors": 0}, 0, invalid),
         ("tensors as a boolean", {**GOOD_REPORT, "adapter_tensors": True}, 0, invalid),
         ("tensors as text", {**GOOD_REPORT, "adapter_tensors": "4"}, 0, invalid),
-        ("finite false", {**GOOD_REPORT, "finite": False}, 0,
-         ("adapter_not_applied", "adapted_logits_not_finite")),
-        ("finite as 1", {**GOOD_REPORT, "finite": 1}, 0,
-         ("adapter_not_applied", "adapted_logits_not_finite")),
+        ("no prompt ids", without("prompt_ids"), 0, invalid),
+        ("empty prompt ids", {**GOOD_REPORT, "prompt_ids": []}, 0, invalid),
+        ("a prompt id as text", {**GOOD_REPORT, "prompt_ids": ["1"]}, 0, invalid),
         ("a delta that is an integer", {**GOOD_REPORT, "max_logit_delta": 1}, 0,
          ("adapter_not_applied", "adapted_logits_not_finite")),
         ("no delta", {**GOOD_REPORT, "max_logit_delta": None}, 0,
@@ -376,14 +472,15 @@ def report_suite() -> None:
          ("adapter_not_applied", "adapter_does_not_change_the_model")),
     ):  # fmt: skip
         expect(f"J1 {label}", functools.partial(judged, report, code), want, why)
-    expect(
-        "J2 an infinite delta",
-        functools.partial(judged, None, raw='{"loaded": true, "adapter_tensors": 4, '
-                          '"base_ids": [1], "adapted_ids": [1], "finite": true, '
-                          '"max_logit_delta": Infinity}\n'),
-        "adapter_not_applied",
-        "adapted_logits_not_finite",
-    )  # fmt: skip
+    for value in ("Infinity", "NaN", "-Infinity"):
+        expect(
+            f"J2 a delta of {value} (a logit that is not finite)",
+            functools.partial(judged, None, raw='{"loaded": true, "adapter_tensors": 4, '
+                              '"prompt_ids": [1], "base_ids": [1], "adapted_ids": [1], '
+                              f'"max_logit_delta": {value}}}\n'),
+            "adapter_not_applied",
+            "adapted_logits_not_finite",
+        )  # fmt: skip
     expect(
         "J3 a log with no verdict",
         functools.partial(judged, None, raw="Traceback ...\n"),
@@ -393,6 +490,36 @@ def report_suite() -> None:
         "J3 a verdict line that is not JSON",
         functools.partial(judged, None, raw="{broken\n"),
         *failed,
+    )
+
+    def stopped(code: str) -> Callable[[], object]:
+        def run(argv: Any, *, environment: Any, cwd: Path, log_path: Path, seconds: float) -> Any:
+            raise sv._fail(code, "stopped")
+
+        def attempt() -> object:
+            saved = sv._run_child
+            sv_any: Any = sv
+            sv_any._run_child = run
+            try:
+                return arp.probe_reload(
+                    base_directory=Path("/b"), adapter_directory=Path("/a"), interpreter="/py"
+                )
+            finally:
+                sv_any._run_child = saved
+
+        return attempt
+
+    expect(
+        "J5 the child past its time",
+        stopped("time_limit_exceeded"),
+        "reload_timed_out",
+        "reload_probe_exceeded_its_time",
+    )
+    expect(
+        "J5 a child that could not start (its guard refused) is not a timeout",
+        stopped("trainer_guard_unavailable"),
+        "reload_failed",
+        "reload_probe_could_not_start",
     )
     later = json.dumps({**GOOD_REPORT, "loaded": False})
     expect(
@@ -411,6 +538,8 @@ class Registry:
     def __init__(self, world: World) -> None:
         self.world = world
         self.audits: list[tuple[str, dict[str, Any]]] = []
+        self.reads: list[Any] = []
+        self.base_project = PROJECT
         self.audit_fails = False
         self.registered: Callable[..., Any] = lambda *a: (MANIFEST_URI, world.adapter_digest)
         self.adapter = SimpleNamespace(parent_model_version_id=BASE_VERSION)
@@ -435,9 +564,13 @@ class Registry:
             yield object()
 
         def get_model_version(session: Any, context: Any, project: Any, version: Any) -> Any:
+            self.reads.append(version)
+            if project != PROJECT:
+                # the real read filters by project: another project's version is not found
+                raise arp.ModelVersionNotFoundError("not in this project")
             if version == VERSION:
                 return self.adapter
-            if version == BASE_VERSION:
+            if version == BASE_VERSION and self.base_project == project:
                 return self.base
             raise arp.ModelVersionNotFoundError("no such version")
 
@@ -468,7 +601,7 @@ class Registry:
 
 
 def run_ok(**_: Any) -> Any:
-    return (5, 6), (3, 4), 0.25, 4
+    return arp.ChildAnswers((1, 2), (5, 6), (3, 4), 0.25, 4)
 
 
 def probe(world: World, roots: tuple[Path, ...] | None = None, run: Any = run_ok) -> Any:
@@ -517,6 +650,7 @@ def version_suite() -> None:
                 "decoding_sha256": arp.DECODING_SHA256,
                 "serving_profile": "cpu-peft",
                 "simulated": False,
+                "prompt_token_ids": (1, 2),
                 "answer_token_ids": (5, 6),
                 "answer_sha256": hashlib.sha256(b"[5,6]").hexdigest(),
                 "base_answer_sha256": hashlib.sha256(b"[3,4]").hexdigest(),
@@ -572,6 +706,14 @@ def refused(
             )
         ],
     )
+
+
+def refusal_of(action: Callable[[], object]) -> tuple[object, object]:
+    try:
+        action()
+    except arp.ReloadProbeError as exc:
+        return exc.code, exc.reason
+    return ("no refusal", None)
 
 
 def _never(**_: Any) -> Any:
@@ -727,6 +869,48 @@ def locate_suite(world: World, other: Path, registry: Registry) -> None:
         run=_never,
     )
     registry.registered = lambda *a: (MANIFEST_URI, world.adapter_digest)
+    for label, roots in (("no serving roots", ()), ("a relative serving root", (Path("srv"),))):
+        refused(f"L15 {label}", world, registry, "serving_root_invalid",
+                "serving_roots_must_be_absolute", roots=roots, run=_never)  # fmt: skip
+    escape = Path(tempfile.mkdtemp(prefix="ftf0716p2-escape-"))
+    try:
+        # the base's own level is a symlink to a directory outside the root holding a copy
+        shutil.move(world.root / "bases", escape / "bases")
+        (world.root / "bases").symlink_to(escape / "bases")
+        got = refusal_of(functools.partial(probe, world, run=_never))
+        check(
+            f"L16 a base copy reached through a symlinked level outside the root is refused, "
+            f"the child never runs ({got})",
+            got[0] == "base_not_servable",
+        )
+    finally:
+        (world.root / "bases").unlink(missing_ok=True)
+        if (escape / "bases").exists():
+            shutil.move(escape / "bases", world.root / "bases")
+        shutil.rmtree(escape, ignore_errors=True)
+    check("L17 restored, the probe passes", probe(world) is not None)
+    # what the child is handed: each copy resolved once to its real directory, inside its root (a
+    # symlink swapped in after the verification, before the launch, is refused here)
+    outside = Path(tempfile.mkdtemp(prefix="ftf0716p2-outside-"))
+    try:
+        (outside / "m").mkdir()
+        (world.root / "swapped").symlink_to(outside)
+        (world.root / "inner").symlink_to(world.root / BASE_LOCATION)
+        check(
+            "L18 a copy is handed over as its real directory inside the root",
+            arp._real_directory(world.root, BASE_LOCATION) == (world.root / BASE_LOCATION).resolve()
+            and arp._real_directory(world.root, "inner") == (world.root / BASE_LOCATION).resolve(),
+        )
+        check(
+            "L18 a location whose real directory is outside the root is never handed over",
+            arp._real_directory(world.root, "swapped/m") is None
+            and arp._real_directory(world.root, "absent") is None
+            and arp._real_directory(world.root, f"{BASE_LOCATION}/config.json") is None,
+        )
+    finally:
+        for name in ("swapped", "inner"):
+            (world.root / name).unlink(missing_ok=True)
+        shutil.rmtree(outside, ignore_errors=True)
 
 
 def base_suite(world: World, registry: Registry) -> None:
@@ -735,6 +919,9 @@ def base_suite(world: World, registry: Registry) -> None:
     for label, base_over, artifact_over, why in (
         ("an adapter version as the base", {"import_kind": "adapter"}, {}, not_local),
         ("a base kind in another case", {"import_kind": "Full_Weight"}, {}, not_local),
+        ("a base source type in another case", {}, {"source_type": " Local_Filesystem"},
+         not_local),
+        ("a base status in another case", {}, {"status": "Ready "}, not_local),
         ("an adapter-only base", {"adapter_only": True}, {}, not_local),
         ("a base with no digest", {"weights_digest": None}, {}, not_local),
         ("a base with no artifact", {"trainable_artifact_id": None}, {}, not_local),
@@ -752,10 +939,19 @@ def base_suite(world: World, registry: Registry) -> None:
     registry.base = SimpleNamespace(**good_base)
     registry.artifact = SimpleNamespace(**good_artifact)
     registry.adapter = SimpleNamespace(parent_model_version_id=None)
+    registry.reads.clear()
     refused("B2 an adapter with no parent", world, registry, *not_local, run=_never)
+    check(
+        f"B2 ...refused without reading any base version ({registry.reads})",
+        registry.reads == [VERSION],
+    )
     registry.adapter = SimpleNamespace(parent_model_version_id=uuid.uuid4())
     refused("B3 a parent the tenant cannot read", world, registry, *not_local, run=_never)
     registry.adapter = SimpleNamespace(parent_model_version_id=BASE_VERSION)
+    registry.base_project = uuid.uuid4()
+    refused("B3 a parent in another project of the organization", world, registry, *not_local,
+            run=_never)  # fmt: skip
+    registry.base_project = PROJECT
 
     def no_artifact(*a: Any) -> Any:
         raise arp.ArtifactNotFoundError("gone")
@@ -977,6 +1173,7 @@ def binding_suite() -> None:
 def main() -> None:
     probe_identity_suite()
     report_suite()
+    request_suite()
     child_environment_suite()
     version_suite()
     command_suite()

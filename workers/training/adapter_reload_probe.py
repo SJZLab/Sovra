@@ -18,15 +18,17 @@ P1) loaded on CPU over its verified base with PEFT, and asked the serving probe'
    `package_verify_failed` for the adapter, `base_not_servable` for the base);
 3. the child (`adapters/axolotl_adapter/reload_probe.py`, the trainer's pinned interpreter and
    offline environment built from nothing, no GPU visible, bounded in time) loads the base, then
-   the base with the adapter, from exactly those two directories, and answers `PARITY_PROMPT`
-   (the FTF-1003 serving probe's own question) rendered with the package's chat template, decoded
-   greedily (temperature 0, seed 0, 16 new tokens);
+   the base with the adapter, from exactly those two directories (each resolved once to its real
+   directory, which must lie inside its root: a later symlink swap cannot redirect the child),
+   and answers `PARITY_PROMPT` (the FTF-1003 serving probe's own question) rendered with the
+   package's chat template, decoded greedily (temperature 0, seed 0, 16 new tokens); the rendered
+   prompt's token ids are kept with the answer;
 4. both copies are verified again after the child exits: a copy whose files changed while it was
    loaded is refused (the answer would not be the verified copy's);
-5. the adapter must change the model: every logit of one fixed teacher-forced sequence (the prompt
-   followed by the base's answer) finite, and the largest change the adapter makes to any of them
-   above zero, else `adapter_not_applied`. The greedy answers themselves are not the test (a real
-   adapter may legitimately give the base's answer to a one-word question) but are recorded: the
+5. the adapter must change the model: the largest change it makes to any logit of one fixed
+   teacher-forced sequence (the prompt followed by the base's answer) finite and above zero, else
+   `adapter_not_applied`. The greedy answers themselves are not the test (a real adapter may
+   legitimately give the base's answer to a one-word question) but are recorded: the
    adapted answer's token ids and sha256 are the reference FTF-1004-F1 compares a served route's
    answer with, on the same serving profile.
 
@@ -72,6 +74,7 @@ __all__ = [
     "RELOAD_PROBE_ERROR_CODES",
     "RELOAD_PROBE_SECONDS",
     "SERVING_PROFILE",
+    "ChildAnswers",
     "ReloadProbe",
     "ReloadProbeError",
     "probe_reload",
@@ -88,12 +91,13 @@ RELOAD_PROBE_ERROR_CODES: Final = (
     "registry_unavailable",
     "reload_failed",
     "reload_timed_out",
+    "serving_root_invalid",
 )
 PROBE_CHILD: Final = Path(sv.__file__).resolve().with_name("reload_probe.py")
 RELOAD_PROBE_SECONDS: Final = 600
 SERVING_PROFILE: Final = "cpu-peft"
 # The FTF-1003 serving probe's decoding (`LoraEngineProbe`): greedy, seeded, 16 new tokens.
-DECODING: Final[Mapping[str, int]] = {"max_tokens": 16, "seed": 0, "temperature": 0}
+DECODING: Final[Mapping[str, int]] = {"temperature": 0, "seed": 0, "max_tokens": 16}
 AUDIT_PROBED: Final = "adapter_reload.probe"
 AUDIT_PROBE_FAILED: Final = "adapter_reload.probe_failed"
 
@@ -121,6 +125,7 @@ class ReloadProbe:
     decoding_sha256: str
     serving_profile: str
     simulated: bool
+    prompt_token_ids: tuple[int, ...]
     answer_token_ids: tuple[int, ...]
     answer_sha256: str
     base_answer_sha256: str
@@ -141,6 +146,18 @@ DECODING_SHA256: Final = _sha256_text(_canonical(DECODING))
 
 
 @dataclass(frozen=True)
+class ChildAnswers:
+    """What the child reported, judged: the prompt's token ids as the package's chat template
+    renders `PARITY_PROMPT`, each model's greedy answer, the largest logit change, the tensors."""
+
+    prompt_ids: tuple[int, ...]
+    adapted_ids: tuple[int, ...]
+    base_ids: tuple[int, ...]
+    max_logit_delta: float
+    adapter_tensors: int
+
+
+@dataclass(frozen=True)
 class _Copies:
     adapter_root: Path
     adapter_location: str
@@ -158,6 +175,17 @@ def _verified(root: Path, location: str, digest: str) -> bool:
 
 def _one_root(roots: tuple[Path, ...], location: str) -> list[Path]:
     return [root for root in roots if (root / location).exists() or (root / location).is_symlink()]
+
+
+def _real_directory(root: Path, location: str) -> Path | None:
+    """The copy's real directory, resolved once (the child is handed this path, so a symlink swapped
+    into a parent directory later cannot redirect it), or None when it is not inside the root."""
+    try:
+        real = (root / location).resolve(strict=True)
+        inside = real.is_relative_to(root.resolve(strict=True))
+    except (OSError, RuntimeError):
+        return None
+    return real if inside and real.is_dir() else None
 
 
 def _base_of(
@@ -251,10 +279,9 @@ def probe_reload(
     adapter_directory: Path,
     interpreter: str,
     seconds: float = RELOAD_PROBE_SECONDS,
-) -> tuple[tuple[int, ...], tuple[int, ...], float, int]:
-    """Runs the child on the two directories: (adapted answer ids, base answer ids, the largest
-    logit change, adapter tensors), or a typed refusal (`reload_failed`, `reload_timed_out`,
-    `adapter_not_applied`)."""
+) -> ChildAnswers:
+    """Runs the child on the two directories and judges its report, or a typed refusal
+    (`reload_failed`, `reload_timed_out`, `adapter_not_applied`)."""
     work = Path(tempfile.mkdtemp(prefix="sovra-reload-"))
     try:
         (work / "cwd").mkdir()
@@ -283,22 +310,28 @@ def probe_reload(
                 log_path=log,
                 seconds=seconds,
             )
-        except sv.AxolotlRunError:
-            raise ReloadProbeError("reload_timed_out", "reload_probe_exceeded_its_time") from None
+        except sv.AxolotlRunError as stopped:
+            if stopped.code == "time_limit_exceeded":
+                raise ReloadProbeError(
+                    "reload_timed_out", "reload_probe_exceeded_its_time"
+                ) from None
+            raise ReloadProbeError("reload_failed", "reload_probe_could_not_start") from None
         result = _child_result(log)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if code != 0 or type(result) is not dict or result.get("loaded") is not True:
         raise ReloadProbeError("reload_failed", "adapter_did_not_load_over_the_base")
+    prompt = _token_ids(result.get("prompt_ids"))
     adapted, base = _token_ids(result.get("adapted_ids")), _token_ids(result.get("base_ids"))
     tensors, delta = result.get("adapter_tensors"), result.get("max_logit_delta")
-    if adapted is None or base is None or type(tensors) is not int or tensors < 1:
+    if not prompt or adapted is None or base is None or type(tensors) is not int or tensors < 1:
         raise ReloadProbeError("reload_failed", "reload_probe_report_invalid")
-    if result.get("finite") is not True or type(delta) is not float or not math.isfinite(delta):
+    # a non-finite logit anywhere makes the largest change NaN or infinite (the child takes the max)
+    if type(delta) is not float or not math.isfinite(delta):
         raise ReloadProbeError("adapter_not_applied", "adapted_logits_not_finite")
     if delta <= 0.0:
         raise ReloadProbeError("adapter_not_applied", "adapter_does_not_change_the_model")
-    return adapted, base, delta, tensors
+    return ChildAnswers(prompt, adapted, base, delta, tensors)
 
 
 def _answer_sha256(ids: tuple[int, ...]) -> str:
@@ -336,15 +369,21 @@ def probe_reload_version(
     serving_roots: tuple[Path, ...],
     actor: ActorInfo,
     interpreter: str,
-    run: Callable[..., tuple[tuple[int, ...], tuple[int, ...], float, int]] = probe_reload,
+    run: Callable[..., ChildAnswers] = probe_reload,
 ) -> ReloadProbe:
     """See the module docstring."""
     context = TenantContext(organization_id=organization_id)
     try:
+        if not serving_roots or not all(root.is_absolute() for root in serving_roots):
+            raise ReloadProbeError("serving_root_invalid", "serving_roots_must_be_absolute")
         copies = _locate(session_factory, context, project_id, model_version_id, serving_roots)
-        adapter_directory = copies.adapter_root / copies.adapter_location
-        base_directory = copies.base_root / copies.base_location
-        adapted, base, delta, tensors = run(
+        adapter_directory = _real_directory(copies.adapter_root, copies.adapter_location)
+        if adapter_directory is None:
+            raise ReloadProbeError("package_verify_failed", "copy_is_not_a_directory_in_its_root")
+        base_directory = _real_directory(copies.base_root, copies.base_location)
+        if base_directory is None:
+            raise ReloadProbeError("base_not_servable", "base_is_not_a_directory_in_its_root")
+        answers = run(
             base_directory=base_directory,
             adapter_directory=adapter_directory,
             interpreter=interpreter,
@@ -380,11 +419,12 @@ def probe_reload_version(
         decoding_sha256=DECODING_SHA256,
         serving_profile=SERVING_PROFILE,
         simulated=False,
-        answer_token_ids=adapted,
-        answer_sha256=_answer_sha256(adapted),
-        base_answer_sha256=_answer_sha256(base),
-        max_logit_delta=delta,
-        adapter_tensors=tensors,
+        prompt_token_ids=answers.prompt_ids,
+        answer_token_ids=answers.adapted_ids,
+        answer_sha256=_answer_sha256(answers.adapted_ids),
+        base_answer_sha256=_answer_sha256(answers.base_ids),
+        max_logit_delta=answers.max_logit_delta,
+        adapter_tensors=answers.adapter_tensors,
     )
     try:
         _audit(

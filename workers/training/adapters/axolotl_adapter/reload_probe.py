@@ -11,7 +11,7 @@ greedily (no sampling, so temperature 0) after seeding every generator with the 
 first on the base and then on the base with the adapter applied, and prints one JSON object: the
 number of adapter tensors loaded, the prompt's token ids, each model's new token ids and text, and
 the largest absolute change the adapter makes to any logit of one fixed teacher-forced sequence
-(the prompt followed by the base's answer), with whether every logit was finite.
+(the prompt followed by the base's answer): NaN or infinite when any logit is not finite.
 
 The parent decides what the results mean (an adapter that changes no logit was not applied);
 this child judges nothing. Standalone on purpose (`-I` puts only this file's directory
@@ -61,8 +61,6 @@ def main(argv: list[str]) -> int:
         tokenize=False,
     )
     ids = tokenizer(rendered, add_special_tokens=False)["input_ids"]
-    if not ids:
-        return _refuse("prompt_renders_no_tokens")
     with safe_open(f"{adapter_dir}/adapter_model.safetensors", framework="pt") as weights:
         adapter_tensors = len(list(weights.keys()))
     torch.manual_seed(seed)
@@ -71,13 +69,7 @@ def main(argv: list[str]) -> int:
     )
     model.eval()
     batch = torch.tensor([ids], dtype=torch.long)
-    settings = {
-        "do_sample": False,
-        "max_new_tokens": limit,
-        "pad_token_id": tokenizer.pad_token_id
-        if tokenizer.pad_token_id is not None
-        else tokenizer.eos_token_id,
-    }
+    settings = {"do_sample": False, "max_new_tokens": limit}
 
     def answer(engine: Any) -> list[int]:
         torch.manual_seed(seed)
@@ -98,7 +90,6 @@ def main(argv: list[str]) -> int:
         with adapted.disable_adapter():
             before = adapted(input_ids=sequence).logits
         after = adapted(input_ids=sequence).logits
-    finite = bool(torch.isfinite(before).all() and torch.isfinite(after).all())
     print(
         json.dumps(
             {
@@ -109,8 +100,8 @@ def main(argv: list[str]) -> int:
                 "base_text": tokenizer.decode(base_ids, skip_special_tokens=False),
                 "adapted_ids": adapted_ids,
                 "adapted_text": tokenizer.decode(adapted_ids, skip_special_tokens=False),
-                "finite": finite,
-                "max_logit_delta": float((after - before).abs().max()) if finite else None,
+                # NaN or infinite when any logit is not finite (max propagates NaN)
+                "max_logit_delta": float((after - before).abs().max()),
             }
         )
     )
