@@ -91,6 +91,15 @@ from app.projects.project_schema import Project  # noqa: E402
 FAILURES: list[str] = []
 
 
+# FTF-H012-P5-F1: an s3 config valid for its type (endpoint, region, bucket, prefix).
+VALID_S3_CONFIG = {
+    "endpoint": "https://s3.customer.example",
+    "region": "us-east-1",
+    "bucket": "sovra-datasets",
+    "prefix": "train/",
+}
+
+
 def check(criterion_id: str, description: str, condition: bool) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{criterion_id}] {description}")
@@ -449,7 +458,8 @@ def _run_checks(migration_url: str, app_password: str) -> None:
                 "allowed_purposes": ["training", "validation"],
                 "security_classification": "confidential",
                 "credential": "AKIA-real-test-secret-value",
-                "connection_config": {"bucket": "sovra-datasets", "region": "us-east-1"},
+                # FTF-H012-P5-F1: a config valid for its type (the API checks it at create).
+                "connection_config": VALID_S3_CONFIG,
             },
         )
         check("FTF-0500", "a real, valid connection create succeeds (201)", r.status == 201)
@@ -490,7 +500,51 @@ def _run_checks(migration_url: str, app_password: str) -> None:
             "FTF-0500",
             "the real connection_config value is genuinely retrievable from "
             "the real OpenBao server too, co-located at the same path",
-            resolved_config == {"bucket": "sovra-datasets", "region": "us-east-1"},
+            resolved_config == VALID_S3_CONFIG,
+        )
+
+        # -- FTF-H012-P5-F1: a config that is not valid for its source type is refused at create
+        # (422 source_config_invalid), and no row and no audit event exist for it afterwards --
+        r = _request(
+            base_url,
+            "POST",
+            collection_path(org1_id, project1_id),
+            principal=org1_mle,
+            payload={
+                "source_type": "s3",
+                "display_name": "malformed-config",
+                "allowed_purposes": ["training"],
+                "security_classification": "internal",
+                "credential": "AKIA-real-test-secret-value",
+                "connection_config": {"bucket": "sovra-datasets", "region": "us-east-1"},
+            },
+        )
+        check(
+            "FTF-H012-P5-F1",
+            f"a malformed s3 config is refused at create, 422 source_config_invalid ({r.status})",
+            r.status == 422 and r.json() == {"detail": "source_config_invalid"},
+        )
+        # Read as the app role inside org1's tenant context (row-level security applies), with
+        # the valid connection created above as the control that the read sees org1's rows.
+        with Session(app_engine) as session:
+            session.execute(
+                text("SELECT set_config('app.current_organization_id', :org_id, true)"),
+                {"org_id": str(org1_id)},
+            )
+            counts: dict[str, int] = {
+                str(name): int(n)
+                for name, n in session.execute(
+                    text(
+                        "SELECT display_name, count(*) FROM dataset_source_connections "
+                        "WHERE display_name IN ('malformed-config', 'prod-support-bucket') "
+                        "GROUP BY display_name"
+                    )
+                ).all()
+            }
+        check(
+            "FTF-H012-P5-F1",
+            f"no row exists for the refused create; the control row is visible ({counts})",
+            counts == {"prod-support-bucket": 1},
         )
 
         # -- Real duplicate display_name in the same project rejected by the

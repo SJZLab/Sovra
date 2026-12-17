@@ -188,15 +188,15 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
         },
         "app/target_connectors/discovered_agent_candidate_selection_routes.py": {"select": _DB},
         "app/target_connectors/github_branch_ref_routes.py": {
-            "list_branches_endpoint": _AWB, "resolve_ref_endpoint": _AWB,
+            "list_branches_endpoint": _OK, "resolve_ref_endpoint": _OK,
         },
-        "app/target_connectors/github_repository_listing_routes.py": {"list_repositories": _AWB},
-        "app/target_connectors/github_source_snapshot_routes.py": {"capture": _AWB},
+        "app/target_connectors/github_repository_listing_routes.py": {"list_repositories": _OK},
+        "app/target_connectors/github_source_snapshot_routes.py": {"capture": _OK},
         "app/target_connectors/manifest_evidence_routes.py": {
             "create": _AWB, "get_one": _DB, "list_all": _DB,
         },
         "app/target_connectors/target_application_connection_routes.py": {
-            "create": _AWB, "get_one": _DB, "list_all": _DB, "revoke": _DB, "update": _AWB,
+            "create": _OK, "get_one": _DB, "list_all": _DB, "revoke": _DB, "update": _AWB,
         },
         "app/target_connectors/target_source_snapshot_routes.py": {
             "create": _AWB, "get_one": _DB, "list_all": _DB,

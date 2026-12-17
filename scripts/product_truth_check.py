@@ -30,6 +30,7 @@ SOURCE_ROOTS = [
     "workers/evaluation",  # Inspect AI-backed evaluation worker
     "workers/data",  # Argilla-backed data/review worker
     "workers/deploy",  # deployment controller (vLLM/LiteLLM)
+    "workers/workflow",  # Temporal workflow worker (FTF-0801)
     "packages/shared",  # shared schema/adapter contracts
     "evals/reference",  # reference agent/tools/discovery (FTF-17xx), imported by apps/api
 ]
