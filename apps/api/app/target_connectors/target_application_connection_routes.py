@@ -324,9 +324,14 @@ def build_target_application_connection_router(
             raise HTTPException(status_code=404, detail="not_found") from exc
         except TargetApplicationConnectionStateError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except IntegrityError as exc:
+            # FTF-LOOP-F3: renaming to a display name already used in this project.
+            if _is_display_name_conflict(exc):
+                raise HTTPException(status_code=409, detail="display_name_taken") from exc
+            raise
         except (ValueError, TargetApplicationConnectionValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)  # 200, JSONResponse's own default
 
     @router.delete(_ITEM_PATH)
     async def revoke(
