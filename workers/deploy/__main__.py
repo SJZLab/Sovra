@@ -563,8 +563,12 @@ def _main(
         if store is None:
             from workers.deploy.serving_store_binding import SqlServingStore
 
+            # FTF-0716: a factory package is approved only from its copy under these roots
             store = SqlServingStore.from_environment(
-                environ, organization_id, request_id=request_id
+                environ,
+                organization_id,
+                request_id=request_id,
+                approved_roots=settings.approved_roots,
             )
         if lease_store is None:
             from workers.training.device_lease_binding import SqlLeaseStore
