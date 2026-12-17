@@ -469,6 +469,29 @@ def check_in_process(tmp: Path) -> None:
         )
     check("I1-no-raw-values", "/not/declared" not in text and "BREW" not in text)
 
+    # A span the SDK hands over without a context or a timestamp is refused, never encoded.
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.trace import SpanContext, TraceFlags
+
+    context = SpanContext(int(TRACE, 16), int(SPAN, 16), False, TraceFlags(1))
+    for label, incomplete in (
+        ("no context", ReadableSpan(name="http_get", start_time=1, end_time=2)),
+        ("no start", ReadableSpan(name="http_get", context=context, end_time=2)),
+        ("no end", ReadableSpan(name="http_get", context=context, start_time=1)),
+    ):
+        try:
+            ot._export_span(incomplete)
+            check("I1-incomplete-span", False, f"{label}: exported")
+        except otlp_spans.InvalidExportSpanError:
+            check("I1-incomplete-span", True)
+    whole = ot._export_span(
+        ReadableSpan(name="http_get", context=context, start_time=1, end_time=2)
+    )
+    check(
+        "I1-whole-span",
+        (whole.trace_id, whole.span_id, whole.parent_span_id) == (TRACE, SPAN, None),
+    )
+
     # The unbounded guard policy admits only the endpoint's own private literal, never metadata.
     import ipaddress as _ip
 
@@ -501,6 +524,31 @@ def check_in_process(tmp: Path) -> None:
         text = registry_text(obs)
         check(
             "I1-refused-counted",
+            sample(text, "sovra_trace_export_batches_total", outcome="refused") == 1
+            and sample(text, "sovra_trace_export_batches_total", outcome="failed") == 0
+            and not receiver.bodies,
+            text[-400:],
+        )
+        obs.stop()
+    finally:
+        receiver.close()
+
+    # A boundary refusal at export time (an exporter built for an undeclared URL, which the
+    # start check normally stops) is counted refused, and nothing is sent.
+    receiver = Receiver()
+    try:
+        refusing = pb.load_private_boundary(manifest(tmp / "refuse-export.yaml", None))
+        obs = ot.Observability(
+            metrics_bind=("127.0.0.1", 0),
+            traces_url=f"http://127.0.0.1:{receiver.port}/v1/traces",
+            boundary=refusing,
+        )
+        asyncio.run(_drive(obs, _answering(200)))
+        assert obs.tracer_provider is not None
+        obs.tracer_provider.force_flush()
+        text = registry_text(obs)
+        check(
+            "I1-boundary-refused-counted",
             sample(text, "sovra_trace_export_batches_total", outcome="refused") == 1
             and sample(text, "sovra_trace_export_batches_total", outcome="failed") == 0
             and not receiver.bodies,
@@ -692,6 +740,7 @@ def check_config(tmp: Path) -> None:
     check("C1-url-longest", ot.traces_url(longest) == f"{longest}/v1/traces")
     for bad in (
         None,
+        "http://:4318",
         longest + "p",
         "HTTP://c:4318",
         "ftp://c:21",
@@ -931,6 +980,13 @@ def check_live_boundary(tmp: Path) -> None:
                 "Connection: close\r\n\r\n".encode()
             )
             raw_sock.recv(4096)
+        # The middleware records the request after the response starts: wait for it.
+        wait_for(
+            lambda: sample(
+                scrape(metrics_port), "sovra_metric_labels_refused_total", metric="method"
+            )
+            >= 1
+        )
         text = scrape(metrics_port)
         check(
             "L1-method-other",

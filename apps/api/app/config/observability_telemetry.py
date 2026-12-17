@@ -110,6 +110,8 @@ _EXPORT_MAX_RESPONSE = 64 * 1024
 TRACEPARENT_LENGTH = 55
 _TRACEPARENT_RE = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}")
 TRACEPARENT_REJECTIONS = ("oversize", "malformed", "duplicate", "zero_id")
+_ZERO_TRACE_ID = "00000000000000000000000000000000"
+_ZERO_SPAN_ID = "0000000000000000"
 
 HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 STATUS_CLASSES = ("1xx", "2xx", "3xx", "4xx", "5xx")
@@ -220,8 +222,10 @@ def parse_traceparent(headers: Sequence[tuple[bytes, bytes]]) -> tuple[str, str]
     if len(values) > 1:
         return "duplicate"
     raw = values[0]
-    if len(raw) != TRACEPARENT_LENGTH:
-        return "oversize" if len(raw) > TRACEPARENT_LENGTH else "malformed"
+    if len(raw) > TRACEPARENT_LENGTH:
+        return "oversize"
+    if len(raw) < TRACEPARENT_LENGTH:
+        return "malformed"
     try:
         text = raw.decode("ascii")
     except UnicodeDecodeError:
@@ -229,10 +233,9 @@ def parse_traceparent(headers: Sequence[tuple[bytes, bytes]]) -> tuple[str, str]
     match = _TRACEPARENT_RE.fullmatch(text)
     if match is None:
         return "malformed"
-    trace_id, span_id = match.group(1), match.group(2)
-    if trace_id == "0" * 32 or span_id == "0" * 16:
+    if match.group(1) == _ZERO_TRACE_ID or match.group(2) == _ZERO_SPAN_ID:
         return "zero_id"
-    return trace_id, span_id
+    return match.group(1), match.group(2)
 
 
 # --- metrics ----------------------------------------------------------------------------------
@@ -282,16 +285,24 @@ class _Metrics:
     def set_routes(self, routes: frozenset[str]) -> None:
         self._routes = routes
 
-    def _closed(self, metric: str, value: str, allowed: frozenset[str] | tuple[str, ...]) -> str:
+    def _closed(
+        self,
+        metric: str,
+        value: str,
+        allowed: frozenset[str] | tuple[str, ...],
+        fallback: str = OTHER,
+    ) -> str:
         if value in allowed:
             return value
         self.labels_refused.labels(metric=metric).inc()
-        return UNMATCHED_ROUTE if metric == "route" else OTHER
+        return fallback
 
     def observe_request(self, method: str, route: str | None, status: int, seconds: float) -> None:
         method_label = self._closed("method", method, HTTP_METHODS)
         route_label = (
-            UNMATCHED_ROUTE if route is None else self._closed("route", route, self._routes)
+            UNMATCHED_ROUTE
+            if route is None
+            else self._closed("route", route, self._routes, UNMATCHED_ROUTE)
         )
         status_label = self._closed("status_class", f"{status // 100}xx", STATUS_CLASSES)
         self.requests.labels(

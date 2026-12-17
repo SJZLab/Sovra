@@ -65,9 +65,12 @@ class ExportSpan:
 
 
 def _hex_id(value: object, pattern: re.Pattern[str]) -> bytes:
-    if type(value) is not str or not pattern.fullmatch(value) or value == "0" * len(value):
+    if type(value) is not str or not pattern.fullmatch(value):
         raise InvalidExportSpanError()
-    return bytes.fromhex(value)
+    raw = bytes.fromhex(value)
+    if not any(raw):
+        raise InvalidExportSpanError()
+    return raw
 
 
 def _nanos(value: object) -> int:
