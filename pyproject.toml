@@ -81,9 +81,19 @@ constraint-dependencies = ["fastmcp>=4.2.6", "semver>=3.1.3", "joserfc>=1.7.6"]
 # GHSA-g4r7-86gm-pgqc / PYSEC-2026-1939, no fixed release). Excluded from the resolution;
 # config_compiler.py refuses any lm_eval integration key, and tests/tasks/test_ftf_r003_p1.py
 # fails if lm-eval or sqlitedict reappears in uv.lock.
-exclude-dependencies = ["lm-eval"]
+# DEP-F1 (Control-plane ruling, 2026-12-17): gradio and trackio are excluded the same way. orjson
+# (every release up to 3.13.0: PYSEC-2026-4403, -4404, -4405 and -4406, no fixed release) came only
+# through axolotl 0.21.1's direct dependencies gradio 6.29.1 and trackio 0.40.0. In the 0.21.1
+# wheel, gradio is imported only by axolotl/cli/inference.py and cli/utils/diffusion.py (the
+# `axolotl inference` CLI, imported lazily by axolotl's main; the Factory serves through vLLM) and
+# trackio only by utils/callbacks/trackio_.py, behind `cfg.use_trackio and is_trackio_available()`;
+# axolotl's KD online-teacher collator imports orjson itself (an optional integration).
+# config_compiler.py refuses `use_trackio`, any `gradio_*` key and the KD online-teacher keys, and
+# tests/tasks/test_ftf_r003_p1.py fails if gradio, trackio or orjson reappear in uv.lock.
+exclude-dependencies = ["lm-eval", "gradio", "trackio"]
 # Axolotl 0.21.1's own exact pins hold vulnerable versions, so they are overridden:
-# - pillow 12.3.0 (gradio==6.29.1 caps pillow < 13; 58 advisories, all fixed in 13.0.0);
+# - pillow 12.3.0 (axolotl 0.21.1's own pin, which gradio==6.29.1 also capped below 13 before
+#   DEP-F1 excluded gradio; 58 advisories, all fixed in 13.0.0);
 # - fsspec 2025.10.0 (GHSA-27vj-qcqg-25rc / PYSEC-2026-4217, fixed in 2026.6.0), held there by
 #   axolotl's `s3fs==2025.10.0` and `gcsfs==2025.10.0`, which pin fsspec to their own version.
 # tests/tasks/test_ftf_r003_p1.py runs the pinned release's config schema on this set; the real
