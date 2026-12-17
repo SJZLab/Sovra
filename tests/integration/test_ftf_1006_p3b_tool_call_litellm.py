@@ -402,6 +402,13 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 "tools: the probe tag stayed at the proxy (no `user` or `metadata` reached the engine)",
                 all("user" not in r["body"] and "metadata" not in r["body"] for r in probe),
             )
+            # P3b advisory A4 (Control-plane ruling: no explicit max_tokens): the probe sends none,
+            # and every probe request reached the engine bounded by the deployment's own front cap
+            cap = p2i.SERVING["max_output_tokens"]
+            check(
+                f"tools: every probe request reached the engine bounded by the front's cap ({cap}), injected because the probe sends no max_tokens ({[r['body'].get('max_tokens') for r in probe]})",
+                len(probe) == 3 and all(r["body"].get("max_tokens") == cap for r in probe),
+            )
             check(
                 f"tools: the proxy lists the gateway model ({model_id})",
                 model_id in (gateway_ids() or set()),

@@ -25,7 +25,9 @@ Order of a registration, each refusal recorded on the binding row:
    THROUGH THE GATEWAY must pass (`ToolCallCompatibility.check_gateway`: an AUTO call, a forced
    call and the tool result, tagged as the registration probe). It is addressed to the gateway
    model id just registered, not to the alias: the gateway balances an alias over every model that
-   shares it, so a probe on the alias could be answered by another model. A probe that cannot run
+   shares it, so a probe on the alias could be answered by another model. The probe sends no
+   `max_tokens`: the deployment's serving front injects its own output cap, which holds for every
+   configuration (a fixed value above a lower cap would be refused). A probe that cannot run
    at all is a failed probe (`tool_call_probe_error`). Otherwise the gateway model is removed
    again and the removal verified against the gateway's own model list: `failed`
    `gateway_tool_call_unverified` (the probe's code is the outcome's `cause`), or `failed`
