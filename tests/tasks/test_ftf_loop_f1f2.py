@@ -7,7 +7,9 @@ F1 `http.client.RemoteDisconnected` (GitHub accepted the connection and dropped 
    `resolve_ref_to_commit`, `list_accessible_repositories`, and the snapshot resolver's `_get`) now
    turn it into `GitHubConnectionError` ("could not reach GitHub ..."), which the routes already
    answer as a typed 502, the same as a timeout. A fetch that raises it yields that error with the
-   original as its cause; an unrelated error (a ValueError) still propagates unchanged.
+   original as its cause; an unrelated error (a ValueError) still propagates unchanged. An
+   HTTPException is named by its class only (its message can quote peer bytes, and a peer that
+   reflects the request would echo the Authorization header); the guard's own text is kept.
 F2 target connection `create`, through FastAPI's TestClient with the session and the CRUD call
    replaced: `SecretBackendError` is 503 `secret_manager_unavailable`; an IntegrityError on the
    display-name unique constraint is 409 `display_name_taken`; an IntegrityError on any other
@@ -33,6 +35,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from packages.litellm_client.secret_manager_integration import SecretBackendError  # noqa: E402
+from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 from sqlalchemy.exc import IntegrityError  # noqa: E402
 
@@ -101,6 +104,37 @@ def part_f1() -> None:
             isinstance(got, GitHubConnectionError)
             and str(got).startswith("could not reach GitHub")
             and got.__cause__ is dropped,
+        )
+        # The CP check: an HTTPException's message can quote the bytes the peer sent, and a
+        # reflecting peer would hand back the Authorization header. The typed error names the
+        # class only; the outbound guard's own (local) failure text is kept.
+        reflected = http.client.BadStatusLine("Authorization: Bearer ghp_loopf_secret")
+        try:
+            call(_raising(reflected))
+            echoed: Any = "returned"
+        except BaseException as exc:  # noqa: BLE001
+            echoed = exc
+        check(
+            "F1",
+            f"{name}: a reflected credential in the peer's bytes is not echoed "
+            f"({str(echoed)[-70:]!r})",
+            isinstance(echoed, GitHubConnectionError)
+            and "ghp_loopf_secret" not in str(echoed)
+            and "Authorization" not in str(echoed)
+            and str(echoed).endswith("(BadStatusLine)")
+            and echoed.__cause__ is reflected,
+        )
+        guard = OutboundGuardError("connection to 'api.github.com' failed: timed out")
+        try:
+            call(_raising(guard))
+            guarded: Any = "returned"
+        except BaseException as exc:  # noqa: BLE001
+            guarded = exc
+        check(
+            "F1",
+            f"{name}: the outbound guard's own failure keeps its text ({str(guarded)[-50:]!r})",
+            isinstance(guarded, GitHubConnectionError)
+            and str(guarded).endswith("connection to 'api.github.com' failed: timed out"),
         )
         unrelated = ValueError("not a connection failure")
         try:

@@ -80,6 +80,8 @@ FAILURES: list[str] = []
 HERE = Path(__file__).resolve().parent
 ISSUER = "https://idp.loopf1f2.example"
 TOKEN = "loopf1f2-bao-token"
+CREDENTIAL = "ghp_loopf"
+TOKEN_LINE = CREDENTIAL.encode()
 
 
 def _load(name: str) -> Any:
@@ -102,9 +104,15 @@ def check(description: str, condition: object) -> None:
 
 class DroppingPeer:
     """A TCP server that accepts each connection and closes it without sending a byte: the peer
-    drops the connection, as a crashed or overloaded server does. Counts the connections."""
+    drops the connection, as a crashed or overloaded server does. Counts the connections.
 
-    def __init__(self) -> None:
+    With ``echo=True`` it first sends back, as a header-ish line, every request line that carries
+    a credential (the ``Authorization`` header it was sent) plus a fixed line naming the test
+    token, then drops: a hostile or broken peer reflecting credentials into the bytes the client
+    turns into an exception message."""
+
+    def __init__(self, *, echo: bool = False) -> None:
+        self.echo = echo
         self.server = socket.socket()
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server.bind(("127.0.0.1", 0))
@@ -121,7 +129,16 @@ class DroppingPeer:
                 return
             self.accepted += 1
             try:
-                conn.recv(65536)
+                received = conn.recv(65536)
+                if self.echo:
+                    reflected = [
+                        line
+                        for line in received.split(b"\r\n")
+                        if line.lower().startswith(b"authorization")
+                    ]
+                    conn.sendall(
+                        b"\r\n".join([*reflected, b"Authorization: token " + TOKEN_LINE, b""])
+                    )
             except OSError:
                 pass
             conn.close()
@@ -234,8 +251,8 @@ def _run(migration_url: str, app_url: str) -> None:
 
     kv = ThreadingHTTPServer(("127.0.0.1", 0), KeyValueStore)
     threading.Thread(target=kv.serve_forever, daemon=True).start()
-    github_peer, bao_peer = DroppingPeer(), DroppingPeer()
-    routing = {"bao": kv.server_address[1]}
+    github_peer, bao_peer, echo_peer = DroppingPeer(), DroppingPeer(), DroppingPeer(echo=True)
+    routing = {"bao": kv.server_address[1], "github": github_peer.port}
 
     def bao() -> OpenBaoConfig:
         return OpenBaoConfig(address=f"http://127.0.0.1:{routing['bao']}", token=TOKEN)
@@ -243,7 +260,7 @@ def _run(migration_url: str, app_url: str) -> None:
     roles = build_role_lookup(factory)
     common: dict[str, Any] = {"principal_resolver": principal_from_header, "role_lookup": roles}
     github: dict[str, Any] = {
-        "github_api_base_url_factory": lambda: f"http://127.0.0.1:{github_peer.port}",
+        "github_api_base_url_factory": lambda: f"http://127.0.0.1:{routing['github']}",
         "github_connection_policy_factory": loopback_policy,
     }
     app = FastAPI()
@@ -263,7 +280,7 @@ def _run(migration_url: str, app_url: str) -> None:
             "display_name": name,
             "repository_identity": "acme/widgets",
             "repository_url_redacted": "https://github.com/acme/widgets",
-            "credential": "ghp_loopf",
+            "credential": CREDENTIAL,
         }
 
     def rows(name: str) -> int:
@@ -286,21 +303,22 @@ def _run(migration_url: str, app_url: str) -> None:
         connection = made.get("id") if isinstance(made, dict) else None
 
         # F1: GitHub drops each connection.
-        credential = {"credential": "ghp_loopf", "repository_identity": "acme/widgets"}
-        for label, path, body in (
+        credential = {"credential": CREDENTIAL, "repository_identity": "acme/widgets"}
+        handlers = (
             ("list_branches_endpoint", f"{targets}/github-branches", credential),
             (
                 "resolve_ref_endpoint",
                 f"{targets}/github-resolve-ref",
                 {**credential, "ref": "main", "target_application_connection_id": connection},
             ),
-            ("list_repositories", f"{targets}/github-repositories", {"credential": "ghp_loopf"}),
+            ("list_repositories", f"{targets}/github-repositories", {"credential": CREDENTIAL}),
             (
                 "capture",
                 f"{targets}/{connection}/github-source-snapshot",
                 {**credential, "ref": "main"},
             ),
-        ):
+        )
+        for label, path, body in handlers:
             before = github_peer.accepted
             status, answer = request(port, "POST", path, subject=admin, body=body)
             detail = answer.get("detail") if isinstance(answer, dict) else answer
@@ -313,6 +331,27 @@ def _run(migration_url: str, app_url: str) -> None:
                 and isinstance(detail, str)
                 and detail.startswith("could not reach GitHub"),
             )
+
+        # F1 E: GitHub reflects the credential it was sent (and a header-ish line naming the
+        # test token) before dropping. The typed 502 detail never carries a credential.
+        routing["github"] = echo_peer.port
+        for label, path, body in handlers:
+            before = echo_peer.accepted
+            status, answer = request(port, "POST", path, subject=admin, body=body)
+            detail = answer.get("detail") if isinstance(answer, dict) else answer
+            check(
+                f"F1 E {label}: GitHub reflected the credential before dropping "
+                f"({echo_peer.accepted - before} accepted); the answer {status} "
+                f"{str(detail)[:90]!r} carries no credential",
+                echo_peer.accepted > before
+                and status == 502
+                and isinstance(detail, str)
+                and detail.startswith("could not reach GitHub")
+                and CREDENTIAL not in json.dumps(answer)
+                and "authorization" not in json.dumps(answer).lower()
+                and "token " not in json.dumps(answer).lower(),
+            )
+        routing["github"] = github_peer.port
 
         # F2 S: the secret manager drops the connection.
         routing["bao"] = bao_peer.port
