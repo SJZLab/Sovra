@@ -312,7 +312,15 @@ class Database:
             return Result(self.points[: limit if limit else None])
         if "FROM compute_cost_ledger" in sql:
             lease = params.get("lease_id_1")
-            rows = sorted(self.ledger.get(lease, []), key=lambda r: -r.seq)
+            rows = sorted(
+                (
+                    r
+                    for r in self.ledger.get(lease, [])
+                    if r.job_id == params.get("job_id_1")
+                    and r.project_id == params.get("project_id_1")
+                ),
+                key=lambda r: -r.seq,
+            )
             return Result(rows[:1])
         raise AssertionError(f"unexpected statement: {sql}")
 
@@ -354,8 +362,10 @@ def ledger(
     outstanding: str,
     settled: str | None = None,
     reasons: tuple[str, ...] = (),
+    job: str | None = None,
 ) -> Any:
     return SimpleNamespace(
+        job_id=job or str(JOB), project_id=PROJECT,
         seq=seq, status=status, currency=currency, accrued_cost=Decimal(accrued),
         settled_cost=None if settled is None else Decimal(settled), outstanding=Decimal(outstanding),
         pending_reasons=list(reasons), recorded_at=T0 + timedelta(minutes=seq),
@@ -873,10 +883,15 @@ def part_b_scoping_equalities() -> None:
             per_lease.append(params)
             check(
                 "B33",
-                "each lease's ledger read is bound by equality to the organization and that lease",
+                "each lease's ledger read is bound by equality to the organization, this run's "
+                "project and job, and that lease",
                 "compute_cost_ledger.organization_id = %(organization_id_1)s" in sql
+                and "compute_cost_ledger.project_id = %(project_id_1)s" in sql
+                and "compute_cost_ledger.job_id = %(job_id_1)s" in sql
                 and "compute_cost_ledger.lease_id = %(lease_id_1)s" in sql
-                and params.get("organization_id_1") == ORG,
+                and params.get("organization_id_1") == ORG
+                and params.get("project_id_1") == PROJECT
+                and params.get("job_id_1") == str(JOB),
             )
     check("B34", f"every scoping statement was sent ({sorted(seen)})", seen == set(shapes))
     check(
@@ -884,6 +899,50 @@ def part_b_scoping_equalities() -> None:
         f"one ledger read per known lease, each for that lease ({[p.get('lease_id_1') for p in per_lease]})",
         sorted((p.get("lease_id_1") for p in per_lease), key=str)
         == sorted([LEASE_A, LEASE_B, LEASE_C], key=str),
+    )
+
+
+def part_b_cost_advisories() -> None:
+    """FTF-0711-P3 certifier advisories: A1 no lease is never settled; A2 a lease's ledger row
+    charged to another job is not this run's cost (the lease is unreconciled here)."""
+    db = Database()
+    real = view.execute_tenant_scoped
+    view.execute_tenant_scoped = db.execute
+    try:
+        scope = view._Scope(ORG, PROJECT, JOB)
+        none = view._cost(None, TenantContext(organization_id=ORG), scope, set())
+    finally:
+        view.execute_tenant_scoped = real
+    check(
+        "B36",
+        f"no lease at all: not settled, no entries, no totals, nothing unreconciled ({none})",
+        none["settled"] is False
+        and none["leases"] == []
+        and none["totals"] == []
+        and none["unreconciled_leases"] == [],
+    )
+    db = Database()
+    db.heartbeat_leases = [LEASE_A, LEASE_C]
+    db.ledger = {
+        LEASE_A: [ledger(1, "SETTLED", "USD", "1.0000", "0.0000", settled="1.0000")],
+        LEASE_C: [
+            ledger(
+                2, "SETTLED", "USD", "9.0000", "0.0000", settled="9.0000",
+                job="99999999-9999-4999-8999-999999999999",
+            )
+        ],
+    }  # fmt: skip
+    body, code = run_view(db)
+    cost = (body or {}).get("cost", {})
+    check(
+        "B37",
+        f"a lease whose only ledger row is another job's: unreconciled here, not counted, not settled ({cost.get('unreconciled_leases')}, {cost.get('totals')}, {cost.get('settled')})",
+        code is None
+        and cost.get("unreconciled_leases") == [str(LEASE_C)]
+        and [e["lease_id"] for e in cost.get("leases", [])] == [str(LEASE_A)]
+        and cost.get("totals")
+        == [{"currency": "USD", "accrued_cost": "1.0000", "outstanding": "0.0000"}]
+        and cost.get("settled") is False,
     )
 
 
@@ -998,6 +1057,7 @@ def main() -> None:
     part_b_view()
     part_b_completion_and_settlement()
     part_b_scoping_equalities()
+    part_b_cost_advisories()
     part_c_contract()
     part_d_wiring()
     part_a_route()

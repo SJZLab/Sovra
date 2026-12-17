@@ -173,7 +173,7 @@ def part_g_poll_orders() -> None:
     )
 
     def stored_evals(store: Writes) -> list[tuple[int, float]]:
-        return [tuple(e) for c in store.calls for e in c["evals"]]  # type: ignore[misc]
+        return [tuple(e) for c in store.calls for e in c["evals"]]
 
     for order, mid_poll in (("A (a poll between checkpoints)", True), ("B (no poll)", False)):
         output = t3.scratch("ord") / "output"
