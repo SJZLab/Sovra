@@ -15,7 +15,8 @@ deployment or connection is invisible by row-level security. A binding never hol
 - `binding_of` (FTF-1006-P3a-F1): one binding of the deployment, with its age measured on the
   DATABASE clock (`now() - created_at`), for `serving reconcile`; `None` when the deployment has no
   such binding.
-- `residue_bindings` (FTF-1006-P3a-F1): the deployment's residue bindings, for unregister/stop.
+- `residue_bindings` (FTF-1006-P3a-F1, F2): the deployment's pending residues (by their audit rows),
+  for unregister, stop and reconcile.
 - `audit_binding` (FTF-1006-P3a-F1): a content-free audit row about a binding without a state
   change (a residue removal retried by `serving reconcile`: `failed` is final).
 
@@ -35,7 +36,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
-from app.auth.audit_event_writer import write_audit_event
+from app.auth.audit_event_writer import AuditEvent, write_audit_event
 from app.auth.organization_workspace_schema import Base
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
 from app.db.tenant_context import TenantContext
@@ -202,15 +203,44 @@ def live_bindings(
 def residue_bindings(
     session: Session, context: TenantContext, deployment_id: uuid.UUID
 ) -> list[uuid.UUID]:
-    """FTF-1006-P3a-F1: the ids of the deployment's `failed` `gateway_model_residue` bindings (a
-    gateway model that could not be shown gone), retried by unregister and stop."""
-    statement = select(GatewayAliasBinding.id).where(
+    """The ids of the deployment's pending residues (a gateway model that could not be shown gone),
+    retried by unregister, stop and reconcile.
+
+    FTF-1006-P3a-F2 (ADV-3): `failed` is final, so a residue's progress is in its audit rows. A
+    `gateway_model_residue` binding is pending until its latest residue audit is `residue_cleared`;
+    an interrupted binding is pending only while its latest residue audit is `residue_remains` (a
+    reconcile that claimed it could not show its model gone). Read as the tenant-scoped app role:
+    another organization's bindings and audit rows are invisible by row-level security."""
+    statement = select(GatewayAliasBinding.id, GatewayAliasBinding.failure_code).where(
         GatewayAliasBinding.organization_id == context.organization_id,
         GatewayAliasBinding.deployment_id == deployment_id,
         GatewayAliasBinding.state == "failed",
-        GatewayAliasBinding.failure_code == "gateway_model_residue",
+        GatewayAliasBinding.failure_code.in_(
+            ("gateway_model_residue", "gateway_registration_interrupted")
+        ),
     )
-    return list(execute_tenant_scoped(session, context.organization_id, statement).scalars())
+    rows = list(execute_tenant_scoped(session, context.organization_id, statement))
+    pending: list[uuid.UUID] = []
+    for binding_id, failure_code in rows:
+        latest = execute_tenant_scoped(
+            session,
+            context.organization_id,
+            select(AuditEvent.action)
+            .where(
+                AuditEvent.organization_id == context.organization_id,
+                AuditEvent.resource_type == "gateway_alias_binding",
+                AuditEvent.resource_id == str(binding_id),
+                AuditEvent.action.in_(AUDIT_ONLY),
+            )
+            .order_by(AuditEvent.created_at.desc())
+            .limit(1),
+        ).scalar()
+        if failure_code == "gateway_model_residue":
+            if latest != "gateway_alias_binding.residue_cleared":
+                pending.append(binding_id)
+        elif latest == "gateway_alias_binding.residue_remains":
+            pending.append(binding_id)
+    return pending
 
 
 def binding_of(

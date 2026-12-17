@@ -1,0 +1,476 @@
+# ruff: noqa: E501
+"""FTF-1006-P3a-F2 -- the P3a-F1 advisories ADV-1 to ADV-3, and the grace-period bound (DB-free).
+
+  ADV-1  `serving stop` and the ending `serving start` both unregister. When the gateway's delete is
+         not confirmed, the binding is `unregistered` only if the gateway's model list was read and
+         parsed and no longer holds the model (the real `model_listed`). A list that errors, cannot
+         be reached or cannot be parsed is unknown: the binding stays `unregister_failed` (Law 17).
+         A finish that loses the race to the other process reports what the row now says.
+  ADV-2  `serving reconcile` claims a `registering` row (conditional, `failed` interrupted) before
+         it touches the gateway; a registration that finished meanwhile wins and nothing is
+         removed. A registration whose final finish loses to that claim removes its own model
+         (verified) and answers FAILED interrupted (or residue).
+  GRACE  RECONCILE_GRACE_S stays at least 300 s above the worst-case registration, computed from the
+         gateway client's own timeouts (never a typed-in number).
+  ADV-3  a residue is retried only while pending: a cleared residue is never re-checked, so
+         unregister and stop stop answering for it. (The store rule over real rows and another
+         tenant's invisibility are proven on PostgreSQL in the P3b LiteLLM suite.)
+
+Run: python3 tests/tasks/test_ftf_1006_p3a_f2.py
+"""
+
+from __future__ import annotations
+
+import sys
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
+
+import test_ftf_1006_p3a as p3a  # noqa: E402
+import test_ftf_1006_p3a_f1 as f1  # noqa: E402
+from packages.litellm_client import gateway_model_registration as gmr  # noqa: E402
+from workers.deploy import gateway_registration as gr  # noqa: E402
+
+CRITERION = "FTF-1006-P3a-F2"
+FAILURES: list[str] = []
+KEY = "mk-" + "m" * 40
+DEPLOYMENT = uuid.uuid4()
+
+
+def check(description: str, condition: object) -> None:
+    print(f"[{'PASS' if condition else 'FAIL'}] {description}", flush=True)
+    if not condition:
+        FAILURES.append(description)
+
+
+class Raced(Exception):
+    """The store's lost-race refusal (`GatewayAliasBindingError("state_changed")` in production)."""
+
+    def __init__(self, code: str = "state_changed") -> None:
+        super().__init__(code)
+        self.code = code
+
+
+# -- ADV-1 ------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Live:
+    id: uuid.UUID
+    connection_id: uuid.UUID
+    gateway_model_id: str
+    state: str = "registered"
+
+
+@dataclass
+class UnregisterStore:
+    rows: list[Live]
+    finished: list[tuple[uuid.UUID, dict[str, Any]]] = field(default_factory=list)
+    race: dict[uuid.UUID, str] = field(default_factory=dict)  # id -> the state the other wrote
+    raise_code: str | None = None
+
+    def live(self, deployment_id: Any) -> list[Live]:
+        return list(self.rows)
+
+    def connection(self, connection_id: Any) -> f1.Connection:
+        return f1.Connection()
+
+    def finish(self, binding_id: uuid.UUID, **fields: Any) -> None:
+        if self.raise_code is not None:
+            raise Raced(self.raise_code)
+        if binding_id in self.race:
+            raise Raced()
+        self.finished.append((binding_id, fields))
+
+    def binding(self, deployment_id: Any, binding_id: uuid.UUID) -> Any:
+        state = self.race.get(binding_id)
+        return None if state is None else f1.Binding(binding_id, state=state)
+
+    def residues(self, deployment_id: Any) -> list[uuid.UUID]:
+        return []
+
+
+def _unregister(store: UnregisterStore, delete: gmr.GatewayAnswer, listed: Any) -> list[Any]:
+    asked: list[str] = []
+
+    def gateway_listed(**kw: Any) -> bool | None:
+        asked.append(kw["gateway_model_id"])
+        return listed(**kw) if callable(listed) else listed
+
+    outcomes = gr.unregister(
+        store=store,  # type: ignore[arg-type]
+        resolve=lambda ref: KEY,
+        gateway_unregister=lambda **kw: delete,
+        gateway_remove=lambda **kw: gmr.GatewayAnswer("unregistered"),
+        gateway_listed=gateway_listed,
+        deployment_id=DEPLOYMENT,
+    )
+    store.asked = asked  # type: ignore[attr-defined]
+    return outcomes
+
+
+def real_listed(*answers: Any) -> Any:
+    """The production `model_listed` against a scripted gateway answering `answers`."""
+
+    def listed(**kw: Any) -> bool | None:
+        gateway = p3a.Gateway(*answers)
+        gateway.pre_list = None
+        with p3a.scripted(gateway):
+            return gmr.model_listed(
+                base_url="https://gw.example/",
+                management_key=kw["management_key"],
+                policy=p3a.POLICY,
+                gateway_model_id=kw["gateway_model_id"],
+            )
+
+    return listed
+
+
+def test_adv1() -> None:
+    failed = gmr.GatewayAnswer("failed", "gateway_unregister_failed")
+    row = Live(uuid.uuid4(), uuid.uuid4(), "sovra-a")
+    other = {"data": [{"model_name": "x", "model_info": {"id": "sovra-other"}}]}
+    store = UnregisterStore([row])
+    outcomes = _unregister(store, failed, real_listed((200, other)))
+    check(
+        "ADV-1: the delete not confirmed, the gateway's parsed list no longer holds the model -> UNREGISTERED, the row unregistered",
+        outcomes == [gr.RegistrationOutcome("UNREGISTERED", None, str(row.id))]
+        and store.finished == [(row.id, {"observed": "registered", "state": "unregistered"})],
+    )
+    for label, answer in (
+        ("a 500", (500, {"data": []})),
+        ("not JSON", (200, b"<html>")),
+        ("not a list", (200, {"data": "x"})),
+        ("an entry without model_info", (200, {"data": [{"model_name": "x"}]})),
+        ("unreachable", gmr.OutboundGuardError("down")),
+        ("dropped", gmr.HTTPException("x")),
+        ("denied by policy", gmr.OutboundPolicyError("no")),
+        ("still listed", (200, {"data": [{"model_name": "x", "model_info": {"id": "sovra-a"}}]})),
+    ):
+        store = UnregisterStore([Live(uuid.uuid4(), uuid.uuid4(), "sovra-a")])
+        outcomes = _unregister(store, failed, real_listed(answer))
+        check(
+            f"ADV-1: the delete not confirmed and the list {label} -> unknown or held: FAILED, the row unregister_failed, never unregistered (Law 17)",
+            [o.status for o in outcomes] == ["FAILED"]
+            and store.finished[0][1]["state"] == "unregister_failed"
+            and store.finished[0][1]["failure_code"] == "gateway_unregister_failed",
+        )
+    store = UnregisterStore([Live(uuid.uuid4(), uuid.uuid4(), "sovra-a")])
+    _unregister(store, gmr.GatewayAnswer("unregistered"), lambda **kw: 1 / 0)
+    check(
+        "ADV-1: a confirmed delete is recorded without asking the list",
+        store.asked == [] and store.finished[0][1]["state"] == "unregistered",  # type: ignore[attr-defined]
+    )
+    store = UnregisterStore([Live(uuid.uuid4(), uuid.uuid4(), "sovra-a")])
+    _unregister(store, gmr.GatewayAnswer("UNREGISTERED"), None)
+    check(
+        "ADV-1: a loose delete answer (not exactly unregistered) still needs the list, and an unknown list fails",
+        store.finished[0][1]["state"] == "unregister_failed",
+    )
+    # The race itself: the other process finished the row first.
+    won = Live(uuid.uuid4(), uuid.uuid4(), "sovra-a")
+    lost = Live(uuid.uuid4(), uuid.uuid4(), "sovra-b")
+    store = UnregisterStore(
+        [won, lost], race={won.id: "unregistered", lost.id: "unregister_failed"}
+    )
+    outcomes = _unregister(store, failed, False)
+    check(
+        "ADV-1: a finish that loses the race reports the row as the other process left it: unregistered -> UNREGISTERED, anything else -> FAILED binding_state_changed; no crash, every binding answered",
+        outcomes
+        == [
+            gr.RegistrationOutcome("UNREGISTERED", None, str(won.id)),
+            gr.RegistrationOutcome("FAILED", "binding_state_changed", str(lost.id)),
+        ],
+    )
+    store = UnregisterStore(
+        [Live(uuid.uuid4(), uuid.uuid4(), "sovra-a")], raise_code="invalid_request"
+    )
+    try:
+        _unregister(store, gmr.GatewayAnswer("unregistered"), None)
+        check("ADV-1: any other store refusal is not swallowed as a race", False)
+    except Raced as exc:
+        check(
+            "ADV-1: any other store refusal is not swallowed as a race",
+            exc.code == "invalid_request",
+        )
+
+
+# -- ADV-2 ------------------------------------------------------------------------------------------
+
+
+@dataclass
+class ClaimStore(f1.Store):
+    """f1's reconcile store, recording the order of writes and gateway calls."""
+
+    order: list[str] = field(default_factory=list)
+    claim_lost: bool = False
+
+    def finish(self, binding_id: uuid.UUID, **fields: Any) -> None:
+        self.order.append("finish")
+        if self.claim_lost:
+            raise Raced()
+        super().finish(binding_id, **fields)
+
+
+def test_adv2_reconcile_claims_first() -> None:
+    row = f1.Binding(uuid.uuid4())
+    model = f"sovra-{row.id}"
+    store = ClaimStore(row)
+    gateway = f1.Gateway({model})
+    calls = store.order
+
+    def listed(**kw: Any) -> bool | None:
+        calls.append("listed")
+        return gateway.listed(**kw)
+
+    def remove(**kw: Any) -> gmr.GatewayAnswer:
+        calls.append("remove")
+        return gateway.remove(**kw)
+
+    outcome = gr.reconcile(
+        store=store,
+        resolve=lambda ref: KEY,
+        gateway_remove=remove,
+        gateway_listed=listed,
+        deployment_id=DEPLOYMENT,
+        binding_id=row.id,
+    )
+    check(
+        "ADV-2: reconcile claims the row (interrupted) BEFORE any gateway call, then removes the model: RECONCILED",
+        outcome == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(row.id))
+        and calls == ["finish", "listed", "remove"]
+        and store.finished[0][1]
+        == {"observed": "registering", "state": "failed", "failure_code": gr.INTERRUPTED}
+        and model not in gateway.ids,
+    )
+    row = f1.Binding(uuid.uuid4())
+    model = f"sovra-{row.id}"
+    store = ClaimStore(row, claim_lost=True)
+    gateway = f1.Gateway({model})
+    outcome = gr.reconcile(
+        store=store,
+        resolve=lambda ref: KEY,
+        gateway_remove=gateway.remove,
+        gateway_listed=gateway.listed,
+        deployment_id=DEPLOYMENT,
+        binding_id=row.id,
+    )
+    check(
+        "ADV-2: a registration that finished meanwhile wins the claim: BLOCKED binding_not_pending, no gateway call, its model kept",
+        outcome == gr.RegistrationOutcome("BLOCKED", "binding_not_pending", str(row.id))
+        and gateway.log == []
+        and model in gateway.ids,
+    )
+
+
+@dataclass
+class RegisterStore:
+    final_lost: bool = False
+    refuse_lost: bool = False
+    finished: list[dict[str, Any]] = field(default_factory=list)
+
+    def deployment(self, project_id: Any, deployment_id: Any) -> Any:
+        return _deployment()
+
+    def connection(self, connection_id: Any) -> Any:
+        return _connection()
+
+    def tool_calls(self, project_id: Any, model_version_id: Any) -> str:
+        return gr.NOT_SERVED
+
+    def begin(self, **fields: Any) -> uuid.UUID:
+        return BINDING
+
+    def finish(self, binding_id: uuid.UUID, **fields: Any) -> None:
+        if fields["state"] == "registered" and self.final_lost:
+            raise Raced()
+        if fields["state"] != "registered" and self.refuse_lost:
+            raise Raced()
+        self.finished.append(fields)
+
+
+BINDING = uuid.uuid4()
+
+
+def _deployment() -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        state="ready",
+        serving_provider=gr.LOCAL_PROVIDER,
+        engine_key_ref="openbao://kv/e/key",
+        endpoint="10.0.0.5:8100",
+        model_version_id=uuid.uuid4(),
+    )
+
+
+def _connection() -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        status="active", base_url="https://gw.example", management_secret_ref="openbao://kv/m/key"
+    )
+
+
+def _register(store: RegisterStore, remove_state: str = "unregistered", **over: Any) -> Any:
+    removed: list[str] = []
+
+    def remove(**kw: Any) -> gmr.GatewayAnswer:
+        removed.append(kw["gateway_model_id"])
+        return gmr.GatewayAnswer(remove_state)
+
+    args: dict[str, Any] = {
+        "store": store,
+        "resolve": lambda ref: KEY,
+        "detect": lambda base, ref: "management_capable",
+        "gateway_register": lambda **kw: gmr.GatewayAnswer("registered"),
+        "gateway_probe": lambda *a: None,
+        "gateway_remove": remove,
+        "engine_models": lambda endpoint, key: "served-model",
+        "project_id": uuid.uuid4(),
+        "deployment_id": DEPLOYMENT,
+        "connection_id": uuid.uuid4(),
+        "alias": "support-agent",
+    }
+    args.update(over)
+    return gr.register(**args), removed
+
+
+def test_adv2_register_backs_out() -> None:
+    model = f"sovra-{BINDING}"
+    outcome, removed = _register(RegisterStore())
+    check(
+        "ADV-2 baseline: an uncontested registration is REGISTERED and removes nothing",
+        outcome.status == "REGISTERED" and removed == [],
+    )
+    outcome, removed = _register(RegisterStore(final_lost=True))
+    check(
+        "ADV-2: a registration whose final finish loses to a reconcile claim removes its own model (verified) and answers FAILED interrupted",
+        outcome
+        == gr.RegistrationOutcome("FAILED", gr.INTERRUPTED, str(BINDING), "support-agent", model)
+        and removed == [model],
+    )
+    outcome, removed = _register(RegisterStore(final_lost=True), remove_state="failed")
+    check(
+        "ADV-2: ... and when its model cannot be shown gone it answers FAILED gateway_model_residue (the reconcile's residue audit owns the retry)",
+        outcome.status == "FAILED" and outcome.code == gr.MODEL_RESIDUE and removed == [model],
+    )
+    outcome, _ = _register(
+        RegisterStore(refuse_lost=True),
+        gateway_register=lambda **kw: gmr.GatewayAnswer("failed", "gateway_registration_failed"),
+    )
+    check(
+        "ADV-2: a refusal whose finish loses to a reconcile claim answers FAILED interrupted, no crash",
+        outcome.status == "FAILED" and outcome.code == gr.INTERRUPTED,
+    )
+
+    class Down(RegisterStore):
+        def finish(self, binding_id: uuid.UUID, **fields: Any) -> None:
+            raise Raced("store_unavailable")
+
+    try:
+        _register(Down())
+        check("ADV-2: a store failure at the final finish is not taken for a lost race", False)
+    except Raced as exc:
+        check(
+            "ADV-2: a store failure at the final finish is not taken for a lost race",
+            exc.code == "store_unavailable",
+        )
+
+
+# -- GRACE ------------------------------------------------------------------------------------------
+
+
+def test_grace_bound() -> None:
+    worst = gr.worst_case_register_s()
+    expected = (
+        gr.REGISTER_PROBE_REQUESTS * gmr.PROBE_TIMEOUT_S + gr.REGISTER_OTHER_CALLS * gmr._TIMEOUT_S
+    )
+    check(
+        f"GRACE: the worst-case registration is computed from the gateway client's timeouts ({worst} s)",
+        worst == expected and gr.REGISTER_PROBE_REQUESTS >= 3 and gr.REGISTER_OTHER_CALLS >= 8,
+    )
+    check(
+        f"GRACE: RECONCILE_GRACE_S - worst case >= 300 s ({gr.RECONCILE_GRACE_S} - {worst})",
+        gr.RECONCILE_GRACE_S - worst >= 300,
+    )
+    import test_ftf_1006_p3b as p3b
+
+    chat = p3b.Chat()
+    report = p3b.probe(chat)
+    check(
+        "GRACE: REGISTER_PROBE_REQUESTS is the number of requests the real tool-call check sends to a gateway that answers every step",
+        report.ok is True and len(chat.requests) == gr.REGISTER_PROBE_REQUESTS,
+    )
+
+
+# -- ADV-3 ------------------------------------------------------------------------------------------
+
+
+def test_adv3_cleared_not_rechecked() -> None:
+    row = f1.Binding(uuid.uuid4(), state="failed", failure_code=gr.MODEL_RESIDUE, age_s=0.0)
+    model = f"sovra-{row.id}"
+    row.gateway_model_id = model
+    store, gateway = f1.Store(row), f1.Gateway({model})
+    first = f1.run(store, gateway)
+    gateway.log.clear()
+    gateway.list_readable = False  # a later outage must not resurrect the residue
+    second = f1.run(store, gateway)
+    check(
+        "ADV-3: once CLEARED (residue_cleared audited), the residue is no longer pending: a later run is CLEARED with no gateway call even when the list cannot be read, and no residue_remains is added",
+        first.status == "CLEARED"
+        and second == first
+        and gateway.log == []
+        and store.audits == [(row.id, gr.RESIDUE_CLEARED)]
+        and store.residues(DEPLOYMENT) == [],
+    )
+    gone = f1.Binding(uuid.uuid4(), state="failed", failure_code=gr.MODEL_RESIDUE, age_s=0.0)
+    store, gateway = f1.Store(gone), f1.Gateway(set())
+    outcome = f1.run(store, gateway)
+    check(
+        "ADV-3: a residue already gone from the gateway is CLEARED with a residue_cleared audit (no delete), so it too stops being retried",
+        outcome.status == "CLEARED"
+        and [k for k, _ in gateway.log] == ["listed"]
+        and store.audits == [(gone.id, gr.RESIDUE_CLEARED)]
+        and store.residues(DEPLOYMENT) == [],
+    )
+    interrupted = f1.Binding(uuid.uuid4(), state="failed", failure_code=gr.INTERRUPTED, age_s=0.0)
+    store, gateway = f1.Store(interrupted), f1.Gateway({f"sovra-{interrupted.id}"})
+    check(
+        "ADV-3: an interrupted row with no pending residue is RECONCILED, nothing touched",
+        f1.run(store, gateway)
+        == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(interrupted.id))
+        and gateway.log == [],
+    )
+    store.audits.append((interrupted.id, gr.RESIDUE_REMAINS))
+    outcome = f1.run(store, gateway)
+    check(
+        "ADV-3: an interrupted row whose latest residue audit is residue_remains is retried: removed and CLEARED",
+        outcome.status == "CLEARED"
+        and f"sovra-{interrupted.id}" not in gateway.ids
+        and store.audits[-1] == (interrupted.id, gr.RESIDUE_CLEARED)
+        and store.residues(DEPLOYMENT) == [],
+    )
+
+
+def main() -> None:
+    for fn in (
+        test_adv1,
+        test_adv2_reconcile_claims_first,
+        test_adv2_register_backs_out,
+        test_grace_bound,
+        test_adv3_cleared_not_rechecked,
+    ):
+        fn()
+    if FAILURES:
+        print(f"{CRITERION}: {len(FAILURES)} failure(s)")
+        sys.exit(1)
+    print(f"{CRITERION}: all checks passed")
+
+
+if __name__ == "__main__":
+    main()

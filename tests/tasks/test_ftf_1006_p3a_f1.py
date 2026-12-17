@@ -227,6 +227,24 @@ class Store:
     def audit(self, binding_id: uuid.UUID, action: str) -> None:
         self.audits.append((binding_id, action))
 
+    def residues(self, deployment_id: Any) -> list[uuid.UUID]:
+        """The store's rule (FTF-1006-P3a-F2, ADV-3), over this fake's audit rows."""
+        row = self.row
+        if row is None or row.state != "failed":
+            return []
+        latest = next(
+            (a for b, a in reversed(self.audits) if b == row.id and a in gr_audit_only()), None
+        )
+        if row.failure_code == gr.MODEL_RESIDUE:
+            return [] if latest == gr.RESIDUE_CLEARED else [row.id]
+        if row.failure_code == gr.INTERRUPTED and latest == gr.RESIDUE_REMAINS:
+            return [row.id]
+        return []
+
+
+def gr_audit_only() -> tuple[str, str]:
+    return (gr.RESIDUE_CLEARED, gr.RESIDUE_REMAINS)
+
 
 @dataclass
 class Gateway:
@@ -349,7 +367,7 @@ def test_reconcile_unverified_is_residue() -> None:
         store = Store(row, connection or Connection())
         outcome = run(store, gateway, resolve)
         check(
-            f"{label}: the model cannot be shown gone -> FAILED gateway_model_residue, the id on the row and the answer",
+            f"{label}: the model cannot be shown gone -> FAILED gateway_model_residue; the row was claimed interrupted first (F2, ADV-2) and the residue is a residue_remains audit",
             outcome
             == gr.RegistrationOutcome("FAILED", "gateway_model_residue", str(row.id), None, model)
             and store.finished
@@ -359,11 +377,12 @@ def test_reconcile_unverified_is_residue() -> None:
                     {
                         "observed": "registering",
                         "state": "failed",
-                        "failure_code": "gateway_model_residue",
-                        "gateway_model_id": model,
+                        "failure_code": "gateway_registration_interrupted",
                     },
                 )
-            ],
+            ]
+            and store.audits == [(row.id, gr.RESIDUE_REMAINS)]
+            and store.residues(DEPLOYMENT) == [row.id],
         )
 
 
@@ -395,9 +414,9 @@ def test_reconcile_residue_retry() -> None:
     gateway.log.clear()
     second = run(store, gateway)
     check(
-        "a second run on the cleared residue: the same answer, no delete, no further audit",
+        "a second run on the cleared residue: the same answer, no gateway call at all (no longer pending, F2 ADV-3), no further audit",
         second == first
-        and [k for k, _ in gateway.log] == ["listed"]
+        and gateway.log == []
         and store.audits == [(row.id, "gateway_alias_binding.residue_cleared")],
     )
     row = Binding(
@@ -927,15 +946,19 @@ def test_store_functions() -> None:
         bs.execute_tenant_scoped = saved_exec
     from sqlalchemy.dialects import postgresql
 
-    class Scalars:
-        def scalars(self) -> list[uuid.UUID]:
-            return [uuid.UUID(int=4)]
+    class Rows(list):
+        def scalar(self) -> Any:
+            return None
 
     residue_sql: list[Any] = []
-    bs.execute_tenant_scoped = (
-        lambda session, organization_id, statement: residue_sql.append((organization_id, statement))
-        or Scalars()
-    )
+
+    def fake_exec(session: Any, organization_id: Any, statement: Any) -> Any:
+        residue_sql.append((organization_id, statement))
+        if len(residue_sql) == 1:
+            return Rows([(uuid.UUID(int=4), "gateway_model_residue")])
+        return Rows()  # no residue audit yet: pending
+
+    bs.execute_tenant_scoped = fake_exec
     try:
         residues = bs.residue_bindings("s", context, DEPLOYMENT)
     finally:
@@ -952,7 +975,10 @@ def test_store_functions() -> None:
         and f"organization_id = '{org}'" in rendered
         and f"deployment_id = '{DEPLOYMENT}'" in rendered
         and "state = 'failed'" in rendered
-        and "failure_code = 'gateway_model_residue'" in rendered,
+        and "'gateway_model_residue'" in rendered
+        and "'gateway_registration_interrupted'" in rendered
+        and len(residue_sql) == 2
+        and residue_sql[1][0] == org,
     )
     sql = str(
         captured[0][1].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})

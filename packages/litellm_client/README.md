@@ -81,17 +81,27 @@ after `serving start` reports ready. The rollout flow will call it (follow-up FT
 - **Recovery (FTF-1006-P3a-F1).** `python -m workers.deploy serving reconcile --organization-id O
   --project-id P --deployment-id D --binding-id B` finishes one binding:
   - a binding left `registering` (its process ended mid-registration) more than 15 minutes ago:
-    its gateway model `sovra-<binding>` is removed, verified against the gateway's model list, and
-    the binding is `failed` `gateway_registration_interrupted`, or `gateway_model_residue` with the
-    id when it cannot be shown gone;
+    the binding is first claimed `failed` `gateway_registration_interrupted` (FTF-1006-P3a-F2: a
+    registration that finished meanwhile wins, and nothing of it is removed; one still running
+    loses its own final write and removes its model itself), then its gateway model
+    `sovra-<binding>` is removed, verified against the gateway's model list. When the model cannot
+    be shown gone, the answer is FAILED `gateway_model_residue` and a `residue_remains` audit row
+    keeps it pending;
   - a younger one is refused (`binding_within_grace`), so a registration still running is never
-    touched;
-  - a `gateway_model_residue` binding has its model removed again while the gateway still lists it
-    (CLEARED once gone; audited, the row stays `failed`).
+    touched. The 15 minutes stay at least 5 minutes above the longest a registration can run
+    (three probe requests of 120 s and eight other gateway calls of 15 s: 8 minutes), pinned by a
+    test against the client's own timeouts;
+  - a pending residue (a `gateway_model_residue` binding, or an interrupted one with a
+    `residue_remains` audit) has its model removed again while the gateway still lists it (CLEARED
+    once gone, with a `residue_cleared` audit; the row stays `failed`). Once cleared it is never
+    re-checked by unregister, stop or reconcile.
 
   A second run on a finished binding changes nothing and gives the same answer. `serving start`
   ending its own deployment (the engine exited, the startup timed out, a signal stopped it) now
-  unregisters it best effort, as `serving stop` does.
+  unregisters it best effort, as `serving stop` does. When a stop and the ending start both
+  unregister (FTF-1006-P3a-F2), a delete the gateway does not confirm still counts as unregistered
+  once the gateway's model list, read and parsed, no longer holds the model; a list that cannot be
+  read leaves the binding `unregister_failed`.
 - **Probe traffic is tagged.** Every probe request carries `user` and `metadata.tags` set to
   `sovra-registration-probe`, so the gateway's spend and usage logs show it as the Factory's
   registration probe, not as a tenant's traffic (the gateway strips both before the engine). It
