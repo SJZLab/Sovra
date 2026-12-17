@@ -792,6 +792,16 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             )
             from app.serving.gateway_alias_binding_store import GatewayAliasBindingError
 
+            def audit_count() -> int:
+                with owner.connect() as conn:
+                    return int(
+                        conn.execute(
+                            text("SELECT count(*) FROM audit_events WHERE resource_id = :r"),
+                            {"r": str(locked_row)},
+                        ).scalar()
+                    )
+
+            before = audit_count()
             invisible = False
             try:
                 with store2.locked(locked_row, wait_s=1, hold_s=5) as held:
@@ -800,7 +810,7 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 invisible = exc.code == "not_found"
             check(
                 "row lock: tenant B cannot take tenant A's row lock (the row is invisible to it), nothing written",
-                invisible,
+                invisible and audit_count() == before,
             )
             # a lock not granted in time is StoreUnavailable and writes nothing
             holding.clear()
@@ -808,17 +818,19 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             holder = threading.Thread(target=reconcile_holder)
             holder.start()
             holding.wait(10)
+            before = audit_count()
             refused_wait = False
             try:
                 with capped.locked(locked_row, wait_s=1, hold_s=30) as held:
                     held.audit(gr.RESIDUE_CLEARED)
             except StoreUnavailable:
                 refused_wait = True
+            written_while_refused = audit_count() - before
             release.set()
             holder.join(15)
             check(
                 "row lock: a lock not granted within its wait is StoreUnavailable, nothing written",
-                refused_wait,
+                refused_wait and written_while_refused == 0,
             )
             store1.audit(locked_row, gr.RESIDUE_REMAINS)
             # a holder idle past its bound is ended by the server: its residue_cleared never

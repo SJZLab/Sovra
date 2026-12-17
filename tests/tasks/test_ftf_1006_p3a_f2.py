@@ -782,6 +782,118 @@ def test_lock_bounds() -> None:
         "lock bounds: the registration's residue_remains takes the same lock with the same bounds",
         locks == [(BINDING, wait, hold)] and late.audits == [(BINDING, gr.RESIDUE_REMAINS)],
     )
+    # the lost refusal (a failed probe, a failed removal, the finish lost to a claim): its
+    # residue_remains also goes through the held row, never the unlocked audit (pre-review B1)
+    refusal = RegisterStore(refuse_lost=True, tool_calls_value="served")
+    taken_locks: list[tuple[uuid.UUID, float, float]] = []
+    through: list[str] = []
+
+    @contextlib.contextmanager
+    def held_row(binding_id: uuid.UUID, *, wait_s: float, hold_s: float) -> Iterator[Any]:
+        taken_locks.append((binding_id, wait_s, hold_s))
+        yield SimpleNamespace(audit=through.append)
+
+    refusal.locked = held_row  # type: ignore[method-assign]
+    outcome, _ = _register(
+        refusal,
+        remove_state="failed",
+        gateway_probe=lambda *a: (_ for _ in ()).throw(RuntimeError("probe down")),
+    )
+    check(
+        "lock bounds: the lost refusal's residue_remains is written through the held row (same lock, same bounds), never unlocked",
+        outcome.code == gr.MODEL_RESIDUE
+        and taken_locks == [(BINDING, wait, hold)]
+        and through == [gr.RESIDUE_REMAINS]
+        and refusal.audits == [],
+    )
+
+
+def lock_paths(root: Path = ROOT) -> dict[str, list[str]]:
+    """Where the binding row lock can be taken from, by static scan of the product code: the API
+    modules that import `workers.deploy`, the callers of `lock_binding` and of `.locked(...)`, and
+    the constructors of `SqlRegistrationStore`."""
+    import ast
+
+    found: dict[str, list[str]] = {"api_imports": [], "lock_binding": [], "locked": [], "store": []}
+    for path in sorted(root.glob("apps/api/app/**/*.py")) + sorted(root.glob("workers/**/*.py")):
+        if ".venv" in path.parts or "tests" in path.parts:
+            continue
+        rel = str(path.relative_to(root))
+        tree = ast.parse(path.read_text(encoding="utf-8"), rel)
+        for node in ast.walk(tree):
+            if rel.startswith("apps/api/"):
+                names = (
+                    [a.name for a in node.names]
+                    if isinstance(node, ast.Import)
+                    else [node.module or ""]
+                    if isinstance(node, ast.ImportFrom)
+                    else []
+                )
+                if any(n == "workers.deploy" or n.startswith("workers.deploy.") for n in names):
+                    found["api_imports"].append(rel)
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                if name == "lock_binding":
+                    found["lock_binding"].append(rel)
+                elif name == "locked":
+                    found["locked"].append(rel)
+                elif name in ("SqlRegistrationStore", "from_environment") and (
+                    name == "SqlRegistrationStore"
+                    or getattr(getattr(func, "value", None), "id", "") == "SqlRegistrationStore"
+                ):
+                    found["store"].append(rel)
+    return {k: sorted(set(v)) for k, v in found.items()}
+
+
+def test_lock_stays_off_the_api() -> None:
+    """Control-plane check: the 60 s hold and 90 s wait are for the `workers.deploy` CLI (its own
+    engine), never the API process (LOOP-2-T's 5 s bound for a pooled connection and a threadpool
+    token). Pinned statically: no API module imports `workers.deploy`; the lock is taken only by
+    the worker's SQL store, whose only constructor is the `workers.deploy` CLI."""
+    paths = lock_paths()
+    check(
+        f"lock paths: no API module imports workers.deploy (register/reconcile/unregister and the lock are unreachable from an API route) ({paths['api_imports']})",
+        paths["api_imports"] == [],
+    )
+    check(
+        f"lock paths: lock_binding is called only by the worker's SQL store ({paths['lock_binding']})",
+        paths["lock_binding"] == ["workers/deploy/gateway_registration_binding.py"],
+    )
+    check(
+        f"lock paths: the row lock is asked for only by the registration module ({paths['locked']})",
+        paths["locked"] == ["workers/deploy/gateway_registration.py"],
+    )
+    check(
+        f"lock paths: the SQL registration store is built only by the workers.deploy CLI ({paths['store']})",
+        paths["store"] == ["workers/deploy/__main__.py"],
+    )
+    # the scan sees each path it pins (a fault in a scratch copy of the tree is RED)
+    import shutil
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp)
+        for rel in ("apps/api/app", "workers"):
+            shutil.copytree(
+                ROOT / rel,
+                copy / rel,
+                ignore=shutil.ignore_patterns(".venv", "__pycache__", "node_modules"),
+            )
+        route = copy / "apps/api/app/serving/lock_fault_route.py"
+        route.write_text(
+            "from workers.deploy import gateway_registration\n"
+            "from app.serving.gateway_alias_binding_store import lock_binding\n"
+            "def handler(session, context, binding_id):\n"
+            "    lock_binding(session, context, binding_id, wait_ms=90000, hold_ms=60000)\n",
+            encoding="utf-8",
+        )
+        faulted = lock_paths(copy)
+    check(
+        "lock paths: an API module importing workers.deploy and taking the lock is caught (RED)",
+        faulted["api_imports"] == ["apps/api/app/serving/lock_fault_route.py"]
+        and "apps/api/app/serving/lock_fault_route.py" in faulted["lock_binding"],
+    )
 
 
 def main() -> None:
@@ -796,6 +908,7 @@ def main() -> None:
         test_stalled_register_after_cleared_claim,
         test_row_lock_orders_the_audits,
         test_lock_bounds,
+        test_lock_stays_off_the_api,
     ):
         fn()
     if FAILURES:
