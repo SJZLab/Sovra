@@ -4004,11 +4004,6 @@ jobs:
     # typed capability state -- tests/integration/test_ftf_1201_f1_real_litellm.py -- and the
     # certified FTF-1201 route (real uvicorn, real Postgres through the app role) is re-run against
     # the same proxy: each state, 401 unauthenticated, 404 another organization, 409 revoked.
-    # FTF-1006-P3a: `serving register` / `unregister` against the same pinned proxy -- the alias
-    # registered through the connection's management binding and read back, a call reaching the
-    # engine with the deployment's own key, each refusal recorded, another organization denied,
-    # and neither key in any output or Factory table (tests/integration/
-    # test_ftf_1006_p3a_real_litellm.py).
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' litellm-real-proxy-integration ')
     runs-on: ubuntu-24.04
