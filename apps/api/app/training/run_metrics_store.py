@@ -66,6 +66,7 @@ __all__ = [
     "generations",
     "metrics_for",
     "record_run_metrics",
+    "stored",
 ]
 
 TABLE: Final = "training_run_metrics"
@@ -396,25 +397,27 @@ def metrics_for(session: Session, context: TenantContext, job_id: uuid.UUID) -> 
         )
     )
     rows = execute_tenant_scoped(session, context.organization_id, statement).scalars().all()
-    return [
-        StoredMetric(
-            publication_generation=r.publication_generation,
-            attempt_id=r.attempt_id,
-            kind=r.kind,
-            step=r.step,
-            device_index=r.device_index,
-            fencing_epoch=r.fencing_epoch,
-            epoch=r.epoch,
-            loss=r.loss,
-            learning_rate=r.learning_rate,
-            grad_norm=r.grad_norm,
-            trainable_tokens=r.trainable_tokens,
-            eval_loss=r.eval_loss,
-            peak_memory_bytes=r.peak_memory_bytes,
-            recorded_at=r.recorded_at,
-        )
-        for r in rows
-    ]
+    return [stored(r) for r in rows]
+
+
+def stored(r: RunMetricsRow) -> StoredMetric:
+    """One stored row as the numbers a reader gets (no identity beyond the attempt and epoch)."""
+    return StoredMetric(
+        publication_generation=r.publication_generation,
+        attempt_id=r.attempt_id,
+        kind=r.kind,
+        step=r.step,
+        device_index=r.device_index,
+        fencing_epoch=r.fencing_epoch,
+        epoch=r.epoch,
+        loss=r.loss,
+        learning_rate=r.learning_rate,
+        grad_norm=r.grad_norm,
+        trainable_tokens=r.trainable_tokens,
+        eval_loss=r.eval_loss,
+        peak_memory_bytes=r.peak_memory_bytes,
+        recorded_at=r.recorded_at,
+    )
 
 
 def generations(points: Iterable[StoredMetric]) -> list[GenerationView]:

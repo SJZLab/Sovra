@@ -81,7 +81,7 @@ def part_s() -> None:
     check(
         "S",
         f"the real app: {walked} routes, {len(found)} async handlers, problems {problems}",
-        walked == 150 and problems == [] and len(found) == len(ahc.ASYNC_HANDLERS) == 131,
+        walked == 151 and problems == [] and len(found) == len(ahc.ASYNC_HANDLERS) == 131,
     )
     endpoints = {
         (ahc._module_of(r.endpoint), r.endpoint.__name__): r.endpoint for r in ahc.routes_of(real)
