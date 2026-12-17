@@ -485,11 +485,14 @@ def reconcile(
     # FTF-1006-P3a-F2 (ADV-3): a residue is pending until a `residue_cleared` audit follows it
     residue = failed and binding.id in store.residues(deployment_id)
     if failed and not residue:
-        if binding.failure_code == INTERRUPTED:
-            return RegistrationOutcome("RECONCILED", INTERRUPTED, str(binding.id))
-        return RegistrationOutcome(
-            "CLEARED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id
-        )
+        # already settled: `failed` holds exactly one of the two codes, so a table, not a match
+        settled = {
+            INTERRUPTED: RegistrationOutcome("RECONCILED", INTERRUPTED, str(binding.id)),
+            MODEL_RESIDUE: RegistrationOutcome(
+                "CLEARED", MODEL_RESIDUE, str(binding.id), None, gateway_model_id
+            ),
+        }
+        return settled[binding.failure_code]
     if not residue and binding.state != "registering":
         return RegistrationOutcome("BLOCKED", "binding_not_pending", str(binding.id))
     if not residue and binding.age_s < RECONCILE_GRACE_S:

@@ -1011,6 +1011,295 @@ def test_lock_stays_off_the_api() -> None:
         check(f"lock paths: {label} is caught (RED) ({faulted[key]})", rel in faulted[key])
 
 
+def test_exact_states_and_codes() -> None:
+    """Mutation-gate survivors (#1428): every state and code is matched exactly, a store failure
+    is never taken for a lost race, and a lost refusal keeps its probe's cause."""
+    import dataclasses
+
+    # unregister: a loose delete answer still asks the list, and the list decides
+    store = UnregisterStore([Live(uuid.uuid4(), uuid.uuid4(), "sovra-a")])
+    _unregister(store, gmr.GatewayAnswer("UNREGISTERED"), False)
+    check(
+        "exact: a delete answer that is not exactly `unregistered` asks the list (gone -> unregistered)",
+        store.asked == ["sovra-a"] and store.finished[0][1]["state"] == "unregistered",  # type: ignore[attr-defined]
+    )
+    # unregister's lost race: only an exact `unregistered` row is reported UNREGISTERED
+    row = Live(uuid.uuid4(), uuid.uuid4(), "sovra-a")
+    outcomes = _unregister(
+        UnregisterStore([row], race={row.id: "UNREGISTERED"}),
+        gmr.GatewayAnswer("failed", "gateway_unregister_failed"),
+        False,
+    )
+    check(
+        "exact: a lost race whose row is not exactly `unregistered` is FAILED binding_state_changed",
+        outcomes == [gr.RegistrationOutcome("FAILED", "binding_state_changed", str(row.id))],
+    )
+
+    # register: a refusal whose finish fails for another reason raises (never taken as a race)
+    class RefusalDown(RegisterStore):
+        def finish(self, binding_id: uuid.UUID, **fields: Any) -> None:
+            raise Raced("store_unavailable")
+
+    try:
+        _register(
+            RefusalDown(),
+            gateway_register=lambda **kw: gmr.GatewayAnswer(
+                "failed", "gateway_registration_failed"
+            ),
+        )
+        check("exact: a refusal's store failure is raised, not taken for a lost race", False)
+    except Raced as exc:
+        check(
+            "exact: a refusal's store failure is raised, not taken for a lost race",
+            exc.code == "store_unavailable",
+        )
+    # a gateway code that only resembles the residue code is not a residue
+    loose_store = RegisterStore()
+    outcome, _ = _register(
+        loose_store,
+        gateway_register=lambda **kw: gmr.GatewayAnswer("failed", "Gateway_Model_Residue "),
+    )
+    check(
+        "exact: a code that only resembles gateway_model_residue keeps no gateway model id",
+        outcome.gateway_model_id is None
+        and "gateway_model_id" not in loose_store.finished[0]
+        and loose_store.finished[0]["failure_code"] == "Gateway_Model_Residue ",
+    )
+    # ... and when its finish is lost to a claim, it is interrupted (no residue audit)
+    lost_loose = RegisterStore(refuse_lost=True)
+    outcome, _ = _register(
+        lost_loose,
+        gateway_register=lambda **kw: gmr.GatewayAnswer("failed", "Gateway_Model_Residue "),
+    )
+    check(
+        "exact: a lost refusal whose code only resembles the residue code is interrupted, nothing audited",
+        (outcome.code, outcome.gateway_model_id) == (gr.INTERRUPTED, None)
+        and lost_loose.audits == [],
+    )
+    # a lost refusal keeps the failed probe's cause, residue or interrupted
+    probe_down: dict[str, Any] = {
+        "gateway_probe": lambda *a: (_ for _ in ()).throw(RuntimeError("down"))
+    }
+    residue, _ = _register(
+        RegisterStore(refuse_lost=True, tool_calls_value="served"),
+        remove_state="failed",
+        **probe_down,
+    )
+    interrupted, _ = _register(
+        RegisterStore(refuse_lost=True, tool_calls_value="served"), **probe_down
+    )
+    check(
+        "exact: a lost refusal keeps the probe's cause (residue and interrupted)",
+        (residue.code, residue.cause) == (gr.MODEL_RESIDUE, "tool_call_probe_error")
+        and (interrupted.code, interrupted.cause) == (gr.INTERRUPTED, "tool_call_probe_error")
+        and interrupted.gateway_model_id is None,
+    )
+    # a lost final finish: only an exact `unregistered` removal is shown gone
+    outcome, _ = _register(
+        RegisterStore(final_lost=True),
+        gateway_remove=lambda **kw: gmr.GatewayAnswer("UNREGISTERED"),
+    )
+    check(
+        "exact: a lost finish whose removal is not exactly `unregistered` is a residue",
+        outcome.code == gr.MODEL_RESIDUE,
+    )
+
+    # reconcile: a failure code that only resembles a residue is not one
+    loose = f1.Binding(uuid.uuid4(), state="failed", failure_code="GATEWAY_MODEL_RESIDUE")
+    gateway = f1.Gateway({f"sovra-{loose.id}"})
+    check(
+        "exact: reconcile takes only exact residue codes as residues (else BLOCKED, nothing touched)",
+        f1.run(f1.Store(loose), gateway)
+        == gr.RegistrationOutcome("BLOCKED", "binding_not_pending", str(loose.id))
+        and gateway.log == [],
+    )
+
+    # reconcile on a snapshot store (the SQL store's binding is a frozen copy): a claimed
+    # `registering` row shown gone is RECONCILED (its snapshot has no failure code)
+    class Snapshots(f1.Store):
+        def binding(self, deployment_id: Any, binding_id: Any) -> f1.Binding | None:
+            return None if self.row is None else dataclasses.replace(self.row)
+
+    claimed = f1.Binding(uuid.uuid4())
+    check(
+        "exact: a claimed registering row read as a snapshot is RECONCILED once gone",
+        f1.run(Snapshots(claimed), f1.Gateway({f"sovra-{claimed.id}"}))
+        == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(claimed.id)),
+    )
+
+    # reconcile's claim: a store failure is raised, never taken for a lost race
+    class ClaimDown(f1.Store):
+        def finish(self, binding_id: uuid.UUID, **fields: Any) -> None:
+            raise Raced("store_unavailable")
+
+    try:
+        f1.run(ClaimDown(f1.Binding(uuid.uuid4())), f1.Gateway(set()))
+        check("exact: a claim's store failure is raised, not taken for a lost race", False)
+    except Raced as exc:
+        check(
+            "exact: a claim's store failure is raised, not taken for a lost race",
+            exc.code == "store_unavailable",
+        )
+
+
+def test_sql_lock() -> None:
+    """The SQL side of the row lock, without a database (its behaviour on PostgreSQL is the P3b
+    suite's 5e): the statements `lock_binding` runs, the residue audit query, and the SQL store's
+    `locked` (its session, bounds, held audit and the timeout codes it maps)."""
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.exc import DBAPIError
+    from workers.deploy import gateway_registration_binding as sql_store
+    from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import StoreUnavailable
+
+    from app.db.tenant_context import TenantContext
+    from app.serving import gateway_alias_binding_store as binding_store
+
+    # bound untyped: the test swaps module functions for recording doubles
+    bs: Any = binding_store
+    gb: Any = sql_store
+    org, binding_id = uuid.uuid4(), uuid.uuid4()
+    context = TenantContext(organization_id=org)
+
+    class Result:
+        def __init__(self, value: Any) -> None:
+            self.value = value
+
+        def scalar(self) -> Any:
+            return self.value
+
+    def render(statement: Any) -> str:
+        return str(
+            statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+        )
+
+    saved = bs.execute_tenant_scoped
+    for found in (binding_id, None):
+        ran: list[tuple[Any, Any, Any]] = []
+
+        def fake(
+            session: Any,
+            organization_id: Any,
+            statement: Any,
+            params: Any = None,
+            ran: list[tuple[Any, Any, Any]] = ran,
+            found: Any = found,
+        ) -> Any:
+            ran.append((organization_id, statement, params))
+            return Result(found)
+
+        bs.execute_tenant_scoped = fake
+        refused = None
+        try:
+            bs.lock_binding("s", context, binding_id, wait_ms=90000, hold_ms=60000)
+        except bs.GatewayAliasBindingError as exc:
+            refused = exc.code
+        finally:
+            bs.execute_tenant_scoped = saved
+        settings = [params for _o, _s, params in ran[:3]]
+        lock_sql = render(ran[3][1]) if len(ran) == 4 else ""
+        check(
+            f"sql lock: the bounds are set transaction-locally, then this organization's row is locked by id (found={found is not None})",
+            settings
+            == [
+                {"name": "lock_timeout", "value": "90000"},
+                {"name": "statement_timeout", "value": "95000"},
+                {"name": "idle_in_transaction_session_timeout", "value": "60000"},
+            ]
+            and all(o == org for o, _s, _p in ran)
+            and f"gateway_alias_bindings.organization_id = '{org}'" in lock_sql
+            and f"gateway_alias_bindings.id = '{binding_id}'" in lock_sql
+            and "FOR UPDATE" in lock_sql
+            and "lower(" not in lock_sql
+            and refused == (None if found is not None else "not_found"),
+        )
+
+    # residue_bindings: the audit query reads this organization's audit rows for this binding
+    audits: list[Any] = []
+
+    class Rows(list):
+        def scalar(self) -> Any:
+            return None
+
+    def fake_rows(session: Any, organization_id: Any, statement: Any) -> Any:
+        audits.append(statement)
+        return Rows([(binding_id, "gateway_model_residue")]) if len(audits) == 1 else Rows()
+
+    bs.execute_tenant_scoped = fake_rows
+    try:
+        pending = bs.residue_bindings("s", context, DEPLOYMENT)
+    finally:
+        bs.execute_tenant_scoped = saved
+    audit_sql = render(audits[1]) if len(audits) == 2 else ""
+    check(
+        "sql lock: the residue audit query reads this organization's gateway_alias_binding audit rows for this binding, latest first",
+        pending == [binding_id]
+        and f"audit_events.organization_id = '{org}'" in audit_sql
+        and "audit_events.resource_type = 'gateway_alias_binding'" in audit_sql
+        and f"audit_events.resource_id = '{binding_id}'" in audit_sql
+        and "ORDER BY audit_events.created_at DESC" in audit_sql
+        and "LIMIT 1" in audit_sql,
+    )
+
+    # SqlRegistrationStore.locked: one tenant session, the bounds in ms, audits through the hold
+    calls: list[tuple[str, Any]] = []
+
+    @contextlib.contextmanager
+    def session_for(factory: Any, ctx: Any) -> Iterator[str]:
+        calls.append(("session", ctx.organization_id))
+        yield "session"
+
+    def lock(session: Any, ctx: Any, bid: Any, *, wait_ms: int, hold_ms: int) -> None:
+        calls.append(("lock", (session, ctx.organization_id, bid, wait_ms, hold_ms)))
+
+    def audit(session: Any, ctx: Any, actor: Any, *, binding_id: Any, action: str) -> None:
+        calls.append(("audit", (session, ctx.organization_id, binding_id, action)))
+
+    saved_gb = (gb.tenant_scoped_session_for, gb.lock_binding, gb.audit_binding)
+    gb.tenant_scoped_session_for, gb.lock_binding, gb.audit_binding = session_for, lock, audit
+    store = gb.SqlRegistrationStore("factory", org, request_id="r")
+    try:
+        with store.locked(binding_id, wait_s=1.5, hold_s=2.0) as held:
+            held.audit(gr.RESIDUE_REMAINS)
+        mapped: dict[str, str] = {}
+        for sqlstate in ("55P03", "57014", "25P03", "23505"):
+
+            def failing(*a: Any, sqlstate: str = sqlstate, **kw: Any) -> None:
+                orig = type("PgError", (Exception,), {"sqlstate": sqlstate})()
+                raise DBAPIError("SELECT 1", {}, orig)
+
+            gb.lock_binding = failing
+            try:
+                with store.locked(binding_id, wait_s=1, hold_s=1):
+                    pass
+                mapped[sqlstate] = "entered"
+            except StoreUnavailable:
+                mapped[sqlstate] = "store_unavailable"
+            except DBAPIError:
+                mapped[sqlstate] = "raised"
+    finally:
+        gb.tenant_scoped_session_for, gb.lock_binding, gb.audit_binding = saved_gb
+    check(
+        "sql lock: the SQL store locks in its tenant session with the bounds in ms and audits through the held row",
+        calls
+        == [
+            ("session", org),
+            ("lock", ("session", org, binding_id, 1500, 2000)),
+            ("audit", ("session", org, binding_id, gr.RESIDUE_REMAINS)),
+        ]
+        + [("session", org)] * 4,
+    )
+    check(
+        f"sql lock: the lock's own bounds (55P03, 57014, 25P03) are StoreUnavailable; any other database error is raised as is ({mapped})",
+        mapped
+        == {
+            "55P03": "store_unavailable",
+            "57014": "store_unavailable",
+            "25P03": "store_unavailable",
+            "23505": "raised",
+        },
+    )
+
+
 def main() -> None:
     for fn in (
         test_adv1,
@@ -1024,6 +1313,8 @@ def main() -> None:
         test_row_lock_orders_the_audits,
         test_lock_bounds,
         test_lock_stays_off_the_api,
+        test_exact_states_and_codes,
+        test_sql_lock,
     ):
         fn()
     if FAILURES:
