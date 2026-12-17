@@ -38,11 +38,12 @@
     },
     "LiteLLMConnectionUpdateRequest": {
       "type": "object",
-      "description": "Any non-empty subset of name/base_url/secret_ref.",
+      "description": "Any non-empty subset of name/base_url/secret_ref/management_secret_ref. management_secret_ref (FTF-1006-P3a) references a proxy_admin user's key, used only to register and unregister models with the gateway; never echoed back.",
       "properties": {
         "name": { "$ref": "#/$defs/ConnectionName" },
         "base_url": { "$ref": "#/$defs/BaseUrl" },
-        "secret_ref": { "$ref": "#/$defs/SecretRef" }
+        "secret_ref": { "$ref": "#/$defs/SecretRef" },
+        "management_secret_ref": { "$ref": "#/$defs/SecretRef" }
       },
       "additionalProperties": false
     },

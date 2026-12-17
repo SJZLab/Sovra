@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -272,6 +273,15 @@ def build_direct_upload_router(
     ) -> JSONResponse:
         del organization_id
         payload = await _read_object(request, _CREATE_FIELDS, _CREATE_OPTIONAL_FIELDS)
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(_create_off_loop, ctx, project_id, payload)
+
+    def _create_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        payload: dict[str, Any],
+    ) -> JSONResponse:
         settings = _storage(storage_factory)
         try:
             connection_id = uuid.UUID(str(payload["dataset_source_connection_id"]))
@@ -387,6 +397,18 @@ def build_direct_upload_router(
     ) -> JSONResponse:
         del organization_id
         payload = await _read_object(request, frozenset({"part_numbers"}))
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(
+            _part_urls_off_loop, ctx, project_id, upload_session_id, payload
+        )
+
+    def _part_urls_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        upload_session_id: uuid.UUID,
+        payload: dict[str, Any],
+    ) -> JSONResponse:
         record = load(ctx, project_id, upload_session_id)
         if record.status != "open":
             raise HTTPException(status_code=409, detail="upload_session_not_open")
@@ -432,6 +454,18 @@ def build_direct_upload_router(
     ) -> JSONResponse:
         del organization_id
         payload = await _read_object(request, frozenset({"dataset_name"}))
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(
+            _finalize_off_loop, ctx, project_id, upload_session_id, payload
+        )
+
+    def _finalize_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        upload_session_id: uuid.UUID,
+        payload: dict[str, Any],
+    ) -> JSONResponse:
         dataset_name = payload["dataset_name"]
         # Validated before any storage work: a name the store would refuse must
         # not leave a completed-but-unrecorded object behind.

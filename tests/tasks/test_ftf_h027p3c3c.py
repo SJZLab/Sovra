@@ -17,6 +17,10 @@ Criteria:
   template's own pattern; the render refusals include near-miss host names and addresses; PB10
   asks MLflow (a reused engine on internal networks only, no resolver option) as well; the
   runbook states the engine version the loopback resolver relies on.
+- FTF-H027P3C3C-PINS (certifier advisory J1): the table's section 3 "Pinned unreached" column for
+  each placement equals the evidence pins the placement tests carry (EVIDENCE_UNREACHED in
+  test_internal_placement.py and test_internal_production.py), and the compact row lists
+  `secrets` as empty exactly when infra/internal/boundary.json declares nothing there.
 - FTF-H027P3C3C-TABLE: the closure table (docs/certifications/ftf-h027-closure.md) names every
   slice, every manifest destination per placement, and every open item with its follow-up id.
 
@@ -28,6 +32,8 @@ Run directly: uv run python3 tests/tasks/test_ftf_h027p3c3c.py
 
 from __future__ import annotations
 
+import ast
+import json
 import os
 import re
 import shutil
@@ -253,6 +259,100 @@ DNS_FAULTS: list[tuple[str, str, str, str]] = [
 ]
 
 
+COMPACT_MANIFEST = ROOT / "infra" / "internal" / "boundary.json"
+
+
+def _pins(text: str) -> dict[str, dict[str, str]] | None:
+    for node in ast.parse(text).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, value = node.target, node.value
+        else:
+            continue
+        if isinstance(target, ast.Name) and target.id == "EVIDENCE_UNREACHED":
+            pins: dict[str, dict[str, str]] = ast.literal_eval(value)
+            return pins
+    return None
+
+
+def _row(text: str, placement: str) -> list[str] | None:
+    for line in text.splitlines():
+        if line.startswith(f"| {placement} |"):
+            return [c.strip() for c in line.strip().strip("|").split("|")]
+    return None
+
+
+def pins_problems(table: str, placement: str, production: str, manifest: str) -> list[str]:
+    found: list[str] = []
+    for name, test_text in (("compact", placement), ("chart", production)):
+        row = _row(table, name)
+        pins = _pins(test_text)
+        if row is None or len(row) < 4 or pins is None:
+            found.append(f"{name}: no section 3 row or no EVIDENCE_UNREACHED pin")
+            continue
+        column = row[3]
+        stated = set(re.findall(r"\b([a-z]+)/([a-z][a-z0-9-]*)\b", column))
+        pinned = {
+            (check.removesuffix("_routed"), dest) for check, dests in pins.items() for dest in dests
+        }
+        if stated != pinned:
+            found.append(
+                f"{name}: the table states {sorted(stated)}, the pins are {sorted(pinned)}"
+            )
+        if not pinned and not column.startswith("none"):
+            found.append(f"{name}: nothing is pinned but the table does not say none")
+    try:
+        secrets = json.loads(manifest)["surfaces"]["secrets"]
+    except (ValueError, KeyError, TypeError):
+        secrets = None
+    row = _row(table, "compact")
+    empty = re.search(r"Empty: ([^|]*)", row[2]) if row and len(row) > 2 else None
+    listed = empty is not None and re.search(r"\bsecrets\b", empty.group(1)) is not None
+    if (secrets == []) != listed:
+        found.append(
+            f"compact: boundary.json secrets is {secrets!r}, the table's empty list says {listed}"
+        )
+    return found
+
+
+PINS_FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "table",
+        "the chart row names a destination nothing pins",
+        r"\| secrets/openbao at L05 only",
+        "| secrets/openbao and identity/identity-provider at L05 only",
+    ),
+    (
+        "table",
+        "the chart row drops the OpenBao pin",
+        r"\| secrets/openbao at L05 only",
+        "| none at L05",
+    ),
+    ("table", "the compact row claims a pin", r"\| none \(PB9,", "| secrets/openbao (PB9,"),
+    (
+        "placement",
+        "the compact test pins OpenBao again",
+        r"EVIDENCE_UNREACHED: dict\[str, dict\[str, str\]\] = \{\}",
+        'EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:name_not_resolved"}}',
+    ),
+    (
+        "production",
+        "the chart test pins the gateway again",
+        r'    "secrets_routed": \{"openbao": "unreachable:timed_out"\},\n',
+        '    "secrets_routed": {"openbao": "unreachable:timed_out"},\n'
+        '    "gateway_routed": {"litellm": "unreachable:tls_other"},\n',
+    ),
+    (
+        "manifest",
+        "the compact manifest declares OpenBao again",
+        r'"secrets": \[\],',
+        '"secrets": [{"name": "openbao", "scheme": "http", "host": "openbao", "port": 8200,'
+        ' "network": "10.231.4.0/24"}],',
+    ),
+]
+
+
 def table_problems(text: str) -> list[str]:
     found: list[str] = []
     rows = [line for line in text.splitlines() if line.startswith("| ")]
@@ -318,6 +418,22 @@ def main() -> int:
             count == 1 and bool(reported),
         )
     table = TABLE.read_text(encoding="utf-8")
+    pin_texts = {
+        "table": table,
+        "placement": dns["placement"],
+        "production": dns["production"],
+        "manifest": COMPACT_MANIFEST.read_text(encoding="utf-8"),
+    }
+    found = pins_problems(**pin_texts)
+    check("FTF-H027P3C3C-PINS", f"section 3 equals the placement pins ({found})", not found)
+    for which, description, pattern, replacement in PINS_FAULTS:
+        mutated, count = re.subn(pattern, replacement, pin_texts[which])
+        reported = pins_problems(**{**pin_texts, which: mutated}) if count == 1 else []
+        check(
+            "FTF-H027P3C3C-FAULT",
+            f"fault -> RED: {description} ({count} match; {reported[:1]})",
+            count == 1 and bool(reported),
+        )
     found = table_problems(table)
     check("FTF-H027P3C3C-TABLE", f"the closure table is complete ({found})", not found)
     for description, pattern, replacement in TABLE_FAULTS:
@@ -346,7 +462,7 @@ def main() -> int:
         print("\n".join(FAILURES))
         print(f"FTF-H027-P3c-3c: {len(FAILURES)} failure(s)")
         return 1
-    total = len(CSP_FAULTS) + len(DNS_FAULTS) + len(TABLE_FAULTS)
+    total = len(CSP_FAULTS) + len(DNS_FAULTS) + len(PINS_FAULTS) + len(TABLE_FAULTS)
     print(f"FTF-H027-P3c-3c: all checks passed ({total} faults RED)")
     return 0
 
