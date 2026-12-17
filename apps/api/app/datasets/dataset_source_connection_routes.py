@@ -260,8 +260,10 @@ def build_dataset_source_connection_router(
         except DatasetSourceConnectionConfigurationError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except DatasetSourceConnectionConfigInvalidError as exc:
-            # FTF-H012-P5-F1: the same code ingestion start uses; nothing was stored.
-            raise HTTPException(status_code=422, detail="source_config_invalid") from exc
+            # FTF-H012-P5-F1: the validator's own code (source_config_invalid or
+            # trace_time_range_invalid), exactly what the ingestion start answers for the same
+            # config; nothing was stored.
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(body, status_code=201)

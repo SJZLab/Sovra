@@ -1269,7 +1269,8 @@ def _run(migration_url: str, app_password: str) -> None:
                 and nothing_stored(created["id"]),
             )
         # FTF-H012-P5-F1: the config is checked at create, before anything is stored, so this
-        # range is now refused there (it was refused at ingestion start before). Ingestion start
+        # range is now refused there, with the same code the ingestion start answered (moved
+        # earlier, same code; tests/tasks/test_ftf_h012_p5_f1.py SPECIFIC). Ingestion start
         # still checks the stored config (parse_rest_source_grant): on a legacy S3 row by
         # tests/integration/test_ftf_h012_p1_s3_ingestion.py, and for REST configs by the parser
         # proofs (tests/tasks/test_ftf_h012_p4.py: trace_time_range_invalid).
@@ -1289,8 +1290,9 @@ def _run(migration_url: str, app_password: str) -> None:
             admin,
         )
         check(
-            f"L7 a range that ends before it starts is refused at create ({status}, {answer})",
-            status == 422 and answer == {"detail": "source_config_invalid"},
+            f"L7 a range that ends before it starts is refused at create, 422"
+            f" trace_time_range_invalid ({status}, {answer})",
+            status == 422 and answer == {"detail": "trace_time_range_invalid"},
         )
 
         # ---- L8: 429 ------------------------------------------------------------------------------

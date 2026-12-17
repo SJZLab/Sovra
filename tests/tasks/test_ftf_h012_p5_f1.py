@@ -6,15 +6,17 @@ only at the ingestion start (422 `source_config_invalid`). Now:
 
 - VALIDATE: `validate_s3_source_config`, `validate_postgres_source_config` and
   `validate_rest_source_config` accept exactly what the grant parsers accept (the certified
-  FTF-H012 P1-P3 proofs' own configs) and refuse each malformed vector with
-  `source_config_invalid`. The grant parsers call them, so the two can never disagree: every
-  vector gives the same verdict from the validator and from the parser with a valid credential.
+  FTF-H012 P1-P3 proofs' own configs) and refuse each malformed vector with the parser's own
+  code: `source_config_invalid`, or `trace_time_range_invalid` for a trace time range. The
+  grant parsers call them, so the two can never disagree: every vector gives the same verdict
+  from the validator and from the parser with a valid credential.
 - GATE: `create_dataset_source_connection` refuses a malformed config with
   `DatasetSourceConnectionConfigInvalidError` before anything is written: no secret-manager
   write, no row, no audit event. An absent config is still allowed; a type with no connector
   (`upload`) is not checked. A valid config is stored as before.
-- ROUTE: the create route maps that refusal to 422 `source_config_invalid` (the code the
-  ingestion start uses), ahead of the generic 400 for other validation errors.
+- ROUTE: the create route answers that refusal as 422 with the validator's own code, the same
+  code the ingestion start answers for that config (moved earlier, same code), ahead of the
+  generic 400 for other validation errors.
 - LEGACY: the ingestion start still parses the stored config (a config stored before this check
   is still refused there); the live proof is tests/integration/test_ftf_h012_p1_s3_ingestion.py.
 
@@ -172,6 +174,65 @@ MALFORMED: list[tuple[str, str, object]] = [
 ]
 
 
+# (source type, label, config, the specific code both the create check and the parser give)
+SPECIFIC: list[tuple[str, str, object, str]] = [
+    (
+        "agent_traces",
+        "a range that ends before it starts",
+        {
+            **TRACE_CONFIG,
+            "time_range": {
+                "start": TRACE_CONFIG["time_range"]["end"],
+                "end": TRACE_CONFIG["time_range"]["start"],
+            },
+        },
+        "trace_time_range_invalid",
+    ),
+    (
+        "production_conversations",
+        "an empty range",
+        {
+            **TRACE_CONFIG,
+            "time_range": {
+                "start": TRACE_CONFIG["time_range"]["start"],
+                "end": TRACE_CONFIG["time_range"]["start"],
+            },
+        },
+        "trace_time_range_invalid",
+    ),
+    (
+        "agent_traces",
+        "a range longer than the maximum",
+        {
+            **TRACE_CONFIG,
+            "time_range": {"start": "2020-01-01T00:00:00Z", "end": "2026-12-01T00:00:00Z"},
+        },
+        "trace_time_range_invalid",
+    ),
+    (
+        "agent_traces",
+        "a range with no time zone",
+        {
+            **TRACE_CONFIG,
+            "time_range": {"start": "2026-11-01T00:00:00", "end": "2026-12-01T00:00:00"},
+        },
+        "trace_time_range_invalid",
+    ),
+    (
+        "agent_traces",
+        "a range that is not an object",
+        {**TRACE_CONFIG, "time_range": ["2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z"]},
+        "trace_time_range_invalid",
+    ),
+    (
+        "production_conversations",
+        "a range with an extra key",
+        {**TRACE_CONFIG, "time_range": {**TRACE_CONFIG["time_range"], "step": "1d"}},
+        "trace_time_range_invalid",
+    ),
+]
+
+
 def _parse(source_type: str, config: object, credential: str) -> object:
     if source_type in s3.S3_SOURCE_TYPES:
         return s3.parse_s3_source_grant(config, credential)
@@ -199,13 +260,14 @@ def validate_problems() -> list[str]:
         parsed = _code(partial(_parse, source_type, valid, credential))
         if parsed is not None:
             found.append(f"{source_type}: the parser refuses the valid config ({parsed})")
-    for source_type, label, malformed in MALFORMED:
+    vectors = [(t, label, c, "source_config_invalid") for t, label, c in MALFORMED] + SPECIFIC
+    for source_type, label, malformed, expected in vectors:
         code = _code(partial(crud.validate_connection_config, source_type, malformed))
-        if code != "invalid:source_config_invalid":
-            found.append(f"{source_type} {label}: the create check gave {code}")
+        if code != f"invalid:{expected}":
+            found.append(f"{source_type} {label}: the create check gave {code}, not {expected}")
         parsed = _code(partial(_parse, source_type, malformed, VALID[source_type][1]))
-        if parsed != "source_config_invalid":
-            found.append(f"{source_type} {label}: the parser gave {parsed} (the two disagree)")
+        if parsed != expected:
+            found.append(f"{source_type} {label}: the parser gave {parsed}, not {expected}")
     # A type with no connector is not checked here, and neither is a type spelled any other way
     # than exactly (the schema refuses those): the match is on the value as written.
     for source_type in (
@@ -293,6 +355,10 @@ def gate_problems() -> list[str]:
         refusal, written = _create(source_type, config)
         if refusal != "source_config_invalid" or written:
             found.append(f"{source_type} {label}: create gave {refusal}, wrote {written}")
+    for source_type, label, config, expected in SPECIFIC[::2]:
+        refusal, written = _create(source_type, config)
+        if refusal != expected or written:
+            found.append(f"{source_type} {label}: create gave {refusal}, wrote {written}")
     for source_type, (config, _) in VALID.items():
         refusal, written = _create(source_type, config)
         if refusal is not None or written != ["secret", "audit", "row"]:
@@ -310,10 +376,11 @@ def route_problems(routes: str, crud_text: str, service: str) -> list[str]:
     found: list[str] = []
     mapped = (
         "        except DatasetSourceConnectionConfigInvalidError as exc:\n"
-        "            # FTF-H012-P5-F1: the same code ingestion start uses; nothing was"
-        " stored.\n"
-        '            raise HTTPException(status_code=422, detail="source_config_invalid")'
-        " from exc\n"
+        "            # FTF-H012-P5-F1: the validator's own code (source_config_invalid or\n"
+        "            # trace_time_range_invalid), exactly what the ingestion start answers"
+        " for the same\n"
+        "            # config; nothing was stored.\n"
+        "            raise HTTPException(status_code=422, detail=str(exc)) from exc\n"
         "        except ValueError as exc:\n"
         "            raise HTTPException(status_code=400, detail=str(exc)) from exc\n"
         "        return JSONResponse(body, status_code=201)"
@@ -342,8 +409,14 @@ TEXT_FAULTS: list[tuple[str, str, str, str]] = [
     (
         "routes",
         "the refusal left to the generic 400",
-        r"status_code=422, detail=\"source_config_invalid\"",
-        'status_code=400, detail="x"',
+        r"status_code=422, detail=str\(exc\)\) from exc\n        except ValueError",
+        "status_code=400, detail=str(exc)) from exc\n        except ValueError",
+    ),
+    (
+        "routes",
+        "the specific code replaced by the generic one at create",
+        r"status_code=422, detail=str\(exc\)\) from exc\n        except ValueError",
+        'status_code=422, detail="source_config_invalid") from exc\n        except ValueError',
     ),
     (
         "crud",
