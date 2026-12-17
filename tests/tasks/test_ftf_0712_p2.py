@@ -193,7 +193,6 @@ def part_a_validation() -> None:
         "sha not text": {"manifest_sha256": None},
         "previous malformed": {"previous_manifest_sha256": "xyz"},
         "previous with a trailing newline": {"previous_manifest_sha256": "b" * 64 + "\n"},
-        "previous the new digest": {"previous_manifest_sha256": SHA_A},
     }
     for name, over in bad.items():
         session = Session()

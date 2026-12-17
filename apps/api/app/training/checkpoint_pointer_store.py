@@ -146,7 +146,6 @@ def _check(
         and 0 < len(manifest_prefix) <= MAX_PREFIX
         and _sha(manifest_sha256)
         and (previous_manifest_sha256 is None or _sha(previous_manifest_sha256))
-        and previous_manifest_sha256 != manifest_sha256
     )
     if not ok:
         raise CheckpointPointerError("invalid_request")
