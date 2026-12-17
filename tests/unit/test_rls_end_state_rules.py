@@ -109,6 +109,7 @@ def _rights(plans=None, **over):
         "probes": {name: "read" for name in plans},
         "skipped": {},
         "system_grants": [],
+        "owned": [],
         "create_grants": [],
         "exempt_grants": [],
     }
@@ -1046,6 +1047,19 @@ WORKER_CASES = [
         lambda s: _login(s, "sovra_upload_sweeper", exempt_grants=[("alembic_version", "SELECT")]),
         "alembic_version: exempt table, but sovra_upload_sweeper holds SELECT",
     ),
+    # GOV-F13 review: an owner may alter or drop what it owns, and a policy that calls it
+    (
+        lambda s: _login(s, "sovra_worker", owned=["function end_state_narrow()"]),
+        "the application role sovra_worker owns function end_state_narrow()",
+    ),
+    (
+        lambda s: _app(s)["owned"].append("function end_state_narrow()"),
+        "the application role sovra_app owns function end_state_narrow()",
+    ),
+    (
+        lambda s: _login(s, "sovra_upload_sweeper", owned=["large object 424242"]),
+        "the application role sovra_upload_sweeper owns large object 424242",
+    ),
     (
         # a role that exists but whose rights collect() did not read is never a silent pass
         lambda s: s["roles"].append(_role("sovra_worker", login=True)),
@@ -1506,6 +1520,10 @@ def test_a_role_with_only_column_select_is_probed_on_its_granted_columns():
     """GOV-F13: a table is never skipped when the role may read it, whatever its grant's form."""
     right = {"select_all": False, "select_columns": [], "delete": False, "update_column": None}
     assert es._probe_sql("public.t", right) is None
+    assert es._probe_sql("public.t", {**right, "select_columns": ["ctid"]}) == (
+        "read",
+        "SELECT ctid FROM public.t",
+    )
     assert es._probe_sql("public.t", {**right, "select_columns": ["id", '"Org"']}) == (
         "read",
         'SELECT id, "Org" FROM public.t',
@@ -1552,6 +1570,9 @@ def test_the_rights_are_read_for_each_application_role_that_exists():
     assert "for role in APP_ROLES if role in existing" in source
     assert 'SET LOCAL ROLE "{role}"' in inspect.getsource(es._collect_rights)
     # column grants count: any column SELECT, the first updatable column, every privilege held
+    assert "a.attnum <> 0" in es._COLUMNS  # system columns (ctid) count as readable columns
+    assert es.TABLE_RIGHTS_SQL.count(f"FROM {es._COLUMNS}") == 2
+    assert "s.deptype = 'o'" in es.OWNED_SQL and "to_regrole(:role)" in es.OWNED_SQL
     for needle in (
         "has_column_privilege(r.oid, c.oid, a.attnum, 'SELECT')",
         "has_column_privilege(r.oid, c.oid, a.attnum, 'UPDATE')",

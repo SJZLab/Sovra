@@ -18,15 +18,26 @@ Backends are those Sovra actually uses (CLAUDE.md DATASTORE_BACKENDS):
                      ALTER TABLE <name> FORCE ROW LEVEL SECURITY
                      CREATE POLICY ... ON <name>
                    and no policy on it may be `USING (true)`.
-                   For a table created by `upgrade()`, the ENABLE, FORCE and
-                   CREATE POLICY statements count only where `upgrade()` runs
-                   them: its own body, a module-level function it calls (at
-                   any depth, never `downgrade()`), or a module-level constant
-                   those read. Comments never count. A migration whose
-                   `upgrade()` cannot be read (no single module-level
-                   `def upgrade`, or a file that does not parse) is a finding.
-                   (GOV-F13: a migration that dropped FORCE from upgrade() but
-                   re-issued it in downgrade() passed.)
+                   The ENABLE, FORCE and CREATE POLICY statements count only
+                   when `upgrade()` executes them: a string passed to an
+                   `.execute(...)` call in its live statements, or in those of
+                   a module-level function it calls (at any depth, never
+                   `downgrade()`), written there or reached from there through
+                   a local variable, a module-level constant or a helper's
+                   `return`. A docstring, comment, bare string, `assert`, a
+                   branch behind a constant test (`if False:`), code after
+                   `return`, and a function defined inside never count
+                   (_executed_sql). Only a table that `downgrade()` alone
+                   creates is read from the whole file. A migration whose
+                   `upgrade` the gate cannot be sure of (not exactly one plain,
+                   undecorated module-level `def upgrade`, anything else that
+                   binds or rebinds the name, `exec`/`eval`, or a file that
+                   does not parse) is a finding. (GOV-F13: a migration that
+                   dropped FORCE from upgrade() but re-issued it in downgrade()
+                   passed.) Known limits: a branch behind a runtime condition,
+                   an `except` handler and a loop that never iterates are read
+                   as running; a non-literal `for` iterable is not expanded
+                   (its statements then fail closed).
                    A `create_table` whose name cannot be resolved is itself a
                    finding: the gate never passes a table it could not name.
   s3_identity   -- SeaweedFS/S3 identity files must not define an `anonymous`
@@ -49,12 +60,10 @@ from __future__ import annotations
 
 import argparse
 import ast
-import io
 import json
 import pathlib
 import re
 import sys
-import tokenize
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 MIGRATIONS_GLOB = "apps/api/alembic/versions/*.py"
@@ -126,96 +135,284 @@ def _resolve_name_constants(
     return text, unresolved
 
 
-def _without_comments(text: str) -> str:
-    """`text` with every Python comment blanked (positions kept), so a commented-out statement
-    never counts as one that runs. Text that does not tokenize is returned unchanged (the
-    caller's ast parse then reports it)."""
-    lines = text.splitlines(keepends=True)
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
-    except (tokenize.TokenError, SyntaxError):
-        return text
-    for tok in reversed(tokens):
-        if tok.type == tokenize.COMMENT:
-            (row, start), (_, end) = tok.start, tok.end
-            line = lines[row - 1]
-            lines[row - 1] = line[:start] + " " * (end - start) + line[end:]
-    return "".join(lines)
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_NAMESPACE_CALLS = frozenset({"globals", "vars", "locals"})
+_NAMESPACE_WRITES = frozenset(
+    {"update", "setdefault", "__setitem__", "__delitem__", "pop", "clear"}
+)
 
 
-def _upgrade_source(text: str) -> tuple[str | None, str | None]:
-    """The source `upgrade()` runs: its own body, every module-level function it calls by name
-    (at any depth; `downgrade` never), and every module-level assignment those functions read.
-    Comments are blanked. Returns (source, None), or (None, reason) when no single module-level
-    `def upgrade` can be read."""
+def _upgrade_binding_problem(tree: ast.Module) -> str | None:
+    """Why the `upgrade` alembic runs may not be the one plain module-level `def upgrade()` the
+    gate reads, or None. Anything else that could bind or rebind the name is refused: a decorator,
+    a second definition, a definition nested in a module-level if/try/with, any assignment, walrus,
+    import, `for`/`with`/`except`/`match` target or `global`/`nonlocal` naming it, a write into
+    `globals()`/`vars()`/`locals()` that names it or a computed key, `setattr`/`delattr` with that
+    or a computed name, and `exec`/`eval`/`compile` anywhere in the file."""
+    defs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "upgrade"]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            if node.name == "upgrade" and not any(node is d for d in defs):
+                return "defines `upgrade` other than as one plain module-level function"
+        elif isinstance(node, ast.Name) and node.id == "upgrade":
+            if not isinstance(node.ctx, ast.Load):
+                return "assigns or deletes the name `upgrade`"
+        elif isinstance(node, ast.alias) and (node.asname or node.name) == "upgrade":
+            return "imports a name as `upgrade`"
+        elif isinstance(node, ast.ExceptHandler) and node.name == "upgrade":
+            return "binds `upgrade` in an except clause"
+        elif isinstance(node, ast.MatchAs | ast.MatchStar) and node.name == "upgrade":
+            return "binds `upgrade` in a match pattern"
+        elif isinstance(node, ast.MatchMapping) and node.rest == "upgrade":
+            return "binds `upgrade` in a match pattern"
+        elif isinstance(node, ast.Global | ast.Nonlocal) and "upgrade" in node.names:
+            return "declares `upgrade` global or nonlocal"
+        elif isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
+            namespace = node.value
+            if (
+                isinstance(namespace, ast.Call)
+                and isinstance(namespace.func, ast.Name)
+                and namespace.func.id in _NAMESPACE_CALLS
+            ):
+                key = node.slice
+                if not (isinstance(key, ast.Constant) and key.value != "upgrade"):
+                    return f"writes `upgrade` (or a computed name) into {namespace.func.id}()"
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in {"exec", "eval", "compile"}:
+                return f"calls {func.id}()"
+            if isinstance(func, ast.Name) and func.id in {"setattr", "delattr"}:
+                name = node.args[1] if len(node.args) > 1 else None
+                if not (isinstance(name, ast.Constant) and name.value != "upgrade"):
+                    return f"calls {func.id}() with `upgrade` or a computed name"
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr in _NAMESPACE_WRITES
+                and isinstance(func.value, ast.Call)
+                and isinstance(func.value.func, ast.Name)
+                and func.value.func.id in _NAMESPACE_CALLS
+            ):
+                return f"changes {func.value.func.id}() with .{func.attr}()"
+    if len(defs) != 1:
+        return f"defines `upgrade` {len(defs)} times at module level, not once"
+    if defs[0].decorator_list:
+        return "decorates `upgrade` (a decorator can replace the function alembic runs)"
+    return None
+
+
+def _literal_names(node: ast.expr) -> list[str] | None:
+    """The strings of a literal tuple or list of strings, else None."""
+    if isinstance(node, ast.Tuple | ast.List) and all(
+        isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts
+    ):
+        return [e.value for e in node.elts if isinstance(e, ast.Constant)]
+    return None
+
+
+def _string_text(node: ast.Constant | ast.JoinedStr, text: str) -> str:
+    """The SQL a string node holds: a literal's value; an f-string's literal parts with each
+    replacement field kept as `{<its source>}` (so `{TABLE}` resolves like a constant)."""
+    if isinstance(node, ast.Constant):
+        return str(node.value)
+    parts = []
+    for value in node.values:
+        if isinstance(value, ast.Constant):
+            parts.append(str(value.value))
+        elif isinstance(value, ast.FormattedValue):
+            parts.append("{" + (ast.get_source_segment(text, value.value) or "") + "}")
+    return "".join(parts)
+
+
+def _executed_sql(text: str, tree: ast.Module, upgrade: ast.FunctionDef) -> list[str]:
+    """The SQL strings `upgrade()` really passes to an `.execute(...)` call (op.execute,
+    connection.execute, bind.execute; a `sa.text(...)` inside one counts through it).
+
+    A string counts when it is part of such a call's argument: written there, or reached from
+    there through a local variable of the same function, a module-level constant, or the
+    `return` of a module-level function the argument calls. The calls counted are those in the
+    live statements of `upgrade()` and, at any depth, of each module-level function a live
+    statement calls (never `downgrade()`). Not live: a docstring or any other string-only
+    statement (never an argument), an `assert`, a branch behind a constant test (`if False:`,
+    `while 0:`, `x if False else y`, `False and ...`), a statement after `return`/`raise`/
+    `break`/`continue` in its block, and the body of a function, class or lambda defined inside
+    (fail-closed: what only such a body runs does not count). A string inside a literal
+    `for <name> in ("a", "b"):` loop is counted once per name, `{<name>}` replaced."""
+    functions = {
+        n.name: n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name != "downgrade"
+    }
+    module_values: dict[str, list[ast.expr]] = {}
+    for n in tree.body:
+        if isinstance(n, ast.Assign | ast.AnnAssign) and n.value is not None:
+            for target in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                if isinstance(target, ast.Name):
+                    module_values.setdefault(target.id, []).append(n.value)
+
+    found: list[str] = []
+    produced: set[int] = set()
+    ran: set[str] = set()
+
+    def local_values(fn: ast.AST) -> dict[str, list[ast.expr]]:
+        values: dict[str, list[ast.expr]] = {}
+        pending = list(ast.iter_child_nodes(fn))
+        while pending:
+            node = pending.pop()
+            if isinstance(node, _SCOPES):
+                continue
+            if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign) and node.value:
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    if isinstance(target, ast.Name):
+                        values.setdefault(target.id, []).append(node.value)
+            pending.extend(ast.iter_child_nodes(node))
+        return values
+
+    def produce(
+        expr: ast.AST, local: dict[str, list[ast.expr]], loops: list[tuple[str, list[str]]]
+    ) -> None:
+        pending: list[ast.AST] = [expr]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.Lambda) or id(node) in produced:
+                continue
+            produced.add(id(node))
+            if isinstance(node, ast.Constant | ast.JoinedStr) and (
+                isinstance(node, ast.JoinedStr) or isinstance(node.value, str)
+            ):
+                sql = [_string_text(node, text)]
+                for var, names in loops:
+                    if "{" + var + "}" in "".join(sql):
+                        sql = [s.replace("{" + var + "}", n) for s in sql for n in names]
+                found.extend(sql)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                for value in local.get(node.id) or module_values.get(node.id, []):
+                    produce(value, local if node.id in local else {}, loops)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                helper = functions.get(node.func.id)
+                if helper is not None:
+                    for ret in ast.walk(helper):
+                        if isinstance(ret, ast.Return) and ret.value is not None:
+                            produce(ret.value, local_values(helper), [])
+            if isinstance(node, ast.JoinedStr):  # its literal parts are in its own text
+                pending.extend(v.value for v in node.values if isinstance(v, ast.FormattedValue))
+            else:
+                pending.extend(ast.iter_child_nodes(node))
+
+    def run(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if fn.name in ran:
+            return
+        ran.add(fn.name)
+        local = local_values(fn)
+
+        def visit_expr(node: ast.AST, loops: list[tuple[str, list[str]]]) -> None:
+            if isinstance(node, _SCOPES):
+                return
+            if isinstance(node, ast.IfExp) and isinstance(node.test, ast.Constant):
+                visit_expr(node.body if node.test.value else node.orelse, loops)
+                return
+            if isinstance(node, ast.BoolOp):
+                for value in node.values:
+                    visit_expr(value, loops)
+                    if isinstance(value, ast.Constant) and (
+                        bool(value.value) is isinstance(node.op, ast.Or)
+                    ):
+                        break  # `False and ...` / `True or ...`: the rest never runs
+                return
+            if isinstance(node, ast.Call):
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else None
+                if name == "execute":
+                    for argument in [*node.args, *(k.value for k in node.keywords)]:
+                        produce(argument, local, loops)
+                if isinstance(node.func, ast.Name) and node.func.id in functions:
+                    run(functions[node.func.id])
+            for child in ast.iter_child_nodes(node):
+                visit_expr(child, loops)
+
+        def visit_block(body: list[ast.stmt], loops: list[tuple[str, list[str]]]) -> None:
+            for stmt in body:
+                if isinstance(stmt, ast.Assert | ast.FunctionDef | ast.AsyncFunctionDef):
+                    pass
+                elif isinstance(stmt, ast.ClassDef):
+                    pass
+                elif isinstance(stmt, ast.If | ast.While):
+                    if isinstance(stmt.test, ast.Constant):
+                        taken = bool(stmt.test.value)
+                        visit_block(stmt.body if taken else stmt.orelse, loops)
+                        if isinstance(stmt, ast.While) and taken:
+                            visit_block(stmt.orelse, loops)
+                    else:
+                        visit_expr(stmt.test, loops)
+                        visit_block(stmt.body, loops)
+                        visit_block(stmt.orelse, loops)
+                elif isinstance(stmt, ast.For | ast.AsyncFor):
+                    visit_expr(stmt.iter, loops)
+                    names = _literal_names(stmt.iter)
+                    inner = loops
+                    if names is not None and isinstance(stmt.target, ast.Name):
+                        inner = [*loops, (stmt.target.id, names)]
+                    visit_block(stmt.body, inner)
+                    visit_block(stmt.orelse, loops)
+                elif isinstance(stmt, ast.With | ast.AsyncWith):
+                    for item in stmt.items:
+                        visit_expr(item.context_expr, loops)
+                    visit_block(stmt.body, loops)
+                elif isinstance(stmt, ast.Try | ast.TryStar):
+                    visit_block(stmt.body, loops)
+                    for handler in stmt.handlers:
+                        visit_block(handler.body, loops)
+                    visit_block(stmt.orelse, loops)
+                    visit_block(stmt.finalbody, loops)
+                elif isinstance(stmt, ast.Match):
+                    visit_expr(stmt.subject, loops)
+                    for case in stmt.cases:
+                        visit_block(case.body, loops)
+                else:
+                    for child in ast.iter_child_nodes(stmt):
+                        visit_expr(child, loops)
+                if isinstance(stmt, ast.Return | ast.Raise | ast.Break | ast.Continue):
+                    break  # nothing after it in this block runs
+
+        visit_block(fn.body, [])
+
+    run(upgrade)
+    return found
+
+
+def _upgrade_sql(text: str) -> tuple[str | None, str | None]:
+    """The SQL `upgrade()` executes (_executed_sql), joined one statement per line, or
+    (None, reason) when the gate cannot be sure which `upgrade` alembic runs."""
     try:
         tree = ast.parse(text)
     except SyntaxError as exc:
         return None, f"does not parse ({exc.msg}, line {exc.lineno})"
-    bindings = [
-        node
-        for node in tree.body
-        if (isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "upgrade")
-        or (
-            isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign)
-            and any(
-                isinstance(t, ast.Name) and t.id == "upgrade"
-                for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
-            )
-        )
-        or (
-            isinstance(node, ast.Import | ast.ImportFrom)
-            and any((a.asname or a.name) == "upgrade" for a in node.names)
-        )
-    ]
-    if len(bindings) != 1 or not isinstance(bindings[0], ast.FunctionDef):
-        return None, (
-            f"binds `upgrade` {len(bindings)} times at module level; exactly one "
-            "`def upgrade()` is needed for the gate to read what it runs"
-        )
-    functions = {
-        node.name: node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name != "downgrade"
-    }
-    assignments: dict[str, list[ast.stmt]] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign | ast.AnnAssign):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                for name in ast.walk(target):
-                    if isinstance(name, ast.Name):
-                        assignments.setdefault(name.id, []).append(node)
-    reached: list[ast.AST] = []
-    pending: list[ast.AST] = [bindings[0]]
-    while pending:
-        current = pending.pop()
-        if any(current is seen for seen in reached):
-            continue
-        reached.append(current)
-        for sub in ast.walk(current):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                if sub.id in functions:
-                    pending.append(functions[sub.id])
-                pending.extend(assignments.get(sub.id, []))
-    reached.sort(key=lambda n: getattr(n, "lineno", 0))
-    source = "\n".join(ast.get_source_segment(text, n) or "" for n in reached)
-    return _without_comments(source), None
+    problem = _upgrade_binding_problem(tree)
+    if problem:
+        return None, problem
+    upgrade = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "upgrade")
+    return "\n".join(_executed_sql(text, tree, upgrade)), None
 
 
-def _downgrade_tables(text: str, constants: dict[str, str]) -> set[str]:
-    """The tables a module-level `def downgrade()` creates in its own body."""
+def _restored_tables(text: str, constants: dict[str, str]) -> set[str]:
+    """The tables only `downgrade()` creates: named by a create statement inside a module-level
+    `def downgrade()` and by none anywhere else in the file (comments and strings included, so
+    a table upgrade() makes out of the gate's sight is never one of them)."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
         return set()
-    found: set[str] = set()
+
+    def tables(source: str) -> set[str]:
+        source = _expand_table_loops(_resolve_name_constants(source, constants)[0])
+        return set(CREATE_TABLE.findall(source)) | set(SQL_CREATE_TABLE.findall(source))
+
+    inside: set[str] = set()
+    outside = text
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == "downgrade":
-            body = _resolve_name_constants(ast.get_source_segment(text, node) or "", constants)[0]
-            body = _expand_table_loops(body)
-            found |= set(CREATE_TABLE.findall(body)) | set(SQL_CREATE_TABLE.findall(body))
-    return found
+            segment = ast.get_source_segment(text, node) or ""
+            inside |= tables(segment)
+            outside = outside.replace(segment, "")
+    return inside - tables(outside)
 
 
 def check_postgres_rls(root: pathlib.Path) -> list[str]:
@@ -235,28 +432,25 @@ def check_postgres_rls(root: pathlib.Path) -> list[str]:
                 "cannot resolve; use a string literal or a module-level string constant"
             )
         tables = set(CREATE_TABLE.findall(text)) | set(SQL_CREATE_TABLE.findall(text))
-        upgrade, unreadable = _upgrade_source(raw)
-        if unreadable:
-            if tables - escaped:
-                findings.append(f"{rel}: upgrade() cannot be read: {unreadable}")
-            upgrade = ""
-        # The statements upgrade() runs, with the same name resolution and loop expansion.
+        upgrade, unreadable = _upgrade_sql(raw)
+        if unreadable and tables - escaped:
+            findings.append(f"{rel}: upgrade() cannot be read: {unreadable}")
+        # The SQL upgrade() executes, with the same name resolution.
         constants = dict(NAME_CONSTANT.findall(raw))
-        upgrade = _expand_table_loops(_resolve_name_constants(upgrade or "", constants)[0])
-        created = set(CREATE_TABLE.findall(upgrade)) | set(SQL_CREATE_TABLE.findall(upgrade))
-        restored = _downgrade_tables(raw, constants) - created
+        executed = _resolve_name_constants(upgrade or "", constants)[0]
+        restored = _restored_tables(raw, constants)
         policy_re = r"CREATE POLICY\s+\w+\s+ON\s+{t}\b(.*?)[\"']\s*\)"
         for t in sorted(tables):
             if t in escaped:
                 continue
-            # A table is protected only by what upgrade() runs, unless downgrade() alone
+            # A table is protected only by what upgrade() executes, unless only downgrade()
             # (re)creates it: it then does not exist after the upgrade and is read as before.
-            scope, where = (text, "") if t in restored else (upgrade, " in upgrade()")
+            scope, where = (text, "") if t in restored else (executed, " in upgrade()")
             if not re.search(rf"ALTER TABLE\s+{t}\s+ENABLE ROW LEVEL SECURITY", scope, re.I):
                 findings.append(f"{rel}: table '{t}' has no ENABLE ROW LEVEL SECURITY{where}")
             if not re.search(rf"ALTER TABLE\s+{t}\s+FORCE ROW LEVEL SECURITY", scope, re.I):
                 findings.append(f"{rel}: table '{t}' has no FORCE ROW LEVEL SECURITY{where}")
-            if not re.search(policy_re.format(t=t), scope, re.I | re.S):
+            if not re.search(rf"CREATE POLICY\s+\w+\s+ON\s+{t}\b", scope, re.I):
                 findings.append(f"{rel}: table '{t}' has no CREATE POLICY{where}")
             policies = re.findall(policy_re.format(t=t), text, re.I | re.S)
             for body in policies:

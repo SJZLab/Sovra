@@ -24,10 +24,11 @@ Tables (ordinary and partitioned; `EXEMPT_TABLES` aside):
   ROLE`), and the plan must carry a row filter that reads the request's context (an expression
   the planner folds to `true` leaves a bare scan). The probe is the first row-reading path the
   role holds: `SELECT *` with table-level SELECT, `SELECT <the columns it may read>` with
-  column-level SELECT only, else `DELETE FROM`, else `UPDATE ... SET <a column it may update> =
-  DEFAULT`. A role whose only privileges read no row (INSERT; TRUNCATE, REFERENCES and TRIGGER
-  are reported anyway) is not probed on that table, and one with no privilege at all on it is
-  not either: both are counted, with the reason, in `coverage`;
+  column-level SELECT only (a system column such as `ctid` included), else `DELETE FROM`,
+  else `UPDATE ... SET <a column it may update> = DEFAULT`. A role whose only privileges read
+  no row (INSERT; TRUNCATE, REFERENCES and TRIGGER are reported anyway) is not probed on that
+  table, and one with no privilege at all on it is not either: both are counted, with the
+  reason, in `coverage`;
 * it has no rewrite rule (a rule runs with the table owner's rights);
 * a foreign table cannot carry row-level security at all and is refused.
 
@@ -85,8 +86,9 @@ the others that does not exist is skipped (it cannot log in, so it leaks nothing
 
 * it is not a superuser, has no BYPASSRLS, REPLICATION, CREATEROLE or
   CREATEDB, may not CREATE in any schema or in the database, holds nothing on an exempt table,
-  and has been granted nothing on a system function or catalog (`pg_read_binary_file`,
-  `pg_authid`);
+  has been granted nothing on a system function or catalog (`pg_read_binary_file`,
+  `pg_authid`), and owns nothing (a function, procedure, type, operator, sequence, schema, large
+  object or any other object: its owner may alter or drop it, and a policy that calls it);
 * no other role created after initdb, the migration role aside, can log in (`REVIEWED_LOGIN_ROLES`),
   is a superuser or has BYPASSRLS or REPLICATION, and none of them, an application role included,
   is a member of any role: every grant is then judged through the roles that can reach the
@@ -257,21 +259,26 @@ WHERE {_TABLE_FILTER}
 ORDER BY 1
 """
 # What one application role may do on each table: the privileges reported outright, table-level
-# SELECT, the columns it may SELECT (a column grant or the table's), DELETE, the first column it
-# may UPDATE, and every privilege it holds of any kind (table- or column-level).
+# SELECT, the columns it may SELECT (a column grant or the table's; system columns such as
+# `ctid` included, a grant on one reads every row's), DELETE, the first column it may UPDATE,
+# and every privilege it holds of any kind (table- or column-level, system columns included:
+# has_any_column_privilege reads only the user columns).
 _ATTRIBUTES = "pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped"
+_COLUMNS = "pg_attribute a WHERE a.attrelid = c.oid AND a.attnum <> 0 AND NOT a.attisdropped"
 TABLE_RIGHTS_SQL = f"""
 SELECT {_NAME.format(rel="c.relname")},
        ARRAY(SELECT p FROM unnest(ARRAY['TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p
              WHERE has_table_privilege(r.oid, c.oid, p)),
        has_table_privilege(r.oid, c.oid, 'SELECT'),
-       ARRAY(SELECT quote_ident(a.attname) FROM {_ATTRIBUTES}
+       ARRAY(SELECT quote_ident(a.attname) FROM {_COLUMNS}
                AND has_column_privilege(r.oid, c.oid, a.attnum, 'SELECT') ORDER BY a.attnum),
        has_table_privilege(r.oid, c.oid, 'DELETE'),
        (SELECT quote_ident(a.attname) FROM {_ATTRIBUTES} AND a.attgenerated = ''
           AND has_column_privilege(r.oid, c.oid, a.attnum, 'UPDATE') ORDER BY a.attnum LIMIT 1),
        ARRAY(SELECT p FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
              WHERE has_any_column_privilege(r.oid, c.oid, p)
+                OR EXISTS (SELECT 1 FROM {_COLUMNS}
+                           AND has_column_privilege(r.oid, c.oid, a.attnum, p))
              UNION
              SELECT p FROM unnest(ARRAY['DELETE', 'TRUNCATE', 'TRIGGER']) AS p
              WHERE has_table_privilege(r.oid, c.oid, p)
@@ -280,6 +287,17 @@ SELECT {_NAME.format(rel="c.relname")},
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
      (SELECT to_regrole(:role)::oid AS oid) AS r
 WHERE {_TABLE_FILTER} AND r.oid IS NOT NULL
+ORDER BY 1
+"""
+# Every object in this database (or shared) one role owns. An owner may ALTER or DROP what it
+# owns whatever its grants: a function a policy calls made IMMUTABLE or dropped with CASCADE (and
+# the policy with it), a type, operator, sequence, schema or large object changed under the
+# tables. No application role may own anything; the migration role owns it all.
+OWNED_SQL = """
+SELECT pg_describe_object(s.classid, s.objid, s.objsubid) FROM pg_shdepend s
+WHERE s.deptype = 'o' AND s.refclassid = 'pg_authid'::regclass
+  AND s.refobjid = to_regrole(:role)
+  AND s.dbid IN (0, (SELECT oid FROM pg_database WHERE datname = current_database()))
 ORDER BY 1
 """
 POLICIES_SQL = f"""
@@ -530,6 +548,7 @@ def _collect_rights(connection: Any, rows: Any, role: str) -> dict[str, Any]:
         "probes": probes,
         "skipped": skipped,
         "system_grants": [r[0] for r in rows(SYSTEM_GRANTS_SQL, role=role)],
+        "owned": [r[0] for r in rows(OWNED_SQL, role=role)],
         "create_grants": [r[0] for r in rows(CREATE_GRANTS_SQL, role=role)],
         "exempt_grants": [
             (table, r[0])
@@ -1039,6 +1058,8 @@ def _role_problems(state: dict[str, Any]) -> list[str]:
             found.append(f"the application role {name} may CREATE in {target}")
         for grant in right["system_grants"]:
             found.append(f"the application role {name} holds {grant}")
+        for owned in right["owned"]:
+            found.append(f"the application role {name} owns {owned}")
     for builtin in state["altered_builtins"]:
         found.append(f"built-in {builtin} (a migration altered it)")
     for entry in state["default_privileges"]:

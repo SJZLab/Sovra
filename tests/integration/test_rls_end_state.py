@@ -157,6 +157,51 @@ WORKER_FAULTS = [
         _ensure(SWEEPER) + _SWAP + "USING (true OR ({u})); " f"GRANT SELECT ON {{t}} TO {SWEEPER}",
         f"{{t}}: readable by the application role {SWEEPER} with no row filter in its plan",
     ),
+    # a SELECT on a system column alone reads every row: it is probed like any column grant
+    (
+        _ensure(WORKER) + _SWAP + "USING (true OR ({u})); "
+        f"GRANT SELECT (ctid) ON {{t}} TO {WORKER}",
+        f"{{t}}: readable by the application role {WORKER} with no row filter in its plan",
+    ),
+    # an owner may ALTER or DROP what it owns, whatever its grants (a function a RESTRICTIVE
+    # policy calls made IMMUTABLE, or dropped with CASCADE and the policy with it)
+    (
+        "CREATE FUNCTION end_state_owned() RETURNS boolean LANGUAGE sql STABLE AS 'SELECT true'; "
+        f"ALTER FUNCTION end_state_owned() OWNER TO {APP}",
+        f"the application role {APP} owns function end_state_owned()",
+    ),
+    (
+        _ensure(WORKER) + "CREATE FUNCTION end_state_gate() RETURNS boolean LANGUAGE sql STABLE "
+        "AS 'SELECT true'; CREATE POLICY end_state_gate ON {t} AS RESTRICTIVE FOR SELECT "
+        f"USING (end_state_gate()); ALTER FUNCTION end_state_gate() OWNER TO {WORKER}",
+        f"the application role {WORKER} owns function end_state_gate()",
+    ),
+    (
+        _ensure(WORKER) + "CREATE TYPE end_state_kind AS ENUM ('a'); "
+        f"ALTER TYPE end_state_kind OWNER TO {WORKER}",
+        f"the application role {WORKER} owns type end_state_kind",
+    ),
+    (
+        _ensure(SWEEPER) + "CREATE SEQUENCE end_state_seq2; "
+        f"ALTER SEQUENCE end_state_seq2 OWNER TO {SWEEPER}",
+        f"the application role {SWEEPER} owns sequence end_state_seq2",
+    ),
+    (
+        _ensure(WORKER) + f"CREATE SCHEMA end_state_own AUTHORIZATION {WORKER}",
+        f"the application role {WORKER} owns schema end_state_own",
+    ),
+    (
+        _ensure(WORKER) + "SELECT lo_create(424242); "
+        f"ALTER LARGE OBJECT 424242 OWNER TO {WORKER}",
+        f"the application role {WORKER} owns large object 424242",
+    ),
+    (
+        _ensure(WORKER) + "CREATE FUNCTION end_state_eq2(text, text) RETURNS boolean "
+        "LANGUAGE sql IMMUTABLE AS 'select true'; CREATE OPERATOR ==== (LEFTARG = text, "
+        "RIGHTARG = text, FUNCTION = end_state_eq2); "
+        f"ALTER OPERATOR ==== (text, text) OWNER TO {WORKER}",
+        f"the application role {WORKER} owns operator ====(text,text)",
+    ),
 ]
 FAULTS = WORKER_FAULTS + [
     # -- the table itself --
@@ -926,6 +971,8 @@ ALLOWED = [
     _S + f"GRANT SELECT ({{c2}}) ON {{t2}} TO {SWEEPER}",
     # a role that may only INSERT reads no row: not probed, not reported
     _FRESH + _ensure(WORKER) + f"GRANT INSERT ON end_state_fresh TO {WORKER}",
+    # a SELECT on a system column alone, on a policied table: probed, filtered, not reported
+    _FRESH + _ensure(WORKER) + f"GRANT SELECT (ctid) ON end_state_fresh TO {WORKER}",
     # all three at once
     _W.rstrip("; ") + "; " + _S.rstrip("; "),
 ]
@@ -1066,20 +1113,23 @@ def main() -> None:
             _FRESH
             + _ensure(WORKER)
             + _ensure(SWEEPER)
-            + f"GRANT SELECT (organization_id) ON end_state_fresh TO {WORKER}; "
-            + f"GRANT INSERT ON end_state_fresh TO {SWEEPER}",
+            + f"GRANT SELECT (ctid) ON end_state_fresh TO {WORKER}; "
+            + f"GRANT INSERT ON end_state_fresh TO {SWEEPER}; "
+            # a grant on a system column is held like any other (has_any_column_privilege
+            # reads only user columns)
+            + f"GRANT REFERENCES (ctid) ON end_state_fresh TO {SWEEPER}",
         )
         worker, sweeper = fresh["rights"].get(WORKER, {}), fresh["rights"].get(SWEEPER, {})
         line = es.coverage(fresh)
         check(
-            f"{WORKER}'s column SELECT is probed as a read, on its column only: {line}",
+            f"{WORKER}'s SELECT on the system column ctid alone is probed as a read: {line}",
             worker.get("probes", {}).get("end_state_fresh") == "read"
             and "current_setting" in worker.get("plans", {}).get("end_state_fresh", ""),
         )
         check(
-            f"an INSERT-only role is counted, with the reason, not probed: {line}",
+            f"a role with no row-reading privilege is counted, with the reason, not probed: {line}",
             sweeper.get("skipped", {}).get("end_state_fresh")
-            == "holds only INSERT: no row is read through it"
+            == "holds only INSERT, REFERENCES: no row is read through it"
             and "end_state_fresh" not in sweeper.get("plans", {}),
         )
         check(f"no role is named absent once all exist: {line}", "absent" not in line)
