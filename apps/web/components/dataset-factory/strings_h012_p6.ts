@@ -42,6 +42,11 @@ export const MH012P6 = {
     en: "Waiting until {time} — the source asked to slow down",
     ar: "بانتظار {time} — طلب المصدر الإبطاء",
   },
+  // FTF-LOOP-2-T-W: a step recorded blocked for a busy database waits too, for its own reason.
+  stateWaitingBusy: {
+    en: "Waiting until {time} — the service was busy",
+    ar: "بانتظار {time} — كانت الخدمة مشغولة",
+  },
   stateCancelling: { en: "Cancelling", ar: "جارٍ الإلغاء" },
   stateCompleted: { en: "Completed", ar: "مكتمل" },
   stateFailed: { en: "Failed — {reason}", ar: "فشل — {reason}" },
@@ -363,9 +368,10 @@ export const INGESTION_CODES: Readonly<Record<string, Msg>> = {
     ar: "فشلت خطوة الاستيراد بشكل غير متوقع؛ تابع الاستيراد للمحاولة مجددًا.",
   },
   // FTF-LOOP-2-T-W: a busy database (the API's 503, or a step recorded blocked for it).
+  // The next step is neutral: the same code answers a start, a cancel and a list read.
   database_busy: {
-    en: "The service is busy right now; wait a few seconds, then continue the import.",
-    ar: "الخدمة مشغولة الآن؛ انتظر بضع ثوانٍ ثم تابع الاستيراد.",
+    en: "The service is busy right now and could not finish this. Wait a few seconds, then try again.",
+    ar: "الخدمة مشغولة الآن ولم تتمكن من إكمال هذا. انتظر بضع ثوانٍ ثم حاول مرة أخرى.",
   },
 };
 

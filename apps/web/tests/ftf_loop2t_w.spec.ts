@@ -32,7 +32,9 @@ import { DatasetReview } from "../components/dataset-factory/dataset_review_ui";
 import {
   DatasetSourceIngestionPanel,
   ingestionsUrl,
+  stateText,
 } from "../components/dataset-factory/dataset_source_ingestion_panel_ui";
+import { codeText, t6 } from "../components/dataset-factory/strings_h012_p6";
 import {
   DatasetSourceSelectorPurposeAuthorizationUi,
   datasetSourceConnectionsUrl,
@@ -838,7 +840,81 @@ describe("(B) a busy database keeps the work going", () => {
       { timeout: 3000 },
     );
     expect(calls.filter((c) => c.url.endsWith("/run"))).toHaveLength(2);
+    // Drop the busy branch's re-read -> no GET of the ingestion between the two steps, red.
+    const runs = calls
+      .map((c, i) => ({ c, i }))
+      .filter(({ c }) => c.url.endsWith("/run"))
+      .map(({ i }) => i);
+    expect(
+      calls
+        .slice(runs[0]! + 1, runs[1])
+        .some((c) => c.method === "GET" && c.url.endsWith(`/${ING}`)),
+    ).toBe(true);
     expect(screen.queryByTestId("ingestion-message")).toBeNull();
+  });
+
+  // Change the Arabic busyRetrying copy -> red (B1 pins the English only).
+  test("B1b ingestion panel: the busy-retrying message in Arabic", () => {
+    expect(t6("busyRetrying", "ar")).toBe(
+      "الخدمة مشغولة الآن؛ ستعيد هذه الصفحة محاولة الخطوة خلال بضع ثوانٍ.",
+    );
+  });
+
+  // Remove INGESTION_CODES.database_busy -> codeText returns the raw "database_busy" (shown on the
+  // blocked state and on a busy start / cancel / list read), red. Its next step is neutral: the
+  // same code answers a start, a cancel and a list read (pre-review r1 finding 3).
+  test("B4 ingestion panel: database_busy is worded, in both languages, with a neutral next step", () => {
+    expect(codeText("database_busy", "en")).toBe(
+      "The service is busy right now and could not finish this. Wait a few seconds, then try again.",
+    );
+    expect(codeText("database_busy", "ar")).toBe(
+      "الخدمة مشغولة الآن ولم تتمكن من إكمال هذا. انتظر بضع ثوانٍ ثم حاول مرة أخرى.",
+    );
+  });
+
+  // Revert the stateWaitingBusy branch -> a busy step's wait says "the source asked to slow down"
+  // (a false cause), red; remove the code's wording -> the blocked state shows the raw code, red.
+  test("B5 ingestion panel: a step blocked by a busy database waits for its own reason, then names it", () => {
+    const now = new Date("2026-12-17T12:00:00Z");
+    const blocked = {
+      id: "i",
+      dataset_source_connection_id: "c",
+      source_type: "s3",
+      purpose: "training",
+      dataset_name: "tickets",
+      status: "blocked",
+      failure_code: null,
+      last_error: "database_busy",
+      snapshot_object_count: null,
+      snapshot_source_bytes: null,
+      parts_stored: 0,
+      extract_bytes_written: 0,
+      stalled_steps: 0,
+      not_before: "2026-12-17T12:00:05Z",
+      cancel_requested: false,
+      duplicates_dropped: 0,
+      dataset_id: null,
+      dataset_version: null,
+      created_at: "2026-12-17T11:00:00+00:00",
+      completed_at: null,
+    };
+    for (const locale of ["en", "ar"] as const) {
+      const waiting = stateText(blocked, false, locale, now);
+      expect(waiting).toContain(locale === "ar" ? "كانت الخدمة مشغولة" : "the service was busy");
+      expect(waiting).not.toContain(locale === "ar" ? "طلب المصدر الإبطاء" : "the source asked");
+      const after = stateText(
+        { ...blocked, not_before: "2026-12-17T11:59:00Z" },
+        false,
+        locale,
+        now,
+      );
+      expect(after).toContain(codeText("database_busy", locale));
+      expect(after).not.toContain("database_busy");
+    }
+    // Another code's wait is still the source's back-off (unchanged).
+    expect(
+      stateText({ ...blocked, last_error: "source_rate_limited" }, false, "en", now),
+    ).toContain("the source asked to slow down");
   });
 
   // Revert the 503 database_busy branch of ExportSection.run -> the reply falls to the refused
