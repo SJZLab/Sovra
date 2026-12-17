@@ -206,8 +206,8 @@ def build_target_application_connection_router(
         del organization_id
         payload = await _read_json_body(request)
         tenant_context = TenantContext.from_authorized_context(ctx)
-        # FTF-LOOP1B3: only the body read runs on the loop; the rest (database, GitHub, secret
-        # manager) is one call in the threadpool.
+        # FTF-LOOP1B3: only the body read runs on the loop; the rest (database, secret manager)
+        # is one call in the threadpool.
         return await run_in_threadpool(
             _create_off_loop, ctx, request, project_id, payload, tenant_context
         )

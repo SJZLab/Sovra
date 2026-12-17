@@ -20,6 +20,11 @@ K  the GitHub handlers' threads: `GITHUB_THREAD_LIMIT` is 8 and `GITHUB_CAPACITY
    waits and then answers a typed 503 `github_capacity_exhausted` (the wait shortened for the
    proof) while the shared default limiter lends no token; once released every held call returns
    its value; a call whose work raises frees its place.
+R  target connection `create` keeps its contract after the move (TestClient, the session and the
+   CRUD call replaced; its integration suite needs a real OpenBao): 201 with the CRUD result, on a
+   worker thread, with the body, tenant and secret-manager config passed through and access_mode
+   `read_only` unless given; a missing project or a tenant refusal 404 `project_not_found`, no
+   secret manager 503, an invalid field or connector 400, an unparsable body 400.
 
 The behaviour on a real server and PostgreSQL -- one case per handler with its peer held at the
 transport boundary, and 40 captures in flight against the bound -- is
@@ -209,9 +214,133 @@ def part_k() -> None:
     )
 
 
+def part_r() -> None:
+    """Target connection `create` keeps its contract after the move, through FastAPI's TestClient
+    with the session and the CRUD call replaced (its integration suite needs a real OpenBao)."""
+    import contextlib
+    import uuid
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+    from app.auth.tenant_isolation_query_guards import TenantContextError
+    from app.target_connectors import target_application_connection_routes as tr
+    from app.target_connectors.target_application_connection_crud import (
+        ProjectNotFoundError,
+        TargetApplicationConnectionConfigurationError,
+    )
+    from app.target_connectors.target_application_connection_schema import (
+        TargetApplicationConnectionValidationError,
+    )
+
+    org, project = uuid.UUID(int=20), uuid.UUID(int=21)
+    secret_config = object()
+    calls: list[dict[str, Any]] = []
+    outcome: dict[str, BaseException | None] = {"raise": None}
+
+    @contextlib.contextmanager
+    def session_for(_factory: Any, _ctx: Any) -> Any:
+        yield object()
+
+    def create(_session: Any, ctx: Any, **kwargs: Any) -> str:
+        calls.append({**kwargs, "org": ctx.organization_id, "thread": threading.current_thread()})
+        if outcome["raise"] is not None:
+            raise outcome["raise"]
+        return "created-row"
+
+    replaced = {
+        "tenant_scoped_session_for": session_for,
+        "create_target_application_connection": create,
+        "_serialize": lambda row: {"row": row},
+    }
+    saved = {name: getattr(tr, name) for name in replaced}
+    for name, value in replaced.items():
+        setattr(tr, name, value)
+    try:
+        app = FastAPI()
+        app.include_router(
+            tr.build_target_application_connection_router(
+                lambda: None,  # type: ignore[arg-type,return-value]
+                principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                secret_manager_config_factory=lambda: secret_config,  # type: ignore[arg-type,return-value]
+            )
+        )
+        client = TestClient(app)
+        path = f"/api/v1/organizations/{org}/projects/{project}/target-connections"
+        body = {
+            "connector_type": "github",
+            "display_name": "widgets",
+            "repository_identity": "acme/widgets",
+            "repository_url_redacted": "https://github.com/acme/widgets",
+            "credential": "ghp_x",
+        }
+        answer = client.post(path, json=body)
+        call = calls[-1] if calls else {}
+        check(
+            "R",
+            f"create answers {answer.status_code} {answer.json()} with the CRUD result, on a "
+            f"worker thread ({getattr(call.get('thread'), 'name', None)}), with the body's fields, "
+            f"the tenant, the secret-manager config and access_mode {call.get('access_mode')!r} "
+            "(the default) passed through",
+            answer.status_code == 201
+            and answer.json() == {"row": "created-row"}
+            and call.get("thread") is not threading.main_thread()
+            and call.get("org") == org
+            and call.get("project_id") == project
+            and call.get("connector_type") == "github"
+            and call.get("display_name") == "widgets"
+            and call.get("credential") == "ghp_x"
+            and call.get("default_branch") is None
+            and call.get("secret_manager_config") is secret_config
+            and call.get("access_mode") == "read_only",
+        )
+        answer = client.post(path, json={**body, "access_mode": "read_write"})
+        check(
+            "R",
+            f"an explicit access_mode is passed through ({calls[-1].get('access_mode')!r}, "
+            f"{answer.status_code})",
+            answer.status_code == 201 and calls[-1].get("access_mode") == "read_write",
+        )
+        for label, exc, status, detail in (
+            ("a missing project", ProjectNotFoundError("x"), 404, "project_not_found"),
+            ("a tenant refusal", TenantContextError("x"), 404, "project_not_found"),
+            (
+                "no secret manager",
+                TargetApplicationConnectionConfigurationError("no backend"),
+                503,
+                "no backend",
+            ),
+            ("an invalid field", ValueError("bad field"), 400, "bad field"),
+            (
+                "an invalid connector",
+                TargetApplicationConnectionValidationError("bad connector"),
+                400,
+                "bad connector",
+            ),
+        ):
+            outcome["raise"] = exc
+            answer = client.post(path, json=body)
+            check(
+                "R",
+                f"{label} is {answer.status_code} {answer.json()} (expected {status} {detail!r})",
+                answer.status_code == status and answer.json() == {"detail": detail},
+            )
+        outcome["raise"] = None
+        answer = client.post(
+            path, content=b"not json", headers={"Content-Type": "application/json"}
+        )
+        check("R", f"an unparsable body is {answer.status_code}", answer.status_code == 400)
+    finally:
+        for name, value in saved.items():
+            setattr(tr, name, value)
+
+
 def main() -> int:
     part_s()
     part_k()
+    part_r()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1
