@@ -565,6 +565,7 @@ route_groups:
   - {builder: build_project_router, module: app.projects.project_routes, category: control, flows: [F01, F03]}
   - {builder: build_review_export_router, module: app.reviews.review_export_routes, category: data, flows: [F01, F03, F04, F10, F12, F13]}
   - {builder: build_review_queue_router, module: app.reviews.review_queue_routes, category: data, flows: [F01, F03, F10, F12, F13]}
+  - {builder: build_run_metrics_router, module: app.training.run_metrics_routes, category: model, flows: [F01, F03]}
   - {builder: build_target_application_connection_router, module: app.target_connectors.target_application_connection_routes, category: source, flows: [F01, F03, F10]}
   - {builder: build_target_source_snapshot_router, module: app.target_connectors.target_source_snapshot_routes, category: source, flows: [F01, F03, F10]}
   - {builder: build_tool_definition_router, module: app.tools.tool_definition_routes, category: control, flows: [F01, F03]}

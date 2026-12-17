@@ -474,6 +474,7 @@ PROJECT_KINDS = (
     "dataset_split_manifest",
     "model_import_job",
     "training_experiment",
+    "training_run",
     "evaluation_run",
     "review_queue",
     "review_export",
@@ -1253,6 +1254,50 @@ def seed_project_kind(
                 "request_sha256": marker_sha256(tag, "expreqsha"),
             },
         )
+    if kind == "training_run":
+        # A training run is keyed by its job id (FTF-0711-P3: the job is the run until a
+        # training_runs table exists). The run exists for its organization and project once a
+        # lease's heartbeat binds that job: an ACTIVE byoc lease of this tenant and one beat of
+        # its worker, inside the lease's first-beat window (the heartbeat guard's own rules).
+        job_id = uuid.uuid4()
+        holder = marker(tag, "run-holder")
+        lease_id = _insert(
+            conn,
+            "compute_device_leases",
+            {
+                "organization_id": org,
+                "provider": "byoc_kubernetes",
+                "holder_ref": holder,
+                "resource_id": marker(tag, "run-resource"),
+                "state": "active",
+                "created_by": "seed",
+            },
+        )
+        epoch = conn.execute(
+            text("SELECT fencing_epoch FROM compute_device_leases WHERE id = :i"), {"i": lease_id}
+        ).scalar_one()
+        now = datetime.now(UTC)
+        conn.execute(
+            text(
+                "INSERT INTO compute_lease_heartbeats (lease_id, organization_id, project_id, "
+                "job_id, provider, holder_ref, fencing_epoch, worker_id, seq, last_state, "
+                "sent_at, valid_until, interval_seconds, expiry_seconds, beat_sha256) VALUES "
+                "(:l, :o, :p, :j, 'byoc_kubernetes', :h, :e, :w, 1, 'running', :s, :v, 30, 90, :b)"
+            ),
+            {
+                "l": lease_id,
+                "o": org,
+                "p": project_id,
+                "j": job_id,
+                "h": holder,
+                "e": epoch,
+                "w": marker(tag, "run-worker"),
+                "s": now,
+                "v": now + timedelta(seconds=60),
+                "b": marker_sha256(tag, "run-beat"),
+            },
+        )
+        return job_id
     if kind == "evaluation_run":
         from app.evaluation.evaluation_run_store import (
             EvaluationCaseResult,
