@@ -1673,7 +1673,7 @@ paths:
         '403': {description: '`role_not_authorized`, `reviewer_not_authorized` or `reviewer_revoked`.'}
         '404': {description: '`not_found` or `review_item_not_found`.'}
         '409': {description: '`review_version_conflict`, `review_item_drift`, `queue_not_ready`, `argilla_rejected`, `response_author_mismatch`.'}
-        '503': {description: '`argilla_unavailable` (the Factory row is unchanged) or a missing binding / credential.'}
+        '503': {description: '`argilla_unavailable` (the Factory row is unchanged), a missing binding / credential, `argilla_capacity_exhausted` (the Argilla handlers are all busy; retry) or `reviewer_identity_pending` (the reviewer''s Argilla account is still being set up; `Retry-After`).'}
   /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}/reconcile:
     parameters:
       - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3355,6 +3355,7 @@ components:
 x-review-export-error-status:
   # FTF-R006-P4: every code the review export routes answer with, and its HTTP status
   # (app.reviews.review_export_routes.ERROR_STATUS; tests/tasks/test_ftf_r006_p4.py keeps both equal).
+  argilla_capacity_exhausted: 503
   argilla_credential_unavailable: 503
   argilla_not_configured: 503
   argilla_rejected: 409
@@ -3396,6 +3397,7 @@ x-review-export-error-status:
 x-review-queue-error-status:
   # FTF-R006-P5a: every code the review queue routes answer with, and its HTTP status
   # (app.reviews.review_queue_routes.ERROR_STATUS; tests/tasks/test_ftf_r006_p5a.py keeps both equal).
+  argilla_capacity_exhausted: 503
   argilla_credential_unavailable: 503
   argilla_not_configured: 503
   argilla_rejected: 409
@@ -3425,6 +3427,7 @@ x-review-queue-error-status:
   review_item_not_found: 404
   review_version_conflict: 409
   reviewer_not_authorized: 403
+  reviewer_identity_pending: 503
   reviewer_revoked: 403
   scope_not_found: 409
   sealed_purpose_refused: 409

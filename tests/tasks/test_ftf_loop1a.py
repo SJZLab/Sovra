@@ -7,8 +7,10 @@ one slow or silent peer stalled every request in the process (docs/implementatio
 async-handler-inventory.md, class `no_await_net`). They are now plain `def`: FastAPI runs them in
 its threadpool. Their bodies are unchanged.
 
-S  tests/security/async_handler_check.py on the real app: 150 routes, 131 async handlers, none
-   `no_await_net`; the ten are pinned in `DEF_HANDLERS` (served, plain `def`). On demo apps a
+S  tests/security/async_handler_check.py on the real app: 151 routes, 134 async handlers, none
+   `no_await_net`; seven of the ten are pinned in `DEF_HANDLERS` (served, plain `def`); the three
+   review handlers (`list_items`, `reconcile`, `sync_reviewers`) moved onto the Argilla
+   handlers' own bounded threads in FTF-LOOP2N-1-F1 and are listed `truly_async`. On demo apps a
    pinned handler made `async def` again, or no longer served, is refused; the handler list
    holds no `no_await_net` entry.
 
@@ -64,7 +66,7 @@ def part_s() -> None:
         "S",
         f"the real app: {walked} routes, {len(ahc.ASYNC_HANDLERS)} async handlers {counts}, every "
         f"one listed with its class {problems[:3]}",
-        walked == 151 and problems == [] and len(ahc.ASYNC_HANDLERS) == 131,
+        walked == 151 and problems == [] and len(ahc.ASYNC_HANDLERS) == 134,
     )
     check(
         "S",
@@ -73,8 +75,8 @@ def part_s() -> None:
     )
     check(
         "S",
-        f"the ten are served and plain def {pinned}",
-        len(ahc.DEF_HANDLERS) == 10 and pinned == [],
+        f"the seven still pinned are served and plain def {pinned}",
+        len(ahc.DEF_HANDLERS) == 7 and pinned == [],
     )
     served = {
         (ahc._module_of(r.endpoint), r.endpoint.__name__): r.endpoint for r in ahc.routes_of(real)
@@ -84,12 +86,12 @@ def part_s() -> None:
     }
     check(
         "S",
-        f"each of the ten runs in the threadpool ({sum(not v for v in kinds.values())} of 10 def)",
-        len(kinds) == 10 and not any(kinds.values()),
+        f"each of the seven runs in the threadpool ({sum(not v for v in kinds.values())} of 7 def)",
+        len(kinds) == 7 and not any(kinds.values()),
     )
     check(
         "S",
-        "none of the ten is in the async list any more",
+        "none of the seven is in the async list",
         not (set(ahc.ASYNC_HANDLERS) & ahc.DEF_HANDLERS),
     )
 
