@@ -474,6 +474,7 @@ def keyring_problems() -> list[str]:
         ("an active id with a space", {"active": " k1", "keys": {"k1": good}}),
         ("an active id upper-cased", {"active": "K1 ", "keys": {"k1": good}}),
         ("an empty JSON object", "{}"),
+        ("a pathologically nested document", "[" * 40000 + "]" * 40000),
     ):
         try:
             cc.parse_keyring(doc)
@@ -497,7 +498,16 @@ def keyring_problems() -> list[str]:
             if exc.code != "temporal_codec_keyring_invalid":
                 found.append(f"a codec from {type(thing).__name__}: {exc.code}")
     shown = repr(KEYRING) + repr(CODEC) + str(KEYRING) + str(CODEC)
-    if any(f in shown for f in (repr(_K1), _K1.hex(), base64.b64encode(_K1).decode(), str(_K1))):
+    if any(
+        f in shown
+        for f in (
+            repr(_K1),
+            _K1.hex()[:16],
+            base64.b64encode(_K1).decode()[:16],
+            str(_K1),
+            str(list(_K1))[:40],
+        )
+    ):
         found.append("the keyring's repr prints key material")
     for label, doc in (
         (

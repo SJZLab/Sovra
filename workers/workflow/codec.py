@@ -104,7 +104,7 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
 def _json_or_none(text: str) -> object:
     try:
         return json.loads(text, object_pairs_hook=_unique_keys)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: a pathologically nested document
         return None
 
 

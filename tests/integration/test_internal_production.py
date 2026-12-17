@@ -6367,7 +6367,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             " --tls-cert-path /f/tls.crt --tls-key-path /f/tls.key --env-file /tmp/e';"
             f" temporal workflow show -n sovra -w {workflow_id} -o json $C; echo '===';"
             f" temporal workflow describe -n sovra -w {workflow_id} -o json $C; echo '===';"
-            f" temporal workflow list -n sovra -q \"WorkflowId='{workflow_id}'\" -o json $C; rm -f /tmp/e",
+            f" for i in 1 2 3 4 5 6 7 8 9 10; do temporal workflow list -n sovra -q \"WorkflowId='{workflow_id}'\" -o json $C > /tmp/l 2>&1; grep -qi memo /tmp/l && break; sleep 2; done; cat /tmp/l; rm -f /tmp/e",
         ],
         {f"{RELEASE}-temporal-tls-factory-api": "/f", "temporal-codec-token": "/t"},
     )

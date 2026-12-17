@@ -4220,7 +4220,7 @@ EOF""",
             f" temporal workflow show -n sovra -w {workflow_id} -o json $C;"
             " echo '===';"
             f" temporal workflow describe -n sovra -w {workflow_id} -o json $C; echo '===';"
-            f" temporal workflow list -n sovra -q \"WorkflowId='{workflow_id}'\" -o json $C",
+            f" for i in 1 2 3 4 5 6 7 8 9 10; do temporal workflow list -n sovra -q \"WorkflowId='{workflow_id}'\" -o json $C > /tmp/l 2>&1; grep -qi memo /tmp/l && break; sleep 2; done; cat /tmp/l",
         ],
         volumes=(f"{PROJECT}_temporal_tls_factory:/f:ro",),
         user="10001:10001",
