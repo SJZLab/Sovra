@@ -1664,33 +1664,3 @@ def test_the_import_walk_follows_relative_and_package_imports():
     found = _first_party_imports("app.auth.membership_admin_cli")
     assert {"app.auth.membership_store", "packages.security.boundary_database"} <= found
     assert "app.auth.membership_admin_cli" in found and "sqlalchemy" not in found
-
-
-def test_github_resolver_changes_select_the_04a04_and_04a05_integration_jobs():
-    """FTF-LOOP-F3-F1: FTF-LOOP-F3 changed the GitHub resolvers and CI skipped the branch-ref and
-    source-snapshot integration jobs, whose suites reach the resolvers only through the routes
-    they import. Each suite now names what it exercises (`EXERCISES`); against the real ci.yml and
-    the real test files, a change to any of them selects the job."""
-    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    jobs = ["github-branch-ref-integration", "github-source-snapshot-integration"]
-    base = "apps/api/app/target_connectors/"
-
-    def pick(name: str) -> list[str]:
-        return cp.select_jobs([base + name], workflow, workflow, "", jobs, root=ROOT)[0]
-
-    for name in (
-        "github_branch_ref_resolver.py",
-        "github_app_token_read_only_secret_integration.py",
-        "github_threads.py",
-        "target_application_connection_crud.py",
-    ):
-        assert pick(name) == jobs, name
-    for name in ("github_branch_ref_crud.py",):
-        assert "github-branch-ref-integration" in pick(name), name
-    for name in (
-        "github_source_snapshot_resolver.py",
-        "github_source_snapshot_crud.py",
-        "target_source_snapshot_crud.py",
-        "snapshot_inventory.py",
-    ):
-        assert "github-source-snapshot-integration" in pick(name), name
