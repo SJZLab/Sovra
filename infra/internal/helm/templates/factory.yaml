@@ -52,7 +52,9 @@ spec:
         {{- include "sovra.providedCaVolume" . | nindent 8 }}
         {{- include "sovra.secretFiles" (dict "root" . "items" (list
               (dict "secret" "database" "key" "factory_migrate" "file" "sovra_db_factory_migrate")
-              (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app"))) | nindent 8 }}
+              (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app")
+              (dict "secret" "database" "key" "sovra_worker" "file" "sovra_db_sovra_worker")
+              (dict "secret" "database" "key" "sovra_upload_sweeper" "file" "sovra_db_sovra_upload_sweeper"))) | nindent 8 }}
 ---
 apiVersion: batch/v1
 kind: Job

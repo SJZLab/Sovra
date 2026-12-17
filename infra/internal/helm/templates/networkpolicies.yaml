@@ -17,7 +17,7 @@ Links (the compact placement's networks, as pod-to-pod rules):
   temporal         -> openbao:8200 (the signing keys of OpenBao's identity token issuer, FTF-R008-P2b)
   factory-api      -> identity provider (token, JWKS) and LiteLLM gateway: ipBlock of each one's
                       declared network, its port only (provided.identityProvider / modelGateway)
-  factory-api, upload-bucket -> the upload store (FTF-R008-P2c-U): ipBlock of
+  factory-api, upload-bucket, upload-sweeper -> the upload store (FTF-R008-P2c-U, FTF-R008-P3c): ipBlock of
                       provided.objectStore.upload.network, its port only (the organisation's store,
                       never deployed here; no stand-in by pod label)
   factory-migrate  -> postgres:5432
@@ -25,6 +25,7 @@ Links (the compact placement's networks, as pod-to-pod rules):
   training-worker  -> postgres:5432, seaweedfs-factory:8333
   evaluation-worker -> postgres:5432, seaweedfs-factory:8333 (FTF-R008-P2c-QW, its template)
   orphan-sweeper   -> postgres:5432 (FTF-0809-P3: its own role only)
+  upload-sweeper   -> postgres:5432 (FTF-R008-P3c: its own role only)
 Without the stand-ins, a store link's egress is an ipBlock of exactly provided.network; with them,
 the stand-ins are reached by pod label.
 */ -}}
@@ -97,6 +98,7 @@ the matching ingress rule on the component). */ -}}
       (dict "from" "evaluation-worker" "to" "postgres" "port" $pgPort)
       (dict "from" "evaluation-worker" "to" "seaweedfs-factory" "port" $s3Port)
       (dict "from" "orphan-sweeper" "to" "postgres" "port" $pgPort)
+      (dict "from" "upload-sweeper" "to" "postgres" "port" $pgPort)
       (dict "from" "mlflow" "to" "postgres" "port" $pgPort)
       (dict "from" "mlflow" "to" "seaweedfs-mlflow" "port" $mlS3Port)
       (dict "from" "mlflow-bucket" "to" "seaweedfs-mlflow" "port" $mlS3Port)
@@ -181,7 +183,7 @@ spec:
         - {protocol: TCP, port: {{ int $p.e.port }}}
 {{- end }}
 {{- $up := $root.Values.provided.objectStore.upload }}
-{{- range $from := list "factory-api" "upload-bucket" }}
+{{- range $from := list "factory-api" "upload-bucket" "upload-sweeper" }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

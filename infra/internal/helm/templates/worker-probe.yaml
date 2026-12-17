@@ -36,7 +36,7 @@ spec:
           args: [validate-environment, --min-gpu-vram-gb, "16", --precision, bf16, --min-free-storage-gb, "1"]
           env:
             - {name: SOVRA_FACTORY_ROLE, value: training}
-            - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_app@%s:%v/factory" .Values.provided.postgres.host .Values.provided.postgres.port | quote }}}
+            - {name: SOVRA_DATABASE_URL, value: {{ printf "postgresql+psycopg://sovra_worker@%s:%v/factory" .Values.provided.postgres.host .Values.provided.postgres.port | quote }}}
             - {name: SOVRA_TRAINING_WORKER_ID, value: training-worker-probe}
             - {name: SOVRA_TRAINING_WORK_DIR, value: /var/lib/sovra/training-work}
             - {name: SOVRA_TRAINING_OBJECT_STORE_BUCKET, value: sovra-training}
@@ -57,7 +57,7 @@ spec:
         {{- include "sovra.providedCaVolume" . | nindent 8 }}
         {{- include "sovra.boundaryVolume" . | nindent 8 }}
         {{- include "sovra.secretFiles" (dict "root" . "items" (list
-              (dict "secret" "database" "key" "sovra_app" "file" "sovra_db_sovra_app")
+              (dict "secret" "database" "key" "sovra_worker" "file" "sovra_db_sovra_worker")
               (dict "secret" "objectStoreFactory" "key" "access_key" "file" "sovra_s3_factory_access_key")
               (dict "secret" "objectStoreFactory" "key" "secret_key" "file" "sovra_s3_factory_secret_key"))) | nindent 8 }}
 {{- end }}

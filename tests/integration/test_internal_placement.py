@@ -158,6 +158,8 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -190,10 +192,12 @@ SOURCES = {
     "temporal": INTERNAL / "temporal/start.sh",
     "mlflow_client": ROOT / "packages/integrations/mlflow/client.py",
     "migration0001": ROOT / "apps/api/alembic/versions/0001_org_workspace_schema.py",
+    "migration0069": ROOT / "apps/api/alembic/versions/0069_worker_roles.py",
     "factory_migrate": INTERNAL / "factory/migrate.py",
     "factory_api": INTERNAL / "factory/api.sh",
     "factory_worker": INTERNAL / "factory/worker.sh",
     "factory_sweeper": INTERNAL / "factory/sweeper.sh",
+    "factory_upload_sweeper": INTERNAL / "factory/upload_sweeper.sh",
     "factory_upload_bucket": INTERNAL / "factory/upload_bucket.py",
     "boundary": INTERNAL / "boundary.json",
     "upload_identities": INTERNAL / "seaweedfs/upload-s3-identity.json",
@@ -295,6 +299,22 @@ UPLOAD_API_SECRETS = frozenset({"sovra_s3_upload_api_access_key", "sovra_s3_uplo
 UPLOAD_READER_SECRETS = frozenset(
     {"sovra_s3_upload_reader_access_key", "sovra_s3_upload_reader_secret_key"}
 )
+# FTF-R008-P3c: the upload sweeper's own identity (read, list and write on sovra-uploads only:
+# SeaweedFS lists multipart uploads only for Read and aborts them for Write).
+UPLOAD_SWEEPER_SECRETS = frozenset(
+    {"sovra_s3_upload_sweeper_access_key", "sovra_s3_upload_sweeper_secret_key"}
+)
+UPLOAD_SECRETS = UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS | UPLOAD_SWEEPER_SECRETS
+# FTF-R008-P3c: the restricted database role of each Factory process other than the API (migration
+# 0069; packages/security/worker_role_grants.py declares every grant each holds).
+WORKER_ROLE = "sovra_worker"
+UPLOAD_SWEEPER_ROLE = "sovra_upload_sweeper"
+FACTORY_DB_ROLES = {
+    "training-worker": WORKER_ROLE,
+    "evaluation-worker": WORKER_ROLE,
+    "orphan-sweeper": WORKER_ROLE,
+    "upload-sweeper": UPLOAD_SWEEPER_ROLE,
+}
 
 Texts = dict[str, str]
 
@@ -695,19 +715,35 @@ def check_static(t: Texts) -> list[str]:
         # connection limit by the migration job.
         for role, limit in (db.get("migration_roles") or {}).items():
             check("S09", role not in seen_roles, f"{e['id']}: {role} is also an init role")
-            check(
-                "S09",
-                f'APP_ROLE_NAME = "{role}"' in t["migration0001"]
-                and "NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE" in t["migration0001"],
-                f"{e['id']}: migration 0001 does not create {role} without privileges",
-            )
-            check(
-                "S09",
-                f'APP_ROLE = "{role}"' in t["factory_migrate"]
-                and f"APP_ROLE_CONNECTION_LIMIT = {limit}\n" in t["factory_migrate"]
-                and "CONNECTION LIMIT" in t["factory_migrate"],
-                f"{e['id']}: the migration job does not set {role}'s limit {limit}",
-            )
+            if role in (WORKER_ROLE, UPLOAD_SWEEPER_ROLE):
+                # FTF-R008-P3c: migration 0069 creates each with every attribute pinned and no
+                # password; the migration job grants CONNECT and sets limit and password.
+                check(
+                    "S09",
+                    f"CREATE ROLE {role} WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB "
+                    in t["migration0069"].replace('"\n        "', "")
+                    and "NOCREATEROLE NOREPLICATION NOINHERIT" in t["migration0069"],
+                    f"{e['id']}: migration 0069 does not create {role} without privileges",
+                )
+                check(
+                    "S09",
+                    f'("{role}", "sovra_db_{role}", {limit}),' in t["factory_migrate"],
+                    f"{e['id']}: the migration job does not set {role}'s limit {limit}",
+                )
+            else:
+                check(
+                    "S09",
+                    f'APP_ROLE_NAME = "{role}"' in t["migration0001"]
+                    and "NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE" in t["migration0001"],
+                    f"{e['id']}: migration 0001 does not create {role} without privileges",
+                )
+                check(
+                    "S09",
+                    f'APP_ROLE = "{role}"' in t["factory_migrate"]
+                    and f"APP_ROLE_CONNECTION_LIMIT = {limit}\n" in t["factory_migrate"]
+                    and "CONNECTION LIMIT" in t["factory_migrate"],
+                    f"{e['id']}: the migration job does not set {role}'s limit {limit}",
+                )
             seen_roles.add(role)
         creator = db.get("role_creator")
         if creator:
@@ -958,38 +994,62 @@ def check_static(t: Texts) -> list[str]:
                         f"{e['id']}: a plaintext front door must default to the host's loopback",
                     )
 
-    # S09 (P1b): every Factory runtime service connects as the API's runtime role (the one its
-    # migration creates) with that role's secret only -- never the migration owner -- and its entry
-    # script reads exactly that secret into PGPASSWORD.
+    # S09 (P1b): the API connects as its runtime role (the one its migration creates) with that
+    # role's secret only -- never the migration owner -- and its entry script reads exactly that
+    # secret into PGPASSWORD. FTF-R008-P3c: every other Factory process connects the same way as its
+    # own restricted role (FACTORY_DB_ROLES), never the API's.
     factory_db = next((e.get("database") or {} for e in entries if e["id"] == "factory-api"), {})
     runtime_roles = sorted(factory_db.get("migration_roles") or {})
-    runtime = runtime_roles[0] if len(runtime_roles) == 1 else None
+    # FTF-R008-P3c: the API's role is the one migration 0001 creates; the other two are 0069's.
+    api_roles = [r for r in runtime_roles if r not in (WORKER_ROLE, UPLOAD_SWEEPER_ROLE)]
+    runtime = api_roles[0] if len(api_roles) == 1 else None
     check("S09", runtime is not None, "factory-api has no single runtime role")
+    check(
+        "S09",
+        set(runtime_roles) == {runtime, WORKER_ROLE, UPLOAD_SWEEPER_ROLE},
+        f"the Factory's migration roles are not the API's and the two restricted ones: {runtime_roles}",
+    )
     db_secrets = {n for n in (compose.get("secrets") or {}) if n.startswith("sovra_db_")}
-    for name in ("factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"):
+    for name, role in {"factory-api": runtime, **FACTORY_DB_ROLES}.items():
         svc = services.get(name) or {}
         url = str((svc.get("environment") or {}).get("SOVRA_DATABASE_URL", ""))
         own = {str(x) for x in svc.get("secrets") or []} & db_secrets
         check(
             "S09",
-            url == f"postgresql+psycopg://{runtime}@postgres:5432/factory"
-            and own == {f"sovra_db_{runtime}"},
-            f"{name} does not connect as {runtime} with only its secret (url {url!r}, {sorted(own)})",
+            url == f"postgresql+psycopg://{role}@postgres:5432/factory"
+            and own == {f"sovra_db_{role}"},
+            f"{name} does not connect as {role} with only its secret (url {url!r}, {sorted(own)})",
         )
-    for key in ("factory_api", "factory_worker", "factory_sweeper"):
+    # No other service names a Factory runtime role's database secret.
+    runtime_secrets = {f"sovra_db_{r}" for r in {runtime, WORKER_ROLE, UPLOAD_SWEEPER_ROLE}}
+    holders = sorted(
+        n
+        for n, svc in services.items()
+        if {str(x) for x in (svc or {}).get("secrets") or []} & runtime_secrets
+        and n not in {"factory-api", "factory-migrate", *FACTORY_DB_ROLES}
+    )
+    check(
+        "S09", not holders, f"services beyond the Factory's hold a runtime role's secret: {holders}"
+    )
+    for key, role in (
+        ("factory_api", runtime),
+        ("factory_worker", WORKER_ROLE),
+        ("factory_sweeper", WORKER_ROLE),
+        ("factory_upload_sweeper", UPLOAD_SWEEPER_ROLE),
+    ):
         check(
             "S09",
-            f"PGPASSWORD=$(secret sovra_db_{runtime})\n" in t[key]
+            f"PGPASSWORD=$(secret sovra_db_{role})\n" in t[key]
             and t[key].count("PGPASSWORD=") == 1
             and "factory_migrate" not in t[key],
-            f"{key}: PGPASSWORD is not exactly the {runtime} secret",
+            f"{key}: PGPASSWORD is not exactly the {role} secret",
         )
     migrate_svc = services.get("factory-migrate") or {}
     check(
         "S09",
         {str(x) for x in migrate_svc.get("secrets") or []}
-        == {"sovra_db_factory_migrate", f"sovra_db_{runtime}"},
-        "factory-migrate holds a secret other than the migration owner's and the runtime role's",
+        == {"sovra_db_factory_migrate"} | runtime_secrets,
+        "factory-migrate holds a secret other than the migration owner's and the runtime roles'",
     )
 
     # S10 (P1b): the Factory's MLflow user is never an admin, on creation and on every restart.
@@ -1192,33 +1252,32 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
         "S19",
         store.get("command") == ["upload"]
         and store.get("entrypoint") == ["/bin/sh", "/etc/sovra/start.sh"]
-        and {str(x) for x in store.get("secrets") or []}
-        == UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS
+        and {str(x) for x in store.get("secrets") or []} == UPLOAD_SECRETS
         and sorted(store.get("networks") or []) == ["upload", "upload-edge"],
         "seaweedfs-upload is not its own instance with only the upload identities, on upload and upload-edge",
     )
     holders = {
-        name: {str(x) for x in (svc or {}).get("secrets") or []}
-        & (UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS)
+        name: {str(x) for x in (svc or {}).get("secrets") or []} & UPLOAD_SECRETS
         for name, svc in services.items()
     }
     check(
         "S19",
         {n: h for n, h in holders.items() if h}
         == {
-            "seaweedfs-upload": UPLOAD_API_SECRETS | UPLOAD_READER_SECRETS,
+            "seaweedfs-upload": UPLOAD_SECRETS,
             "factory-api": UPLOAD_API_SECRETS,
             "upload-bucket": UPLOAD_API_SECRETS,
+            "upload-sweeper": UPLOAD_SWEEPER_SECRETS,
         },
-        f"an upload identity's secret is held beyond the store, the API and its CORS job: {sorted(n for n, h in holders.items() if h)}",
+        f"an upload identity's secret is held beyond the store, the API, its CORS job and the sweeper: {sorted(n for n, h in holders.items() if h)}",
     )
     on_upload = sorted(
         n for n, svc in services.items() if "upload" in ((svc or {}).get("networks") or [])
     )
     check(
         "S19",
-        on_upload == ["factory-api", "seaweedfs-upload", "upload-bucket"],
-        f"the upload network's members are {on_upload}, not the API, its CORS job and the store",
+        on_upload == ["factory-api", "seaweedfs-upload", "upload-bucket", "upload-sweeper"],
+        f"the upload network's members are {on_upload}, not the API, its CORS job, the sweeper and the store",
     )
     # The identities are the committed declaration scripts/data_exposure_check.py inventories:
     # exactly upload-api (read, write, list) and upload-reader (read, list) on sovra-uploads, each
@@ -1234,6 +1293,8 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
         == [
             ("upload-api", ["Read:sovra-uploads", "Write:sovra-uploads", "List:sovra-uploads"]),
             ("upload-reader", ["Read:sovra-uploads", "List:sovra-uploads"]),
+            # FTF-R008-P3c: its own credentials, sovra-uploads only, no Admin.
+            ("upload-sweeper", ["Read:sovra-uploads", "List:sovra-uploads", "Write:sovra-uploads"]),
         ]
         and all(
             i.get("credentials")
@@ -1245,7 +1306,7 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
             ]
             for i in declared_ids
         ),
-        "the upload store's identities are not exactly upload-api (read, write, list) and upload-reader (read, list) on sovra-uploads",
+        "the upload store's identities are not exactly upload-api (read, write, list), upload-reader (read, list) and upload-sweeper (read, list, write) on sovra-uploads",
     )
     fills = re.findall(r"identities=\$\{identities//(@UPLOAD_[A-Z_]+@)/\$(\w+)\}", seaweed)
     check(
@@ -1258,6 +1319,8 @@ def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., N
             ("@UPLOAD_API_SECRET_KEY@", "api_key"),
             ("@UPLOAD_READER_ACCESS_KEY@", "reader_access"),
             ("@UPLOAD_READER_SECRET_KEY@", "reader_key"),
+            ("@UPLOAD_SWEEPER_ACCESS_KEY@", "sweeper_access"),
+            ("@UPLOAD_SWEEPER_SECRET_KEY@", "sweeper_key"),
         ]
         and "*@UPLOAD_*) echo" in seaweed
         and "./seaweedfs/upload-s3-identity.json:/etc/sovra/upload-s3-identity.json:ro"
@@ -2102,7 +2165,35 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
     ),
     (
         "the API runs as a role its migration does not create",
-        _sub("inventory", "migration_roles: {sovra_app: 40}", "migration_roles: {sovra_api: 40}"),
+        _sub("inventory", "migration_roles: {sovra_app: 40,", "migration_roles: {sovra_api: 40,"),
+        "S09",
+    ),
+    # FTF-R008-P3c: the restricted roles' attributes and limits.
+    (
+        "the worker role created with BYPASSRLS",
+        _sub(
+            "migration0069",
+            '"CREATE ROLE sovra_worker WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE "',
+            '"CREATE ROLE sovra_worker WITH LOGIN NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE "',
+        ),
+        "S09",
+    ),
+    (
+        "the upload sweeper's limit differs from the inventory",
+        _sub(
+            "factory_migrate",
+            '("sovra_upload_sweeper", "sovra_db_sovra_upload_sweeper", 2),',
+            '("sovra_upload_sweeper", "sovra_db_sovra_upload_sweeper", 20),',
+        ),
+        "S09",
+    ),
+    (
+        "a third restricted role in the inventory",
+        _sub(
+            "inventory",
+            "sovra_worker: 20, sovra_upload_sweeper: 2}",
+            "sovra_worker: 20, sovra_upload_sweeper: 2, sovra_extra: 1}",
+        ),
         "S09",
     ),
     (
@@ -2202,8 +2293,54 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "a worker reads the migration owner's password",
         _sub(
             "factory_worker",
-            "PGPASSWORD=$(secret sovra_db_sovra_app)",
+            "PGPASSWORD=$(secret sovra_db_sovra_worker)",
             "PGPASSWORD=$(secret sovra_db_factory_migrate)",
+        ),
+        "S09",
+    ),
+    # FTF-R008-P3c: the workers' own restricted roles.
+    (
+        "a worker reads the API's password",
+        _sub(
+            "factory_worker",
+            "PGPASSWORD=$(secret sovra_db_sovra_worker)",
+            "PGPASSWORD=$(secret sovra_db_sovra_app)",
+        ),
+        "S09",
+    ),
+    (
+        "the training worker connects as the API's role",
+        _sub(
+            "compose",
+            "      SOVRA_FACTORY_ROLE: training\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_worker@",
+            "      SOVRA_FACTORY_ROLE: training\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@",
+        ),
+        "S09",
+    ),
+    (
+        "the upload sweeper connects as the workers' role",
+        _sub(
+            "compose",
+            "SOVRA_DATABASE_URL: postgresql+psycopg://sovra_upload_sweeper@",
+            "SOVRA_DATABASE_URL: postgresql+psycopg://sovra_worker@",
+        ),
+        "S09",
+    ),
+    (
+        "the upload sweeper reads the workers' password",
+        _sub(
+            "factory_upload_sweeper",
+            "PGPASSWORD=$(secret sovra_db_sovra_upload_sweeper)",
+            "PGPASSWORD=$(secret sovra_db_sovra_worker)",
+        ),
+        "S09",
+    ),
+    (
+        "the orphan sweeper also holds the upload sweeper's password",
+        _sub(
+            "compose",
+            "    secrets: [sovra_db_sovra_worker]\n    tmpfs:",
+            "    secrets: [sovra_db_sovra_worker, sovra_db_sovra_upload_sweeper]\n    tmpfs:",
         ),
         "S09",
     ),
@@ -2211,7 +2348,7 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "the evaluation worker connects as the migration owner",
         _sub(
             "compose",
-            "      SOVRA_FACTORY_ROLE: evaluation\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_app@",
+            "      SOVRA_FACTORY_ROLE: evaluation\n      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_worker@",
             "      SOVRA_FACTORY_ROLE: evaluation\n      SOVRA_DATABASE_URL: postgresql+psycopg://factory_migrate@",
         ),
         "S09",
@@ -2370,8 +2507,26 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "a Factory identity accepted at the upload door",
         _sub(
             "compose",
-            "      - sovra_s3_upload_reader_secret_key\n    volumes:\n      - ./seaweedfs/start.sh",
-            "      - sovra_s3_upload_reader_secret_key\n      - sovra_s3_factory_access_key\n    volumes:\n      - ./seaweedfs/start.sh",
+            "      - sovra_s3_upload_sweeper_secret_key\n    volumes:\n      - ./seaweedfs/start.sh",
+            "      - sovra_s3_upload_sweeper_secret_key\n      - sovra_s3_factory_access_key\n    volumes:\n      - ./seaweedfs/start.sh",
+        ),
+        "S19",
+    ),
+    (
+        "the upload sweeper's identity given Admin",
+        _sub(
+            "upload_identities",
+            '"actions": ["Read:sovra-uploads", "List:sovra-uploads", "Write:sovra-uploads"]\n',
+            '"actions": ["Read:sovra-uploads", "List:sovra-uploads", "Write:sovra-uploads", "Admin:sovra-uploads"]\n',
+        ),
+        "S19",
+    ),
+    (
+        "the upload sweeper holds the API's upload identity",
+        _sub(
+            "compose",
+            "      - sovra_db_sovra_upload_sweeper\n      - sovra_s3_upload_sweeper_access_key\n      - sovra_s3_upload_sweeper_secret_key\n",
+            "      - sovra_db_sovra_upload_sweeper\n      - sovra_s3_upload_api_access_key\n      - sovra_s3_upload_api_secret_key\n",
         ),
         "S19",
     ),
@@ -4372,7 +4527,8 @@ EOF""",
 
     # P11 (FTF-R008-P1b) the workers run from the Factory image as command-line jobs: the training
     # worker reaches its own object store and still reports BLOCKED without an NVIDIA GPU (exit 3,
-    # never faked); the evaluation worker reaches Postgres as sovra_app and refuses an unknown suite.
+    # never faked); the evaluation worker reaches Postgres as sovra_worker (FTF-R008-P3c) and refuses an
+    # unknown suite.
     run = compose(
         env,
         "run",
@@ -4458,7 +4614,7 @@ EOF""",
     )
     live_check(
         "P11",
-        "evaluation worker: reads the suite through Postgres as sovra_app; an unknown one is not_found (exit 3, blocked)",
+        "evaluation worker: reads the suite through Postgres as sovra_worker; an unknown one is not_found (exit 3, blocked)",
         run.returncode == 3
         and '"code": "not_found"' in run.stdout
         and '"status": "blocked"' in run.stdout,
@@ -4482,6 +4638,11 @@ EOF""",
     # P14 (FTF-R008-P2c-U) the dataset upload journey through the front doors, and the upload
     # store's refusals; P15 its CSP, CORS rule and egress.
     upload_live_checks(env, secrets_env)
+
+    # P19 (FTF-R008-P3c) the workers' and the upload sweeper's own roles, from their own images;
+    # the deployed upload sweeper aborts an expired upload and keeps a current one. It needs P14's
+    # upload session as its organisation, so it runs after P14.
+    worker_roles_live_checks(env)
 
     # P18 (FTF-R008-P3b) the operator's OpenBao snapshot script: save, the data volume lost,
     # rebuild; restore's rollback and refusals; rebuild's refusals; the script's faults.
@@ -4510,6 +4671,136 @@ def argilla_redaction_live_checks(env: dict[str, str], secrets_env: dict[str, st
         "Redis and every service back after the check",
         start.returncode == 0 and up.returncode == 0,
         (start.stderr[-400:], up.stderr[-600:]),
+    )
+
+
+def worker_roles_live_checks(env: dict[str, str]) -> None:
+    """P19 (FTF-R008-P3c): each probe runs in the deployed service's own image, with its own
+    secret files and networks (`docker compose run --no-deps`), so it proves what that process can
+    do. The fixture rows are written by the cluster's superuser over its own socket."""
+    import worker_roles_live as wl
+
+    base = ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE)]
+
+    def run_py(service: str, code: str, extra: dict[str, str]) -> str:
+        args = [*base, "run", "--rm", "--no-deps", "-T"]
+        for k, v in extra.items():
+            args += ["-e", f"{k}={v}"]
+        out = sh([*args, "--entrypoint", "python", service, "-c", code], env=env, timeout=300)
+        return out.stdout + out.stderr
+
+    for service, role in (
+        ("training-worker", WORKER_ROLE),
+        ("upload-sweeper", UPLOAD_SWEEPER_ROLE),
+    ):
+        output = run_py(
+            service,
+            wl.DB_PROBE,
+            {
+                "SOVRA_PROBE_ROLE": role,
+                "SOVRA_PROBE_SECRET": f"/run/secrets/sovra_db_{role}",
+                "SOVRA_PROBE_HOST": "postgres",
+                "SOVRA_PROBE_CASES": json.dumps(wl.db_cases(role)),
+            },
+        )
+        for label, ok, detail in wl.judge_db(role, output):
+            live_check("P19", f"{service}: {label}", ok, detail)
+
+    def psql(statement: str) -> subprocess.CompletedProcess[str]:
+        # As the OS user postgres: the superuser logs in only over the container's own socket (peer).
+        return compose(
+            env,
+            "exec",
+            "-T",
+            "-u",
+            "postgres",
+            "postgres",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "factory",
+            "-At",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            statement,
+            timeout=120,
+        )
+
+    # The running service: up, never restarted, and its sweeps report.
+    cid = running_containers(env).get("upload-sweeper")
+    state = (
+        sh(
+            ["docker", "inspect", "-f", "{{.RestartCount}} {{.State.Status}}", cid],
+            env=env,
+            timeout=60,
+        )
+        if cid
+        else None
+    )
+    logs = compose(env, "logs", "--no-color", "upload-sweeper", timeout=120)
+    live_check(
+        "P19",
+        "the upload sweeper runs, has not restarted, and its sweep reported",
+        state is not None
+        and state.stdout.strip() == "0 running"
+        and "upload sweeper: listed=" in logs.stdout,
+        ((state.stdout if state else None), logs.stdout[-600:]),
+    )
+    # An existing organisation's upload (P14's), its project and source connection.
+    found = psql(
+        "SELECT organization_id, project_id, dataset_source_connection_id, object_key FROM dataset_upload_sessions WHERE created_by <> 'p3c-live' LIMIT 1"
+    )
+    parts = found.stdout.strip().split("|")
+    if found.returncode != 0 or len(parts) != 4:
+        live_check(
+            "P19",
+            "an upload session exists to stage the sweep against (P14 ran)",
+            False,
+            (found.stdout, found.stderr),
+        )
+        return
+    org, project, connection, object_key = parts
+    for label, ok, detail in wl.judge_s3(
+        run_py("upload-sweeper", wl.S3_PROBE, {"SOVRA_PROBE_KEY": object_key})
+    ):
+        live_check("P19", label, ok, detail)
+    expired, fresh = str(uuid.uuid4()), str(uuid.uuid4())
+    made = psql(wl.session_rows_sql(org, project, connection, expired, fresh))
+    keys = [wl.session_key(org, project, expired), wl.session_key(org, project, fresh)]
+    staged = run_py("factory-api", wl.STAGE_UPLOADS, {"SOVRA_PROBE_KEYS": json.dumps(keys)})
+    live_check(
+        "P19",
+        "fixture: an expired and a current upload session, each with a multipart upload in progress",
+        made.returncode == 0 and f'"listed": {json.dumps(sorted(keys))}' in staged,
+        (made.stderr[-300:], staged[-600:]),
+    )
+    time.sleep(wl.EXPIRY_WAIT_SECONDS)  # the first session is now past its expiry
+    once = sh(
+        [
+            *base,
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "-e",
+            "SOVRA_UPLOAD_SWEEP_ONCE=1",
+            "upload-sweeper",
+        ],
+        env=env,
+        timeout=300,
+    )
+    after = run_py("factory-api", wl.LIST_UPLOADS, {})
+    live_check(
+        "P19",
+        "one sweep as the deployed service aborts the expired upload and keeps the current one",
+        once.returncode == 0
+        and "aborted=" in once.stdout
+        and "aborted=0 " not in once.stdout
+        and keys[0] not in after
+        and keys[1] in after,
+        (once.returncode, once.stdout[-400:], once.stderr[-400:], after[-600:]),
     )
 
 
@@ -5448,6 +5739,7 @@ DNS_OWN_NAMES = {
     "training-worker": ("postgres", "seaweedfs-factory"),
     "evaluation-worker": ("postgres", "seaweedfs-factory"),
     "orphan-sweeper": ("postgres",),
+    "upload-sweeper": ("postgres", "seaweedfs-upload"),
 }
 # FTF-H027-P3c-3c: a reused engine that joins internal networks only and sets no resolver option
 # (MLflow: `data` and `control`). Docker's embedded resolver has no route out of an internal
@@ -5687,6 +5979,7 @@ def run_live() -> int:
             "training-worker",
             "evaluation-worker",
             "orphan-sweeper",
+            "upload-sweeper",
         ):
             sh(["docker", "tag", f"{PROJECT}-factory-api", f"{PROJECT}-{name}"])
         print("+ docker compose up --wait", flush=True)
