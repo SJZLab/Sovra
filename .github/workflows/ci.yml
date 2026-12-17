@@ -4319,6 +4319,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0710_p1.py
       - name: Prove the owed GPU resume command's judge on real CPU runs (FTF-0709-P1-F2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0709_resume_judge.py
+      - name: Prove the checkpoint pointer's store, refusal mapping, head read and migration 0072 (FTF-0712-P2)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0712_p2.py
       - name: Prove the checkpoint hash manifest and the full-resume eligibility judge (FTF-0713-P1)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0713_p1.py
       - name: Prove the final adapter package built from a publication (FTF-0715-P1)
@@ -6543,6 +6545,44 @@ jobs:
       - name: Prove model role assignments, the roles and actions routes and the database guards against the live database
         run: uv run python3 tests/integration/test_ftf_h010_p4_model_roles.py
 
+  checkpoint-pointer-integration:
+    # FTF-0712-P2: migration 0072 (training_checkpoint_publications) on real PostgreSQL 16 as the
+    # restricted sovra_app role -- the pointer advances only for the worker generation that holds
+    # the lease (stale or replaced worker, released, reaped or expired lease, another job, project
+    # or organization refused), only forwards (generation, step), only by compare-and-swap on the
+    # head's manifest digest (two writers that saw the same head: one wins), insert-only with the
+    # database's own clock, row-level security forced --
+    # tests/integration/test_ftf_0712_p2_pointer.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' checkpoint-pointer-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0712p2
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0712p2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0712p2
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - name: Prove the checkpoint pointer on PostgreSQL 16 as sovra_app (FTF-0712-P2)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0712_p2_pointer.py
+
   csv-import-integration:
     # FTF-0504: the CSV importer (workers/data/csv_importer.py) over PostgreSQL 16 as the
     # restricted sovra_app role and the live SeaweedFS S3 API, through the real FTF-0501 upload
@@ -7335,6 +7375,7 @@ jobs:
       - dataset-mapping-preview-integration
       - dataset-mapping-store-integration
       - dataset-mapping-routes-integration
+      - checkpoint-pointer-integration
       - csv-import-integration
       - jsonl-import-integration
       - json-import-integration
