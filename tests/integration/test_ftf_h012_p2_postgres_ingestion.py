@@ -20,9 +20,10 @@ J3  interrupt / resume: a real TCP proxy cuts the database connection mid-extrac
     `blocked` / `source_unavailable`, and the next steps complete with exactly the expected bytes
 J4  refusals that store nothing: an ungranted column (`source_contract_unknown`), a wrong
     password (`source_access_denied`), duplicate / null keys, a numeric key, an empty filter
-    result, a filter of the wrong type, a bad grant, a private address the deployment did not
-    allowlist, a declared boundary without the source endpoint, a closed port (503), a non-UTF-8
-    encoding, and a view whose read would write (`source_query_failed`: the session is read-only)
+    result, a filter of the wrong type, a bad grant (refused at create since FTF-H012-P5-F1), a
+    private address the deployment did not allowlist, a declared boundary without the source
+    endpoint, a closed port (503), a non-UTF-8 encoding, and a view whose read would write
+    (`source_query_failed`: the session is read-only)
 J5  text keys in byte order across pages (mixed case, so a locale collation would reorder them)
     and uuid keys, each exact
 J6  a declared private boundary whose `source` surface names the database as a `tcp` endpoint
@@ -650,6 +651,31 @@ def _run(migration_url: str, app_password: str) -> None:
 
         # ---- J4: refusals that store nothing ----------------------------------------------------
         before = ingestion_count()
+        # FTF-H012-P5-F1: a config the parser refuses never reaches an ingestion: the create
+        # refuses it (422 source_config_invalid) and stores no connection.
+        for label, bad in (
+            ("a grant with raw SQL", grant(table="tickets; DROP TABLE app.tickets")),
+            ("plaintext (sslmode disable)", grant(sslmode="disable")),
+        ):
+            status, created = route(
+                "POST",
+                sources("org1", p1_id),
+                {
+                    "source_type": "database",
+                    "display_name": f"db-bad-{uuid.uuid4().hex[:8]}",
+                    "allowed_purposes": ["training"],
+                    "security_classification": "internal",
+                    "connection_config": bad,
+                    "credential": json.dumps(
+                        {"username": src["role"], "password": src["password"]}
+                    ),
+                },
+                who("org1"),
+            )
+            check(
+                f"J4 {label}: refused at create, 422 source_config_invalid ({status} {created})",
+                status == 422 and created == {"detail": "source_config_invalid"},
+            )
         refusals: list[tuple[str, str, int, str, dict[str, Any]]] = [
             (
                 "an ungranted column",
@@ -701,13 +727,6 @@ def _run(migration_url: str, app_password: str) -> None:
                 {},
             ),
             (
-                "a grant with raw SQL",
-                connect(grant(table="tickets; DROP TABLE app.tickets")),
-                422,
-                "source_config_invalid",
-                {},
-            ),
-            (
                 "a table that does not exist",
                 connect(grant(table="nosuch")),
                 422,
@@ -715,13 +734,6 @@ def _run(migration_url: str, app_password: str) -> None:
                 {},
             ),
             ("a closed port", connect(grant(port=1)), 503, "source_unavailable", {}),
-            (
-                "plaintext (sslmode disable)",
-                connect(grant(sslmode="disable")),
-                422,
-                "source_config_invalid",
-                {},
-            ),
             (
                 "verify-full against a certificate the trust store does not verify",
                 connect(grant(sslmode="verify-full")),
