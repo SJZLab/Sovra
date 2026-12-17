@@ -26,6 +26,9 @@ the adapter version records), as a project does before it trains.
   - E5 run again: ALREADY_PUBLISHED with the same version, no new row, no new object;
   - E6 the worker with no package key: BLOCKED adapter_package_storage_unconfigured, nothing
     beaten, no row;
+  - F1 (FTF-0715-F1) a second live run whose published `tokenizer.json` is removed after the
+    real training and before the package: FAILED artifact_validation_failed, no version row, no
+    artifact row, no stored object;
   - X (another organization, with the deployment's own S3 credentials and package key -- the
     worker's, shared by every organization): the object store is NOT the tenant boundary (X1: a
     raw read of organization 1's manifest with that credential and key succeeds). The boundary
@@ -76,6 +79,7 @@ from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from workers.training import __main__ as cli  # noqa: E402
 from workers.training import adapter_package_registration as apr  # noqa: E402
 from workers.training import final_adapter_packaging as fp  # noqa: E402
+from workers.training import job_packaging as sj  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 
@@ -199,6 +203,11 @@ def section_end_to_end(live: Any, storage: apr.PackageStorage) -> None:
         and fp.base_refs_from_facts(facts).trainable_artifact_id == row.id,
     )
     before = counts(live)
+    # F1's job: the same prepared inputs, copied before anything runs on them (prepare is
+    # content-addressed, so a second prepare would hand back this very directory, and a job runs
+    # only from its own place under the work directory: F1 puts the copy back there).
+    live.pristine = (job, directory, digest, live.work / "f1-pristine" / directory.name)
+    shutil.copytree(directory, live.pristine[3], symlinks=True)
     code, result = live.run(lease, holder, job, str(directory), digest)
     version = result.get("version") or {}
     live.registered = (version, directory, digest)
@@ -400,6 +409,53 @@ def section_cross_org(
     )
 
 
+def section_removed_tokenizer(live: Any, storage: apr.PackageStorage) -> None:
+    """FTF-0715-F1 (a): a live run whose published output loses `tokenizer.json` after the real
+    training and before the package ends FAILED artifact_validation_failed, with no version row,
+    no artifact row and no stored object."""
+    lease, holder = live.lease()
+    job, directory, digest, pristine = live.pristine
+    directory.rename(directory.with_name(f"{directory.name}-ran"))
+    shutil.copytree(pristine, directory, symlinks=True)
+    real = cli.ADAPTER_PACKAGER
+    removed: list[bool] = []
+
+    class _RemovesTokenizer:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def check(self, job: Any, request: Any) -> None:
+            self.inner.check(job, request)
+
+        def package(self, job: Any, request: Any) -> Any:
+            target = Path(request.job_directory) / "output" / "tokenizer.json"
+            removed.append(target.is_file())
+            target.unlink()
+            return self.inner.package(job, request)
+
+    def removing(environ: Any) -> Any:
+        inner = real(environ)
+        return _RemovesTokenizer(inner) if isinstance(inner, sj.StoragePackager) else inner
+
+    before, stored = counts(live), objects(storage)
+    cli.ADAPTER_PACKAGER = removing
+    try:
+        code, result = live.run(lease, holder, job, str(directory), digest)
+    finally:
+        cli.ADAPTER_PACKAGER = real
+    check(
+        f"F1 tokenizer.json removed after the real training: FAILED artifact_validation_failed, "
+        f"no version row, no artifact row, no object ({code} {result})",
+        removed == [True]
+        and code == cli.EXIT_BLOCKED
+        and (result.get("status"), result.get("code")) == ("FAILED", "artifact_validation_failed")
+        and isinstance(result.get("reason"), str)
+        and result.get("version") is None
+        and counts(live)[:2] == before[:2]
+        and objects(storage) == stored,
+    )
+
+
 def main() -> None:
     migration_url = p5b.split_proof._required_env("SOVRA_DATABASE_URL")
     app_password = p5b.split_proof._required_env("SOVRA_APP_DB_PASSWORD")
@@ -423,6 +479,7 @@ def main() -> None:
             section_cross_org(live, storage, *live.registered)
         else:
             check("X the cross-organization section ran on a registered package", False)
+        section_removed_tokenizer(live, storage)
     finally:
         shutil.rmtree(live.work, ignore_errors=True)
     if p5b.FAILURES:

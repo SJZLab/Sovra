@@ -400,6 +400,16 @@ def _parser() -> argparse.ArgumentParser:
         job_run.add_argument(flag, required=True)
     job_run.add_argument("--device", required=True, choices=("cpu", "cuda"))
     job_run.set_defaults(handler=_training_job_run)
+    materialise_help = (
+        "FTF-0716: copy a registered factory adapter package, verified, under an approved serving "
+        "root (the only place serving approval looks for it)"
+    )
+    job_materialise = job_ops.add_parser(
+        "materialise", description=materialise_help, help=materialise_help
+    )
+    for flag in ("--organization-id", "--project-id", "--model-version-id", "--approved-root"):
+        job_materialise.add_argument(flag, required=True)
+    job_materialise.set_defaults(handler=_training_job_materialise)
     prepare_help = (
         "prepare and compile one stored experiment's job on its approved dataset version, under "
         "the same lease `run` needs (FTF-R003-P5b); prints the --job-directory and "
@@ -2106,6 +2116,85 @@ def _adapter_packager(environ: Mapping[str, str]) -> Any:
 
 # The package store and registry; the task test swaps it for a double.
 ADAPTER_PACKAGER: Callable[[Mapping[str, str]], Any] = _adapter_packager
+
+
+def _materialise_binding(environ: Mapping[str, str]) -> Any:
+    """FTF-0716: (session factory, package storage) for `training-job materialise`, or why there
+    is none (the package storage settings and key of `training-job run`, the app-role database)."""
+    _api_on_path()
+    from packages.security.boundary_database import create_platform_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
+    from workers.training.job_packaging import _storage
+
+    url = environ.get("SOVRA_DATABASE_URL", "").strip()
+    if not url:
+        return "database_not_configured"
+    storage = _storage(environ)
+    if isinstance(storage, str):
+        return storage
+    engine = create_platform_engine(url)
+    install_tenant_pool_reset_guard(engine)
+    return sessionmaker(bind=engine), storage
+
+
+# The registry and package store; the task test swaps it for a double.
+MATERIALISE_BINDING: Callable[[Mapping[str, str]], Any] = _materialise_binding
+
+
+def _training_job_materialise(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """`training-job materialise`: see `workers/training/artifact_reload_inference.py`."""
+    _api_on_path()
+    from app.artifacts.artifact_crud import ActorInfo
+    from workers.training import artifact_reload_inference as ari
+    from workers.training.heartbeat_binding import WORKER_ACTOR_ID
+
+    try:
+        org = _canonical_uuid(args.organization_id)
+        project = _canonical_uuid(args.project_id)
+        version = _canonical_uuid(args.model_version_id)
+        root = Path(args.approved_root)
+        roots = tuple(
+            Path(p) for p in environ.get("SOVRA_SERVING_APPROVED_ROOTS", "").split(os.pathsep) if p
+        )
+        if not root.is_absolute() or not all(r.is_absolute() for r in roots):
+            raise ValueError("--approved-root and SOVRA_SERVING_APPROVED_ROOTS must be absolute")
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    binding = MATERIALISE_BINDING(environ)
+    if isinstance(binding, str):
+        print(json.dumps({"status": "BLOCKED", "code": "adapter_package_storage_unconfigured",
+                          "reason": binding}, sort_keys=True))  # fmt: skip
+        return EXIT_BLOCKED
+    session_factory, storage = binding
+    actor = ActorInfo(
+        actor_type="worker", actor_id=WORKER_ACTOR_ID, request_id=f"materialise-{uuid.uuid4()}"
+    )
+    try:
+        done = ari.materialise_version(
+            session_factory,
+            storage,
+            organization_id=org,
+            project_id=project,
+            model_version_id=version,
+            approved_root=root,
+            serving_roots=roots,
+            actor=actor,
+        )
+    except ari.MaterialiseError as refused:
+        print(json.dumps({"status": "REFUSED", "code": refused.code, "reason": refused.reason},
+                         sort_keys=True))  # fmt: skip
+        return EXIT_BLOCKED
+    print(json.dumps({
+        "status": "MATERIALISED" if done.written else "ALREADY_MATERIALISED",
+        "location": done.location,
+        "weights_digest": done.weights_digest,
+    }, sort_keys=True))  # fmt: skip
+    return EXIT_SUPPORTED
 
 
 def _training_job_run(
