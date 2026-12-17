@@ -52,13 +52,32 @@ FTF-0005:
   proving_symbol: Settings
   proving_test: tests/tasks/test_ftf_0005.py
 FTF-0006:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Observability foundation
-  evidence_hash: 268186bd5e70032a6c563796910059ab2684b684
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
-  notes: kind=retained_feature; requirements=CAP-01; scenarios=Q01, Q26; deps=FTF-0001, FTF-0004, FTF-0005; stdlib-only structured-event/metrics seam (no Prometheus/OpenTelemetry dep added — new-runtime-dep ask-first item); no live FastAPI app or Temporal workflow exists yet to instrument, so "one actual request crosses instrumentation" is proven via a real stdlib HTTP server over a real local socket, same pattern FTF-0004 used; workflow-side instrumentation deliberately deferred to whichever task first builds services/workflow-worker; disclosed residual gap — the identity safe-identifier format boundary cannot distinguish a legitimate short slug ID from an opaque token, so an actively-misused identity field could still carry one; no live caller exists yet to exploit this, tracked as a required check for whichever task first wires a real caller
-  proof_state: L2-CERTIFIED
+  notes: >-
+    CERTIFICATION WITHDRAWN 2026-12-17 by the Control plane (Law 2; ruling 2026-12-17 03:45Z while
+    closing FTF-H027's open clauses): the task was certified as a standard-library structured-event
+    and metrics seam without two of its Deliver items, "OpenTelemetry" and "Prometheus endpoints"
+    (FINE_TUNING_FACTORY_RELEASE_1.md, FTF-0006), deferred at the time as an ask-first runtime
+    dependency. The architecture names Prometheus and OpenTelemetry for observability
+    (FINE_TUNING_FACTORY_RELEASE_1.md section 4, line 302), so under the default resolution rule the
+    dependencies are already decided and no owner ask is needed. Restored only by FTF-0006-F1 (a
+    real Prometheus endpoint and OpenTelemetry traces from the web app to the API, content-free
+    labels; it also proves FTF-H027 clauses C12 and C14), judged by an independent certifier.
+    Earlier evidence commit 268186bd. Earlier notes: kind=retained_feature; requirements=CAP-01;
+    scenarios=Q01, Q26; deps=FTF-0001, FTF-0004, FTF-0005; stdlib-only structured-event/metrics seam
+    (no Prometheus/OpenTelemetry dep added — new-runtime-dep ask-first item); no live FastAPI app or
+    Temporal workflow exists yet to instrument, so "one actual request crosses instrumentation" is
+    proven via a real stdlib HTTP server over a real local socket, same pattern FTF-0004 used;
+    workflow-side instrumentation deliberately deferred to whichever task first builds
+    services/workflow-worker; disclosed residual gap — the identity safe-identifier format boundary
+    cannot distinguish a legitimate short slug ID from an opaque token, so an actively-misused
+    identity field could still carry one; no live caller exists yet to exploit this, tracked as a
+    required check for whichever task first wires a real caller
+  proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0006.py
 FTF-0101:
@@ -10103,16 +10122,36 @@ FTF-0714:
   proving_symbol: ''
   proving_test: ''
 FTF-0715:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Final adapter packaging
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-09, AF-18; scenarios=Q10, Q13; deps=FTF-0701, FTF-0706,
-    FTF-0713
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: cd2045cbc496818e013755e89bc50f780ece63b1
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-09, AF-18; scenarios=Q10, Q13; deps=FTF-0701, FTF-0706,
+    FTF-0713. A finished training job leaves one final adapter package, stored write-once in private
+    object storage and registered as a candidate model version, on the job's own path: P1 (PR #1348)
+    builds the package from the published job (the base model's verified tokenizer, never the
+    trainer's, and a trainer that adds or remaps a token id is refused); P2 (PR #1354) stores it
+    write-once under a content-addressed key with SSE-C, reads it back and registers it, live on
+    PostgreSQL 16 and SeaweedFS; P3 (PR #1380) records the verified base's facts at `training-job
+    prepare` under the inputs digest `run` verifies, and `training-job run` hands the published job
+    to the worker's packager (job_packaging.StoragePackager, then package_and_register) as the
+    training worker's own identity, with a dedicated package key; unconfigured storage is BLOCKED
+    before anything launches, every refusal is one adapter_package.failed audit event, and a
+    database failure is registry_unavailable. Certified whole task 2026-12-17 by
+    session_01TEaAUyQHo9Tw6XNHxkAU36 on cd2045cb (PR #1380, head 5a5919ff), clause by clause: 11 of
+    11 own faults red; the real CPU run tests/integration/test_ftf_0715_p3_real_run.py passes 22 of
+    22 as CI runs it (21 of 21 with --object-store seaweedfs). Immutability: (1) objects are
+    write-once (met); (2) model_versions rows are immutable (met; trainable_artifacts keeps an
+    UPDATE grant); (3) nothing reads a private_s3 version yet, so it holds by refusal. Condition
+    carried into FTF-0716's definition of done: the reload verifies every package file and the
+    local-manifest digest against model_versions.weights_digest, never against the mutable
+    trainable_artifacts row. Follow-ups: FTF-0715-F1 (a live refused-package case; an unconfigured
+    packager checked BLOCKED); register fencing is in FTF-0801-P3's definition of done.
+  proof_state: L2-CERTIFIED
+  proving_symbol: package_and_register
+  proving_test: tests/tasks/test_ftf_0715_p3.py, tests/integration/test_ftf_0715_p3_real_run.py
 FTF-0716:
   certification_state: NONE
   criticality: MUST
