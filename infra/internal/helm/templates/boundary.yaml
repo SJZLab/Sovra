@@ -8,11 +8,9 @@ is given must name exactly those endpoints or the chart refuses to render. Nothi
 */ -}}
 {{- include "sovra.standInGuard" . }}
 {{- include "sovra.productionGuards" . }}
-{{- $ns := .Release.Namespace }}
 {{- $net := include "sovra.network" (dict "cidr" .Values.provided.network "what" "provided.network") }}
 {{- $pg := .Values.provided.postgres }}
 {{- $s3 := .Values.provided.objectStore.factory }}
-{{- $api := printf "factory-api.%s.svc.%s" $ns .Values.clusterDomain }}
 {{- $svcnet := include "sovra.network" (dict "cidr" .Values.clusterServiceNetwork "what" "clusterServiceNetwork") }}
 {{- $idp := .Values.provided.identityProvider }}
 {{- $gw := .Values.provided.modelGateway }}
@@ -49,8 +47,9 @@ data:
       - ciphertext_only_capture
     surfaces:
       source: []
-      preview:
-        - {name: api, scheme: https, host: {{ $api }}, port: 8443, network: {{ $svcnet }}}
+      # FTF-H027-P3c-3b: nothing dials the API's own Service through the boundary (the one
+      # preview caller reads the customer's source, on `source`), so `preview` declares nothing.
+      preview: []
       data:
         - {name: object-store, scheme: https, host: {{ $s3.host }}, port: {{ $s3.port }}, network: {{ $net }}}
         - {name: postgres, scheme: tcp, host: {{ $pg.host }}, port: {{ $pg.port }}, network: {{ $net }}}

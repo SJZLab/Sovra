@@ -126,8 +126,8 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "create": _AWB, "get_one": _DB, "list_one": _DB, "search": _DB, "verify": _DB,
         },
         "app/datasets/dataset_mapping_routes.py": {
-            "approve": _AWB, "list_mappings": _DB, "preview": _AWB, "probe": _AWB,
-            "propose": _AWB, "read_mapping": _DB, "reject": _AWB, "worksheets": _AWB,
+            "approve": _OK, "list_mappings": _DB, "preview": _OK, "probe": _OK,
+            "propose": _OK, "read_mapping": _DB, "reject": _AWB, "worksheets": _OK,
         },
         "app/datasets/dataset_quality_routes.py": {
             "read_issue": _DB, "read_issues": _DB, "read_report": _DB, "read_resolutions": _DB,
@@ -135,7 +135,7 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
         },
         "app/datasets/dataset_routes.py": {"get_one": _DB, "list_all": _DB},
         "app/datasets/dataset_source_connection_routes.py": {
-            "authorize": _AWB, "create": _AWB, "get_one": _DB, "list_all": _DB, "revoke": _DB,
+            "authorize": _AWB, "create": _OK, "get_one": _DB, "list_all": _DB, "revoke": _DB,
             "update": _AWB,
         },
         "app/datasets/dataset_source_ingestion_routes.py": {"create": _OK},
@@ -143,7 +143,7 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "approve": _AWB, "list_manifests": _DB, "read_manifest": _DB, "reject": _AWB,
         },
         "app/datasets/direct_object_storage_upload_routes.py": {
-            "create": _AWB, "finalize": _AWB, "part_urls": _AWB, "read_one": _DB,
+            "create": _OK, "finalize": _OK, "part_urls": _OK, "read_one": _DB,
         },
         "app/evaluation/evaluation_case_routes.py": {
             "get_one": _DB, "import_batch": _AWB, "list_page": _DB, "patch_one": _AWB,
@@ -157,9 +157,9 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "create": _AWB, "get_one": _DB, "list_all": _DB, "revoke": _DB, "update": _AWB,
         },
         "app/litellm/model_catalog_mapping_routes.py": {
-            "read_changes": _DB, "read_mapping": _DB, "write_mapping": _AWB,
+            "read_changes": _DB, "read_mapping": _DB, "write_mapping": _OK,
         },
-        "app/litellm/model_catalog_routes.py": {"probe": _AWB},
+        "app/litellm/model_catalog_routes.py": {"probe": _OK},
         "app/model_versions/model_import_routes.py": {
             "enqueue": _AWB, "get_one": _DB, "list_all": _DB,
         },
@@ -174,10 +174,10 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "update": _AWB,
         },
         "app/reviews/review_export_routes.py": {
-            "create_export": _AWB, "get_export": _DB, "list_exports": _DB,
+            "create_export": _OK, "get_export": _DB, "list_exports": _DB,
         },
         "app/reviews/review_queue_routes.py": {
-            "create_queue": _AWB, "get_queue": _DB, "list_queues": _DB, "respond": _AWB,
+            "create_queue": _OK, "get_queue": _DB, "list_queues": _DB, "respond": _AWB,
         },
         "app/target_connectors/agent_manifest_routes.py": {
             "create": _AWB, "get_one": _DB, "list_all": _DB, "lock_endpoint": _AWB,
@@ -300,18 +300,44 @@ def _own(node: ast.AST) -> Iterable[ast.AST]:
         yield from _own(child)
 
 
-def classify(fn: Callable[..., Any]) -> str | None:
-    """The class of an `async def` handler's body (None for a plain `def`); `unknown` when it
-    matches no class."""
-    if not inspect.iscoroutinefunction(fn):
-        return None
-    handler = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
-    nodes = list(_own(handler))
+def _unawaited_calls(fn: Callable[..., Any]) -> tuple[bool, set[str]]:
+    """(awaits anything, the calls its own body makes without awaiting them)."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+    nodes = list(_own(tree))
     awaited = {id(n.value) for n in nodes if isinstance(n, ast.Await)}
     awaits = any(isinstance(n, ast.Await | ast.AsyncFor | ast.AsyncWith) for n in nodes)
     called = {
         ast.unparse(n.func) for n in nodes if isinstance(n, ast.Call) and id(n) not in awaited
     }
+    return awaits, called
+
+
+def _blocking_calls(fn: Callable[..., Any], seen: frozenset[int] = frozenset()) -> set[str]:
+    """The blocking calls (DB_CALLS, NET_CALLS) `fn` makes without awaiting them, also through
+    the router-closure functions it calls directly (FTF-LOOP1B1: a handler that calls its
+    `_x_off_loop` body itself, instead of awaiting `run_in_threadpool(_x_off_loop, ...)`, blocks
+    exactly as if that body were inline)."""
+    _awaits, called = _unawaited_calls(fn)
+    found = called & (DB_CALLS | NET_CALLS)
+    try:
+        closure = inspect.getclosurevars(fn).nonlocals
+    except (TypeError, ValueError):
+        closure = {}
+    for name in called:
+        target = closure.get(name)
+        if inspect.isfunction(target) and id(target) not in seen:
+            found |= _blocking_calls(target, seen | {id(fn), id(target)})
+    return found
+
+
+def classify(fn: Callable[..., Any]) -> str | None:
+    """The class of an `async def` handler's body (None for a plain `def`); `unknown` when it
+    matches no class. A router-closure function the handler calls without awaiting counts as
+    its own body (`_blocking_calls`)."""
+    if not inspect.iscoroutinefunction(fn):
+        return None
+    awaits, _called = _unawaited_calls(fn)
+    called = _blocking_calls(fn)
     net = bool(called & NET_CALLS)
     blocking = net or bool(called & DB_CALLS)
     if not awaits:

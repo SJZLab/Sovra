@@ -40,6 +40,164 @@ export ARGILLA_DATABASE_URL ARGILLA_REDIS_URL ARGILLA_ELASTICSEARCH ARGILLA_AUTH
 export ARGILLA_ELASTICSEARCH_SSL_VERIFY=true ARGILLA_ELASTICSEARCH_CA_PATH="$OS_CA"
 export ARGILLA_SEARCH_ENGINE=opensearch ARGILLA_ENABLE_TELEMETRY=0 HF_HUB_DISABLE_TELEMETRY=1
 
+# FTF-R008-P3a: Argilla 2.8.0 puts its whole Redis URL, password included, in the error it raises
+# when Redis does not answer at start (argilla_server/_app.py, configure_redis), and Argilla reads
+# Redis only from that URL. So every Argilla process runs under this supervisor: the process is its
+# child, both of its output streams pass through here, and every form of each password in the
+# store URLs (as written in the URL, decoded, re-encoded, plus-encoded, Python- and JSON-escaped;
+# percent escapes matched in either case) and the session key is replaced by a fixed marker before
+# a byte reaches stdout or stderr; a partial line is written as soon as its tail cannot be the
+# start of a secret. SIGTERM, SIGINT and SIGHUP go to the child (one that came before the child
+# existed is replayed to it), the child's exit status is this process's (128+N for a signal), and
+# as PID 1 it reaps orphans and stops what is left when the child ends. The child is picked by name
+# from SOVRA_ARGILLA_CHILD (no argument reaches it), so nothing new is on any command line.
+IFS= read -r -d '' SOVRA_ARGILLA_SUPERVISOR <<'PY' || true
+import json, os, re, signal, subprocess, sys, threading, time, urllib.parse
+CHILDREN = {
+    "migrate": ["python", "-m", "argilla_server", "database", "migrate"],
+    "server": ["/bin/bash", "/home/argilla/start_argilla_server.sh"],
+    "worker": ["python", "-m", "argilla_server", "worker", "--num-workers", "1"],
+}
+FORWARDED = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+MARKER = b"[redacted]"
+def secret_forms():
+    forms = set()
+    for name in ("ARGILLA_REDIS_URL", "ARGILLA_DATABASE_URL", "ARGILLA_ELASTICSEARCH"):
+        written = urllib.parse.urlsplit(os.environ.get(name, "")).password
+        if not written:
+            if name == "ARGILLA_REDIS_URL":
+                sys.exit("argilla supervisor: the Redis URL carries no password")
+            continue
+        raw = urllib.parse.unquote(written)
+        for form in (written, raw, urllib.parse.quote(raw, safe=""), urllib.parse.quote(raw),
+                     urllib.parse.quote_plus(raw), repr(raw)[1:-1], json.dumps(raw)[1:-1]):
+            forms.add(form.encode())
+    key = os.environ.get("ARGILLA_AUTH_SECRET_KEY", "")
+    if key:
+        forms.add(key.encode())
+    forms.discard(b"")
+    return sorted(forms, key=len, reverse=True)
+def byte_patterns(form):
+    # One pattern per byte of the form, the form's own percent escapes matching in either case
+    # (%2f and %2F are one form); nothing around the form is rewritten, so a '%' just before it in
+    # the output cannot change what matches.
+    tokens, i = [], 0
+    while i < len(form):
+        if form[i:i + 1] == b"%" and re.fullmatch(rb"[0-9a-fA-F]{2}", form[i + 1:i + 3]):
+            tokens.append(b"%")
+            for c in form[i + 1:i + 3]:
+                tokens.append(b"[" + bytes([c]).lower() + bytes([c]).upper() + b"]")
+            i += 3
+        else:
+            tokens.append(re.escape(form[i:i + 1]))
+            i += 1
+    return tokens
+def matchers(forms):
+    # One alternation, longest form first, applied in a single pass: a marker it writes is never
+    # searched again (a password that is part of the marker, such as "red", cannot loop). And for
+    # each length n, the alternation of every form's first n bytes: a tail that may still become a
+    # secret is held back.
+    tokens = [byte_patterns(form) for form in forms]
+    whole = re.compile(b"|".join(b"".join(t) for t in tokens))
+    longest = max(len(t) for t in tokens)
+    prefixes = {
+        size: re.compile(b"|".join(b"".join(t[:size]) for t in tokens if len(t) > size))
+        for size in range(1, longest)
+    }
+    return whole, prefixes, longest
+def write(fd, data):
+    while data:
+        try:
+            data = data[os.write(fd, data):]
+        except OSError:
+            return
+def pump(src, dst, forms):
+    whole, prefixes, longest = matchers(forms)
+    pending = b""
+    while True:
+        chunk = os.read(src, 65536)
+        if not chunk:
+            break
+        pending = whole.sub(MARKER, pending + chunk)
+        hold = 0
+        for size in range(min(len(pending), longest - 1), 0, -1):
+            if prefixes[size].fullmatch(pending[-size:]):
+                hold = size
+                break
+        cut = len(pending) - hold
+        write(dst, pending[:cut])
+        pending = pending[cut:]
+    write(dst, whole.sub(MARKER, pending))
+role = os.environ.pop("SOVRA_ARGILLA_CHILD", "")
+if role not in CHILDREN:
+    sys.exit("argilla supervisor: unknown process")
+forms = secret_forms()
+signals = []
+child = None
+def forward(signum, _frame):
+    signals.append((signum, child is not None))
+    if child is not None and child.returncode is None:
+        try:
+            os.kill(child.pid, signum)
+        except ProcessLookupError:
+            pass
+for signum in FORWARDED:
+    signal.signal(signum, forward)
+# A mask inherited from whoever started this process is cleared: a signal it held pending arrives
+# now, is recorded, and is replayed to the child once the child exists.
+signal.pthread_sigmask(signal.SIG_UNBLOCK, FORWARDED)
+started = subprocess.Popen(CHILDREN[role], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+# The pump threads start with the forwarded signals blocked (a thread inherits its creator's
+# mask), so the kernel delivers them only to this main thread: its waitpid is interrupted and the
+# handler runs at once. A signal delivered to a pump thread instead would only set a flag that
+# the main thread, blocked in waitpid, does not see until the child exits by itself.
+signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
+child = started
+pumps = [
+    threading.Thread(target=pump, args=(child.stdout.fileno(), 1, forms), daemon=True),
+    threading.Thread(target=pump, args=(child.stderr.fileno(), 2, forms), daemon=True),
+]
+for thread in pumps:
+    thread.start()
+signal.pthread_sigmask(signal.SIG_UNBLOCK, FORWARDED)
+for signum, sent in list(signals):
+    if not sent:
+        os.kill(child.pid, signum)
+status = 1
+while True:
+    try:
+        pid, raw_status = os.waitpid(-1, 0)
+    except ChildProcessError:
+        break
+    if pid == child.pid:
+        status = os.waitstatus_to_exitcode(raw_status)
+        child.returncode = status
+        break
+if os.getpid() == 1:
+    # The container ends with its child: what the child left behind gets the same signal (or
+    # SIGTERM), then SIGKILL after 10 s, and is reaped.
+    try:
+        os.kill(-1, signals[-1][0] if signals else signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if pid == 0:
+            if time.monotonic() > deadline:
+                try:
+                    os.kill(-1, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.1)
+for thread in pumps:
+    thread.join(timeout=5)
+sys.exit(128 - status if status < 0 else status)
+PY
+
 # FTF-R008-P2c-MA: Argilla 2.8.0 serves from one uvicorn process and calls Redis synchronously
 # inside its async handlers, so a Redis call with no bound blocks every request (the review
 # queue's too), and a pooled connection to a Redis pod that is gone hangs until TCP gives up.
@@ -49,10 +207,10 @@ export ARGILLA_SEARCH_ENGINE=opensearch ARGILLA_ENABLE_TELEMETRY=0 HF_HUB_DISABL
 case "${1:-}" in
 server)
 	ARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"
+	SOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	# The owner user is created here, not by the upstream start script: that script prints the new
 	# user's API key to the log. Every output of the create step is discarded; an existing owner
 	# is not an error (idempotent restart), any other failure stops the start with a fixed message.
-	python -m argilla_server database migrate
 	# argilla_server's own user creation, called in-process: the password and API key are read from
 	# their Secret files here, never passed on a command line (FTF-R008-P2a2b-F1). It skips an
 	# existing owner (an idempotent restart). Its output names the key, so all of it is discarded;
@@ -80,11 +238,11 @@ PY
 	unset USERNAME PASSWORD API_KEY
 	# HTTPS only: uvicorn reads its settings from UVICORN_* (the upstream script adds --host only).
 	export UVICORN_PORT=6900 UVICORN_SSL_CERTFILE=/etc/sovra/tls/tls.crt UVICORN_SSL_KEYFILE=/etc/sovra/tls/tls.key
-	exec /bin/bash /home/argilla/start_argilla_server.sh
+	SOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	;;
 worker)
 	ARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&health_check_interval=10"
-	exec python -m argilla_server worker --num-workers 1
+	SOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	;;
 *)
 	echo "usage: start.sh server|worker" >&2

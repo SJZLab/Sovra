@@ -57,6 +57,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from packages.integrations.argilla.client import (
     ArgillaClient,
@@ -380,6 +381,16 @@ def build_review_queue_router(
             return _error("invalid_body")
         dataset_id = uuid.UUID(raw_id)
         context = TenantContext.from_authorized_context(ctx)
+        # FTF-LOOP1B2: only the body read runs on the loop; the rest (database, gateway, Argilla,
+        # secret manager, storage) is one call in the threadpool.
+        return await run_in_threadpool(_create_queue_off_loop, ctx, project_id, dataset_id, context)
+
+    def _create_queue_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        dataset_id: uuid.UUID,
+        context: TenantContext,
+    ) -> JSONResponse:
         try:
             with tenant_scoped_session_for(session_factory, context) as session:
                 try:
