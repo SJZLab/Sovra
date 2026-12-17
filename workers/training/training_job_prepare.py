@@ -80,6 +80,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from workers.training import final_adapter_packaging as fp
 from workers.training import training_job as tj
 from workers.training import worker_heartbeat as wh
 from workers.training.adapters.axolotl_adapter.config_compiler import (
@@ -91,7 +92,11 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
     inputs_sha256,
     load_compiled_inputs,
 )
-from workers.training.adapters.axolotl_adapter.supervisor import AxolotlRunError, wait_beating
+from workers.training.adapters.axolotl_adapter.supervisor import (
+    AxolotlRunError,
+    base_manifest_sha256,
+    wait_beating,
+)
 from workers.training.base_artifact_loading import BaseArtifactLoadError, _fetch_in_boundary
 from workers.training.chat_template_validation import (
     ChatTemplateValidationError,
@@ -377,6 +382,38 @@ def _complete(request: PrepareRequest, job_directory: Path) -> str | None:
 # -- the work and its beats ---------------------------------------------------------------------
 
 
+def _base_facts(config: ResolvedTrainingConfig, artifact: Any, base: Any) -> dict[str, Any]:
+    """FTF-0715-P3: what this prepare verified about the base, recorded for the package: the
+    artifact, its pinned revision and weights digest, the manifest of the verified base files,
+    the tokenizer revision and the FTF-0706 digests of its files, the chat template digest, the
+    license and the organization's acceptance of it (the artifact row's, which the FTF-0706 load
+    just required). A base it cannot record whole stops the prepare (`base_unresolved`)."""
+    accepted_at = artifact.license_accepted_at
+    try:
+        return fp.base_facts(
+            fp.BaseRefs(
+                trainable_artifact_id=base.artifact_id,
+                base_model_revision=base.base_revision,
+                weights_digest=base.weights_digest,
+                base_manifest_sha256=base_manifest_sha256(base.directory),
+                tokenizer_revision=config.doc["tokenizer"]["revision"],
+                chat_template_sha256=base.tokenizer_config.chat_template_sha256,
+                license_id=artifact.license_id,
+                tokenizer_files=tuple(
+                    (item.path, item.sha256)
+                    for item in sorted(base.files, key=lambda f: f.path)
+                    if item.path in fp.TOKENIZER_FILES
+                ),
+            ),
+            license_accepted_by=str(artifact.license_accepted_by or ""),
+            license_accepted_at="" if accepted_at is None else accepted_at.isoformat(),
+        )
+    except fp.PackagingError as refused:
+        raise _Stop(
+            PrepareOutcome(status="FAILED", code=refused.code, reason=refused.reason)
+        ) from None
+
+
 class _Stop(Exception):
     """The work stops: its lease's first beat was refused, or the command cancelled it."""
 
@@ -573,6 +610,7 @@ def prepare_job(
                 organization_id=str(request.organization_id),
                 project_id=request.project_id,
                 launch_gate=gate_inputs_of(config.doc, prepared.base),
+                base_facts=_base_facts(config, inputs.artifact, prepared.base),
             )
             return inputs_sha256(compiled)
         except BaseException:

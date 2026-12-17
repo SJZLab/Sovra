@@ -445,7 +445,12 @@ services:
       SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
     volumes:
       - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
-    secrets: [sovra_db_sovra_app, sovra_s3_factory_access_key, sovra_s3_factory_secret_key]
+    # FTF-0715-P3: the adapter package key is the training worker's own (never the evaluation's).
+    secrets:
+      - sovra_db_sovra_app
+      - sovra_s3_factory_access_key
+      - sovra_s3_factory_secret_key
+      - sovra_adapter_package_sse_c_key
     networks: [data, control]
     dns: ["127.0.0.1"]
     restart: "no"
@@ -595,4 +600,5 @@ secrets:
   sovra_oidc_client_secret: {environment: SOVRA_OIDC_CLIENT_SECRET}
   sovra_session_signing_key: {environment: SOVRA_SESSION_SIGNING_KEY}
   sovra_evaluation_sse_c_key: {environment: SOVRA_EVALUATION_SSE_C_KEY}
+  sovra_adapter_package_sse_c_key: {environment: SOVRA_ADAPTER_PACKAGE_SSE_C_KEY}
   sovra_vllm_api_key: {environment: SOVRA_VLLM_API_KEY}

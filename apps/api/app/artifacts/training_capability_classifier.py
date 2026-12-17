@@ -103,6 +103,7 @@ from packages.litellm_client.alias_reconciliation import AliasReconciliationResu
 from packages.litellm_client.real_chat_probe import RouteIdentityState
 from packages.litellm_client.real_tool_call_probe import ToolCallProbeResult, ToolCallProbeState
 
+from app.artifacts.adapter_package_identity import is_adapter_package
 from app.artifacts.artifact_schema import (
     ALLOWED_STATUSES,
     TrainableArtifact,
@@ -253,11 +254,17 @@ def classify_training_capability(
 
     evidence_probed_at = probe.probed_at if probe is not None else None
 
+    # FTF-0715-P3: a Factory adapter package is `ready` with a digest so that it can be served,
+    # but it holds LoRA weights, never a base: it is never trainable evidence.
+    adapter_package = artifact is not None and is_adapter_package(
+        artifact.source_type, artifact.source_uri
+    )
     if (
         artifact is not None
         and artifact_availability is ArtifactAvailability.READY
         and _has_valid_weights_digest(artifact)
         and license_approved
+        and not adapter_package
     ):
         capability = TrainingCapability.TRAINABLE_OPEN_WEIGHT
         detail = (
@@ -275,6 +282,9 @@ def classify_training_capability(
             "no ready, digest-verified artifact; a real dated probe bound to this model_id with "
             "a verified route identity confirms the endpoint answers inference calls"
         )
+    elif adapter_package:
+        capability = TrainingCapability.UNKNOWN
+        detail = "the artifact is a Factory adapter package, not base weights -- fails closed"
     else:
         capability = TrainingCapability.UNKNOWN
         detail = (
