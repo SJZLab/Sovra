@@ -13,6 +13,11 @@
          `residue_remains` audit, so a row the reconcile already cleared is pending again.
   GRACE  RECONCILE_GRACE_S stays at least 300 s above the worst-case registration, computed from the
          gateway client's own timeouts (never a typed-in number).
+  LOCK   the reconcile holds the binding row's lock from its gateway list to its audit, and a
+         registration's `residue_remains` takes the same lock, so it always lands after the
+         reconcile's `residue_cleared` (deterministic interleaving); a writer waits longer than
+         any hold, the hold computed from the gateway client's timeout. (The SQL lock, its bounds
+         and its timeouts are proven on PostgreSQL in the P3b LiteLLM suite, 5e.)
   ADV-3  a residue is retried only while pending: a cleared residue is never re-checked, so
          unregister and stop stop answering for it. (The store rule over real rows and another
          tenant's invisibility are proven on PostgreSQL in the P3b LiteLLM suite.)
@@ -22,10 +27,14 @@ Run: python3 tests/tasks/test_ftf_1006_p3a_f2.py
 
 from __future__ import annotations
 
+import contextlib
 import sys
+import threading
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -281,6 +290,13 @@ class RegisterStore:
 
     def audit(self, binding_id: uuid.UUID, action: str) -> None:
         self.audits.append((binding_id, action))
+
+    @contextlib.contextmanager
+    def locked(self, binding_id: uuid.UUID, *, wait_s: float, hold_s: float) -> Iterator[Any]:
+        pending: list[str] = []
+        yield SimpleNamespace(audit=pending.append)
+        for action in pending:
+            self.audit(binding_id, action)
 
     def connection(self, connection_id: Any) -> Any:
         return _connection()
@@ -620,6 +636,154 @@ def test_stalled_register_after_cleared_claim() -> None:
     )
 
 
+class LockedStore(f1.Store):
+    """`f1.Store` whose row lock is a real lock: `locked` blocks while another holder has it, and
+    its audits commit when the block ends (the SQL store's `SELECT ... FOR UPDATE`)."""
+
+    row_lock = threading.Lock()
+    waiting = threading.Event()
+
+    @contextlib.contextmanager
+    def locked(self, binding_id: uuid.UUID, *, wait_s: float, hold_s: float) -> Iterator[Any]:
+        self.locks.append((binding_id, wait_s, hold_s))
+        if not self.row_lock.acquire(blocking=False):
+            LockedStore.waiting.set()
+            if not self.row_lock.acquire(timeout=10):
+                raise RuntimeError("lock_timeout")
+        try:
+            pending: list[str] = []
+            yield SimpleNamespace(audit=pending.append)
+            for action in pending:
+                self.audit(binding_id, action)
+        finally:
+            self.row_lock.release()
+
+
+def test_row_lock_orders_the_audits() -> None:
+    """Control-plane ruling: the reconcile holds the row lock from its gateway list to its audit,
+    and a registration's `residue_remains` takes the same lock first. Deterministic: the reconcile
+    is paused right after its list (no model yet); the late registration writes its model, loses
+    its finish, cannot remove the model and asks for the lock. It waits, then lands after the
+    reconcile's `residue_cleared`, so the binding is pending and the next reconcile removes it."""
+    model = f"sovra-{BINDING}"
+    row = f1.Binding(BINDING)
+    shared = LockedStore(row)
+    LockedStore.waiting.clear()
+    gateway = f1.Gateway(set(), delete_works=False)
+    listed, go = threading.Event(), threading.Event()
+    plain = gateway.listed
+
+    def paused(**kw: Any) -> bool | None:
+        answer = plain(**kw)
+        listed.set()
+        go.wait(10)
+        return answer
+
+    gateway.listed = paused  # type: ignore[method-assign]
+    results: dict[str, Any] = {}
+
+    def reconciling() -> None:
+        results["reconcile"] = f1.run(shared, gateway)
+
+    @dataclass
+    class Late(RegisterStore):
+        @contextlib.contextmanager
+        def locked(self, binding_id: uuid.UUID, *, wait_s: float, hold_s: float) -> Iterator[Any]:
+            with shared.locked(binding_id, wait_s=wait_s, hold_s=hold_s) as held:
+                yield held
+
+        def audit(self, binding_id: uuid.UUID, action: str) -> None:
+            shared.audit(binding_id, action)
+
+    def write(**kw: Any) -> gmr.GatewayAnswer:
+        gateway.ids.add(kw["gateway_model_id"])
+        return gmr.GatewayAnswer("registered")
+
+    def registering() -> None:
+        results["register"] = _register(
+            Late(final_lost=True), gateway_register=write, gateway_remove=gateway.remove
+        )[0]
+
+    first = threading.Thread(target=reconciling)
+    first.start()
+    check(
+        "row lock: the reconcile is paused between its gateway list and its audit", listed.wait(10)
+    )
+    second = threading.Thread(target=registering)
+    second.start()
+    waited = LockedStore.waiting.wait(5)
+    check(
+        "row lock: the late registration's residue_remains waits for the lock (nothing audited yet, its model written)",
+        waited and second.is_alive() and shared.audits == [] and model in gateway.ids,
+    )
+    go.set()
+    first.join(10)
+    second.join(10)
+    gateway.listed = plain  # type: ignore[method-assign]
+    check(
+        "row lock: the reconcile's residue_cleared lands first, the registration's residue_remains after it",
+        shared.audits == [(BINDING, gr.RESIDUE_CLEARED), (BINDING, gr.RESIDUE_REMAINS)],
+    )
+    check(
+        "row lock: the registration answers FAILED gateway_model_residue and the binding is pending (residue_bindings returns it)",
+        results.get("register") is not None
+        and results["register"].code == gr.MODEL_RESIDUE
+        and shared.residues(DEPLOYMENT) == [BINDING],
+    )
+    gateway.delete_works = True
+    again = f1.run(shared, gateway)
+    check(
+        "row lock: the next reconcile removes the model: RECONCILED, residue_cleared, nothing pending",
+        again == gr.RegistrationOutcome("RECONCILED", gr.INTERRUPTED, str(BINDING))
+        and model not in gateway.ids
+        and shared.residues(DEPLOYMENT) == [],
+    )
+
+
+def test_lock_bounds() -> None:
+    """The lock's waits are bounded and ordered: a writer waits longer than any holder may hold the
+    row, and the hold covers the holder's gateway calls, from the gateway client's own timeout."""
+    hold, wait = gr.reconcile_hold_s(), gr.lock_wait_s()
+    check(
+        f"lock bounds: the hold ({hold} s) covers the reconcile's {gr.RECONCILE_GATEWAY_CALLS} gateway calls at the client's {gmr._TIMEOUT_S} s each, plus margin",
+        hold == gr.RECONCILE_GATEWAY_CALLS * gmr._TIMEOUT_S + gr.HOLD_MARGIN_S
+        and gr.HOLD_MARGIN_S > 0,
+    )
+    check(f"lock bounds: a writer waits ({wait} s) longer than any hold ({hold} s)", wait > hold)
+    saved = gmr._TIMEOUT_S
+    try:
+        gmr._TIMEOUT_S = 40.0  # type: ignore[misc]
+        follows = gr.reconcile_hold_s() == 3 * 40.0 + gr.HOLD_MARGIN_S
+        follows = follows and gr.lock_wait_s() > gr.reconcile_hold_s()
+    finally:
+        gmr._TIMEOUT_S = saved  # type: ignore[misc]
+    check(
+        "lock bounds: the hold follows the client's timeout when it changes (never a typed-in number)",
+        follows,
+    )
+    row = f1.Binding(uuid.uuid4())
+    store = f1.Store(row)
+    f1.run(store, f1.Gateway({f"sovra-{row.id}"}))
+    check(
+        "lock bounds: the reconcile takes the row lock with those bounds",
+        store.locks == [(row.id, wait, hold)],
+    )
+    late = RegisterStore(final_lost=True)
+    locks: list[tuple[uuid.UUID, float, float]] = []
+
+    @contextlib.contextmanager
+    def taken(binding_id: uuid.UUID, *, wait_s: float, hold_s: float) -> Iterator[Any]:
+        locks.append((binding_id, wait_s, hold_s))
+        yield SimpleNamespace(audit=lambda action: late.audit(binding_id, action))
+
+    late.locked = taken  # type: ignore[method-assign]
+    _register(late, remove_state="failed")
+    check(
+        "lock bounds: the registration's residue_remains takes the same lock with the same bounds",
+        locks == [(BINDING, wait, hold)] and late.audits == [(BINDING, gr.RESIDUE_REMAINS)],
+    )
+
+
 def main() -> None:
     for fn in (
         test_adv1,
@@ -630,6 +794,8 @@ def main() -> None:
         test_claim_then_failure_is_retried,
         test_register_lost_residue_keeps_code,
         test_stalled_register_after_cleared_claim,
+        test_row_lock_orders_the_audits,
+        test_lock_bounds,
     ):
         fn()
     if FAILURES:

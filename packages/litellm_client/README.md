@@ -96,6 +96,15 @@ after `serving start` reports ready. The rollout flow will call it (follow-up FT
     done) has its model removed again while the gateway still lists it (CLEARED
     once gone, with a `residue_cleared` audit; the row stays `failed`). Once cleared it is never
     re-checked by unregister, stop or reconcile.
+  - a registration that loses its final write to a reconcile and cannot remove its own model
+    writes `residue_remains`, so the binding is pending again even when that reconcile had already
+    listed the gateway (before the model was written) and recorded `residue_cleared`. The two are
+    ordered by the binding row's lock (`SELECT ... FOR UPDATE`): the reconcile holds it from its
+    gateway list to its audit, and the registration's audit takes it first. The hold is bounded by
+    the server (`idle_in_transaction_session_timeout`: three gateway calls of 15 s plus 15 s), a
+    writer waits longer than any hold (`lock_timeout` 90 s, with a transaction-local
+    `statement_timeout` above it that overrides the engine's own), and a lock not granted or a hold
+    ended by the server commits no audit: the binding stays pending and is retried.
 
   A second run on a finished binding changes nothing and gives the same answer. `serving start`
   ending its own deployment (the engine exited, the startup timed out, a signal stopped it) now

@@ -31,7 +31,7 @@ import uuid
 from datetime import datetime
 from typing import Final
 
-from sqlalchemy import DateTime, String, func, select, update
+from sqlalchemy import DateTime, String, func, select, text, update
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -187,6 +187,46 @@ def finish_binding(
     if result.rowcount != 1:
         raise GatewayAliasBindingError("state_changed")
     _audit(session, context, actor, f"gateway_alias_binding.{state}", binding_id)
+
+
+def lock_binding(
+    session: Session,
+    context: TenantContext,
+    binding_id: uuid.UUID,
+    *,
+    wait_ms: int,
+    hold_ms: int,
+) -> None:
+    """FTF-1006-P3a-F2: take the binding row's lock (`SELECT ... FOR UPDATE`) for the rest of this
+    transaction, so a reconcile's gateway check and its residue audit, and a registration's
+    `residue_remains`, serialize: the later writer's audit always follows the earlier one's.
+
+    Both waits are bounded on whichever engine runs this, by transaction-local settings that
+    override the engine's own: `lock_timeout` (and `statement_timeout` just above it) bound the
+    wait for the lock, and `idle_in_transaction_session_timeout` bounds how long the holder may sit
+    between statements (its gateway calls). A holder that exceeds it is ended by the server, so its
+    audit is never written and the row stays pending (retried), never cleared."""
+    for name, value in (
+        ("lock_timeout", wait_ms),
+        ("statement_timeout", wait_ms + 5000),
+        ("idle_in_transaction_session_timeout", hold_ms),
+    ):
+        execute_tenant_scoped(
+            session,
+            context.organization_id,
+            text("SELECT set_config(:name, :value, true)"),
+            {"name": name, "value": str(int(value))},
+        )
+    statement = (
+        select(GatewayAliasBinding.id)
+        .where(
+            GatewayAliasBinding.organization_id == context.organization_id,
+            GatewayAliasBinding.id == binding_id,
+        )
+        .with_for_update()
+    )
+    if execute_tenant_scoped(session, context.organization_id, statement).scalar() is None:
+        raise GatewayAliasBindingError("not_found")
 
 
 def live_bindings(

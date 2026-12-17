@@ -30,8 +30,10 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -207,6 +209,7 @@ class Store:
     finished: list[tuple[uuid.UUID, dict[str, Any]]] = field(default_factory=list)
     audits: list[tuple[uuid.UUID, str]] = field(default_factory=list)
     asked: list[tuple[Any, Any]] = field(default_factory=list)
+    locks: list[tuple[uuid.UUID, float, float]] = field(default_factory=list)
 
     def binding(self, deployment_id: Any, binding_id: Any) -> Binding | None:
         self.asked.append((deployment_id, binding_id))
@@ -226,6 +229,16 @@ class Store:
 
     def audit(self, binding_id: uuid.UUID, action: str) -> None:
         self.audits.append((binding_id, action))
+
+    @contextlib.contextmanager
+    def locked(self, binding_id: uuid.UUID, *, wait_s: float, hold_s: float) -> Iterator[Any]:
+        """FTF-1006-P3a-F2: the row lock; audits written through it commit when the block ends
+        cleanly, and none on an error (the transaction rolls back)."""
+        self.locks.append((binding_id, wait_s, hold_s))
+        pending: list[str] = []
+        yield SimpleNamespace(audit=pending.append)
+        for action in pending:
+            self.audit(binding_id, action)
 
     def residues(self, deployment_id: Any) -> list[uuid.UUID]:
         """The store's rule (FTF-1006-P3a-F2, ADV-3), over this fake's audit rows."""

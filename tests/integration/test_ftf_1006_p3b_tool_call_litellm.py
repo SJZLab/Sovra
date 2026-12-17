@@ -54,6 +54,10 @@ output, through LiteLLM, is real-GPU evidence (owed, docs/certifications/gpu-owe
 5d. FTF-1006-P3a-F2 (ADV-3), on Postgres as the app role: a residue is pending until a
    `residue_cleared` audit follows it, an interrupted (claimed) binding too; another organization sees neither the residue nor the binding, and its
    audit cannot clear this organization's residue. A cleared residue is not retried by the stop.
+5e. FTF-1006-P3a-F2 (row lock): a registration's residue_remains waits for the reconcile holding
+   the binding row and lands after its residue_cleared (the binding pending again), past an
+   engine's own shorter statement_timeout; tenant B cannot lock the row; a lock not granted in time
+   writes nothing; a holder idle past its bound is ended and its residue_cleared never lands.
 6. A version without a recorded parser is REGISTERED without the probe (`tool_calls:
    not_served`; no tool request reached the engine); `serving unregister` removes it.
 8. FTF-1006-P3a-F2 (ADV-4): a `serving start` ended by its signal unregisters its own deployment
@@ -715,6 +719,127 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             check(
                 "ADV-3: ... until a residue_cleared follows it",
                 claimed not in store1.residues(row[0]) and store1.residues(row[0]) == [],
+            )
+
+            # 5e. FTF-1006-P3a-F2 (row lock), on Postgres as the app role: a reconcile holds the
+            # binding row (SELECT ... FOR UPDATE) from its gateway list to its audit; a
+            # registration's residue_remains takes the same lock, waits, and lands after.
+            import threading
+
+            from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
+                StoreUnavailable,
+            )
+
+            # the engine's own statement_timeout is shorter than the lock wait: the lock's
+            # transaction-local bounds must override it (a worker or API engine with a 1 s cap)
+            capped = SqlRegistrationStore(
+                sessionmaker(
+                    bind=create_engine(
+                        app_url, connect_args={"options": "-c statement_timeout=1000"}
+                    )
+                ),
+                org1,
+                request_id="p3b-lock",
+            )
+            locked_row = failed_row("gateway_registration_interrupted", "acme/locked")
+            holding, release = threading.Event(), threading.Event()
+            landed: dict[str, float] = {}
+
+            def reconcile_holder() -> None:
+                with store1.locked(locked_row, wait_s=10, hold_s=30) as held:
+                    holding.set()
+                    release.wait(15)
+                    held.audit(gr.RESIDUE_CLEARED)
+
+            def late_register() -> None:
+                with capped.locked(locked_row, wait_s=20, hold_s=30) as held:
+                    held.audit(gr.RESIDUE_REMAINS)
+                landed["at"] = time.monotonic()
+
+            holder = threading.Thread(target=reconcile_holder)
+            holder.start()
+            holding.wait(10)
+            waiter = threading.Thread(target=late_register)
+            waiter.start()
+            time.sleep(2.5)
+            check(
+                "row lock: while the reconcile holds the row, the registration's residue_remains waits (past the engine's own 1 s statement_timeout)",
+                waiter.is_alive() and "at" not in landed,
+            )
+            released = time.monotonic()
+            release.set()
+            holder.join(15)
+            waiter.join(25)
+            with owner.connect() as conn:
+                actions = [
+                    a
+                    for (a,) in conn.execute(
+                        text(
+                            "SELECT action FROM audit_events WHERE resource_id = :r AND action IN "
+                            "(:c, :m) ORDER BY created_at"
+                        ),
+                        {"r": str(locked_row), "c": gr.RESIDUE_CLEARED, "m": gr.RESIDUE_REMAINS},
+                    )
+                ]
+            check(
+                f"row lock: residue_remains lands after the reconcile's residue_cleared ({actions})",
+                landed.get("at", 0) >= released
+                and actions == [gr.RESIDUE_CLEARED, gr.RESIDUE_REMAINS],
+            )
+            check(
+                "row lock: the binding is pending again (residue_bindings returns it)",
+                locked_row in store1.residues(row[0]),
+            )
+            from app.serving.gateway_alias_binding_store import GatewayAliasBindingError
+
+            invisible = False
+            try:
+                with store2.locked(locked_row, wait_s=1, hold_s=5) as held:
+                    held.audit(gr.RESIDUE_CLEARED)
+            except GatewayAliasBindingError as exc:
+                invisible = exc.code == "not_found"
+            check(
+                "row lock: tenant B cannot take tenant A's row lock (the row is invisible to it), nothing written",
+                invisible,
+            )
+            # a lock not granted in time is StoreUnavailable and writes nothing
+            holding.clear()
+            release.clear()
+            holder = threading.Thread(target=reconcile_holder)
+            holder.start()
+            holding.wait(10)
+            refused_wait = False
+            try:
+                with capped.locked(locked_row, wait_s=1, hold_s=30) as held:
+                    held.audit(gr.RESIDUE_CLEARED)
+            except StoreUnavailable:
+                refused_wait = True
+            release.set()
+            holder.join(15)
+            check(
+                "row lock: a lock not granted within its wait is StoreUnavailable, nothing written",
+                refused_wait,
+            )
+            store1.audit(locked_row, gr.RESIDUE_REMAINS)
+            # a holder idle past its bound is ended by the server: its residue_cleared never
+            # commits, the row stays pending (retried), and the lock is free again
+            hold_ended = False
+            try:
+                with store1.locked(locked_row, wait_s=5, hold_s=1) as held:
+                    time.sleep(2.5)
+                    held.audit(gr.RESIDUE_CLEARED)
+            except StoreUnavailable:
+                hold_ended = True
+            check(
+                "row lock: a reconcile idle past its hold bound is ended (StoreUnavailable) and its residue_cleared never lands: the binding stays pending",
+                hold_ended and locked_row in store1.residues(row[0]),
+            )
+            started = time.monotonic()
+            with capped.locked(locked_row, wait_s=5, hold_s=30) as held:
+                held.audit(gr.RESIDUE_CLEARED)
+            check(
+                "row lock: ... and its lock was released with it (taken again at once)",
+                time.monotonic() - started < 2 and locked_row not in store1.residues(row[0]),
             )
 
             # an interrupted registration: its process ended after the gateway write, before the
