@@ -114,6 +114,10 @@ CALLERS: dict[str, dict[str, str]] = {
     "temporal_tls_workflow": {"workflow-worker": "/etc/sovra/temporal-client"},
     "temporal_tls_admin": {"temporal-namespace": "/etc/sovra/temporal-admin"},
 }
+# The server certificate's extended key usage includes clientAuth, so its volume is client
+# material too: only the issuer and the server mount it.
+SERVER_VOLUME_HOLDERS = frozenset({"temporal-tls", "temporal"})
+_REAL_TLS = wfc.TLSConfig
 DISCLOSURE = "The compact placement has no per-namespace permission claims."
 DISCLOSURE_RULE = "any holder of a client certificate the compact CA issued is a full client"
 
@@ -685,6 +689,13 @@ def cli_problems() -> list[str]:
         got = run(rpc, ["check-temporal"])
         if got[:2] != (2, f"temporal_refused code={code}\n") or CANARY in got[1] + got[2]:
             found.append(f"{status.name} is not {code}, content-free ({got})")
+
+    async def odd(*_a: Any) -> None:
+        raise TypeError(f"unexpected {CANARY}")
+
+    got = run(odd, ["check-temporal"])
+    if got[:2] != (2, "temporal_refused code=temporal_check_failed\n") or CANARY in got[1] + got[2]:
+        found.append(f"an unexpected error is not a coded refusal ({got})")
     if run(ok, ["other"])[0] != 64:
         found.append("an unknown command is not a usage error")
     return found
@@ -749,6 +760,13 @@ def issued_problems(compose_text: str, tls: str, namespace: str) -> list[str]:
                 "client.key" in target or "temporal-client" in target or "temporal-admin" in target
             ):
                 found.append(f"{name} mounts client material from {vol}")
+    for name, svc in services.items():
+        if "volumes_from" in svc:
+            found.append(f"{name} inherits another service's volumes (volumes_from)")
+        if name not in SERVER_VOLUME_HOLDERS and any(
+            v == "temporal_tls_server" for v, _t in _volume_mounts(svc)
+        ):
+            found.append(f"{name} mounts the server certificate, which is also a client")
     for vol, callers in CALLERS.items():
         for name, target in callers.items():
             if (vol, target) not in _volume_mounts(services.get(name) or {}):
@@ -863,8 +881,8 @@ def _plain_converter() -> DataConverter:
     class Leaky(CompositePayloadConverter):
         def __init__(self) -> None:
             super().__init__(
-                *DefaultPayloadConverter.default_encoding_payload_converters,
                 cf.ContentFreePayloadConverter(),
+                *DefaultPayloadConverter.default_encoding_payload_converters,
             )
 
     return DataConverter(
@@ -947,6 +965,24 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
         ),
     ),
     (
+        "a service mounting the server certificate (also a client)",
+        lambda: _issued_with(
+            _compose_with(
+                lambda c: c["services"]["training-worker"]["volumes"].append(
+                    "temporal_tls_server:/etc/sovra/temporal-tls:ro"
+                )
+            )
+        ),
+    ),
+    (
+        "the API inheriting the worker's volumes",
+        lambda: _issued_with(
+            _compose_with(
+                lambda c: c["services"]["factory-api"].update(volumes_from=["workflow-worker"])
+            )
+        ),
+    ),
+    (
         "the worker running as another uid",
         lambda: _issued_with(
             _compose_with(lambda c: c["services"]["workflow-worker"].update(user="0:0"))
@@ -973,7 +1009,7 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
         "TLS without the client certificate",
         _with_client_patch(
             "TLSConfig",
-            lambda **k: wfc.TLSConfig(
+            lambda **k: _REAL_TLS(  # the real class, captured before the patch
                 server_root_ca_cert=k["server_root_ca_cert"], domain=k["domain"]
             ),
         ),

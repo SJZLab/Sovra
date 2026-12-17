@@ -9,7 +9,7 @@ dependencies = [
     # in infra/internal/compose.yaml and the chart). The newest release older than two weeks at the
     # time of pinning; its wheels are manylinux_2_17 (glibc) for x86_64 and aarch64, which the
     # Factory image's Debian Python base satisfies. Compatibility with the pinned server is proven
-    # live (tests/integration/test_ftf_0801_p1_temporal_client.py), not assumed.
+    # live (tests/integration/test_internal_placement.py P08b), not assumed.
     "temporalio==1.37.0",
     # The SDK's own type-stub dependency, held to a release older than two weeks (the resolver
     # otherwise took one published two days before this pin).

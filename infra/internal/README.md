@@ -62,7 +62,7 @@ then deleted:
 | `temporal_tls_admin` | `sovra-temporal-admin` | `temporal-namespace` only (creates the `sovra` namespace once) | uid 1000 |
 | `temporal_tls_factory` | `sovra-factory` | no service yet (reserved for the API's own client) | uid 10001 |
 
-Each key file is 0600 and owned by its caller's uid. No other service mounts a client certificate
+Each key file is 0600 and owned by its caller's uid. The server certificate (`temporal_tls_server`) also allows client authentication, so it is client material too: only `temporal-tls` and `temporal` mount it. No other service mounts a client certificate
 or key (`tests/tasks/test_ftf_0801_p1.py` pins this).
 
 **The compact placement has no per-namespace permission claims.** Temporal's token authorizer
@@ -79,6 +79,8 @@ docker compose -f infra/internal/compose.yaml --profile jobs run --rm workflow-w
 ```
 
 It prints `temporal_ok namespace=sovra`, or `temporal_refused code=<code>` and exits 2.
+
+**Upgrading a placement created before FTF-0801-P1.** Its `temporal-tls` volumes lack the worker and admin certificates, so the next `up` issues all the material again under a new CA, the server certificate included. Recreate Temporal with it (`docker compose up -d --force-recreate temporal`), so the server and every client share the new CA.
 
 ## Private boundary (FTF-H027-P3b)
 

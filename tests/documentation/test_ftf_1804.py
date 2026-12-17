@@ -228,8 +228,8 @@ ANALYSED_RAW = frozenset(
 
 # FTF-1804-F2 -- the scan fails closed on network-capable libraries. A name used from one of
 # these libraries in the scanned code must be a transport above, or excluded below with the
-# reason it opens nothing; any other name is RED (M15). temporalio is not listed: its own rule
-# (temporal_clients) already fails on any import. subprocess is not listed: the network client
+# reason it opens nothing; any other name is RED (M15). temporalio is not listed here: it is a
+# RUNTIME_LIBRARIES entry, and its own rule (temporal_clients, exact equality) fails on any import. subprocess is not listed: the network client
 # binary it can run (kubectl) has its own rule (cluster_clients).
 NETWORK_LIBRARIES = (
     "socket",

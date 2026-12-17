@@ -3,7 +3,8 @@
 check-temporal  open the Factory's Temporal client (workers.workflow.client: mTLS, the
                 OpenBao-minted token where configured, the content-free converter) and describe the
                 configured namespace. Prints one line, `temporal_ok namespace=<name>`, and exits 0;
-                any refusal prints `temporal_refused code=<code>` and exits 2. Nothing else is
+                any refusal prints `temporal_refused code=<code>` and exits 2 (an unexpected SDK
+                error is `temporal_check_failed`). Nothing else is
                 printed (no address, certificate or token).
 """
 
@@ -34,6 +35,11 @@ async def _check() -> int:
             else "temporal_rpc_refused"
         )
         print(f"temporal_refused code={code}")
+        return 2
+    except Exception:
+        # Anything else the SDK raises is still a refusal with a code, never a traceback that
+        # could carry an address or a server message (Law 17: never reported as success).
+        print("temporal_refused code=temporal_check_failed")
         return 2
     print(f"temporal_ok namespace={client.namespace}")
     return 0
