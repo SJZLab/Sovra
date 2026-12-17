@@ -9,9 +9,9 @@ reads the body on the loop and then makes ONE awaited call holding the rest of t
 unchanged: the four GitHub handlers `run_github_off_loop(_<name>_off_loop, ...)` (their own
 threads, app/target_connectors/github_threads.py), target `create` `run_in_threadpool(...)`.
 
-S  tests/security/async_handler_check.py on the real app: 151 routes, 131 async handlers (34
-   `awaits_then_blocks` after FTF-LOOP2-B1, one network-reaching, per the inventory; 70
-   `no_await_db`; 0 `no_await_net`; 27 `truly_async`), no problem; each of the five is
+S  tests/security/async_handler_check.py on the real app: 151 routes, 131 async handlers (33
+   `awaits_then_blocks`, all database-only; 0 `awaits_then_net` after FTF-LOOP2N-1; 70
+   `no_await_db`; 0 `no_await_net`; 28 `truly_async`), no problem; each of the five is
    `truly_async`, awaits exactly one off-loop call
    (the GitHub four through `run_github_off_loop`, `create` through `run_in_threadpool`), never
    calls its `_<name>_off_loop` itself, and that target is the router's plain `def` doing the
@@ -94,7 +94,13 @@ def part_s() -> None:
         and problems == []
         and len(found) == len(ahc.ASYNC_HANDLERS) == 131
         and counts
-        == {"awaits_then_blocks": 34, "no_await_db": 70, "no_await_net": 0, "truly_async": 27},
+        == {
+            "awaits_then_blocks": 33,
+            "awaits_then_net": 0,
+            "no_await_db": 70,
+            "no_await_net": 0,
+            "truly_async": 28,
+        },
     )
     endpoints = {
         (ahc._module_of(r.endpoint), r.endpoint.__name__): r.endpoint for r in ahc.routes_of(real)

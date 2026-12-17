@@ -96,6 +96,7 @@ from app.datasets.dataset_upload_store import DatasetNotFoundError, get_dataset
 from app.datasets.direct_object_storage_upload import UploadStorageSettings
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from app.reviews import argilla_identity_store as identities
+from app.reviews.argilla_threads import run_argilla_off_loop
 from app.reviews.review_export_routes import (
     ArgillaEndpoint,
     OwnerApiError,
@@ -636,6 +637,21 @@ def build_review_queue_router(
             or type(expected) is not int
         ):
             return _error("invalid_body")
+        # FTF-LOOP2N-1: only the body read and its type checks run on the loop; the database,
+        # DNS, OpenBao and Argilla work is one call on the Argilla handlers' own bounded threads.
+        return await run_argilla_off_loop(
+            _respond_off_loop, ctx, project_id, queue_id, record_id, decision, rationale, expected
+        )
+
+    def _respond_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        queue_id: uuid.UUID,
+        record_id: str,
+        decision: str,
+        rationale: str,
+        expected: int,
+    ) -> JSONResponse:
         context = TenantContext.from_authorized_context(ctx)
         issuer, subject = ctx.principal.issuer, ctx.principal.subject
         openbao_config = openbao_factory()
