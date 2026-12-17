@@ -10,7 +10,8 @@ size, its memory at two sizes and its time at N.
                        a negligible largest LSH bucket: the scan's peak after verification (the
                        kernel's high-water mark reset first) grows less than SCAN_SLACK_BYTES,
                        and FTF-0512's verify_manifest peaks at most VERIFY_RATIO_LIMIT x the
-                       manifest's own size.
+                       manifest's own size; each worker process peaks less than
+                       WORKER_SLACK_BYTES higher.
     --scale A,B        time, CPU time and peak RSS of a streaming scan of A and of B unrelated
                        ~2 KiB records (plus planted copies) with --processes workers (default:
                        the CPUs this process may use, cgroup quota included): every planted copy
@@ -34,6 +35,7 @@ import resource
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 from collections.abc import Iterator
@@ -54,6 +56,7 @@ from workers.data.group_aware_split_engine import SplitRecord, allocate_splits  
 RSS_SLACK_BYTES = 48 << 20  # declared: the larger duplicate group may peak this much higher
 SCAN_SLACK_BYTES = 16 << 20  # declared: the scan after verification may peak this much higher
 VERIFY_RATIO_LIMIT = 2.5  # declared: verify_manifest's peak over the manifest's own size
+WORKER_SLACK_BYTES = 8 << 20  # declared: a worker process may peak this much higher
 BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
 TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
 FAILURES: list[str] = []
@@ -265,6 +268,39 @@ def measure_duplicates(total: int, work: Path) -> dict[str, Any]:
     }
 
 
+class WorkerPeaks(threading.Thread):
+    """The largest VmHWM of this process's children (the worker processes) while it runs.
+    Read from each child's own /proc status: its high-water mark since exec. (The children's
+    `ru_maxrss` is no use here: Linux carries the parent's RSS at fork into it, so it grows with
+    the caller's manifest, not with anything the workers hold.)"""
+
+    def __init__(self) -> None:
+        super().__init__(daemon=True)
+        self.peak = 0
+        self.done = threading.Event()
+
+    def run(self) -> None:
+        while not self.done.wait(0.2):
+            for task in Path("/proc/self/task").iterdir():
+                try:
+                    pids = (task / "children").read_text().split()
+                except OSError:
+                    continue
+                for pid in pids:
+                    try:
+                        status = Path(f"/proc/{pid}/status").read_text()
+                    except OSError:
+                        continue
+                    for line in status.splitlines():
+                        if line.startswith("VmHWM:"):
+                            self.peak = max(self.peak, int(line.split()[1]) * 1024)
+
+    def stop(self) -> int:
+        self.done.set()
+        self.join()
+        return self.peak
+
+
 def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[str, Any]:
     """One scan in this process: peak RSS above the baseline taken after the manifest is
     built (the caller's input, not the scan's), and the time. The peak is also split in two:
@@ -298,6 +334,8 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
 
     setattr(ss, "_verify_manifest", timed_verify)  # noqa: B010 -- measurement hook
     setattr(ss, "_findings", sized_findings)  # noqa: B010 -- measurement hook
+    workers = WorkerPeaks()
+    workers.start()
     try:
         Path("/proc/self/clear_refs").write_text("5")
         before = _status("VmRSS")
@@ -316,6 +354,7 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
         after_verify_peak = _status("VmHWM") - baseline
     finally:
         ss._verify_manifest, ss._findings = verify, findings
+        worker_peak = workers.stop()
     found = {
         frozenset({f.record_id_a, f.record_id_b})
         for f in report.findings
@@ -340,7 +379,7 @@ def measure(total: int, work: Path, processes: int, planted_pairs: int) -> dict[
         "manifest_bytes": manifest_bytes,
         "verify_traced_peak_bytes": verify_traced_peak,
         "after_verify_peak_rss_bytes": after_verify_peak,
-        "worker_peak_rss_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024,
+        "worker_peak_rss_bytes": worker_peak,
         **parts,
     }
 
@@ -375,7 +414,8 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
         the slack), the larger size peaks less than SCAN_SLACK_BYTES higher. An O(N) term (a
         dict or list over the records) breaks it.
       - FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller
-        already holds: its peak is at most VERIFY_RATIO_LIMIT x the manifest's own size."""
+        already holds: its peak is at most VERIFY_RATIO_LIMIT x the manifest's own size.
+      - The worker processes: each worker's own peak grows less than WORKER_SLACK_BYTES."""
     small, large = (measured_in_child(n, work, processes, 100) for n in sizes)
     ran = all(m.get("status") == "leakage_found" for m in (small, large))
     check("MEMORY", f"both scans completed ({small.get('status')}, {large.get('status')})", ran)
@@ -396,6 +436,17 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
             f"{large['after_verify_peak_rss_bytes'] >> 20} MiB), declared slack "
             f"{SCAN_SLACK_BYTES >> 20} MiB",
             grow < SCAN_SLACK_BYTES,
+        )
+        worker_grow = large["worker_peak_rss_bytes"] - small["worker_peak_rss_bytes"]
+        check(
+            "MEMORY",
+            f"worker processes: {sizes[1]} records peak {worker_grow / 2**20:+.1f} MiB vs "
+            f"{sizes[0]} ({small['worker_peak_rss_bytes'] >> 20} -> "
+            f"{large['worker_peak_rss_bytes'] >> 20} MiB, each worker's own VmHWM), declared "
+            f"slack {WORKER_SLACK_BYTES >> 20} MiB",
+            processes > 1
+            and small["worker_peak_rss_bytes"] > 0
+            and worker_grow < WORKER_SLACK_BYTES,
         )
         for run in (small, large):
             ratio = run["verify_traced_peak_bytes"] / run["manifest_bytes"]
