@@ -185,7 +185,8 @@ def part_n() -> None:
         @demo.post("/moved")
         async def moved(request: Request) -> dict[str, Any]:
             await request.body()
-            return await run_in_threadpool(_peer_off_loop)
+            await run_in_threadpool(_peer_off_loop)
+            return {}
 
         return demo
 
