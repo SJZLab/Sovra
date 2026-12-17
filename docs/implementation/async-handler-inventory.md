@@ -485,3 +485,9 @@ Implicit waits are bounded too: a plain UPDATE on a locked row, a unique-index i
   - the real `create_app()` engine reports `lock_timeout` 5 s;
   - a held row lock gives 503 at about 5 s, the row unchanged, then 200;
   - with the pool exhausted, another organization gets 503 within the pool bound and the holder 503 at the lock bound.
+
+**Follow-ups.**
+- FTF-LOOP-2-T-F1: evaluate `statement_timeout` for the API engine (exports and long reads).
+- FTF-LOOP-2-T-F2: the dormant `except DBAPIError` in `model_import_validation.claim_model_import_job` (:301) maps any database error, a 55P03 included, to `job_already_claimed`.
+- FTF-LOOP-2-T-F3: a busy-database fallback page for the OIDC login callback. It is a top-level navigation, so a 503 there shows raw JSON.
+- FTF-LOOP-2-T-W (the next slice): web screens that show the raw `database_busy` code; the ingestion service's `internal_error` label becomes `database_busy`.
