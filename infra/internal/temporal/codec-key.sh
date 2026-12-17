@@ -11,6 +11,10 @@
 set -eu
 K=/key/keyring.json
 if [ -s "$K" ]; then
+	# kept as it is, but its owner and mode are set again (a run that died before them leaves
+	# the file root-owned, and the callers would refuse it)
+	chown 10001:10001 "$K"
+	chmod 600 "$K"
 	echo "temporal codec keyring already present"
 	exit 0
 fi

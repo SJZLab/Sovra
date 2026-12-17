@@ -44,6 +44,7 @@ from pathlib import Path
 
 from packages.litellm_client.secret_manager_integration import (
     OpenBaoConfig,
+    SecretBackendNotPermittedError,
     SecretManagerError,
     SecretRefFormatError,
     mint_identity_token,
@@ -189,7 +190,7 @@ def _keyring(env: Mapping[str, str]) -> Keyring:
             keyring = load_keyring_from_openbao(ref, OpenBaoConfig.from_env(env))
         else:
             keyring = load_keyring_from_file(path)
-    except SecretManagerError:
+    except (SecretManagerError, SecretBackendNotPermittedError):
         raise TemporalClientError("temporal_codec_key_unavailable") from None
     except TemporalCodecError as exc:
         raise TemporalClientError(exc.code) from None

@@ -4219,13 +4219,21 @@ EOF""",
             " --tls-cert-path /f/client.pem --tls-key-path /f/client.key';"
             f" temporal workflow show -n sovra -w {workflow_id} -o json $C;"
             " echo '===';"
-            f" temporal workflow describe -n sovra -w {workflow_id} -o json $C",
+            f" temporal workflow describe -n sovra -w {workflow_id} -o json $C; echo '===';"
+            f" temporal workflow list -n sovra -q \"WorkflowId='{workflow_id}'\" -o json $C",
         ],
         volumes=(f"{PROJECT}_temporal_tls_factory:/f:ro",),
         user="10001:10001",
         entrypoint="",
     )
-    encodings = set(re.findall(r'"encoding":\s*"([A-Za-z0-9+/=]+)"', raw))
+    # Every payload in the history must be the codec's; the describe and list output (the
+    # execution's memo, from mutable state and from the visibility store) must carry the codec's
+    # memo too, but may also show Temporal's own search attributes, which are not payloads.
+    encodings = set(re.findall(r'"encoding":\s*"([A-Za-z0-9+/=]+)"', raw.split("===")[0]))
+    visible = raw.split("===")[1:]
+    memo_encrypted = len(visible) == 2 and all(
+        base64.b64encode(b"binary/sovra-aes256gcm").decode() in part for part in visible
+    )
     live_check(
         "P08c",
         "Temporal codec: the raw history and the execution's memo (Temporal's own API, no codec)"
@@ -4234,7 +4242,8 @@ EOF""",
         and "WorkflowExecutionStarted" in raw
         and "memo" in raw.lower()
         and not any(f in raw for f in forms)
-        and encodings == {base64.b64encode(b"binary/sovra-aes256gcm").decode()},
+        and encodings == {base64.b64encode(b"binary/sovra-aes256gcm").decode()}
+        and memo_encrypted,
         (sorted(encodings), raw[-600:]),
     )
 
@@ -4256,11 +4265,16 @@ EOF""",
         )
 
     codec_history = codec_rows("temporal", "select encode(data, 'hex') from history_node")
-    codec_visibility = codec_rows(
-        "temporal_visibility",
-        "select coalesce(encode(memo, 'hex'), '') || ' ' || coalesce(search_attributes::text, '')"
-        f" from executions_visibility where workflow_id = '{workflow_id}'",
-    )
+    # Visibility is written asynchronously: read until the execution's row is there (bounded).
+    for _attempt in range(15):
+        codec_visibility = codec_rows(
+            "temporal_visibility",
+            "select coalesce(encode(memo, 'hex'), '') || ' ' || coalesce(search_attributes::text, '')"
+            f" from executions_visibility where workflow_id = '{workflow_id}'",
+        )
+        if codec_visibility.returncode != 0 or codec_visibility.stdout.strip():
+            break
+        sh(["sleep", "2"])
     stored = codec_history.stdout + codec_visibility.stdout
     hex_forms = [f.encode().hex() for f in forms] + [canary]
     live_check(

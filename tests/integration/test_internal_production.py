@@ -6366,7 +6366,8 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             "C='--address temporal:7233 --tls-server-name temporal --tls-ca-path /f/ca.crt"
             " --tls-cert-path /f/tls.crt --tls-key-path /f/tls.key --env-file /tmp/e';"
             f" temporal workflow show -n sovra -w {workflow_id} -o json $C; echo '===';"
-            f" temporal workflow describe -n sovra -w {workflow_id} -o json $C; rm -f /tmp/e",
+            f" temporal workflow describe -n sovra -w {workflow_id} -o json $C; echo '===';"
+            f" temporal workflow list -n sovra -q \"WorkflowId='{workflow_id}'\" -o json $C; rm -f /tmp/e",
         ],
         {f"{RELEASE}-temporal-tls-factory-api": "/f", "temporal-codec-token": "/t"},
     )
@@ -6377,7 +6378,14 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         canary.encode().hex(),
         base64.b64encode(bytes.fromhex(canary)).decode(),
     ]
-    encodings = set(re.findall(r'"encoding":\s*"([A-Za-z0-9+/=]+)"', raw))
+    # Every payload in the history must be the codec's; the describe and list output (the
+    # execution's memo, from mutable state and from the visibility store) must carry the codec's
+    # memo too, but may also show Temporal's own search attributes, which are not payloads.
+    encodings = set(re.findall(r'"encoding":\s*"([A-Za-z0-9+/=]+)"', raw.split("===")[0]))
+    visible = raw.split("===")[1:]
+    memo_encrypted = len(visible) == 2 and all(
+        base64.b64encode(b"binary/sovra-aes256gcm").decode() in part for part in visible
+    )
     live_check(
         "L15",
         "FTF-0801-P1: the keyring is stored in OpenBao KV and a real workflow round-trips through"
@@ -6393,7 +6401,8 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         and "WorkflowExecutionStarted" in raw
         and "memo" in raw.lower()
         and not any(f in raw for f in forms)
-        and encodings == {base64.b64encode(b"binary/sovra-aes256gcm").decode()},
+        and encodings == {base64.b64encode(b"binary/sovra-aes256gcm").decode()}
+        and memo_encrypted,
         (sorted(encodings), raw[-600:]),
     )
     live_check(

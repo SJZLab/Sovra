@@ -48,6 +48,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from google.protobuf.message import DecodeError
 from packages.litellm_client.secret_manager_integration import (
     OpenBaoConfig,
+    SecretBackendNotPermittedError,
     SecretManagerError,
     resolve_secret_ref,
 )
@@ -72,6 +73,7 @@ _NONCE_BYTES = 12
 _KEY_BYTES = 32
 _KEY_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _MAX_KEYS = 16
+_OWN_ENCODINGS = frozenset({ENCRYPTED_ENCODING})
 
 
 class TemporalCodecError(Exception):
@@ -91,18 +93,33 @@ class Keyring:
         return f"Keyring(active={self.active}, ids={sorted(self.keys)})"
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A JSON object with a repeated key is refused (never "the last one wins")."""
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate key")
+        out[key] = value
+    return out
+
+
+def _json_or_none(text: str) -> object:
+    try:
+        return json.loads(text, object_pairs_hook=_unique_keys)
+    except ValueError:
+        return None
+
+
 def parse_keyring(document: object) -> Keyring:
     """`{"active": id, "keys": {id: base64(32 bytes)}}` (a JSON string or its parsed object),
     exactly; anything else is `temporal_codec_keyring_invalid`."""
     if isinstance(document, str):
-        try:
-            document = json.loads(document)
-        except ValueError:
-            raise TemporalCodecError("temporal_codec_keyring_invalid") from None
+        document = _json_or_none(document)
     if not isinstance(document, dict) or set(document) != {"active", "keys"}:
         raise TemporalCodecError("temporal_codec_keyring_invalid")
     active, raw = document["active"], document["keys"]
-    if not isinstance(raw, dict) or not 0 < len(raw) <= _MAX_KEYS:
+    # an empty "keys" is refused below: the active id cannot be in it
+    if not isinstance(raw, dict) or len(raw) > _MAX_KEYS:
         raise TemporalCodecError("temporal_codec_keyring_invalid")
     keys: dict[str, bytes] = {}
     for key_id, encoded in raw.items():
@@ -114,7 +131,8 @@ def parse_keyring(document: object) -> Keyring:
             key = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             raise TemporalCodecError("temporal_codec_keyring_invalid") from None
-        if len(key) != _KEY_BYTES:
+        # canonical only: the one encoding of these 32 bytes (no stray padding bits)
+        if len(key) != _KEY_BYTES or base64.b64encode(key).decode("ascii") != encoded:
             raise TemporalCodecError("temporal_codec_keyring_invalid")
         keys[key_id] = key
     if type(active) is not str or active not in keys:
@@ -128,7 +146,8 @@ def load_keyring_from_openbao(ref: str, config: OpenBaoConfig) -> Keyring:
     `temporal_codec_key_unavailable`; a malformed value is `temporal_codec_keyring_invalid`."""
     try:
         value = resolve_secret_ref(ref, config=config)
-    except SecretManagerError:
+    except (SecretManagerError, SecretBackendNotPermittedError):
+        # SecretBackendNotPermittedError: the backend is not declared on the private boundary.
         raise TemporalCodecError("temporal_codec_key_unavailable") from None
     return parse_keyring(value)
 
@@ -142,7 +161,7 @@ def load_keyring_from_file(path: str) -> Keyring:
             value = handle.read(65536)
     except (OSError, UnicodeDecodeError):
         raise TemporalCodecError("temporal_codec_key_unavailable") from None
-    if not value.strip():
+    if not value or value.isspace():
         raise TemporalCodecError("temporal_codec_key_unavailable")
     return parse_keyring(value)
 
@@ -185,7 +204,7 @@ class AesGcmPayloadCodec(PayloadCodec):
     async def decode(self, payloads: Sequence[Payload]) -> list[Payload]:
         out = []
         for payload in payloads:
-            if payload.metadata.get("encoding") != ENCRYPTED_ENCODING:
+            if payload.metadata.get("encoding") not in _OWN_ENCODINGS:
                 raise TemporalCodecError("temporal_codec_payload_plaintext")
             try:
                 key_id = payload.metadata.get(KEY_ID_METADATA, b"").decode("ascii")
@@ -195,11 +214,11 @@ class AesGcmPayloadCodec(PayloadCodec):
             if cipher is None:
                 raise TemporalCodecError("temporal_codec_key_unknown")
             data = payload.data
-            if len(data) <= _NONCE_BYTES:
-                raise TemporalCodecError("temporal_codec_payload_invalid")
             try:
+                # a payload shorter than a nonce and its tag fails here too (InvalidTag, or
+                # ValueError for a nonce of the wrong length)
                 plain = cipher.decrypt(data[:_NONCE_BYTES], data[_NONCE_BYTES:], _aad(key_id))
                 out.append(Payload.FromString(plain))
-            except (InvalidTag, DecodeError):
+            except (InvalidTag, DecodeError, ValueError):
                 raise TemporalCodecError("temporal_codec_payload_invalid") from None
         return out

@@ -425,6 +425,18 @@ def codec_problems(
         ("a payload moved to another key id", aliased, [moved], "temporal_codec_payload_invalid"),
         ("an unknown key id", codec, [moved], "temporal_codec_key_unknown"),
         ("a nonce-only payload", codec, [short], "temporal_codec_payload_invalid"),
+        (
+            "a payload shorter than a nonce",
+            codec,
+            [Payload(metadata=dict(stored[0].metadata), data=b"xyz")],
+            "temporal_codec_payload_invalid",
+        ),
+        (
+            "an empty payload",
+            codec,
+            [Payload(metadata=dict(stored[0].metadata), data=b"")],
+            "temporal_codec_payload_invalid",
+        ),
         ("a plaintext payload", codec, plain, "temporal_codec_payload_plaintext"),
         (
             "a non-ascii key id",
@@ -459,6 +471,9 @@ def keyring_problems() -> list[str]:
         ("an upper-case key id", {"active": "K1", "keys": {"K1": good}}),
         ("a key as a number", {"active": "k1", "keys": {"k1": 5}}),
         ("17 keys", {"active": "k0", "keys": {f"k{i}": good for i in range(17)}}),
+        ("an active id with a space", {"active": " k1", "keys": {"k1": good}}),
+        ("an active id upper-cased", {"active": "K1 ", "keys": {"k1": good}}),
+        ("an empty JSON object", "{}"),
     ):
         try:
             cc.parse_keyring(doc)
@@ -468,11 +483,52 @@ def keyring_problems() -> list[str]:
                 found.append(f"{label}: {exc.code}")
     if cc.parse_keyring(json.dumps({"active": "k1", "keys": {"k1": good}})).keys != {"k1": _K1}:
         found.append("a keyring JSON string is not read")
-    if "0001020304" in repr(KEYRING) or str(list(_K1)) in repr(CODEC):
+    sixteen = {"active": "k0", "keys": {f"k{i}": good for i in range(16)}}
+    try:
+        if len(cc.parse_keyring(sixteen).keys) != 16:
+            found.append("16 keys are not all kept")
+    except cc.TemporalCodecError:
+        found.append("16 keys (the maximum) are refused")
+    for thing in ("keyring", None, {"active": "k1", "keys": {"k1": _K1}}):
+        try:
+            cc.AesGcmPayloadCodec(thing)  # type: ignore[arg-type]
+            found.append(f"a codec was built from {type(thing).__name__}")
+        except cc.TemporalCodecError as exc:
+            if exc.code != "temporal_codec_keyring_invalid":
+                found.append(f"a codec from {type(thing).__name__}: {exc.code}")
+    shown = repr(KEYRING) + repr(CODEC) + str(KEYRING) + str(CODEC)
+    if any(f in shown for f in (repr(_K1), _K1.hex(), base64.b64encode(_K1).decode(), str(_K1))):
         found.append("the keyring's repr prints key material")
+    for label, doc in (
+        (
+            "a repeated key id",
+            '{"active": "k1", "keys": {"k1": "'
+            + good
+            + '", "k1": "'
+            + base64.b64encode(_K2).decode()
+            + '"}}',
+        ),
+        (
+            "a repeated top-level key",
+            '{"active": "k1", "active": "k1", "keys": {"k1": "' + good + '"}}',
+        ),
+        (
+            "non-canonical base64",
+            {"active": "k1", "keys": {"k1": good[:-2] + chr(ord(good[-2]) + 1) + "="}},
+        ),
+    ):
+        try:
+            cc.parse_keyring(doc)
+            found.append(f"{label} was accepted")
+        except cc.TemporalCodecError:
+            pass
     from packages.litellm_client import secret_manager_integration as smi
 
-    for failure in (smi.SecretBackendError("sealed"), smi.SecretNotFoundError("gone")):
+    for failure in (
+        smi.SecretBackendError("sealed"),
+        smi.SecretNotFoundError("gone"),
+        smi.SecretBackendNotPermittedError(),
+    ):
         with unittest.mock.patch.object(cc, "resolve_secret_ref", side_effect=failure):
             try:
                 cc.load_keyring_from_openbao(KEY_REF, object())  # type: ignore[arg-type]
@@ -631,6 +687,14 @@ def _codec_settings_problems() -> list[str]:
                     got2 = "dialled"
             if got2 != code:
                 found.append(f"a keyring failure {code} gave {got2}")
+        # neither source: refused before any loader runs (no file "" read, no OpenBao call)
+        loaded: list[object] = []
+        with unittest.mock.patch.object(
+            wfc, "load_keyring_from_file", lambda path: loaded.append(path)
+        ):
+            got = _connect({**env, "SOVRA_TEMPORAL_CODEC_KEY_REF": ""})
+        if got != ("refused", "temporal_codec_key_unavailable") or loaded:
+            found.append(f"with no keyring source a loader ran ({got}, {loaded})")
         # the compact source: a file only the Temporal callers mount
         file_env = {k: v for k, v in env.items() if k != "SOVRA_TEMPORAL_CODEC_KEY_REF"}
         with tempfile.TemporaryDirectory() as d:
@@ -641,6 +705,8 @@ def _codec_settings_problems() -> list[str]:
             )
             empty = Path(d) / "empty.json"
             empty.write_text("", encoding="utf-8")
+            blank = Path(d) / "blank.json"
+            blank.write_text(" \n\t\n", encoding="utf-8")
             bad = Path(d) / "bad.json"
             bad.write_text('{"active": "k1"}', encoding="utf-8")
             for label, change, expect in (
@@ -653,6 +719,11 @@ def _codec_settings_problems() -> list[str]:
                 (
                     "an empty file",
                     {"SOVRA_TEMPORAL_CODEC_KEY_FILE": str(empty)},
+                    "temporal_codec_key_unavailable",
+                ),
+                (
+                    "a blank file",
+                    {"SOVRA_TEMPORAL_CODEC_KEY_FILE": str(blank)},
                     "temporal_codec_key_unavailable",
                 ),
                 (
@@ -1337,6 +1408,13 @@ async def _leaky_encode(self: Any, payloads: Any) -> list[Payload]:
 _REAL_ENCODE = cc.AesGcmPayloadCodec.encode
 
 
+def _with_patch(
+    target: Any, name: str, replacement: Any, run: Callable[[], list[str]]
+) -> list[str]:
+    with unittest.mock.patch.object(target, name, replacement):
+        return run()
+
+
 def _codec_with(name: str, replacement: Any) -> list[str]:
     with unittest.mock.patch.object(cc.AesGcmPayloadCodec, name, replacement):
         return codec_problems()
@@ -1428,6 +1506,19 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
                 lambda c: c["services"]["factory-api"].update(volumes_from=["workflow-worker"])
             )
         ),
+    ),
+    (
+        "the keyring's repr printing the key (dataclass default)",
+        lambda: _with_patch(
+            cc.Keyring,
+            "__repr__",
+            lambda self: f"Keyring({self.active!r}, {dict(self.keys)!r})",
+            keyring_problems,
+        ),
+    ),
+    (
+        "a repeated key id accepted",
+        lambda: _with_patch(cc, "_unique_keys", dict, keyring_problems),
     ),
     (
         "an extra service mounting the codec keyring",
