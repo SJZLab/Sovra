@@ -442,6 +442,32 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 and forwarded[0]["auth"],
             )
 
+            # FTF-1006-P3a-F1 (P3b advisory A1): the gateway's own spend log holds the probe's
+            # requests under the probe tag (`end_user` and `request_tags`), so they are never a
+            # tenant's usage. The proxy writes its spend logs in batches (this waits for them) and
+            # keys each row on the backend's response id, which the stand-in engine repeats, so
+            # its three requests land as one row here
+            import psycopg
+
+            tagged: list[Any] = []
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline and not tagged:
+                with contextlib.suppress(psycopg.Error), psycopg.connect(proxy.database) as pg:
+                    tagged = pg.execute(
+                        'SELECT end_user, request_tags::text FROM "LiteLLM_SpendLogs" '
+                        "WHERE request_tags::text LIKE '%sovra-registration-probe%'"
+                    ).fetchall()
+                if not tagged:
+                    time.sleep(3)
+            check(
+                f"spend log: the gateway recorded the registration probe under the probe tag (end_user and request_tags), never as a tenant's ({len(tagged)} row(s))",
+                len(tagged) >= 1
+                and all(
+                    user == "sovra-registration-probe" and "sovra-registration-probe" in tags
+                    for user, tags in tagged
+                ),
+            )
+
             # 3. unregister removes the alias
             code, answer = gateway(["unregister", "--deployment-id", str(row[0])])
             check(
@@ -695,9 +721,16 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "mangled-1"})
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "control-1"})
             final = stop(row, proc)
+            # no live binding is left; the stop retries the residue binding as unregister does
+            # (FTF-1006-P3a-F1), here from the harness process with the default policy, which
+            # refuses the proxy's loopback address: the residue stays visible, never "clean"
             check(
-                f"tools: the stop has no live binding left to unregister ({final.get('gateway')})",
-                final.get("gateway") == [],
+                f"tools: the stop has no live binding left to unregister; only the residue binding is retried ({final.get('gateway')})",
+                bool(final.get("gateway"))
+                and all(
+                    entry.get("code") == "gateway_model_residue"
+                    for entry in final.get("gateway", [])
+                ),
             )
 
             # 6. a version without a recorded parser: registered without the probe

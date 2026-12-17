@@ -27,6 +27,7 @@ from app.serving.gateway_alias_binding_store import (
     binding_of,
     finish_binding,
     live_bindings,
+    residue_bindings,
 )
 from app.serving.serving_deployment_store import (
     ServingDeploymentActor,
@@ -133,6 +134,10 @@ class SqlRegistrationStore:
             return BindingValue(
                 row.id, row.connection_id, row.gateway_model_id, row.state, row.failure_code, age
             )
+
+    def residues(self, deployment_id: uuid.UUID) -> list[uuid.UUID]:
+        with self._session() as session:
+            return residue_bindings(session, self._context, deployment_id)
 
     def audit(self, binding_id: uuid.UUID, action: str) -> None:
         with self._session() as session:

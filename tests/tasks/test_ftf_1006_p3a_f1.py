@@ -414,6 +414,74 @@ def test_reconcile_residue_retry() -> None:
     )
 
 
+def test_reconcile_removal_answer_is_exact() -> None:
+    class Loose(Gateway):
+        def remove(self, **kw: Any) -> gmr.GatewayAnswer:
+            self.log.append(("remove", kw))
+            return gmr.GatewayAnswer("UNREGISTERED")
+
+    row = Binding(uuid.uuid4())
+    store, gateway = Store(row), Loose({f"sovra-{row.id}"})
+    outcome = run(store, gateway)
+    check(
+        "an interrupted registration whose removal answers UNREGISTERED (not exactly unregistered) is the residue, never reconciled",
+        outcome.status == "FAILED" and outcome.code == "gateway_model_residue",
+    )
+    row = Binding(uuid.uuid4(), state="failed", failure_code="gateway_model_residue")
+    store, gateway = Store(row), Loose({f"sovra-{row.id}"})
+    outcome = run(store, gateway)
+    check(
+        "a residue whose removal answers UNREGISTERED is still FAILED residue, audited residue_remains",
+        outcome.status == "FAILED"
+        and store.audits == [(row.id, "gateway_alias_binding.residue_remains")],
+    )
+
+
+def test_unregister_retries_residue() -> None:
+    row = Binding(uuid.uuid4(), state="failed", failure_code="gateway_model_residue", age_s=0.0)
+    model = f"sovra-{row.id}"
+    row.gateway_model_id = model
+
+    class S(Store):
+        def live(self, deployment_id: Any) -> list[Any]:
+            return []
+
+        def residues(self, deployment_id: Any) -> list[uuid.UUID]:
+            self.asked.append(("residues", deployment_id))
+            return [row.id]
+
+    def unregister(store: Any, gateway: Gateway) -> list[gr.RegistrationOutcome]:
+        return gr.unregister(
+            store=store,
+            resolve=lambda ref: KEY,
+            gateway_unregister=lambda **_: gmr.GatewayAnswer("unregistered"),
+            gateway_remove=gateway.remove,
+            gateway_listed=gateway.listed,
+            deployment_id=DEPLOYMENT,
+        )
+
+    store, gateway = S(row), Gateway({model})
+    outcomes = unregister(store, gateway)
+    check(
+        "unregister (and stop) retry the deployment's residue bindings: the model removed, CLEARED, audited, the row unchanged",
+        outcomes
+        == [gr.RegistrationOutcome("CLEARED", "gateway_model_residue", str(row.id), None, model)]
+        and store.asked[0] == ("residues", DEPLOYMENT)
+        and model not in gateway.ids
+        and store.audits == [(row.id, "gateway_alias_binding.residue_cleared")]
+        and store.finished == [],
+    )
+    gateway.delete_works = False
+    gateway.ids.add(model)
+    store.audits.clear()
+    outcomes = unregister(store, gateway)
+    check(
+        "a residue the gateway still will not delete stays visible in unregister's answer: FAILED residue (not ok)",
+        [(o.status, o.code) for o in outcomes] == [("FAILED", "gateway_model_residue")]
+        and not outcomes[0].ok,
+    )
+
+
 def test_reconcile_other_states() -> None:
     for state, code in (
         ("registered", None),
@@ -423,6 +491,13 @@ def test_reconcile_other_states() -> None:
         ("failed", "gateway_tool_call_unverified"),
         ("failed", "GATEWAY_MODEL_RESIDUE"),
         ("failed", "GATEWAY_REGISTRATION_INTERRUPTED"),
+        # states are compared exactly
+        ("FAILED", "gateway_model_residue"),
+        (" failed", "gateway_model_residue"),
+        ("FAILED", "gateway_registration_interrupted"),
+        ("failed ", "gateway_registration_interrupted"),
+        ("REGISTERING", None),
+        (" registering", None),
     ):
         row = Binding(uuid.uuid4(), state=state, failure_code=code)
         store, gateway = Store(row), Gateway({f"sovra-{row.id}"})
@@ -756,6 +831,30 @@ def test_sql_store_binding_and_audit() -> None:
     )
 
 
+def test_sql_store_residues() -> None:
+    from workers.deploy import gateway_registration_binding as gb
+
+    @contextlib.contextmanager
+    def session_for(factory: Any, context: Any) -> Any:
+        yield "session"
+
+    seen: list[Any] = []
+    saved = (gb.tenant_scoped_session_for, gb.residue_bindings)
+    gb.tenant_scoped_session_for = session_for
+    gb.residue_bindings = lambda s, c, d: seen.append((s, c.organization_id, d)) or [
+        uuid.UUID(int=3)
+    ]
+    org = uuid.uuid4()
+    try:
+        got = gb.SqlRegistrationStore("factory", org, request_id="r").residues(DEPLOYMENT)
+    finally:
+        gb.tenant_scoped_session_for, gb.residue_bindings = saved
+    check(
+        "the SQL store lists the deployment's residue bindings in this organization's session",
+        got == [uuid.UUID(int=3)] and seen == [("session", org, DEPLOYMENT)],
+    )
+
+
 def test_store_functions() -> None:
     from app.db.tenant_context import TenantContext
     from app.serving import gateway_alias_binding_store as bs
@@ -828,6 +927,33 @@ def test_store_functions() -> None:
         bs.execute_tenant_scoped = saved_exec
     from sqlalchemy.dialects import postgresql
 
+    class Scalars:
+        def scalars(self) -> list[uuid.UUID]:
+            return [uuid.UUID(int=4)]
+
+    residue_sql: list[Any] = []
+    bs.execute_tenant_scoped = (
+        lambda session, organization_id, statement: residue_sql.append((organization_id, statement))
+        or Scalars()
+    )
+    try:
+        residues = bs.residue_bindings("s", context, DEPLOYMENT)
+    finally:
+        bs.execute_tenant_scoped = saved_exec
+    rendered = str(
+        residue_sql[0][1].compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+    check(
+        "residue_bindings selects this organization's, this deployment's failed gateway_model_residue binding ids",
+        residues == [uuid.UUID(int=4)]
+        and residue_sql[0][0] == org
+        and f"organization_id = '{org}'" in rendered
+        and f"deployment_id = '{DEPLOYMENT}'" in rendered
+        and "state = 'failed'" in rendered
+        and "failure_code = 'gateway_model_residue'" in rendered,
+    )
     sql = str(
         captured[0][1].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
     )

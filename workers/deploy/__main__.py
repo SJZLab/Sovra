@@ -510,6 +510,8 @@ def _gateway_command(
             store=store,
             resolve=resolve,
             gateway_unregister=gateway_unregister,
+            gateway_remove=gateway_remove,
+            gateway_listed=gateway_listed,
             deployment_id=deployment_id,
         )
     except (ServingDeploymentError, GatewayAliasBindingError) as exc:
@@ -547,17 +549,21 @@ def _unregister_after_stop(
     from workers.deploy import gateway_registration
 
     try:
-        store, resolve, _, _, gateway_unregister, _, _, _ = _gateway_ports(
-            environ, organization_id, options.get("store"), options.get("policy")
+        store, resolve, _, _, gateway_unregister, _, gateway_remove, gateway_listed = (
+            _gateway_ports(environ, organization_id, options.get("store"), options.get("policy"))
         )
         resolve = options.get("resolve", resolve)
         gateway_unregister = options.get("gateway_unregister", gateway_unregister)
+        gateway_remove = options.get("gateway_remove", gateway_remove)
+        gateway_listed = options.get("gateway_listed", gateway_listed)
         return [
             o.to_dict()
             for o in gateway_registration.unregister(
                 store=store,
                 resolve=resolve,
                 gateway_unregister=gateway_unregister,
+                gateway_remove=gateway_remove,
+                gateway_listed=gateway_listed,
                 deployment_id=deployment_id,
             )
         ]

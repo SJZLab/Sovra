@@ -15,6 +15,7 @@ deployment or connection is invisible by row-level security. A binding never hol
 - `binding_of` (FTF-1006-P3a-F1): one binding of the deployment, with its age measured on the
   DATABASE clock (`now() - created_at`), for `serving reconcile`; `None` when the deployment has no
   such binding.
+- `residue_bindings` (FTF-1006-P3a-F1): the deployment's residue bindings, for unregister/stop.
 - `audit_binding` (FTF-1006-P3a-F1): a content-free audit row about a binding without a state
   change (a residue removal retried by `serving reconcile`: `failed` is final).
 
@@ -49,6 +50,7 @@ __all__ = [
     "binding_of",
     "finish_binding",
     "live_bindings",
+    "residue_bindings",
 ]
 # audit actions a reconcile may record without a state change
 AUDIT_ONLY: Final = frozenset(
@@ -193,6 +195,20 @@ def live_bindings(
         GatewayAliasBinding.organization_id == context.organization_id,
         GatewayAliasBinding.deployment_id == deployment_id,
         GatewayAliasBinding.state.in_(("registered", "unregister_failed")),
+    )
+    return list(execute_tenant_scoped(session, context.organization_id, statement).scalars())
+
+
+def residue_bindings(
+    session: Session, context: TenantContext, deployment_id: uuid.UUID
+) -> list[uuid.UUID]:
+    """FTF-1006-P3a-F1: the ids of the deployment's `failed` `gateway_model_residue` bindings (a
+    gateway model that could not be shown gone), retried by unregister and stop."""
+    statement = select(GatewayAliasBinding.id).where(
+        GatewayAliasBinding.organization_id == context.organization_id,
+        GatewayAliasBinding.deployment_id == deployment_id,
+        GatewayAliasBinding.state == "failed",
+        GatewayAliasBinding.failure_code == "gateway_model_residue",
     )
     return list(execute_tenant_scoped(session, context.organization_id, statement).scalars())
 

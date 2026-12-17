@@ -396,6 +396,10 @@ class Store:
         self.tool_call_lookups.append((project_id, model_version_id))
         return self.tool_calls_value
 
+    def residues(self, deployment_id: uuid.UUID) -> list[uuid.UUID]:
+        # FTF-1006-P3a-F1: no residue binding unless a check sets one
+        return []
+
 
 @dataclass
 class Calls:
@@ -729,6 +733,8 @@ def test_unregister_best_effort() -> None:
         store=store,
         resolve=calls.resolve,
         gateway_unregister=gateway_unregister,
+        gateway_remove=lambda **_: gmr.GatewayAnswer("unregistered"),
+        gateway_listed=lambda **_: False,
         deployment_id=DEPLOYMENT,
     )
     check(
@@ -781,6 +787,8 @@ def test_unregister_best_effort() -> None:
         store=store,
         resolve=Calls(secret_error=True).resolve,
         gateway_unregister=gateway_unregister,
+        gateway_remove=lambda **_: gmr.GatewayAnswer("unregistered"),
+        gateway_listed=lambda **_: False,
         deployment_id=DEPLOYMENT,
     )
     check(
@@ -2224,6 +2232,8 @@ def test_states_compared_exactly() -> None:
         store=store,
         resolve=Calls().resolve,
         gateway_unregister=lambda **_: gmr.GatewayAnswer("UNREGISTERED"),
+        gateway_remove=lambda **_: gmr.GatewayAnswer("unregistered"),
+        gateway_listed=lambda **_: False,
         deployment_id=DEPLOYMENT,
     )
     check(

@@ -115,6 +115,8 @@ class RegistrationStore(Protocol):
 
     def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str: ...
 
+    def residues(self, deployment_id: uuid.UUID) -> list[uuid.UUID]: ...
+
 
 def _routable(endpoint: str) -> bool:
     host = endpoint.rsplit(":", 1)[0].strip("[]")
@@ -265,10 +267,14 @@ def unregister(
     store: RegistrationStore,
     resolve: Callable[[str], str],
     gateway_unregister: Callable[..., Any],
+    gateway_remove: Callable[..., Any],
+    gateway_listed: Callable[..., bool | None],
     deployment_id: uuid.UUID,
 ) -> list[RegistrationOutcome]:
     """Best effort: every live binding of the deployment is deleted from its gateway and its
-    outcome recorded; a failure never stops the others."""
+    outcome recorded; a failure never stops the others. FTF-1006-P3a-F1: each residue binding (a
+    gateway model that could not be shown gone) is then retried as `reconcile` does (audit only;
+    CLEARED once the gateway's list no longer holds it)."""
     outcomes = []
     for binding in store.live(deployment_id):
         connection = store.connection(binding.connection_id)
@@ -294,6 +300,17 @@ def unregister(
                 binding.id, observed=binding.state, state="unregister_failed", failure_code=code
             )
             outcomes.append(RegistrationOutcome("FAILED", code, str(binding.id)))
+    for residue in store.residues(deployment_id):
+        outcomes.append(
+            reconcile(
+                store=store,
+                resolve=resolve,
+                gateway_remove=gateway_remove,
+                gateway_listed=gateway_listed,
+                deployment_id=deployment_id,
+                binding_id=residue,
+            )
+        )
     return outcomes
 
 
