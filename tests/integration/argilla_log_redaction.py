@@ -175,7 +175,67 @@ elif mode == "signal":
         time.sleep(0.05)
 elif mode == "replay":
     time.sleep(3)
+elif mode == "orphan":
+    # A grandchild that ignores SIGTERM outlives this child (FTF-R008-P3b, P3a-A2): the supervisor,
+    # as PID 1, must SIGKILL it about 10 s after its SIGTERM.
+    if os.fork() == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        time.sleep(120)
+        os._exit(0)
+    put(1, "ready\n")
 """
+
+# The PID-1 cleanup's SIGKILL escalation, measured: the supervisor's whole run with an orphan that
+# ignores SIGTERM. It waits 10 s, then kills; the bounds allow the child's start and the reap.
+ESCALATION_SECONDS = (9.0, 13.5)
+ESCALATION_BOUND = 18
+
+
+def _pid1_escalation(
+    program: str, env_extra: dict[str, str], bin_dir: Path
+) -> tuple[int | None, float, str]:
+    """Run the supervisor as PID 1 of a new PID namespace (`unshare`, as root, or through `sudo -n`
+    on a CI runner) with the `orphan` stand-in child; return its exit status, its run time and
+    its error output. Bounded: a supervisor that has not ended after ESCALATION_BOUND seconds is
+    stopped (unshare --kill-child takes the namespace with it)."""
+    env = {**os.environ, **env_extra, "SOVRA_ARGILLA_CHILD": "worker", "FAKE_MODE": "orphan"}
+    launch = [] if os.geteuid() == 0 else ["sudo", "-n", "-E"]
+    path = f"PATH={bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+    began = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            [
+                *launch,
+                "env",
+                path,
+                "unshare",
+                "--pid",
+                "--fork",
+                "--kill-child",
+                sys.executable,
+                "-c",
+                program,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except OSError as e:
+        return None, 0.0, f"cannot start a PID namespace: {e}"
+    try:
+        _out, err = proc.communicate(timeout=ESCALATION_BOUND)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            _out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _out, err = proc.communicate()
+        return None, time.monotonic() - began, "still running after the bound"
+    return proc.returncode, time.monotonic() - began, err.decode(errors="replace")[-300:]
 
 
 def _run_supervisor(
@@ -418,6 +478,17 @@ def behaviour_findings(program: str | None, tag: str, first_only: bool = False) 
         code, out, err, _ = _run_supervisor(program, "lines", no_pw, bin_dir)
         if code == 0 or "stdout raw" in out:
             found.append(f"{tag}: the supervisor ran a child with no Redis password to redact")
+
+        if first_only and found:
+            return found
+        # Last (it takes about 10 s): as PID 1, an orphan that ignores SIGTERM is SIGKILLed about
+        # 10 s after the SIGTERM, and the supervisor ends with its child's status.
+        code, took, err = _pid1_escalation(program, base, bin_dir)
+        low, high = ESCALATION_SECONDS
+        if code != 0 or not low <= took <= high:
+            found.append(
+                f"{tag}: as PID 1, an orphan that ignores SIGTERM is not SIGKILLed about 10 s after it ({code}, {took:.1f} s, {err!r})"
+            )
     return found
 
 
@@ -426,7 +497,8 @@ def behaviour_findings(program: str | None, tag: str, first_only: bool = False) 
 # longest form would be a whole form, already replaced); dropping the start-up SIG_UNBLOCK is
 # equivalent too (the pending signal is then delivered at the later unblock, to the same handler,
 # after the child exists); the pump threads' blocked mask closes a scheduling race that no test can
-# provoke on demand; the PID-1 cleanup runs only as PID 1 (proven live in the real image).
+# provoke on demand. The PID-1 cleanup's SIGKILL escalation is run as PID 1 of a PID namespace
+# (FTF-R008-P3b, P3a-A2); its SIGTERM to the leftovers is proven live in the real image.
 PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
     (
         "the filter cut",
@@ -478,6 +550,11 @@ PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
         "        pass\nstatus = 1\n",
     ),
     ("the exit status dropped", "sys.exit(128 - status if status < 0 else status)", "sys.exit(0)"),
+    (
+        "the PID-1 SIGKILL escalation after 600 s, not 10 s (P3a-A2)",
+        "    deadline = time.monotonic() + 10\n",
+        "    deadline = time.monotonic() + 600\n",
+    ),
     (
         "a signal's status dropped",
         "sys.exit(128 - status if status < 0 else status)",
