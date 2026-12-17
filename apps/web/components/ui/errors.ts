@@ -42,6 +42,56 @@ export function accessError(code: string | null | undefined, locale: Locale): Ui
   };
 }
 
+/** FTF-LOOP-2-T-W: the API's code for a busy database (503, `Retry-After`). */
+export const DATABASE_BUSY = "database_busy";
+
+/** True for the API's busy-database answer: a 5xx whose code is `database_busy`. Only this answer
+ * gets the shared busy text (FTF-LOOP-2-T-W); every other 5xx keeps each screen's own wording
+ * (the generic >= 500 unification is the follow-up FTF-LOOP-2-T-W2). */
+export function isDatabaseBusy(status: number, detail: string | null | undefined): boolean {
+  return isServerFailure(status) && detail === DATABASE_BUSY;
+}
+
+/** True for a server-side failure: any 5xx answer. */
+export function isServerFailure(status: number): boolean {
+  return status >= 500 && status <= 599;
+}
+
+/**
+ * The shared error for a server-side failure (5xx), never the backend's own `detail` text: a busy
+ * database says so and asks for a short wait; any other 5xx names the status and asks for a longer
+ * one. Both are retryable (NN/g H9: what happened and what to do next, in the page's language).
+ */
+export function serverError(
+  status: number,
+  detail: string | null | undefined,
+  locale: Locale,
+): UiError {
+  if (detail === DATABASE_BUSY) {
+    return {
+      message: phrase("databaseBusy", locale),
+      kind: "retry",
+      recoveryText: phrase("databaseBusyNext", locale),
+    };
+  }
+  return {
+    message: phrase("serverProblem", locale, { status }),
+    kind: "retry",
+    recoveryText: phrase("serverProblemNext", locale),
+  };
+}
+
+/** `serverError` as one sentence ("<what happened> <what to do next>"), for screens that show a
+ * single line of text rather than an `AlertMessage`. */
+export function serverFailureText(
+  status: number,
+  detail: string | null | undefined,
+  locale: Locale,
+): string {
+  const error = serverError(status, detail, locale);
+  return `${error.message} ${error.recoveryText}`;
+}
+
 export function kindForStatus(status: number): RecoveryKind {
   if (status === 401) return "signin";
   if (status === 403) return "permission";

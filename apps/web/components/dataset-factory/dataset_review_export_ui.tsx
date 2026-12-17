@@ -31,6 +31,10 @@ import {
   uiError,
   useSingleFlight,
   type UiError,
+  DATABASE_BUSY,
+  isDatabaseBusy,
+  serverError,
+  serverFailureText,
 } from "../ui";
 import { type Locale } from "../ui/phrases";
 import { Malformed, Refused, detailOf, must, send, type Refusal } from "./review_http";
@@ -298,6 +302,15 @@ export function ExportSection({
           code,
           status: reply.status,
         });
+      } else if (reply.status === 503 && code === DATABASE_BUSY) {
+        // FTF-LOOP-2-T-W: a busy database (the transaction was rolled back): keep the attempt and
+        // its Idempotency-Key, so Resume replays this same export instead of starting another.
+        setOutcome({
+          kind: "resumable",
+          lost: false,
+          message: serverFailureText(reply.status, code, locale),
+          code: null,
+        });
       } else if (reply.status >= 500 && code === null) {
         // A 5xx with no code of the route's own (a proxy timeout, a gateway error) says nothing
         // about the export: treat it as a lost reply -- keep the attempt and its key.
@@ -351,9 +364,19 @@ export function ExportSection({
   const reasonOf = (
     code: string | null,
     status: number,
-  ): { reason: string; next: string | null; known: boolean } => {
+  ): { reason: string; next: string | null; known: boolean; server?: boolean } => {
     const text = code ? reviewError(code, locale) : null;
     if (text) return { reason: text.reason, next: text.next, known: true };
+    // FTF-LOOP-2-T-W: a busy database is the shared busy text with its next step.
+    if (isDatabaseBusy(status, code)) {
+      const server = serverError(status, code, locale);
+      return {
+        reason: server.message,
+        next: server.recoveryText ?? null,
+        known: true,
+        server: true,
+      };
+    }
     // A code this screen does not know: localized; the code is shown once, on the reference
     // line, in its own <bdi> (P4-F4/F5).
     if (code) return { reason: tr("unexpectedAnswer"), next: null, known: false };
@@ -520,14 +543,20 @@ export function ExportSection({
       const error =
         list.state === "error"
           ? list.error
-          : uiError(
-              [tr("failedExports"), r!.reason]
-                .join(" ")
-                .concat(r!.known && list.refusal.code ? ` (${list.refusal.code})` : ""),
-              unknown && kindForStatus(list.refusal.status) === "retry"
-                ? "verify-state"
-                : kindForStatus(list.refusal.status),
-            );
+          : r?.server
+            ? // FTF-LOOP-2-T-W: a server-side failure -- the shared text and its own next step, no code.
+              {
+                ...uiError(`${tr("failedExports")} ${r.reason}`, "retry"),
+                recoveryText: r.next ?? undefined,
+              }
+            : uiError(
+                [tr("failedExports"), r!.reason]
+                  .join(" ")
+                  .concat(r!.known && list.refusal.code ? ` (${list.refusal.code})` : ""),
+                unknown && kindForStatus(list.refusal.status) === "retry"
+                  ? "verify-state"
+                  : kindForStatus(list.refusal.status),
+              );
       return (
         <div data-testid="exports-error">
           <AlertMessage error={error} locale={locale} />

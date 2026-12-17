@@ -103,7 +103,9 @@ export function stateText(
   if (view.cancel_requested) return t6("stateCancelling", locale);
   if (view.status === "blocked") {
     if (view.not_before && Date.parse(view.not_before) > now.getTime()) {
-      return t6("stateWaiting", locale, { time: formatTime(view.not_before, locale) });
+      // FTF-LOOP-2-T-W: the wait after a busy database is not the source's back-off.
+      const key = view.last_error === "database_busy" ? "stateWaitingBusy" : "stateWaiting";
+      return t6(key, locale, { time: formatTime(view.not_before, locale) });
     }
     return t6("stateBlocked", locale, { reason: codeText(view.last_error ?? "", locale) });
   }
@@ -318,6 +320,14 @@ export function DatasetSourceIngestionPanel({
         if (detail === "ingestion_in_progress" || detail === "lease_lost") {
           // Another step holds this import: show it, re-read, and try again after the gap.
           setMessage(t6("anotherStep", locale));
+          await reread(current.id);
+          setSteps((n) => n + 1);
+          return;
+        }
+        if (detail === "database_busy") {
+          // FTF-LOOP-2-T-W: a busy database changed nothing (503): say so, re-read, and try the
+          // step again after the gap -- never stop the import for it.
+          setMessage(t6("busyRetrying", locale));
           await reread(current.id);
           setSteps((n) => n + 1);
           return;
