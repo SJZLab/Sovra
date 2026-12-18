@@ -162,7 +162,7 @@ def _proof(migration_url: str, app_password: str, world: Any) -> None:
         and got.get("max_logit_delta") == row.get("max_logit_delta"),
     )
     append_only(owner, factory, org, row)
-    constraints(factory, org, row)
+    constraints(factory, org, row, owner)
     newest(factory, org, row, status)
     tenants(owner, factory, org, row, env, ids)
     downgrade(migration_url)
@@ -237,7 +237,33 @@ def insert(factory: Any, org: uuid.UUID, row: dict[str, Any], **over: Any) -> No
     )
 
 
-def constraints(factory: Any, org: uuid.UUID, row: dict[str, Any]) -> None:
+def other_project(owner: Any, org: uuid.UUID) -> uuid.UUID:
+    """Another project of the SAME organization, where the adapter and its base are not."""
+    from sqlalchemy.orm import Session
+
+    from app.auth.organization_workspace_schema import Workspace
+    from app.projects.project_schema import Project
+
+    with Session(owner) as session:
+        workspace = session.query(Workspace).filter_by(organization_id=org).first()
+        assert workspace is not None
+        project = Project(
+            organization_id=org, workspace_id=workspace.id, name=f"q-{uuid.uuid4().hex[:8]}",
+            project_type="agentic_product", status="active", security_profile="standard",
+            row_version=1, created_by="seed",
+        )  # fmt: skip
+        session.add(project)
+        session.commit()
+        return project.id
+
+
+def constraints(factory: Any, org: uuid.UUID, row: dict[str, Any], owner: Any) -> None:
+    sibling = other_project(owner, org)
+    got = refused(lambda: insert(factory, org, row, project_id=sibling))
+    check(
+        f"C a record filed under another project of the same organization is refused ({got[:90]})",
+        "adapter_reload_record_binding_mismatch" in got,
+    )
     mismatch = "adapter_reload_record_binding_mismatch"
     for label, over, expected in (
         ("another adapter digest", {"adapter_weights_digest": "sha256:" + "1" * 64}, mismatch),
@@ -280,6 +306,12 @@ def constraints(factory: Any, org: uuid.UUID, row: dict[str, Any]) -> None:
             {"serving_profile": "CPU PEFT"},
             "ck_adapter_reload_records_identity",
         ),
+        (
+            "a failure carrying answers",
+            {"status": "smoke_failed", "failure_code": "reload_failed"},
+            "ck_adapter_reload_records_failed",
+        ),
+        ("a blank writer", {"created_by": ""}, "ck_adapter_reload_records_actor"),
     ):
         got = refused(lambda o=over: insert(factory, org, row, **o))
         check(f"C {label} is refused by the database ({got[:90]})", expected in got)

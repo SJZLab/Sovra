@@ -14,7 +14,7 @@ reference FTF-1004-F1 compares a served route's answer with (exact equality, sam
     recorded with the status (finite and above zero for `smoke_passed`), so a vanishing but
     positive change stays visible.
   - `smoke_passed` carries both answers' sha256 and the adapted answer's token ids; a failure code
-    exactly when `smoke_failed`.
+    exactly when `smoke_failed`, which carries no answer; the writer is never blank.
   - `simulated` is recorded for every row; a reader never treats a simulated row as evidence.
   - At insert the trigger requires the binding to be the registry's: the version an adapter
     (`adapter_only`) whose parent is `base_model_version_id`, the adapter digest that version's
@@ -140,6 +140,12 @@ def upgrade() -> None:
             "AND jsonb_typeof(answer_token_ids) = 'array')",
             name="ck_adapter_reload_records_passed",
         ),
+        sa.CheckConstraint(
+            "status <> 'smoke_failed' OR (answer_sha256 IS NULL AND base_answer_sha256 IS NULL "
+            "AND answer_token_ids IS NULL)",
+            name="ck_adapter_reload_records_failed",
+        ),
+        sa.CheckConstraint("length(created_by) > 0", name="ck_adapter_reload_records_actor"),
         sa.CheckConstraint(
             f"adapter_weights_digest ~ {_DIGEST} AND base_weights_digest ~ {_DIGEST} "
             f"AND probe_prompt_sha256 ~ {_SHA} AND decoding_sha256 ~ {_SHA} "
