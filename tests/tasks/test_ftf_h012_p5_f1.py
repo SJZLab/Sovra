@@ -32,6 +32,7 @@ Run directly: uv run python3 tests/tasks/test_ftf_h012_p5_f1.py
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 import uuid
@@ -536,6 +537,17 @@ def _kv(fail_post_from: int | None = None, delete: int = 204) -> Callable[[str, 
     return answer
 
 
+class _Warnings(logging.Handler):
+    """The clean-up warnings the CRUD logs (FTF-H012-F5: none when nothing was stored)."""
+
+    def __init__(self, into: list[str]) -> None:
+        super().__init__(level=logging.WARNING)
+        self.into = into
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.into.append(record.getMessage())
+
+
 class _FailingFlush(_Session):
     def flush(self) -> None:
         raise RuntimeError("the row write failed")
@@ -604,13 +616,13 @@ def outage_problems() -> list[str]:
     # (label, backend, session, expected answer, the create's own path deleted, body changes)
     cases: list[tuple[str, Any, _Session, tuple[int, Any], bool, dict[str, Any]]] = [
         ("down (nothing listens)", None, _Session(), UNAVAILABLE, False, {}),
-        # a failed request may still have landed, so the create's own path is deleted too
+        # FTF-H012-F5: no field write completed, so nothing to remove: no delete, no warning
         (
             "failing every request (HTTP 500)",
             lambda m, p, n: 500,
             _Session(),
             UNAVAILABLE,
-            True,
+            False,
             {},
         ),
         (
@@ -618,7 +630,7 @@ def outage_problems() -> list[str]:
             lambda m, p, n: 403,
             _Session(),
             UNAVAILABLE,
-            True,
+            False,
             {},
         ),
         (
@@ -710,6 +722,10 @@ def outage_problems() -> list[str]:
                 )
             )
             client = TestClient(app, raise_server_exceptions=False)
+            warned: list[str] = []
+            capture = _Warnings(warned)
+            crud_logger = logging.getLogger(crud.__name__)
+            crud_logger.addHandler(capture)
             try:
                 reply = client.post(
                     f"/api/v1/organizations/{org}/projects/{project}/dataset-sources",
@@ -718,6 +734,9 @@ def outage_problems() -> list[str]:
                 )
             finally:
                 backend.close()
+                crud_logger.removeHandler(capture)
+            if not cleaned and warned:
+                found.append(f"backend {label}: a clean-up warning with nothing stored ({warned})")
             try:
                 body = reply.json()
             except ValueError:
@@ -744,6 +763,82 @@ def outage_problems() -> list[str]:
                 found.append(f"backend {label}: a delete with nothing stored ({deletes})")
             if answer is not None and not backend.requests and change.get("credential", 1):
                 found.append(f"backend {label}: the secret manager was never asked")
+        # FTF-H012-F5: the create returned, then the caller's COMMIT failed: the route removes the
+        # secrets the create stored (dataset source and target connection alike); the error stands
+        from sqlalchemy.exc import OperationalError as _CommitLost
+
+        from app.target_connectors import target_application_connection_crud as tcrud
+        from app.target_connectors import target_application_connection_routes as troutes
+
+        def commit_fails(_factory: Any, _ctx: Any) -> Any:
+            @contextlib.contextmanager
+            def session_scope() -> Any:
+                yield sessions[-1]
+                raise _CommitLost("COMMIT", {}, Exception("connection lost at commit"))
+
+            return session_scope()
+
+        for which, module, path, body_json, prefix_of in (
+            (
+                "dataset source",
+                routes,
+                f"/api/v1/organizations/{org}/projects/{project}/dataset-sources",
+                _REQUEST,
+                f"dataset-sources/{org}/",
+            ),
+            (
+                "target connection",
+                troutes,
+                f"/api/v1/organizations/{org}/projects/{project}/target-connections",
+                {
+                    "connector_type": "github",
+                    "display_name": "h012-f5",
+                    "repository_identity": "acme/widgets",
+                    "repository_url_redacted": "https://github.com/acme/widgets",
+                    "credential": "ghp_x",
+                },
+                f"target-connections/{org}/",
+            ),
+        ):
+            backend = _Backend(_kv())
+            sessions.append(_Session())
+            commit_undo = [
+                _swap(module, "tenant_scoped_session_for", commit_fails),
+                _swap(tcrud, "_authorize_project_or_raise", lambda *a, **k: None),
+                _swap(tcrud, "write_audit_event", lambda *a, **k: None),
+            ]
+            builder = (
+                module.build_dataset_source_connection_router
+                if module is routes
+                else module.build_target_application_connection_router
+            )
+            app = FastAPI()
+            app.include_router(
+                builder(
+                    lambda: None,
+                    principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                    role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                    secret_manager_config_factory=backend.config,
+                )
+            )
+            try:
+                reply = TestClient(app, raise_server_exceptions=False).post(path, json=body_json)
+            finally:
+                for restore_one in commit_undo:
+                    restore_one()
+                backend.close()
+            own = backend.own_path()
+            if not (
+                reply.status_code == 500
+                and own is not None
+                and own.startswith(prefix_of)
+                and backend.written
+                and backend.deletes() == [f"DELETE /v1/secret/metadata/{own}"]
+            ):
+                found.append(
+                    f"{which}: a failed COMMIT after create: {reply.status_code}, stored at {own}, "
+                    f"deletes {backend.deletes()}"
+                )
         # FTF-H012-F3: another constraint's refusal propagates as itself (never swallowed into a
         # different server error)
         from sqlalchemy.exc import IntegrityError
