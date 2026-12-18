@@ -475,6 +475,42 @@ def main() -> None:
         f"d. (d) org2's own sweep deletes only org2's orphan and keeps every org1 artifact ({other.document()})",
         other.deleted == 1 and not present(foreign) and all(present(u) for u in recorded),
     )
+    # the in-flight guard: a run still writing is judged by its NEWEST artifact. Two artifacts of
+    # one run, written 3 s apart; the sweep's clock puts the first past the grace, the second not.
+    import time as _time
+
+    run_key, case_a = secrets.token_hex(16), uuid.uuid4()
+    first = writer.write_case_artifact(
+        storage,
+        organization_id=org1,
+        case_id=case_a,
+        run_key=run_key,
+        kind="raw_output",
+        document={"n": 1},
+    )
+    _time.sleep(3)
+    second = writer.write_case_artifact(
+        storage,
+        organization_id=org1,
+        case_id=uuid.uuid4(),
+        run_key=run_key,
+        kind="tool_trace",
+        document={"n": 2},
+    )
+    first_key = str(first.uri).removeprefix(f"s3://{bucket}/")
+    listed_first = s3.list_objects_page(bucket, prefix=first_key)[0][0]
+    first_at = datetime.fromisoformat(str(listed_first["LastModified"]).replace("Z", "+00:00"))
+    between = first_at + timedelta(seconds=sweep.GRACE_FLOOR_SECONDS + 1)
+    held = sweep.sweep_orphan_artifacts(storage, open_org1, org1, now=between)
+    check(
+        f"d. a run still writing (its first artifact past the grace, its newest inside it): both kept ({held.document()})",
+        present(str(first.uri)) and present(str(second.uri)),
+    )
+    sweep.sweep_orphan_artifacts(storage, open_org1, org1, now=later)
+    check(
+        "d. ... and once its newest artifact is past the grace too, the unrecorded run is deleted whole",
+        not present(str(first.uri)) and not present(str(second.uri)),
+    )
     # (e) Law 17: the object store or the database away -> blocked, typed, nothing deleted
     left = put_orphan(org1)
     dead = socket.socket()

@@ -8,15 +8,18 @@ leaves objects no case row references. This sweep, for one organization:
    evaluation bucket (ListObjectsV2, paged);
 2. then reads, as that tenant (row-level security), every artifact URI its recorded case rows hold;
 3. deletes an object only when its key is exactly an evaluation case artifact of this organization,
-   no case row references its URI, and it was last written more than the grace period ago.
+   no case row references any artifact of its run (the run key every artifact of one run carries),
+   and the NEWEST artifact of that run was written more than the grace period ago.
 
 The rows are read AFTER the listing, so a run recorded while the sweep runs is seen. The grace
 period covers the write-to-record window of `job_runner`: the artifacts are written once the bridge
 run has ended, each case's two objects one PUT and one read-back GET each (`S3Client`'s 30 s
 timeout: at most 120 s a case), then the run is recorded in one transaction. No code caps the cases
-of a run, so the floor is set well past any run that could be in flight: `GRACE_FLOOR_SECONDS`
-(48 h) exceeds the longest run a worker accepts (`run_seconds` at most 24 h) plus 1,400 cases at
-120 s each, and a shorter grace is refused.
+of a run, so the age that counts is the run's newest artifact: a run still writing its artifacts
+always has a fresh one, so none of its objects is old enough, however long the suite; after the last
+write only `release_connections` and the record transaction remain. Nothing in the run store marks a
+run in flight (`evaluation_runs` holds only `completed` and `blocked`, written at record time), so
+this is the in-flight guard. `GRACE_FLOOR_SECONDS` (48 h) is the floor; a shorter grace is refused.
 
 Law 17: a listing or database failure deletes nothing and is `blocked` with a typed code; a delete
 that fails stops the sweep, `blocked`, with what was deleted before it. The result and the log
@@ -150,16 +153,33 @@ def sweep_orphan_artifacts(
         return SweepResult("blocked", CODE_STORE_UNAVAILABLE, listed=len(listed))
     cutoff = (now or datetime.now(UTC)) - timedelta(seconds=grace_seconds)
     pattern = _artifact_key(organization_id)
+    # A run's artifacts all carry its run key; the run is recorded right after the last of them
+    # is written. So a group is judged by its NEWEST object (a run still writing is fresh however
+    # many cases it has), and a group any recorded row references is kept whole.
+    groups: dict[str, list[datetime | None]] = {}
+    recorded_groups: set[str] = set()
+    for entry in listed:
+        key = entry.get("Key")
+        if isinstance(key, str) and pattern.fullmatch(key):
+            run_key = key.rsplit("/", 1)[1].split(".", 1)[0]
+            groups.setdefault(run_key, []).append(_last_modified(entry))
+            if f"s3://{storage.bucket}/{key}" in referenced:
+                recorded_groups.add(run_key)
+    newest = {
+        run_key: None if any(t is None for t in times) else max(times)  # type: ignore[type-var]
+        for run_key, times in groups.items()
+    }
     counts = {"referenced": 0, "within_grace": 0, "not_an_artifact": 0, "deleted": 0}
     for entry in listed:
         key = entry.get("Key")
         if not isinstance(key, str) or not pattern.fullmatch(key):
             counts["not_an_artifact"] += 1
             continue
-        if f"s3://{storage.bucket}/{key}" in referenced:
+        run_key = key.rsplit("/", 1)[1].split(".", 1)[0]
+        if run_key in recorded_groups:
             counts["referenced"] += 1
             continue
-        written = _last_modified(entry)
+        written = newest[run_key]
         if written is None or written > cutoff:
             counts["within_grace"] += 1  # an unreadable time is never old enough
             continue

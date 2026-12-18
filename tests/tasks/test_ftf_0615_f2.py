@@ -364,7 +364,8 @@ def part_sweep() -> None:
     fresh = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
     edge = (now - timedelta(seconds=sw.GRACE_FLOOR_SECONDS - 1)).isoformat()
 
-    def key(o: uuid.UUID, kind: str = "raw_output", run: str = "a" * 32) -> str:
+    def key(o: uuid.UUID, kind: str = "raw_output", run: str = "") -> str:
+        run = run or uuid.uuid4().hex
         return f"organizations/{o}/evaluation-case-artifacts/{uuid.uuid4()}/{run}.{kind}.json"
 
     orphan, young, recorded, near = key(org), key(org, "tool_trace"), key(org), key(org)
@@ -452,6 +453,42 @@ def part_sweep() -> None:
     s3 = _SweepS3({k: v for k, v in objects.items() if k != recorded} | {recorded: "garbled"})
     got = sw.sweep_orphan_artifacts(storage, session([]), org, now=now, client=s3)
     check("SWEEP", "an unreadable LastModified is never old enough", recorded in s3.objects)
+    # the in-flight guard: a run is judged by its NEWEST artifact (it is recorded right after it)
+    run = uuid.uuid4().hex
+    first, latest = key(org, run=run), key(org, "tool_trace", run=run)
+    done = uuid.uuid4().hex
+    done_a, done_b = key(org, run=done), key(org, "tool_trace", run=done)
+    s3 = _SweepS3({first: old, latest: fresh, done_a: old, done_b: old}, page=10)
+    got = sw.sweep_orphan_artifacts(storage, session([]), org, now=now, client=s3)
+    check(
+        "SWEEP",
+        f"a run still writing (one artifact past the grace, its newest inside it): both kept ({got.document()})",
+        first in s3.objects and latest in s3.objects,
+    )
+    check(
+        "SWEEP",
+        "a run whose newest artifact is past the grace and never recorded: all of it deleted",
+        done_a not in s3.objects and done_b not in s3.objects and got.deleted == 2,
+    )
+    rec = uuid.uuid4().hex
+    rec_a, rec_b = key(org, run=rec), key(org, "tool_trace", run=rec)
+    s3 = _SweepS3({rec_a: old, rec_b: old})
+    sw.sweep_orphan_artifacts(
+        storage, session([(f"s3://sovra-evaluation/{rec_a}", None)]), org, now=now, client=s3
+    )
+    check(
+        "SWEEP",
+        "a run a recorded row references is kept whole",
+        rec_a in s3.objects and rec_b in s3.objects,
+    )
+    many = {key(org): old for _ in range(7)}
+    s3 = _SweepS3(many, page=2)
+    got = sw.sweep_orphan_artifacts(storage, session([]), org, now=now, client=s3)
+    check(
+        "SWEEP",
+        f"a listing over the page size covers every page: 7 objects, 4 pages, all 7 judged ({got.document()})",
+        got.listed == 7 and got.deleted == 7 and len(s3.prefixes) == 4 and not s3.objects,
+    )
 
 
 def part_list_page() -> None:
