@@ -54,6 +54,8 @@ from sqlalchemy.orm import Session  # noqa: E402
 EXERCISES = (
     "apps.api.app.auth",
     "apps.api.app.services.project_security_profile",
+    # FTF-LOOP-2-T-F3: app.auth.oidc_login imports the busy-database predicate.
+    "apps.api.app.db.database_busy",
     "packages.security",
 )
 
