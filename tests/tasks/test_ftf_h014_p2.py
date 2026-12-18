@@ -29,8 +29,12 @@ the prepared-job record (`<job>/axolotl/compiled.json`, under its inputs digest)
              quantization differs before it launches (and removes that resume config); with an
              unchanged one it launches; `run_compiled_job` hands the fingerprint to the resume
 
-Criterion ids FTF-H014-P2-RECORD, -SENSITIVE, -RUN, -RESUME. Every fault must turn it RED: each
-input dropped from the fingerprint, the run-time comparison skipped, the resume comparison
+  INPUTS     a missing or empty tokenizer revision (`tokenizer_revision_missing`), a missing
+             tokenizer config and a linked one (`tokenizer_config_missing`) are refused
+             (`fingerprint_unavailable`), never fingerprinted
+
+Criterion ids FTF-H014-P2-RECORD, -SENSITIVE, -INPUTS, -RUN, -RESUME. Every fault must turn it
+RED: each input dropped from the fingerprint, the run-time comparison skipped, the resume comparison
 skipped, a missing fingerprint tolerated, the comparison always equal, prepare not passing the
 revision. Run: uv run python3 tests/tasks/test_ftf_h014_p2.py
 """
@@ -38,6 +42,7 @@ revision. Run: uv run python3 tests/tasks/test_ftf_h014_p2.py
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
@@ -247,6 +252,47 @@ def sensitivity_problems(job: Path, config: dict[str, Any], revision: str) -> li
     resumed = {**config, "resume_from_checkpoint": "/x/output/checkpoint-4"}
     if tq.template_quantization_fingerprint(resumed, base, revision) != before:
         found.append("a resume_from_checkpoint key changes the fingerprint")
+    return found
+
+
+# -- unreadable inputs are refused ---------------------------------------------------------------
+
+
+def inputs_problems(job: Path, config: dict[str, Any], revision: str) -> list[str]:
+    """A missing revision, a missing tokenizer config and one that is a link are refused with
+    their own reason, never fingerprinted."""
+    found: list[str] = []
+    base = job / "base"
+
+    def refused(label: str, fn: Callable[[], object], reason: str) -> None:
+        try:
+            fn()
+        except tq.FingerprintUnavailable as error:
+            if (error.code, error.reason) != ("fingerprint_unavailable", reason):
+                found.append(f"{label}: {error.code} {error.reason}")
+            return
+        found.append(f"{label}: fingerprinted")
+
+    bad_revisions: tuple[tuple[str, Any], ...] = (("an empty revision", ""), ("no revision", None))
+    for label, bad in bad_revisions:
+        refused(
+            label,
+            functools.partial(tq.template_quantization_fingerprint, config, base, bad),
+            "tokenizer_revision_missing",
+        )
+    missing = Path(tempfile.mkdtemp(prefix="ftfh014p2-nobase-"))
+    refused(
+        "no tokenizer config",
+        lambda: tq.template_quantization_fingerprint(config, missing, revision),
+        "tokenizer_config_missing",
+    )
+    linked = Path(tempfile.mkdtemp(prefix="ftfh014p2-link-"))
+    (linked / "tokenizer_config.json").symlink_to(base / "tokenizer_config.json")
+    refused(
+        "a linked tokenizer config",
+        lambda: tq.template_quantization_fingerprint(config, linked, revision),
+        "tokenizer_config_missing",
+    )
     return found
 
 
@@ -475,6 +521,7 @@ def main() -> int:
         criteria = (
             ("FTF-H014-P2-RECORD", record_problems),
             ("FTF-H014-P2-SENSITIVE", lambda: sensitivity_problems(job, config, revision)),
+            ("FTF-H014-P2-INPUTS", lambda: inputs_problems(job, config, revision)),
             ("FTF-H014-P2-RUN", run_problems),
             ("FTF-H014-P2-RESUME", resume_problems),
         )
