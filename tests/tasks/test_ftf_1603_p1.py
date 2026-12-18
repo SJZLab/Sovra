@@ -975,6 +975,8 @@ def main() -> None:
         section_f,
         section_g,
         section_h,
+        section_i,
+        section_j,
     ):
         section()
     if FAILURES:
