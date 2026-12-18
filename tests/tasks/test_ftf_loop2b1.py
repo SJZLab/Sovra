@@ -10,7 +10,7 @@ policy `create`, `revise`, `reserve` and `release`. Batch 0 classified all eight
 unchanged. The default anyio limiter is shared; the bound on a stuck lock is LOOP-2-T's
 `lock_timeout` (503 `database_busy`).
 
-S  tests/security/async_handler_check.py on the real app: 151 routes, 131 async handlers, no
+S  tests/security/async_handler_check.py on the real app: 151 routes, 134 async handlers, no
    problem; each of the eight is `truly_async` (listed so); its own body awaits exactly one
    `run_in_threadpool` call and makes no blocking call itself; that call's first argument is the
    router's plain-`def` `_<name>_off_loop`, and that function does the database work.
@@ -97,7 +97,7 @@ def part_s() -> None:
     check(
         "S",
         f"the real app: {walked} routes, {len(found)} async handlers, problems {problems}",
-        walked == 151 and problems == [] and len(found) == len(ahc.ASYNC_HANDLERS) == 131,
+        walked == 151 and problems == [] and len(found) == len(ahc.ASYNC_HANDLERS) == 134,
     )
     endpoints = {
         (ahc._module_of(r.endpoint), r.endpoint.__name__): r.endpoint for r in ahc.routes_of(real)

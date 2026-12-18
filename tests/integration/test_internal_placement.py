@@ -1537,8 +1537,8 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "Argilla's migration run outside the supervisor",
         _sub(
             "script:argilla/start.sh",
-            '\tSOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
-            "\tpython -m argilla_server database migrate\n",
+            '\tforwarding env SOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            "\tforwarding python -m argilla_server database migrate\n",
         ),
         "S22",
     ),
@@ -1621,8 +1621,8 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "Argilla's owner created with its password and API key as arguments",
         _sub(
             "script:argilla/start.sh",
-            "if ! python - > /dev/null 2>&1 <<'PY'",
-            'if ! python -m argilla_server database users create --password "$(secret sovra_argilla_owner_password)" --api-key "$k" > /dev/null; then :; fi\n\tif ! python - > /dev/null 2>&1 <<\'PY\'',
+            "if ! forwarding python - > /dev/null 2>&1 <<'PY'",
+            'if ! python -m argilla_server database users create --password "$(secret sovra_argilla_owner_password)" --api-key "$k" > /dev/null; then :; fi\n\tif ! forwarding python - > /dev/null 2>&1 <<\'PY\'',
         ),
         "S18",
     ),

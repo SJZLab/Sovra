@@ -67,6 +67,8 @@ from app.datasets import dataset_mapping_store as mstore  # noqa: E402
 from app.datasets.direct_object_storage_upload import UploadStorageSettings  # noqa: E402
 from app.services.storage_semantics_client import S3Client  # noqa: E402
 
+# CI selection: every route here runs on the Argilla handlers' gate (FTF-LOOP2N-1-F1).
+EXERCISES = ("apps.api.app.reviews.argilla_threads",)
 CID = "FTF-R006-P5a"
 FAILURES: list[str] = []
 ISSUER = P4I.ISSUER
