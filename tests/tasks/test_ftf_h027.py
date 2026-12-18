@@ -453,6 +453,9 @@ def test_manifest() -> None:
         ("100.100.100.200/32", "Alibaba metadata"),
         ("100.64.0.0/10", "CGNAT"),
         ("fd00:ec2::254/128", "AWS IMDSv6"),
+        # FTF-H027-F7: ULA networks narrower than fc00::/7 that still contain AWS IMDSv6
+        ("fd00:ec2::/64", "ULA /64 containing AWS IMDSv6"),
+        ("fd00::/8", "ULA /8 containing AWS IMDSv6"),
         ("::ffff:127.0.0.1/128", "IPv4-mapped IPv6"),
         ("64:ff9b::/96", "NAT64"),
         ("fe80::/10", "IPv6 link-local"),
@@ -462,7 +465,7 @@ def test_manifest() -> None:
         ("127.0.0.1/24", "non-canonical CIDR"),
         ("not-a-cidr", "garbage"),
     ):
-        if net == "fd00:ec2::254/128":
+        if net in ("fd00:ec2::254/128", "fd00:ec2::/64", "fd00::/8"):
             # inside fc00::/7: only the metadata rule can refuse it
             bad(
                 f"network {why}",
@@ -480,6 +483,20 @@ def test_manifest() -> None:
         bad(
             f"network {why}",
             lambda d, n=net, h=inside: d["surfaces"]["data"][0].update(network=n, host=h),
+        )
+    # FTF-H027-F7: inside the permitted ULA range, the metadata rule is the one that refuses them.
+    for net in ("fd00:ec2::254/128", "fd00:ec2::/64", "fd00::/8"):
+        doc = _document()
+        doc["surfaces"]["source"] = [_ep("m", 80, host="fd00:ec2::254", network=net)]
+        try:
+            parse_private_boundary(doc)
+            reason = "accepted"
+        except InvalidBoundaryManifestError as exc:
+            reason = str(exc)
+        check(
+            "FTF-H027-F7",
+            f"refused for the cloud-metadata address it contains: network {net} ({reason[:80]})",
+            "contains a cloud-metadata address" in reason,
         )
     bad("network non-string", lambda d: d["surfaces"]["data"][0].__setitem__("network", 10))
     bad(

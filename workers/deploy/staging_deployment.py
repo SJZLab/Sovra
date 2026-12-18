@@ -11,7 +11,8 @@ Order of `stage_candidate`, each refusal typed:
    or `approve_adapter_for_serving` when that version is an adapter): the licence read now, the
    version validated and its role still active. A refusal is the gate's own code;
 3. the binding is the deployment's, `registered`, and its alias is in the staging namespace (any
-   other alias: `alias_not_staging_namespace`);
+   other alias: `alias_not_staging_namespace`) and names something there (`sovra-staging/`,
+   empty or dot-led segments: `staging_alias_invalid`);
 4. the binding resolves to the recorded version: the engine's ONE base model is read from the
    engine with the deployment's own key, and the gateway's record of the binding's gateway model
    id must route to `openai/<that model>` at the deployment's serving address. Anything else (an
@@ -41,21 +42,38 @@ Order of `stage_candidate`, each refusal typed:
    commit) and re-runs the serving gate (`qualify_staging`); any drift or a gate refusal there
    leaves it `failed` with that reason.
 
-`unstage`: a `qualified` staging becomes `withdrawn`. The binding is left as it is (`serving
-unregister` removes it). Keys are resolved for a call and dropped: never printed, logged or stored.
+`unstage`: a `qualified` staging becomes `withdrawn`; one a stage left behind (`created` or
+`staging`, unchanged for longer than `STAGE_INTERRUPT_AFTER`) becomes `failed stage_interrupted`.
+The binding is left as it is (`serving unregister` removes it). Keys are resolved for a call and
+dropped: never printed, logged or stored.
+
+Known limits (FTF-1008-P2 review notes, recorded by the Control plane's ruling, not defects):
+- A2: some DB-free kills in tests/tasks/test_ftf_1008_p2.py are a fixture's exception rather than
+  an assertion (a non-ready check, the commit's drift skip, the size bound, the cache key); each of
+  those clauses is also pinned by a check on the live path.
+- A4: `serving_gate`'s adapter branch is unreachable today (`create_deployment` records only
+  full-weight versions); if it becomes reachable, `lock_gate_rows` must also lock the base
+  version's rows.
+- A5: "no tag or alias written" is checked as the proxy's model ids and the role rows; an edit of
+  an existing entry's `model_name` would not show there.
+- A7: the gateway's record is read before the smoke (the route check) and again after it; a record
+  edited and restored between those reads is not seen.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, Final, Protocol
 from urllib.parse import urlencode
 
 __all__ = [
+    "STAGE_INTERRUPT_AFTER",
     "STAGING_NAMESPACE",
     "SmokeAnswer",
     "StagingOutcome",
@@ -71,6 +89,13 @@ __all__ = [
 STAGING_NAMESPACE: Final = "sovra-staging/"
 NOT_SERVED: Final = "not_served"
 SMOKE_TAG: Final = "sovra-staging-smoke"
+# a name under the namespace: one or more non-empty segments, each starting with a letter or digit
+# (inside the alias character set registration admits); `sovra-staging/`, `sovra-staging//x`,
+# `sovra-staging/x/` and `sovra-staging/.x` are degenerate
+_STAGING_ALIAS: Final = re.compile(r"sovra-staging/[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*")
+# longer than any one `serving stage` can run: each gateway call is bounded at 120 s and a stage
+# makes at most six (route, chat, record, three tool-probe calls) plus the engine read
+STAGE_INTERRUPT_AFTER: Final = timedelta(minutes=30)
 _SMOKE_MAX_BYTES: Final = 64 * 1024
 
 
@@ -78,7 +103,7 @@ _SMOKE_MAX_BYTES: Final = 64 * 1024
 class StagingOutcome:
     """The command's answer: never a key."""
 
-    status: str  # QUALIFIED | FAILED | BLOCKED | REFUSED | WITHDRAWN
+    status: str  # QUALIFIED | FAILED | BLOCKED | REFUSED | WITHDRAWN | INTERRUPTED
     code: str | None = None
     staging_id: str | None = None
     alias: str | None = None
@@ -88,7 +113,7 @@ class StagingOutcome:
 
     @property
     def ok(self) -> bool:
-        return self.status in ("QUALIFIED", "WITHDRAWN")
+        return self.status in ("QUALIFIED", "WITHDRAWN", "INTERRUPTED")
 
     def to_dict(self) -> dict[str, object]:
         body: dict[str, object] = {"status": self.status}
@@ -125,7 +150,9 @@ class StagingStore(Protocol):
         model_version_id: uuid.UUID,
     ) -> str | None: ...
 
-    def withdraw(self, project_id: uuid.UUID, staging_id: uuid.UUID) -> None: ...
+    def withdraw(
+        self, project_id: uuid.UUID, staging_id: uuid.UUID, *, interrupt_after: timedelta
+    ) -> bool: ...
 
 
 def evidence_sha256(
@@ -169,7 +196,8 @@ class SmokeAnswer:
 
 def _completed(raw: bytes) -> bool:
     """The chat answer is a completion: a JSON object whose `choices` is a non-empty list whose
-    first entry carries a `message` from the `assistant` (an answer without one is no smoke)."""
+    first entry carries a `message` from the `assistant` with non-blank text `content` (an answer
+    without one -- no choice, no message, null or blank content -- is no smoke)."""
     try:
         document = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -177,7 +205,10 @@ def _completed(raw: bytes) -> bool:
     choices = document.get("choices") if isinstance(document, dict) else None
     first = choices[0] if isinstance(choices, list) and choices else None
     message = first.get("message") if isinstance(first, dict) else None
-    return isinstance(message, dict) and message.get("role") == "assistant"
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return False
+    content = message.get("content")
+    return type(content) is str and len(content) > 0 and not content.isspace()
 
 
 def _lowered(headers: Mapping[str, str]) -> dict[str, list[str]]:
@@ -334,6 +365,8 @@ def stage_candidate(
     alias, model_id = str(binding.alias), str(binding.gateway_model_id)
     if not alias.startswith(STAGING_NAMESPACE):
         return StagingOutcome("REFUSED", "alias_not_staging_namespace", alias=alias)
+    if _STAGING_ALIAS.fullmatch(alias) is None:
+        return StagingOutcome("REFUSED", "staging_alias_invalid", alias=alias)
     connection = store.connection(binding.connection_id)
 
     def blocked(code: str) -> StagingOutcome:
@@ -420,7 +453,19 @@ def stage_candidate(
     return StagingOutcome("QUALIFIED", None, str(staging), alias, model_id, tool_calls=verdict)
 
 
-def unstage(*, store: StagingStore, project_id: uuid.UUID, staging_id: uuid.UUID) -> StagingOutcome:
-    """A `qualified` staging becomes `withdrawn` (its binding is left for `serving unregister`)."""
-    store.withdraw(project_id, staging_id)
+def unstage(
+    *,
+    store: StagingStore,
+    project_id: uuid.UUID,
+    staging_id: uuid.UUID,
+    interrupt_after: timedelta = STAGE_INTERRUPT_AFTER,
+) -> StagingOutcome:
+    """A `qualified` staging becomes `withdrawn` (its binding is left for `serving unregister`).
+    A staging a stage left behind -- still `created` or `staging`, unchanged for longer than
+    `interrupt_after` by the database's clock -- becomes `failed stage_interrupted`
+    (INTERRUPTED), so the deployment can be staged again; a younger one is refused
+    `staging_in_progress`."""
+    interrupted = store.withdraw(project_id, staging_id, interrupt_after=interrupt_after)
+    if interrupted:
+        return StagingOutcome("INTERRUPTED", "stage_interrupted", str(staging_id))
     return StagingOutcome("WITHDRAWN", None, str(staging_id))

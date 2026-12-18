@@ -74,7 +74,8 @@ class DatasetRecordReadError(Exception):
 class DatasetRecord:
     """One accepted record: its id and batch position, the importer's own record number
     (`source_index`, which also counts rejected rows), the mapping's group key, the FTF-0506
-    normalized hash and canonical content (`messages`, ...)."""
+    normalized hash and canonical content (`messages`, ...), and the raw row's lineage hash
+    (`record_sha256`, FTF-0511's exact-duplicate key; FTF-0513-F1b)."""
 
     record_id: str
     batch_position: int
@@ -82,6 +83,7 @@ class DatasetRecord:
     group_key: str | None
     normalized_sha256: str
     content: Mapping[str, Any]
+    record_sha256: str
 
 
 @dataclass(frozen=True)
@@ -178,6 +180,8 @@ def read_dataset_records(
             assert isinstance(content, Mapping)
             normalized = candidate["normalized_sha256"]
             assert isinstance(normalized, str)
+            raw = candidate["record_sha256"]
+            assert isinstance(raw, str)
             yield DatasetRecord(
                 record_id=f"{dataset_id}:{position}",
                 batch_position=position,
@@ -185,6 +189,7 @@ def read_dataset_records(
                 group_key=key,
                 normalized_sha256=normalized,
                 content=content,
+                record_sha256=raw,
             )
         for _ in reader:  # drain: size and sha256 are verified when the stream ends
             pass

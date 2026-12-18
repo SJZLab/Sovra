@@ -38,6 +38,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -57,6 +58,7 @@ from sqlalchemy.exc import DBAPIError  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from test_ftf_0516_p1_quality_issues import _extra, _full_runs  # noqa: E402
 from workers.data import immutable_split_manifest as ism  # noqa: E402
+from workers.data import import_common as ic  # noqa: E402
 from workers.data.group_aware_split_engine import SplitSpec  # noqa: E402
 from workers.data.split_leakage_detector import (  # noqa: E402
     EmbeddingRoute,
@@ -69,9 +71,12 @@ from app.auth.organization_workspace_schema import (  # noqa: E402
     Organization,
     Workspace,
 )
+from app.datasets import dataset_mapping_store as mstore  # noqa: E402
 from app.datasets import dataset_quality_store as qstore  # noqa: E402
 from app.datasets import dataset_split_manifest_store as store  # noqa: E402
 from app.datasets import dataset_upload_store as ustore  # noqa: E402
+from app.datasets.dataset_object_source import DatasetObjectStorage  # noqa: E402
+from app.datasets.dataset_record_reader import read_dataset_records  # noqa: E402
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
 from app.projects.project_schema import Project  # noqa: E402
 
@@ -85,6 +90,16 @@ BLOCKED_ROUTE = EmbeddingRoute(
     Destination(kind="external", provider="acme-embed"), "zero_egress", "standard"
 )
 ALL_PURPOSES = ["training", "validation", "candidate_development", "held_out_evaluation"]
+# FTF-0513-F1b: every seeded dataset is a real stored version (JSONL bytes in an object-storage
+# stand-in under its upload session's object key) with its own approved mapping; the store reads
+# the content from it, and the SourceRecords are the real reader's positions and hashes.
+MAPPING_DOCUMENT = {
+    "shape": "prompt_completion",
+    "prompt": {"key": "prompt"},
+    "completion": {"key": "completion"},
+}
+MAPPING = ic.mapping_from_object(MAPPING_DOCUMENT)
+MAP_ADMIN = mstore.MappingActor("user", "split-mapping-admin", "workspace_admin", "req-map")
 
 
 def check(description: str, condition: bool) -> None:
@@ -129,34 +144,42 @@ def _words(seed: str) -> str:
     return " ".join(digest[i : i + 6] for i in range(0, 60, 6))
 
 
-def _source_record(prefix: str, position: int, *, keys: tuple[str, ...] = ()) -> store.SourceRecord:
-    body = _words(f"{prefix}-{position}")
-    return store.SourceRecord(
-        batch_position=position,
-        content={
-            "messages": [{"role": "user", "content": [{"type": "text", "text": body}]}],
-            "metadata": {},
-        },
-        record_sha256=_sha(f"raw-{prefix}-{position}"),
-        normalized_sha256=_sha(f"norm-{prefix}-{position}"),
-        group_keys=keys,
-    )
+class MemoryStorage:
+    """The `stream_object_windows` surface `open_dataset_source` reads, over the real bytes of
+    each seeded dataset (keyed by its upload session's object key)."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def stream_object_windows(
+        self, bucket: str, key: str, *, window_bytes: int = 0, chunk_size: int = 1 << 20
+    ) -> Any:
+        data = self.objects[key]
+        for start in range(0, len(data), chunk_size):
+            yield data[start : start + chunk_size]
 
 
-def _long_record(prefix: str, position: int) -> store.SourceRecord:
-    """A record long enough for the near-duplicate thresholds to resolve one changed word."""
-    body = " ".join(_words(f"{prefix}-{position}-{i}") for i in range(4))
-    return replace(
-        _source_record(prefix, position),
-        content={
-            "messages": [{"role": "user", "content": [{"type": "text", "text": body}]}],
-            "metadata": {},
-        },
-    )
+def jsonl(rows: list[dict[str, Any]]) -> bytes:
+    return b"".join(json.dumps(r).encode() + b"\n" for r in rows)
 
 
-def _records(prefix: str, count: int) -> tuple[store.SourceRecord, ...]:
-    return tuple(_source_record(prefix, i) for i in range(count))
+def _row(prefix: str, position: int) -> dict[str, str]:
+    """One stored row: a prompt and a completion of their own."""
+    return {
+        "prompt": _words(f"{prefix}-{position}"),
+        "completion": _words(f"{prefix}-{position}-c"),
+    }
+
+
+def _long_row(prefix: str, position: int) -> dict[str, str]:
+    """A row long enough for the near-duplicate thresholds to resolve one changed word."""
+    prompt = " ".join(_words(f"{prefix}-{position}-{i}") for i in range(4))
+    return {"prompt": prompt, "completion": _words(f"{prefix}-{position}-c")}
+
+
+def _variant_row(row: dict[str, str], tag: str) -> dict[str, str]:
+    """`row` with the last word of its prompt changed: a near duplicate, not an exact one."""
+    return {"prompt": row["prompt"].rsplit(" ", 1)[0] + f" {tag}", "completion": row["completion"]}
 
 
 def _independent_role_hash(rows: list[tuple[str, str, str, str]]) -> str:
@@ -186,6 +209,11 @@ class Env:
         self.org1 = self.org2 = self.ws1 = self.ws2 = uuid.UUID(int=0)
         self.ctx1 = self.ctx2 = TenantContext(organization_id=uuid.UUID(int=0))
         self.records: dict[uuid.UUID, tuple[store.SourceRecord, ...]] = {}
+        self.stored_rows: dict[uuid.UUID, list[dict[str, Any]]] = {}
+        self.contents: dict[uuid.UUID, dict[int, Any]] = {}  # the reader's canonical content
+        self.memory = MemoryStorage()
+        self.storage = DatasetObjectStorage(self.memory, "bucket")
+        self.work_dir = Path(tempfile.mkdtemp(prefix="ftf-0519-p1-int-"))
         self.upload_actor = ustore.UploadActor("user", "seed-user", "req-upload")
         self.ml_quality = qstore.QualityActor("user", "user-ml", "ml_engineer", "req-ml")
         self.admin = store.SplitActor("user", "user-org1-admin", "workspace_admin", "req-admin")
@@ -290,8 +318,14 @@ class Env:
         *,
         connection: str = "all",
         report: bool = True,
+        rows: list[dict[str, Any]] | None = None,
+        mapped: bool = True,
     ) -> ustore.Dataset:
-        sha = _sha(f"{name}-{uuid.uuid4()}")
+        tag = uuid.uuid4().hex[:8]
+        stored = rows if rows is not None else [_row(f"{name}-{tag}", i) for i in range(records)]
+        data = jsonl(stored)
+        sha = hashlib.sha256(data).hexdigest()
+        size = len(data)
         conn = w.conns[connection]
 
         def build(session: Session) -> ustore.Dataset:
@@ -301,10 +335,10 @@ class Env:
                 project_id=w.project_id,
                 connection_id=conn,
                 purpose=purpose,
-                declared_size_bytes=100,
+                declared_size_bytes=size,
                 declared_sha256=sha,
                 declared_content_type="application/jsonl",
-                max_bytes=100,
+                max_bytes=size,
                 actor=self.upload_actor,
             )
             return ustore.record_upload_verified_and_create_dataset(
@@ -313,7 +347,7 @@ class Env:
                 project_id=w.project_id,
                 upload_session_id=opened.id,
                 dataset_name=name,
-                verified_size_bytes=100,
+                verified_size_bytes=size,
                 verified_sha256=sha,
                 verified_content_type="application/jsonl",
                 actor=self.upload_actor,
@@ -322,10 +356,80 @@ class Env:
         dataset, error = self.run(w.ctx, build)
         if error is not None:
             raise error
-        self.records[dataset.id] = _records(str(dataset.id), records)
+        key = self.scalar(
+            "SELECT object_key FROM dataset_upload_sessions WHERE id=:i",
+            i=dataset.upload_session_id,
+        )
+        self.memory.objects[key] = data
+        self.stored_rows[dataset.id] = stored
         if report:
             self.quality(w, dataset)
+        if mapped:
+            self.approve_mapping(w, dataset)
+        self.read_records(w, dataset)
         return dataset
+
+    def approve_mapping(self, w: World, dataset: ustore.Dataset) -> None:
+        """The dataset's own mapping, proposed and approved for its own purpose."""
+
+        def approve(session: Session) -> Any:
+            proposed = mstore.propose_dataset_mapping(
+                session,
+                w.ctx,
+                project_id=w.project_id,
+                dataset_id=dataset.id,
+                mapping_document=MAPPING_DOCUMENT,
+                storage=self.storage,
+                actor=MAP_ADMIN,
+            )
+            return mstore.approve_dataset_mapping(
+                session,
+                w.ctx,
+                project_id=w.project_id,
+                mapping_id=proposed.id,
+                expected_preview_sha256=proposed.preview_sha256,
+                purpose=dataset.purpose,
+                acknowledged_ignored_keys=[],
+                storage=self.storage,
+                actor=MAP_ADMIN,
+            )
+
+        _, error = self.run(w.ctx, approve)
+        if error is not None:
+            raise error
+
+    def read_records(self, w: World, dataset: ustore.Dataset) -> None:
+        """The SourceRecords a data worker lists: the real reader's positions and hashes of the
+        stored version (no content); the content is kept here only for the test's own checks."""
+        records, error = self.run(
+            w.ctx,
+            lambda s: list(
+                read_dataset_records(
+                    s,
+                    w.ctx,
+                    project_id=w.project_id,
+                    dataset_id=dataset.id,
+                    mapping=MAPPING,
+                    storage=self.storage,
+                ).records
+            ),
+        )
+        if error is not None:
+            raise error
+        self.contents[dataset.id] = {r.batch_position: r.content for r in records}
+        self.records[dataset.id] = tuple(
+            store.SourceRecord(
+                batch_position=r.batch_position,
+                record_sha256=r.record_sha256,
+                normalized_sha256=r.normalized_sha256,
+            )
+            for r in records
+        )
+
+    def text_of(self, dataset_id: uuid.UUID, position: int) -> str:
+        """The first message's text of a stored record, as the reader canonicalized it."""
+        message = self.contents[dataset_id][position]["messages"][0]
+        return str(message["content"][0]["text"])
 
     def quality(
         self,
@@ -450,6 +554,8 @@ class Env:
                 normalization_version=normalization,
                 tokenizer_identity=tokenizer,
                 actor=actor or self.admin,
+                storage=self.storage,
+                work_dir=self.work_dir,
             ),
         )
 
@@ -511,7 +617,7 @@ class Env:
                 leak.append(
                     LeakageRecord(
                         record_id=record_id,
-                        content=src.content,
+                        content=self.contents[dataset_id][position],
                         record_sha256=raw,
                         normalized_sha256=normalized,
                         group_keys=src.group_keys,
@@ -840,7 +946,7 @@ def section_golden(env: Env) -> None:
     leak_text = env.scalar(
         "SELECT leakage_report::text FROM dataset_split_manifests WHERE id=:m", m=m1.id
     )
-    sample = env.records[a.id][0].content["messages"][0]["content"][0]["text"]  # type: ignore[index]
+    sample = env.text_of(a.id, 0)
     check("the stored leakage report holds no record content", sample not in str(leak_text))
 
     # An unchanged re-proposal returns the same row and writes nothing (nothing is locked yet).
@@ -1315,6 +1421,11 @@ def training_access(env: Env, w: World, m1: Any, named: dict[str, Any]) -> None:
         m=m1.id,
         r=victim,
     )
+    original_hash = env.scalar(
+        "SELECT record_sha256 FROM dataset_split_assignments WHERE manifest_id=:m AND record_id=:r",
+        m=m1.id,
+        r=victim,
+    )
     env.execute(
         "UPDATE dataset_split_assignments SET record_sha256=:x WHERE manifest_id=:m AND record_id=:r",
         x="1" * 64,
@@ -1323,7 +1434,6 @@ def training_access(env: Env, w: World, m1: Any, named: dict[str, Any]) -> None:
     )
     _, error = env.training(w, m1.id)
     check(f"an edited record hash: {code_of(error)!r}", code_of(error) == "manifest_tampered")
-    original_hash = _sha(f"raw-{victim.split(':')[0]}-{victim.split(':')[1]}")
     env.execute(
         "UPDATE dataset_split_assignments SET record_sha256=:x WHERE manifest_id=:m AND record_id=:r",
         x=original_hash,
@@ -1606,33 +1716,21 @@ def section_quality(env: Env) -> None:
 # ----------------------------------------------------------------------------------------
 
 
-def _variant(record: store.SourceRecord, tag: str) -> store.SourceRecord:
-    text_value = record.content["messages"][0]["content"][0]["text"]  # type: ignore[index]
-    changed = text_value.rsplit(" ", 1)[0] + f" {tag}"
-    return replace(
-        record,
-        content={
-            "messages": [{"role": "user", "content": [{"type": "text", "text": changed}]}],
-            "metadata": {},
-        },
-        record_sha256=_sha(f"raw-variant-{tag}"),
-        normalized_sha256=_sha(f"norm-variant-{tag}"),
-    )
-
-
 def section_review(env: Env) -> None:
     w = env.world("review")
     a = env.dataset(w, "r-train", "training", 100)
 
     # A blocking finding: the same raw hash in development and final.
     d_b = env.dataset(w, "r-dev-block", "candidate_development", 6)
-    h_b = env.dataset(w, "r-held-block", "held_out_evaluation", 6)
-    env.records[h_b.id] = (
-        replace(
-            env.records[d_b.id][0],
-            batch_position=0,
-        ),
-        *env.records[h_b.id][1:],
+    h_b = env.dataset(
+        w,
+        "r-held-block",
+        "held_out_evaluation",
+        6,
+        rows=[
+            env.stored_rows[d_b.id][0],
+            *(_row(f"r-held-block-{w.label}", i) for i in range(1, 6)),
+        ],
     )
     blocking, error = env.propose(w, "c-block", [a, d_b, h_b])
     check(
@@ -1680,10 +1778,24 @@ def section_review(env: Env) -> None:
         )
 
     # A review_required finding: a near duplicate across development and final.
-    d_s = env.dataset(w, "r-dev-sem", "candidate_development", 6)
-    h_s = env.dataset(w, "r-held-sem", "held_out_evaluation", 6)
-    env.records[d_s.id] = (_long_record(str(d_s.id), 0), *env.records[d_s.id][1:])
-    env.records[h_s.id] = (_variant(env.records[d_s.id][0], "zzzzzz"), *env.records[h_s.id][1:])
+    long_dev = _long_row(f"r-dev-sem-{w.label}", 0)
+    d_s = env.dataset(
+        w,
+        "r-dev-sem",
+        "candidate_development",
+        6,
+        rows=[long_dev, *(_row(f"r-dev-sem-{w.label}", i) for i in range(1, 6))],
+    )
+    h_s = env.dataset(
+        w,
+        "r-held-sem",
+        "held_out_evaluation",
+        6,
+        rows=[
+            _variant_row(long_dev, "zzzzzz"),
+            *(_row(f"r-held-sem-{w.label}", i) for i in range(1, 6)),
+        ],
+    )
     semantic, error = env.propose(w, "c-sem", [a, d_s, h_s])
     check(f"a near duplicate across development and final is proposed: {error!r}", error is None)
     if error is not None:
@@ -1754,6 +1866,133 @@ def section_review(env: Env) -> None:
 # ----------------------------------------------------------------------------------------
 
 
+def section_verified_content(env: Env) -> None:
+    """FTF-0513-F1b on the live path: the store reads each source from its stored version through
+    the dataset's own approved mapping; a listed record the version does not have, a record left
+    out, a changed object and a dataset with no approved mapping are each refused, writing
+    nothing."""
+    w = env.world("verified")
+    a = env.dataset(w, "v-train", "training", 30)
+    d = env.dataset(w, "v-dev", "candidate_development", 4)
+    h = env.dataset(w, "v-held", "held_out_evaluation", 4)
+    other = _sha("a record no version has")
+    first = env.records[a.id][0]
+    rest = env.records[a.id][1:]
+    for label, listed in (
+        (
+            "a listed record_sha256 the version does not have",
+            (replace(first, record_sha256=other), *rest),
+        ),
+        (
+            "a listed normalized_sha256 the version does not have",
+            (replace(first, normalized_sha256=other), *rest),
+        ),
+        ("a record of the version left out", rest),
+        (
+            "a listed position the version does not have",
+            (
+                *env.records[a.id],
+                store.SourceRecord(
+                    batch_position=len(env.records[a.id]),
+                    record_sha256=other,
+                    normalized_sha256=other,
+                ),
+            ),
+        ),
+    ):
+        expect_refusal(
+            env,
+            label,
+            "record_set_mismatch",
+            lambda listed=listed: env.propose(
+                w,
+                "v-mismatch",
+                [a, d, h],
+                sources=[store.SplitSourceInput(a.id, tuple(listed)), env.source(d), env.source(h)],
+            ),
+        )
+    held_first = env.records[h.id][0]
+    expect_refusal(
+        env,
+        "a held-out source's listed hash differs from its stored version",
+        "record_set_mismatch",
+        lambda: env.propose(
+            w,
+            "v-mismatch",
+            [a, d, h],
+            sources=[
+                env.source(a),
+                env.source(d),
+                store.SplitSourceInput(
+                    h.id, (replace(held_first, record_sha256=other), *env.records[h.id][1:])
+                ),
+            ],
+        ),
+    )
+    # The stored object changed after the data worker listed it: the reader's size / sha256
+    # check at the end of the stream refuses it.
+    key = env.scalar(
+        "SELECT object_key FROM dataset_upload_sessions WHERE id="
+        "(SELECT upload_session_id FROM datasets WHERE id=:d)",
+        d=d.id,
+    )
+    original = env.memory.objects[key]
+    env.memory.objects[key] = original.replace(b"prompt", b"prompt ", 1)
+    expect_refusal(
+        env,
+        "a stored object that no longer matches its verified sha256",
+        "source_unreadable",
+        lambda: env.propose(w, "v-changed", [a, d, h]),
+    )
+    env.memory.objects[key] = original
+    unmapped = env.dataset(w, "v-unmapped", "held_out_evaluation", 4, mapped=False)
+    expect_refusal(
+        env,
+        "a source with no approved mapping",
+        "mapping_not_approved",
+        lambda: env.propose(w, "v-unmapped", [a, d, unmapped]),
+    )
+    proposed, error = env.propose(w, "v-ok", [a, d, h])
+    check(f"control: the listed records of the stored versions propose: {error!r}", error is None)
+    if proposed is not None:
+        stored = env.rows(
+            "SELECT record_id, record_sha256, normalized_sha256 FROM dataset_split_assignments "
+            "WHERE manifest_id=:m",
+            m=proposed.id,
+        )
+        expected = {
+            f"{x.id}:{r.batch_position}": (r.record_sha256, r.normalized_sha256)
+            for x in (a, d, h)
+            for r in env.records[x.id]
+        }
+        check(
+            "every assignment carries the stored version's own hashes",
+            {row[0]: (row[1], row[2]) for row in stored} == expected,
+        )
+
+    # The reader's record_sha256 is the raw row's lineage hash (FTF-0506: the canonical JSON of
+    # the mapped record), recomputed here independently, and never the normalized hash.
+    def raw_hash(row: dict[str, Any]) -> str:
+        mapped = {
+            "messages": [
+                {"role": "user", "content": row["prompt"]},
+                {"role": "assistant", "content": row["completion"]},
+            ],
+            "metadata": {},
+        }
+        return hashlib.sha256(
+            json.dumps(mapped, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    check(
+        "the reader's record_sha256 is each stored row's own raw lineage hash",
+        [r.record_sha256 for r in env.records[a.id]]
+        == [raw_hash(row) for row in env.stored_rows[a.id]]
+        and all(r.record_sha256 != r.normalized_sha256 for r in env.records[a.id]),
+    )
+    check("the scan's work directory is left empty", list(env.work_dir.iterdir()) == [])
+
+
 def section_legacy(env: Env) -> None:
     w = env.world("legacy")
     a = env.dataset(w, "l-train", "training", 30)
@@ -1795,6 +2034,8 @@ def section_legacy(env: Env) -> None:
                 normalization_version="text-normalization-v1",
                 tokenizer_identity=None,
                 actor=env.admin,
+                storage=env.storage,
+                work_dir=env.work_dir,
             ),
         )
 
@@ -2361,6 +2602,7 @@ def main() -> None:
     section_golden(env)
     section_quality(env)
     section_review(env)
+    section_verified_content(env)
     section_legacy(env)
     section_raw(env)
     _finish()

@@ -148,7 +148,9 @@ def main() -> None:
     )
 
     # ---- R2: no report; R3: revoked source; R4: blocking issues -------------------------------
-    pending = env.dataset(w, "ui0520-pending", "training", 6, report=False)
+    # No approved mapping: the page's "no mapping" state is proven here (FTF-0513-F1b: every
+    # split source, the training dataset of R1 included, has its own approved mapping).
+    pending = env.dataset(w, "ui0520-pending", "training", 6, report=False, mapped=False)
     revoked = env.dataset(w, "ui0520-revoked", "training", 6, connection="train")
     env.execute(
         "UPDATE dataset_source_connections SET connection_status='revoked', revoked_at=now() WHERE id=:c",
@@ -206,6 +208,18 @@ def main() -> None:
             "size": train.verified_size_bytes,
             "upload": str(train.upload_session_id),
             "report": db_report(train.id),
+            "mapping": {
+                key: value
+                for key, value in zip(
+                    ("version", "sha", "approvedBy"),
+                    env.rows(
+                        "SELECT mapping_version, mapping_sha256, approved_by FROM dataset_mappings "
+                        "WHERE dataset_id=:d AND status='approved'",
+                        d=train.id,
+                    )[0],
+                    strict=True,
+                )
+            },
         },
         "manifest": {"id": str(manifest_id), "sha": manifest_sha, "roles": roles},
         "held": str(held.id),
