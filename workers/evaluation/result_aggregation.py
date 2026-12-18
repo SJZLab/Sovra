@@ -80,11 +80,14 @@ _MODEL_EFFECTS: Final = frozenset(
     {"tool_policy_violation", "tool_policy_denied", "loop_detected", "max_steps_exceeded"}
 )
 _NOT_AN_ANSWER: Final = frozenset({"infra_error", "timeout", "cancelled", "not_run"})
-_COST_SOURCES: Final = frozenset({"measured", "estimated"})
-_PURPOSES: Final = frozenset({"development", "final_qualification", "runtime_probe"})
+# lookups, never re-compared strings: once validated against the closed set, a case- or
+# whitespace-tolerant comparison could not differ
+_IS_ESTIMATE: Final = {"measured": False, "estimated": True}
+_IS_FINAL: Final = {"development": False, "final_qualification": True, "runtime_probe": False}
+_IS_PASS: Final = {category: category == "pass" for category in CATEGORIES}
+_IS_NOT_AN_ANSWER: Final = {category: category in _NOT_AN_ANSWER for category in CATEGORIES}
 _DECIMAL: Final = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]+)?")
 _MAX_TEXT: Final = 128
-_MAX_ATTEMPTS: Final = 1_000_000
 
 
 class AggregationError(ValueError):
@@ -123,8 +126,8 @@ class AggregationSpec:
     groups: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.purpose not in _PURPOSES:
-            raise AggregationError(f"purpose must be one of {sorted(_PURPOSES)}")
+        if not isinstance(self.purpose, str) or self.purpose not in _IS_FINAL:
+            raise AggregationError(f"purpose must be one of {sorted(_IS_FINAL)}")
         _text(self.currency, "currency")
         if not isinstance(self.case_ids, tuple) or not self.case_ids:
             raise AggregationError("case_ids must be a non-empty tuple")
@@ -184,34 +187,34 @@ class AggregateResult:
 
     @property
     def complete(self) -> bool:
-        return self.status == "complete"
+        return not self.issues
 
     @property
     def final_ready(self) -> bool:
         """Section 69.2: a final run has no missing, cancelled or unrun case and no unresolved
         infra error, and its evidence is complete."""
-        return self.complete and self.purpose == "final_qualification"
+        return self.complete and _IS_FINAL[self.purpose]
 
 
 def _checked(spec: object, attempts: object) -> tuple[AggregationSpec, tuple[AttemptResult, ...]]:
     if not isinstance(spec, AggregationSpec):
         raise AggregationError("spec must be an AggregationSpec")
-    if isinstance(attempts, str | bytes) or not isinstance(attempts, list | tuple):
+    if not isinstance(attempts, list | tuple):
         raise AggregationError("attempts must be a list or tuple")
-    if len(attempts) > _MAX_ATTEMPTS:
-        raise AggregationError("too many attempts")
     for item in attempts:
         if not isinstance(item, AttemptResult):
             raise AggregationError("attempts must contain AttemptResult values")
         _text(item.attempt_id, "attempt_id")
         _text(item.case_id, "case_id")
         _seed(item.seed)
-        if item.category not in CATEGORIES or type(item.accepted) is not bool:
+        if not isinstance(item.category, str) or item.category not in _IS_PASS:
+            raise AggregationError("category must be one of the seven outcome categories")
+        if type(item.accepted) is not bool:
             raise AggregationError("category must be one of the seven outcome categories")
         if item.termination_reason is not None:
             _text(item.termination_reason, "termination_reason")
-        if item.cost_source not in _COST_SOURCES:
-            raise AggregationError(f"cost_source must be one of {sorted(_COST_SOURCES)}")
+        if not isinstance(item.cost_source, str) or item.cost_source not in _IS_ESTIMATE:
+            raise AggregationError(f"cost_source must be one of {sorted(_IS_ESTIMATE)}")
         _text(item.currency, "currency")
         if item.cost is not None:
             _decimal(item.cost, "cost")
@@ -241,7 +244,7 @@ def aggregate_results(spec: AggregationSpec, attempts: Sequence[AttemptResult]) 
             issues.add("currency_mismatch")
         else:
             total += _decimal(record.cost, "cost")
-        if record.cost_source == "estimated":
+        if _IS_ESTIMATE[record.cost_source]:
             issues.add("unmeasured_price")
         if pair not in scheduled:
             continue
@@ -266,13 +269,13 @@ def aggregate_results(spec: AggregationSpec, attempts: Sequence[AttemptResult]) 
         result = accepted.get((case, seed))
         category = "not_run" if result is None else result.category
         reason = None if result is None else result.termination_reason
-        if reason in _MODEL_EFFECTS and category in _NOT_AN_ANSWER:
+        if reason in _MODEL_EFFECTS and _IS_NOT_AN_ANSWER[category]:
             issues.add("relabeled_model_effect")
             category = "model_fail"
         counts[category] += 1
         if reason is not None:
             reasons[reason] += 1
-        if case in spec.critical_case_ids and category != "pass":
+        if case in spec.critical_case_ids and not _IS_PASS[category]:
             critical_failures += 1
     if counts["infra_error"]:
         issues.add("unresolved_infra_error")
