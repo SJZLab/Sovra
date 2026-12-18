@@ -692,6 +692,7 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
   - list_items only reads, so it does not re-check (control-plane ruling). A key or endpoint that changes mid-read fails closed through the existing codes.
 - Before: each held handler kept one pooled connection idle in a transaction across DNS and the OpenBao read (measured in FTF-LOOP2N-1 H). Now it keeps none.
 - The response write is guarded where it is written (control-plane change before ready): `submit_review_response(before_write=...)` runs `require_binding_unchanged` inside its own write transaction, on the session that holds the item `FOR UPDATE`, immediately before the Argilla write. The binding row stays share-locked until the response commits, so no edit can land between that check and the write. `_converge_reviewer` has no transaction spanning its Argilla calls (`ensure_reviewer_identity` creates the user before any transaction; `sync_workspace_membership` closes its check before `add_workspace_user`), so it keeps the separate `resolve_for_write` re-check. create_queue, reconcile, sync_reviewers and create_export do the same. Holding a transaction across those Argilla calls would bring back the idle-in-transaction connection this slice removes.
+- Cost of the in-transaction guard: the binding row stays share-locked for the whole Argilla response write, up to the 30 s client timeout. A concurrent edit or health validation of the same organization's Argilla binding waits that long, and under the API's 5 s `lock_timeout` it answers a typed 503 `database_busy` (Law 17).
 - The new code is in both routers' `ERROR_STATUS`, `x-review-queue-error-status` and `x-review-export-error-status` (05-interface.yaml, with 409 descriptions on every writing route) and the review screen's copy (en and ar). The copy says retrying uses the new settings.
 
 **Proofs.**
@@ -706,4 +707,6 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
   - E: the same for an export, with no export row.
 - `tests/integration/test_argilla_real_server.py` (control-plane A2), against the real argilla-server: a duplicate username is a conflict; `GET /users` lists the user under its exact name and reads it back by id; `/me/workspaces` under the user's own key lists none, then exactly the workspace it was added to.
 
-**Follow-up.** create_queue and create_export still read the approved mapping from object storage inside their session (`resolve_approved_mapping`). That is a storage peer, not Argilla, and outside this slice.
+**Follow-ups.**
+- FTF-LOOP2N-1-F7 (control-plane ruling): a tighter converge guard, a conditional binding re-check folded into `sync_workspace_membership`'s final UPSERT that undoes the add the way the revoke race does.
+- create_queue and create_export still read the approved mapping from object storage inside their session (`resolve_approved_mapping`). That is a storage peer, not Argilla, and outside this slice.
