@@ -223,7 +223,10 @@ def main(argv: list[str]) -> int:
             print(f"gate-shard: {key} runs in leg {leg}, not {shard}")
             return 0
     else:
-        print(f"gate-shard: SOVRA_GATE_SHARD={shard!r} is not a proof leg; running the step")
+        print(
+            f"gate-shard: SOVRA_GATE_SHARD={shard!r} is not a proof leg; running the step",
+            flush=True,  # before execv replaces this process
+        )
     decide = Path(__file__).with_name("ci_gate_decide.py")
     if not decide.is_file():  # no decide script installed: run the step itself
         import subprocess
