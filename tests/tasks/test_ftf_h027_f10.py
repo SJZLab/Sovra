@@ -18,8 +18,15 @@ through private_boundary_evidence, with a fault.
   REPORT   the FTF-0909 report requires the check (packages/security/
            zero_egress_qualification_report.py): evidence without it is refused, and a check
            that is not `counted` fails the probe.
-  FAULT    a recorder that drops one surface's count, one that counts twice, and frozen
-           counters each make the check `not_counted` (naming the surface) and fail the probe.
+  FAULT    a recorder that drops one surface's count, one that counts twice, one that books a
+           surface's refusal on another surface, frozen counters, and a counter that is never
+           incremented each make the check `not_counted` (naming the surface) and fail the probe;
+           the judgement is also run on hand-made counts (absent, misbooked, unknown, twice,
+           an extra key, nothing at all).
+
+The counters are per process: the collector runs as its own process (`python -m
+app.services.private_boundary_evidence`), so a refusal another thread recorded during a dial
+window would only make the check fail closed.
 
 The collector's other checks are FTF-H027-P3c-2's (tests/tasks/test_ftf_h027_p3c2.py, whose
 helpers this file reuses).
