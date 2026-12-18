@@ -980,6 +980,50 @@ def outage_problems() -> list[str]:
             backend.close()
         if propagated != "IntegrityError":
             found.append(f"another constraint's refusal surfaced as {propagated}")
+        # FTF-H012-F5: the create's typed refusals keep their answers through the new cleanup
+        # wrapper (nothing was created, so nothing is discarded)
+        for refusal, answer in (
+            (crud.ProjectNotFoundError("gone"), (404, "project_not_found")),
+            (
+                crud.DatasetSourceConnectionConfigurationError("no secret manager"),
+                (503, "no secret manager"),
+            ),
+        ):
+
+            def refuse(*_a: Any, _exc: Exception = refusal, **_k: Any) -> Any:
+                raise _exc
+
+            backend = _Backend(_kv())
+            sessions.append(_Session())
+            real_create = routes.create_dataset_source_connection
+            routes.create_dataset_source_connection = refuse
+            app = FastAPI()
+            app.include_router(
+                routes.build_dataset_source_connection_router(
+                    lambda: None,  # type: ignore[arg-type,return-value]
+                    principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                    role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                    secret_manager_config_factory=backend.config,
+                )
+            )
+            try:
+                reply = TestClient(app, raise_server_exceptions=False).post(
+                    f"/api/v1/organizations/{org}/projects/{project}/dataset-sources",
+                    json=_REQUEST,
+                )
+            finally:
+                routes.create_dataset_source_connection = real_create
+                backend.close()
+            got = (
+                reply.status_code,
+                reply.json().get("detail")
+                if "json" in reply.headers.get("content-type", "")
+                else None,
+            )
+            if got != answer or backend.requests:
+                found.append(
+                    f"{type(refusal).__name__} answered {got} (requests {backend.requests})"
+                )
         # FTF-H012-F4: a rename refused by the display-name unique constraint is 409; any other
         # constraint propagates as itself (the update's database work replaced by its refusal)
         from types import SimpleNamespace
