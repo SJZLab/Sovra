@@ -298,6 +298,17 @@ def _discard_credential(secret_manager_config: OpenBaoConfig, ref: str) -> None:
         )
 
 
+def discard_connection_credential(
+    secret_manager_config: OpenBaoConfig | None, connection: TargetApplicationConnection
+) -> None:
+    """FTF-H012-F5: best-effort removal of a created connection's credential when its create was
+    not committed after all (the caller's COMMIT failed). Nothing to do for a connection that
+    holds no credential ref; a failure to remove is logged, never raised over the caller's own
+    error."""
+    if connection.credential_secret_ref and secret_manager_config is not None:
+        _discard_credential(secret_manager_config, connection.credential_secret_ref)
+
+
 def create_target_application_connection(
     session: Session,
     context: TenantContext,

@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { DatasetIssueResolutionUI } from "../components/dataset-factory/dataset_issue_resolution_ui";
 import { ERRORS_0516, M0516, VOCAB_0516 } from "../components/dataset-factory/strings_0516";
+import { serverFailureText } from "../components/ui";
 
 const API_BASE = "http://localhost:8000";
 const ORG = "11111111-1111-1111-1111-111111111111";
@@ -333,7 +334,9 @@ test("AR-4 every known error code reads in Arabic; an unknown code is the locali
   review(ISSUE_OPEN);
   type(reasonBox(), "because");
   fireEvent.click(screen.getByLabelText(`الموضع ${ar(0)}`));
-  replies["POST resolve-issue"] = { ok: false, status: 500, body: { detail: "brand_new_code" } };
+  // FTF-LOOP-2-T-W2: the unknown-code sentence is pinned on a non-5xx answer (409); a 5xx is the
+  // shared server text (below).
+  replies["POST resolve-issue"] = { ok: false, status: 409, body: { detail: "brand_new_code" } };
   await submit();
   const alert = screen.getByRole("alert");
   // FTF-0516-F2: the code inside the sentence, before its full stop.
@@ -342,12 +345,25 @@ test("AR-4 every known error code reads in Arabic; an unknown code is the locali
   );
   expect(alert.querySelector("bdi")?.textContent).toBe("brand_new_code");
   expect(screen.queryByTestId("recorded-decision")).toBeNull();
+  replies["POST resolve-issue"] = { ok: false, status: 500, body: { detail: "brand_new_code" } };
+  await submit();
+  expect(screen.getByRole("alert").textContent).toBe(
+    serverFailureText(500, "brand_new_code", "ar"),
+  );
+  expect(screen.getByRole("alert").textContent).not.toContain("brand_new_code");
+  expect(screen.queryByTestId("recorded-decision")).toBeNull();
 });
 
 test("AR-5 the screen's own errors (no body, network, malformed, mismatch) read in Arabic", async () => {
+  replies["GET quality-report"] = { ok: false, status: 404, body: "x" };
+  await loaded();
+  expect(screen.getByRole("alert").textContent).toBe("فشل الطلب (404)");
+  cleanup();
+  // FTF-LOOP-2-T-W2: a 5xx with no readable code is the shared Arabic server text.
+  replies = defaults();
   replies["GET quality-report"] = { ok: false, status: 502, body: "x" };
   await loaded();
-  expect(screen.getByRole("alert").textContent).toBe("فشل الطلب (502)");
+  expect(screen.getByRole("alert").textContent).toBe(serverFailureText(502, null, "ar"));
   cleanup();
   replies = defaults();
   replies["GET quality-report"] = "network";

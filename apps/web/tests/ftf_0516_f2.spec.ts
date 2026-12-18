@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { DatasetIssueResolutionUI } from "../components/dataset-factory/dataset_issue_resolution_ui";
 import { M0516 } from "../components/dataset-factory/strings_0516";
+import { serverFailureText } from "../components/ui/errors";
 
 const API_BASE = "http://localhost:8000";
 const ORG = "11111111-1111-1111-1111-111111111111";
@@ -297,9 +298,9 @@ test("F2-2 a failed load moves focus to its alert; nothing is announced as loade
   loadButton().focus();
   fireEvent.click(loadButton());
   await waitFor(() => expect(active()).toBe("issues-error"));
-  expect(screen.getByRole("alert").textContent).toBe(
-    "The server gave an answer this screen does not recognise (down).",
-  );
+  // FTF-LOOP-2-T-W2: a 5xx with an unknown code is the shared server text, never the code.
+  expect(screen.getByRole("alert").textContent).toBe(serverFailureText(500, "down", "en"));
+  expect(screen.getByRole("alert").textContent).not.toContain("down");
   expect(screen.getByTestId("issues-status").textContent).toBe("");
 });
 
@@ -351,19 +352,29 @@ test("F2-4 Record decision keeps focus while busy, then moves it to the recorded
 });
 
 test("F2-5 (I7) a code that is an object-prototype name is an unknown code, in both languages", async () => {
+  // FTF-LOOP-2-T-W2: the code lookup runs on a non-5xx answer (409); a 5xx is the shared server
+  // text whatever its code, so the prototype name never reaches the lookup or the screen.
   for (const code of ["toString", "constructor", "__proto__"]) {
     for (const locale of ["en", "ar"] as const) {
-      cleanup();
-      replies = defaults();
-      replies["GET quality-report"] = { ok: false, status: 500, body: { detail: code } };
-      mount({ locale });
-      fireEvent.click(screen.getByRole("button", { name: M0516.loadReport[locale] }));
-      await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
-      const alert = screen.getByRole("alert");
-      expect(alert.textContent, `${code} ${locale}`).toContain(
-        M0516.unexpectedAnswer[locale].replace(/\.$/, ""),
-      );
-      expect(alert.querySelector("bdi")?.textContent, `${code} ${locale}`).toBe(code);
+      for (const status of [409, 500]) {
+        cleanup();
+        replies = defaults();
+        replies["GET quality-report"] = { ok: false, status, body: { detail: code } };
+        mount({ locale });
+        fireEvent.click(screen.getByRole("button", { name: M0516.loadReport[locale] }));
+        await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+        const alert = screen.getByRole("alert");
+        const label = `${code} ${locale} ${status}`;
+        if (status >= 500) {
+          expect(alert.textContent, label).toBe(serverFailureText(status, code, locale));
+          expect(alert.textContent, label).not.toContain(code);
+          continue;
+        }
+        expect(alert.textContent, label).toContain(
+          M0516.unexpectedAnswer[locale].replace(/\.$/, ""),
+        );
+        expect(alert.querySelector("bdi")?.textContent, label).toBe(code);
+      }
     }
   }
 });

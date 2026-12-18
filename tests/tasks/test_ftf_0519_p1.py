@@ -1538,6 +1538,8 @@ class World:
         self.mapping_refusal: dict[uuid.UUID, str] = {}
         self.unreadable: dict[uuid.UUID, BaseException] = {}  # the reader's own refusal
         self.reads: list[uuid.UUID] = []  # every version the store opened, in order
+        # the sha256 the stand-in reader reports for a version (default: the dataset row's)
+        self.version_sha: dict[uuid.UUID, str] = {}
         self.storage = DatasetObjectStorage(client=None, bucket="bucket")  # type: ignore[arg-type]
         self.work_dir = Path(tempfile.mkdtemp(prefix="ftf-0519-p1-"))
 
@@ -1670,7 +1672,12 @@ class World:
             if refusal is not None:  # the size / sha256 check at the end of the stream
                 raise refusal
 
-        return DatasetRecords(dataset_sha256=sha("v"), tool_schemas={}, records=records())
+        sealed = self.session.get(ustore.Dataset, dataset_id)
+        return DatasetRecords(
+            dataset_sha256=self.version_sha.get(dataset_id, sealed.verified_sha256),
+            tool_schemas={},
+            records=records(),
+        )
 
     def report(
         self, dataset: ustore.Dataset, *, blocking: bool = False, seq: int | None = None
@@ -2224,6 +2231,9 @@ def s_verified_content(world: World) -> None:
         ("mapping_tampered", "mapping_not_approved"),
         ("dataset_not_found", "dataset_not_found"),
         ("purpose_not_authorized", "purpose_not_authorized"),
+        # FTF-0513-F1d (A1): an outage or a changed object while the mapping store re-reads
+        ("source_unavailable", "source_unreadable"),
+        ("source_changed", "source_unreadable"),
     ):
         world.mapping_refusal[h.id] = refusal
         world.reads.clear()
@@ -2244,6 +2254,19 @@ def s_verified_content(world: World) -> None:
         lambda: world.propose("v-unreadable", [a, b, d, h]),
         "F1B-READ",
     )
+    # The same when the unreadable version is the first one read (no earlier version's state
+    # can stand in for it).
+    first = min((a, b, d, h), key=lambda x: str(x.id))
+    world.unreadable.clear()
+    world.unreadable[first.id] = DatasetRecordReadError("source_unreadable")
+    refuses(
+        world,
+        "the first version read cannot be opened",
+        "source_unreadable",
+        lambda: world.propose("v-unreadable-first", [a, b, d, h]),
+        "F1B-READ",
+    )
+    world.unreadable.clear()
     world.unreadable[d.id] = ImportAborted("failed", "source_changed")
     refuses(
         world,
@@ -2253,6 +2276,116 @@ def s_verified_content(world: World) -> None:
         "F1B-READ",
     )
     world.unreadable.clear()
+    # FTF-0513-F1d (A2): the opened version must be the one the dataset row verified.
+    world.version_sha[d.id] = sha("another version")
+    refuses(
+        world,
+        "a version whose sha256 is not the dataset row's",
+        "source_unreadable",
+        lambda: world.propose("v-other-version", [a, b, d, h]),
+        "F1B-READ",
+    )
+    del world.version_sha[d.id]
+    # FTF-0513-F1d (A4): a duplicate listed position is refused before any version is read.
+    world.reads.clear()
+    refuses(
+        world,
+        "a duplicate listed position",
+        "invalid_request",
+        lambda: world.propose(
+            "v-dup",
+            [a, d, h],
+            sources=[
+                store.SplitSourceInput(a.id, (world.records[a.id][0], *world.records[a.id])),
+                world.source(d),
+                world.source(h),
+            ],
+        ),
+        "F1B-READ",
+    )
+    check("F1B-READ", "no version was read before that refusal (duplicate)", world.reads == [])
+    # FTF-0513-F1d (A3): legacy migration reads and checks a source it places nothing from.
+    legacy_one = ism.LegacyThreeSplitManifest(
+        "l1",
+        ((f"{a.id}:0", "train", "g0"),),
+        ism.compute_legacy_sha256("l1", ((f"{a.id}:0", "train", "g0"),)),
+    )
+
+    def migrate_ab(b_records: tuple[store.SourceRecord, ...], name: str) -> Any:
+        return store.migrate_legacy_split_manifest(
+            world.session,
+            _CTX,
+            project_id=_PROJECT,
+            name=name,
+            legacy=legacy_one,
+            sources=[world.source(a), store.SplitSourceInput(b.id, b_records)],
+            development_dataset_id=None,
+            prior_sources=(),
+            route=ROUTE,
+            normalization_version="text-normalization-v1",
+            tokenizer_identity=None,
+            actor=ADMIN,
+            storage=world.storage,
+            work_dir=world.work_dir,
+            now=_NOW,
+        )
+
+    refuses(
+        world,
+        "legacy migration: a duplicate listed position (no allocation runs to catch it later)",
+        "invalid_request",
+        lambda: migrate_ab((world.records[b.id][0], *world.records[b.id]), "v-legacy-dup"),
+        "F1B-MISMATCH",
+        early=False,
+    )
+    wrong_b = (replace(world.records[b.id][0], record_sha256=other), *world.records[b.id][1:])
+    refuses(
+        world,
+        "legacy migration: a listed hash the version lacks in a source it places nothing from",
+        "record_set_mismatch",
+        lambda: migrate_ab(wrong_b, "v-legacy-dropped"),
+        "F1B-MISMATCH",
+    )
+    world.reads.clear()
+    migrated = migrate_ab(world.records[b.id], "v-legacy-dropped")
+    granted = {
+        r.dataset_id
+        for r in world.session.query(store.DatasetSplitManifestSource).filter_by(
+            manifest_id=migrated.id
+        )
+    }
+    alone = store.migrate_legacy_split_manifest(
+        world.session,
+        _CTX,
+        project_id=_PROJECT,
+        name="v-legacy-alone",
+        legacy=legacy_one,
+        sources=[world.source(a)],
+        development_dataset_id=None,
+        prior_sources=(),
+        route=ROUTE,
+        normalization_version="text-normalization-v1",
+        tokenizer_identity=None,
+        actor=ADMIN,
+        storage=world.storage,
+        work_dir=world.work_dir,
+        now=_NOW,
+    )
+    check(
+        "F1B-READ",
+        "legacy migration: a source with nothing placed is never scanned (leakage "
+        f"{migrated.leakage_status}, the same report as migrating without it: "
+        f"{migrated.leakage_report_sha256 == alone.leakage_report_sha256})",
+        migrated.leakage_status == "clear"
+        and migrated.leakage_report_sha256 == alone.leakage_report_sha256
+        and migrated.leakage_report == alone.leakage_report,
+    )
+    check(
+        "F1B-READ",
+        "legacy migration: a source with nothing placed is read and checked, and granted nothing "
+        f"(reads {len(world.reads)}, grants {len(granted)})",
+        b.id in world.reads and b.id not in granted and a.id in granted,
+    )
 
     # The scan's own inputs.
     shared = Path(tempfile.gettempdir())
@@ -2318,7 +2451,19 @@ def s_verified_content(world: World) -> None:
         lambda: world.propose("v-scan", [a, b, d, h], work_dir=shared),
         "F1B-SCAN",
     )
-    two = world.propose("v-two", [a, b, d, h], scan_processes=2)
+    scans: list[int] = []
+    streaming = store.detect_split_leakage_streaming
+
+    def spied(*args: Any, **kwargs: Any) -> Any:
+        scans.append(kwargs["processes"])
+        return streaming(*args, **kwargs)
+
+    setattr(store, "detect_split_leakage_streaming", spied)  # noqa: B010
+    try:
+        two = world.propose("v-two", [a, b, d, h], scan_processes=2)
+    finally:
+        setattr(store, "detect_split_leakage_streaming", streaming)  # noqa: B010
+    check("F1B-SCAN", f"scan_processes reaches the scan ({scans})", scans == [2])
     one = world.propose("v-one", [a, b, d, h])
     check(
         "F1B-SCAN",

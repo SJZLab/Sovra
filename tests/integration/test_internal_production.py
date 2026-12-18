@@ -2252,6 +2252,44 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         )
         for value in ("dns10.0.0.1", "10.0.0.1.attacker.example", "999.1.1.1", ":")
     ),
+    # FTF-H027-J2: the unspecified address, in each spelling, as the resolver and as a network.
+    *(
+        (
+            f"a resolver given as the unspecified address {value!r}",
+            ["--set-json", f'clusterDns.nameservers=["{value}"]'],
+            "clusterDns.nameservers must not be an unspecified address",
+        )
+        for value in ("0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0")
+    ),
+    # FTF-H027-J2-F1: an IPv4-mapped resolver, in each spelling (the dotted one fails the shape).
+    *(
+        (
+            f"a resolver given as the IPv4-mapped address {value!r}",
+            ["--set-json", f'clusterDns.nameservers=["{value}"]'],
+            "clusterDns.nameservers must not be an IPv4-mapped address",
+        )
+        for value in ("::ffff:0:0", "::ffff:0000:0000", "::FFFF:7f00:1", "0:0:0:0:0:ffff:0:0")
+    ),
+    (
+        "a resolver given as the dotted IPv4-mapped address '::ffff:0.0.0.0'",
+        ["--set-json", 'clusterDns.nameservers=["::ffff:0.0.0.0"]'],
+        NOT_AN_IP,
+    ),
+    (
+        "the provided network 0.0.0.0/8 (this network)",
+        ["--set", "provided.network=0.0.0.0/8"],
+        "provided.network must not overlap 0.0.0.0/8",
+    ),
+    (
+        "the cluster service network 0.0.0.0/32",
+        ["--set", "clusterServiceNetwork=0.0.0.0/32"],
+        "clusterServiceNetwork must not overlap 0.0.0.0/8",
+    ),
+    (
+        "the provided network 0.1.2.3/32 (inside 0.0.0.0/8, not the unspecified address)",
+        ["--set", "provided.network=0.1.2.3/32"],
+        "provided.network must not overlap 0.0.0.0/8",
+    ),
     (
         "no DNS pod selector",
         ["--set", "clusterDns.podLabels=null"],

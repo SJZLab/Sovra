@@ -247,8 +247,11 @@ def _store_credential_and_config(
     connection_id: uuid.UUID,
     credential: str | None,
     connection_config: dict[str, object] | None,
+    stored: list[str] | None = None,
 ) -> tuple[str | None, str | None]:
-    """The one place this task ever writes to the real secret backend.
+    """The one place this task ever writes to the real secret backend. Each field whose write
+    completed is appended to `stored` (FTF-H012-F5: a create that stored nothing has nothing to
+    remove).
     Returns `(credential_secret_ref, connection_config_encrypted_ref)`,
     each `None` if the caller supplied nothing for that field. Both fields
     share one real KV v2 path (`<organization_id>/<connection_id>`),
@@ -274,6 +277,8 @@ def _store_credential_and_config(
             field="credential",
             value=credential,
         )
+        if stored is not None:
+            stored.append("credential")
     if connection_config is not None:
         config_ref = store_secret_ref(
             config=secret_manager_config,
@@ -282,6 +287,8 @@ def _store_credential_and_config(
             field="config_json",
             value=json.dumps(connection_config, sort_keys=True),
         )
+        if stored is not None:
+            stored.append("config_json")
     return credential_ref, config_ref
 
 
@@ -306,6 +313,17 @@ def _discard_secrets(
             connection_id,
             type(exc).__name__,
         )
+
+
+def discard_connection_secrets(
+    secret_manager_config: OpenBaoConfig | None, connection: DatasetSourceConnection
+) -> None:
+    """FTF-H012-F5: best-effort removal of a created connection's secrets when its create was not
+    committed after all (the caller's COMMIT failed). Nothing to do for a connection that holds no
+    secret ref; a failure to remove is logged, never raised over the caller's own error."""
+    holds = connection.credential_secret_ref or connection.connection_config_encrypted_ref
+    if holds and secret_manager_config is not None:
+        _discard_secrets(secret_manager_config, connection.organization_id, connection.id)
 
 
 def validate_connection_config(source_type: str, connection_config: object) -> None:
@@ -352,6 +370,7 @@ def create_dataset_source_connection(
     if connection_config is not None:
         validate_connection_config(source_type, connection_config)
     connection_id = uuid.uuid4()
+    stored: list[str] = []
     try:
         return _store_and_insert(
             session,
@@ -366,12 +385,14 @@ def create_dataset_source_connection(
             connection_config=connection_config,
             secret_manager_config=secret_manager_config,
             actor=actor,
+            stored=stored,
         )
     except BaseException:
-        # FTF-H012-F2: a write that failed (or timed out) may still have landed, so anything
-        # this create may have stored is removed; the caller's transaction drops the row.
-        wrote = credential is not None or connection_config is not None
-        if wrote and secret_manager_config is not None:
+        # FTF-H012-F2: what this create stored is removed; the caller's transaction drops the
+        # row. FTF-H012-F5: only once a field's write completed -- a backend that is down or
+        # refuses the first write leaves nothing to remove (no request, no warning). A write that
+        # landed but whose answer was lost is left to the reconciliation sweep (FTF-H012-F5 A2).
+        if stored and secret_manager_config is not None:
             _discard_secrets(secret_manager_config, context.organization_id, connection_id)
         raise
 
@@ -390,6 +411,7 @@ def _store_and_insert(
     connection_config: dict[str, object] | None,
     secret_manager_config: OpenBaoConfig | None,
     actor: ActorInfo,
+    stored: list[str],
 ) -> DatasetSourceConnection:
     credential_ref, config_ref = _store_credential_and_config(
         secret_manager_config=secret_manager_config,
@@ -397,6 +419,7 @@ def _store_and_insert(
         connection_id=connection_id,
         credential=credential,
         connection_config=connection_config,
+        stored=stored,
     )
     connection = DatasetSourceConnection(
         id=connection_id,

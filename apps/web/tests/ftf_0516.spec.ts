@@ -21,6 +21,7 @@ import {
   resolveUrl,
   validReason,
 } from "../components/dataset-factory/dataset_issue_resolution_ui";
+import { serverFailureText } from "../components/ui";
 
 const API_BASE = "http://localhost:8000";
 const ORG = "11111111-1111-1111-1111-111111111111";
@@ -390,7 +391,8 @@ for (const [status, detail, text] of [
   [400, "positions_not_in_issue", /not part of this issue/],
   [404, "not_found", /was not found/],
   [409, "successor_not_revalidated", /not been revalidated/],
-  [500, "boom", /boom/],
+  // FTF-LOOP-2-T-W2: a 5xx with a code this screen does not map is the shared server text.
+  [500, "boom", serverFailureText(500, "boom", "en")],
 ] as const) {
   test(`FTF-0516-B ${status} ${detail} is an error, never a recorded decision`, async () => {
     await loaded();
@@ -400,6 +402,7 @@ for (const [status, detail, text] of [
     replies["POST resolve-issue"] = { ok: false, status, body: { detail } };
     await submit();
     expect(screen.getByRole("alert").textContent).toMatch(text);
+    if (status >= 500) expect(screen.getByRole("alert").textContent).not.toContain(detail);
     expect(screen.queryByTestId("recorded-decision")).toBeNull();
     expect(calls.filter((c) => c.init.method === "GET")).toHaveLength(3); // no success reload
   });
@@ -666,13 +669,15 @@ for (const [route, status, detail, text] of [
     /You do not have permission for this action\. Ask an administrator for access\./,
   ],
   ["GET issues", 404, "not_found", /was not found/],
-  ["GET issue-resolutions", 500, "oops", /oops/],
+  // FTF-LOOP-2-T-W2: a 5xx with a code this screen does not map is the shared server text.
+  ["GET issue-resolutions", 500, "oops", serverFailureText(500, "oops", "en")],
 ] as const) {
   test(`FTF-0516-E load ${route} ${status} is an error screen, never an empty report`, async () => {
     replies[route] = { ok: false, status, body: { detail } };
     mount();
     await load();
     expect(screen.getByRole("alert").textContent).toMatch(text);
+    if (status >= 500) expect(screen.getByRole("alert").textContent).not.toContain(detail);
     expect(screen.queryByTestId("report")).toBeNull();
   });
 }
@@ -1234,17 +1239,20 @@ for (const [detail, text] of [
   });
 }
 
-test("FTF-0516-N an error body without a string detail is the generic status message", async () => {
+test("FTF-0516-N an error body without a string detail is the generic status message (a 5xx: the shared server text, FTF-LOOP-2-T-W2)", async () => {
   await loaded();
   review(ISSUE_OPEN);
   type(reasonBox(), "because");
   fireEvent.click(screen.getByLabelText("position 0"));
+  replies["POST resolve-issue"] = { ok: false, status: 400, body: { message: "bad request" } };
+  await submit();
+  expect(screen.getByRole("alert").textContent).toBe("request failed (400)");
   replies["POST resolve-issue"] = { ok: false, status: 502, body: { message: "bad gateway" } };
   await submit();
-  expect(screen.getByRole("alert").textContent).toBe("request failed (502)");
+  expect(screen.getByRole("alert").textContent).toBe(serverFailureText(502, null, "en"));
   replies["POST resolve-issue"] = { ok: false, status: 503, body: { detail: 5 } };
   await submit();
-  expect(screen.getByRole("alert").textContent).toBe("request failed (503)");
+  expect(screen.getByRole("alert").textContent).toBe(serverFailureText(503, null, "en"));
 });
 
 test("FTF-0516-O a reload that fails clears the screen instead of leaving stale data, and a good one replaces it", async () => {
@@ -1254,10 +1262,9 @@ test("FTF-0516-O a reload that fails clears the screen instead of leaving stale 
   replies["GET issues"] = { ok: false, status: 500, body: { detail: "down" } };
   fireEvent.click(screen.getByRole("button", { name: "Load quality report" }));
   await waitFor(() => expect(screen.queryByText("Loading...")).toBeNull());
-  // FTF-0516-F2: an unknown code gets a lead sentence, the code once as data.
-  expect(screen.getByRole("alert").textContent).toBe(
-    "The server gave an answer this screen does not recognise (down).",
-  );
+  // FTF-LOOP-2-T-W2: a 5xx with an unknown code is the shared server text, never the code.
+  expect(screen.getByRole("alert").textContent).toBe(serverFailureText(500, "down", "en"));
+  expect(screen.getByRole("alert").textContent).not.toContain("down");
   expect(screen.queryByTestId("report")).toBeNull();
   expect(screen.queryByRole("button", { name: /^Review / })).toBeNull();
   replies["GET issues"] = "network";
@@ -1281,10 +1288,9 @@ test("FTF-0516-O when the reload after a recorded decision fails the screen is c
   replies["GET quality-report"] = { ok: false, status: 500, body: { detail: "down" } };
   await submit();
   await waitFor(() => expect(screen.queryByText("Loading...")).toBeNull());
-  // FTF-0516-F2: an unknown code gets a lead sentence, the code once as data.
-  expect(screen.getByRole("alert").textContent).toBe(
-    "The server gave an answer this screen does not recognise (down).",
-  );
+  // FTF-LOOP-2-T-W2: a 5xx with an unknown code is the shared server text, never the code.
+  expect(screen.getByRole("alert").textContent).toBe(serverFailureText(500, "down", "en"));
+  expect(screen.getByRole("alert").textContent).not.toContain("down");
   expect(screen.queryByTestId("report")).toBeNull();
   expect(screen.queryByRole("list", { name: "Issues" })).toBeNull();
 });
