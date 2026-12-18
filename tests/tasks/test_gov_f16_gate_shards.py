@@ -370,8 +370,8 @@ def main() -> int:
         "G6",
         f"per step: the longest leg in a run, the median over runs ({sorted(load2.values())})",
         max(load2.values()) == 500.0  # Step0: median(400, 600)
-        and abs(sum(load2.values()) - sum(load.values())) < 1e-6,  # Step1: median(300, 100) = 200
-        and abs(sum(load2.values()) - sum(load.values()) - 100.0 + 100.0) < 1e-6,
+        # Step1: median(300, 100) = 200, so the total is unchanged
+        and abs(sum(load2.values()) - sum(load.values())) < 1e-6,
     )
     check(
         "G6",
