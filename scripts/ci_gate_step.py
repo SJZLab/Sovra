@@ -27,6 +27,7 @@ from pathlib import Path
 FULL_RUN_FILES = {
     "scripts/ci_gate_step.py",
     "scripts/ci_policy.py",
+    "scripts/ci_gate_shard.py",
     "pyproject.toml",
     "uv.lock",
     "package.json",

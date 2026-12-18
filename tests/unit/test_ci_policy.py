@@ -1664,3 +1664,206 @@ def test_the_import_walk_follows_relative_and_package_imports():
     found = _first_party_imports("app.auth.membership_admin_cli")
     assert {"app.auth.membership_store", "packages.security.boundary_database"} <= found
     assert "app.auth.membership_admin_cli" in found and "sqlalchemy" not in found
+
+
+# --- GOV-F16: the gate job's legs ---------------------------------------------------------
+
+from scripts import ci_gate_shard as gsh  # noqa: E402
+
+
+def _gate_job() -> dict:
+    import yaml
+
+    return yaml.safe_load(CI.read_text())["jobs"]["gate"]
+
+
+def test_gate_shards_partition_every_proof_step():
+    workflow = CI.read_text()
+    assignment = gsh.load_assignment(ROOT / gsh.SHARDS_FILE)
+    assert gsh.coverage_findings(workflow, assignment) == []
+    keys = [key for _, key in gsh.gate_steps(workflow)]
+    assert len(keys) > 300 and len(keys) == len(set(keys))
+    legs = [gsh.leg_of(key, assignment) for key in keys]
+    assert set(legs) <= set(gsh.PROOF_LEGS)
+    assert sum(legs.count(leg) for leg in gsh.PROOF_LEGS) == len(keys)
+
+
+# p(1 + sha256(key)[:8] mod 4) for tests/tasks/t0.py .. t7.py: a changed formula moves them.
+PINNED_DEFAULTS = ["p1", "p2", "p3", "p2", "p2", "p4", "p3", "p3"]
+
+
+def test_gate_shard_default_is_deterministic():
+    key = "tests/tasks/test_a_new_proof.py"
+    assert gsh.default_leg(key) == gsh.default_leg(key)
+    digest = hashlib.sha256(key.encode()).digest()
+    assert gsh.default_leg(key) == gsh.PROOF_LEGS[int.from_bytes(digest[:8], "big") % 4]
+    assert gsh.leg_of(key, {}) == gsh.default_leg(key)
+    assert gsh.leg_of(key, {key: "p9"}) == gsh.default_leg(key)
+    assert {gsh.default_leg(f"tests/tasks/t{i}.py") for i in range(64)} == set(gsh.PROOF_LEGS)
+    for i in range(64):
+        k = f"tests/tasks/t{i}.py"
+        d = hashlib.sha256(k.encode()).digest()
+        assert gsh.default_leg(k) == gsh.PROOF_LEGS[int.from_bytes(d[:8], "big") % 4], k
+    assert [gsh.default_leg(f"tests/tasks/t{i}.py") for i in range(8)] == PINNED_DEFAULTS
+
+
+def test_ci_verdict_still_needs_gate_and_gate_is_the_five_leg_matrix():
+    import yaml
+
+    jobs = yaml.safe_load(CI.read_text())["jobs"]
+    assert "gate" in jobs["ci-verdict"]["needs"]
+    assert jobs["gate"]["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"shard": ["core", "p1", "p2", "p3", "p4"]},
+    }
+    assert jobs["gate"]["env"]["SOVRA_GATE_SHARD"] == "${{ matrix.shard }}"
+
+
+def test_gate_steps_outside_ci_gate_step_run_in_core_only():
+    setup = ("actions/", "pnpm/", "Install", "Use the base branch")
+    for step in _gate_job()["steps"]:
+        text = json.dumps(step)
+        label = step.get("name") or step.get("uses", "")
+        if "ci_gate_step.py" in str(step.get("run", "")) and 'RUNNER_TEMP/ci_gate_step.py" ' in (
+            step.get("run") or ""
+        ):
+            assert "if" not in step, f"proof step {label!r} must reach every leg's filter"
+        elif any(label.startswith(s) or s in label for s in setup):
+            assert "if" not in step, f"setup step {label!r} is needed in every leg"
+        else:
+            assert step.get("if") == "matrix.shard == 'core'", (label, text[:120])
+    names = [s.get("name", "") for s in _gate_job()["steps"]]
+    assert any(n.startswith("GOV-F16 gate-shard coverage") for n in names)
+
+
+def test_gate_shard_coverage_is_red_on_a_stale_entry_a_bad_leg_and_no_steps():
+    workflow = CI.read_text()
+    assignment = gsh.load_assignment(ROOT / gsh.SHARDS_FILE)
+    stale = {**assignment, "tests/tasks/test_gone.py": "p1"}
+    assert any("stale entry" in f for f in gsh.coverage_findings(workflow, stale))
+    key = next(iter(assignment))
+    bad = {**assignment, key: "core"}
+    assert any("not a proof leg" in f for f in gsh.coverage_findings(workflow, bad))
+    no_steps = "jobs:\n  gate:\n    steps:\n      - run: true\n"
+    assert any("no proof steps" in f for f in gsh.coverage_findings(no_steps, {}))
+
+
+@pytest.mark.parametrize(
+    ("shard", "expect"),
+    [
+        ("p1", "DECIDED"),
+        ("p2", "runs in leg p1"),
+        ("", "DECIDED"),
+        ("core", "runs in a proof leg, not core"),
+        ("p7", "DECIDED"),
+    ],
+)
+def test_gate_shard_filter_hands_its_own_leg_on_and_runs_on_doubt(tmp_path, shard, expect):
+    (tmp_path / "ci_gate_step.py").write_text((ROOT / "scripts/ci_gate_shard.py").read_text())
+    (tmp_path / "ci_gate_decide.py").write_text("import sys\nprint('DECIDED', sys.argv[1:])\n")
+    shards = tmp_path / "shards.json"
+    shards.write_text(json.dumps({"assignment": {"tests/tasks/test_x.py": "p1"}}))
+    env = {"PATH": "/usr/bin:/bin", "SOVRA_GATE_SHARD": shard, "SOVRA_GATE_SHARDS": str(shards)}
+    run = subprocess.run(
+        [sys.executable, str(tmp_path / "ci_gate_step.py"), "true", "tests/tasks/test_x.py"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert run.returncode == 0 and expect in run.stdout, run.stdout + run.stderr
+    assert ("DECIDED" in run.stdout) == (expect == "DECIDED"), run.stdout
+
+
+def test_no_real_gate_step_runs_in_core_and_each_runs_in_one_proof_leg(tmp_path, monkeypatch):
+    import contextlib
+    import io
+    import shlex
+
+    (tmp_path / "ci_gate_decide.py").write_text("")
+    monkeypatch.setattr(gsh, "__file__", str(tmp_path / "ci_gate_step.py"))
+
+    class Handed(Exception):
+        pass
+
+    def execv(*_args):
+        raise Handed
+
+    monkeypatch.setattr(gsh.os, "execv", execv)
+    monkeypatch.setenv("SOVRA_GATE_SHARDS", str(ROOT / gsh.SHARDS_FILE))
+    calls = [
+        shlex.split(m.group(1))
+        for line in gsh.gate_block(CI.read_text())
+        if (m := gsh.GATE_CALL.search(line.strip()))
+    ]
+    assert len(calls) > 300
+    ran = {leg: 0 for leg in ("core", *gsh.PROOF_LEGS)}
+    for leg in ran:
+        monkeypatch.setenv("SOVRA_GATE_SHARD", leg)
+        for argv in calls:
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    assert gsh.main(["ci_gate_step.py", *argv]) == 0
+                except Handed:
+                    ran[leg] += 1
+    assert ran["core"] == 0, ran
+    assert sum(ran[leg] for leg in gsh.PROOF_LEGS) == len(calls), ran
+
+
+def test_gate_shard_filter_runs_the_step_when_the_assignment_is_unreadable(tmp_path):
+    (tmp_path / "ci_gate_step.py").write_text((ROOT / "scripts/ci_gate_shard.py").read_text())
+    (tmp_path / "ci_gate_decide.py").write_text("print('DECIDED')\n")
+    env = {"SOVRA_GATE_SHARD": "p3", "SOVRA_GATE_SHARDS": str(tmp_path / "missing.json")}
+    run = subprocess.run(
+        [sys.executable, str(tmp_path / "ci_gate_step.py"), "true", "tests/tasks/test_x.py"],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", **env},
+    )
+    assert run.returncode == 0 and "DECIDED" in run.stdout, run.stdout + run.stderr
+
+
+def test_gate_shard_rebalance_packs_longest_first():
+    workflow = "jobs:\n  gate:\n    steps:\n" + "".join(
+        f'      - name: s{i}\n        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run '
+        f"python3 tests/tasks/test_{i}.py\n"
+        for i in range(8)
+    )
+    seconds = [400, 300, 200, 100, 100, 100, 50, 50]
+    pages = [
+        {
+            "jobs": [
+                {
+                    "name": "gate (p1)",
+                    "steps": [
+                        {
+                            "name": f"s{i}",
+                            "started_at": "2026-01-01T00:00:00Z",
+                            "completed_at": f"2026-01-01T00:{s // 60:02d}:{s % 60:02d}Z",
+                        }
+                        for i, s in enumerate(seconds)
+                    ],
+                }
+            ]
+        }
+    ]
+    assignment, load = gsh.rebalance(workflow, pages)
+    assert set(assignment.values()) == set(gsh.PROOF_LEGS)
+    assert max(load.values()) == 400 and min(load.values()) == 300
+    assert gsh.coverage_findings(workflow, assignment) == []
+
+
+def test_the_gate_legs_read_the_base_branch_leg_map():
+    setup = next(
+        s
+        for s in _gate_job()["steps"]
+        if s.get("name") == "Use the base branch's gate-step scripts"
+    )
+    run = setup["run"]
+    assert (
+        'git show "origin/${BASE_REF}:ci/gate-shards.json" > "$RUNNER_TEMP/gate-shards.json"' in run
+    )
+    assert 'echo "SOVRA_GATE_SHARDS=$RUNNER_TEMP/gate-shards.json" >> "$GITHUB_ENV"' in run
+    assert (
+        'git show "origin/${BASE_REF}:scripts/ci_gate_shard.py" > "$RUNNER_TEMP/ci_gate_step.py"'
+        in run
+    )

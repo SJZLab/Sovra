@@ -150,8 +150,14 @@ jobs:
         run: uv run python3 tests/tasks/test_ftf_0904.py
 
   gate:
+    # GOV-F16: five legs (scripts/ci_gate_shard.py); ci-verdict's `needs: gate` aggregates them.
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, p1, p2, p3, p4]
     env:
+      SOVRA_GATE_SHARD: ${{ matrix.shard }}
       # Read by scripts/ci_gate_step.py: on a pull request a per-task proof step runs only when the
       # change touches its inputs (its test file, a file or module the test names, a suite-wide
       # input, or `ci-full` in the PR body). The nightly run on main runs every step.
@@ -160,21 +166,27 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # FTF-H001's validate_spec.py resolves every certified task's
-          # evidence commit via `git cat-file -e` — actions/checkout's
-          # default shallow clone (depth 1) only fetches the tip commit,
-          # so every older evidence commit would spuriously read as
-          # stale_commit. Full history is required for that check to mean
-          # anything.
+          # Full history: validate_spec.py checks every evidence commit (git cat-file -e).
           fetch-depth: 0
-      - name: Use the base branch's gate-step script
+      - name: Use the base branch's gate-step scripts
         run: |
           # The base copy decides which proofs run, so a PR cannot rewrite its own skip rule.
-          if ! git show "origin/${BASE_REF}:scripts/ci_gate_step.py" > "$RUNNER_TEMP/ci_gate_step.py" 2>/dev/null; then
+          if ! git show "origin/${BASE_REF}:scripts/ci_gate_step.py" > "$RUNNER_TEMP/ci_gate_decide.py" 2>/dev/null; then
             echo "::warning::base has no scripts/ci_gate_step.py yet (bootstrap PR); using this PR's copy"
-            cp scripts/ci_gate_step.py "$RUNNER_TEMP/ci_gate_step.py"
+            cp scripts/ci_gate_step.py "$RUNNER_TEMP/ci_gate_decide.py"
           fi
+          # GOV-F16: the leg filter, then the decide script above; the leg map, all from the base.
+          if ! git show "origin/${BASE_REF}:scripts/ci_gate_shard.py" > "$RUNNER_TEMP/ci_gate_step.py" 2>/dev/null; then
+            echo "::warning::base has no scripts/ci_gate_shard.py yet (bootstrap PR); using this PR's copy"
+            cp scripts/ci_gate_shard.py "$RUNNER_TEMP/ci_gate_step.py"
+          fi
+          if ! git show "origin/${BASE_REF}:ci/gate-shards.json" > "$RUNNER_TEMP/gate-shards.json" 2>/dev/null; then
+            echo "::warning::base has no ci/gate-shards.json yet (bootstrap PR); using this PR's copy"
+            cp ci/gate-shards.json "$RUNNER_TEMP/gate-shards.json"
+          fi
+          echo "SOVRA_GATE_SHARDS=$RUNNER_TEMP/gate-shards.json" >> "$GITHUB_ENV"
       - name: Verify CLAUDE.md.sha256
+        if: matrix.shard == 'core'
         run: |
           if [ ! -f CLAUDE.md ]; then
             echo "CLAUDE.md not found — nothing to verify."
@@ -224,11 +236,13 @@ jobs:
         working-directory: apps/web
         run: pnpm exec playwright install --with-deps chromium
       - name: Python lint + format + type check (FTF-0002)
+        if: matrix.shard == 'core'
         run: |
           uv run ruff check .
           uv run ruff format --check .
           uv run mypy .
       - name: TypeScript lint + format + type check (FTF-0002)
+        if: matrix.shard == 'core'
         run: |
           pnpm run lint
           pnpm run format:check
@@ -236,10 +250,13 @@ jobs:
       - name: FTF-0002 negative-test proof (checks catch real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_0002.py
       - name: Python unit tests (FTF-0003)
+        if: matrix.shard == 'core'
         run: uv run pytest tests/unit --junitxml=reports/pytest-junit.xml -ra
       - name: TypeScript unit tests (FTF-0003)
+        if: matrix.shard == 'core'
         run: pnpm exec vitest run --reporter=default --reporter=junit --outputFile.junit=reports/vitest-junit.xml
       - name: FTF-0003 negative-acceptance gate (zero-tests / skipped / focused)
+        if: matrix.shard == 'core'
         run: python3 scripts/check_test_harness.py --junit reports/pytest-junit.xml --junit reports/vitest-junit.xml
       - name: FTF-0003 negative-test proof (harness catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_0003.py
@@ -250,12 +267,14 @@ jobs:
       - name: FTF-0006 negative-test proof (observability foundation catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_0006.py
       - name: FTF-H001 executable specification validator
+        if: matrix.shard == 'core'
         run: python3 scripts/validate_spec.py --strict
       - name: FTF-H001 negative-test proof (gate bootstrap catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_h001.py
       - name: FTF-R001 negative-test proof (reuse architecture/version-lock schemas catch real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_r001.py
       - name: FTF-H002 release-scope lock validation
+        if: matrix.shard == 'core'
         run: python3 scripts/release_scope_lock.py
       - name: FTF-H002 negative-test proof (release scope/compatibility/preflight catch real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_h002.py
@@ -272,12 +291,15 @@ jobs:
       - name: FTF-R015 negative-test proof (isolated concurrent execution catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/implementation/test_safe_parallel_executor.py
       - name: FTF-R011 deployment-profile assertion-level release matrix validation
+        if: matrix.shard == 'core'
         run: python3 scripts/validate_profile_scope.py
       - name: FTF-R011 negative-test proof (connected/air-gap release matrix catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/security/test_profile_scope.py
       - name: FTF-R017 component-maintenance/OSS-lifecycle validation
+        if: matrix.shard == 'core'
         run: python3 scripts/validate_component_maintenance.py
       - name: FTF-R017 storage-profile validation
+        if: matrix.shard == 'core'
         run: python3 scripts/validate_storage_profile.py
       - name: FTF-R017 negative-test proof (storage/OSS-lifecycle qualification catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_r017.py
@@ -474,7 +496,7 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop2b1.py
       - name: FTF-LOOP2N-1 negative-test proof (review respond reads the body on the loop and hands the rest to one call on the Argilla handlers' own 8 threads, a 30 s bounded wait answering a typed 503 argilla_capacity_exhausted, the shared default limiter untouched; the handler check files an awaited handler that reaches the network as awaits_then_net; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop2n1.py
-      - name: FTF-LOOP2N-1-F1 negative-test proof (every Argilla-reaching review handler -- create_queue, create_export, list_items, respond, reconcile, sync_reviewers -- awaits one run_argilla_off_loop, none a plain def; an exhausted identity poll answers 503 reviewer_identity_pending with Retry-After 5, never 403; no DB required)
+      - name: FTF-LOOP2N-1-F1 negative-test proof (every Argilla-reaching review handler -- create_queue, create_export, list_items, respond, reconcile, sync_reviewers -- awaits one run_argilla_off_loop, none a plain def; an exhausted identity poll answers a typed reviewer-identity 503 with Retry-After 5, never 403; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop2n1_f1.py
       - name: FTF-0206 negative-test proof (`/model_group/info` enrichment, no DB required)
         # Same watchdog finding as FTF-0205 above -- this is the FTF-0206
@@ -570,6 +592,7 @@ jobs:
       - name: FTF-0512-F1 look-alike gaps (NFKC + Cf folding, symmetric generated-value removal, generated table + per-class faults, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0512_f1.py
       - name: FTF-0512-F1 look-alike gaps on the declared CPython 3.11 floor (NFKD stream-safe bound is version-sensitive, no DB required)
+        if: matrix.shard == 'core'
         run: uv run --no-project --python 3.11 python3 tests/tasks/test_ftf_0512_f1.py
       - name: FTF-0513 negative-test proof (Near-duplicate detector, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0513.py
@@ -802,6 +825,7 @@ jobs:
       - name: FTF-0903 negative-test proof (content-free telemetry -- bounded workflow/log/span schemas, no snippet/traceback/prompt leak, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0903.py
       - name: FTF-0904 negative-test proof (log redaction -- secret headers/URLs/tokens/exception chains redacted at ingress and sink, redactor failure logs a constant marker only, fault-injected copies of the module, no DB required)
+        if: matrix.shard == 'core'
         # Behavioural checks here; the fault matrix (every fault-injected copy of the module) runs
         # in the sharded ftf0904-fault-matrix job whenever its inputs change (owner-approved
         # 2026-10-21 scope rule; sharded 2026-10-23 so a ~2.5 h serial run takes minutes).
@@ -947,20 +971,22 @@ jobs:
       - name: GOV-F14 source-roots proof (every apps/ and workers/ tree is a product-truth source root, workers/workflow included before its tree lands; dropping a root is RED)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_gov_f14_source_roots.py
       - name: Product-truth check
+        if: matrix.shard == 'core'
         run: python3 scripts/product_truth_check.py --fail-on-unwired
       - name: Status tool
+        if: matrix.shard == 'core'
         run: python3 scripts/status.py
       # Law 18 (SECURE BY DEFAULT): every Alembic table needs ENABLE + FORCE RLS
       # and a non-allow-all policy; no anonymous S3 identity. Backends must match
       # CLAUDE.md DATASTORE_BACKENDS.
       - name: Data exposure check
+        if: matrix.shard == 'core'
         run: python3 scripts/data_exposure_check.py --backends postgres_rls,s3_identity --fail-on-exposure
-      # Knowledge graph ingestion — commented out until M0 closes (N/A for fresh
-      # repo, but left disabled until FTF-0001 lands so there is something to ingest).
-      # - name: Update knowledge graph
-      #   run: |
-      #     pip install cognee --quiet
-      #     cognee-cli remember .
+      - name: GOV-F16 gate-shard coverage (each proof in exactly one leg; stale entries RED)
+        if: matrix.shard == 'core'
+        run: python3 scripts/ci_gate_shard.py --coverage
+      - name: GOV-F16 canary (always fails; removed before merge)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_gov_f16_canary.py
 
   secret-scanning:
     # FTF-1505 round 2: the live release-blocking scan itself (Section 53 "CI
@@ -1587,7 +1613,7 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_loop2b1_off_loop.py
       - name: FTF-LOOP2N-1 review respond off the event loop (real uvicorn, PostgreSQL 16 as sovra_app, its OpenBao peer held while another organization is answered within 2 s; eight held fill the Argilla threads, a ninth answers 503 argilla_capacity_exhausted at the wait while a shared-limiter request still answers)
         run: uv run python3 tests/integration/test_ftf_loop2n1_off_loop.py
-      - name: FTF-LOOP2N-1-F1 every Argilla-reaching review handler on the one Argilla gate (real uvicorn, PostgreSQL 16 as sovra_app; each moved handler with its OpenBao peer held while another organization is answered within 2 s; four responds and four queue creates fill the gate and an item read is refused 503; two first responds race and the loser answers 503 reviewer_identity_pending, never 403)
+      - name: FTF-LOOP2N-1-F1 every Argilla-reaching review handler on the one Argilla gate (real uvicorn, PostgreSQL 16 as sovra_app; each moved handler with its OpenBao peer held while another organization is answered within 2 s; four responds and four queue creates fill the gate and an item read is refused 503; two first responds race and the loser answers a typed reviewer-identity 503, never 403)
         run: uv run python3 tests/integration/test_ftf_loop2n1_f1_off_loop.py
 
   litellm-access-guard-integration:
