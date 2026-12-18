@@ -2018,6 +2018,24 @@ def run_faults() -> None:
 F10_SUITE = ROOT / "tests/tasks/test_ftf_h027_f10.py"
 
 
+# FTF-H027-F8-F1: the Pod Security exemption probe's own logic, run from here so this gate step runs
+# it and is selected for it. Its inputs: infra/internal/psa_exemption_probe.py.
+F8F1_SUITE = ROOT / "tests/tasks/test_ftf_h027_f8f1.py"
+
+
+def test_exemption_probe() -> None:
+    """FTF-H027-F8-F1 (tests/tasks/test_ftf_h027_f8f1.py) passes, in its own process."""
+    proc = subprocess.run(
+        [sys.executable, str(F8F1_SUITE)], capture_output=True, text=True, timeout=600
+    )
+    tail = (proc.stdout + proc.stderr).strip().splitlines()[-8:]
+    check(
+        "FTF-H027-F8-F1",
+        "the exemption probe suite passes (tests/tasks/test_ftf_h027_f8f1.py): " + " | ".join(tail),
+        proc.returncode == 0,
+    )
+
+
 def test_blocked_egress_counters() -> None:
     """FTF-H027-F10 (tests/tasks/test_ftf_h027_f10.py) passes, in its own process (its counters
     are process-wide)."""
@@ -2043,6 +2061,7 @@ def main() -> int:
     test_failure_and_identity()
     if os.environ.get("FTFH027_SUITE_FAULT") != "1":
         test_blocked_egress_counters()
+        test_exemption_probe()
     if os.environ.get("FTFH027_SUITE_FAULT") != "1" and not FAILURES and not UNDER_MUTATION_GATE:
         run_faults()
     if FAILURES:

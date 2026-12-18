@@ -30,7 +30,7 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (a pinned package inside the training-worker image; no state of its own)
     license: Apache-2.0
-    notes: Pinned worker package in the training-worker image (ADR 0004); never a service.
+    # Pinned worker package in the training-worker image (ADR 0004); never a service.
   - id: inspect-ai
     kind: component_package
     owner: inspect_ai
@@ -40,7 +40,7 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (a pinned package inside the evaluation-worker image; no state of its own)
     license: MIT
-    notes: Pinned evaluation worker package (runtime bridge); never a service.
+    # Pinned evaluation worker package (runtime bridge); never a service.
   - id: mlflow
     kind: component_service
     owner: mlflow
@@ -50,30 +50,29 @@ entries:
     listens: {mlflow: [5000]}
     envelope: {mlflow: {cpu_percent: 50, memory_mib: 4096, connections: 35, basis: {cpu_percent: 12.92, memory_mib: 2703.36, connections: 16}}}
     image: build:infra/internal/mlflow
-    auth: {method: http_basic, principals: [sovra-admin, sovra-factory], tls: false}
+    auth: {method: http_basic, tls: false}
     factory_reachable: true
     database: {databases: [mlflow, mlflow_auth], roles: {mlflow: 30}}
     backup: Postgres databases mlflow and mlflow_auth, and the mlflow-artifacts bucket
     license: Apache-2.0
-    notes: >-
-      Built-in basic-auth app, default permission NO_PERMISSIONS. The Factory reaches it with its own
-      client's HTTP Basic mode (FTF-R008-P1b, Control-plane ruling): the MLflow binding's secret holds
-      {"auth": "basic", "username", "password"}; no auth-translating proxy. The placement test keeps
-      this flag equal to what the client supports.
-      MLflow 3.18 also refuses any Host header but `mlflow:5000` (--allowed-hosts): a binding's
-      approved endpoint must be exactly http://mlflow:5000, not another name or a port-less URL.
-      Served as `sovra-gate` (FTF-R008-P1-F2): the deployment's default-deny layer in front of every
-      route (infra/internal/mlflow/gate). sovra-factory reaches exactly the routes its client calls,
-      the admin the operator routes; the AI Gateway (switched off, its key passphrase from a
-      secret), scorers, GenAI evaluation, issue detection (it calls an LLM provider), prompt
-      optimisation, assistant, MCP/skill registries, jobs and webhooks are denied to everyone, so
-      no webhook exists for registry writes to deliver to; an unknown route or a non-upper-case
-      method is denied. On experiment and model-version create a non-admin body may hold only an
-      exact allowlist of proto field names (no artifact location, run link or logged-model id in
-      any spelling); a run id must be one the caller can read, and the source its readable run or
-      the Factory's own sovra-* buckets (MLflow's S3 identity cannot read those). sovra-factory has
-      no artifact route at all (its client never reads or writes artifacts), so its own run's
-      artifacts are 403 too, by design.
+    # Built-in basic-auth app, default permission NO_PERMISSIONS. The Factory reaches it with its own
+    # client's HTTP Basic mode (FTF-R008-P1b, Control-plane ruling): the MLflow binding's secret holds
+    # {"auth": "basic", "username", "password"}; no auth-translating proxy. The placement test keeps
+    # this flag equal to what the client supports.
+    # MLflow 3.18 also refuses any Host header but `mlflow:5000` (--allowed-hosts): a binding's
+    # approved endpoint must be exactly http://mlflow:5000, not another name or a port-less URL.
+    # Served as `sovra-gate` (FTF-R008-P1-F2): the deployment's default-deny layer in front of every
+    # route (infra/internal/mlflow/gate). sovra-factory reaches exactly the routes its client calls,
+    # the admin the operator routes; the AI Gateway (switched off, its key passphrase from a
+    # secret), scorers, GenAI evaluation, issue detection (it calls an LLM provider), prompt
+    # optimisation, assistant, MCP/skill registries, jobs and webhooks are denied to everyone, so
+    # no webhook exists for registry writes to deliver to; an unknown route or a non-upper-case
+    # method is denied. On experiment and model-version create a non-admin body may hold only an
+    # exact allowlist of proto field names (no artifact location, run link or logged-model id in
+    # any spelling); a run id must be one the caller can read, and the source its readable run or
+    # the Factory's own sovra-* buckets (MLflow's S3 identity cannot read those). sovra-factory has
+    # no artifact route at all (its client never reads or writes artifacts), so its own run's
+    # artifacts are 403 too, by design.
   - id: vllm
     kind: component_service
     owner: vllm
@@ -82,13 +81,12 @@ entries:
     compose_services: [vllm]
     listens: {vllm: [8000]}
     image: vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484
-    auth: {method: api_key, principals: [sovra-vllm], tls: false}
+    auth: {method: api_key, tls: false}
     backup: none (serves verified artifacts from the read-only model volume)
     license: Apache-2.0
-    notes: >-
-      v0.34.0 (the version workers/deploy/vllm_engine locks), compose profile `gpu`: started only on
-      an NVIDIA host, so its live probe is owed on real hardware (docs/certifications/gpu-owed.md).
-      No published port; the organization's LiteLLM route to it is P2 (FTF-0902 network policy).
+    # v0.34.0 (the version workers/deploy/vllm_engine locks), compose profile `gpu`: started only on
+    # an NVIDIA host, so its live probe is owed on real hardware (docs/certifications/gpu-owed.md).
+    # No published port; the organization's LiteLLM route to it is P2 (FTF-0902 network policy).
   - id: temporal
     kind: component_service
     owner: temporal
@@ -98,15 +96,14 @@ entries:
     listens: {temporal: [6933, 6934, 6935, 6939, 7233, 7234, 7235, 7243]}
     envelope: {temporal: {cpu_percent: 25, memory_mib: 192, connections: 175, basis: {cpu_percent: 3.72, memory_mib: 117.3, connections: 86}}}
     image: temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9
-    auth: {method: mutual_tls, principals: [sovra-factory], tls: true}
+    auth: {method: mutual_tls, tls: true}
     database: {databases: [temporal, temporal_visibility], roles: {temporal: 100}}
     backup: Postgres databases temporal and temporal_visibility
     license: MIT
-    notes: >-
-      Production `server` image at 1.24.2 (Control-plane ruling GAP B); auto-setup is refused.
-      Stated, not yet closed (FTF-R008-F2, A1): the membership (ringpop) ports 6933-6939 answer
-      without authentication to any member of the data and control networks; only the frontend's
-      7233 requires the client certificate.
+    # Production `server` image at 1.24.2 (Control-plane ruling GAP B); auto-setup is refused.
+    # Stated, not yet closed (FTF-R008-F2, A1): the membership (ringpop) ports 6933-6939 answer
+    # without authentication to any member of the data and control networks; only the frontend's
+    # 7233 requires the client certificate.
   - id: litellm
     kind: model_gateway
     owner: litellm
@@ -116,7 +113,7 @@ entries:
     auth: {method: organization_managed}
     backup: organization (the existing gateway is not deployed or replaced here)
     license: MIT
-    notes: The organization's existing gateway (Section 77.3); compose must not run a LiteLLM service.
+    # The organization's existing gateway (Section 77.3); compose must not run a LiteLLM service.
   - id: argilla
     kind: component_service
     owner: argilla
@@ -126,7 +123,7 @@ entries:
     listens: {argilla-server: [6900], argilla-worker: []}
     envelope: {argilla-server: {cpu_percent: 150, memory_mib: 384, connections: 10, basis: {cpu_percent: 43.8, memory_mib: 215.9, connections: 2}}, argilla-worker: {cpu_percent: 25, memory_mib: 320, connections: 10, basis: {cpu_percent: 0.14, memory_mib: 206.3, connections: 3}}}
     image: argilla/argilla-server@sha256:f1adc9cad9db5b01aa4e0cf413dca68e8b611565d51aead267fd165b4d01f3d0
-    auth: {method: api_key, principals: [sovra-owner], tls: false}
+    auth: {method: api_key, tls: false}
     database: {databases: [argilla], roles: {argilla: 20}}
     backup: Postgres database argilla (the search index is rebuilt with `search-engine reindex`)
     license: Apache-2.0
@@ -155,11 +152,10 @@ entries:
       migration_roles: {sovra_app: 40}
     backup: Postgres database factory
     license: proprietary
-    notes: >-
-      One of the declared front doors (with factory-web and seaweedfs-upload; Control-plane ruling (A)). Grants CORS
-      to exactly the web front door's origin. Runs as `sovra_app`, the non-owner role migration 0001 creates,
-      so FORCE row-level security binds it. Plain HTTP on the operator's host address; TLS
-      termination is the organization's load balancer in INTERNAL_COMPACT and P2 in production.
+    # One of the declared front doors (with factory-web and seaweedfs-upload; Control-plane ruling (A)). Grants CORS
+    # to exactly the web front door's origin. Runs as `sovra_app`, the non-owner role migration 0001 creates,
+    # so FORCE row-level security binds it. Plain HTTP on the operator's host address; TLS
+    # termination is the organization's load balancer in INTERNAL_COMPACT and P2 in production.
   - id: factory-web
     kind: factory_process
     owner: factory
@@ -187,12 +183,11 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres and object storage)
     license: proprietary
-    notes: >-
-      GPU training cannot run inside this placement: the training worker holds no device (FTF-0803
-      keeps GPU access off the Factory's product services; only vllm holds the one NVIDIA
-      reservation). Here it runs its CPU commands and reports BLOCKED (nvidia_smi_not_found) for a
-      GPU job. Wiring a GPU worker into the placement is FTF-R008-P2, under the same exact-value
-      rule FTF-0803 applies to vllm.
+    # GPU training cannot run inside this placement: the training worker holds no device (FTF-0803
+    # keeps GPU access off the Factory's product services; only vllm holds the one NVIDIA
+    # reservation). Here it runs its CPU commands and reports BLOCKED (nvidia_smi_not_found) for a
+    # GPU job. Wiring a GPU worker into the placement is FTF-R008-P2, under the same exact-value
+    # rule FTF-0803 applies to vllm.
   - id: evaluation-worker
     kind: factory_process
     owner: factory
@@ -215,11 +210,10 @@ entries:
     auth: {method: not_a_network_service}
     backup: none (state is in Postgres)
     license: proprietary
-    notes: >-
-      FTF-0809-P3: the orphan sweeper as an independent periodic process (`device-lease sweep` every
-      SOVRA_SWEEP_EVERY_SECONDS, default 60) for the organizations in SOVRA_SWEEP_ORGANIZATIONS, as
-      sovra_app. It holds no device and sees no trainer process; GPU-host co-location and the BYOC
-      sweep are FTF-R008-P2.
+    # FTF-0809-P3: the orphan sweeper as an independent periodic process (`device-lease sweep` every
+    # SOVRA_SWEEP_EVERY_SECONDS, default 60) for the organizations in SOVRA_SWEEP_ORGANIZATIONS, as
+    # sovra_app. It holds no device and sees no trainer process; GPU-host co-location and the BYOC
+    # sweep are FTF-R008-P2.
 
   # -- Supporting dependencies (Section 79.1) ------------------------------------------------------
   - id: postgres
@@ -231,16 +225,15 @@ entries:
     listens: {postgres: [5432]}
     envelope: {postgres: {cpu_percent: 25, memory_mib: 320, connections: 125, basis: {cpu_percent: 4.98, memory_mib: 189.9, connections: 62}}}
     image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571
-    auth: {method: scram_password, principals: [factory_migrate, factory_app, temporal, mlflow, argilla], tls: false}
+    auth: {method: scram_password, tls: false}
     backup: scripts/postgres_backup.py (FTF-1601) per database
     license: PostgreSQL
-    notes: >-
-      One cluster, one database and one least-privilege role per component, each database REVOKEd
-      from PUBLIC, SCRAM only over TCP, default reject (infra/internal/postgres).
-      Stated, not yet closed (FTF-R008-F2): (A4) factory_migrate can create a LOGIN role with
-      CREATEROLE; dormant, because pg_hba admits no such role. (A6) every role sees the other
-      components' session metadata (user, database, client address, query text) in
-      pg_stat_activity.
+    # One cluster, one database and one least-privilege role per component, each database REVOKEd
+    # from PUBLIC, SCRAM only over TCP, default reject (infra/internal/postgres).
+    # Stated, not yet closed (FTF-R008-F2): (A4) factory_migrate can create a LOGIN role with
+    # CREATEROLE; dormant, because pg_hba admits no such role. (A6) every role sees the other
+    # components' session metadata (user, database, client address, query text) in
+    # pg_stat_activity.
   - id: seaweedfs-mlflow
     kind: object_store
     owner: mlflow
@@ -250,14 +243,13 @@ entries:
     listens: {seaweedfs-mlflow: [8333, 18333]}
     envelope: {seaweedfs-mlflow: {cpu_percent: 25, memory_mib: 64, connections: 40, basis: {cpu_percent: 3.91, memory_mib: 32.21, connections: 18}}}
     image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
-    auth: {method: s3_signature, principals: [mlflow], tls: false}
+    auth: {method: s3_signature, tls: false}
     backup: scripts/object_storage_backup.py (FTF-1601) for the mlflow-artifacts bucket
     license: Apache-2.0
-    notes: >-
-      MLflow's own instance: its only identity is mlflow. One instance per owner, because a
-      SeaweedFS CopyObject does not re-check the source bucket. Only the S3 gateway and its gRPC
-      service listen on the network; master, volume server and filer bind to the container's
-      loopback, and every gRPC endpoint requires a client certificate (mutual TLS).
+    # MLflow's own instance: its only identity is mlflow. One instance per owner, because a
+    # SeaweedFS CopyObject does not re-check the source bucket. Only the S3 gateway and its gRPC
+    # service listen on the network; master, volume server and filer bind to the container's
+    # loopback, and every gRPC endpoint requires a client certificate (mutual TLS).
   - id: seaweedfs-factory
     kind: object_store
     owner: factory
@@ -267,13 +259,12 @@ entries:
     listens: {seaweedfs-factory: [8333, 18333]}
     envelope: {seaweedfs-factory: {cpu_percent: 25, memory_mib: 64, connections: 35, basis: {cpu_percent: 4.05, memory_mib: 29.17, connections: 16}}}
     image: chrislusf/seaweedfs@sha256:e09c776650619259a23627b5405644396e94ebac49c66d8b89024ebfd85581dc
-    auth: {method: s3_signature, principals: [factory], tls: false}
+    auth: {method: s3_signature, tls: false}
     backup: scripts/object_storage_backup.py (FTF-1601) per sovra-* bucket
     license: Apache-2.0
-    notes: >-
-      The Factory's own instance (tenant buckets sovra-*); same isolation as seaweedfs-mlflow.
-      Stated, not yet closed (FTF-R008-F2, A2): the factory identity is Admin on sovra-*, so a
-      PutObject to a sovra-* bucket that does not exist creates that bucket.
+    # The Factory's own instance (tenant buckets sovra-*); same isolation as seaweedfs-mlflow.
+    # Stated, not yet closed (FTF-R008-F2, A2): the factory identity is Admin on sovra-*, so a
+    # PutObject to a sovra-* bucket that does not exist creates that bucket.
   - id: seaweedfs-upload
     kind: object_store
     owner: factory
@@ -288,28 +279,27 @@ entries:
       bind_setting: SOVRA_FRONT_DOOR_ADDRESS
       bind_default: 127.0.0.1
       public_url_setting: SOVRA_UPLOAD_S3_ENDPOINT
-    auth: {method: s3_signature, principals: [upload-api, upload-reader], tls: true}
+    auth: {method: s3_signature, tls: true}
     backup: scripts/object_storage_backup.py (FTF-1601) for the sovra-uploads bucket
     license: Apache-2.0
-    notes: >-
-      FTF-R008-P2c-U: the dataset upload store, the third front door (Control-plane ruling
-      2026-12-09: publishing the Factory's own store to browsers is refused). Its own SeaweedFS
-      instance holding only the bucket sovra-uploads (created by start.sh through the loopback
-      master; no identity has Admin) and two identities scoped to it: upload-api (the API, the
-      single writer: Read, Write and List on sovra-uploads) and upload-reader (Read and List on
-      sovra-uploads; declared for the training mount, FTF-R003-P5b). No Factory identity is
-      accepted. Its S3 gateway serves only TLS (the seaweedfs-tls CA; name seaweedfs-upload, the
-      one name browsers and the API both use; the browser resolves it to the front door address).
-      Every unsigned request is refused; a browser can only PUT the part of a presigned URL (one
-      key, one method, one part, at most 300 s) from the web origin, the one origin the bucket's
-      CORS rule answers (upload-bucket). Its publishing network, upload-edge, masquerades
-      nothing: no egress. Its S3 gRPC port (18333) requires the deployment's client certificate.
-      Stated, not yet closed: SeaweedFS 3.99 lets any identity with Write on a bucket replace the
-      bucket's CORS rule, so the upload-api key could widen it (upload-bucket rewrites it on every
-      start). Abandoned multipart uploads: until the upload sweeper is deployed (a follow-up), an
-      upload abandoned without finalize keeps its parts until the API aborts it on expiry or an
-      operator runs `weed shell` s3.clean.uploads; the store's capacity (32 volumes of 512 MiB,
-      16 GiB) bounds them.
+    # FTF-R008-P2c-U: the dataset upload store, the third front door (Control-plane ruling
+    # 2026-12-09: publishing the Factory's own store to browsers is refused). Its own SeaweedFS
+    # instance holding only the bucket sovra-uploads (created by start.sh through the loopback
+    # master; no identity has Admin) and two identities scoped to it: upload-api (the API, the
+    # single writer: Read, Write and List on sovra-uploads) and upload-reader (Read and List on
+    # sovra-uploads; declared for the training mount, FTF-R003-P5b). No Factory identity is
+    # accepted. Its S3 gateway serves only TLS (the seaweedfs-tls CA; name seaweedfs-upload, the
+    # one name browsers and the API both use; the browser resolves it to the front door address).
+    # Every unsigned request is refused; a browser can only PUT the part of a presigned URL (one
+    # key, one method, one part, at most 300 s) from the web origin, the one origin the bucket's
+    # CORS rule answers (upload-bucket). Its publishing network, upload-edge, masquerades
+    # nothing: no egress. Its S3 gRPC port (18333) requires the deployment's client certificate.
+    # Stated, not yet closed: SeaweedFS 3.99 lets any identity with Write on a bucket replace the
+    # bucket's CORS rule, so the upload-api key could widen it (upload-bucket rewrites it on every
+    # start). Abandoned multipart uploads: until the upload sweeper is deployed (a follow-up), an
+    # upload abandoned without finalize keeps its parts until the API aborts it on expiry or an
+    # operator runs `weed shell` s3.clean.uploads; the store's capacity (32 volumes of 512 MiB,
+    # 16 GiB) bounds them.
   - id: upload-bucket
     kind: one_shot_job
     owner: factory
@@ -329,8 +319,8 @@ entries:
     image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72
     auth: {method: not_a_network_service}
     backup: none (the CA key never leaves the one-shot container; reissue on rotation)
-    license: Apache-2.0
-    notes: One-shot; issues the certificate every SeaweedFS gRPC endpoint requires.
+    license: PSF-2.0
+    # One-shot; issues the certificate every SeaweedFS gRPC endpoint requires.
   - id: mlflow-bucket
     kind: one_shot_job
     owner: mlflow
@@ -370,10 +360,10 @@ entries:
     listens: {opensearch: [9200, 9300, 9600]}
     envelope: {opensearch: {cpu_percent: 50, memory_mib: 1536, connections: 10, basis: {cpu_percent: 8.7, memory_mib: 990.7, connections: 0}}}
     image: opensearchproject/opensearch@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4
-    auth: {method: http_basic, principals: [admin, argilla], tls: true}
+    auth: {method: http_basic, tls: true}
     backup: none (Argilla rebuilds its indices from Postgres with `search-engine reindex`)
     license: Apache-2.0
-    notes: Owner-ruled licence (OpenSearch 2.19.x, not Elasticsearch). Security plugin on, no demo config.
+    # Owner-ruled licence (OpenSearch 2.19.x, not Elasticsearch). Security plugin on, no demo config.
   - id: opensearch-tls-volume
     kind: one_shot_job
     owner: argilla
@@ -393,10 +383,10 @@ entries:
     listens: {redis: [6379]}
     envelope: {redis: {cpu_percent: 25, memory_mib: 64, connections: 10, basis: {cpu_percent: 3.9, memory_mib: 4.867, connections: 4}}}
     image: redis@sha256:9907ac0c435717b4d95697cb4d0ce77d100b1d21269a01a0ce66f27335184c38
-    auth: {method: acl_password, principals: [argilla], tls: false}
+    auth: {method: acl_password, tls: false}
     backup: none (Argilla's transient job queue)
     license: BSD-3-Clause
-    notes: Owner-ruled licence (Redis 7.2.x). Serves Argilla only; never a Factory job engine.
+    # Owner-ruled licence (Redis 7.2.x). Serves Argilla only; never a Factory job engine.
   - id: openbao
     kind: secret_store
     owner: platform
@@ -416,11 +406,10 @@ entries:
       named id). Proofs: P18 (tests/integration/test_internal_placement.py), S23, and
       tests/tasks/test_ftf_r008_p3b.py
     license: MPL-2.0
-    notes: >-
-      Server mode only (Control-plane ruling GAP C); starts sealed; dev mode is refused. Before it
-      is initialised, /v1/sys/init is reachable only from the `secrets` network, whose one member
-      is OpenBao itself (pinned by FTF-0803 D198); the host has no address on it (gateway
-      isolated), so the operator initialises it with `docker compose exec openbao`.
+    # Server mode only (Control-plane ruling GAP C); starts sealed; dev mode is refused. Before it
+    # is initialised, /v1/sys/init is reachable only from the `secrets` network, whose one member
+    # is OpenBao itself (pinned by FTF-0803 D198); the host has no address on it (gateway
+    # isolated), so the operator initialises it with `docker compose exec openbao`.
   - id: temporal-tls
     kind: certificate_authority
     owner: temporal
@@ -430,8 +419,8 @@ entries:
     image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72
     auth: {method: not_a_network_service}
     backup: none (the CA key never leaves the one-shot container; reissue on rotation)
-    license: Apache-2.0
-    notes: One-shot; issues Temporal's server and Factory client certificates.
+    license: PSF-2.0
+    # One-shot; issues Temporal's server and Factory client certificates.
   - id: temporal-schema
     kind: one_shot_job
     owner: temporal
@@ -451,7 +440,7 @@ entries:
     auth: {method: organization_managed}
     backup: organization
     license: organization
-    notes: Not deployed (a new component would be an owner hard stop; Control-plane ruling GAP D).
+    # Not deployed (a new component would be an owner hard stop; Control-plane ruling GAP D).
   - id: internal-dns
     kind: dns
     owner: platform
@@ -461,7 +450,7 @@ entries:
     auth: {method: organization_managed}
     backup: organization
     license: organization
-    notes: The compact host's resolver; compose services resolve each other on Docker's internal DNS.
+    # The compact host's resolver; compose services resolve each other on Docker's internal DNS.
   - id: time-source
     kind: time
     owner: platform
@@ -480,7 +469,7 @@ entries:
     auth: {method: organization_managed}
     backup: organization
     license: organization
-    notes: Trust for the front door and the organization's services; P1a's internal TLS uses its own CAs.
+    # Trust for the front door and the organization's services; P1a's internal TLS uses its own CAs.
   - id: observability
     kind: observability
     owner: platform
@@ -490,7 +479,7 @@ entries:
     auth: {method: organization_managed}
     backup: organization
     license: organization
-    notes: Content-free FTF-0903 events only (the boundary's telemetry surface).
+    # Content-free FTF-0903 events only (the boundary's telemetry surface).
   - id: image-mirror
     kind: mirror
     owner: platform
@@ -501,7 +490,7 @@ entries:
     auth: {method: organization_managed}
     backup: organization
     license: organization
-    notes: Every image is pulled by digest, so a mirror serves the same bytes.
+    # Every image is pulled by digest, so a mirror serves the same bytes.
   - id: package-mirror
     kind: mirror
     owner: platform
@@ -512,10 +501,9 @@ entries:
     auth: {method: organization_managed}
     backup: organization
     license: organization
-    notes: >-
-      Serves the builds of the in-repo images: Python packages (the Factory image's uv.lock, the
-      MLflow image's hash-locked requirements), npm packages (the web image's pnpm-lock.yaml) and
-      Go modules (the OpenBao build); locked hashes install the same bytes from any mirror.
+    # Serves the builds of the in-repo images: Python packages (the Factory image's uv.lock, the
+    # MLflow image's hash-locked requirements), npm packages (the web image's pnpm-lock.yaml) and
+    # Go modules (the OpenBao build); locked hashes install the same bytes from any mirror.
   - id: model-mirror
     kind: mirror
     owner: platform
