@@ -1,17 +1,22 @@
 """FTF-LOOP-2-T task proof (no database): a bounded lock wait in the API process, and its typed
 answer.
 
-A  the API engine's connect options are exactly `-c lock_timeout=5000`; the bound, the code and
-   Retry-After are the pinned constants; `statement_timeout` is not set (follow-up
-   FTF-LOOP-2-T-F1).
+A  the API engine's connect options are exactly `-c lock_timeout=5000 -c statement_timeout=30000`
+   (FTF-LOOP-2-T-F1); the bounds, the code and Retry-After are the pinned constants; a busy
+   database is a lock wait past its bound (55P03) or a statement cancelled at its bound (57014).
 W  the wiring in apps/api/app/main.py: the one engine is created with
    `connect_args=api_engine_connect_args()` and the app installs the database_busy handlers right
    after it is created; the shared `create_platform_engine` keeps no lock option of its own (the
    workers' engines are not bounded) and no migration sets a role-wide lock_timeout.
 H  the handlers, through FastAPI's TestClient: a lock wait past the bound (SQLSTATE 55P03) and a
    pool with no free connection (`sqlalchemy.exc.TimeoutError`) answer 503 `database_busy` with
-   `Retry-After: 5`; any other database error (another SQLSTATE, an IntegrityError, a driver
+   `Retry-After: 5`, and so does a statement cancelled at `statement_timeout` (57014,
+   FTF-LOOP-2-T-F1); any other database error (another SQLSTATE, an IntegrityError, a driver
    error without a SQLSTATE) and any other exception are still a 500, re-raised as themselves.
+
+M  FTF-LOOP-2-T-F2: `claim_model_import_job` maps a refused claim update to
+   `job_already_claimed`, but a lock or statement timeout propagates as itself (a busy database,
+   503 database_busy where the API handles it), never a lost claim.
 
 The live behaviour (a real row lock, the real create_app() engine, an exhausted pool) is
 tests/integration/test_ftf_loop2t_database_busy.py.
@@ -62,7 +67,8 @@ def part_a() -> None:
     check(
         "A",
         f"the API engine connects with exactly {busy.api_engine_connect_args()}",
-        busy.api_engine_connect_args() == {"options": "-c lock_timeout=5000"},
+        busy.api_engine_connect_args()
+        == {"options": "-c lock_timeout=5000 -c statement_timeout=30000"},
     )
     check(
         "A",
@@ -74,9 +80,24 @@ def part_a() -> None:
     )
     check(
         "A",
-        "no statement_timeout is set (follow-up FTF-LOOP-2-T-F1)",
-        "statement_timeout" not in busy.api_engine_connect_args()["options"],
+        "the statement bound is 30000 ms (the Argilla/GitHub waits), SQLSTATE 57014",
+        busy.API_STATEMENT_TIMEOUT_MS == 30000 and busy.STATEMENT_TIMEOUT_SQLSTATE == "57014",
     )
+    for exc, want in (
+        (_operational("55P03"), True),
+        (_operational("57014"), True),
+        (_operational("40001"), False),
+        (_operational("57P01"), False),
+        (_operational(None), False),
+        (IntegrityError("INSERT", {}, _Driver("23505")), False),
+        (ValueError("57014"), False),
+    ):
+        check(
+            "A",
+            f"is_database_busy({type(exc).__name__}, "
+            f"{getattr(getattr(exc, 'orig', None), 'sqlstate', None)}) is {want}",
+            busy.is_database_busy(exc) is want,
+        )
     for exc, want in (
         (_operational("55P03"), True),
         (_operational("40001"), False),
@@ -159,6 +180,7 @@ def part_h() -> None:
     client = TestClient(app, raise_server_exceptions=False)
     busy_cases: tuple[tuple[str, BaseException], ...] = (
         ("a lock wait past the bound (55P03)", _operational("55P03")),
+        ("a statement cancelled at the bound (57014)", _operational("57014")),
         ("a pool with no free connection", PoolTimeoutError("QueuePool limit reached")),
     )
     for label, exc in busy_cases:
@@ -196,10 +218,81 @@ def part_h() -> None:
     check("H", "a request that succeeds is untouched", client.get("/fine").json() == {"ok": True})
 
 
+def part_m() -> None:
+    import contextlib
+    import uuid
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    import app.model_versions.model_import_validation as _miv
+
+    miv: Any = _miv
+    org, project, job_id = (uuid.UUID(int=n) for n in (1, 2, 3))
+    state: dict[str, Any] = {}
+
+    @contextlib.contextmanager
+    def session_for(_f: Any, _c: Any) -> Any:
+        yield object()
+
+    def execute(*_a: Any, **_k: Any) -> Any:
+        raise state["raise"]
+
+    job = SimpleNamespace(
+        requested_origin="external_endpoint",
+        state="pending",
+        litellm_connection_id=uuid.UUID(int=4),
+        lease_expires_at=None,
+        claim_epoch=0,
+    )
+    replaced = {
+        "tenant_scoped_session_for": session_for,
+        "_load_job": lambda *_a, **_k: job,
+        "execute_tenant_scoped": execute,
+    }
+    saved = {n: getattr(miv, n) for n in replaced}
+    for n, v in replaced.items():
+        setattr(miv, n, v)
+    try:
+        for sqlstate, want in (
+            ("55P03", "itself"),
+            ("57014", "itself"),
+            ("P0001", "job_already_claimed"),
+            ("23514", "job_already_claimed"),
+            (None, "job_already_claimed"),
+        ):
+            exc = _operational(sqlstate)
+            state["raise"] = exc
+            try:
+                miv.claim_model_import_job(
+                    lambda: None,
+                    org,
+                    project,
+                    job_id,
+                    origins=("external_endpoint",),
+                    worker_id="worker-1",
+                    lease_seconds=60,
+                    now=datetime(2026, 12, 18, tzinfo=UTC),
+                )
+                got: Any = "returned"
+            except miv.ModelImportActivityError as caught:
+                got = caught.code
+            except BaseException as caught:  # noqa: BLE001
+                got = "itself" if caught is exc else type(caught).__name__
+            check(
+                "M",
+                f"a claim update failing with SQLSTATE {sqlstate} raises {got}",
+                got == want,
+            )
+    finally:
+        for n, v in saved.items():
+            setattr(miv, n, v)
+
+
 def main() -> int:
     part_a()
     part_w()
     part_h()
+    part_m()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

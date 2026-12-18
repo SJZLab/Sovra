@@ -62,6 +62,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.audit_event_writer import write_audit_event
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
+from app.db.database_busy import is_database_busy
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from app.litellm.connection_crud import ConnectionNotFoundError, get_connection
 from app.model_versions.model_import_schema import (
@@ -298,7 +299,11 @@ def claim_model_import_job(
         )
         try:
             result = execute_tenant_scoped(session, organization_id, statement)
-        except DBAPIError:
+        except DBAPIError as exc:
+            if is_database_busy(exc):
+                # FTF-LOOP-2-T-F2: a lock or statement timeout is a busy database, never a lost
+                # claim; it propagates and answers 503 database_busy where the API handles it.
+                raise
             # The trigger refused (for example a re-claim against the database clock).
             raise ModelImportActivityError("job_already_claimed") from None
         if result.rowcount != 1:
