@@ -505,20 +505,27 @@ def part_w() -> None:
 
 
 def part_f4() -> None:
-    """FTF-LOOP2N-1-F4's task proof runs in this same CI step (one step for both slices keeps
-    ci.yml under GitHub's workflow size limit): tests/tasks/test_ftf_loop2n1_f4.py. Its inputs, so
-    the step is selected when they change: packages/integrations/argilla/client.py,
-    packages/security/url_policy.py, apps/api/app/reviews/argilla_identity_store.py,
-    tests/integration/test_ftf_loop2n1_f4_off_loop.py."""
+    """The later slices' task proofs run in this same CI step (one step for the slices keeps
+    ci.yml under GitHub's workflow size limit): tests/tasks/test_ftf_loop2n1_f4.py and
+    tests/tasks/test_ftf_loop2n1_f5.py. Their inputs, so the step is selected when they change:
+    packages/integrations/argilla/client.py, packages/security/url_policy.py,
+    apps/api/app/reviews/argilla_identity_store.py, apps/api/app/reviews/argilla_threads.py,
+    tests/integration/test_ftf_loop2n1_f4_off_loop.py,
+    tests/integration/test_ftf_loop2n1_f5_off_loop.py."""
     import subprocess
 
-    done = subprocess.run(
-        [sys.executable, str(ROOT / "tests/tasks/test_ftf_loop2n1_f4.py")],
-        capture_output=True,
-        text=True,
-    )
-    print(done.stdout, end="", flush=True)
-    check("F4", f"FTF-LOOP2N-1-F4's task proof passes (rc {done.returncode})", done.returncode == 0)
+    for slice_id in ("f4", "f5"):
+        done = subprocess.run(
+            [sys.executable, str(ROOT / f"tests/tasks/test_ftf_loop2n1_{slice_id}.py")],
+            capture_output=True,
+            text=True,
+        )
+        print(done.stdout, end="", flush=True)
+        check(
+            slice_id.upper(),
+            f"FTF-LOOP2N-1-{slice_id.upper()}'s task proof passes (rc {done.returncode})",
+            done.returncode == 0,
+        )
 
 
 def main() -> int:
