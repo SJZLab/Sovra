@@ -245,11 +245,16 @@ def _run_supervisor(
     bin_dir: Path,
     send: int | None = None,
     pending: int | None = None,
+    timings: dict[str, object] | None = None,
 ) -> tuple[int | None, str, str, float | None]:
     """Run the supervisor (role `worker`: the stand-in `python` on PATH) and return its exit
     status, stdout, stderr and, for `partial`, the seconds until the first byte of each stream.
     `send` is a signal sent once the child says ready; `pending` a signal already pending (and
-    blocked) when the supervisor starts, as one that arrives before its child exists."""
+    blocked) when the supervisor starts, as one that arrives before its child exists. `timings`,
+    when given, is filled with the seconds since the start at which the child said ready, the
+    signal was sent and the run ended, whether the read bound was reached, and what the streams
+    carried after it (read until the supervisor ends or is killed): a later "got SIG..." means a
+    slow run, none means the signal was lost (FTF-R008-P3a-F1)."""
 
     def hold_pending() -> None:
         if pending is not None:
@@ -276,6 +281,8 @@ def _run_supervisor(
     streams = {proc.stdout.fileno(): "out", proc.stderr.fileno(): "err"}
     seen = set()
     signalled = False
+    ready_at: float | None = None
+    sent_at: float | None = None
     bound = 15 if mode == "splits" else 8
     while streams and time.monotonic() - began < bound:
         ready, _, _ = select.select(list(streams), [], [], 0.1)
@@ -292,15 +299,35 @@ def _run_supervisor(
                 seen.add(streams[fd])
                 if seen == {"out", "err"} and first is None:
                     first = time.monotonic() - began
+        if ready_at is None and b"ready" in out:
+            ready_at = time.monotonic() - began
         if send is not None and not signalled and b"ready" in out:
             proc.send_signal(send)
+            sent_at = time.monotonic() - began
             signalled = True
+    bound_reached = bool(streams)
     try:
         code: int | None = proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
         proc.kill()
         code = None
     elapsed = time.monotonic() - began
+    if timings is not None:
+        late = b""
+        for fd in list(streams):
+            try:
+                os.set_blocking(fd, False)
+                late += os.read(fd, 65536)
+            except (BlockingIOError, OSError):
+                pass
+        timings.update(
+            ready_at=None if ready_at is None else round(ready_at, 2),
+            sent_at=None if sent_at is None else round(sent_at, 2),
+            ended_at=round(elapsed, 2),
+            bound_reached=bound_reached,
+            killed=code is None,
+            after_bound=late.decode(errors="replace")[-200:],
+        )
     if mode == "replay":
         first = elapsed
     return code, out.decode(errors="replace"), err.decode(errors="replace"), first
@@ -456,9 +483,18 @@ def behaviour_findings(program: str | None, tag: str, first_only: bool = False) 
             return found
         for signum, status in ((signal.SIGTERM, 42), (signal.SIGINT, 43), (signal.SIGHUP, 44)):
             name = signal.Signals(signum).name
-            code, out, err, _ = _run_supervisor(program, "signal", base, bin_dir, send=signum)
+            timings: dict[str, object] = {}
+            code, out, err, _ = _run_supervisor(
+                program, "signal", base, bin_dir, send=signum, timings=timings
+            )
             if f"got {name}" not in out or code != status:
-                found.append(f"{tag}: {name} is not forwarded to the child ({code}, {out!r})")
+                # FTF-R008-P3a-F1: the phases (ready, sent, ended; whether the bound was reached
+                # and the run killed), what came after the bound, and the supervisor's stderr, so
+                # a slow run and a lost signal read differently.
+                found.append(
+                    f"{tag}: {name} is not forwarded to the child ({code}, {out!r}; phases "
+                    f"{timings}; stderr tail {err[-300:]!r})"
+                )
                 if first_only:
                     return found
         if first_only and found:
