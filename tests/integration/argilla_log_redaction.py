@@ -51,7 +51,7 @@ CHILDREN = {
     "worker": '["python", "-m", "argilla_server", "worker", "--num-workers", "1"]',
 }
 LAUNCHES = {
-    "migrate": '\tSOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+    "migrate": '\tforwarding env SOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
     "server": '\tSOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
     "worker": '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
 }
@@ -239,6 +239,141 @@ def _pid1_escalation(
     return proc.returncode, time.monotonic() - began, err.decode(errors="replace")[-300:]
 
 
+# FTF-R008-P3a-F2: the start script as PID 1, stopped during a step before its final exec.
+STOP_BOUND = 20
+_STEP_STAND_IN = r"""
+import os, signal, sys, time
+args = sys.argv[1:]
+step = {("-m", "argilla_server", "database", "migrate"): "migrate", ("-",): "owner"}.get(tuple(args))
+if step is None:  # the supervisor itself and the script's URL quoting: the real interpreter
+    os.execv(os.environ["SOVRA_REAL_PYTHON"], [os.environ["SOVRA_REAL_PYTHON"], *args])
+if step == "owner":
+    # The owner step's own program runs up to its first argilla_server import (its signal set-up),
+    # read from stdin as the real `python -` reads it.
+    exec(sys.stdin.read().split("from argilla_server", 1)[0])
+if step != os.environ.get("FAKE_STOP_AT"):
+    sys.exit(0)  # a step that is not the one stopped succeeds at once
+with open(os.environ["FAKE_STEP_LOG"], "a") as log:
+    log.write(step + "\n")
+# The stop arrives at the container's PID 1 -- the start script -- while this step runs. It is
+# sent from inside the namespace: the kernel drops it the same way when PID 1 has no handler.
+os.kill(1, int(os.environ["FAKE_STOP_SIGNAL"]))
+time.sleep(HANG_SECONDS)
+sys.exit(0)
+""".replace("HANG_SECONDS", str(STOP_BOUND + 10))
+_STOP_SECRETS = (
+    "sovra_db_argilla",
+    "sovra_redis_argilla",
+    "sovra_opensearch_argilla",
+    "sovra_argilla_auth_secret_key",
+)
+
+
+def stop_during_step(script: str, step: str, signum: int) -> tuple[int | None, float, str, str]:
+    """Run the start script (`server`) as PID 1 of a new PID and mount namespace (`unshare`, as
+    root or through `sudo -n` on a CI runner) with its Secret files on a private /run and a
+    stand-in for the named step (`migrate` or `owner`) that sends `signum` to PID 1 and then
+    hangs. Return the exit status (None if still running after STOP_BOUND seconds, then stopped),
+    the seconds taken, the steps the stand-in saw and the error output."""
+    with tempfile.TemporaryDirectory(prefix="sovra-p3a-f2-") as tmp:
+        root = Path(tmp)
+        (root / "start.sh").write_text(script, encoding="utf-8")
+        secrets_dir = root / "secrets"
+        secrets_dir.mkdir()
+        for name in _STOP_SECRETS:
+            (secrets_dir / name).write_text(_password(), encoding="utf-8")
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "python"
+        stand_in.write_text(f"#!{sys.executable}\n{_STEP_STAND_IN}", encoding="utf-8")
+        stand_in.chmod(0o755)
+        log = root / "steps"
+        log.touch()
+        wrapper = (
+            'mount -t tmpfs tmpfs /run && mkdir /run/secrets && cp "$1"/* /run/secrets/ '
+            '&& exec /bin/bash "$2" server'
+        )
+        launch = [] if os.geteuid() == 0 else ["sudo", "-n", "-E"]
+        env = {
+            **os.environ,
+            "SOVRA_REAL_PYTHON": sys.executable,
+            "FAKE_STOP_AT": step,
+            "FAKE_STOP_SIGNAL": str(int(signum)),
+            "FAKE_STEP_LOG": str(log),
+            # The settings the chart's pod spec gives (the compose script reads none of them).
+            "PGSSLMODE": "verify-full",
+            "PGSSLROOTCERT": "/etc/sovra/placement-ca/ca.crt",
+            "SOVRA_DB_HOST": "postgres",
+            "SOVRA_DB_PORT": "5432",
+        }
+        path = f"PATH={bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        began = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                [
+                    *launch,
+                    "env",
+                    path,
+                    "unshare",
+                    "--pid",
+                    "--fork",
+                    "--mount",
+                    "--kill-child",
+                    "/bin/bash",
+                    "-c",
+                    wrapper,
+                    "wrapper",
+                    str(secrets_dir),
+                    str(root / "start.sh"),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+        except OSError as e:
+            return None, 0.0, "", f"cannot start a PID namespace: {e}"
+        try:
+            _out, err = proc.communicate(timeout=STOP_BOUND)
+            code: int | None = proc.returncode
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                _out, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                _out, err = proc.communicate()
+            code = None
+        took = time.monotonic() - began
+        return code, took, log.read_text(encoding="utf-8"), err.decode(errors="replace")[-300:]
+
+
+STOP_CASES: tuple[tuple[str, int], ...] = (
+    ("migrate", signal.SIGTERM),
+    ("migrate", signal.SIGHUP),
+    ("owner", signal.SIGTERM),
+    ("owner", signal.SIGINT),
+)
+
+
+def stop_findings(
+    script: str, tag: str, cases: tuple[tuple[str, int], ...] = STOP_CASES
+) -> list[str]:
+    """FTF-R008-P3a-F2: a stop during the migration or the owner step ends the start script
+    (PID 1) with 128 + the signal within the bound, instead of being dropped until SIGKILL."""
+    found = []
+    for step, signum in cases:
+        name = signal.Signals(signum).name
+        code, took, steps, err = stop_during_step(script, step, signum)
+        if steps.split() != [step]:
+            found.append(f"{tag}: the {step} step was not reached ({code}, {steps!r}, {err!r})")
+        elif code != 128 + signum:
+            found.append(
+                f"{tag}: {name} during the {step} step did not end the start script with "
+                f"{128 + signum} ({code} after {took:.1f}s, {err!r})"
+            )
+    return found
+
+
 def _run_supervisor(
     program: str,
     mode: str,
@@ -360,28 +495,80 @@ def _password() -> str:
 
 
 def blocking_wait_findings(program: str, tag: str) -> list[str]:
-    """FTF-R008-P3a-F1: every waitpid in the supervisor polls (os.WNOHANG). A blocking waitpid
-    loses a signal that lands between the interpreter's last signal check and the system call:
-    the C handler only sets a flag, the call does not return, and the child is never told. The
-    window is too narrow to hit on demand, so it is pinned here on the program itself."""
+    """FTF-R008-P3a-F1/F2: the supervisor never blocks waiting for a child. A blocking wait loses
+    a signal that lands between the interpreter's last signal check and the system call: the C
+    handler only sets a flag, the call does not return, and the child is never told. The window
+    is too narrow to hit on demand, so it is pinned on the program itself: every wait is a direct
+    `os.waitpid(..., os.WNOHANG)` call (no os.wait/wait3/wait4, no waitpid by another name), and
+    every loop that polls sleeps between polls (0.01-0.5 s: no busy spin, a bounded delay)."""
     try:
         tree = ast.parse(program)
     except SyntaxError:
         return []
     found = []
+    polls: set[int] = set()
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "waitpid"
-        ):
-            flags = node.args[1] if len(node.args) > 1 else None
-            if not (isinstance(flags, ast.Attribute) and flags.attr == "WNOHANG"):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "waitpid":
+                flags = node.args[1] if len(node.args) > 1 else None
+                if (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "os"
+                    and isinstance(flags, ast.Attribute)
+                    and isinstance(flags.value, ast.Name)
+                    and flags.value.id == "os"
+                    and flags.attr == "WNOHANG"
+                ):
+                    polls.add(id(node))
+                    continue
                 found.append(
                     f"{tag}: the supervisor blocks in waitpid (line {node.lineno}), where a "
                     "signal that lands just before the call is not forwarded until the child "
                     "exits"
                 )
+    for node in ast.walk(tree):
+        name = None
+        if isinstance(node, ast.Attribute) and node.attr in ("wait", "wait3", "wait4", "waitpid"):
+            if isinstance(node.value, ast.Name) and node.value.id == "os":
+                name = f"os.{node.attr}"
+        elif isinstance(node, ast.Name) and node.id in ("waitpid", "wait3", "wait4"):
+            name = node.id
+        elif isinstance(node, ast.alias) and node.name in ("wait", "wait3", "wait4", "waitpid"):
+            name = node.name
+        if name is None:
+            continue
+        parent_ok = any(
+            isinstance(call, ast.Call) and call.func is node and id(call) in polls
+            for call in ast.walk(tree)
+        )
+        if not parent_ok:
+            found.append(
+                f"{tag}: the supervisor waits for a child other than by polling os.waitpid "
+                f"with os.WNOHANG ({name}, line {getattr(node, 'lineno', '?')})"
+            )
+    for loop in ast.walk(tree):
+        if not isinstance(loop, ast.While):
+            continue
+        inner = [n for stmt in loop.body for n in ast.walk(stmt)]
+        if not any(id(n) in polls for n in inner):
+            continue
+        sleeps = [
+            n.args[0].value
+            for n in inner
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "sleep"
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "time"
+            and n.args
+            and isinstance(n.args[0], ast.Constant)
+            and isinstance(n.args[0].value, int | float)
+        ]
+        if not any(0.01 <= value <= 0.5 for value in sleeps):
+            found.append(
+                f"{tag}: the supervisor's wait loop at line {loop.lineno} polls without a "
+                f"0.01-0.5 s sleep between polls ({sleeps}): a busy spin or an unbounded delay"
+            )
     return found
 
 
@@ -611,6 +798,21 @@ PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
         "a blocking waitpid in the main loop (P3a-F1)",
         "        pid, raw_status = os.waitpid(-1, os.WNOHANG)\n",
         "        pid, raw_status = os.waitpid(-1, 0)\n",
+    ),
+    (
+        "waitpid called by another name (P3a-F2)",
+        "        pid, raw_status = os.waitpid(-1, os.WNOHANG)\n",
+        "        wait = os.waitpid\n        pid, raw_status = wait(-1, 0)\n",
+    ),
+    (
+        "os.wait() in the main loop (P3a-F2)",
+        "        pid, raw_status = os.waitpid(-1, os.WNOHANG)\n",
+        "        pid, raw_status = os.wait()\n",
+    ),
+    (
+        "the main loop polls in a busy spin (P3a-F2)",
+        "        time.sleep(0.05)\n        continue\n",
+        "        continue\n",
     ),
     (
         "a signal before the child not replayed",

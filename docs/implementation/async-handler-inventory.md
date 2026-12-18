@@ -625,3 +625,34 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 - FTF-LOOP2N-1-F1: route every Argilla-reaching review handler through the same gate, so one stuck Argilla cannot drain the shared limiter. That covers `create_queue` and `create_export` (FTF-LOOP1B2, shared limiter) and the plain-`def` review handlers (sync_reviewers, reconcile, revoke, and the three from LOOP1A).
 - FTF-LOOP2N-1-F3 (found by the pre-review): `ensure_reviewer_identity`'s conflict poll (1 s) is shorter than the winner's OpenBao write (5 s timeout), so a concurrent first respond can be refused 403. Fix: make the poll window cover the write, or answer an exhausted poll with a transient 503. Separately, and not caused by the move: a failed OpenBao write after Argilla's `create_user` leaves an orphan Argilla user, and that reviewer's later responds answer 403.
 - FTF-LOOP2N-1-F2: `respond` keeps its database session, and one PostgreSQL connection idle in a transaction (measured in H), open across the scope's DNS lookup and OpenBao read inside `scope_endpoint`. Moving those calls after the session closes changes the read order, so it is a separate decision.
+
+## FTF-LOOP2N-1-F1: every Argilla-reaching review handler on the one Argilla gate
+
+**Change.**
+- `create_queue` and `create_export` (off the loop on the shared default limiter since FTF-LOOP1B2) now make their one off-loop call through `run_argilla_off_loop`.
+- `list_items`, `reconcile` and `sync_reviewers` (plain `def` since FTF-LOOP1A, so on FastAPI's shared threadpool) are now `async def`. Each parses its query on the loop, then makes one `await run_argilla_off_loop(_<name>_off_loop, ...)` call holding the old body unchanged.
+- With `respond` (FTF-LOOP2N-1), all six review handlers that reach Argilla, OpenBao or DNS share the gate's 8 threads and 30 s wait, so one stuck Argilla can never drain the shared limiter. No review route awaits `run_in_threadpool` any more.
+- Counts:
+  - 151 routes, 134 `async def` handlers: 33 `awaits_then_blocks`, 0 `awaits_then_net`, 70 `no_await_db`, 0 `no_await_net`, 31 `truly_async`;
+  - `DEF_HANDLERS` pins 7 network-reaching plain `def` handlers (was 10).
+
+**F3: a concurrent first respond is retryable, never refused.**
+- An exhausted conflict poll in `ensure_reviewer_identity` now raises `ReviewerIdentityPendingError`, an `ArgillaIdentityError`, so other callers are unchanged.
+- `respond` and `sync_reviewers` answer it as 503 `reviewer_identity_pending` with `Retry-After: 5`, the winner's OpenBao write timeout. Every other identity-store error is still 403 `reviewer_not_authorized`.
+- The code, and `argilla_capacity_exhausted` (the gate's 503, unlisted until now), are in the routes' `ERROR_STATUS`, in `x-review-queue-error-status` and `x-review-export-error-status` (05-interface.yaml), and in the review screen's copy (en and ar).
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2n1_f1.py`:
+  - S: the six gated handlers, and no `run_in_threadpool` in the review route modules;
+  - P: the exhausted poll raises the pending error and never writes OpenBao;
+  - R: the 503 mapping for `respond` and `sync_reviewers`, while every other identity error stays 403.
+- `tests/integration/test_ftf_loop2n1_f1_off_loop.py`:
+  - H: each moved handler with OpenBao held, while another organization is answered in about 0.01 s;
+  - K: four held responds and four held queue creates fill the one gate, and an item read answers 503 `argilla_capacity_exhausted` at the wait while a shared-limiter project create answers 201;
+  - R: two first responds race against a local Argilla and OpenBao (the winner's key write held 3 s). The loser answers 503 `reviewer_identity_pending` with Retry-After 5 after its 1 s poll, the winner is not refused, and one identity row is written.
+
+**Trade-off, recorded.** The gate's 8 slots are process-wide, across organizations. `create_export` holds a slot through its storage work, and `sync_reviewers` holds one for every member's Argilla calls (30 s client timeout each). So eight concurrent exports or syncs, from one tenant, make every tenant's `list_items` and `respond` answer 503 `argilla_capacity_exhausted` after 30 s. That is visible and bounded (Law 17) and was approved as designed. Follow-up FTF-LOOP2N-1-F5: a sub-limit for the bulk admin handlers, or per-organization fairness, and a `Retry-After` on the gate's 503.
+
+**Follow-ups.**
+- FTF-LOOP2N-1-F2: still open (`respond`'s session held across the scope's DNS lookup and OpenBao read).
+- FTF-LOOP2N-1-F4: if the winner's OpenBao write fails after Argilla's `create_user`, the Argilla user is left without an identity row. That reviewer's later responds meet a create conflict and an empty poll, and now answer 503 `reviewer_identity_pending` again and again rather than 403. This predates the move; the user needs cleaning up, or adopting.

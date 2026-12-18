@@ -196,7 +196,8 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "create_export": _OK, "get_export": _DB, "list_exports": _DB,
         },
         "app/reviews/review_queue_routes.py": {
-            "create_queue": _OK, "get_queue": _DB, "list_queues": _DB, "respond": _OK,
+            "create_queue": _OK, "get_queue": _DB, "list_items": _OK, "list_queues": _DB,
+            "reconcile": _OK, "respond": _OK, "sync_reviewers": _OK,
         },
         "app/target_connectors/agent_manifest_routes.py": {
             "create": _AWB, "get_one": _DB, "list_all": _DB, "lock_endpoint": _AWB,
@@ -233,7 +234,8 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
 }  # fmt: skip
 
 
-# FTF-LOOP1A: the ten handlers that reached the network on the loop, made plain `def`. Each must
+# FTF-LOOP1A: the handlers that reached the network on the loop, made plain `def` (ten; the three
+# review handlers moved onto the Argilla gate as `async def` in FTF-LOOP2N-1-F1). Each must
 # still be served, and stay a plain `def` (FastAPI's threadpool), never `async def` again.
 DEF_HANDLERS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -244,9 +246,6 @@ DEF_HANDLERS: frozenset[tuple[str, str]] = frozenset(
         ("app/litellm/connection_routes.py", "validate"),
         ("app/litellm/model_capability_routes.py", "read_capabilities"),
         ("app/litellm/model_catalog_routes.py", "catalog"),
-        ("app/reviews/review_queue_routes.py", "list_items"),
-        ("app/reviews/review_queue_routes.py", "reconcile"),
-        ("app/reviews/review_queue_routes.py", "sync_reviewers"),
     }
 )
 

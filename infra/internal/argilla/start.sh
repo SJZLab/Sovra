@@ -200,10 +200,34 @@ PY
 # connect bound and the health check only: rq sets its own socket timeout above its blocking
 # dequeue (a 5 s one stops it).
 
+# FTF-R008-P3a-F2: until its final exec this shell is the container's PID 1, and the kernel drops
+# a signal sent to a PID 1 that has no handler for it -- a stop during the migration or the owner
+# step was lost until SIGKILL. Each step runs as a child that the shell waits for (a trapped
+# signal interrupts the wait), each of TERM, INT and HUP is forwarded to it, one that came before
+# the child existed is forwarded once it does, and a signalled start ends 128 + the signal once
+# the child is gone. stdin is passed on explicitly (an asynchronous command gets /dev/null).
+forwarding() {
+	local child="" got="" status
+	trap 'got=TERM; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true' TERM
+	trap 'got=INT; [ -z "$child" ] || kill -INT "$child" 2>/dev/null || true' INT
+	trap 'got=HUP; [ -z "$child" ] || kill -HUP "$child" 2>/dev/null || true' HUP
+	"$@" <&0 &
+	child=$!
+	[ -z "$got" ] || kill "-$got" "$child" 2>/dev/null || true
+	while :; do
+		status=0
+		wait "$child" || status=$?
+		kill -0 "$child" 2>/dev/null || break
+	done
+	trap - TERM INT HUP
+	[ -z "$got" ] || exit $((128 + $(kill -l "$got")))
+	return "$status"
+}
+
 case "${1:-}" in
 server)
 	ARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"
-	SOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"
+	forwarding env SOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	# The owner user is created here, not by the upstream start script: that script prints the new
 	# user's API key to the log. Every output of the create step is discarded; an existing owner
 	# is not an error (idempotent restart), any other failure stops the start with a fixed message.
@@ -211,8 +235,10 @@ server)
 	# their Secret files here, never passed on a command line (FTF-R008-P2a2b-F1). It skips an
 	# existing owner (an idempotent restart). Its output names the key, so all of it is discarded;
 	# any failure stops the start with a fixed message.
-	if ! python - > /dev/null 2>&1 <<'PY'
-import asyncio
+	if ! forwarding python - > /dev/null 2>&1 <<'PY'
+import asyncio, signal
+# Started in the background by `forwarding`, which leaves SIGINT ignored: it stops this step again.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 from argilla_server.cli.database.users.create import _create
 from argilla_server.models import UserRole
 def read(name):
