@@ -356,6 +356,12 @@ def test_malformed_input_fails_closed() -> None:
     check(CID, "untrimmed case id raises", raises(lambda: spec(case_ids=(" a",))))
     check(CID, "blank currency raises", raises(lambda: spec(currency=" ")))
     check(CID, "non-spec raises", raises(lambda: aggregate_results(None, [])))
+    check(
+        CID,
+        "an empty string is not an empty result list",
+        raises(lambda: aggregate_results(spec(), "")),
+    )
+    check(CID, "a set of attempts raises", raises(lambda: aggregate_results(spec(), set(full()))))
     check(CID, "string attempts raise", raises(lambda: aggregate_results(spec(), "abc")))
     check(CID, "non-attempt raises", raises(lambda: aggregate_results(spec(), [object()])))
     check(
