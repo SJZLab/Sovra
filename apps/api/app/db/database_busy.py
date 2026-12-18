@@ -27,6 +27,7 @@ it; a statement that would exceed it fails visibly (Law 17) instead of pinning a
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Final
 
 from fastapi import FastAPI, HTTPException, Request
@@ -144,10 +145,29 @@ _OUTCOME_UNKNOWN = "sovra_commit_outcome_unknown"
 #: written, and the connection is between SQLAlchemy's `commit` event and the end of that commit.
 _WROTE = "sovra_wrote"
 _COMMITTING = "sovra_committing"
-#: Statements that never write table data. Anything else counts as a possible write (a WITH
-#: query, a function call, DDL, raw INSERT/UPDATE/DELETE text, an ORM flush): misreading a write
-#: as a read would send Retry-After on a write that may have landed, so the default is "wrote".
-_READ_ONLY_PREFIXES: Final = ("SELECT", "SHOW", "SAVEPOINT", "RELEASE", "ROLLBACK")
+#: Statements that never write table data: reads, session/transaction-local context (`SET LOCAL`,
+#: `set_config` via SELECT, `RESET`) and transaction control (savepoints, `BEGIN`). Anything else
+#: counts as a possible write (a WITH query, DDL, raw INSERT/UPDATE/DELETE text, an ORM flush):
+#: misreading a write as a read would send Retry-After on a write that may have landed, so the
+#: default is "wrote". No SELECT in this codebase calls a function that writes table data.
+_NON_WRITE_WORDS: Final = frozenset(
+    {"SELECT", "SHOW", "SET", "RESET", "SAVEPOINT", "RELEASE", "BEGIN"}
+)
+_LEADING_NOISE = re.compile(r"(?:\s+|--[^\n]*(?:\n|\Z)|/\*.*?\*/)*", re.S)
+_FIRST_WORDS = re.compile(r"([A-Za-z]+)(?:\s+([A-Za-z]+))?")
+
+
+def statement_may_write(statement: str) -> bool:
+    """FTF-LOOP0-F3: False only for a statement whose first word (after leading whitespace and
+    SQL comments, any case) is a known non-write, or for `ROLLBACK TO`."""
+    rest = _LEADING_NOISE.sub("", statement, count=1)  # the leftmost match is at 0
+    words = _FIRST_WORDS.match(rest)
+    if words is None:
+        return True
+    first, second = words.group(1).upper(), (words.group(2) or "").upper()
+    if first in _NON_WRITE_WORDS:
+        return False
+    return not (first == "ROLLBACK" and second == "TO")
 
 
 @event.listens_for(Engine, "begin")
@@ -162,7 +182,7 @@ def _transaction_began(conn: Connection) -> None:
 def _note_write(
     conn: Connection, _cursor: Any, statement: str, _params: Any, _context: Any, _many: bool
 ) -> None:
-    if not statement.lstrip().upper().startswith(_READ_ONLY_PREFIXES):
+    if statement_may_write(statement):
         conn.info[_WROTE] = True
 
 

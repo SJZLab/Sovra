@@ -644,6 +644,47 @@ def part_c() -> None:
         except BaseException as caught:  # noqa: BLE001
             return caught
 
+    # FTF-LOOP0-F3: which statements may write. Context, savepoint and read statements never do,
+    # whatever their case or leading comments; anything else (WITH included) counts as a write.
+    reads = [
+        "SELECT 1",
+        "  -- note\n select 1",
+        "/* a */ -- b\n\tSelect x FROM t",
+        "SELECT set_config('app.current_organization_id', 'o', true)",
+        "set local statement_timeout = '5s'",
+        "SET app.x = 'y'",
+        "RESET app.x",
+        "SAVEPOINT sa_savepoint_1",
+        "RELEASE SAVEPOINT sa_savepoint_1",
+        "rollback to savepoint sa_savepoint_1",
+        "BEGIN",
+        "SHOW server_version",
+        "SELECT*FROM t",
+    ]
+    writes = [
+        "INSERT INTO t VALUES (1)",
+        "  update t set x = 1",
+        "/* c */ DELETE FROM t",
+        "WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a",
+        "WITH a AS (SELECT 1) SELECT * FROM a",
+        "CREATE TABLE t (x int)",
+        "ROLLBACK",
+        "TRUNCATE t",
+        "",
+        "-- a comment only",
+        "SETTINGS",
+        "selectx",
+    ]
+    misread = [q for q in reads if busy.statement_may_write(q)] + [
+        q for q in writes if not busy.statement_may_write(q)
+    ]
+    check(
+        "C",
+        f"FTF-LOOP0-F3: {len(reads)} read/context statements are non-writes and {len(writes)} "
+        f"others are writes (misread: {misread})",
+        misread == [],
+    )
+
     # A connection that fails a ROLLBACK is invalidated, and a new in-memory database has no
     # tables: each case creates the one it writes to.
     ensure_w = "CREATE TABLE IF NOT EXISTS w (x int)"

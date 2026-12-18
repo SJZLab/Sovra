@@ -485,15 +485,18 @@ def _commit_loss(owner: Any, app_url: str) -> None:
             conn.execute(text(f"DROP FUNCTION IF EXISTS {table}_hold()"))
 
 
-def _commit_loss_before_commit(owner: Any, app_url: str) -> None:
+def _commit_loss_before_commit(owner: Any, app_url: str, org_id: uuid.UUID) -> None:
     """FTF-LOOP0-F3: the backend is terminated after the route's statements and before its
     COMMIT, so the COMMIT itself is what fails on a real PostgreSQL. Only whether the transaction
     may have written decides the answer."""
     import queue
 
     from fastapi.testclient import TestClient
-    from sqlalchemy import Column, Integer
+    from sqlalchemy import Column, Integer, event
     from sqlalchemy.orm import DeclarativeBase
+
+    from app.db.database_busy import statement_may_write as busy_may_write
+    from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 
     table = f"loop0f3_rows_{uuid.uuid4().hex[:8]}"
     with owner.begin() as conn:
@@ -511,6 +514,11 @@ def _commit_loss_before_commit(owner: Any, app_url: str) -> None:
     install_database_busy_handler(app)
     pids: queue.Queue[int] = queue.Queue()
     killed = threading.Event()
+    sent: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _record(_conn: Any, _cur: Any, statement: str, *_rest: Any) -> None:
+        sent.append(statement)
 
     def hand_over_then_commit(session: Session) -> None:
         pids.put(session.execute(text("SELECT pg_backend_pid()")).scalar_one())
@@ -519,9 +527,13 @@ def _commit_loss_before_commit(owner: Any, app_url: str) -> None:
 
     @app.get("/read")
     def read() -> dict[str, int]:
-        with factory() as session:
+        # The real tenant-scoped path: it sets the organization with set_config and commits on
+        # exit; the route also issues a transaction-local SET, as request context does.
+        with tenant_scoped_session_for(factory, TenantContext(org_id)) as session:
+            session.execute(text("SET LOCAL statement_timeout = '30s'"))
             count = session.execute(text(f"SELECT count(*) FROM {table}")).scalar_one()
-            hand_over_then_commit(session)
+            pids.put(session.execute(text("SELECT pg_backend_pid()")).scalar_one())
+            killed.wait(20)
         return {"count": count}
 
     @app.post("/write")
@@ -552,6 +564,7 @@ def _commit_loss_before_commit(owner: Any, app_url: str) -> None:
             ("post", "/write", "database_outcome_unknown", None),
         ):
             killed.clear()
+            sent.clear()
             with ThreadPoolExecutor(1) as pool:
                 killer = pool.submit(terminate)
                 got = getattr(client, method)(path)
@@ -564,6 +577,15 @@ def _commit_loss_before_commit(owner: Any, app_url: str) -> None:
                 and got.json() == {"detail": code}
                 and got.headers.get("retry-after") == retry,
             )
+            if path == "/read":
+                context = [q for q in sent if "set_config" in q or q.startswith("SET LOCAL")]
+                check(
+                    f"R FTF-LOOP0-F3: the GET went through the tenant-scoped session: it sent "
+                    f"{len(context)} context statement(s) (set_config and SET LOCAL) and no write",
+                    any("set_config" in q for q in context)
+                    and any(q.startswith("SET LOCAL") for q in context)
+                    and not any(busy_may_write(q) for q in sent),
+                )
     finally:
         signaller.close()
         engine.dispose()
@@ -622,7 +644,7 @@ def part_r(migration_url: str, app_url: str) -> None:
     _commit_loss(owner, app_url)
     # FTF-LOOP0-F3: a commit lost with a read-only transaction changed nothing (retry is safe);
     # one lost after an ORM flush may have landed (no Retry-After).
-    _commit_loss_before_commit(owner, app_url)
+    _commit_loss_before_commit(owner, app_url, org_id)
 
     # FTF-LOOP0-F2: outside the role guards, the app-level handler answers the same outage: a
     # route that reads the database through the API's own handlers (no guard) on the dead engine.
