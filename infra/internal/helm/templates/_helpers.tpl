@@ -44,6 +44,9 @@ address has at least two colons. */ -}}
 {{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" -}}
 {{- $ip := printf "^(%s(\\.%s){3}|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7})$" $octet $octet -}}
 {{- range $servers }}{{ if not (regexMatch $ip (toString .)) }}{{ fail (printf "clusterDns.nameservers must be IP addresses, not %s" (toString .)) }}{{ end }}{{ end -}}
+{{- /* FTF-H027-J2: never the unspecified (wildcard) address, in any spelling: 0.0.0.0, or an IPv6
+address of zeros and colons only (::, ::0, 0::, 0:0:0:0:0:0:0:0). */ -}}
+{{- range $servers }}{{ if regexMatch "^([0:]+|0\\.0\\.0\\.0)$" (toString .) }}{{ fail (printf "clusterDns.nameservers must not be an unspecified address (%s): a resolver needs a real address" (toString .)) }}{{ end }}{{ end -}}
 dnsPolicy: None
 dnsConfig:
   nameservers: {{ toJson $servers }}
@@ -185,6 +188,13 @@ them contains it. Two CIDRs overlap when their addresses agree on the shorter pr
 {{- $o := splitList "." (index $parts 0) -}}
 {{- $ip := add (mul (atoi (index $o 0)) 16777216) (mul (atoi (index $o 1)) 65536) (mul (atoi (index $o 2)) 256) (atoi (index $o 3)) -}}
 {{- $p := atoi (index $parts 1) -}}
+{{- /* FTF-H027-J2: never a network that contains the unspecified address 0.0.0.0 (0.0.0.0/8 to
+/32): a wildcard, never a destination. A network contains it when its address is below its size. */ -}}
+{{- $span := 1 -}}
+{{- range until (int (sub 32 $p)) }}{{ $span = mul $span 2 }}{{ end -}}
+{{- if lt $ip $span -}}
+{{- fail (printf "%s must not contain the unspecified address 0.0.0.0 (a wildcard, never a destination)" .what) -}}
+{{- end -}}
 {{- range $meta := list (list 2851995648 16 "169.254.0.0/16 (link-local, cloud metadata)" "169.254.0.0/16") (list 1684301000 32 "100.100.100.200 (cloud metadata)" "100.100.100.200") -}}
 {{- $m := min $p (index $meta 1) -}}
 {{- $unit := 1 -}}

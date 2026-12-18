@@ -233,6 +233,118 @@ def dns_problems(helpers: str, production: str, placement: str, runbook: str) ->
     return found
 
 
+# FTF-H027-J2 / J3: the chart's address rules, compiled from the template and judged in Python.
+UNSPECIFIED = ("0.0.0.0", "::", "::0", "0::", "0:0:0:0:0:0:0:0", "0000::0000", "::0:0")
+SPECIFIED = ("10.96.0.53", "::1", "fd00::53", "0.0.0.1", "100.0.0.0", "::10", "2001:db8::1:53")
+NETWORKS = ("10.0.0.0/8", "192.168.1.0/24", "10.20.0.0/16", "255.255.255.255/32", "1.2.3.4/32")
+NOT_NETWORKS = (
+    "256.0.0.0/8",
+    "10.256.0.0/16",
+    "10.0.0.01/32",
+    "010.0.0.0/8",
+    "10.00.0.0/16",
+    "1.2.3/24",
+    "10.0.0.0/7",
+    "10.0.0.0/33",
+    "10.0.0.0/08",
+    "10.0.0.0",
+    " 10.0.0.0/8",
+    "10.0.0.0/8 ",
+)
+
+
+def address_problems(helpers: str, production: str) -> list[str]:
+    """J2: the resolver may not be an unspecified address in any spelling (render rows too);
+    J3: sovra.network's CIDR pattern takes octets 0-255 without leading zeros, /8 to /32 only."""
+    found: list[str] = []
+    unspecified = re.search(
+        r'\{\{- range \$servers \}\}\{\{ if regexMatch "([^"]+)" \(toString \.\) \}\}'
+        r'\{\{ fail \(printf "clusterDns\.nameservers must not be an unspecified address',
+        helpers,
+    )
+    if not unspecified:
+        found.append("the resolver has no unspecified-address refusal")
+    else:
+        rule = re.compile(unspecified.group(1).replace("\\\\", "\\"))
+        found += [f"resolver {a!r} admitted" for a in UNSPECIFIED if not rule.search(a)]
+        found += [f"resolver {a!r} refused as unspecified" for a in SPECIFIED if rule.search(a)]
+    network = re.search(
+        r'\{\{- define "sovra\.network" -\}\}.*?\{\{- \$octet := "([^"]+)" -\}\}\n'
+        r'\{\{- if not \(regexMatch \(printf "([^"]+)" \$octet \$octet\) \$c\) -\}\}',
+        helpers,
+        re.S,
+    )
+    if not network:
+        found.append("sovra.network has no octet-checked CIDR pattern")
+    else:
+        octet = network.group(1)
+        cidr = re.compile(network.group(2).replace("\\\\", "\\") % (octet, octet))
+        found += [f"network {n!r} refused" for n in NETWORKS if not cidr.search(n)]
+        found += [f"network {n!r} admitted" for n in NOT_NETWORKS if cidr.search(n)]
+    span = (
+        "{{- $span := 1 -}}\n"
+        "{{- range until (int (sub 32 $p)) }}{{ $span = mul $span 2 }}{{ end -}}\n"
+        "{{- if lt $ip $span -}}\n"
+        '{{- fail (printf "%s must not contain the unspecified address 0.0.0.0'
+    )
+    if span not in helpers:
+        found.append("sovra.network has no unspecified-network refusal")
+    rows = '        for value in ("0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0")\n'
+    if production.count(rows) != 1:
+        found.append("the render refusals lack the unspecified resolver values")
+    if '"provided.network=0.0.0.0/8"' not in production:
+        found.append("no render row for the network 0.0.0.0/8")
+    return found
+
+
+ADDRESS_FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "helpers",
+        "the unspecified resolver check removed",
+        r'\{\{ if regexMatch "\^\(\[0:\]\+',
+        '{{ if regexMatch "^(x',
+    ),
+    ("helpers", "IPv6 unspecified spellings admitted", r"\^\(\[0:\]\+\|", "^(::|"),
+    ("helpers", "0.0.0.0 admitted as a resolver", r"\|0\\\\\.0\\\\\.0\\\\\.0\)\$", ")$"),
+    (
+        "helpers",
+        "J3: any three digits as a network octet (256 accepted)",
+        r'(?s)(\{\{- define "sovra\.network" -\}\}.*?\{\{- \$octet := )"[^"]+"',
+        r'\1"[0-9]{1,3}"',
+    ),
+    (
+        "helpers",
+        "J3: a leading zero accepted in a network octet",
+        r'(?s)(\{\{- define "sovra\.network" -\}\}.*?\{\{- \$octet := )"[^"]+"',
+        r'\1"0?(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"',
+    ),
+    (
+        "helpers",
+        "J3: a /7 prefix accepted",
+        r"/\(8\|9\|\[12\]\[0-9\]\|3\[0-2\]\)\$",
+        "/(7|8|9|[12][0-9]|3[0-2])$",
+    ),
+    (
+        "helpers",
+        "J2: the unspecified network check removed",
+        r"\{\{- if lt \$ip \$span -\}\}",
+        "{{- if false -}}",
+    ),
+    (
+        "production",
+        "J2: a resolver render row dropped",
+        r'for value in \("0\.0\.0\.0", ',
+        "for value in (",
+    ),
+    (
+        "helpers",
+        "J2: the unspecified network bound off by one",
+        r"if lt \$ip \$span",
+        "if lt (add $ip 1) $span",
+    ),
+]
+
+
 DNS_FAULTS: list[tuple[str, str, str, str]] = [
     ("helpers", "the alternation anchored on one side only", r'printf "\^\(%s', 'printf "(^%s'),
     (
@@ -417,6 +529,17 @@ def main() -> int:
             f"fault -> RED: {description} ({count} match; {reported[:1]})",
             count == 1 and bool(reported),
         )
+    found = address_problems(dns["helpers"], dns["production"])
+    check("FTF-H027-J2J3", f"the chart's address rules hold ({found})", not found)
+    for which, description, pattern, replacement in ADDRESS_FAULTS:
+        mutated, count = re.subn(pattern, replacement, dns[which])
+        texts = {"helpers": dns["helpers"], "production": dns["production"], which: mutated}
+        reported = address_problems(**texts) if count == 1 else []
+        check(
+            "FTF-H027-J2J3-FAULT",
+            f"fault -> RED: {description} ({count} match; {reported[:1]})",
+            count == 1 and bool(reported),
+        )
     table = TABLE.read_text(encoding="utf-8")
     pin_texts = {
         "table": table,
@@ -462,7 +585,13 @@ def main() -> int:
         print("\n".join(FAILURES))
         print(f"FTF-H027-P3c-3c: {len(FAILURES)} failure(s)")
         return 1
-    total = len(CSP_FAULTS) + len(DNS_FAULTS) + len(PINS_FAULTS) + len(TABLE_FAULTS)
+    total = (
+        len(CSP_FAULTS)
+        + len(DNS_FAULTS)
+        + len(ADDRESS_FAULTS)
+        + len(PINS_FAULTS)
+        + len(TABLE_FAULTS)
+    )
     print(f"FTF-H027-P3c-3c: all checks passed ({total} faults RED)")
     return 0
 
