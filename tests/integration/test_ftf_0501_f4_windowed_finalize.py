@@ -162,6 +162,11 @@ def overwritten_between_windows(
     except s3.S3Error as exc:
         gone = exc.status_code == 404
     check("R4 ... and the rejected object is deleted from the store", gone)
+    if not gone:  # leave nothing behind when the rejection failed to delete it
+        try:
+            plain.delete_object(bucket, target.object_key)
+        except s3.S3Error:
+            pass
 
     key = f"tenants/{uuid.uuid4()}/extracts/{uuid.uuid4()}/source"
     _store(plain, bucket, key, original)
@@ -298,7 +303,10 @@ def main() -> None:
         size == len(body) and sha == digest and took > 10,
     )
 
-    overwritten_between_windows(endpoint, credentials, bucket, settings)
+    try:
+        overwritten_between_windows(endpoint, credentials, bucket, settings)
+    except Exception as exc:  # noqa: BLE001 -- reported, and the cleanup below still runs
+        check(f"R4/R5 ran to the end ({type(exc).__name__} {exc})", False)
 
     # leave nothing behind: both objects are 160 MiB
     for key in (copy, target.object_key):
