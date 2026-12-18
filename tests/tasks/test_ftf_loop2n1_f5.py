@@ -76,12 +76,18 @@ async def _scenario(
     async with anyio.create_task_group() as tg:
 
         async def hold(org: uuid.UUID, bulk: bool) -> None:
-            await at.run_argilla_off_loop(held, org=org, bulk=bulk)
+            try:
+                await at.run_argilla_off_loop(held, org=org, bulk=bulk)
+            except HTTPException as exc:  # a holder refused (a leak): recorded, never a hang
+                out.setdefault("holders_refused", []).append(exc.detail)
+                started.release()
 
         for org, bulk in holders:
             tg.start_soon(hold, org, bulk)
         for _ in holders:
-            await anyio.to_thread.run_sync(started.acquire, limiter=anyio.CapacityLimiter(1))
+            await anyio.to_thread.run_sync(
+                lambda: started.acquire(timeout=10), limiter=anyio.CapacityLimiter(1)
+            )
         out["while_held"] = _tokens()
         for org, bulk in probes:
             try:
@@ -117,6 +123,7 @@ def main() -> int:
             f"org A holds 4: its 5th {got['probes'][0]}, org B {got['probes'][1]}; held "
             f"{got['while_held']}; after {got['after']}",
             got["probes"] == [REFUSED, "served"]
+            and "holders_refused" not in got
             and got["while_held"]["gate"] == 4
             and got["after"] == clean,
         )
@@ -127,6 +134,7 @@ def main() -> int:
             f"{got['probes'][1]}, org A interactive {got['probes'][2]}; held "
             f"{got['while_held']}; after {got['after']}",
             got["probes"] == [REFUSED, "served", "served"]
+            and "holders_refused" not in got
             and got["while_held"]["bulk"] == 2
             and got["while_held"]["org_bulk"] == ["1"]
             and got["after"] == clean,
@@ -137,6 +145,7 @@ def main() -> int:
             f"3 bulk slots held (A, A, B): org C bulk {got['probes'][0]}, org C interactive "
             f"{got['probes'][1]}; held {got['while_held']}; after {got['after']}",
             got["probes"] == [REFUSED, "served"]
+            and "holders_refused" not in got
             and got["while_held"]["bulk"] == 3
             and got["after"] == clean,
         )
@@ -153,13 +162,17 @@ def main() -> int:
             async with anyio.create_task_group() as tg:
 
                 async def hold(org: uuid.UUID) -> None:
-                    await at.run_argilla_off_loop(held, org=org)
+                    try:
+                        await at.run_argilla_off_loop(held, org=org)
+                    except HTTPException as exc:
+                        out.setdefault("holders_refused", []).append(exc.detail)
+                        started.release()
 
                 for n in range(8):
                     tg.start_soon(hold, uuid.UUID(int=10 + n % 2))
                 for _ in range(8):
                     await anyio.to_thread.run_sync(
-                        started.acquire, limiter=anyio.CapacityLimiter(1)
+                        lambda: started.acquire(timeout=10), limiter=anyio.CapacityLimiter(1)
                     )
 
                 async def waiting_bulk() -> None:
@@ -183,7 +196,8 @@ def main() -> int:
             "B",
             f"a bulk call waiting on a full gate already holds its bulk and org-bulk tokens "
             f"{got['waiting']}; refused {got['bulk']} it holds none {got['refused']}",
-            got["waiting"]["bulk"] == 1
+            "holders_refused" not in got
+            and got["waiting"]["bulk"] == 1
             and got["waiting"]["org_bulk"] == ["4"]
             and "4" in got["waiting"]["orgs"]
             and got["bulk"] == (503, "argilla_capacity_exhausted")
@@ -226,8 +240,18 @@ def main() -> int:
 
             out: dict[str, Any] = {}
             async with anyio.create_task_group() as tg:
-                tg.start_soon(lambda: at.run_argilla_off_loop(long, org=A, bulk=bulk))
-                await anyio.to_thread.run_sync(long_started.wait, limiter=anyio.CapacityLimiter(1))
+
+                async def hold_long() -> None:
+                    try:
+                        await at.run_argilla_off_loop(long, org=A, bulk=bulk)
+                    except HTTPException:
+                        out["long_refused"] = True
+                        long_started.set()
+
+                tg.start_soon(hold_long)
+                await anyio.to_thread.run_sync(
+                    lambda: long_started.wait(10), limiter=anyio.CapacityLimiter(1)
+                )
                 for _ in range(3):
                     await at.run_argilla_off_loop(lambda: None, org=A, bulk=bulk)
                 refused = 0
@@ -247,7 +271,7 @@ def main() -> int:
                 "L",
                 f"bulk={bulk}: after sequential calls of org A beside a long one, the rest of its "
                 f"share is free ({kept['refused']} refused); after {kept['after']}",
-                kept["refused"] == 0 and kept["after"] == clean,
+                kept["refused"] == 0 and "long_refused" not in kept and kept["after"] == clean,
             )
     finally:
         at.ARGILLA_CAPACITY_WAIT_S = saved
