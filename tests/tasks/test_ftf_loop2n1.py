@@ -10,8 +10,8 @@ unchanged. `run_argilla_off_loop` (app/reviews/argilla_threads.py) runs it on th
 own 8 threads, never on the shared default limiter; a request past the bound waits on the loop for
 at most 30 s, then answers a typed 503 `argilla_capacity_exhausted`.
 
-S  tests/security/async_handler_check.py on the real app: 151 routes, 131 async handlers (33
-   `awaits_then_blocks`, 0 `awaits_then_net`, 70 `no_await_db`, 0 `no_await_net`, 28
+S  tests/security/async_handler_check.py on the real app: 151 routes, 134 async handlers (33
+   `awaits_then_blocks`, 0 `awaits_then_net`, 70 `no_await_db`, 0 `no_await_net`, 31
    `truly_async`), no problem; `respond` is `truly_async`, awaits exactly one
    `run_argilla_off_loop`, whose first argument is the router's plain-`def` `_respond_off_loop`,
    makes no blocking call itself, and that function makes the network calls (scope endpoint,
@@ -88,14 +88,14 @@ def part_s() -> None:
         f"the real app: {walked} routes, {len(found)} async handlers {counts}, problems {problems}",
         walked == 151
         and problems == []
-        and len(found) == len(ahc.ASYNC_HANDLERS) == 131
+        and len(found) == len(ahc.ASYNC_HANDLERS) == 134
         and counts
         == {
             "awaits_then_blocks": 33,
             "awaits_then_net": 0,
             "no_await_db": 70,
             "no_await_net": 0,
-            "truly_async": 28,
+            "truly_async": 31,
         },
     )
     endpoints = {
