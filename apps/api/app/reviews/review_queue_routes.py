@@ -81,6 +81,7 @@ from app.auth.rbac_middleware import (
     RoleLookup,
     default_principal_resolver,
     default_role_lookup,
+    lookup_role_or_outage,
     require_role,
 )
 from app.auth.tenant_isolation_query_guards import TenantContextError, execute_tenant_scoped
@@ -884,7 +885,9 @@ def build_review_queue_router(
                     else:
                         counts["revoked"] += 1
                     continue
-                role = role_lookup(issuer, subject, context.organization_id)
+                # FTF-LOOP0-F2: a database outage during this lookup is a typed 503 (busy or
+                # unavailable), never an untyped 500; any other error surfaces as itself.
+                role = lookup_role_or_outage(role_lookup, issuer, subject, context.organization_id)
                 refused = _converge_reviewer(
                     session_factory,
                     context=context,

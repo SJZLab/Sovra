@@ -35,6 +35,8 @@ const CASES = [
   { name: "server", status: 500, detail: "unexpected_code_xyz" },
   // FTF-LOOP-2-T-W2: the shared text for a database the API cannot reach (FTF-LOOP-0-F1 A5).
   { name: "unavailable", status: 503, detail: "database_unavailable" },
+  // FTF-LOOP0-F2: a connection lost during COMMIT -- check the state before retrying.
+  { name: "outcome", status: 503, detail: "database_outcome_unknown" },
 ] as const;
 const TRY_AGAIN = { en: "Try again", ar: "حاول مرة أخرى" } as const;
 
@@ -103,6 +105,7 @@ describe("[LOOP2TW-BROWSER] real-Chromium §72.5 evidence for the shared busy st
               expect(text).not.toContain("database_busy");
               expect(text).not.toContain("unexpected_code_xyz");
               expect(text).not.toContain("database_unavailable");
+              expect(text).not.toContain("database_outcome_unknown");
               if (c.name === "busy") {
                 expect(await alert.innerText()).toBe(
                   locale === "ar"
@@ -113,6 +116,17 @@ describe("[LOOP2TW-BROWSER] real-Chromium §72.5 evidence for the shared busy st
                   locale === "ar"
                     ? "انتظر بضع ثوانٍ ثم حاول مرة أخرى."
                     : "Wait a few seconds, then try again.",
+                );
+              } else if (c.name === "outcome") {
+                expect(await alert.innerText()).toBe(
+                  locale === "ar"
+                    ? "فقدت الخدمة اتصالها بقاعدة البيانات أثناء الحفظ، لذا لا يمكنها التأكد من حفظ تغييرك."
+                    : "The service lost its database connection while saving, so it cannot tell whether your change was saved.",
+                );
+                expect(await next.innerText()).toContain(
+                  locale === "ar"
+                    ? "تحقّق من الحالة الحالية قبل أن تحاول مرة أخرى."
+                    : "Check the current state before you try again.",
                 );
               } else if (c.name === "unavailable") {
                 expect(await alert.innerText()).toBe(

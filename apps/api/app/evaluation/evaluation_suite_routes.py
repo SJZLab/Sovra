@@ -43,6 +43,7 @@ from app.auth.rbac_middleware import (
     RoleLookup,
     default_principal_resolver,
     default_role_lookup,
+    lookup_role_or_outage,
     require_role,
 )
 from app.auth.tenant_isolation_query_guards import TenantContextError
@@ -144,7 +145,10 @@ def _member_lookup_for(
     identity provider the request itself was authenticated against."""
 
     def _lookup(organization_id: uuid.UUID, subject: str) -> bool:
-        return role_lookup(ctx.principal.issuer, subject, organization_id) is not None
+        # FTF-LOOP0-F2: a database outage during this lookup is a typed 503 (busy or unavailable),
+        # never an untyped 500; any other error surfaces as itself.
+        role = lookup_role_or_outage(role_lookup, ctx.principal.issuer, subject, organization_id)
+        return role is not None
 
     return _lookup
 

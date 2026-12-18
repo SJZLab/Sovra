@@ -16,6 +16,7 @@ import { createElement } from "react";
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
+import { serverFailureText } from "../components/ui/errors";
 import { PHRASES } from "../components/ui/phrases";
 import Home from "../pages/index";
 
@@ -87,6 +88,26 @@ test("[LOOP2TF3-BUSY-AR] in Arabic the banner says it in Arabic, right-to-left",
   expect(banner.textContent).toContain(BUSY.ar);
   expect(banner.textContent).not.toContain(BUSY.en);
 });
+
+// FTF-LOOP0-F2: a sign-in that met a database the API cannot reach lands with
+// login=database_unavailable: the same banner, with the shared server text for that code.
+test.each(["en", "ar"] as const)(
+  "[LOOP2TF3-UNAVAILABLE] login=database_unavailable shows the shared unavailable text (%s)",
+  (locale) => {
+    router.query =
+      locale === "ar"
+        ? { login: "database_unavailable", lang: "ar" }
+        : { login: "database_unavailable" };
+    const { container } = render(createElement(Home));
+    const banner = container.querySelector('[role="alert"]') as HTMLElement;
+    expect(banner).not.toBeNull();
+    expect(banner.getAttribute("data-kind")).toBe("error");
+    expect(banner.textContent).toContain(serverFailureText(503, "database_unavailable", locale));
+    expect(banner.textContent).not.toContain(BUSY[locale]);
+    expect(container.textContent).not.toContain("database_unavailable");
+    expect(router.replace).toHaveBeenCalledTimes(1);
+  },
+);
 
 test.each([
   ["an unknown value", "membership_not_active"],

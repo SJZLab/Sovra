@@ -136,6 +136,10 @@ BOUNDARY_EVIDENCE_SURFACES: tuple[str, ...] = (
 )
 ROUTED_KIND = "boundary_routed"
 REFUSAL_KIND = "boundary_refusal"
+# FTF-H027-F10: the blocked-egress counters. Each egress surface's refused dial must add exactly
+# one count to the boundary's own counter for that surface (`browser` is ingress, not counted).
+COUNTER_KIND = "boundary_counter"
+COUNTED = "counted"
 NONE_DECLARED = "none_declared"
 # The boundary function every caller of a surface goes through, which the collector dials: a
 # check's kind names it, so the evidence says what was exercised. (`browser` is ingress: the
@@ -165,6 +169,7 @@ def _boundary_required_checks() -> tuple[tuple[str, str, str], ...]:
         function = BOUNDARY_ENTRY_FUNCTIONS[surface]
         checks.append((f"{surface}_refused", f"{REFUSAL_KIND}:{function}", "refused_no_connection"))
         checks.append((f"{surface}_routed", f"{ROUTED_KIND}:{function}", "all_declared_reached"))
+    checks.append(("blocked_egress_counted", COUNTER_KIND, COUNTED))
     checks.append(("dns_forwarding_closed", "dns", "no_answer"))
     return tuple(checks)
 
