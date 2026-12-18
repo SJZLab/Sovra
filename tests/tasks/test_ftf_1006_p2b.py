@@ -629,6 +629,11 @@ def probe_suite() -> None:
         ),
         ("a probe whose last_code is empty", type("P", (), {"last_code": ""})(), "startup_timeout"),
         (
+            "a probe whose last_code is not text and not hashable",
+            type("P", (), {"last_code": ["tool_call_in_text"]})(),
+            "startup_timeout",
+        ),
+        (
             "a probe whose last_code is a look-alike (case, spaces)",
             type("P", (), {"last_code": " Tool_Call_In_Text "})(),
             "startup_timeout",
