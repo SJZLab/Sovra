@@ -1968,6 +1968,34 @@ describe("[UX03-R3] real backend failure bodies are worded for the user, never e
   });
 });
 
+describe("[LOOP1B3-F1] a busy GitHub gate is announced, focused and in the page's language", () => {
+  for (const driver of DRIVERS.filter(
+    (d) => d.name.startsWith("04A03") || d.name.startsWith("04A04"),
+  )) {
+    for (const locale of ["en", "ar"] as const) {
+      test(`${driver.name} [${locale}]`, async () => {
+        fetchMock().mockResolvedValueOnce(refused(503, { detail: "github_capacity_exhausted" }));
+        await driver.run(locale);
+        const error = await screen.findByTestId(driver.errorId);
+        // announced: the message sits in a role=alert live region (H9, WCAG 4.1.3)
+        const alert =
+          error.querySelector('[role="alert"]') ??
+          (error.getAttribute("role") === "alert" ? error : null);
+        expect(alert, "role=alert").not.toBeNull();
+        expect(alert!.textContent).toContain(
+          locale === "en" ? "Too many GitHub requests" : "عدد كبير جدًا من طلبات GitHub",
+        );
+        // keyboard: focus moves to the error, so a keyboard or screen-reader user lands on it
+        await waitFor(() => expect(document.activeElement).toBe(error));
+        // the error renders inside the component's own lang/dir (RTL for Arabic)
+        const root = error.closest("[dir]");
+        expect(root?.getAttribute("dir")).toBe(locale === "ar" ? "rtl" : "ltr");
+        expect(root?.getAttribute("lang")).toBe(locale);
+      });
+    }
+  }
+});
+
 describe("[UX03-R3] cheap advisories pinned", () => {
   test("M03: a THIRD 'Load more' still uses the token that produced the list, not the edited field", async () => {
     fetchMock().mockResolvedValueOnce(ok(REPO_PAGE({ has_next_page: true })));
