@@ -1,0 +1,600 @@
+"""FTF-0513-F1 heavy run: the streaming split leakage scan against the in-memory scan at full
+size, its memory at two sizes and its time at N.
+
+    --equivalence      every FTF-0518 test and every FTF-0519-P1 test, with each
+                       `detect_split_leakage` call also run through the streaming scan
+                       (same report and `report_sha256`, or the same error), both proofs green.
+    --planted N        a seeded corpus of N records with planted cross-role near-duplicates:
+                       the streaming report equals the in-memory one.
+    --memory A,B       the two memory bounds at A and B records with --processes workers and
+                       a negligible largest LSH bucket: the scan's traced peak after verification
+                       grows less than SCAN_TRACED_SLACK_BYTES (RSS under a ceiling),
+                       and FTF-0512's verify_manifest peaks at most VERIFY_RATIO_LIMIT x the
+                       manifest's own size; each worker process peaks less than
+                       WORKER_SLACK_BYTES higher.
+    --scale A,B        time, CPU time and peak RSS of a streaming scan of A and of B unrelated
+                       ~2 KiB records (plus planted copies) with --processes workers (default:
+                       the CPUs this process may use, cgroup quota included): every planted copy
+                       found, and the time per record at B within TIME_RATIO_LIMIT of A.
+    --duplicates A,B   one cross-role duplicate group of A and of B copies: the scan stops at
+                       the finding limit and B peaks less than RSS_SLACK_BYTES above A.
+    --json PATH        writes every measurement.
+
+Run: `uv run python3 tests/performance/split_leakage_streaming_test.py --equivalence
+--planted 20000 --memory 10000,200000 --scale 10000,100000 --processes 4 --json reports/x.json`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import resource
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tracemalloc
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+for extra in (ROOT, ROOT / "apps" / "api", ROOT / "tests" / "tasks"):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
+
+import test_ftf_0513_f1 as proof  # noqa: E402
+import test_ftf_0518 as t18  # noqa: E402
+from workers.data import split_leakage_detector as sl  # noqa: E402
+from workers.data import streaming_split_leakage as ss  # noqa: E402
+from workers.data.group_aware_split_engine import SplitRecord, allocate_splits  # noqa: E402
+
+RSS_SLACK_BYTES = 48 << 20  # declared: the larger duplicate group may peak this much higher
+# declared: the scan's traced peak may grow this much. Its largest fixed term is the worker
+# results unpickled but not yet consumed (at most 2 x processes batches of 512, ~21 MiB at the
+# peak), whose fill at the peak moment varies by a few MiB between runs; an O(N) id set adds
+# ~16 MiB at 200k records and fails it.
+SCAN_TRACED_SLACK_BYTES = 8 << 20
+SCAN_RSS_CEILING_BYTES = 128 << 20  # declared: coarse RSS ceiling of the scan after verification
+VERIFY_RATIO_LIMIT = 2.5  # declared: verify_manifest's peak over the manifest's own size
+WORKER_SLACK_BYTES = 8 << 20  # declared: a worker process may peak this much higher
+BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
+TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
+FAILURES: list[str] = []
+
+
+def check(criterion_id: str, description: str, condition: bool) -> None:
+    print(("ok   " if condition else "FAIL ") + f"[{criterion_id}] {description}", flush=True)
+    if not condition:
+        FAILURES.append(f"FAIL [{criterion_id}] {description}")
+
+
+# ----------------------------------------------------------------------------- equivalence
+
+
+def equivalence(work: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    with proof.comparing(work) as comparator:
+        failed = t18.main()
+    check("EQUAL-0518", f"the FTF-0518 proof passes under comparison (exit {failed})", failed == 0)
+    check(
+        "EQUAL-0518",
+        f"{comparator.calls} FTF-0518 scans, streaming == in-memory ({comparator.differences[:3]})",
+        comparator.calls >= 100 and not comparator.differences,
+    )
+    out["ftf_0518"] = {"calls": comparator.calls, "differences": comparator.differences}
+
+    # FTF-0519-P1 drives the store, which imports `detect_split_leakage` by name, so the
+    # comparator is installed before either is imported: every store scan also runs streaming.
+    comparator = proof.Comparator(work)
+    sl.detect_split_leakage = comparator
+    try:
+        import test_ftf_0519_p1 as t19  # noqa: PLC0415
+
+        try:
+            t19.main()
+            passed = True
+        except SystemExit as exc:
+            passed = exc.code in (0, None)
+    finally:
+        sl.detect_split_leakage = proof._IN_MEMORY
+    calls, differences = comparator.calls, comparator.differences
+    check("EQUAL-0519", "the FTF-0519-P1 proof passes under comparison", passed)
+    check(
+        "EQUAL-0519",
+        f"{calls} FTF-0519 store scans, streaming == in-memory ({differences[:3]})",
+        calls >= 5 and not differences,
+    )
+    out["ftf_0519_p1"] = {"calls": calls, "differences": differences}
+    check("EQUAL", "no work directory is left behind", not any(work.iterdir()))
+    return out
+
+
+# --------------------------------------------------------------------------------- planted
+
+
+def planted(total: int, work: Path) -> dict[str, Any]:
+    manifest, records, prior, expected = proof.planted_corpus(total, max(60, total // 100), 513)
+    started = time.monotonic()
+    want = sl.detect_split_leakage(manifest, records, prior_sources=prior, route=t18.ROUTE)
+    in_memory_seconds = time.monotonic() - started
+    started = time.monotonic()
+    got = ss.detect_split_leakage_streaming(
+        manifest, iter(records), prior_sources=prior, route=t18.ROUTE, work_dir=work, processes=4
+    )
+    streaming_seconds = time.monotonic() - started
+    same = sl.report_body(want) == sl.report_body(got) and want.report_sha256 == got.report_sha256
+    check(
+        "PLANTED",
+        f"{len(records)} records: streaming == in-memory ({want.status}/{want.reason_code}, "
+        f"{len(want.findings)} findings)",
+        same,
+    )
+    found = {frozenset({f.record_id_a, f.record_id_b}) for f in got.findings}
+    check(
+        "PLANTED",
+        f"every planted identical-text pair is found ({len(expected & found)}/{len(expected)})",
+        bool(expected) and expected <= found,
+    )
+    return {
+        "records": len(records),
+        "findings": len(got.findings),
+        "status": got.status,
+        "in_memory_seconds": round(in_memory_seconds, 1),
+        "streaming_seconds": round(streaming_seconds, 1),
+        "equal": same,
+    }
+
+
+# ---------------------------------------------------------------------------------- memory
+
+
+def _base36(digest: bytes) -> str:
+    """Letters and digits (a 37-symbol shingle alphabet with the space): random 5-grams then
+    collide so rarely that no record of a 100k corpus reaches the partner cap by chance."""
+    value, out = int.from_bytes(digest, "big"), []
+    while value:
+        value, digit = divmod(value, 36)
+        out.append("0123456789abcdefghijklmnopqrstuvwxyz"[digit])
+    return "".join(out)
+
+
+def unrelated(i: int) -> sl.LeakageRecord:
+    """About 2 KiB of text that shares nothing with any other record, the assistant turn
+    included. (FTF-0518's `synthetic_record` answers "reply <i>" in every record: those few
+    shared shingles win both MinHash rows of some band often enough to form one bucket that
+    passes the partner cap at 100k records, so its corpus saturates by design.)"""
+
+    def words(tag: bytes, count: int) -> str:
+        return " ".join(
+            _base36(hashlib.sha256(b"%s-%d-%d" % (tag, i, j)).digest())[:10] for j in range(count)
+        )
+
+    content = {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": words(b"u", 150)}]},
+            {"role": "assistant", "content": [{"type": "text", "text": words(b"a", 40)}]},
+        ],
+        "metadata": {},
+    }
+    canonical = json.dumps(content, sort_keys=True, separators=(",", ":"))
+    return sl.LeakageRecord(
+        record_id=f"r{i:05d}",
+        content=content,
+        record_sha256=hashlib.sha256(b"raw" + canonical.encode()).hexdigest(),
+        normalized_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+    )
+
+
+def manifest_of(total: int, planted_pairs: int = 0) -> Any:
+    rng = random.Random(total)
+    roles = ("train", "train", "validation", "final_qualification")
+    split_records = [  # a planted copy's source is never in the final suite its copy is in
+        SplitRecord(
+            f"r{i:05d}",
+            (f"g{i}",),
+            preassigned_role="train" if i < planted_pairs else rng.choice(roles),
+        )
+        for i in range(total)
+    ]
+    for p in range(planted_pairs):  # a copy of record p, in the final suite
+        split_records.append(
+            SplitRecord(f"copy{p:05d}", (f"c{p}",), preassigned_role="final_qualification")
+        )
+    return allocate_splits(t18.SPEC, split_records)
+
+
+def stream(total: int, planted_pairs: int = 0) -> Iterator[sl.LeakageRecord]:
+    for i in range(total):
+        yield unrelated(i)
+    for p in range(planted_pairs):
+        source = unrelated(p)
+        yield sl.LeakageRecord(
+            record_id=f"copy{p:05d}",
+            content=source.content,
+            record_sha256=source.record_sha256,
+            normalized_sha256=source.normalized_sha256,
+        )
+
+
+def _cpu_seconds() -> float:
+    """CPU time of this process and of its finished children (the scan's worker processes)."""
+    own, children = (
+        resource.getrusage(w) for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)
+    )
+    return own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime
+
+
+def _status(field: str) -> int:
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith(field + ":"):
+            return int(line.split()[1]) * 1024
+    raise LookupError(field)
+
+
+def measure_duplicates(total: int, work: Path) -> dict[str, Any]:
+    """Peak RSS of a scan of `total` copies of one record, half in train and half in the final
+    suite: one cross-role duplicate group of total^2/4 pairs (the finding limit stops it)."""
+    source = unrelated(0)
+    manifest = allocate_splits(
+        t18.SPEC,
+        [
+            SplitRecord(
+                f"d{i:06d}", (f"g{i}",), preassigned_role=("train", "final_qualification")[i % 2]
+            )
+            for i in range(total)
+        ],
+    )
+
+    def copies() -> Iterator[sl.LeakageRecord]:
+        for i in range(total):
+            yield sl.LeakageRecord(
+                record_id=f"d{i:06d}",
+                content=source.content,
+                record_sha256=source.record_sha256,
+                normalized_sha256=source.normalized_sha256,
+            )
+
+    Path("/proc/self/clear_refs").write_text("5")
+    before = _status("VmRSS")
+    report = ss.detect_split_leakage_streaming(
+        manifest, copies(), route=t18.BLOCKED_ROUTE, work_dir=work
+    )
+    return {
+        "records": total,
+        "status": report.status,
+        "reason_code": report.reason_code,
+        "findings": len(report.findings),
+        "scan_peak_rss_bytes": _status("VmHWM") - before,
+    }
+
+
+class WorkerPeaks(threading.Thread):
+    """The largest VmHWM of this process's children (the worker processes) while it runs.
+    Read from each child's own /proc status: its high-water mark since exec. (The children's
+    `ru_maxrss` is no use here: Linux carries the parent's RSS at fork into it, so it grows with
+    the caller's manifest, not with anything the workers hold.)"""
+
+    def __init__(self) -> None:
+        super().__init__(daemon=True)
+        self.peak = 0
+        self.done = threading.Event()
+
+    def run(self) -> None:
+        while not self.done.wait(0.2):
+            for task in Path("/proc/self/task").iterdir():
+                try:
+                    pids = (task / "children").read_text().split()
+                except OSError:
+                    continue
+                for pid in pids:
+                    try:
+                        status = Path(f"/proc/{pid}/status").read_text()
+                    except OSError:
+                        continue
+                    for line in status.splitlines():
+                        if line.startswith("VmHWM:"):
+                            self.peak = max(self.peak, int(line.split()[1]) * 1024)
+
+    def stop(self) -> int:
+        self.done.set()
+        self.join()
+        return self.peak
+
+
+def measure(
+    total: int, work: Path, processes: int, planted_pairs: int, traced: bool = False
+) -> dict[str, Any]:
+    """One scan in this process: peak RSS above the baseline taken after the manifest is
+    built (the caller's input, not the scan's), and the time. The peak is also split in two:
+    FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller already
+    holds, and the scan itself after it (high-water mark reset in between). It also reports the
+    manifest's own size, the largest LSH bucket and the worker processes' peak RSS."""
+    # The manifest's own size and verify_manifest's peak over it, in Python allocations
+    # (tracemalloc: exact, where RSS deltas depend on what the allocator already holds).
+    tracemalloc.start()
+    manifest = manifest_of(total, planted_pairs)
+    manifest_bytes = tracemalloc.get_traced_memory()[0]
+    tracemalloc.reset_peak()
+    ss._verify_manifest(manifest)
+    verify_traced_peak = tracemalloc.get_traced_memory()[1] - manifest_bytes
+    tracemalloc.stop()
+    parts: dict[str, int] = {}
+    verify, findings = ss._verify_manifest, ss._findings
+
+    def timed_verify(checked: Any) -> None:
+        start = _status("VmRSS")
+        verify(checked)
+        parts["verify_peak_rss_bytes"] = _status("VmHWM") - start
+        Path("/proc/self/clear_refs").write_text("5")
+        parts["after_verify_baseline"] = _status("VmRSS")
+        if traced:  # the scan's own Python allocations from here on (allocator-independent)
+            tracemalloc.start()
+
+    def sized_findings(scan: Any, *args: Any) -> Any:
+        parts["largest_bucket"] = scan.db.execute(
+            "SELECT coalesce(max(c), 0) FROM (SELECT count(*) AS c FROM band GROUP BY k)"
+        ).fetchone()[0]
+        return findings(scan, *args)
+
+    setattr(ss, "_verify_manifest", timed_verify)  # noqa: B010 -- measurement hook
+    setattr(ss, "_findings", sized_findings)  # noqa: B010 -- measurement hook
+    workers = WorkerPeaks()
+    workers.start()
+    try:
+        Path("/proc/self/clear_refs").write_text("5")
+        before = _status("VmRSS")
+        cpu_before = _cpu_seconds()
+        started = time.monotonic()
+        report = ss.detect_split_leakage_streaming(
+            manifest,
+            stream(total, planted_pairs),
+            route=t18.ROUTE,
+            work_dir=work,
+            processes=processes,
+        )
+        seconds = time.monotonic() - started
+        cpu = _cpu_seconds() - cpu_before
+        baseline = parts.pop("after_verify_baseline")
+        after_verify_peak = _status("VmHWM") - baseline
+        if traced:
+            parts["after_verify_traced_peak_bytes"] = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+        ss._verify_manifest, ss._findings = verify, findings
+        worker_peak = workers.stop()
+    found = {
+        frozenset({f.record_id_a, f.record_id_b})
+        for f in report.findings
+        if f.method == "exact_raw"
+    }
+    return {
+        "records": total + planted_pairs,
+        "processes": processes,
+        "status": report.status,
+        "reason_code": report.reason_code,
+        "planted_found": sum(
+            frozenset({f"r{p:05d}", f"copy{p:05d}"}) in found for p in range(planted_pairs)
+        ),
+        "planted": planted_pairs,
+        "seconds": round(seconds, 1),
+        "ms_per_record": round(seconds / (total + planted_pairs) * 1000, 3),
+        "cpu_seconds": round(cpu, 1),
+        "cpu_ms_per_record": round(cpu / (total + planted_pairs) * 1000, 3),
+        "scan_peak_rss_bytes": max(
+            parts["verify_peak_rss_bytes"], baseline - before + after_verify_peak
+        ),
+        "manifest_bytes": manifest_bytes,
+        "verify_traced_peak_bytes": verify_traced_peak,
+        "after_verify_peak_rss_bytes": after_verify_peak,
+        "worker_peak_rss_bytes": worker_peak,
+        **parts,
+    }
+
+
+def measured_in_child(
+    total: int,
+    work: Path,
+    processes: int,
+    planted_pairs: int,
+    duplicates: bool = False,
+    traced: bool = False,
+) -> dict[str, Any]:
+    call = (
+        f"m.measure_duplicates({total}, Path({str(work)!r}))"
+        if duplicates
+        else f"m.measure({total}, Path({str(work)!r}), {processes}, {planted_pairs}, {traced})"
+    )
+    code = (
+        "import json, sys; from pathlib import Path\n"
+        f"sys.path[:0] = {[str(ROOT / 'tests' / 'performance')]!r}\n"
+        "import split_leakage_streaming_test as m\n"
+        f"print(json.dumps({call}))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, cwd=ROOT, timeout=6 * 3600
+    )
+    if done.returncode != 0:
+        return {"records": total, "error": done.stderr[-2000:]}
+    result: dict[str, Any] = json.loads(done.stdout.strip().splitlines()[-1])
+    return result
+
+
+def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]:
+    """The two memory bounds, at two sizes with the same planted copies: peak <=
+    max(verifier, base + c x largest bucket).
+      - The scan after verification: with the largest bucket's term negligible (under 1/16 of
+        SCAN_TRACED_SLACK_BYTES), its Python allocations (tracemalloc) peak less than
+        SCAN_TRACED_SLACK_BYTES higher at the larger size; an O(N) term (a set, dict or list
+        over the records) breaks it. Its RSS stays under SCAN_RSS_CEILING_BYTES.
+      - FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller
+        already holds: its peak is at most VERIFY_RATIO_LIMIT x the manifest's own size.
+      - The worker processes: each worker's own peak grows less than WORKER_SLACK_BYTES."""
+    small, large = (measured_in_child(n, work, processes, 100, traced=True) for n in sizes)
+    ran = all(m.get("status") == "leakage_found" for m in (small, large))
+    check("MEMORY", f"both scans completed ({small.get('status')}, {large.get('status')})", ran)
+    if ran:
+        bucket_bytes = large["largest_bucket"] * BUCKET_MEMBER_BYTES
+        check(
+            "MEMORY",
+            f"the largest LSH bucket ({small['largest_bucket']} -> {large['largest_bucket']} "
+            f"members, {bucket_bytes} B at {BUCKET_MEMBER_BYTES} B each) is under 1/16 of the "
+            "slack, so it cannot hide an O(N) term",
+            bucket_bytes < SCAN_TRACED_SLACK_BYTES // 16,
+        )
+        grow = large["after_verify_traced_peak_bytes"] - small["after_verify_traced_peak_bytes"]
+        check(
+            "MEMORY",
+            f"scan after verification, Python allocations (tracemalloc): {sizes[1]} records "
+            f"peak {grow / 2**20:+.2f} MiB vs {sizes[0]} "
+            f"({small['after_verify_traced_peak_bytes'] / 2**20:.2f} -> "
+            f"{large['after_verify_traced_peak_bytes'] / 2**20:.2f} MiB), declared slack "
+            f"{SCAN_TRACED_SLACK_BYTES / 2**20:.0f} MiB",
+            grow < SCAN_TRACED_SLACK_BYTES,
+        )
+        ceiling = max(r["after_verify_peak_rss_bytes"] for r in (small, large))
+        check(
+            "MEMORY",
+            f"scan after verification, RSS (SQLite and the allocator included): peak "
+            f"{small['after_verify_peak_rss_bytes'] >> 20} / "
+            f"{large['after_verify_peak_rss_bytes'] >> 20} MiB, ceiling "
+            f"{SCAN_RSS_CEILING_BYTES >> 20} MiB",
+            ceiling < SCAN_RSS_CEILING_BYTES,
+        )
+        worker_grow = large["worker_peak_rss_bytes"] - small["worker_peak_rss_bytes"]
+        check(
+            "MEMORY",
+            f"worker processes: {sizes[1]} records peak {worker_grow / 2**20:+.1f} MiB vs "
+            f"{sizes[0]} ({small['worker_peak_rss_bytes'] >> 20} -> "
+            f"{large['worker_peak_rss_bytes'] >> 20} MiB, each worker's own VmHWM), declared "
+            f"slack {WORKER_SLACK_BYTES >> 20} MiB",
+            processes > 1
+            and small["worker_peak_rss_bytes"] > 0
+            and worker_grow < WORKER_SLACK_BYTES,
+        )
+        for run in (small, large):
+            ratio = run["verify_traced_peak_bytes"] / run["manifest_bytes"]
+            check(
+                "MEMORY",
+                f"{run['records']} records: verify_manifest peak "
+                f"{run['verify_traced_peak_bytes'] / 2**20:.1f} MiB is x{ratio:.2f} of the "
+                f"manifest's own {run['manifest_bytes'] / 2**20:.1f} MiB "
+                f"(limit x{VERIFY_RATIO_LIMIT})",
+                ratio <= VERIFY_RATIO_LIMIT,
+            )
+    check("MEMORY", "no work directory is left behind", not any(work.iterdir()))
+    return {
+        "small": small,
+        "large": large,
+        "scan_traced_slack_bytes": SCAN_TRACED_SLACK_BYTES,
+        "scan_rss_ceiling_bytes": SCAN_RSS_CEILING_BYTES,
+        "verify_ratio_limit": VERIFY_RATIO_LIMIT,
+    }
+
+
+def duplicates(sizes: tuple[int, int], work: Path) -> dict[str, Any]:
+    """One cross-role duplicate group at two sizes (route blocked, so the hash methods alone
+    run): the walk stops at the finding limit, and
+    the larger group peaks less than RSS_SLACK_BYTES higher (no list of all its pairs)."""
+    small, large = (measured_in_child(n, work, 1, 0, duplicates=True) for n in sizes)
+    for run in (small, large):
+        check(
+            "DUPLICATES",
+            f"{run.get('records')} copies across roles: {run.get('status')}/"
+            f"{run.get('reason_code')}, {run.get('findings')} findings, peak "
+            f"{int(run.get('scan_peak_rss_bytes', 0)) >> 20} MiB",
+            run.get("findings") == sl.DEFAULT_MAX_FINDINGS,  # the walk stopped at the limit
+        )
+    if "scan_peak_rss_bytes" in small and "scan_peak_rss_bytes" in large:
+        grow = large["scan_peak_rss_bytes"] - small["scan_peak_rss_bytes"]
+        check(
+            "DUPLICATES",
+            f"{sizes[1]} copies peak {grow / 2**20:+.1f} MiB vs {sizes[0]} "
+            f"(declared slack {RSS_SLACK_BYTES >> 20} MiB)",
+            grow < RSS_SLACK_BYTES,
+        )
+    return {"small": small, "large": large}
+
+
+def scale(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]:
+    """Both sizes with the same processes: each finds its planted copies, and the time per
+    record at the larger size is within TIME_RATIO_LIMIT of the smaller (the scan is linear)."""
+    runs = []
+    for total in sizes:
+        planted_pairs = max(10, total // 10_000)
+        result = measured_in_child(total, work, processes, planted_pairs)
+        runs.append(result)
+        check(
+            "SCALE",
+            f"{result.get('records')} records with {processes} processes: "
+            f"{result.get('status')}, {result.get('seconds')} s wall, "
+            f"{result.get('ms_per_record')} ms/record wall, "
+            f"{result.get('cpu_ms_per_record')} CPU-ms/record, "
+            f"peak {int(result.get('scan_peak_rss_bytes', 0)) >> 20} MiB",
+            result.get("status") == "leakage_found",
+        )
+        check(
+            "SCALE",
+            f"every planted copy is found ({result.get('planted_found')}/{planted_pairs})",
+            result.get("planted_found") == planted_pairs,
+        )
+    small, large = runs
+    if "ms_per_record" in small and "ms_per_record" in large:
+        ratio = large["ms_per_record"] / small["ms_per_record"]
+        check(
+            "SCALE",
+            f"time per record is stable: {large['records']} vs {small['records']} records "
+            f"x{ratio:.2f} (limit x{TIME_RATIO_LIMIT})",
+            ratio <= TIME_RATIO_LIMIT,
+        )
+    return {"runs": runs, "time_ratio_limit": TIME_RATIO_LIMIT}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--equivalence", action="store_true")
+    parser.add_argument("--planted", type=int, default=0)
+    parser.add_argument("--memory", default="")
+    parser.add_argument("--scale", default="")
+    parser.add_argument("--duplicates", default="")
+    parser.add_argument("--processes", type=int, default=ss.available_cpus())
+    parser.add_argument("--json", default="")
+    args = parser.parse_args()
+    results: dict[str, Any] = {}
+    work = Path(
+        tempfile.mkdtemp(prefix="ftf-0513-f1-", dir=os.environ.get("RUNNER_TEMP") or Path.home())
+    )
+    work.chmod(0o700)
+    try:
+        if args.equivalence:
+            results["equivalence"] = equivalence(work)
+        if args.planted:
+            results["planted"] = planted(args.planted, work)
+        if args.memory:
+            a, b = (int(x) for x in args.memory.split(","))
+            results["memory"] = memory((a, b), args.processes, work)
+        if args.duplicates:
+            a, b = (int(x) for x in args.duplicates.split(","))
+            results["duplicates"] = duplicates((a, b), work)
+        if args.scale:
+            a, b = (int(x) for x in args.scale.split(","))
+            results["scale"] = scale((a, b), args.processes, work)
+    finally:
+        for path in sorted(work.rglob("*"), reverse=True):
+            path.rmdir() if path.is_dir() else path.unlink()
+        work.rmdir()
+    results["failures"] = FAILURES
+    if args.json:
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    if FAILURES:
+        sys.exit(1)
+    print("FTF-0513-F1 heavy run: all checks passed")
+
+
+if __name__ == "__main__":
+    main()
