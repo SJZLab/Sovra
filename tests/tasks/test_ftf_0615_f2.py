@@ -565,7 +565,11 @@ def part_sweep() -> None:
         early in s3.objects and late in s3.objects and len(s3.prefixes) == 3 and got.deleted == 4,
     )
     # a session scoped to another organization (or none) would read no rows: refused, nothing deleted
-    for label, scoped in (("another organization's", str(other)), ("no organization's", "")):
+    for label, scoped in (
+        ("another organization's", str(other)),
+        ("no organization's", ""),
+        ("not exactly this organization's (capitals, a space)", f" {str(org).upper()}"),
+    ):
         s3 = _SweepS3(objects)
         got = sw.sweep_orphan_artifacts(storage, session(rows, scoped), org, now=now, client=s3)
         check(
