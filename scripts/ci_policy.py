@@ -743,6 +743,9 @@ def cmd_relay_policy(args: argparse.Namespace) -> int:
     problems = relay_violations(
         args.title, args.number, files, spec_diff, fetch_open_prs(args.repo, token), ci_yml
     )
+    too_big = workflow_size_problem(ci_yml[1]) if ci_yml else None
+    if too_big:
+        problems.append(too_big)
     for p in problems:
         print(f"::error::relay-policy: {p}")
     if not problems:
@@ -753,6 +756,22 @@ def cmd_relay_policy(args: argparse.Namespace) -> int:
 
 
 # --- verdict --------------------------------------------------------------------------------
+
+# GOV-F17: GitHub refuses a workflow file over about 512,000 bytes (at 513,188 bytes ci.yml got a
+# run with no jobs; 511,678 ran), and a refused workflow runs nothing at all, so it cannot report
+# why. The verdict and relay-policy refuse ci.yml well before that, with the reason in the log.
+WORKFLOW_BYTE_CAP = 480_000
+
+
+def workflow_size_problem(workflow_text: str, cap: int = WORKFLOW_BYTE_CAP) -> str | None:
+    size = len(workflow_text.encode("utf-8"))
+    if size <= cap:
+        return None
+    return (
+        f"{CI_WORKFLOW} is {size:,} bytes, over the {cap:,}-byte cap (GitHub refuses a workflow "
+        "over about 512,000 bytes and then runs no job at all): move long comments to "
+        "docs/ci/JOBS.md or shorten step names"
+    )
 
 
 def workflow_jobs(workflow_text: str) -> list[str]:
@@ -832,6 +851,9 @@ def cmd_verdict(args: argparse.Namespace) -> int:
     expected = [j for j in workflow_jobs(workflow) if j != args.self_job]
     is_relay = is_relay_title(args.title)
     problems, exempt = evaluate(results, expected, args.scope, is_relay)
+    too_big = workflow_size_problem(workflow)
+    if too_big:
+        problems.append(too_big)
     env = os.environ
     record = {
         "verdict": "fail" if problems else "pass",
