@@ -34,8 +34,9 @@ Order of `stage_candidate`, each refusal typed:
    `failed`;
 6. the evidence's SHA-256 binds (deployment, serving config SHA-256, gateway model id, alias, the
    run's nonce, the answering model, the tool verdict);
-7. `qualified` is committed in ONE transaction that locks the staging (FOR UPDATE), the
-   deployment and the binding (FOR SHARE), finds them unchanged, locks the version's artifact and
+7. `qualified` is committed in ONE transaction that locks the staging (FOR UPDATE) and the
+   deployment (FOR SHARE), re-reads the binding (never row-locked: FTF-1006-P3a-F2 keeps that
+   table's only lock on registration), finds them unchanged, locks the version's artifact and
    active role assignments (FOR SHARE: a revocation either committed before or waits for this
    commit) and re-runs the serving gate (`qualify_staging`); any drift or a gate refusal there
    leaves it `failed` with that reason.
