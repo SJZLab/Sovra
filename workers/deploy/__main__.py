@@ -55,6 +55,7 @@ if str(_ROOT / "apps" / "api") not in sys.path:
 
 from packages.security.content_free_telemetry import TelemetryEvent  # noqa: E402
 
+from workers import effect_gate  # noqa: E402
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (  # noqa: E402
     ServingController,
     ServingHealth,
@@ -630,6 +631,11 @@ def _main(
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
+        if args.command == "start" or vars(args).get("registering"):
+            # FTF-1603-P1: a restored system is paused; nothing is started or registered
+            paused = effect_gate.refuse_if_paused(environ, organization_id)
+            if paused is not None:
+                return paused
         if vars(args).get("gateway"):
             return _gateway_command(args, environ, organization_id, project_id, gateway_options)
         if environ.get("SOVRA_SERVING_PROVIDER", "local_nvidia") == "byoc_kubernetes":

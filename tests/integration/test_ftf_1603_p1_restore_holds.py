@@ -149,7 +149,9 @@ def refused(conn: Connection, sql: str, params: dict[str, Any] | None = None) ->
 
 def as_role(conn: Connection, role: str, label_org: uuid.UUID) -> None:
     conn.execute(text(f'SET LOCAL ROLE "{role}"'))
-    conn.execute(text("SELECT set_config('app.current_organization_id', :o, true)"), {"o": str(label_org)})
+    conn.execute(
+        text("SELECT set_config('app.current_organization_id', :o, true)"), {"o": str(label_org)}
+    )
 
 
 def _insert_sql(org: uuid.UUID, restore: uuid.UUID) -> str:
@@ -225,7 +227,9 @@ def probe_no_delete(w: World) -> bool:
         by_owner = refused(conn, f"DELETE FROM {TABLE} WHERE restore_id = :r", {"r": str(restore)})
     with w.owner.begin() as conn:
         as_role(conn, OPERATOR, w.org["a"])
-        by_operator = refused(conn, f"DELETE FROM {TABLE} WHERE restore_id = :r", {"r": str(restore)})
+        by_operator = refused(
+            conn, f"DELETE FROM {TABLE} WHERE restore_id = :r", {"r": str(restore)}
+        )
     w.release("a", restore)
     return by_owner and by_operator
 
@@ -270,18 +274,29 @@ def probe_identity_change(w: World) -> bool:
 def section_gate(w: World) -> None:
     check("H1 an organization with no hold is not paused", w.gate("a") is None)
     restore = w.place("a")
-    check("H1 a placed hold pauses its organization: effects_paused_after_restore", w.gate("a") == "effects_paused_after_restore")
+    check(
+        "H1 a placed hold pauses its organization: effects_paused_after_restore",
+        w.gate("a") == "effects_paused_after_restore",
+    )
     check("H1 another organization is not paused by it", w.gate("b") is None)
     second = w.place("a")
     w.release("a", restore)
-    check("H1 releasing one of two holds leaves the organization paused", w.gate("a") == "effects_paused_after_restore")
+    check(
+        "H1 releasing one of two holds leaves the organization paused",
+        w.gate("a") == "effects_paused_after_restore",
+    )
     w.release("a", second)
     check("H1 releasing every hold lifts the pause", w.gate("a") is None)
     with tenant_scoped_session_for(w.app, w.ctx("a")) as s:
         holds = eh.holds_of(s, w.org["a"])
     done = [h for h in holds if h.restore_id == restore]
-    check("H1 the status read-back shows the release, who released it and the evidence digest",
-          len(done) == 1 and done[0].released and done[0].released_by == "operator" and done[0].release_evidence_sha256 == EVIDENCE)
+    check(
+        "H1 the status read-back shows the release, who released it and the evidence digest",
+        len(done) == 1
+        and done[0].released
+        and done[0].released_by == "operator"
+        and done[0].release_evidence_sha256 == EVIDENCE,
+    )
     try:
         w.place("a", restore)
         dup = False
@@ -295,12 +310,21 @@ def section_gate(w: World) -> None:
         unreadable = None
     except eh.EffectHoldUnreadable as exc:
         unreadable = exc.code
-    check("H1 an unreachable database is effect_hold_unreadable, never 'released'", unreadable == "effect_hold_unreadable")
-    check("H1 a worker with no database configured has no hold to read", eh.assert_effects_released_from_environment({}, w.org["a"]) is None)
+    check(
+        "H1 an unreachable database is effect_hold_unreadable, never 'released'",
+        unreadable == "effect_hold_unreadable",
+    )
+    check(
+        "H1 a worker with no database configured has no hold to read",
+        eh.assert_effects_released_from_environment({}, w.org["a"]) is None,
+    )
 
 
 def section_privileges(w: World) -> None:
-    check("H2 sovra_app can read a hold but INSERT, UPDATE and DELETE are refused", probe_app_cannot_write(w))
+    check(
+        "H2 sovra_app can read a hold but INSERT, UPDATE and DELETE are refused",
+        probe_app_cannot_write(w),
+    )
     with w.owner.begin() as conn:
         row = conn.execute(
             text(
@@ -311,9 +335,14 @@ def section_privileges(w: World) -> None:
             ),
             {"t": TABLE, "op": OPERATOR},
         ).one()
-    check("H2 the privilege catalog: app SELECT only; operator may UPDATE released_at and never DELETE or backup_id",
-          tuple(row) == (True, False, False, False, False, False, True))
-    check("H2 neither the operator nor the owner can DELETE a hold (the guard refuses the owner too)", probe_no_delete(w))
+    check(
+        "H2 the privilege catalog: app SELECT only; operator may UPDATE released_at and never DELETE or backup_id",
+        tuple(row) == (True, False, False, False, False, False, True),
+    )
+    check(
+        "H2 neither the operator nor the owner can DELETE a hold (the guard refuses the owner too)",
+        probe_no_delete(w),
+    )
 
 
 def section_guard(w: World) -> None:
@@ -323,16 +352,24 @@ def section_guard(w: World) -> None:
 
 
 def section_isolation(w: World) -> None:
-    check("H4 another organization cannot read a hold and cannot place one for this organization", probe_isolation(w))
+    check(
+        "H4 another organization cannot read a hold and cannot place one for this organization",
+        probe_isolation(w),
+    )
     with w.owner.begin() as conn:
         forced = conn.execute(
-            text("SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = :t"), {"t": TABLE}
+            text("SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = :t"),
+            {"t": TABLE},
         ).one()
         policies = conn.execute(
             text("SELECT policyname, qual FROM pg_policies WHERE tablename = :t"), {"t": TABLE}
         ).all()
-    check("H4 row-level security is enabled and forced, with exactly one non-allow-all policy",
-          tuple(forced) == (True, True) and len(policies) == 1 and "true" != str(policies[0][1]).strip("() ").lower())
+    check(
+        "H4 row-level security is enabled and forced, with exactly one non-allow-all policy",
+        tuple(forced) == (True, True)
+        and len(policies) == 1
+        and "true" != str(policies[0][1]).strip("() ").lower(),
+    )
 
 
 def section_checks(w: World) -> None:
@@ -353,7 +390,10 @@ def section_checks(w: World) -> None:
             f"INSERT INTO {TABLE} (organization_id, restore_id, backup_id, created_by) "
             f"VALUES ('{w.org['a']}', '{uuid.uuid4()}', '', 'seed')",
         )
-    check("H5 a half-released row, a malformed evidence digest and an empty backup id are each refused", half and bad_digest and empty_backup)
+    check(
+        "H5 a half-released row, a malformed evidence digest and an empty backup id are each refused",
+        half and bad_digest and empty_backup,
+    )
 
 
 def section_faults(w: World) -> None:
@@ -363,10 +403,18 @@ def section_faults(w: World) -> None:
     release_clause = "OR OLD.released_at IS NOT NULL OR NEW.released_at IS NULL"
     assert release_clause in guard_src
     faults: list[tuple[str, list[str], Callable[[World], bool]]] = [
-        ("guard trigger removed", [f"DROP TRIGGER {MIG.GUARD} ON {TABLE}"], probe_second_release_refused),
+        (
+            "guard trigger removed",
+            [f"DROP TRIGGER {MIG.GUARD} ON {TABLE}"],
+            probe_second_release_refused,
+        ),
         (
             "second-release clause removed",
-            [guard_src.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION").replace(release_clause, "")],
+            [
+                guard_src.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION").replace(
+                    release_clause, ""
+                )
+            ],
             probe_second_release_refused,
         ),
         (
@@ -380,10 +428,26 @@ def section_faults(w: World) -> None:
             ],
             probe_no_delete,
         ),
-        ("allow-all policy", [f"CREATE POLICY allow_all ON {TABLE} FOR ALL USING (true) WITH CHECK (true)"], probe_isolation),
-        ("INSERT granted to sovra_app", [f'GRANT INSERT ON {TABLE} TO "sovra_app"'], probe_app_cannot_write),
-        ("UPDATE granted to sovra_app", [f'GRANT UPDATE ON {TABLE} TO "sovra_app"'], probe_app_cannot_write),
-        ("DELETE granted to sovra_app", [f'GRANT DELETE ON {TABLE} TO "sovra_app"'], probe_app_cannot_write),
+        (
+            "allow-all policy",
+            [f"CREATE POLICY allow_all ON {TABLE} FOR ALL USING (true) WITH CHECK (true)"],
+            probe_isolation,
+        ),
+        (
+            "INSERT granted to sovra_app",
+            [f'GRANT INSERT ON {TABLE} TO "sovra_app"'],
+            probe_app_cannot_write,
+        ),
+        (
+            "UPDATE granted to sovra_app",
+            [f'GRANT UPDATE ON {TABLE} TO "sovra_app"'],
+            probe_app_cannot_write,
+        ),
+        (
+            "DELETE granted to sovra_app",
+            [f'GRANT DELETE ON {TABLE} TO "sovra_app"'],
+            probe_app_cannot_write,
+        ),
         (
             "insert already-released accepted",
             [
@@ -398,7 +462,11 @@ def section_faults(w: World) -> None:
         ),
         (
             "identity-column clause removed",
-            [guard_src.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION").replace(MIG._CHANGED + " OR OLD", "OLD")],
+            [
+                guard_src.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION").replace(
+                    MIG._CHANGED + " OR OLD", "OLD"
+                )
+            ],
             probe_identity_change,
         ),
     ]

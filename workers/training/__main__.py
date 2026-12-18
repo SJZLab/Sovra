@@ -144,6 +144,7 @@ from typing import Any, Final, cast
 
 from packages.security.content_free_telemetry import TelemetryEvent, emit_event
 
+from workers import effect_gate
 from workers.training import orphan_resource_sweeper as sweeper
 from workers.training import verified_termination as vt
 from workers.training import worker_heartbeat as wh
@@ -779,6 +780,11 @@ def _byoc_kubernetes(
     if args.byoc_run is _byoc_sweep:
         return _byoc_sweep(args, environ)
     try:
+        if args.byoc_run is _byoc_submit:
+            # FTF-1603-P1: a restored system is paused; no job is submitted before its release
+            paused = effect_gate.refuse_if_paused(environ, uuid.UUID(args.organization_id))
+            if paused is not None:
+                return paused
         admission = None
         if args.byoc_run in (_byoc_submit, _byoc_validate):
             admission = AdmissionPolicy(
@@ -1084,6 +1090,11 @@ def _device_lease(
         organization_id = uuid.UUID(args.organization_id)
         if str(organization_id) != args.organization_id:
             raise ValueError("organization id must be a canonical lowercase UUID")
+        if args.lease_run is _lease_provision:
+            # FTF-1603-P1: a restored system is paused; nothing is leased before its release
+            paused = effect_gate.refuse_if_paused(environ, organization_id)
+            if paused is not None:
+                return paused
         store = lease_store or _sql_lease_store(environ, organization_id)
         provider = LocalNvidiaProvider(
             approved_paths=ApprovedLocalPaths.from_environment(environ),
@@ -2227,6 +2238,11 @@ def _training_job_run(
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
 
+    # FTF-1603-P1: a restored system is paused; no trainer starts and no beat is written
+    paused = effect_gate.refuse_if_paused(environ, org)
+    if paused is not None:
+        return paused
+
     def leased_device_uuid() -> str | None:
         try:
             row = LEASE_STORE(environ, org).get(uuid.UUID(args.lease_id))
@@ -2311,6 +2327,11 @@ def _training_job_prepare(
     except ValueError as exc:
         print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
+
+    # FTF-1603-P1: a restored system is paused; no trainer starts and no beat is written
+    paused = effect_gate.refuse_if_paused(environ, org)
+    if paused is not None:
+        return paused
 
     def leased_device_uuid() -> str | None:
         try:

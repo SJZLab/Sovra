@@ -27,6 +27,8 @@ import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from workers import effect_gate
+
 EXIT_RECORDED = 0
 EXIT_USAGE = 2
 EXIT_BLOCKED = 3
@@ -77,6 +79,12 @@ def run_development_suite_command(
     args: argparse.Namespace, environ: Mapping[str, str]
 ) -> tuple[int, dict[str, object]]:
     _api_on_path()
+    if args.model_route is not None:
+        # FTF-1603-P1: a route calls a model through the gateway, a paid effect; a restored
+        # system is paused until its hold is released
+        refusal = effect_gate.refusal_code(environ, args.organization_id)
+        if refusal is not None:
+            return EXIT_BLOCKED, {"status": "BLOCKED", "code": refusal}
     from packages.security.boundary_database import create_platform_engine
     from sqlalchemy.orm import sessionmaker
     from sqlalchemy.pool import NullPool
