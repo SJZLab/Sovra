@@ -276,10 +276,12 @@ class BaseArtifactLoadError(Exception):
 
 
 # FTF-R003-P5c-F3: the layer that refused a store `outside_the_connection_policy`, in the order
-# the fetch checks them: the URL's scheme, then its port (both FTF-H006 shape, before any
-# socket), then the declared private boundary when one is enforced (it pins the address into the
-# declared network), else FTF-H006's own resolved-address check (no private or loopback address).
-REFUSAL_LAYERS: Final = ("scheme", "port", "boundary", "address")
+# the fetch checks them: the URL's scheme, its port, the rest of its shape (userinfo, host; all
+# FTF-H006 shape, before any socket), then the declared private boundary when one is enforced (it
+# pins the address into the declared network), else FTF-H006's own resolved-address check (no
+# private or loopback address). Inferred from the policy and the process's boundary, so it names
+# the layer for the production fetch; an injected fetch may refuse for its own reasons.
+REFUSAL_LAYERS: Final = ("scheme", "port", "shape", "boundary", "address")
 _DENIED_BY_POLICY: Final = "outside_the_connection_policy"
 
 
@@ -291,11 +293,14 @@ def refusal_layer(connection: PrivateS3ConnectionConfig, policy: ConnectionPolic
     if scheme not in policy.allowed_schemes:
         return "scheme"
     try:
-        # The scheme is admitted, so FTF-H006's own shape check can refuse only the port here
-        # (an S3 endpoint URL carries no userinfo and always has a host).
-        validate_url_shape(f"{endpoint.base_url}/", policy)
+        # The port alone, on a host that cannot fail the shape check (no DNS is involved).
+        validate_url_shape(f"{scheme}://port.invalid:{endpoint.port}/", policy)
     except OutboundPolicyError:
         return "port"
+    try:
+        validate_url_shape(f"{endpoint.base_url}/", policy)
+    except OutboundPolicyError:
+        return "shape"  # userinfo in the host, an empty or unparseable host
     try:
         enforced = runtime_private_boundary() is not None
     except PrivacyBoundaryError:
@@ -308,6 +313,12 @@ def _with_layer(
 ) -> None:
     if exc.reason == _DENIED_BY_POLICY:
         exc.layer = refusal_layer(connection, policy)
+
+
+def _refused_event(event: str, exc: BaseArtifactLoadError) -> str:
+    """The refusal log's message: the event, and the layer when there is one. In the message, not
+    only in `extra`, so a worker with no log formatter still prints it on stderr."""
+    return event if exc.layer is None else f"{event} layer={exc.layer}"
 
 
 def _fail(code: str, reason: str) -> BaseArtifactLoadError:
@@ -716,7 +727,7 @@ def load_base_artifact(
     except BaseArtifactLoadError as exc:
         _with_layer(exc, connection, active_policy)
         _log.warning(
-            "base_artifact_load_refused",
+            _refused_event("base_artifact_load_refused", exc),
             extra={
                 "artifact_id": str(artifact.id),
                 "config_sha256": config.config_sha256,
@@ -758,7 +769,7 @@ def verify_base_artifact(
     except BaseArtifactLoadError as exc:
         _with_layer(exc, connection, active_policy)
         _log.warning(
-            "base_artifact_verify_refused",
+            _refused_event("base_artifact_verify_refused", exc),
             extra={
                 "artifact_id": str(artifact.id),
                 "code": exc.code,

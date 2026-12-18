@@ -28,8 +28,9 @@ store stand-in (the FTF-0706 fixture store behind a loopback HTTP server).
     call, with no policy): the same routed / refused pair, and both commands pass no policy of
     their own;
   - L (FTF-R003-P5c-F3): a refusal `outside_the_connection_policy` also names the layer that
-    refused (`scheme`, `port`, `boundary`, `address`) on the error and in the refusal log, the
-    reason unchanged; pinned pure (L1-L8) and live (every C refusal, V4).
+    refused (`scheme`, `port`, `shape`, `boundary`, `address`) on the error and in the refusal
+    log's message, the reason and the printed result unchanged; pinned pure (L1-L9) and live
+    (every C refusal, V4).
 
 The real SeaweedFS fetch (seam removed) is tests/integration/test_ftf_r003_p5b_prepare_run.py
 `--object-store seaweedfs`, in the CI job `training-prepare-integration`.
@@ -383,6 +384,20 @@ def policy_suite() -> None:
             https_only,
             "address",
         ),
+        (
+            "L6b a padded scheme (` https`) is not an admitted scheme",
+            None,
+            connection(scheme=" https", port=443),
+            https_only,
+            "scheme",
+        ),
+        (
+            "L6c userinfo in the host, scheme and port admitted: the rest of the URL's shape",
+            None,
+            connection(scheme="https", host="u:p@127.0.0.1", port=443),
+            https_only,
+            "shape",
+        ),
     ):
         with Enforced(loaded):
             got = bal.refusal_layer(asked, policy)
@@ -395,7 +410,16 @@ def policy_suite() -> None:
     check(f"L7 a boundary that does not load: layer `boundary` (got {got})", got == "boundary")
     check(
         "L8 the layers, in the fetch's order",
-        bal.REFUSAL_LAYERS == ("scheme", "port", "boundary", "address"),
+        bal.REFUSAL_LAYERS == ("scheme", "port", "shape", "boundary", "address"),
+    )
+    look_alike = bal.BaseArtifactLoadError(
+        "artifact_location_denied", "OUTSIDE_THE_CONNECTION_POLICY"
+    )
+    with Enforced(None):
+        bal._with_layer(look_alike, connection(), https_only)
+    check(
+        "L9 only the exact reason `outside_the_connection_policy` gets a layer",
+        look_alike.layer is None,
     )
 
 
@@ -424,14 +448,15 @@ def prepare(case: fix.Case, store: Any, **env: Any) -> tuple[int, dict[str, Any]
 
 @contextlib.contextmanager
 def refusal_layers() -> Any:
-    """The `layer` of every base-artifact refusal the worker logs inside the block (FTF-R003-P5c-F3:
-    the structured log names the layer; `main` disables logging, so this re-enables it here)."""
+    """(message, `layer` field) of every base-artifact refusal the worker logs inside the block
+    (FTF-R003-P5c-F3). The message is what a worker with no formatter prints on stderr; `main`
+    disables logging, so this re-enables it here."""
     seen: list[Any] = []
 
     class Capture(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
             if record.getMessage().startswith("base_artifact_"):
-                seen.append(getattr(record, "layer", "missing"))
+                seen.append((record.getMessage(), getattr(record, "layer", "missing")))
 
     logger = logging.getLogger("sovra.training.base_artifact")
     handler = Capture(level=logging.WARNING)
@@ -503,7 +528,7 @@ def command_suite() -> None:
                 seen = [tuple(e) for e in pb.refusal_events()[before:]]
             check(
                 f"{label}: the refusal log names the layer `{layer}` (got {layers})",
-                layers == [layer],
+                layers == [(f"base_artifact_load_refused layer={layer}", layer)],
             )
             check(
                 f"{label}: BLOCKED artifact_location_denied / {reason}, exit 3 ({code} {result})",
@@ -576,6 +601,16 @@ def command_suite() -> None:
             scheme="https",
         )
         refused(
+            "C9f no boundary, userinfo in the configured host (https, 443)",
+            None,
+            [],
+            shape,
+            "shape",
+            scheme="https",
+            port=443,
+            host="u:p@127.0.0.1",
+        )
+        refused(
             "C9e no boundary, an https store at 443 on a private address",
             None,
             [],
@@ -602,7 +637,7 @@ def command_suite() -> None:
                 seen = [tuple(e) for e in pb.refusal_events()[before:]]
             check(
                 f"{label}: the refusal log names the layer `boundary` ({layers})",
-                layers == ["boundary"],
+                layers == [("base_artifact_load_refused layer=boundary", "boundary")],
             )
             check(
                 f"{label}: BLOCKED artifact_location_denied by the boundary, one refusal event on "
@@ -627,7 +662,7 @@ def command_suite() -> None:
             code, result = prepare(case, lease)
         check(
             f"C10 ...a refusal that is not a connection-policy refusal logs no layer ({layers})",
-            layers == [None],
+            layers == [("base_artifact_load_refused", None)],
         )
         check(
             f"C10 a declared store that redirects to another origin: refused, the other origin "
@@ -684,7 +719,7 @@ def verify_suite() -> None:
     STORE.serve(case.store)
     target = Path(tempfile.mkdtemp(prefix="ftf-r003-p5c-")) / "base"
     detail: Any = None
-    with Enforced(None):
+    with Enforced(None), refusal_layers() as layers:
         try:
             bal.verify_base_artifact(case.artifact, connection=connection(), directory=target)
         except bal.BaseArtifactLoadError as refused:
@@ -693,6 +728,10 @@ def verify_suite() -> None:
     check(
         f"V4 the refused error carries the layer beside the unchanged reason ({detail})",
         detail == ("artifact_location_denied", "outside_the_connection_policy", "scheme"),
+    )
+    check(
+        f"V4b ...and the verify refusal log names it ({layers})",
+        layers == [("base_artifact_verify_refused layer=scheme", "scheme")],
     )
     check(
         "V5 a refusal that is not a connection-policy refusal names no layer",
