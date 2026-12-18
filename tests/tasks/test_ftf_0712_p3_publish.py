@@ -37,6 +37,15 @@ tests/integration/test_ftf_0712_p3_publish.py):
             heartbeat hook (a check child is recorded for the lease and never beats)
   MANIFEST  P1's protocol, v2: generation and entry are signed (an edit is refused), the pointer's
             sha is enforced (`manifest_not_the_pointer`), v1 manifests still read
+  FINAL     after the trainer exits, the last checkpoints are published while the run's own thread
+            keeps beating the lease; past `final_seconds` the outcome is `checkpoint_publisher_stuck`
+            at once (never blocked behind the upload) and the abandoned publication never advances
+            the pointer; a lease lost meanwhile is `lease_lost` with no pointer row
+  WIRING    `training-job run` builds its publisher with the lease deadline (`lease_alive` is False
+            past it), the FTF-0713 content judge (a refused checkpoint is never published and the
+            run stays COMPLETED) and the run's own generation (a resumed run publishes generation
+            2); a store slow enough to outlast the lease expiry during the final publication
+            leaves the run COMPLETED with every checkpoint PUBLISHED
 
 Criterion ids FTF-0712-P3-PUB-<NAME>. Every fault (a copy of the module with one change) must turn
 it RED. Run: uv run --no-sync python3 tests/tasks/test_ftf_0712_p3_publish.py
@@ -45,6 +54,7 @@ it RED. Run: uv run --no-sync python3 tests/tasks/test_ftf_0712_p3_publish.py
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
@@ -54,9 +64,11 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,7 +76,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 
-from ftf_checkpoint_doubles import MemoryPointer, MemoryStore  # noqa: E402
+from ftf_checkpoint_doubles import MemoryPointer, MemoryStore, RecordingCheckpoints  # noqa: E402
 from workers.training import atomic_checkpoints as ac  # noqa: E402
 from workers.training.adapters.axolotl_adapter.checkpoint_manifest import (  # noqa: E402
     checkpoint_entry,
@@ -74,6 +86,8 @@ from app.services.storage_semantics_client import S3Credentials, S3Endpoint  # n
 
 PUBLISHER = ROOT / "workers" / "training" / "checkpoint_publisher.py"
 PUBLISHING = ROOT / "workers" / "training" / "checkpoint_publishing.py"
+TRAINING_JOB = ROOT / "workers" / "training" / "training_job.py"
+SUPERVISOR = ROOT / "workers" / "training" / "adapters" / "axolotl_adapter" / "supervisor.py"
 FAILURES: list[str] = []
 SCRATCH = tempfile.TemporaryDirectory(prefix="ftf0712p3pub-")
 ORG = uuid.UUID("aaaaaaaa-1111-4111-8111-111111111111")
@@ -1126,6 +1140,215 @@ def run_problems(_pub: Any) -> list[str]:
     return found
 
 
+class SlowStore(MemoryStore):
+    def __init__(self, delay: float) -> None:
+        super().__init__()
+        self.delay = delay
+
+    def put(self, key: str, data: bytes) -> None:
+        time.sleep(self.delay)
+        super().put(key, data)
+
+
+def _publisher_thread_done(seconds: float) -> bool:
+    end = time.monotonic() + seconds
+    for thread in threading.enumerate():
+        if thread.name == "checkpoint-publisher":
+            thread.join(max(0.0, end - time.monotonic()))
+            if thread.is_alive():
+                return False
+    return True
+
+
+def final_problems(pub: Any) -> list[str]:
+    """The final publication beats the lease from the run's thread, is bounded, and an abandoned
+    one never advances the pointer."""
+    from workers.training.worker_heartbeat import RUN_HEARTBEAT
+
+    found: list[str] = []
+
+    def hooked(w: Any, answer: bool, beats: list[str]) -> None:
+        def beat() -> bool:
+            beats.append(threading.current_thread().name)
+            return answer
+
+        token = RUN_HEARTBEAT.set((beat, 0.1, lambda: time.monotonic() + 60))
+        try:
+            with w.publisher.watching():
+                write_checkpoint(w.out, 4)
+        finally:
+            RUN_HEARTBEAT.reset(token)
+
+    beats: list[str] = []
+    w = World(pub, store=SlowStore(0.1), poll_seconds=5.0)
+    hooked(w, True, beats)
+    outcome = w.publisher.outcome()
+    if outcome.status != "PUBLISHED" or [r["step"] for r in w.pointer.rows] != [4]:
+        found.append(f"the last checkpoint was not published after the trainer exited ({outcome})")
+    if not beats or "checkpoint-publisher" in beats:
+        found.append(f"the final publication did not beat the lease from the run's side ({beats})")
+    # bounded: past final_seconds the outcome is reported at once and the late upload is abandoned
+    w = World(pub, store=SlowStore(0.4), poll_seconds=5.0, final_seconds=0.3)
+    with w.publisher.watching():
+        write_checkpoint(w.out, 4)
+    started = time.monotonic()
+    outcome = w.publisher.outcome()
+    took = time.monotonic() - started
+    if outcome.code != "checkpoint_publisher_stuck" or outcome.published or took > 0.3:
+        found.append(f"a publication past final_seconds: {outcome} after {took:.1f}s")
+    if not _publisher_thread_done(30):
+        found.append("the abandoned publication never ended")
+    if w.pointer.rows or w.publisher.outcome().published:
+        found.append("an abandoned publication advanced the pointer after the outcome")
+    # a lease lost during the final publication: lease_lost, no row
+    beats = []
+    w = World(pub, store=SlowStore(0.1), poll_seconds=5.0)
+    hooked(w, False, beats)
+    _publisher_thread_done(30)
+    if w.pointer.rows or w.publisher.outcome().code != "lease_lost":
+        found.append(
+            f"a lease lost during the final publication: {w.publisher.outcome()} {len(w.pointer.rows)} rows"
+        )
+    return found
+
+
+_T4: list[Any] = []
+
+
+def _t4() -> Any:
+    if not _T4:
+        spec = importlib.util.spec_from_file_location(
+            "t4_wiring", ROOT / "tests" / "tasks" / "test_ftf_r003_p4.py"
+        )
+        assert spec and spec.loader
+        module: Any = importlib.util.module_from_spec(spec)
+        sys.modules["t4_wiring"] = module
+        spec.loader.exec_module(module)
+        _T4.append(module)
+    return _T4[0]
+
+
+@contextlib.contextmanager
+def _as_training_job(module: Any) -> Any:
+    """`training-job run` runs `module` as workers.training.training_job."""
+    import workers.training as package
+
+    name = "workers.training.training_job"
+    saved = sys.modules[name]
+    sys.modules[name] = module
+    package.training_job = module
+    try:
+        yield
+    finally:
+        sys.modules[name] = saved
+        package.training_job = saved
+
+
+def load_training_job(source: str | None = None) -> Any:
+    copy = Path(tempfile.mkdtemp(dir=SCRATCH.name)) / "training_job.py"
+    copy.write_text(
+        source if source is not None else TRAINING_JOB.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    spec = importlib.util.spec_from_file_location("workers.training.training_job", copy)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def wiring_problems(tj: Any) -> list[str]:
+    """`training-job run` (module `tj`) wires its publisher to the lease, the FTF-0713 judge and
+    its own generation, and keeps the lease beating through a slow final publication."""
+    t4 = _t4()
+    found: list[str] = []
+    made: list[Any] = []
+    delay = [0.0]
+
+    class Capturing(RecordingCheckpoints):
+        def __init__(self) -> None:
+            super().__init__()
+            self.store = SlowStore(delay[0])
+            self.kwargs: dict[str, Any] = {}
+            made.append(self)
+
+        def publisher(self, **kwargs: Any) -> Any:
+            self.kwargs = dict(kwargs)
+            return super().publisher(**kwargs)
+
+    def run(job: Path, digest: str, store: Any, interpreter: str) -> tuple[int, dict[str, Any]]:
+        with _as_training_job(tj), _patched(t4, "RecordingCheckpoints", Capturing):
+            return t4.run_command(job, digest, store=store, interpreter=interpreter)
+
+    # the lease deadline, the run's generation on a fresh run and on a resume
+    _c, job, digest = t4.compiled()
+    out = job / "output"
+    record = t4.t3.scratch("rec")
+    store = t4.Store()
+    first = t4.t2.synthetic_output(t4.t3.scratch("syn") / "output", steps=(4, 8))
+    code, result = run(job, digest, store, t4.t3.trainer(first, out, record))
+    ran = made[-1]
+    if result.get("status") != "COMPLETED" or [r["generation"] for r in ran.pointer.rows] != [1, 1]:
+        found.append(
+            f"a fresh run: {result.get('status')} {[r['generation'] for r in ran.pointer.rows]}"
+        )
+    with _patched(tj, "time", SimpleNamespace(monotonic=lambda: 1e15)):
+        if ran.kwargs.get("lease_alive", lambda: True)():
+            found.append("the run's publisher sees the lease alive past its deadline")
+    shutil.rmtree(out / "checkpoint-8")
+    for path in out.iterdir():
+        if path.is_file():
+            path.unlink()
+    full = t4.t2.synthetic_output(t4.t3.scratch("syn") / "output", steps=(4, 8))
+    shutil.rmtree(full / "checkpoint-4")
+    shutil.copytree(out / "checkpoint-4", full / "checkpoint-4")
+    code, result = run(job, digest, store, t4.t3.trainer(full, out, record))
+    rows = made[-1].pointer.rows
+    if (
+        (result.get("receipt") or {}).get("publication_generation") != 2
+        or not rows
+        or {r["generation"] for r in rows} != {2}
+    ):
+        found.append(
+            f"a resumed run (generation 2) published generations {[r['generation'] for r in rows]}"
+        )
+    # the FTF-0713 judge: refused for the publisher (its own run directory) only
+    _c, job, digest = t4.compiled()
+    refusing = f'case "$PWD" in */publish/cwd) exit 3;; esac; shift 2; exec {sys.executable} {t4.t2.CHECKPOINT_STUB} "$@"'
+    first = t4.t2.synthetic_output(t4.t3.scratch("syn") / "output", steps=(4, 8))
+    code, result = run(
+        job,
+        digest,
+        t4.Store(),
+        t4.t3.trainer(first, job / "output", t4.t3.scratch("rec"), checkpoints=refusing),
+    )
+    checkpoints = result.get("checkpoints") or {}
+    if (
+        result.get("status") != "COMPLETED"
+        or checkpoints.get("published")
+        or checkpoints.get("code") != "partial_checkpoint"
+        or made[-1].pointer.rows
+    ):
+        found.append(f"a checkpoint the judge refuses: {result.get('status')} {checkpoints}")
+    # a store slow enough to outlast the lease expiry (3 s) during the final publication
+    delay[0] = 0.4
+    _c, job, digest = t4.compiled()
+    first = t4.t2.synthetic_output(t4.t3.scratch("syn") / "output", steps=(4, 8))
+    code, result = run(
+        job, digest, t4.Store(), t4.t3.trainer(first, job / "output", t4.t3.scratch("rec"))
+    )
+    checkpoints = result.get("checkpoints") or {}
+    if (code, result.get("status"), checkpoints.get("status"), checkpoints.get("published")) != (
+        0,
+        "COMPLETED",
+        "PUBLISHED",
+        2,
+    ):
+        found.append(
+            f"a slow final publication: rc {code} {result.get('status')} {result.get('code')} {checkpoints}"
+        )
+    return found
+
+
 CRITERIA: tuple[tuple[str, Callable[[Any], list[str]]], ...] = (
     ("FTF-0712-P3-PUB-ORDER", order_problems),
     ("FTF-0712-P3-PUB-STABLE", stable_problems),
@@ -1142,8 +1365,37 @@ CRITERIA: tuple[tuple[str, Callable[[Any], list[str]]], ...] = (
     ("FTF-0712-P3-PUB-SNAPSHOT", snapshot_problems),
     ("FTF-0712-P3-PUB-GONE", gone_problems),
     ("FTF-0712-P3-PUB-PUBLISHING", publishing_problems),
+    ("FTF-0712-P3-PUB-FINAL", final_problems),
 )
 RUN_CRITERION = ("FTF-0712-P3-PUB-RUN", run_problems)
+
+# (label, module, old, new): a fault in the run path, each must turn WIRING RED
+WIRING_FAULTS: tuple[tuple[str, Path, str, str], ...] = (
+    (
+        "the run publishes after its lease is lost",
+        TRAINING_JOB,
+        "        lease_alive=lambda: time.monotonic() < beater.deadline(),\n",
+        "        lease_alive=lambda: True,\n",
+    ),
+    (
+        "the run skips the content check",
+        TRAINING_JOB,
+        "        content_check=checkpoint_content_check(request.job_directory, interpreter=interpreter),\n",
+        "        content_check=lambda step, directory: None,\n",
+    ),
+    (
+        "the run publishes generation 1 on a resume",
+        TRAINING_JOB,
+        "        generation=ingest.publication_generation,\n",
+        "        generation=1,\n",
+    ),
+    (
+        "the in-run content judge accepts anything",
+        SUPERVISOR,
+        "    def check(step: int, checkpoint: Path) -> None:\n        for sub in",
+        "    def check(step: int, checkpoint: Path) -> None:\n        return\n        for sub in",
+    ),
+)
 
 # (label, module, old, new): each must turn some criterion RED
 FAULTS: tuple[tuple[str, Path, str, str], ...] = (
@@ -1227,6 +1479,30 @@ FAULTS: tuple[tuple[str, Path, str, str], ...] = (
         "",
     ),  # noqa: E501
     (
+        "the final publication not beating the lease",
+        PUBLISHER,
+        "                wait_beating(_Joined(thread), self._final, time.monotonic())\n",
+        "                _Joined(thread).wait(self._final)\n",
+    ),
+    (
+        "the final publication unbounded",
+        PUBLISHER,
+        "        self._final = final_seconds\n",
+        "        self._final = 1e9\n",
+    ),
+    (
+        "an abandoned publication advances the pointer",
+        PUBLISHER,
+        "            if self._abandoned:\n                # the outcome",
+        "            if False:\n                # the outcome",
+    ),
+    (
+        "the outcome waits for the upload",
+        PUBLISHER,
+        "    def outcome(self) -> CheckpointsOutcome:\n        with self._state:",
+        "    def outcome(self) -> CheckpointsOutcome:\n        with self._lock:",
+    ),
+    (
         "a missing customer key accepted",
         PUBLISHING,
         '        return "checkpoint_key_missing"\n',
@@ -1253,10 +1529,36 @@ def all_problems(pub: Any) -> list[str]:
 
 def main() -> int:
     pub = load(PUBLISHER)
-    with contextlib.redirect_stdout(io.StringIO()):
-        results = [(cid, fn(pub)) for cid, fn in (*CRITERIA, RUN_CRITERION)]
-    for cid, found in results:
+    # Against a mutant (scripts/mutation_gate.py) the first failed criterion is the verdict: the
+    # rest, and the fault runs, add nothing to it.
+    mutant = os.environ.get("MUTATION_GATE_MUTANT") == "1"
+    criteria: list[tuple[str, Callable[[], list[str]]]] = [
+        (cid, functools.partial(fn, pub)) for cid, fn in (*CRITERIA, RUN_CRITERION)
+    ]
+    criteria.append(("FTF-0712-P3-PUB-WIRING", lambda: wiring_problems(load_training_job())))
+    for cid, fn in criteria:
+        with contextlib.redirect_stdout(io.StringIO()):
+            found = fn()
         check(cid, f"holds ({found})", found == [])
+        if mutant and FAILURES:
+            return 1
+    for label, path, old, new in WIRING_FAULTS:
+        source = path.read_text(encoding="utf-8")
+        if source.count(old) != 1:
+            check(
+                "FTF-0712-P3-PUB-FAULT", f"fault applies once: {label} ({source.count(old)})", False
+            )
+            continue
+        with contextlib.redirect_stdout(io.StringIO()):
+            if path == TRAINING_JOB:
+                found = wiring_problems(load_training_job(source.replace(old, new)))
+            else:
+                tj = load_training_job()
+                tj.checkpoint_content_check = load(
+                    SUPERVISOR, source.replace(old, new)
+                ).checkpoint_content_check
+                found = wiring_problems(tj)
+        check("FTF-0712-P3-PUB-FAULT", f"fault -> RED: {label} ({found[:1]})", bool(found))
     sources = {
         PUBLISHER: PUBLISHER.read_text(encoding="utf-8"),
         PUBLISHING: PUBLISHING.read_text(encoding="utf-8"),
@@ -1278,7 +1580,7 @@ def main() -> int:
     if FAILURES:
         print(f"FTF-0712-P3-PUB: {len(FAILURES)} failure(s)")
         return 1
-    print(f"FTF-0712-P3-PUB: all checks passed ({len(FAULTS)} faults RED)")
+    print(f"FTF-0712-P3-PUB: all checks passed ({len(FAULTS) + len(WIRING_FAULTS)} faults RED)")
     return 0
 
 

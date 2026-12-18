@@ -21,6 +21,11 @@ never advances the pointer and is reported in the outcome (`outcome()`), which n
 run's status: `PUBLISHED` (every stable checkpoint published), `PARTIAL` (some published, one or
 more failed), `FAILED` (none published, one or more failed), `NONE` (nothing to publish). Codes
 are content-free.
+
+After the trainer exits, its last checkpoints are published by the publisher's own thread while the
+run's thread keeps the lease beating (`supervisor.wait_beating`), bounded by `final_seconds`: a
+publication still running then is `checkpoint_publisher_stuck` and is abandoned (it advances no
+pointer afterwards); a lease lost meanwhile is `lease_lost`. Neither changes the run's status.
 """
 
 from __future__ import annotations
@@ -30,7 +35,9 @@ import contextvars
 import hashlib
 import hmac
 import re
+import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -38,6 +45,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from workers.training import atomic_checkpoints as ac
+from workers.training.adapters.axolotl_adapter.supervisor import AxolotlRunError, wait_beating
 from workers.training.checkpoint_object_store import checkpoint_prefix
 
 __all__ = [
@@ -50,10 +58,23 @@ __all__ = [
 ]
 
 _CHECKPOINT: Final = re.compile(r"checkpoint-([1-9][0-9]{0,8})")
-JOIN_SECONDS: Final = 30.0
+FINAL_SECONDS: Final = 3600.0
 DEFAULT_MAX_SHARD_BYTES: Final = 1 << 30
 
 Snapshot = tuple[tuple[str, int, int], ...]
+
+
+class _Joined:
+    """The publisher thread as `wait_beating` waits on it."""
+
+    def __init__(self, thread: threading.Thread) -> None:
+        self._thread = thread
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._thread.join(timeout)
+        if self._thread.is_alive():
+            raise subprocess.TimeoutExpired("checkpoint-publisher", timeout or 0.0)
+        return 0
 
 
 @dataclass(frozen=True)
@@ -197,6 +218,7 @@ class CheckpointPublisher:
         lease_alive: Callable[[], bool],
         poll_seconds: float,
         max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
+        final_seconds: float = FINAL_SECONDS,
     ) -> None:
         self._store = store
         self._pointer = pointer
@@ -212,7 +234,10 @@ class CheckpointPublisher:
         self._lease_alive = lease_alive
         self._poll = poll_seconds
         self._cap = max_shard_bytes
-        self._lock = threading.Lock()
+        self._final = final_seconds
+        self._lock = threading.Lock()  # one poll at a time
+        self._state = threading.Lock()  # the outcome; never held across an upload
+        self._abandoned = False
         self._seen: dict[int, Snapshot] = {}
         self._done: set[int] = set()
         self._previous: str | None = None
@@ -263,8 +288,15 @@ class CheckpointPublisher:
         return sorted(int(m.group(1)) for n in names if (m := _CHECKPOINT.fullmatch(n)))
 
     def _fail(self, code: str) -> None:
-        if self.failure is None:
-            self.failure = code
+        with self._state:
+            if self.failure is None:
+                self.failure = code
+
+    def _abandon(self, code: str) -> None:
+        with self._state:
+            self._abandoned = True
+            if self.failure is None:
+                self.failure = code
 
     def _publish(self, step: int, snapshot: Snapshot) -> None:
         directory = self._output / f"checkpoint-{step}"
@@ -299,26 +331,31 @@ class CheckpointPublisher:
             raise _Failed("checkpoint_changed_during_publish")
         if not self._lease_alive():
             raise _Failed("lease_lost")
-        try:
-            self._pointer.advance(
-                generation=self._generation,
-                step=step,
-                manifest_prefix=prefix,
-                manifest_sha256=published.manifest_sha256,
-                previous_manifest_sha256=self._previous,
-            )
-        except PointerRefused as refused:
-            raise _Failed(refused.code) from None
-        except Exception:  # noqa: BLE001 -- an unreachable database advances nothing
-            raise _Failed("pointer_unavailable") from None
-        self._previous = published.manifest_sha256
-        self.last_step = step
-        self.published += 1
+        with self._state:
+            if self._abandoned:
+                # the outcome was already reported without it: never a pointer row after that
+                raise _Failed("checkpoint_publisher_stuck")
+            try:
+                self._pointer.advance(
+                    generation=self._generation,
+                    step=step,
+                    manifest_prefix=prefix,
+                    manifest_sha256=published.manifest_sha256,
+                    previous_manifest_sha256=self._previous,
+                )
+            except PointerRefused as refused:
+                raise _Failed(refused.code) from None
+            except Exception:  # noqa: BLE001 -- an unreachable database advances nothing
+                raise _Failed("pointer_unavailable") from None
+            self._previous = published.manifest_sha256
+            self.last_step = step
+            self.published += 1
 
     # -- while the run runs ----------------------------------------------------------------------
     @contextlib.contextmanager
     def watching(self) -> Iterator[CheckpointPublisher]:
-        """Polls in a thread while the block runs (the trainer), then once more after it."""
+        """Polls in a thread while the block runs (the trainer); after it, the same thread
+        publishes what the trainer wrote last while this thread keeps the lease beating."""
         stop = threading.Event()
         context = contextvars.copy_context()
 
@@ -330,6 +367,11 @@ class CheckpointPublisher:
             RUN_HEARTBEAT.set(None)
             while not stop.wait(self._poll):
                 self.poll()
+            # the trainer has exited: what it wrote last is stable now
+            for _ in range(2):
+                if self._abandoned:
+                    return
+                self.poll()
 
         thread = threading.Thread(
             target=lambda: context.run(loop), name="checkpoint-publisher", daemon=True
@@ -339,16 +381,16 @@ class CheckpointPublisher:
             yield self
         finally:
             stop.set()
-            thread.join(JOIN_SECONDS)
-            if thread.is_alive():
-                self._fail("checkpoint_publisher_stuck")
-            else:
-                # the trainer has exited: what it wrote last is stable now
-                self.poll()
-                self.poll()
+            try:
+                wait_beating(_Joined(thread), self._final, time.monotonic())
+            except subprocess.TimeoutExpired:
+                self._abandon("checkpoint_publisher_stuck")
+            except AxolotlRunError as lost:
+                # the lease is gone (the run's own next beat reports it): publish nothing more
+                self._abandon(lost.code)
 
     def outcome(self) -> CheckpointsOutcome:
-        with self._lock:
+        with self._state:
             if self.failure is None:
                 status = "PUBLISHED" if self.published else "NONE"
             else:
