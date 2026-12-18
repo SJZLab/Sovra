@@ -276,7 +276,7 @@ class S3CheckpointStore:
             if written != expected_size:
                 raise CheckpointStoreError("download_size_mismatch")
             if not hmac.compare_digest(digest.hexdigest(), expected_sha256):
-                pass
+                raise CheckpointStoreError("download_digest_mismatch")
             try:
                 os.link(partial, destination)
             except OSError:
