@@ -567,6 +567,18 @@ def part_e() -> None:
     def op(sqlstate: str | None) -> OperationalError:
         return OperationalError("SELECT role FROM memberships", {}, _Driver(sqlstate))
 
+    import app.db.database_busy as _busy
+
+    busy: Any = _busy
+    for label, value in (
+        ("a non-database error", RuntimeError("bug")),
+        ("a pool timeout (busy, not unavailable)", PoolTimeoutError("QueuePool limit")),
+    ):
+        try:
+            verdict: Any = busy.is_database_unavailable(value)
+        except BaseException as caught:  # noqa: BLE001
+            verdict = type(caught).__name__
+        check("E", f"is_database_unavailable({label}) is {verdict}", verdict is False)
     lenient = TestClient(app, raise_server_exceptions=False)
     strict = TestClient(app, raise_server_exceptions=True)
     headers = {"x-subject": "user-a"}
