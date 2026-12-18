@@ -239,49 +239,85 @@ def _pid1_escalation(
     return proc.returncode, time.monotonic() - began, err.decode(errors="replace")[-300:]
 
 
-# FTF-R008-P3a-F2: the start script as PID 1, stopped during a step before its final exec.
+# FTF-R008-P3a-F2/F3: the start script as PID 1, stopped in its preamble, during a step or after
+# one, and the owner step's output kept out of the log.
 STOP_BOUND = 20
 _STEP_STAND_IN = r"""
 import os, signal, sys, time
 args = sys.argv[1:]
-step = {("-m", "argilla_server", "database", "migrate"): "migrate", ("-",): "owner"}.get(tuple(args))
-if step is None:  # the supervisor itself and the script's URL quoting: the real interpreter
-    os.execv(os.environ["SOVRA_REAL_PYTHON"], [os.environ["SOVRA_REAL_PYTHON"], *args])
+steps = {
+    ("-m", "argilla_server", "database", "migrate"): "migrate",
+    ("-",): "owner",
+    ("-m", "argilla_server", "worker", "--num-workers", "1"): "worker",
+}
+step = steps.get(tuple(args))
+if step is None and args[:1] == ["-c"] and "SOVRA_Q_VALUE" in args[1]:
+    step = "quote"  # the script quoting a secret for a URL, in its preamble
+target = os.environ.get("FAKE_STOP_AT")
+fired = os.environ["FAKE_STEP_LOG"] + ".fired"
+stop_here = bool(target) and step == target and not os.path.exists(fired)
+
+
+def log(name):
+    with open(os.environ["FAKE_STEP_LOG"], "a") as out:
+        out.write(name + "\n")
+
+
 if step == "owner":
     # The owner step's own program runs up to its first argilla_server import (its signal set-up),
     # read from stdin as the real `python -` reads it.
     exec(sys.stdin.read().split("from argilla_server", 1)[0])
-if step != os.environ.get("FAKE_STOP_AT"):
-    sys.exit(0)  # a step that is not the one stopped succeeds at once
-with open(os.environ["FAKE_STEP_LOG"], "a") as log:
-    log.write(step + "\n")
-# The stop arrives at the container's PID 1 -- the start script -- while this step runs. It is
-# sent from inside the namespace: the kernel drops it the same way when PID 1 has no handler.
-os.kill(1, int(os.environ["FAKE_STOP_SIGNAL"]))
-time.sleep(HANG_SECONDS)
-sys.exit(0)
+    if os.environ.get("FAKE_CANARY"):
+        # What the real step's output names: the owner's API key, on both streams.
+        key = open("/run/secrets/sovra_argilla_owner_api_key").read()
+        print("created owner with api key", key, flush=True)
+        print("api key:", key, file=sys.stderr, flush=True)
+if step is not None and (step != "quote" or stop_here):
+    log(step)
+if stop_here:
+    open(fired, "w").close()
+    signum = int(os.environ["FAKE_STOP_SIGNAL"])
+    mode = os.environ.get("FAKE_STOP_MODE", "hang")
+    if mode == "ignore":
+        signal.signal(signum, signal.SIG_IGN)  # the step ends well; the stop is the script's
+    # The stop arrives at the container's PID 1 -- the start script. It is sent from inside the
+    # namespace: the kernel drops it the same way when PID 1 has no handler.
+    os.kill(1, signum)
+    if mode == "hang":
+        time.sleep(HANG_SECONDS)
+        sys.exit(0)
+if step is None or step == "quote":  # the supervisor itself and the quoting: the real interpreter
+    os.execv(os.environ["SOVRA_REAL_PYTHON"], [os.environ["SOVRA_REAL_PYTHON"], *args])
+sys.exit(0)  # every other step succeeds at once
 """.replace("HANG_SECONDS", str(STOP_BOUND + 10))
 _STOP_SECRETS = (
     "sovra_db_argilla",
     "sovra_redis_argilla",
     "sovra_opensearch_argilla",
     "sovra_argilla_auth_secret_key",
+    "sovra_argilla_owner_password",
+    "sovra_argilla_owner_api_key",
 )
 
 
-def stop_during_step(script: str, step: str, signum: int) -> tuple[int | None, float, str, str]:
-    """Run the start script (`server`) as PID 1 of a new PID and mount namespace (`unshare`, as
-    root or through `sudo -n` on a CI runner) with its Secret files on a private /run and a
-    stand-in for the named step (`migrate` or `owner`) that sends `signum` to PID 1 and then
-    hangs. Return the exit status (None if still running after STOP_BOUND seconds, then stopped),
-    the seconds taken, the steps the stand-in saw and the error output."""
-    with tempfile.TemporaryDirectory(prefix="sovra-p3a-f2-") as tmp:
+def start_as_pid1(
+    script: str, role: str, fake: dict[str, str]
+) -> tuple[int | None, float, str, str, str]:
+    """Run the start script (`role`: server or worker) as PID 1 of a new PID and mount namespace
+    (`unshare`, as root or through `sudo -n` on a CI runner), its Secret files on a private /run
+    and a stand-in `python` for its steps, set by `fake` (FAKE_STOP_AT, FAKE_STOP_SIGNAL,
+    FAKE_STOP_MODE hang|ignore|continue, FAKE_CANARY). Return the exit status (None if still
+    running after STOP_BOUND seconds, then stopped), the seconds taken, the steps the stand-in
+    saw, and what the container's log would carry: stdout and stderr. The last item is the owner
+    API key written to the Secret file."""
+    with tempfile.TemporaryDirectory(prefix="sovra-p3a-f3-") as tmp:
         root = Path(tmp)
         (root / "start.sh").write_text(script, encoding="utf-8")
         secrets_dir = root / "secrets"
         secrets_dir.mkdir()
-        for name in _STOP_SECRETS:
-            (secrets_dir / name).write_text(_password(), encoding="utf-8")
+        values = {name: secrets.token_urlsafe(24) for name in _STOP_SECRETS}
+        for name, value in values.items():
+            (secrets_dir / name).write_text(value, encoding="utf-8")
         bin_dir = root / "bin"
         bin_dir.mkdir()
         stand_in = bin_dir / "python"
@@ -291,20 +327,19 @@ def stop_during_step(script: str, step: str, signum: int) -> tuple[int | None, f
         log.touch()
         wrapper = (
             'mount -t tmpfs tmpfs /run && mkdir /run/secrets && cp "$1"/* /run/secrets/ '
-            '&& exec /bin/bash "$2" server'
+            '&& exec /bin/bash "$2" "$3"'
         )
         launch = [] if os.geteuid() == 0 else ["sudo", "-n", "-E"]
         env = {
             **os.environ,
             "SOVRA_REAL_PYTHON": sys.executable,
-            "FAKE_STOP_AT": step,
-            "FAKE_STOP_SIGNAL": str(int(signum)),
             "FAKE_STEP_LOG": str(log),
             # The settings the chart's pod spec gives (the compose script reads none of them).
             "PGSSLMODE": "verify-full",
             "PGSSLROOTCERT": "/etc/sovra/placement-ca/ca.crt",
             "SOVRA_DB_HOST": "postgres",
             "SOVRA_DB_PORT": "5432",
+            **fake,
         }
         path = f"PATH={bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
         began = time.monotonic()
@@ -325,26 +360,38 @@ def stop_during_step(script: str, step: str, signum: int) -> tuple[int | None, f
                     "wrapper",
                     str(secrets_dir),
                     str(root / "start.sh"),
+                    role,
                 ],
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
             )
         except OSError as e:
-            return None, 0.0, "", f"cannot start a PID namespace: {e}"
+            return None, 0.0, "", f"cannot start a PID namespace: {e}", ""
         try:
-            _out, err = proc.communicate(timeout=STOP_BOUND)
+            out, err = proc.communicate(timeout=STOP_BOUND)
             code: int | None = proc.returncode
         except subprocess.TimeoutExpired:
             proc.terminate()
             try:
-                _out, err = proc.communicate(timeout=5)
+                out, err = proc.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                _out, err = proc.communicate()
+                out, err = proc.communicate()
             code = None
         took = time.monotonic() - began
-        return code, took, log.read_text(encoding="utf-8"), err.decode(errors="replace")[-300:]
+        logged = out.decode(errors="replace") + err.decode(errors="replace")
+        steps = log.read_text(encoding="utf-8")
+        return code, took, steps, logged, values["sovra_argilla_owner_api_key"]
+
+
+def stop_during_step(script: str, step: str, signum: int) -> tuple[int | None, float, str, str]:
+    """The `server` start stopped by `signum` while the named step (`migrate` or `owner`) runs
+    and hangs: exit status, seconds, steps seen, the log's tail."""
+    code, took, steps, logged, _key = start_as_pid1(
+        script, "server", {"FAKE_STOP_AT": step, "FAKE_STOP_SIGNAL": str(int(signum))}
+    )
+    return code, took, steps, logged[-300:]
 
 
 STOP_CASES: tuple[tuple[str, int], ...] = (
@@ -364,7 +411,7 @@ def stop_findings(
     for step, signum in cases:
         name = signal.Signals(signum).name
         code, took, steps, err = stop_during_step(script, step, signum)
-        if steps.split() != [step]:
+        if steps.split()[-1:] != [step]:
             found.append(f"{tag}: the {step} step was not reached ({code}, {steps!r}, {err!r})")
         elif code != 128 + signum:
             found.append(
@@ -372,6 +419,51 @@ def stop_findings(
                 f"{128 + signum} ({code} after {took:.1f}s, {err!r})"
             )
     return found
+
+
+# FTF-R008-P3a-F3: (role, where the stop lands, how the step takes it, signal, steps expected).
+# "quote" is the preamble (the script quoting a secret, before any step); "ignore" is a step that
+# ignores the stop and ends well, so the stop lands between it and what follows.
+BETWEEN_CASES: tuple[tuple[str, str, str, int, list[str]], ...] = (
+    ("server", "quote", "continue", signal.SIGTERM, ["quote"]),
+    ("worker", "quote", "continue", signal.SIGHUP, ["quote"]),
+    ("server", "migrate", "ignore", signal.SIGTERM, ["migrate"]),
+    ("server", "owner", "ignore", signal.SIGINT, ["migrate", "owner"]),
+)
+
+
+def between_findings(
+    script: str, tag: str, cases: tuple[tuple[str, str, str, int, list[str]], ...] = BETWEEN_CASES
+) -> list[str]:
+    """FTF-R008-P3a-F3: a stop in the preamble (before the migration, or before the worker's
+    exec) or right after a step ends the start with 128 + the signal, and nothing after it runs."""
+    found = []
+    for role, where, mode, signum, expected in cases:
+        name = signal.Signals(signum).name
+        code, took, steps, logged, _key = start_as_pid1(
+            script,
+            role,
+            {"FAKE_STOP_AT": where, "FAKE_STOP_SIGNAL": str(int(signum)), "FAKE_STOP_MODE": mode},
+        )
+        if code != 128 + signum or steps.split() != expected:
+            found.append(
+                f"{tag}: {name} at {where} ({role}) did not end the start with {128 + signum} "
+                f"before the next step ({code} after {took:.1f}s, steps {steps.split()}, "
+                f"{logged[-200:]!r})"
+            )
+    return found
+
+
+def owner_output_findings(script: str, tag: str) -> list[str]:
+    """FTF-R008-P3a-F3: the owner step's output -- which names the owner's API key -- reaches no
+    line of the container's log (the start script's stdout and stderr). The stand-in step prints
+    the key from its Secret file on both streams; the start then goes on to the server's exec."""
+    code, _took, steps, logged, key = start_as_pid1(script, "server", {"FAKE_CANARY": "1"})
+    if steps.split()[:2] != ["migrate", "owner"]:
+        return [f"{tag}: the owner step was not reached ({code}, {steps.split()}, {logged!r})"]
+    if key in logged:
+        return [f"{tag}: the owner's API key reached the container's log"]
+    return []
 
 
 def _run_supervisor(
@@ -500,7 +592,8 @@ def blocking_wait_findings(program: str, tag: str) -> list[str]:
     handler only sets a flag, the call does not return, and the child is never told. The window
     is too narrow to hit on demand, so it is pinned on the program itself: every wait is a direct
     `os.waitpid(..., os.WNOHANG)` call (no os.wait/wait3/wait4, no waitpid by another name), and
-    every loop that polls sleeps between polls (0.01-0.5 s: no busy spin, a bounded delay)."""
+    every loop that polls sleeps 0.01-0.5 s in its `if pid == 0:` branch (no busy spin, a bounded
+    delay; FTF-R008-P3a-F3)."""
     try:
         tree = ast.parse(program)
     except SyntaxError:
@@ -552,9 +645,25 @@ def blocking_wait_findings(program: str, tag: str) -> list[str]:
         inner = [n for stmt in loop.body for n in ast.walk(stmt)]
         if not any(id(n) in polls for n in inner):
             continue
+        # The sleep sits in the branch taken when no child has ended (`if pid == 0:`): a sleep
+        # anywhere else in the loop -- or in a branch that never runs -- leaves a busy spin.
+        idle = [
+            n
+            for n in inner
+            if isinstance(n, ast.If)
+            and isinstance(n.test, ast.Compare)
+            and isinstance(n.test.left, ast.Name)
+            and n.test.left.id == "pid"
+            and len(n.test.ops) == 1
+            and isinstance(n.test.ops[0], ast.Eq)
+            and isinstance(n.test.comparators[0], ast.Constant)
+            and n.test.comparators[0].value == 0
+        ]
         sleeps = [
             n.args[0].value
-            for n in inner
+            for branch in idle
+            for stmt in branch.body
+            for n in ast.walk(stmt)
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
             and n.func.attr == "sleep"
@@ -564,10 +673,11 @@ def blocking_wait_findings(program: str, tag: str) -> list[str]:
             and isinstance(n.args[0], ast.Constant)
             and isinstance(n.args[0].value, int | float)
         ]
-        if not any(0.01 <= value <= 0.5 for value in sleeps):
+        if len(idle) != 1 or not any(0.01 <= value <= 0.5 for value in sleeps):
             found.append(
-                f"{tag}: the supervisor's wait loop at line {loop.lineno} polls without a "
-                f"0.01-0.5 s sleep between polls ({sleeps}): a busy spin or an unbounded delay"
+                f"{tag}: the supervisor's wait loop at line {loop.lineno} does not sleep "
+                f"0.01-0.5 s in its `if pid == 0:` branch ({len(idle)} such branch(es), sleeps "
+                f"{sleeps}): a busy spin or an unbounded delay"
             )
     return found
 
