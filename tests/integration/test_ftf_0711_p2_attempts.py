@@ -23,6 +23,9 @@ tests/integration/test_ftf_0711_p1_metrics.py, on experiments that checkpoint ev
   - M0 the backfill's FORCE row-level-security lift is transaction-scoped: after the upgrade,
     after a downgrade to 0065 and after upgrading again, the table's row-level security is
     enabled and forced.
+  - M2R (FTF-0711-F1) a lease released while the real load-back check child, or the
+    checkpoint-content check child, is held ends the run FAILED `lease_lost`, never the check's
+    own code (`artifact_load_failed` / `partial_checkpoint`).
   - M4 (A7) the guard serialises one job's writers: a writer of an older generation waits for an
     open writer of a later one and is then refused `stale_generation`; a release of the lease
     waits for an open metrics write to commit (the lease row is held FOR SHARE).
@@ -140,13 +143,21 @@ class Background:
 # the group) ends a stopped child as well as a running one.
 TRAINER_MARK = f"-m {sup.ENTRY_MODULE}"
 LOAD_CHECK_MARK = str(sup.LOAD_CHECK)
+CHECKPOINT_CHECK_MARK = str(sup.CHECKPOINT_CHECK)
 SLICE_SECONDS = 0.05
 
 
+GUARD_MARK = str(sup.TRAINER_GUARD)
+
+
 def child_group(mark: str) -> int | None:
+    """The process group of the run's REAL child whose command line carries `mark`. The guard
+    (trainer_guard.py) carries the same argv after `--` but starts the child only after its
+    handshake with the supervisor; holding the guard would stop that handshake, not the child."""
     for child in psutil.Process().children(recursive=True):
         try:
-            if mark in " ".join(child.cmdline()):
+            line = " ".join(child.cmdline())
+            if mark in line and GUARD_MARK not in line:
                 return os.getpgid(child.pid)
         except (psutil.Error, ProcessLookupError):
             continue
@@ -411,20 +422,22 @@ def force_rls(live_env: Any) -> bool:
     )
 
 
-def section_release_during_load_check(live: Any) -> None:
-    """M2R documents the race the CI run of #1401 hit: a lease released while the supervisor's
-    load-back check runs. Today the run reports `artifact_load_failed` (the check's own failure
-    code), NOT `lease_lost` -- the true cause is hidden. FTF-0711-F1 (assigned by the Control
-    plane) makes the supervisor report `lease_lost` here; that fix flips this check."""
-    # A config of its own (max_checkpoints 47): an identical one would resolve to an earlier job.
-    own_experiment(live, "p2-release-at-load-check", hyperparameters__max_checkpoints=47)
+def section_release_during_check(live: Any, label: str, mark: str, max_checkpoints: int) -> None:
+    """M2R (FTF-0711-F1): a lease released while a supervised CHECK child runs (the load-back
+    check, the checkpoint-content check) ends the run FAILED `lease_lost` -- the true cause --
+    never the check's own code. This is the race the CI run of #1401 hit (it reported
+    `artifact_load_failed`); before FTF-0711-F1 this check pinned that hidden outcome."""
+    # A config of its own (max_checkpoints): an identical one would resolve to an earlier job.
+    own_experiment(
+        live,
+        f"p2-release-at-{label.replace(' ', '-')}",
+        hyperparameters__max_checkpoints=max_checkpoints,
+    )
     job = m1.Job(live)
     run = Background(job, job.lease, job.holder)
     deadline = time.monotonic() + RUN_BOUND_SECONDS
-    checker = hold_child(run, LOAD_CHECK_MARK, deadline)
-    check(
-        f"M2R the load-back check child was found and held (group {checker})", checker is not None
-    )
+    held = hold_child(run, mark, deadline)
+    check(f"M2R the {label} child was found and held (group {held})", held is not None)
     try:
         live.owner_forced(
             "UPDATE compute_device_leases SET state = 'released', released_at = now() WHERE id = CAST(:l AS uuid)",
@@ -432,12 +445,12 @@ def section_release_during_load_check(live: Any) -> None:
         )
         code, failed = run.wait()
     finally:
-        signal_group(checker, signal.SIGCONT)
+        signal_group(held, signal.SIGCONT)
     check(
-        f"M2R a release during the load-back check reproduces CI's outcome: FAILED artifact_load_failed, not lease_lost (FTF-0711-F1 open) ({code} {failed.get('status')} {failed.get('code')})",
+        f"M2R a release during the {label} ends FAILED lease_lost, not the check's own code ({code} {failed.get('status')} {failed.get('code')})",
         code != cli.EXIT_SUPPORTED
         and failed.get("status") == "FAILED"
-        and failed.get("code") == "artifact_load_failed",
+        and failed.get("code") == "lease_lost",
     )
 
 
@@ -552,7 +565,8 @@ def main() -> None:
     try:
         section_during_run(live)
         section_failed_then_retry(live)
-        section_release_during_load_check(live)
+        section_release_during_check(live, "load-back check", LOAD_CHECK_MARK, 47)
+        section_release_during_check(live, "checkpoint-content check", CHECKPOINT_CHECK_MARK, 46)
     finally:
         shutil.rmtree(live.work, ignore_errors=True)
     finish()

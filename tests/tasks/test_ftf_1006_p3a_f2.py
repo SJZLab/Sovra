@@ -1300,6 +1300,77 @@ def test_sql_lock() -> None:
     )
 
 
+def test_audit_stamp_and_pending_rule() -> None:
+    """FTF-1006-P3a-F3. (1) A residue audit is stamped by the clock when it is written (after the
+    row lock), never by its transaction's start: `audit_binding` sets `created_at` to
+    `clock_timestamp()`. (2) The store's pending rule, without a database: a residue or
+    interrupted binding is pending unless its latest residue audit is `residue_cleared` (no
+    audit -> pending, `residue_remains` -> pending, `residue_cleared` -> not pending)."""
+    from app.db.tenant_context import TenantContext
+    from app.serving import gateway_alias_binding_store as binding_store
+    from app.serving.serving_deployment_store import ServingDeploymentActor
+
+    bs: Any = binding_store
+    org, binding_id = uuid.uuid4(), uuid.uuid4()
+    context = TenantContext(organization_id=org)
+
+    class Capture:
+        def __init__(self) -> None:
+            self.added: list[Any] = []
+
+        def add(self, obj: Any) -> None:
+            self.added.append(obj)
+
+    session = Capture()
+    actor = ServingDeploymentActor(
+        actor_type="worker", actor_id="gateway-registration", request_id="r"
+    )
+    bs.audit_binding(session, context, actor, binding_id=binding_id, action=gr.RESIDUE_REMAINS)
+    stamp = session.added[0].created_at if session.added else None
+    check(
+        "stamp: a residue audit's created_at is clock_timestamp() (the write's clock, after the row lock), not the transaction's now()",
+        len(session.added) == 1
+        and getattr(stamp, "name", None) == "clock_timestamp"
+        and session.added[0].action == gr.RESIDUE_REMAINS
+        and session.added[0].resource_id == str(binding_id),
+    )
+
+    class Rows(list):
+        def __init__(self, rows: list[Any], latest: str | None = None) -> None:
+            super().__init__(rows)
+            self.latest = latest
+
+        def scalar(self) -> Any:
+            return self.latest
+
+    saved = bs.execute_tenant_scoped
+    verdicts: dict[str, bool] = {}
+    for latest in (None, gr.RESIDUE_REMAINS, gr.RESIDUE_CLEARED):
+        calls: list[int] = []
+
+        def fake(
+            session: Any,
+            organization_id: Any,
+            statement: Any,
+            calls: list[int] = calls,
+            latest: str | None = latest,
+        ) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                return Rows([(binding_id, "gateway_registration_interrupted")])
+            return Rows([], latest)
+
+        bs.execute_tenant_scoped = fake
+        try:
+            verdicts[str(latest)] = binding_id in bs.residue_bindings("s", context, DEPLOYMENT)
+        finally:
+            bs.execute_tenant_scoped = saved
+    check(
+        f"pending rule: no residue audit -> pending, residue_remains latest -> pending, residue_cleared latest -> not pending ({verdicts})",
+        verdicts == {"None": True, gr.RESIDUE_REMAINS: True, gr.RESIDUE_CLEARED: False},
+    )
+
+
 def main() -> None:
     for fn in (
         test_adv1,
@@ -1315,6 +1386,7 @@ def main() -> None:
         test_lock_stays_off_the_api,
         test_exact_states_and_codes,
         test_sql_lock,
+        test_audit_stamp_and_pending_rule,
     ):
         fn()
     if FAILURES:

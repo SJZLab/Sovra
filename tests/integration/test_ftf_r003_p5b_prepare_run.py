@@ -139,6 +139,32 @@ def s3_fixture() -> tuple[Any, Any]:
     return endpoint, credentials
 
 
+def _store_evidence(bucket: str, key: str, refused: BaseException) -> None:
+    """Prints what the live object store says about a refused write: the request, the store's
+    recent log (the compose `s3` service) and the runner's free disk. Diagnostics only."""
+    import subprocess
+
+    print(f"object store refused PUT {bucket}/{key}: {refused!r}", flush=True)
+    for argv in (
+        ["df", "-h", "/", "/var/lib/docker"],
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(ROOT / "infra/docker/docker-compose.yml"),
+            "logs",
+            "--tail",
+            "80",
+            "s3",
+        ],
+    ):
+        try:
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+            print(f"$ {' '.join(argv)}\n{done.stdout}{done.stderr}", flush=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"$ {' '.join(argv)}: {error!r}", flush=True)
+
+
 def check(description: str, condition: object) -> None:
     CHECKS[0] += 1
     if not condition:
@@ -397,7 +423,15 @@ class Live:
         client = settings.client()
         client.create_bucket(settings.bucket)
         for key, data in self.proof.storage.objects.items():
-            client.put_object(settings.bucket, key, data)
+            try:
+                client.put_object(settings.bucket, key, data)
+            except Exception as refused:
+                # FTF-0711-F1 (3): CI refused a dataset upload here with SeaweedFS 400
+                # InvalidRequest before any check ran (job 154374364362). The store's own evidence
+                # (its log tail and the runner's free disk) is printed before the error is raised
+                # unchanged, so the next failure names its cause.
+                _store_evidence(settings.bucket, key, refused)
+                raise
         self.live_storage = DatasetObjectStorage(client=client, bucket=settings.bucket)
         check(
             "the dataset bytes are in the live object store (read back through its S3 API)",
