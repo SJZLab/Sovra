@@ -400,8 +400,8 @@ def _create_or_adopt(
     this identity's: a concurrent winner still writing its key, or one a failed key write left
     without a row. Adoption writes the same key to the same OpenBao path and inserts the row; a
     winner that lands first is returned by the insert's conflict. A user that is not an
-    `annotator` is never adopted; one gone again is created once more; otherwise
-    `ReviewerIdentityOrphanedError`."""
+    `annotator`, or already belongs to a workspace (the Factory creates its users with none), is
+    never adopted; one gone again is created once more; else `ReviewerIdentityOrphanedError`."""
     for _attempt in range(2):
         password = secrets.token_urlsafe(_PASSWORD_BYTES)
         try:
@@ -424,6 +424,18 @@ def _create_or_adopt(
             raise ReviewerIdentityOrphanedError(
                 f"Argilla user {username!r} has role {found.role!r}, not the annotator the "
                 "Factory creates; it is not adopted"
+            )
+        if client.workspaces_of(found):
+            # The Factory creates its users with no workspace and adds memberships only after the
+            # identity row exists: a member is someone else's user -- unless a winner bound it
+            # and added its membership just now, which its row shows.
+            with tenant_scoped_session(session_factory, organization_id) as session:
+                existing = _identity_row(session, organization_id, issuer, subject)
+            if existing is not None:
+                return _require_active(existing)
+            raise ReviewerIdentityOrphanedError(
+                f"Argilla user {username!r} already belongs to a workspace; the Factory creates "
+                "its users with none, so it is not adopted"
             )
         return found
     raise ReviewerIdentityOrphanedError(

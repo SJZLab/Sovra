@@ -586,6 +586,18 @@ def test_ensure_reviewer_identity_conflict_never_converges(env: Env) -> None:
         not isinstance(ArgillaIdentityError("x"), ReviewerIdentityRevokedError),
     )
     env.server.users[pre_id]["role"] = "annotator"
+    env.server.workspaces["someone-elses"] = {"id": str(uuid.UUID(int=0xF0)), "name": "x"}
+    env.server.memberships.add((str(uuid.UUID(int=0xF0)), pre_id))
+    try:
+        env.identity()
+        member = "returned"
+    except ArgillaIdentityError as exc:
+        member = type(exc).__name__
+    check(
+        "an annotator that already belongs to a workspace is not adopted, nothing written",
+        member == "ReviewerIdentityOrphanedError" and env.secret_writes == [],
+    )
+    env.server.memberships.discard((str(uuid.UUID(int=0xF0)), pre_id))
     env.sleeps.clear()
     ident = env.identity()
     check(

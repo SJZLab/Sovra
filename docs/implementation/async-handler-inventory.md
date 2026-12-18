@@ -660,10 +660,11 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 ## FTF-LOOP2N-1-F4: adopt the Argilla user a failed key write left behind
 
 **Change.**
-- `ArgillaClient.find_user(username)` lists `/users` and returns the user whose username matches exactly, read back by id. A listing over the page bound (`MAX_PAGE_ITEMS`) or not a list is rejected, never searched partially.
+- `ArgillaClient.find_user(username)` lists `/users` and returns the user whose username matches exactly, read back by id; a readback with another id or username is rejected. A listing over the page bound (`MAX_PAGE_ITEMS`) or not a list is rejected, never searched partially.
 - `ensure_reviewer_identity` now creates or adopts. On a create conflict it polls for the winner's identity row as before (20 × 0.05 s). If none appears, it looks the user up:
   - found with role `annotator` (what the Factory creates): adopt it, write its key to `argilla-reviewers/{org}/{user id}` and insert the identity row (an insert conflict returns the winner's row);
   - found with any other role: raise `ReviewerIdentityOrphanedError`, never adopt, nothing written;
+  - found as an `annotator` that already belongs to a workspace (read with `GET /me/workspaces` under the user's own key): the Factory creates its users with no workspace and adds memberships only after the identity row exists, so this is someone else's user. If a winner's row has appeared meanwhile it is returned; otherwise `ReviewerIdentityOrphanedError`, nothing written;
   - not found: create once more; a second miss raises `ReviewerIdentityOrphanedError`.
 - `ReviewerIdentityPendingError` and the 503 `reviewer_identity_pending` (with its `Retry-After`) are removed. `respond` and `sync_reviewers` answer the orphaned error as 409 `reviewer_identity_orphaned`, with no `Retry-After`, because retrying will not help. It is in `ERROR_STATUS`, `x-review-queue-error-status` (05-interface.yaml) and the review screen's copy (en and ar).
 - This closes F3's remaining half and F1's F4 follow-up: a reviewer whose first key write failed is no longer stuck answering 403 or 503 forever.
@@ -674,5 +675,6 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
   - O: the first respond's key write fails (503 `argilla_credential_unavailable`), Argilla keeps the user; the next respond adopts and binds it (one row, one key write to its path), and a third reuses the row;
   - R: two first responds race with the key write held 3 s; both bind, one identity row;
   - G: a user that conflicts but is never listed answers 409 `reviewer_identity_orphaned` after two creates, no row;
-  - W: a user with role `admin` under the reviewer's username answers 409 `reviewer_identity_orphaned`, no row, no key write.
+  - W: a user with role `admin` under the reviewer's username answers 409 `reviewer_identity_orphaned`, no row, no key write;
+  - M: an `annotator` under the reviewer's username that already belongs to a foreign workspace answers 409 `reviewer_identity_orphaned`, no row, no key write.
 - F1's pending checks (task proof P and R's pending half, integration part R) are removed under Law 15; R's race is now F4's live part R.

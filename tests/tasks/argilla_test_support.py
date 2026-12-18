@@ -93,6 +93,18 @@ class FakeArgillaServer:
                     return
                 if server._review_route(self, "GET"):
                     return
+                if self.path == f"{_API}/me/workspaces" and not self._authorized():
+                    # a non-owner's key lists only its own memberships, as argilla-server does
+                    me = server._whoami(self.headers.get("X-Argilla-Api-Key"))
+                    if me is None:
+                        self._detail(401, "Unauthorized")
+                        return
+                    mine = {wid for (wid, uid) in server.memberships if uid == me["id"]}
+                    self._reply(
+                        200,
+                        {"items": [w for w in server.workspaces.values() if w["id"] in mine]},
+                    )
+                    return
                 if not self._authorized():
                     self._detail(401, "Unauthorized")
                     return

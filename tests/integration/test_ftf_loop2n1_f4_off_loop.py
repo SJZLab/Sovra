@@ -137,6 +137,7 @@ class Argilla(_Json):
     users: dict[str, dict[str, str]] = {}
     creates: dict[str, int] = {}
     ghosts: set[str] = set()
+    memberships: dict[str, list[dict[str, str]]] = {}
 
     def do_POST(self) -> None:  # noqa: N802
         body = self._read()
@@ -162,6 +163,15 @@ class Argilla(_Json):
 
     def do_GET(self) -> None:  # noqa: N802
         users = list(type(self).users.values())
+        if self.path == "/api/v1/me/workspaces":
+            # under a user's own key, that user's memberships (argilla-server's non-owner view)
+            key = self.headers.get("X-Argilla-Api-Key")
+            me = next((u for u in users if u["api_key"] == key), None)
+            if me is None:
+                self._json(401, {"detail": "unauthorized"})
+                return
+            self._json(200, {"items": type(self).memberships.get(me["id"], [])})
+            return
         if self.path == "/api/v1/users":
             self._json(200, {"items": users})
             return
@@ -206,7 +216,7 @@ def _run(migration_url: str, app_url: str) -> None:
         )
     )
     ids = b2._seed(factory, a["org"], a["project"], suffix)
-    reviewers = {case: f"reviewer-{case}-{suffix}" for case in ("o", "r", "g", "w")}
+    reviewers = {case: f"reviewer-{case}-{suffix}" for case in ("o", "r", "g", "w", "m")}
     with Session(owner) as session:
         for subject in reviewers.values():
             grant_membership(
@@ -350,6 +360,23 @@ def _run(migration_url: str, app_url: str) -> None:
                 f"W a user with another role under the reviewer's username: {wrong[:2]}; rows "
                 f"{len(rows('w'))}; key writes {len(Bao.written) - len(before)}",
                 wrong[:2] == orphaned and rows("w") == [] and Bao.written == before,
+            )
+
+            # M: an annotator under the reviewer's username that already belongs to a workspace.
+            member_id = str(uuid.uuid4())
+            Argilla.users[name_of("m")] = {
+                "id": member_id,
+                "username": name_of("m"),
+                "role": "annotator",
+                "api_key": "member-key",
+            }
+            Argilla.memberships[member_id] = [{"id": str(uuid.uuid4()), "name": "foreign-ws"}]
+            before = list(Bao.written)
+            joined = respond(reviewers["m"], 7)
+            check(
+                f"M an annotator already in a workspace under the reviewer's username: "
+                f"{joined[:2]}; rows {len(rows('m'))}; key writes {len(Bao.written) - len(before)}",
+                joined[:2] == orphaned and rows("m") == [] and Bao.written == before,
             )
     finally:
         bao.shutdown()

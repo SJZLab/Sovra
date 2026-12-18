@@ -121,6 +121,55 @@ def part_c() -> None:
     listing["value"] = {"items": "nope"}
     got = _outcome(lambda: api.find_user(name))
     check("C", f"a listing that is not a list is refused: {got}", got == "ArgillaRejectedError")
+    listing["value"] = {"items": [{"id": other, "username": name}]}
+    real_call = call
+
+    def mismatched(method: str, path: str, **k: Any) -> Any:
+        found = real_call(method, path, **k)
+        if path != "/users":
+            found = {**found, "id": uid}
+        return found
+
+    api._call = mismatched
+    got = _outcome(lambda: api.find_user(name))
+    check("C", f"a readback with another id is refused: {got}", got == "ArgillaRejectedError")
+
+    def renamed(method: str, path: str, **k: Any) -> Any:
+        found = real_call(method, path, **k)
+        if path != "/users":
+            found = {**found, "username": name + "x"}
+        return found
+
+    api._call = renamed
+    got = _outcome(lambda: api.find_user(name))
+    check("C", f"a readback with another username is refused: {got}", got == "ArgillaRejectedError")
+    api._call = call
+    sent: list[Any] = []
+
+    class Own:
+        def call(self, method: str, path: str, **_k: Any) -> Any:
+            sent.append((method, path))
+            return {"items": [{"id": uid, "name": "ws-1"}]}
+
+    keys: list[str] = []
+    api.transport.with_api_key = lambda key: keys.append(key) or Own()
+    member = c.ArgillaUser(id=uid, username=name, role="annotator", api_key="their-key")
+    got = _outcome(lambda: [w.name for w in api.workspaces_of(member)])
+    check(
+        "C",
+        f"workspaces are read under the user's own key: {got} via {keys} {sent}",
+        got == ["ws-1"] and keys == ["their-key"] and sent == [("GET", "/me/workspaces")],
+    )
+    plain: Any = c.ArgillaTransport("http://argilla.example", policy, api_key="owner")
+    got = _outcome(lambda: plain.with_api_key(""))
+    check("C", f"an empty user key is refused: {got}", got == "ArgillaRejectedError")
+    clone = plain.with_api_key("their-key")
+    check(
+        "C",
+        "the user transport keeps the server, policy and deadline, with the user's key",
+        (clone._base, clone._policy, clone._timeout, clone._api_key)
+        == (plain._base, plain._policy, plain._timeout, "their-key"),
+    )
     mixed = "Sovra-" + "A" * 24
     listing["value"] = {"items": [{"id": uid, "username": mixed.lower()}]}
     got = _outcome(lambda: api.find_user(mixed))
@@ -182,6 +231,12 @@ def part_a() -> None:
             state["finds"].append(username)
             return state["finds_plan"].pop(0)
 
+        def workspaces_of(self, found: Any) -> Any:
+            state["ws_keys"].append(found.api_key)
+            if state.get("row_on_member"):
+                state["row_after_conflict"] = True
+            return state.get("member", [])
+
     names = (
         "tenant_scoped_session",
         "_identity_row",
@@ -201,7 +256,14 @@ def part_a() -> None:
     def run(creates: list[Any], finds: list[Any], **extra: Any) -> Any:
         state.clear()
         state.update(
-            polls=0, creates=0, finds=[], stored=[], creates_plan=creates, finds_plan=finds, **extra
+            polls=0,
+            creates=0,
+            finds=[],
+            stored=[],
+            ws_keys=[],
+            creates_plan=creates,
+            finds_plan=finds,
+            **extra,
         )
         return _outcome(
             lambda: ids.ensure_reviewer_identity(
@@ -245,7 +307,18 @@ def part_a() -> None:
             and [(k["path"], k["value"]) for k in state["stored"]] == [(path, "key-3")]
             and state["inserted"]["argilla_user_id"] == user(3).id
             and state["polls"] >= ids._CONFLICT_POLL_ATTEMPTS
-            and state["creates"] == 1,
+            and state["creates"] == 1
+            and state["ws_keys"] == ["key-3"],
+        )
+        got = run(["conflict"], [user(7)], member=["someone-elses-workspace"])
+        check(
+            "A",
+            f"an annotator that already belongs to a workspace is not adopted: {got}; workspaces "
+            f"read with {state['ws_keys']}; written {state['stored']}",
+            got == "ReviewerIdentityOrphanedError"
+            and state["ws_keys"] == ["key-7"]
+            and state["stored"] == []
+            and "inserted" not in state,
         )
         got = run(["conflict"], [user(4, role="admin")])
         check(
@@ -279,6 +352,21 @@ def part_a() -> None:
             and state["creates"] == 2
             and len(state["finds"]) == 2
             and state["stored"] == [],
+        )
+        winner = ids.ReviewerIdentityRecord(
+            id=uuid.uuid4(),
+            organization_id=org,
+            issuer="https://i",
+            subject="s",
+            argilla_user_id=user(8).id,
+            credential_secret_ref="ref",
+            status="active",
+        )
+        got = run(["conflict"], [user(8)], member=["w"], row_on_member=True, row=winner)
+        check(
+            "A",
+            f"a member whose winner's row appears meanwhile returns that row: {got is winner}",
+            got is winner and state["stored"] == [] and "inserted" not in state,
         )
         got = run(["conflict"], [user(6)], insert_conflicts=True, row=row)
         check(
