@@ -11,8 +11,7 @@ typed BLOCKED result and launches nothing.
 - No `SOVRA_DATABASE_URL`: the process has no system of record to be restored into, so there is
   no hold to read; the command's own store checks refuse it as before.
 
-Importing this module needs `apps/api` on `sys.path` (every worker `__main__` adds it before it
-reaches a database command).
+Workers reach it with `apps/api` on `sys.path` (every worker `__main__` adds it before the gate).
 """
 
 from __future__ import annotations

@@ -37,9 +37,9 @@ sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "scripts")]
 
 import restore_automation as ra  # noqa: E402
 from sqlalchemy.dialects import postgresql  # noqa: E402
-from workers import effect_gate  # noqa: E402
 
 from app.db.tenant_context import TenantContext  # noqa: E402
+from app.operations import effect_gate  # noqa: E402
 from app.operations import effect_hold_store as ehs  # noqa: E402
 
 FAILURES: list[str] = []
@@ -435,10 +435,12 @@ class FakeResult:
 
 
 class FakeSession:
-    def __init__(self, found: Any = None) -> None:
+    def __init__(self, found: Any = None, rows: list[Any] | None = None) -> None:
         self.added: list[Any] = []
         self.flushed = 0
         self.found = found
+        self.rows = rows or []
+        self.statements: list[str] = []
 
     def add(self, row: Any) -> None:
         self.added.append(row)
@@ -447,8 +449,15 @@ class FakeSession:
         self.flushed += 1
 
     def execute(self, statement: Any) -> Any:
-        found = self.found
-        return SimpleNamespace(scalar_one_or_none=lambda: found)
+        self.statements.append(
+            str(
+                statement.compile(
+                    dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+                )
+            )
+        )
+        found, rows = self.found, self.rows
+        return SimpleNamespace(scalar_one_or_none=lambda: found, all=lambda: rows)
 
 
 def section_e() -> None:
@@ -511,6 +520,22 @@ def section_e() -> None:
         and row.released_by == "op"
         and row.released_at is not None
         and session.flushed == 1,
+    )
+    sql = session.statements[0]
+    check(
+        "E: release_hold selects only this organisation's `held` row of this restore",
+        f"organization_id = '{ORG}'" in sql
+        and f"restore_id = '{RID}'" in sql
+        and "state = 'held'" in sql,
+    )
+    rows = [(ORG, RID, "held"), (uuid.uuid4(), RID, "released")]
+    listed = FakeSession(rows=rows)
+    holds = store.holds_for(listed, RID)
+    check(
+        "E: holds_for reads one restore id, ordered by organisation, as HoldRow",
+        [(h.organization_id, h.restore_id, h.state) for h in holds] == rows
+        and f"restore_id = '{RID}'" in listed.statements[0]
+        and "ORDER BY restore_effect_holds.organization_id" in listed.statements[0],
     )
     check(
         "E: release_hold of nothing held is False",

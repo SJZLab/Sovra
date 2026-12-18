@@ -1040,7 +1040,7 @@ def _restore_hold(environ: Mapping[str, str], organization_id: uuid.UUID) -> dic
     """FTF-1603-P1: the typed BLOCKED result while the organisation holds a restore hold (or the
     hold cannot be read), else None. Called before anything is leased, launched or submitted."""
     _api_on_path()
-    from workers import effect_gate
+    from app.operations import effect_gate
 
     return effect_gate.restore_hold_block(environ, organization_id)
 

@@ -612,7 +612,7 @@ def _restore_hold(environ: Mapping[str, str], organization_id: uuid.UUID) -> dic
     api = str(Path(__file__).resolve().parents[2] / "apps" / "api")
     if api not in sys.path:
         sys.path.insert(0, api)
-    from workers import effect_gate
+    from app.operations import effect_gate
 
     return effect_gate.restore_hold_block(environ, organization_id)
 

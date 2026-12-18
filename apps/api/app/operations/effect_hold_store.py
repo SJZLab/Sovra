@@ -14,7 +14,7 @@ leases and serving records are data; they never relaunch paid jobs by themselves
   holds SELECT only on the table, so a worker can neither insert nor release a hold.
 
 Live callers: `scripts/restore_automation.py` (writes), and the effect entry points listed above
-(`assert_effects_released`, through `workers/common/effect_gate.py`).
+(`assert_effects_released`, through `app/operations/effect_gate.py`).
 """
 
 from __future__ import annotations

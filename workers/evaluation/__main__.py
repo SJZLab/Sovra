@@ -90,7 +90,7 @@ def run_development_suite_command(
 
     if args.model_route:
         # FTF-1603-P1: a suite that calls a model route is an effect; a restored system holds it
-        from workers import effect_gate
+        from app.operations import effect_gate
 
         held = effect_gate.restore_hold_block(environ, args.organization_id)
         if held is not None:
