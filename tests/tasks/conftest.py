@@ -17,6 +17,13 @@ failures. Files with no module-level `test_*` function (133, all `main()`-only) 
 under pytest, so pytest reports "no tests ran" (exit 5) rather than a pass; run them as scripts.
 A test that deliberately records failures and then removes them (`del FAILURES[before:]`) nets
 zero and stays green, which is what those meta-tests of `check()` intend.
+
+Known limits (pre-review advisories, not covered here): only the test's own module is read, so a
+check recorded into another tests/tasks module's collector is missed (FTF-TESTXMOD-F1 closes
+this); a collector cleared and then refilled with fewer entries than it held is missed (an earlier
+test already failed, so the file is red anyway); an entry appended asynchronously after a test
+returns is charged to the next test; fixture setup and teardown are not watched (tests/tasks has
+no fixtures); and the main()-only parts of a file that also has `test_*` functions do not run.
 """
 
 from __future__ import annotations
