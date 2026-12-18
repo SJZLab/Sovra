@@ -786,6 +786,15 @@ def _byoc_kubernetes(
 ) -> int:
     if args.byoc_run is _byoc_sweep:
         return _byoc_sweep(args, environ)
+    if args.byoc_run is _byoc_submit:
+        try:
+            submit_org = uuid.UUID(args.organization_id)
+        except ValueError as exc:
+            print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+            return EXIT_USAGE
+        if held := _restore_hold(environ, submit_org):
+            print(json.dumps(held, sort_keys=True))
+            return EXIT_BLOCKED
     try:
         admission = None
         if args.byoc_run in (_byoc_submit, _byoc_validate):
@@ -1027,6 +1036,15 @@ def _preflight_calibration(
     return EXIT_SUPPORTED if isinstance(run.result, MeasuredCalibration) else EXIT_BLOCKED
 
 
+def _restore_hold(environ: Mapping[str, str], organization_id: uuid.UUID) -> dict[str, Any] | None:
+    """FTF-1603-P1: the typed BLOCKED result while the organisation holds a restore hold (or the
+    hold cannot be read), else None. Called before anything is leased, launched or submitted."""
+    _api_on_path()
+    from app.operations import effect_gate
+
+    return effect_gate.restore_hold_block(environ, organization_id)
+
+
 def _lease_provision(provider: LocalNvidiaProvider, args: argparse.Namespace) -> object:
     request = ComputeRequest(holder_ref=args.holder_ref, min_vram_bytes=args.min_vram_gb * GIB)
     return asyncio.run(provider.provision(request))
@@ -1092,6 +1110,9 @@ def _device_lease(
         organization_id = uuid.UUID(args.organization_id)
         if str(organization_id) != args.organization_id:
             raise ValueError("organization id must be a canonical lowercase UUID")
+        if args.lease_run is _lease_provision and (held := _restore_hold(environ, organization_id)):
+            print(json.dumps(held, sort_keys=True))
+            return EXIT_BLOCKED
         store = lease_store or _sql_lease_store(environ, organization_id)
         provider = LocalNvidiaProvider(
             approved_paths=ApprovedLocalPaths.from_environment(environ),
@@ -2309,6 +2330,13 @@ def _training_job_run(
             inputs_sha256=args.inputs_sha256,
             device=args.device,
         )
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    if held := _restore_hold(environ, org):
+        print(json.dumps(held, sort_keys=True))
+        return EXIT_BLOCKED
+    try:
         server_key = BYOC_IDENTITY_KEY(environ)
         store = None if server_key is None else HEARTBEAT_STORE(environ, org, server_key)
     except ValueError as exc:
