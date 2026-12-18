@@ -64,6 +64,7 @@ from app.target_connectors.github_source_snapshot_resolver import (
     InvalidRepositoryIdentityError,
     UnsafeSourceTreeEntryError,
 )
+from app.target_connectors.github_threads import run_github_off_loop
 from app.target_connectors.target_application_connection_crud import (
     TargetApplicationConnectionNotFoundError as ConnectionNotInProjectError,
 )
@@ -186,6 +187,30 @@ def build_github_source_snapshot_router(
         supersedes_snapshot_id = _optional_uuid(payload, "supersedes_snapshot_id")
         tenant_context = TenantContext.from_authorized_context(ctx)
         actor = _actor_from(ctx, request)
+        # FTF-LOOP1B3: only the body read runs on the loop; the rest (database, GitHub) is
+        # one call on the GitHub handlers' own bounded threads (github_threads).
+        return await run_github_off_loop(
+            _capture_off_loop,
+            project_id,
+            connection_id,
+            credential,
+            repository_identity,
+            ref,
+            supersedes_snapshot_id,
+            tenant_context,
+            actor,
+        )
+
+    def _capture_off_loop(
+        project_id: uuid.UUID,
+        connection_id: uuid.UUID,
+        credential: str,
+        repository_identity: str,
+        ref: str,
+        supersedes_snapshot_id: uuid.UUID | None,
+        tenant_context: TenantContext,
+        actor: ActorInfo,
+    ) -> JSONResponse:
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
                 # FTF-1504-F1: the connection must belong to the project in the path, and

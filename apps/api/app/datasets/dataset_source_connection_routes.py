@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -61,6 +62,7 @@ from app.auth.tenant_isolation_query_guards import TenantContextError  # noqa: E
 from app.datasets.dataset_source_connection_crud import (  # noqa: E402
     ActorInfo,
     DatasetSourceAuthorizationError,
+    DatasetSourceConnectionConfigInvalidError,
     DatasetSourceConnectionConfigurationError,
     DatasetSourceConnectionNotFoundError,
     DatasetSourceConnectionStateError,
@@ -226,6 +228,16 @@ def build_dataset_source_connection_router(
     ) -> JSONResponse:
         del organization_id
         payload = await _read_json_body(request)
+        # FTF-LOOP1B1: only the body read runs on the loop; the rest (database, storage, secret
+        # manager) is one call in the threadpool.
+        return await run_in_threadpool(_create_off_loop, ctx, project_id, payload, request)
+
+    def _create_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        payload: dict[str, Any],
+        request: Request,
+    ) -> JSONResponse:
         tenant_context = TenantContext.from_authorized_context(ctx)
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
@@ -247,6 +259,11 @@ def build_dataset_source_connection_router(
             raise HTTPException(status_code=404, detail="project_not_found") from exc
         except DatasetSourceConnectionConfigurationError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except DatasetSourceConnectionConfigInvalidError as exc:
+            # FTF-H012-P5-F1: the validator's own code (source_config_invalid or
+            # trace_time_range_invalid), exactly what the ingestion start answers for the same
+            # config; nothing was stored.
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(body, status_code=201)

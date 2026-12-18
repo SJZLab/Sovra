@@ -52,13 +52,32 @@ FTF-0005:
   proving_symbol: Settings
   proving_test: tests/tasks/test_ftf_0005.py
 FTF-0006:
-  certification_state: CERTIFIED
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Observability foundation
-  evidence_hash: 268186bd5e70032a6c563796910059ab2684b684
+  evidence_hash: ''
   implementation_state: IMPLEMENTED
-  notes: kind=retained_feature; requirements=CAP-01; scenarios=Q01, Q26; deps=FTF-0001, FTF-0004, FTF-0005; stdlib-only structured-event/metrics seam (no Prometheus/OpenTelemetry dep added — new-runtime-dep ask-first item); no live FastAPI app or Temporal workflow exists yet to instrument, so "one actual request crosses instrumentation" is proven via a real stdlib HTTP server over a real local socket, same pattern FTF-0004 used; workflow-side instrumentation deliberately deferred to whichever task first builds services/workflow-worker; disclosed residual gap — the identity safe-identifier format boundary cannot distinguish a legitimate short slug ID from an opaque token, so an actively-misused identity field could still carry one; no live caller exists yet to exploit this, tracked as a required check for whichever task first wires a real caller
-  proof_state: L2-CERTIFIED
+  notes: >-
+    CERTIFICATION WITHDRAWN 2026-12-17 by the Control plane (Law 2; ruling 2026-12-17 03:45Z while
+    closing FTF-H027's open clauses): the task was certified as a standard-library structured-event
+    and metrics seam without two of its Deliver items, "OpenTelemetry" and "Prometheus endpoints"
+    (FINE_TUNING_FACTORY_RELEASE_1.md, FTF-0006), deferred at the time as an ask-first runtime
+    dependency. The architecture names Prometheus and OpenTelemetry for observability
+    (FINE_TUNING_FACTORY_RELEASE_1.md section 4, line 302), so under the default resolution rule the
+    dependencies are already decided and no owner ask is needed. Restored only by FTF-0006-F1 (a
+    real Prometheus endpoint and OpenTelemetry traces from the web app to the API, content-free
+    labels; it also proves FTF-H027 clauses C12 and C14), judged by an independent certifier.
+    Earlier evidence commit 268186bd. Earlier notes: kind=retained_feature; requirements=CAP-01;
+    scenarios=Q01, Q26; deps=FTF-0001, FTF-0004, FTF-0005; stdlib-only structured-event/metrics seam
+    (no Prometheus/OpenTelemetry dep added — new-runtime-dep ask-first item); no live FastAPI app or
+    Temporal workflow exists yet to instrument, so "one actual request crosses instrumentation" is
+    proven via a real stdlib HTTP server over a real local socket, same pattern FTF-0004 used;
+    workflow-side instrumentation deliberately deferred to whichever task first builds
+    services/workflow-worker; disclosed residual gap — the identity safe-identifier format boundary
+    cannot distinguish a legitimate short slug ID from an opaque token, so an actively-misused
+    identity field could still carry one; no live caller exists yet to exploit this, tracked as a
+    required check for whichever task first wires a real caller
+  proof_state: L1-PROVEN
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0006.py
 FTF-0101:
@@ -10049,15 +10068,46 @@ FTF-0710:
   proving_symbol: check_preflight_memory
   proving_test: tests/tasks/test_ftf_0710_p1.py
 FTF-0711:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Numeric metric reporting
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0006, FTF-0701, FTF-0710
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: bc34951fda92233c382b073ae47a06eb51374c63
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-09; scenarios=Q10, Q13; deps=FTF-0006, FTF-0701,
+    FTF-0710. A training run's numeric metrics, bound to the worker generation that measured them.
+    P1 (PR #1384, merge 5fc01bea, migration 0065 training_run_metrics):
+    apps/api/app/training/run_metrics_store.py record_run_metrics validates int and float values
+    only, finite and in bounds (loss, learning rate, gradient norm, supervised tokens, steps,
+    evaluations, preflight peak memory per device), and a BEFORE INSERT guard refuses a write unless
+    the lease is active and the holder, fencing epoch, job binding and generation are current
+    (stale_epoch, lease_not_active, stale_generation); ENABLE and FORCE row-level security, SELECT
+    and INSERT only for the application role. P2 (PR #1392, merge 884b5d1a, migration 0067):
+    workers/training/run_metrics_ingest.py MetricsIngest writes each published checkpoint's points
+    while the run runs, per attempt, with an end row written before the lease's beating stops; the
+    reader takes the latest attempt. P3 (PR #1401, merge bc34951f): GET
+    .../projects/{project_id}/training/runs/{job_id}/metrics (run_metrics_routes.py,
+    read_run_metrics in run_metrics_view.py, mounted by app.main) answers every member role, with an
+    identical 404 for a missing, foreign-project or foreign-organization run; the cost is each
+    lease's latest FTF-0807 ledger row, an unreconciled lease is never zero, totals are per
+    currency, and the bounds refuse, never truncate. Live caller of record_run_metrics:
+    `training-job run` (workers/training/__main__.py) through MetricsIngest and
+    heartbeat_binding.SqlHeartbeatStore. Metrics never change a run's status, exit code or receipt.
+    Certified whole task 2026-12-17 by session_01TEaAUwd5Rwr9hiZo4p2t8v on bc34951f (PR #1401, head
+    5f6fb3d0), clause by clause: acceptance 1 (bounded numeric loss, learning rate, steps, GPU and
+    cost metrics tied to the current worker generation) met across P1 to P3, the cuda measurement on
+    a real GPU owed under the owner's GPU rule (docs/certifications/gpu-owed.md, FTF-0711 row);
+    acceptance 2 (independent review, exact merged commits P1 5fc01bea, P2 884b5d1a, P3 bc34951f,
+    real integration and negative evidence) met; the negative acceptance (raw examples or prompts
+    and stale worker progress cannot enter accepted telemetry or change the final status) met by
+    numeric-only columns, the store's validation and the guard's live refusals. Law 18: 0065 and
+    0067 pass the end-state judge. Holds: FTF-0711-P1, P2, FTF-1504, FTF-0701, FTF-R003-P4, P5b,
+    P5c, FTF-0713, FTF-0710. Follow-ups: FTF-0711-F1 (a lease lost during the load-back check reads
+    artifact_load_failed, not lease_lost; it fails closed), FTF-0711-P1-F1 (the D5 fixture flake),
+    FTF-0711-P3-A1 and A2.
+  proof_state: L2-CERTIFIED
+  proving_symbol: record_run_metrics
+  proving_test: tests/tasks/test_ftf_0711_p1.py, tests/tasks/test_ftf_0711_p2.py, tests/tasks/test_ftf_0711_p3.py, tests/integration/test_ftf_0711_p1_metrics.py, tests/integration/test_ftf_0711_p2_attempts.py, tests/integration/test_ftf_0711_p3_route.py, tests/integration/test_ftf_0711_p3_backfill_owner.py
 FTF-0712:
   certification_state: NONE
   criticality: MUST
@@ -10103,16 +10153,36 @@ FTF-0714:
   proving_symbol: ''
   proving_test: ''
 FTF-0715:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Final adapter packaging
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-09, AF-18; scenarios=Q10, Q13; deps=FTF-0701, FTF-0706,
-    FTF-0713
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: cd2045cbc496818e013755e89bc50f780ece63b1
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-09, AF-18; scenarios=Q10, Q13; deps=FTF-0701, FTF-0706,
+    FTF-0713. A finished training job leaves one final adapter package, stored write-once in private
+    object storage and registered as a candidate model version, on the job's own path: P1 (PR #1348)
+    builds the package from the published job (the base model's verified tokenizer, never the
+    trainer's, and a trainer that adds or remaps a token id is refused); P2 (PR #1354) stores it
+    write-once under a content-addressed key with SSE-C, reads it back and registers it, live on
+    PostgreSQL 16 and SeaweedFS; P3 (PR #1380) records the verified base's facts at `training-job
+    prepare` under the inputs digest `run` verifies, and `training-job run` hands the published job
+    to the worker's packager (job_packaging.StoragePackager, then package_and_register) as the
+    training worker's own identity, with a dedicated package key; unconfigured storage is BLOCKED
+    before anything launches, every refusal is one adapter_package.failed audit event, and a
+    database failure is registry_unavailable. Certified whole task 2026-12-17 by
+    session_01TEaAUyQHo9Tw6XNHxkAU36 on cd2045cb (PR #1380, head 5a5919ff), clause by clause: 11 of
+    11 own faults red; the real CPU run tests/integration/test_ftf_0715_p3_real_run.py passes 22 of
+    22 as CI runs it (21 of 21 with --object-store seaweedfs). Immutability: (1) objects are
+    write-once (met); (2) model_versions rows are immutable (met; trainable_artifacts keeps an
+    UPDATE grant); (3) nothing reads a private_s3 version yet, so it holds by refusal. Condition
+    carried into FTF-0716's definition of done: the reload verifies every package file and the
+    local-manifest digest against model_versions.weights_digest, never against the mutable
+    trainable_artifacts row. Follow-ups: FTF-0715-F1 (a live refused-package case; an unconfigured
+    packager checked BLOCKED); register fencing is in FTF-0801-P3's definition of done.
+  proof_state: L2-CERTIFIED
+  proving_symbol: package_and_register
+  proving_test: tests/tasks/test_ftf_0715_p3.py, tests/integration/test_ftf_0715_p3_real_run.py
 FTF-0716:
   certification_state: NONE
   criticality: MUST
@@ -11636,31 +11706,47 @@ FTF-1005:
   proving_symbol: ServingHealthChecks
   proving_test: tests/tasks/test_ftf_1005.py
 FTF-1006:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: Tool-call compatibility validation
-  evidence_hash: ''
+  evidence_hash: 33b1d1be7541016c234060431052333dbdb1e367
   implementation_state: IMPLEMENTED
   notes: >-
-    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0707, FTF-1001, FTF-1004,
-    FTF-1005. workers/deploy/adapters/vllm_adapter/tool_call_compatibility_validation.py:
-    ToolCallCompatibility sends one bounded synthetic request that advertises a fixed tool and forces
-    it, to the engine and to the LiteLLM alias, and judges only the structured tool_calls (text JSON or
-    markup in content, a truncated call, a wrong name, arguments that are not a schema-exact JSON
-    string carrying the per-check nonce, and an unconsumed tool result all fail); capable only when both
-    targets pass; the alias is not bound to the engine here (FTF-1008 binds it) and the second turn
-    proves the template renders a tool result, not comprehension. FTF-1006-P2a/P2b: the SERVING half
-    is wired: import validation records the engine tool-call parser of the verified template on the
-    model version (model_versions.tool_call_parser), `serving start` in both placements compiles it
-    in only when the verified template still derives it, and readiness (ToolCallReadinessProbe via
-    readiness_probe) needs one auto call, one forced call and a consumed tool result through the
-    serving address. The LITELLM half is still UNWIRED, disclosed: nothing calls the two-target
-    check on a live route yet, so there is no proving_symbol for the task. Real parser and template
-    output on a GPU is proven against a simulated engine and owed on real hardware (gpu-owed rows in
-    the PR descriptions).
-  proof_state: L1-PROVEN
-  proving_symbol: ''
-  proving_test: tests/tasks/test_ftf_1006.py
+    kind=retained_feature; requirements=AF-27; scenarios=Q07, Q20; deps=FTF-0707, FTF-1001,
+    FTF-1004, FTF-1005. A model's tool calls are checked end to end before a deployment reads ready
+    and before its gateway alias is registered.
+    workers/deploy/adapters/vllm_adapter/tool_call_compatibility_validation.py:
+    ToolCallCompatibility sends one bounded synthetic request that advertises a fixed tool and
+    judges only the structured tool_calls (text JSON or markup in content, a truncated call, a wrong
+    name, arguments that are not a schema-exact JSON string carrying the per-check nonce, and an
+    unconsumed tool result all fail). Slices: P1 (PR #1292, merge 9c169233) the library; P2a (PR
+    #1357, merge a0366592, migration 0062) import validation records the engine tool-call parser of
+    the verified template on the model version; P2b (PR #1358, merge 9d3afb5d) `serving start` in
+    both placements compiles the parser in only when the verified template still derives it, and
+    readiness (ToolCallReadinessProbe) needs one auto call, one forced call and a consumed tool
+    result through the serving address; P3a (PR #1405, merge dbe80e15, migration 0068) the LiteLLM
+    half on a live route with a per-deployment engine key; P3b (PR #1409, merge 2958a693) `serving
+    register` (workers/deploy/gateway_registration.py, called from workers/deploy/__main__.py) runs
+    ToolCallCompatibility.check_gateway through the organization's gateway on the model id it has
+    just registered and read back, registers the alias only when it passes, otherwise removes the
+    gateway model and verifies the removal (gateway_tool_call_unverified, gateway_model_residue),
+    and refuses a model joining an alias already in use (gateway_alias_in_use); P3b-G (PR #1414,
+    merge 33b1d1be) the real-GPU proofs tests/integration/test_ftf_1006_p2b_real_gpu.py and
+    test_ftf_1006_p3b_real_gpu.py run the real engine with no stand-in and exit 2 BLOCKED_EXTERNAL
+    without a GPU (asserted in CI by test_ftf_1006_p3b.py, with a fault). Certified whole task
+    2026-12-17 by session_01TEaAUyKM91Js4Fk17U4Hqk on 33b1d1be (PR #1414, head fcbca5c8), clause by
+    clause: acceptance 1 (tool calls verified through serving and LiteLLM) met on the live path for
+    every non-GPU part, against the real LiteLLM proxy, real OpenBao and real PostgreSQL; the real
+    parser and template output on a real NVIDIA GPU is owed under the owner's GPU rule
+    (docs/certifications/gpu-owed.md, two FTF-1006 rows); acceptance 2 (independent review, exact
+    merged commit, real integration and negative evidence) met; the negative acceptance (text JSON
+    impersonating the tool protocol, truncation or a wrong parser fails) met at serving readiness
+    and at gateway registration. Holds: FTF-1006-P1, P2a, P2b, P3a, P3b, FTF-1003, FTF-1004,
+    FTF-1005, FTF-0201. Follow-ups: FTF-1006-P3a-F1 (PR #1419), FTF-1006-P3a-F2, FTF-1006-F3,
+    FTF-1003-P4-A8.
+  proof_state: L2-CERTIFIED
+  proving_symbol: ToolCallCompatibility
+  proving_test: tests/tasks/test_ftf_1006.py, tests/tasks/test_ftf_1006_p2a.py, tests/tasks/test_ftf_1006_p2b.py, tests/tasks/test_ftf_1006_p3a.py, tests/tasks/test_ftf_1006_p3b.py
 FTF-1007:
   certification_state: NONE
   criticality: MUST
@@ -11774,25 +11860,35 @@ FTF-1108:
   proving_symbol: ''
   proving_test: ''
 FTF-1201:
-  certification_state: PROVISIONAL
+  certification_state: CERTIFIED
   criticality: MUST
   description: LiteLLM registration capability detection
-  evidence_hash: ''
+  evidence_hash: 624524e3e7be1c20786967cffec5a08de2327541
   implementation_state: IMPLEMENTED
   notes: >-
-    CERTIFICATION WITHDRAWN 2026-12-09 by the Control plane (finding 2026-12-09 15:55Z, measured
-    against a real pinned LiteLLM 1.81.12 proxy): detect_registration_capability reads GET
-    /user/info without a user_id, and a real proxy_admin management key gets no role in that answer,
-    so every real management key reads malformed_response. Fail-closed, but the task's live clause
-    (report a key that can register routes as capable) was never met against a real gateway: its
-    proofs used a hand-written gateway. Restored only by FTF-1201-F1 (the pinned real proxy in CI
-    and a live proof), judged by an independent certifier. Earlier notes: kind=retained_feature;
-    requirements=CAP-02; scenarios=Q21, Q22; deps=FTF-0203, FTF-0202, FTF-0103 (all CERTIFIED,
-    confirmed before relying on them). Path refined from the task packet's own hyphenated
-    packages/litellm-client/... to the real, already-established packages/litellm_client/ package
-    directory (same disclosed refinement FTF-0202 already established -- hyphens are not a valid
-    Python package segment). Freezes the shared phase-12 contract pair
-    (packages/contracts/openapi/12-interface.yaml,
+    RESTORED 2026-12-09: CERTIFIED again (whole task) by session_01TEaAUw4h2EW6HYJZYfJAt7 on
+    624524e3 after FTF-1201-F1 (PR #1379) and FTF-1201-F1b (PR #1386). Detection now reads the
+    calling user's role through /user/info with the key's own user id, and counts a proxy_admin as
+    capable only when the key's own allowed routes (from /key/info, matched as LiteLLM 1.81.12's
+    RouteChecks does) reach both /model/new and /model/delete; every restricted, expired, blocked,
+    deleted, master, viewer or internal key reads not capable, and a stopped or dropping gateway
+    reads unavailable. Proven against a real pinned LiteLLM proxy (digest-pinned image in CI job
+    litellm-real-proxy-integration, 29 of 29), each capable or refused key paired with a real
+    registration attempt (200 or 403); the certifier's 14 extra key variants gave no false capable.
+    Stated limit: a key restricted to registration routes only cannot read its own role and reads
+    forbidden (conservative, never false capable). History: CERTIFICATION WITHDRAWN 2026-12-09 by
+    the Control plane (finding 2026-12-09 15:55Z, measured against a real pinned LiteLLM 1.81.12
+    proxy): detect_registration_capability reads GET /user/info without a user_id, and a real
+    proxy_admin management key gets no role in that answer, so every real management key reads
+    malformed_response. Fail-closed, but the task's live clause (report a key that can register
+    routes as capable) was never met against a real gateway: its proofs used a hand-written gateway.
+    Restored only by FTF-1201-F1 (the pinned real proxy in CI and a live proof), judged by an
+    independent certifier. Earlier notes: kind=retained_feature; requirements=CAP-02; scenarios=Q21,
+    Q22; deps=FTF-0203, FTF-0202, FTF-0103 (all CERTIFIED, confirmed before relying on them). Path
+    refined from the task packet's own hyphenated packages/litellm-client/... to the real,
+    already-established packages/litellm_client/ package directory (same disclosed refinement
+    FTF-0202 already established -- hyphens are not a valid Python package segment). Freezes the
+    shared phase-12 contract pair (packages/contracts/openapi/12-interface.yaml,
     packages/contracts/jsonschema/12-domain.schema.json, contract_owner FTF-1201, sole claim on
     contracts:12 -- no other task in docs/TASK_INDEX.md references phase 12) declaring only the one
     real route this task actually wires in, per Law 11.
@@ -11840,9 +11936,9 @@ FTF-1201:
     Postgres service, same pinned image digest every other integration job in this file already
     uses). Not self-certified (Law 4) -- independent Control-plane L2 review and a real CI run on
     the opened PR are required before certification.
-  proof_state: L1-PROVEN
+  proof_state: L2-CERTIFIED
   proving_symbol: detect_registration_capability
-  proving_test: tests/tasks/test_ftf_1201.py
+  proving_test: tests/tasks/test_ftf_1201.py, tests/integration/test_ftf_1201_registration_capability.py, tests/integration/test_ftf_1201_f1_real_litellm.py
 FTF-1202:
   certification_state: NONE
   criticality: MUST
@@ -12597,15 +12693,27 @@ FTF-1401:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_1401.py
 FTF-1402:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Dataset million-record import test
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-21; scenarios=Q28; deps=FTF-0520, FTF-1401, FTF-H012
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 2d0acb3635f898c1fe4934b1e830a2061ca18334
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-21; scenarios=Q28; deps=FTF-0520, FTF-1401, FTF-H012. One
+    million canonical records (median about 2 KiB, a 2.4 GB object) go through the real upload
+    routes with presigned part uploads straight to object storage (resumed after an interruption)
+    and finalize, then the full parse, schema and hash import through read_dataset_records in a
+    worker process, within Q28's envelope: import about 300 s against 45 minutes, worker peak about
+    380 MB against 6 GiB, API peak about 120 MB, no record bytes through the API; memory does not
+    grow from 100k to 1M records and time scales linearly. Count-only uploads, size or hash
+    mismatches, a line-counting parser, a dropped or reordered record and a buffering reader all
+    fail it. Made possible by FTF-0501-F4 (windowed finalize). Certified whole task 2026-12-16 by
+    session_01TEaAUzAZZkqwMRVbDkxue3 on 2d0acb36 (the certifier reproduced the million-record run
+    and its three production faults turned it red). A million-record training run is not part of
+    this task; it is blocked on FTF-0513-F1 (split-leakage detection does not scale).
+  proof_state: L2-CERTIFIED
+  proving_symbol: read_dataset_records
+  proving_test: tests/tasks/test_ftf_1402.py, tests/performance/dataset_million_record_import_test.py
 FTF-1403:
   certification_state: NONE
   criticality: MUST

@@ -5,6 +5,9 @@
     python -m workers.deploy serving status --organization-id O --project-id P --deployment-id D
     python -m workers.deploy serving stop   --organization-id O --project-id P --deployment-id D
     python -m workers.deploy serving health --organization-id O --project-id P --deployment-id D
+    python -m workers.deploy serving register --organization-id O --project-id P --deployment-id D \
+        --connection-id C --alias A
+    python -m workers.deploy serving unregister --organization-id O --project-id P --deployment-id D
 
 `start` runs the deployment in the FOREGROUND (run it under the host's process manager): it prints
 one JSON line per lifecycle event (`starting`, `ready`, `unknown`, `failed`, `terminated`) and a
@@ -15,6 +18,14 @@ probe's own bound of 50 s (5 requests x 10 s); a failing probe ends readiness at
 within that bound. The other commands print one JSON object. Exit codes: 0 ok
 (started-and-stopped cleanly, status, health answered), 3 blocked / refused / failed (a database
 that cannot be reached is BLOCKED `store_unavailable`), 2 usage.
+
+`register` (FTF-1006-P3a) makes a READY local deployment a candidate alias in the organization's
+LiteLLM gateway through the connection's management binding
+(workers/deploy/gateway_registration.py):
+one JSON answer, `REGISTERED` or a typed `BLOCKED` / `FAILED`, recorded on the binding row. A
+gateway outage never affects serving. `unregister`, and `stop` best effort after the deployment
+stops, delete the deployment's gateway models and record each outcome (`stop` adds them to its
+answer as `gateway`).
 
 Configuration (environment): `SOVRA_DATABASE_URL` (app role), `SOVRA_SERVING_BIND_HOST`,
 `SOVRA_SERVING_PORT` (the bounded front), `SOVRA_SERVING_HEALTH_PORT`,
@@ -29,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import signal
 import sys
 import threading
@@ -71,6 +83,39 @@ class OpenBaoSecretSource:
         )
 
         return resolve_secret_ref(reference, config=OpenBaoConfig.from_env(self._env))
+
+    def deployment_key(self, reference: str, deployment_id: str) -> tuple[str, str]:
+        """FTF-1006-P3a: a fresh key for ONE deployment, stored at
+        `<host reference path>/deployments/<deployment id>` (same mount and field), after the
+        host reference itself is read. The key reaches the engine only through its environment;
+        it is never printed or recorded."""
+        from packages.litellm_client.secret_manager_integration import (
+            OpenBaoConfig,
+            parse_secret_ref,
+            store_secret_ref,
+        )
+
+        # the host reference must still be readable (FTF-1003-P2-F1: a field OpenBao does not hold
+        # is BLOCKED `secret_unavailable` before anything is leased); its value is not used
+        self.resolve(reference)
+        host = parse_secret_ref(reference)
+        key = secrets.token_urlsafe(32)
+        stored = store_secret_ref(
+            config=OpenBaoConfig.from_env(self._env),
+            mount=host.mount,
+            path=f"{host.path}/deployments/{uuid.UUID(deployment_id)}",
+            field=host.field,
+            value=key,
+        )
+        return stored, key
+
+    def delete(self, reference: str) -> None:
+        from packages.litellm_client.secret_manager_integration import (
+            OpenBaoConfig,
+            delete_secret_ref,
+        )
+
+        delete_secret_ref(reference, config=OpenBaoConfig.from_env(self._env))
 
 
 def _uuid(value: str) -> uuid.UUID:
@@ -127,6 +172,26 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--deployment-key", required=True)
     start.add_argument("--config", required=True)
     start.add_argument("--min-free-storage-gb", type=int, default=50)
+    register = serving.add_parser("register")
+    register.set_defaults(
+        starting=False, act=None, gateway=True, registering=True, reconciling=False
+    )
+    unregister = serving.add_parser("unregister")
+    unregister.set_defaults(
+        starting=False, act=None, gateway=True, registering=False, reconciling=False
+    )
+    # FTF-1006-P3a-F1: one binding stuck in `registering`, or one whose model was left behind
+    reconcile = serving.add_parser("reconcile")
+    reconcile.set_defaults(
+        starting=False, act=None, gateway=True, registering=False, reconciling=True
+    )
+    reconcile.add_argument("--binding-id", required=True)
+    for sub in (register, unregister, reconcile):
+        sub.add_argument("--organization-id", required=True)
+        sub.add_argument("--project-id", required=True)
+        sub.add_argument("--deployment-id", required=True)
+    register.add_argument("--connection-id", required=True)
+    register.add_argument("--alias", required=True)
     pod = serving.add_parser("pod")  # FTF-1003-P4: inside the BYOC serving Job's container
     pod.set_defaults(starting=False, act=None)
     pod.add_argument("--plan-part", action="append", required=True)
@@ -306,6 +371,206 @@ def _byoc(
     return EXIT_OK if ok else EXIT_BLOCKED
 
 
+def _gateway_ports(
+    environ: Mapping[str, str], organization_id: uuid.UUID, store: Any, policy: Any
+) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
+    """The registration store, secret resolver, capability check and gateway calls (register,
+    unregister, the tool-call probe through the alias, and the verified removal)."""
+    from packages.litellm_client.gateway_model_registration import (
+        gateway_http,
+        model_listed,
+        register_model,
+        remove_model,
+        unregister_model,
+    )
+    from packages.litellm_client.litellm_registration_capability_detection import (
+        default_capability_detection_policy,
+        detect_registration_capability,
+    )
+    from packages.litellm_client.secret_manager_integration import OpenBaoConfig
+
+    from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+        ToolCallCompatibility,
+    )
+
+    if store is None:
+        from workers.deploy.gateway_registration_binding import SqlRegistrationStore
+
+        store = SqlRegistrationStore.from_environment(
+            environ, organization_id, request_id=f"gateway-{uuid.uuid4()}"
+        )
+    policy = policy or default_capability_detection_policy(name="litellm-model-registration")
+    secrets_source = OpenBaoSecretSource(environ)
+
+    def detect(base_url: str, reference: str) -> str:
+        return detect_registration_capability(
+            base_url=base_url,
+            secret_ref=reference,
+            secret_config=OpenBaoConfig.from_env(environ),
+            policy=policy,
+        ).state.value
+
+    def gateway_register(**fields: Any) -> Any:
+        return register_model(policy=policy, **fields)
+
+    def gateway_unregister(**fields: Any) -> Any:
+        return unregister_model(policy=policy, **fields)
+
+    def gateway_probe(base_url: str, model: str, management_key: str) -> Any:
+        return ToolCallCompatibility(http=gateway_http(policy)).check_gateway(
+            base_url=base_url, model=model, api_key=management_key
+        )
+
+    def gateway_remove(**fields: Any) -> Any:
+        return remove_model(policy=policy, **fields)
+
+    def gateway_listed(**fields: Any) -> Any:
+        return model_listed(policy=policy, **fields)
+
+    return (
+        store,
+        secrets_source.resolve,
+        detect,
+        gateway_register,
+        gateway_unregister,
+        gateway_probe,
+        gateway_remove,
+        gateway_listed,
+    )
+
+
+def _gateway_command(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    options: Mapping[str, Any],
+) -> int:
+    """`serving register` / `unregister` / `reconcile`: one JSON answer, never a key."""
+    from app.litellm.connection_crud import ConnectionNotFoundError
+    from app.serving.gateway_alias_binding_store import GatewayAliasBindingError
+    from app.serving.serving_deployment_store import ServingDeploymentError
+    from workers.deploy import gateway_registration
+
+    deployment_id = _uuid(args.deployment_id)
+    (
+        store,
+        resolve,
+        detect,
+        gateway_register,
+        gateway_unregister,
+        gateway_probe,
+        gateway_remove,
+        gateway_listed,
+    ) = _gateway_ports(environ, organization_id, options.get("store"), options.get("policy"))
+    # a proof's harness may stand in for the secret backend or the gateway calls (never the
+    # command line or the environment)
+    resolve = options.get("resolve", resolve)
+    detect = options.get("detect", detect)
+    gateway_register = options.get("gateway_register", gateway_register)
+    gateway_unregister = options.get("gateway_unregister", gateway_unregister)
+    gateway_probe = options.get("gateway_probe", gateway_probe)
+    gateway_remove = options.get("gateway_remove", gateway_remove)
+    gateway_listed = options.get("gateway_listed", gateway_listed)
+    try:
+        if args.reconciling:
+            store.deployment(project_id, deployment_id)  # another project's deployment is not found
+            outcome = gateway_registration.reconcile(
+                store=store,
+                resolve=resolve,
+                gateway_remove=gateway_remove,
+                gateway_listed=gateway_listed,
+                deployment_id=deployment_id,
+                binding_id=_uuid(args.binding_id),
+            )
+            _print(outcome.to_dict())
+            return EXIT_OK if outcome.ok else EXIT_BLOCKED
+        if args.registering:
+            outcome = gateway_registration.register(
+                store=store,
+                resolve=resolve,
+                detect=detect,
+                gateway_register=gateway_register,
+                gateway_probe=gateway_probe,
+                gateway_remove=gateway_remove,
+                **(
+                    {"engine_models": options["engine_models"]}
+                    if "engine_models" in options
+                    else {}
+                ),
+                project_id=project_id,
+                deployment_id=deployment_id,
+                connection_id=_uuid(args.connection_id),
+                alias=args.alias,
+            )
+            _print(outcome.to_dict())
+            return EXIT_OK if outcome.ok else EXIT_BLOCKED
+        store.deployment(project_id, deployment_id)  # another project's deployment is not found
+        outcomes = gateway_registration.unregister(
+            store=store,
+            resolve=resolve,
+            gateway_unregister=gateway_unregister,
+            gateway_remove=gateway_remove,
+            gateway_listed=gateway_listed,
+            deployment_id=deployment_id,
+        )
+    except (ServingDeploymentError, GatewayAliasBindingError) as exc:
+        _print({"status": "BLOCKED", "code": str(exc)})
+        return EXIT_BLOCKED
+    except ConnectionNotFoundError:
+        _print({"status": "BLOCKED", "code": "connection_not_found"})
+        return EXIT_BLOCKED
+    _print({"status": "UNREGISTERED", "bindings": [o.to_dict() for o in outcomes]})
+    return EXIT_OK if all(o.ok for o in outcomes) else EXIT_BLOCKED
+
+
+def _closed_by_stop(result: Any) -> bool:
+    """A stop that left the deployment terminated -- whatever closed it (a clean stop, or a
+    controller found gone): it serves nothing now, so its gateway bindings go."""
+    return (
+        isinstance(result, ServingOutcome)
+        and result.deployment is not None
+        and result.deployment.state == "terminated"
+    )
+
+
+def _ended_deployment(result: Any) -> uuid.UUID | None:
+    """The deployment a result left terminated (FTF-1006-P3a-F1), or None."""
+    return uuid.UUID(str(result.deployment.id)) if _closed_by_stop(result) else None
+
+
+def _unregister_after_stop(
+    environ: Mapping[str, str],
+    organization_id: uuid.UUID,
+    deployment_id: uuid.UUID,
+    options: Mapping[str, Any],
+) -> list[dict[str, object]]:
+    """`serving stop`, best effort: the stop's own result never depends on the gateway."""
+    from workers.deploy import gateway_registration
+
+    try:
+        store, resolve, _, _, gateway_unregister, _, gateway_remove, gateway_listed = (
+            _gateway_ports(environ, organization_id, options.get("store"), options.get("policy"))
+        )
+        resolve = options.get("resolve", resolve)
+        gateway_unregister = options.get("gateway_unregister", gateway_unregister)
+        gateway_remove = options.get("gateway_remove", gateway_remove)
+        gateway_listed = options.get("gateway_listed", gateway_listed)
+        return [
+            o.to_dict()
+            for o in gateway_registration.unregister(
+                store=store,
+                resolve=resolve,
+                gateway_unregister=gateway_unregister,
+                gateway_remove=gateway_remove,
+                gateway_listed=gateway_listed,
+                deployment_id=deployment_id,
+            )
+        ]
+    except Exception:  # noqa: BLE001 -- a gateway or store problem never fails the stop
+        return [{"status": "FAILED", "code": "gateway_unregister_failed"}]
+
+
 def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
@@ -317,6 +582,7 @@ def main(
     object_store: Any = None,
     controller_options: Mapping[str, Any] | None = None,
     termination_facts: Any = None,
+    gateway_options: Mapping[str, Any] | None = None,
 ) -> int:
     """Every command answers one typed JSON result: a database that cannot be reached is BLOCKED
     `store_unavailable` (exit 3), never a driver traceback."""
@@ -333,6 +599,7 @@ def main(
             object_store=object_store,
             controller_options=controller_options,
             termination_facts=termination_facts,
+            gateway_options=gateway_options or {},
         )
     except (StoreUnavailable, OperationalError, InterfaceError):
         _print({"status": "BLOCKED", "code": "store_unavailable"})
@@ -350,6 +617,7 @@ def _main(
     object_store: Any,
     controller_options: Mapping[str, Any] | None,
     termination_facts: Any,
+    gateway_options: Mapping[str, Any],
 ) -> int:
     environ = os.environ if env is None else env
     try:
@@ -362,6 +630,8 @@ def _main(
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
+        if vars(args).get("gateway"):
+            return _gateway_command(args, environ, organization_id, project_id, gateway_options)
         if environ.get("SOVRA_SERVING_PROVIDER", "local_nvidia") == "byoc_kubernetes":
             return _byoc(args, environ, organization_id, project_id, store, controller_options)
         settings = ServingSettings.from_environment(environ)
@@ -369,8 +639,12 @@ def _main(
         if store is None:
             from workers.deploy.serving_store_binding import SqlServingStore
 
+            # FTF-0716: a factory package is approved only from its copy under these roots
             store = SqlServingStore.from_environment(
-                environ, organization_id, request_id=request_id
+                environ,
+                organization_id,
+                request_id=request_id,
+                approved_roots=settings.approved_roots,
             )
         if lease_store is None:
             from workers.training.device_lease_binding import SqlLeaseStore
@@ -443,7 +717,16 @@ def _main(
                 signal.signal(sig, handler)
     else:
         result = args.act(controller, project_id, deployment_id)
-    _print(_answer(result, store, project_id))
+    answer = _answer(result, store, project_id)
+    if args.act is ServingController.stop and _closed_by_stop(result):
+        answer["gateway"] = _unregister_after_stop(
+            environ, organization_id, deployment_id, gateway_options
+        )
+    elif args.starting and (ended := _ended_deployment(result)) is not None:
+        # FTF-1006-P3a-F1: `serving start` ends its own deployment too (the engine exited, the
+        # startup timed out, a signal stopped it): the same best-effort unregister as a stop
+        answer["gateway"] = _unregister_after_stop(environ, organization_id, ended, gateway_options)
+    _print(answer)
     ok = not isinstance(result, ServingOutcome) or result.ok
     return EXIT_OK if ok else EXIT_BLOCKED
 

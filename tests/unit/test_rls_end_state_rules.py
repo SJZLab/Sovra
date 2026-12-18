@@ -55,7 +55,6 @@ def _table(name, **over):
         "rls": True,
         "force": True,
         "owner": "sovra_migrate",
-        "app_privileges": [],
     }
     return {**row, **over}
 
@@ -100,6 +99,27 @@ def _role(name, **over):
     return {**row, **over}
 
 
+def _rights(plans=None, **over):
+    """What one application role holds (es._collect_rights): nothing outright, and the plan of
+    each table it may read."""
+    plans = {"datasets": PLAN, "memberships": PLAN} if plans is None else plans
+    row = {
+        "privileges": {"alembic_version": [], "datasets": [], "memberships": []},
+        "plans": plans,
+        "probes": {name: "read" for name in plans},
+        "skipped": {},
+        "system_grants": [],
+        "owned": [],
+        "create_grants": [],
+        "exempt_grants": [],
+    }
+    return {**row, **over}
+
+
+def _app(state, role="sovra_app"):
+    return state["rights"][role]
+
+
 def _clean() -> dict:
     return {
         "migration_role": "sovra_migrate",
@@ -118,13 +138,10 @@ def _clean() -> dict:
         "roles": [_role("sovra_app", login=True)],
         "memberships": [],
         "settings": [],
-        "create_grants": [],
+        "rights": {"sovra_app": _rights()},
         "default_privileges": [],
-        "plans": {"datasets": PLAN, "memberships": PLAN},
         "views": [],
         "definer_functions": [],
-        "exempt_grants": [],
-        "system_grants": [],
         "altered_builtins": [],
         "rules": [],
         "foreign_servers": [],
@@ -142,6 +159,13 @@ def _p(state, table="datasets", name="tenant_isolation"):
 
 def _t(state, name="datasets"):
     return next(t for t in state["tables"] if t["name"] == name)
+
+
+def _login(state, role, plans=None, **over):
+    """An application role besides sovra_app that exists, logs in, and holds what `over` says."""
+    state["roles"].append(_role(role, login=True))
+    state["rights"][role] = _rights({} if plans is None else plans, **over)
+    return state["roles"][-1]
 
 
 def _extra(state, **over):
@@ -179,6 +203,37 @@ TIED = {
         {2},
     ),
     # GOV-F2: every OR branch restricts
+    "a column equal to the value, the literal cast and parenthesised": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((subject)::text = ({_V_SUB})::text)"
+    ),
+    "the value on the left of the equality": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ({_V_SUB} IS NOT DISTINCT FROM subject)"
+    ),
+    "a tied join after an unrelated anti join": (
+        "Nested Loop\n  ->  Nested Loop Anti Join\n        ->  Seq Scan on x x\n"
+        "        ->  Seq Scan on y y\n  ->  Hash Join\n"
+        "        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on end_state_probe datasets\n        ->  Hash\n"
+        f"              ->  {_MEMBER}"
+    ),
+    "IS NOT DISTINCT FROM as PostgreSQL 16 prints it": (
+        "Seq Scan on end_state_probe datasets\n"
+        f"  Filter: (NOT (organization_id IS DISTINCT FROM ({_V_ORG})::uuid))"
+    ),
+    "IS NOT DISTINCT FROM with the value on the left": (
+        "Seq Scan on end_state_probe datasets\n"
+        f"  Filter: (NOT (({_V_ORG})::uuid IS DISTINCT FROM organization_id))"
+    ),
+    "the table's own filter under an anti join": (
+        "Hash Anti Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n"
+        f"        Filter: (organization_id = {_V_ORG})\n"
+        f"  ->  Hash\n        ->  {_MEMBER}"
+    ),
+    "the second values restrict as the first do": (
+        "Seq Scan on end_state_probe datasets\n  Filter: ((subject)::text = "
+        f"{es.SECOND_VALUES['app.current_subject']})"
+    ),
     "every branch of an OR names a value": (
         f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
         f"((id)::text = {_V_SUB}))"
@@ -187,7 +242,10 @@ TIED = {
         f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
         "(SubPlan 1))\n  SubPlan 1\n    ->  Index Scan using ix on memberships m\n"
         "          Index Cond: ((organization_id = datasets.organization_id) AND "
-        f"(subject = {_V_SUB}))"
+        f"(subject = {_V_SUB}))",
+        set(),
+        "datasets",
+        {1},
     ),
     "an AND that holds an OR whose branches all restrict": (
         "Seq Scan on end_state_probe datasets\n  Filter: ((id IS NOT NULL) AND "
@@ -282,6 +340,141 @@ TIED = {
 }
 # A value named only where nothing ties it to the probed rows: it gates nothing per row.
 UNTIED = {
+    # GOV-F9: rows under an anti join are the ones that do NOT match
+    "an anti join on the membership": (
+        "Hash Anti Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        f"        ->  {_MEMBER}"
+    ),
+    "a semi join nested under an anti join": (
+        "Nested Loop Anti Join\n  ->  Seq Scan on end_state_probe datasets\n"
+        "  ->  Hash Semi Join\n        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on x y\n        ->  Hash\n"
+        f"              ->  {_MEMBER}"
+    ),
+    # nothing under an anti join restricts or ties, on either side or in its own condition
+    # (a member-and-not-banned policy is written as a separate RESTRICTIVE policy instead)
+    "a tied membership on the outer side of an anti join": (
+        "Nested Loop Anti Join\n  ->  Hash Semi Join\n"
+        "        Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on end_state_probe datasets\n        ->  Hash\n"
+        f"              ->  {_MEMBER}\n"
+        "  ->  Index Scan using ix on memberships b\n"
+        "        Index Cond: (workspace_id = datasets.id)"
+    ),
+    "a relation outside an anti join tied only by the anti join's condition": (
+        "Nested Loop\n  Join Filter: (SubPlan 1)\n  ->  Seq Scan on end_state_probe datasets\n"
+        f"  ->  Index Scan using ix on memberships x\n        Index Cond: (subject = {_V_SUB})\n"
+        "  SubPlan 1\n    ->  Nested Loop Anti Join\n"
+        "          Join Filter: (x.organization_id = datasets.organization_id)\n"
+        "          ->  Seq Scan on y y\n          ->  Seq Scan on z z"
+    ),
+    "a kept-side relation tied only by the anti join's own condition": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
+        "    ->  Nested Loop Anti Join\n"
+        "          Join Filter: ((m.organization_id)::text = (datasets.organization_id)::text)\n"
+        "          ->  Index Scan using ix on memberships m\n"
+        f"                Index Cond: (subject = {_V_SUB})\n"
+        "          ->  Index Only Scan using memberships_pkey on memberships b\n"
+        "                Index Cond: (id = m.id)",
+        set(),
+        "datasets",
+        {1},
+    ),
+    "a kept-side relation tied only by the excluded table's own condition": (
+        "Nested Loop Anti Join\n"
+        "  ->  Index Scan using ix on memberships m\n"
+        f"        Index Cond: (subject = {_V_SUB})\n"
+        "  ->  Seq Scan on end_state_probe datasets\n"
+        "        Filter: (datasets.organization_id = m.organization_id)"
+    ),
+    "a relation outside an anti join tied only by the probed table's condition under it": (
+        "Nested Loop\n  ->  Nested Loop Anti Join\n"
+        "        ->  Seq Scan on end_state_probe datasets\n"
+        "              Filter: (datasets.organization_id = m.organization_id)\n"
+        "        ->  Seq Scan on y y\n"
+        f"  ->  Index Scan using ix on memberships m\n        Index Cond: (subject = {_V_SUB})"
+    ),
+    "a CTE block printed under a Right Anti Join": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 2)\n  SubPlan 2\n"
+        "    ->  Hash Right Anti Join\n          Hash Cond: ((b.status)::text = c.s)\n"
+        "          CTE c\n            ->  Function Scan on generate_series g\n"
+        "          ->  Nested Loop\n"
+        "                ->  Index Scan using ix on memberships b\n"
+        f"                      Index Cond: (subject = {_V_SUB})\n"
+        "                      Filter: (organization_id = datasets.organization_id)\n"
+        "                ->  Function Scan on generate_series h\n"
+        "          ->  Hash\n                ->  CTE Scan on c",
+        set(),
+        "datasets",
+        {2},
+    ),
+    "a correlated SubPlan inside an anti join": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
+        "    ->  Merge Anti Join\n          ->  Index Scan using ix on memberships m\n"
+        "                Index Cond: ((organization_id = datasets.organization_id) AND "
+        f"(subject = {_V_SUB}))",
+        set(),
+        "datasets",
+        {1},
+    ),
+    # GOV-F10: a bare SubPlan the planner's tree does not show as an EXISTS (a scalar one)
+    "a correlated scalar SubPlan": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        "(SubPlan 1))\n  SubPlan 1\n    ->  Index Scan using ix on memberships m\n"
+        "          Index Cond: ((organization_id = datasets.organization_id) AND "
+        f"(subject = {_V_SUB}))"
+    ),
+    # GOV-F11: a branch that names the value without comparing a column with it
+    "a value concatenated, not compared": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR "
+        f"((name || {_V_ORG}) <> ''::text))"
+    ),
+    "a column not equal to the value": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id)::text <> {_V_ORG})"
+    ),
+    "a whole OR wrapped in IS TRUE": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: (((organization_id = {_V_ORG}) OR "
+        "(id IS NOT NULL)) IS TRUE)"
+    ),
+    "an anti join's own condition naming the value": (
+        f"Nested Loop Anti Join\n  Join Filter: (datasets.organization_id = {_V_ORG})\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Seq Scan on memberships m"
+    ),
+    "an anti join inside a hashed SubPlan": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (hashed SubPlan 2)\n  SubPlan 2\n"
+        "    ->  Hash Anti Join\n          ->  Seq Scan on x y\n          ->  Hash\n"
+        "                ->  Index Scan using ix on memberships m\n"
+        f"                      Index Cond: (subject = {_V_SUB})",
+        {2},
+    ),
+    # `= ANY (...)` is reported whatever the array: `string_to_array(<ctx>, ',')` folds alike
+    "the value as the only element of an array": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (organization_id = ANY ('{"
+        + _V_ORG.split("'")[1]
+        + "}'::uuid[]))"
+    ),
+    "the value among other elements of an array": (
+        "Seq Scan on end_state_probe datasets\n  Filter: (organization_id = ANY ('{"
+        + _V_ORG.split("'")[1]
+        + ",00000000-0000-0000-0000-000000000000}'::uuid[]))"
+    ),
+    "a value under NOT (... IS DISTINCT FROM ...) inverted": (
+        "Seq Scan on end_state_probe datasets\n"
+        f"  Filter: (organization_id IS DISTINCT FROM ({_V_ORG})::uuid)"
+    ),
+    "a restricting condition only on the excluded side of an anti join": (
+        "Hash Anti Join\n  Hash Cond: (datasets.organization_id = m.organization_id)\n"
+        "  ->  Seq Scan on end_state_probe datasets\n  ->  Hash\n"
+        "        ->  Hash Semi Join\n              Hash Cond: (m.id = m2.id)\n"
+        "              ->  Seq Scan on memberships m\n              ->  Hash\n"
+        f"                    ->  Index Scan using ix on memberships m2\n"
+        f"                          Index Cond: (subject = {_V_SUB})"
+    ),
+    "a value compared with two literals in one term": (
+        f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id)::text = "
+        f"COALESCE({_V_ORG}, 'x'::text))"
+    ),
     # an InitPlan, even one that is "no rows", gates the scan once: never a row filter
     "an OR branch that is an InitPlan false whatever the row": (
         f"Seq Scan on end_state_probe datasets\n  Filter: ((organization_id = {_V_ORG}) OR $0)\n"
@@ -515,8 +708,13 @@ UNTIED = {
 
 def _judge(case):
     case = case if isinstance(case, tuple) else (case,)
-    plan, ties, alias = case + (set(), "datasets")[len(case) - 1 :]
-    return es._context_filters_rows(plan, alias, frozenset(f"SubPlan {n}" for n in ties))
+    plan, ties, alias, exists = case + (set(), "datasets", set())[len(case) - 1 :]
+    return es._context_filters_rows(
+        plan,
+        alias,
+        frozenset(f"SubPlan {n}" for n in ties),
+        frozenset(f"SubPlan {n}" for n in exists),
+    )
 
 
 @pytest.mark.parametrize("case", TIED.values(), ids=list(TIED))
@@ -610,6 +808,50 @@ def test_the_planner_tree_shows_which_hashed_subplans_test_a_column_of_the_row(t
     assert es.hashed_ties("{PLANNEDSTMT :subplans (" + tree + ")}") == tied
 
 
+@pytest.mark.parametrize(
+    "tree,found",
+    [
+        (_subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 0 "), ["SubPlan 2"]),
+        (
+            _subplan(_test(_VAR), number=12).replace(":subLinkType 2 ", ":subLinkType 0 "),
+            ["SubPlan 12"],
+        ),
+        (
+            _subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 0 ").replace(" ", "\n "),
+            ["SubPlan 2"],
+        ),
+        (_subplan(_test(_VAR)), []),  # ANY: the hashed path judges it
+        (  # one scalar SubPlan, one EXISTS: only the EXISTS
+            _subplan(_test(_VAR), number=1).replace(":subLinkType 2 ", ":subLinkType 4 ")
+            + " "
+            + _subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 0 "),
+            ["SubPlan 2"],
+        ),
+        (_subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 4 "), []),  # scalar
+        (_subplan(_test(_VAR)).replace(":subLinkType 2 ", ":subLinkType 1 "), []),  # ALL
+        ("{SEQSCAN :plan_node_id 0}", []),
+    ],
+)
+def test_the_planner_tree_shows_which_subplans_are_exists_tests(tree, found):
+    assert es.exists_subplans("{PLANNEDSTMT :subplans (" + tree + ")}") == found
+
+
+def test_the_nodes_under_an_anti_join_are_marked():
+    plan = (
+        "Hash Join\n  ->  Hash Anti Join\n        ->  Seq Scan on end_state_probe datasets\n"
+        "        ->  Hash\n              ->  Seq Scan on memberships m\n"
+        "  ->  Seq Scan on organizations o"
+    )
+    assert [(n["alias"], n["anti"]) for n in es._plan_nodes(plan)] == [
+        (None, False),
+        (None, True),
+        ("datasets", True),
+        (None, True),
+        ("m", True),
+        ("o", False),
+    ]
+
+
 def test_the_policy_s_own_alias_names_the_table_in_its_plan():
     plan = _TIED_HASH_JOIN.replace("(datasets.", '("Data Sets".')
     state = copy.deepcopy(_clean())
@@ -680,7 +922,7 @@ def test_the_planned_policy_and_alias_cannot_fake_plan_lines():
     assert es._context_filters_rows(literal, "datasets") is False
     # a table whose plan names current_setting only inside a quoted name has no row filter
     state = copy.deepcopy(_clean())
-    state["plans"]["datasets"] = "Seq Scan on \"current_setting('app.x')\" datasets"
+    _app(state)["plans"]["datasets"] = "Seq Scan on \"current_setting('app.x')\" datasets"
     assert any("no row filter in its plan" in f for f in es.violations(state))
 
 
@@ -736,7 +978,96 @@ def test_the_parser_reads_the_probe_the_probe_query_plans():
     assert es._node_after("x {a", "x") is None and es._node_after("x", "y") is None
 
 
-CASES = [
+# GOV-F13: every application-role rule runs for sovra_worker and sovra_upload_sweeper too.
+_ALLOW_ALL_PLAN = "Seq Scan on datasets"  # a column SELECT under a policy folded to true
+WORKER_CASES = [
+    (
+        lambda s: _login(s, "sovra_worker").update(bypassrls=True),
+        "the application role sovra_worker has BYPASSRLS",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker").update(superuser=True),
+        "the application role sovra_worker is a superuser",
+    ),
+    (
+        lambda s: _login(s, "sovra_upload_sweeper").update(createdb=True),
+        "the application role sovra_upload_sweeper has CREATEDB",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker").update(createrole=True),
+        "the application role sovra_worker has CREATEROLE",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", create_grants=["schema public"]),
+        "the application role sovra_worker may CREATE in schema public",
+    ),
+    (
+        lambda s: (
+            _login(s, "sovra_worker"),
+            s["memberships"].append(("sovra_worker", "sovra_app")),
+        ),
+        "the application role sovra_worker is a member of sovra_app",
+    ),
+    (
+        lambda s: s["roles"].append(_role("sovra_other", login=True)),
+        "role sovra_other can log in and is not a reviewed login role",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", {"datasets": _ALLOW_ALL_PLAN}),
+        "datasets: readable by the application role sovra_worker with no row filter in its plan: "
+        "Seq Scan",
+    ),
+    (
+        lambda s: _login(s, "sovra_upload_sweeper", {"datasets": _ALLOW_ALL_PLAN}),
+        "datasets: readable by the application role sovra_upload_sweeper with no row filter",
+    ),
+    (
+        lambda s: _login(
+            s,
+            "sovra_worker",
+            {"datasets": "Delete on datasets\n  ->  Seq Scan on datasets"},
+            probes={"datasets": "delete"},
+        ),
+        "datasets: deletable by the application role sovra_worker with no row filter",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", {"datasets": "PLAN-ERROR InsufficientPrivilege: x"}),
+        "datasets: readable by the application role sovra_worker with no row filter in its plan: "
+        "PLAN-ERROR",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", privileges={"datasets": ["TRUNCATE"]}),
+        "datasets: the application role sovra_worker holds TRUNCATE",
+    ),
+    (
+        lambda s: _login(s, "sovra_worker", system_grants=["SELECT on pg_authid (readable by it)"]),
+        "the application role sovra_worker holds SELECT on pg_authid",
+    ),
+    (
+        lambda s: _login(s, "sovra_upload_sweeper", exempt_grants=[("alembic_version", "SELECT")]),
+        "alembic_version: exempt table, but sovra_upload_sweeper holds SELECT",
+    ),
+    # GOV-F13 review: an owner may alter or drop what it owns, and a policy that calls it
+    (
+        lambda s: _login(s, "sovra_worker", owned=["function end_state_narrow()"]),
+        "the application role sovra_worker owns function end_state_narrow()",
+    ),
+    (
+        lambda s: _app(s)["owned"].append("function end_state_narrow()"),
+        "the application role sovra_app owns function end_state_narrow()",
+    ),
+    (
+        lambda s: _login(s, "sovra_upload_sweeper", owned=["large object 424242"]),
+        "the application role sovra_upload_sweeper owns large object 424242",
+    ),
+    (
+        # a role that exists but whose rights collect() did not read is never a silent pass
+        lambda s: s["roles"].append(_role("sovra_worker", login=True)),
+        "the application role sovra_worker exists but its rights were not read",
+    ),
+]
+
+CASES = WORKER_CASES + [
     # the two shapes the static gate missed on 2026-12-09
     (lambda s: _p(s).update(using="true"), "policy tenant_isolation USING is a bare `true`"),
     (lambda s: _t(s).update(force=False), "datasets: row-level security is not forced"),
@@ -746,7 +1077,7 @@ CASES = [
     (lambda s: _t(s).update(owner="group_owner"), "owned by group_owner, not the migration role"),
     (lambda s: _t(s).update(kind="f"), "datasets: a foreign table cannot carry row-level security"),
     (
-        lambda s: _t(s).update(app_privileges=["TRUNCATE"]),
+        lambda s: _app(s)["privileges"].update(datasets=["TRUNCATE"]),
         "datasets: the application role sovra_app holds TRUNCATE",
     ),
     (
@@ -760,11 +1091,11 @@ CASES = [
         "raw.new_table: row-level security is not enabled",
     ),
     (
-        lambda s: s["plans"].update(datasets="Seq Scan on datasets"),
+        lambda s: _app(s)["plans"].update(datasets="Seq Scan on datasets"),
         "datasets: readable by the application role with no row filter in its plan",
     ),
     (
-        lambda s: s["plans"].update(datasets="PLAN-ERROR ProgrammingError: role missing"),
+        lambda s: _app(s)["plans"].update(datasets="PLAN-ERROR ProgrammingError: role missing"),
         "datasets: readable by the application role with no row filter in its plan: PLAN-ERROR",
     ),
     # permissive policies
@@ -876,7 +1207,7 @@ CASES = [
         "USING admits rows when the request's context is absent",
     ),
     (
-        lambda s: s["plans"].update(
+        lambda s: _app(s)["plans"].update(
             datasets="Seq Scan on datasets\n  Filter: (name <> 'Result\n  One-Time Filter: false')"
         ),
         "datasets: readable by the application role with no row filter in its plan",
@@ -941,7 +1272,7 @@ CASES = [
         "policy tenant_isolation depends on function is_app, which a migration created",
     ),
     (
-        lambda s: s["system_grants"].append("EXECUTE on pg_read_binary_file(text)"),
+        lambda s: _app(s)["system_grants"].append("EXECUTE on pg_read_binary_file(text)"),
         "the application role sovra_app holds EXECUTE on pg_read_binary_file(text)",
     ),
     (
@@ -953,17 +1284,19 @@ CASES = [
         "policy tenant_isolation USING was not planned with the context absent",
     ),
     (
-        lambda s: s["plans"].update(datasets="Seq Scan on datasets\n  Filter: (name <> 'x')"),
+        lambda s: _app(s)["plans"].update(datasets="Seq Scan on datasets\n  Filter: (name <> 'x')"),
         "datasets: readable by the application role with no row filter in its plan",
     ),
     (
-        lambda s: s["plans"].update(datasets="Seq Scan on datasets\n  Filter: (gone = false)"),
+        lambda s: _app(s)["plans"].update(
+            datasets="Seq Scan on datasets\n  Filter: (gone = false)"
+        ),
         "datasets: readable by the application role with no row filter in its plan",
     ),
     (lambda s: s["rules"].append("datasets: rule leak"), "datasets: rule leak (a rewrite rule"),
     (lambda s: s["foreign_servers"].append("loop"), "foreign server loop"),
     (lambda s: s["leakproof_functions"].append("fast"), "fast: LEAKPROOF function"),
-    (lambda s: s["create_grants"].append("schema public"), "may CREATE in schema public"),
+    (lambda s: _app(s)["create_grants"].append("schema public"), "may CREATE in schema public"),
     (
         lambda s: s["default_privileges"].append("sovra_migrate in public: {sovra_app=arwd/x}"),
         "default privileges are defined: sovra_migrate in public",
@@ -972,7 +1305,7 @@ CASES = [
     (lambda s: s["views"].append("all_datasets"), "all_datasets: a view"),
     (lambda s: s["definer_functions"].append("read_all"), "read_all: SECURITY DEFINER"),
     (
-        lambda s: s["exempt_grants"].append(("alembic_version", "UPDATE")),
+        lambda s: _app(s)["exempt_grants"].append(("alembic_version", "UPDATE")),
         "alembic_version: exempt table, but sovra_app holds UPDATE",
     ),
 ]
@@ -1005,6 +1338,14 @@ NARROWING = [
         plan="Index Scan using x on end_state_probe datasets\n  Index Cond: (organization_id = "
         f"({es.PRESENT_VALUES['app.current_organization_id']})::uuid)"
     ),
+    # a correlated SubPlan the planner's tree shows is an EXISTS
+    lambda s: _p(s)["partial_context"][4].update(
+        plan="Seq Scan on end_state_probe datasets\n  Filter: (SubPlan 1)\n  SubPlan 1\n"
+        "    ->  Index Scan using ix on memberships m\n"
+        "          Index Cond: ((organization_id = datasets.organization_id) AND "
+        f"(subject = {_V_SUB}))",
+        exists=["SubPlan 1"],
+    ),
     # a hashed SubPlan the planner's tree shows testing a column of the row
     lambda s: _p(s)["partial_context"][4].update(
         plan=_HASHED.format(test="(hashed SubPlan 2)"), ties=["SubPlan 2"]
@@ -1016,13 +1357,32 @@ NARROWING = [
     # a second sound permissive policy
     lambda s: _extra(s, command="r", with_check=None),
     # the application role may lack SELECT: then there is no plan to judge
-    lambda s: s["plans"].pop("datasets"),
+    lambda s: _app(s)["plans"].pop("datasets"),
     # nothing can be read at all
-    lambda s: s["plans"].update(datasets="Result\n  One-Time Filter: false"),
+    lambda s: _app(s)["plans"].update(datasets="Result\n  One-Time Filter: false"),
     # an ordinary extra role without rights of its own
     lambda s: s["roles"].append(_role("reader", createrole=True, createdb=True)),
     # the reviewed login role is the application role itself
     lambda s: s["roles"][0].update(login=False),
+    # GOV-F13: sovra_worker with column SELECT on a properly policied table (the probe read
+    # only its granted columns), USAGE on a sequence (not judged), a narrow column UPDATE (for
+    # SELECT ... FOR SHARE) and an INSERT-only table it is not probed on
+    lambda s: _login(
+        s,
+        "sovra_worker",
+        {"datasets": PLAN, "memberships": PLAN.replace("Seq Scan", "Update on x\n  ->  Seq Scan")},
+        probes={"datasets": "read", "memberships": "update"},
+        skipped={"memberships_log": "holds only INSERT: no row is read through it"},
+    ),
+    # sovra_upload_sweeper: column SELECT on two tables, no write, nothing else
+    lambda s: _login(
+        s,
+        "sovra_upload_sweeper",
+        {"datasets": PLAN, "memberships": NO_ROWS},
+        skipped={"alembic_version": "holds no privilege on it"},
+    ),
+    # both at once, sovra_worker and sovra_upload_sweeper beside sovra_app
+    lambda s: (_login(s, "sovra_worker", {"datasets": PLAN}), _login(s, "sovra_upload_sweeper")),
 ]
 
 
@@ -1036,7 +1396,7 @@ def test_what_only_narrows_access_is_not_reported(mutate):
 def test_a_table_with_only_restrictive_policies_denies_everyone_and_passes():
     state = _clean()
     _p(state).update(permissive=False, using="false", absent_context=[])
-    state["plans"]["datasets"] = "Result\n  One-Time Filter: false"
+    _app(state)["plans"]["datasets"] = "Result\n  One-Time Filter: false"
     assert es.violations(state) == []
 
 
@@ -1062,13 +1422,24 @@ def test_the_sets_that_widen_the_rule_are_as_reviewed():
         {"app.current_organization_id", "app.current_subject", "app.current_issuer"}
     )
     assert es.APP_ROLE == "sovra_app"
-    assert es.REVIEWED_LOGIN_ROLES == frozenset({"sovra_app"})
+    # GOV-F13: the restricted logins of migration 0069, judged by every application-role rule
+    assert es.APP_ROLES == ("sovra_app", "sovra_worker", "sovra_upload_sweeper")
+    assert es.REVIEWED_LOGIN_ROLES == frozenset(es.APP_ROLES)
     assert es.ABSENT_CONTEXT == (("absent", "NULL::text"), ("empty", "''::text"))
-    assert set(es.PRESENT_VALUES) == es.REVIEWED_SETTINGS
-    # every combination with at least one setting set and at least one absent, once each
+    assert set(es.PRESENT_VALUES) == set(es.SECOND_VALUES) == es.REVIEWED_SETTINGS
+    # every combination with at least one setting set, once with each set of values
     combos = es.partial_contexts()
-    assert len(combos) == 2 ** len(es.REVIEWED_SETTINGS) - 1
-    assert len({frozenset(v) for _, v in combos}) == len(combos)
+    assert len(combos) == 2 * (2 ** len(es.REVIEWED_SETTINGS) - 1)
+    assert len({frozenset(v.items()) for _, v in combos}) == len(combos)
+    assert len({label for label, _ in combos}) == len(combos)
+    for _, values in combos:
+        assert set(values.values()) <= set(es.PRESENT_VALUES.values()) or set(
+            values.values()
+        ) <= set(es.SECOND_VALUES.values())
+    # the second values differ in shape where the type allows: a subject or issuer is not a UUID
+    for setting in ("app.current_subject", "app.current_issuer"):
+        first, second = es.PRESENT_VALUES[setting], es.SECOND_VALUES[setting]
+        assert len(first) != len(second) and "-" not in second
     assert all(0 < len(v) for _, v in combos)
     assert any(len(v) == len(es.REVIEWED_SETTINGS) for _, v in combos)  # all of them set
 
@@ -1117,6 +1488,8 @@ def test_the_catalog_queries_find_objects_by_oid_not_by_schema_name():
     # the probe table cannot be replaced through a search path, and the no-rows result is exact
     source = inspect.getsource(es._probe_absent_context)
     assert source.count("pg_temp.{_PROBE_TABLE}") == 2 and "end_state_probe" not in source
+    # the planner's trees go to this client only, never the server (or CI service) log
+    assert "SET LOCAL log_min_messages = panic" in source
     assert es._NO_ROWS_PLAN == "Result\n  One-Time Filter: false"
     for kind in ("pg_proc", "pg_operator", "pg_cast"):
         assert f"'{kind}'::regclass" in es.POLICIES_SQL
@@ -1143,3 +1516,68 @@ def test_ci_selects_the_end_state_job_for_every_file_that_can_move_it(changed):
         ["apps/web/app/page.tsx"], workflow, workflow, "", jobs, root=ROOT
     )
     assert "rls-end-state-integration" not in untouched
+
+
+def test_a_role_with_only_column_select_is_probed_on_its_granted_columns():
+    """GOV-F13: a table is never skipped when the role may read it, whatever its grant's form."""
+    right = {"select_all": False, "select_columns": [], "delete": False, "update_column": None}
+    assert es._probe_sql("public.t", right) is None
+    assert es._probe_sql("public.t", {**right, "select_columns": ["ctid"]}) == (
+        "read",
+        "SELECT ctid FROM public.t",
+    )
+    assert es._probe_sql("public.t", {**right, "select_columns": ["id", '"Org"']}) == (
+        "read",
+        'SELECT id, "Org" FROM public.t',
+    )
+    assert es._probe_sql("public.t", {**right, "select_all": True, "select_columns": ["id"]}) == (
+        "read",
+        "SELECT * FROM public.t",
+    )
+    # no SELECT of any kind: the first write path that reads rows
+    assert es._probe_sql("public.t", {**right, "delete": True, "update_column": "s"}) == (
+        "delete",
+        "DELETE FROM public.t",
+    )
+    assert es._probe_sql("public.t", {**right, "update_column": "status"}) == (
+        "update",
+        "UPDATE public.t SET status = DEFAULT",
+    )
+    # with column SELECT, the read path comes first even when it may write
+    assert es._probe_sql("public.t", {**right, "select_columns": ["id"], "delete": True})[0] == (
+        "read"
+    )
+
+
+def test_an_absent_application_role_is_skipped_and_named():
+    state = _clean()
+    line = es.coverage(state)
+    assert "sovra_worker absent (skipped: it cannot log in)" in line
+    assert "sovra_upload_sweeper absent (skipped: it cannot log in)" in line
+    assert "sovra_app: 2 plans (2 read)" in line
+    _login(
+        state,
+        "sovra_upload_sweeper",
+        {"datasets": PLAN},
+        skipped={"memberships": "holds no privilege on it", "x": "holds only INSERT: ..."},
+    )
+    line = es.coverage(state)
+    assert "sovra_upload_sweeper: 1 plans (1 read), 1 tables with no privilege, 1 with no" in line
+    assert "sovra_upload_sweeper absent" not in line
+    assert es.violations(state) == []
+
+
+def test_the_rights_are_read_for_each_application_role_that_exists():
+    source = inspect.getsource(es.collect)
+    assert "for role in APP_ROLES if role in existing" in source
+    assert 'SET LOCAL ROLE "{role}"' in inspect.getsource(es._collect_rights)
+    # column grants count: any column SELECT, the first updatable column, every privilege held
+    assert "a.attnum <> 0" in es._COLUMNS  # system columns (ctid) count as readable columns
+    assert es.TABLE_RIGHTS_SQL.count(f"FROM {es._COLUMNS}") == 2
+    assert "s.deptype = 'o'" in es.OWNED_SQL and "to_regrole(:role)" in es.OWNED_SQL
+    for needle in (
+        "has_column_privilege(r.oid, c.oid, a.attnum, 'SELECT')",
+        "has_column_privilege(r.oid, c.oid, a.attnum, 'UPDATE')",
+        "has_any_column_privilege(r.oid, c.oid, p)",
+    ):
+        assert needle in es.TABLE_RIGHTS_SQL

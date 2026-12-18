@@ -4,7 +4,7 @@
  * sibling `strings_*.ts` file; this file owns only the mechanism.
  */
 import { rbacText } from "../ui/rbac";
-import { resolveLocale, type Locale } from "../ui";
+import { isDatabaseBusy, resolveLocale, serverFailureText, type Locale } from "../ui";
 
 export type CatalogueEntry = { readonly en: string; readonly ar: string };
 
@@ -101,6 +101,10 @@ export function failureMessage(failure: Failure, locale: Locale | string = "en")
       // English developer sentence, neither of which a user can act on or read in Arabic.
       if (failure.status === 401) return failureWord("unauthenticated", locale);
       if (failure.status === 403) return failureWord("forbidden", locale);
+      // FTF-LOOP-2-T-W: a busy database says so (the shared text); any other 5xx is unchanged.
+      if (isDatabaseBusy(failure.status, failure.detail)) {
+        return serverFailureText(failure.status, failure.detail, resolveLocale(locale));
+      }
       if (failure.status >= 500) return failureWord("server", locale, { status: failure.status });
       return failureWord("other", locale, { status: failure.status });
     }
@@ -147,7 +151,16 @@ export function safeFailureMessage(failure: Failure, locale: Locale | string = "
     case 502:
     case 503:
     case 504:
-      return failureMessage({ kind: "http", status: failure.status, detail: null }, locale);
+      // FTF-LOOP-2-T-W: the detail is passed on only for a 5xx, where it selects shared text
+      // (`database_busy`) and is never shown itself.
+      return failureMessage(
+        {
+          kind: "http",
+          status: failure.status,
+          detail: failure.status >= 500 ? failure.detail : null,
+        },
+        locale,
+      );
     case 404:
       return safeWord("notFound", locale);
     case 409:
@@ -157,7 +170,7 @@ export function safeFailureMessage(failure: Failure, locale: Locale | string = "
       return safeWord("invalid", locale);
     default:
       return failure.status >= 500
-        ? failureMessage({ kind: "http", status: failure.status, detail: null }, locale)
+        ? failureMessage({ kind: "http", status: failure.status, detail: failure.detail }, locale)
         : safeWord("other", locale, { status: failure.status });
   }
 }

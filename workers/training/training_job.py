@@ -31,15 +31,29 @@ code and nothing launched:
      (`resume_axolotl_run`); none runs the job (`supervise_axolotl_run`), inside
      `worker_heartbeat.beating`: every supervised child's process group is recorded for the lease
      before it may start (FTF-0802-F1's trainer store; an unrecorded child never starts), beats
-     on the interval, and a lost lease kills it (`lease_lost`).
+     on the interval, and a lost lease kills it (`lease_lost`);
+  7. FTF-0715-P3, the final adapter package: before anything runs, the job's packager must be
+     configured (`adapter_package_storage_unconfigured`, BLOCKED, nothing launched) and, after
+     the first beat, the base facts `prepare` recorded must read back whole (else FAILED
+     `artifact_validation_failed`, nothing launched); once the publication is complete (a run
+     that just finished, or `ALREADY_PUBLISHED`) one `finishing` beat must be accepted
+     (`lease_lost`) and the packager builds, stores and registers the candidate adapter version,
+     which the outcome reports (`version`). A package that cannot be built, stored or registered
+     ends FAILED `artifact_validation_failed` with the packager's own code as the reason (and its
+     audit event) -- never COMPLETED without a version. Packaging the same publication again is
+     the same version, nothing new written.
 
-  7. FTF-0711-P1: a COMPLETED run's numeric metrics -- the trainer's per-step series and
+  8. FTF-0711-P1/P2: the run's numeric metrics -- the trainer's per-step series and
      evaluations as FTF-0708-P1's strict parser accepted them, and the preflight step's peak
-     memory per device -- are written as `sovra_app` (`training_run_metrics`, migration 0065)
-     under the lease the run held, at its holder and fencing epoch, for the run's publication
-     generation; the database refuses a stale epoch, a lease no longer active or reaped, another
-     job and an older generation. The outcome is printed as `metrics` (RECORDED / REFUSED /
-     FAILED, typed and content-free) and never changes the run's status or receipt.
+     memory per device -- are written as `sovra_app` (`training_run_metrics`, migrations 0065,
+     0067) under the lease the run holds, at its holder and fencing epoch, for the publication
+     generation it will produce, as one attempt (a fresh `attempt_id` per invocation): each
+     published checkpoint's steps while it runs (`run_metrics_ingest.MetricsIngest`), and, when
+     it COMPLETED, the rest with the attempt's `end` row while the lease still beats. The
+     database refuses a stale epoch, a lease no longer active, expired or reaped, a replaced
+     worker, another job, an older generation and anything after the attempt's end. The outcome
+     is printed as `metrics` (RECORDED / PARTIAL / REFUSED / FAILED, typed, content-free) and
+     never changes the run's status, exit code or receipt.
 
 Every refusal is BLOCKED with nothing launched. A refusal before step 5 sends no beat: the lease is
 left exactly as it was. After step 5 the command sends no further beat once it returns (a complete
@@ -68,6 +82,7 @@ from typing import Any, Final, Protocol
 from workers.training import worker_heartbeat as wh
 from workers.training.adapters.axolotl_adapter.config_compiler import (
     AxolotlConfigError,
+    CompiledJob,
     load_compiled_inputs,
 )
 from workers.training.adapters.axolotl_adapter.supervisor import (
@@ -81,6 +96,8 @@ from workers.training.adapters.axolotl_adapter.supervisor import (
 )
 from workers.training.nvidia_environment_validation import SupportedNvidiaProfile
 from workers.training.qlora_eligibility import QloraIneligible, judge_launch_gate
+from workers.training.run_metrics_ingest import CPU_DEVICE_INDEX as CPU_DEVICE_INDEX
+from workers.training.run_metrics_ingest import MetricsIngest, metric_points
 
 __all__ = [
     "DEVICES",
@@ -117,7 +134,9 @@ class JobRequest:
 @dataclass(frozen=True)
 class JobOutcome:
     """What the command prints: `COMPLETED` (exit 0), `ALREADY_PUBLISHED` (exit 0, nothing run),
-    `BLOCKED` (exit 3, nothing launched) or `FAILED` (exit 3, the run failed or lost its lease)."""
+    `BLOCKED` (exit 3, nothing launched) or `FAILED` (exit 3, the run failed or lost its lease,
+    or its adapter package was refused). `version` is the registered candidate adapter version
+    (FTF-0715-P3) of a COMPLETED / ALREADY_PUBLISHED job."""
 
     status: str
     code: str | None = None
@@ -127,6 +146,7 @@ class JobOutcome:
     # the number of points and the generation, or REFUSED / FAILED with a code. It never changes
     # `status`, `code` or `receipt`.
     metrics: Mapping[str, Any] | None = None
+    version: Mapping[str, Any] | None = None
 
     @property
     def ok(self) -> bool:
@@ -134,6 +154,38 @@ class JobOutcome:
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
+
+
+ARTIFACT_VALIDATION_FAILED: Final = "artifact_validation_failed"
+
+
+class PackagingRefused(Exception):
+    """The job's adapter package was not built, stored or registered: the packager's own stable
+    code and reason (its audit event already written)."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(f"{code}: {reason}")
+        self.code = code
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class PackagerUnconfigured:
+    """The worker has no package storage to give the run (`adapter_package_storage_unconfigured`
+    with this reason): the run never starts."""
+
+    reason: str
+
+
+class JobPackager(Protocol):
+    """FTF-0715-P3: the final adapter package of a job (`job_packaging.StoragePackager`): `check`
+    reads back the base facts the job recorded, whole; `package` builds, stores and registers the
+    published adapter and returns the registered version. Each raises `PackagingRefused` after
+    recording the refusal."""
+
+    def check(self, job: CompiledJob, request: JobRequest) -> None: ...
+
+    def package(self, job: CompiledJob, request: JobRequest) -> Mapping[str, Any]: ...
 
 
 class LeaseFactsPort(Protocol):
@@ -161,9 +213,11 @@ class LeaseFactsPort(Protocol):
         holder_ref: str,
         fencing_epoch: int,
         publication_generation: int,
+        attempt_id: uuid.UUID,
         train: Sequence[tuple[int, float, float, float, float, int]],
         evals: Sequence[tuple[int, float]],
         memory: Sequence[tuple[int, int]],
+        end_step: int | None = None,
     ) -> int: ...
 
 
@@ -298,6 +352,7 @@ def run_compiled_job(
     leased_device_uuid: Callable[[], str | None],
     profiles: Callable[[], HardwareProfiles | None],
     interpreter: str,
+    packager: JobPackager | PackagerUnconfigured,
 ) -> JobOutcome:
     """Runs one compiled job under its lease; see the module docstring. Every refusal that needs
     no lease (the device, the inputs and their owner, CPU eligibility) comes first, then the
@@ -335,6 +390,8 @@ def run_compiled_job(
         return _blocked("key_not_configured")
     if store is None:
         return _blocked("heartbeat_store_not_configured")
+    if isinstance(packager, PackagerUnconfigured):
+        return _blocked("adapter_package_storage_unconfigured", packager.reason)
     facts = _lease_facts(request, store)
     if isinstance(facts, JobOutcome):
         return facts
@@ -368,12 +425,35 @@ def run_compiled_job(
     beater = _first_beat(request, store, server_key, facts)
     if isinstance(beater, JobOutcome):
         return beater
+    try:
+        packager.check(job, request)
+    except PackagingRefused as refused:
+        return _validation_failed(refused)
     if state is not None and state.complete:
-        return JobOutcome(
-            status="ALREADY_PUBLISHED",
-            code="publication_complete",
-            receipt={"publication_generation": state.generation},
+        return _packaged(
+            JobOutcome(
+                status="ALREADY_PUBLISHED",
+                code="publication_complete",
+                receipt={"publication_generation": state.generation},
+            ),
+            beater,
+            packager,
+            job,
+            request,
         )
+    # FTF-0711-P2: this invocation is one attempt of the generation it will publish (the
+    # first, or the one after the publication it resumes); it reports while it runs.
+    ingest = MetricsIngest(
+        store,
+        lease_id=uuid.UUID(request.lease_id),
+        project_id=uuid.UUID(request.project_id),
+        job_id=uuid.UUID(request.job_id),
+        holder_ref=facts.holder_ref,
+        fencing_epoch=facts.fencing_epoch,
+        publication_generation=(state.generation if state is not None else 0) + 1,
+        output_directory=request.job_directory / "output",
+        poll_seconds=float(store.settings.interval_seconds),
+    )
     try:
         # FTF-0802-F1: every supervised child's process group is recorded for the lease (holder,
         # fencing epoch) before it may start, so a reap can find, kill and verify an orphan.
@@ -383,99 +463,83 @@ def run_compiled_job(
             fencing_epoch=facts.fencing_epoch,
         )
         with wh.beating(beater, record_trainer=record):
-            if state is None:
-                receipt = supervise_axolotl_run(
-                    compiled,
-                    job_directory=request.job_directory,
-                    device=device,
-                    gpus=gpus,
-                    wall_clock_seconds=job.max_wall_clock_seconds,
-                    interpreter=interpreter,
-                    compiled_base_sha256=job.base_manifest_sha256,
-                )
-            else:
-                assert state.resume_step is not None
-                receipt = resume_axolotl_run(
-                    compiled,
-                    job_directory=request.job_directory,
-                    step=state.resume_step,
-                    device=device,
-                    gpus=gpus,
-                    wall_clock_seconds=job.max_wall_clock_seconds,
-                    interpreter=interpreter,
-                    compiled_base_sha256=job.base_manifest_sha256,
-                )
+            with ingest.watching():
+                if state is None:
+                    receipt = supervise_axolotl_run(
+                        compiled,
+                        job_directory=request.job_directory,
+                        device=device,
+                        gpus=gpus,
+                        wall_clock_seconds=job.max_wall_clock_seconds,
+                        interpreter=interpreter,
+                        compiled_base_sha256=job.base_manifest_sha256,
+                    )
+                else:
+                    assert state.resume_step is not None
+                    receipt = resume_axolotl_run(
+                        compiled,
+                        job_directory=request.job_directory,
+                        step=state.resume_step,
+                        device=device,
+                        gpus=gpus,
+                        wall_clock_seconds=job.max_wall_clock_seconds,
+                        interpreter=interpreter,
+                        compiled_base_sha256=job.base_manifest_sha256,
+                    )
+            # FTF-0711-P2 (A6): the last write and the attempt's end row while the lease still
+            # beats, so it cannot lose a race with the lease's own expiry.
+            metrics = ingest.finish(receipt)
     except (AxolotlRunError, AxolotlConfigError) as failed:
         status = "BLOCKED" if failed.state == "blocked" else "FAILED"
-        return JobOutcome(status=status, code=failed.code, reason=failed.reason)
+        return JobOutcome(
+            status=status, code=failed.code, reason=failed.reason, metrics=ingest.partial()
+        )
+    # FTF-0711-P2 then FTF-0715-P3: the metrics end while the lease still beats (they never
+    # change the status), then the adapter package; a refused package is FAILED and still
+    # reports the metrics written.
+    completed = JobOutcome(status="COMPLETED", receipt=_receipt(receipt), metrics=metrics)
+    return _packaged(completed, beater, packager, job, request)
+
+
+def _validation_failed(
+    refused: PackagingRefused, metrics: Mapping[str, Any] | None = None
+) -> JobOutcome:
     return JobOutcome(
-        status="COMPLETED",
-        receipt=_receipt(receipt),
-        metrics=_record_metrics(request, store, facts, receipt),
+        status="FAILED", code=ARTIFACT_VALIDATION_FAILED, reason=refused.code, metrics=metrics
     )
 
 
-# Device index of the CPU child's peak resident set (`run_metrics_store.CPU_DEVICE_INDEX`).
-CPU_DEVICE_INDEX: Final = -1
-
-
-def _metric_points(
-    receipt: EngineRunReceipt,
-) -> tuple[
-    list[tuple[int, float, float, float, float, int]],
-    list[tuple[int, float]],
-    list[tuple[int, int]],
-]:
-    """The receipt's numbers only, as the trainer logged them and FTF-0708-P1's strict parser
-    accepted them (`training_metrics`): every value is an int or a float, never text."""
-    train = [
-        (p.step, p.epoch, p.loss, p.learning_rate, p.grad_norm, p.trainable_tokens)
-        for p in receipt.metrics
-    ]
-    evals = [(p.step, p.eval_loss) for p in receipt.eval_metrics]
-    peaks = receipt.preflight_memory.peak_bytes
-    device = receipt.preflight_memory.device
-    if device == "cuda":
-        # per qualified GPU, in the order of the receipt's GPU indices
-        memory = [(index, peak) for index, peak in zip(receipt.gpu_indices, peaks, strict=True)]
-    elif device == "cpu":
-        memory = [(CPU_DEVICE_INDEX, peak) for peak in peaks]
-    else:
-        # exactly "cuda" or "cpu": any other spelling is never guessed into a device index
-        raise ValueError("preflight_memory_device_unknown")
-    return train, evals, memory
-
-
-def _record_metrics(
-    request: JobRequest, store: LeaseFactsPort, facts: Any, receipt: EngineRunReceipt
-) -> dict[str, Any]:
-    """FTF-0711-P1: the completed run's numeric metrics, written under the lease it held, at the
-    lease's holder and fencing epoch, for its publication generation. A refusal (a stale epoch, a
-    lease no longer active, a later generation already recorded, a malformed value) or a store
-    fault is reported here, typed and content-free; the run's status and receipt stay as they
-    are."""
+def _packaged(
+    published: JobOutcome,
+    beater: wh.Heartbeater,
+    packager: JobPackager,
+    job: CompiledJob,
+    request: JobRequest,
+) -> JobOutcome:
+    """The published job's adapter package registered (FTF-0715-P3): `published` with the version,
+    or FAILED. A worker whose `finishing` beat is not accepted registers nothing (`lease_lost`:
+    the caller retries, and a complete publication is packaged then)."""
     try:
-        train, evals, memory = _metric_points(receipt)
-        points = store.record_run_metrics(
-            uuid.UUID(request.lease_id),
-            project_id=uuid.UUID(request.project_id),
-            job_id=uuid.UUID(request.job_id),
-            holder_ref=facts.holder_ref,
-            fencing_epoch=facts.fencing_epoch,
-            publication_generation=receipt.publication_generation,
-            train=train,
-            evals=evals,
-            memory=memory,
+        accepted = beater.beat("finishing").status == "ACCEPTED"
+    except wh.LeaseLost:
+        accepted = False
+    if not accepted:
+        return JobOutcome(
+            status="FAILED",
+            code="lease_lost",
+            reason="lease_unconfirmed_before_packaging",
+            metrics=published.metrics,
         )
-    except wh.HeartbeatRefused as refused:
-        return {"status": "REFUSED", "code": f"metrics_{refused.code}"}
-    except Exception:  # noqa: BLE001 -- a store fault is reported, never a changed run status
-        return {"status": "FAILED", "code": "metrics_store_unavailable"}
-    return {
-        "status": "RECORDED",
-        "points": points,
-        "publication_generation": receipt.publication_generation,
-    }
+    try:
+        version = packager.package(job, request)
+    except PackagingRefused as refused:
+        return _validation_failed(refused, published.metrics)
+    return dataclasses.replace(published, version=dict(version))
+
+
+# FTF-0711-P1's names, kept: the receipt's numbers and the CPU device index now live with the
+# ingest (`run_metrics_ingest`).
+_metric_points = metric_points
 
 
 # -- the stored FTF-0705 hardware profile (app role, row-level security) -----------------------

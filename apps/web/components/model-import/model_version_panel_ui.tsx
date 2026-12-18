@@ -46,6 +46,8 @@ import {
   type UiError,
   useFocusNext,
   accessError,
+  isDatabaseBusy,
+  serverError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 
@@ -528,6 +530,12 @@ function replyError(lead: string, reply: Reply, locale: Locale): UiError {
   const access = accessError(code, locale);
   // The shared text names the refusal; the raw code is not repeated to the user.
   if (access) return { ...access, message: `${lead} ${access.message}` };
+  // FTF-LOOP-2-T-W: a busy database is the shared busy text (wait a few seconds), never "not
+  // recognised" with the raw code. Every other answer keeps this screen's wording.
+  if (!(code && Object.hasOwn(REASON_MESSAGES, code)) && isDatabaseBusy(reply.status, code)) {
+    const server = serverError(reply.status, code, locale);
+    return { ...server, message: `${lead} ${server.message}` };
+  }
   const message = code ? `${lead} ${reasonText(code, locale)} (${code})` : lead;
   return uiError(message, kindForStatus(reply.status));
 }
@@ -714,6 +722,12 @@ function Inner({
         // A retry whose first request did land: the role IS revoked. Show that state, not an error.
         attempt.current = null;
         setOutcome({ kind: "notice", text: "alreadyRevoked", role: a.role });
+      } else if (isDatabaseBusy(reply.status, code)) {
+        // FTF-LOOP-2-T-W: a busy database (503, its transaction rolled back) changed nothing: keep
+        // the attempt -- an assign retry reuses its key and replays, a revoke retry
+        // that did land answers role_not_assigned (shown as revoked above) -- and offer retry.
+        const lead = tr(a.kind === "assign" ? "failedAssign" : "failedRevoke", locale);
+        setOutcome({ kind: "error", error: replyError(lead, reply, locale), retry: true });
       } else {
         attempt.current = null;
         const lead = tr(a.kind === "assign" ? "failedAssign" : "failedRevoke", locale);

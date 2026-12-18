@@ -101,7 +101,7 @@ paths:
             both cases (this task's own negative_acceptance: "Foreign
             connection ID... fails").
     patch:
-      summary: Edit name/base_url/secret_ref of an active connection.
+      summary: Edit name/base_url/secret_ref/management_secret_ref of an active connection.
       operationId: updateLiteLLMConnection
       requestBody:
         required: true
@@ -192,7 +192,11 @@ components:
       additionalProperties: false
     LiteLLMConnectionUpdateRequest:
       type: object
-      description: Any non-empty subset of name/base_url/secret_ref.
+      description: >-
+        Any non-empty subset of name/base_url/secret_ref/management_secret_ref.
+        management_secret_ref (FTF-1006-P3a) references a proxy_admin user's key, used only
+        to register and unregister models with the gateway; like secret_ref it is never
+        echoed back.
       properties:
         name:
           type: string
@@ -201,6 +205,8 @@ components:
         base_url:
           $ref: '#/components/schemas/BaseUrl'
         secret_ref:
+          $ref: '#/components/schemas/SecretRef'
+        management_secret_ref:
           $ref: '#/components/schemas/SecretRef'
       additionalProperties: false
     LiteLLMConnection:

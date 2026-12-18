@@ -61,6 +61,7 @@ from packages.litellm_client.secret_manager_integration import (
 )
 from packages.security.privacy_boundary import PrivateBoundary, runtime_private_boundary
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from app.datasets import dataset_source_ingestion_store as store
@@ -121,8 +122,13 @@ from app.datasets.source_s3 import (
     snapshot_s3_source,
     source_policy,
 )
+from app.db.database_busy import (
+    DATABASE_BUSY,
+    DATABASE_BUSY_RETRY_AFTER_SECONDS,
+    is_lock_not_available,
+)
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
-from app.services.storage_semantics_client import S3Error
+from app.services.storage_semantics_client import S3Error, S3ObjectChanged
 
 __all__ = [
     "PRIVATE_NETWORKS_ENV",
@@ -543,11 +549,17 @@ def _stored_digest(
     size = 0
     client = runtime.storage.client()
     try:
-        for chunk in client.stream_object(runtime.storage.bucket, key, chunk_size=_HASH_CHUNK):
+        # FTF-0501-F4: Range windows, never one long GET the server ends (~10 s on SeaweedFS)
+        for chunk in client.stream_object_windows(
+            runtime.storage.bucket, key, chunk_size=_HASH_CHUNK
+        ):
             digest.update(chunk)
             size += len(chunk)
             if verifier is not None:
                 verifier.update(chunk)
+    except S3ObjectChanged:
+        # the stored extract changed while it was hashed: it is not what was written
+        raise SourceIngestionError("extract_mismatch") from None
     except S3Error as exc:
         if exc.status_code == 404:
             raise SourceIngestionError("extract_lost") from None
@@ -874,6 +886,11 @@ def run_ingestion_step(
         # Only the exception's type is logged: its text may carry source content.
         _log.error("dataset source ingestion step failed: %s", type(exc).__name__)
         code, transient = "internal_error", True
+        # FTF-LOOP-2-T-W: a busy database (a lock wait past the API's bound, or no free pooled
+        # connection) is said as such, and retried after one lock-wait bound -- still blocked and
+        # transient, never failed (Law 17).
+        if is_lock_not_available(exc) or isinstance(exc, PoolTimeoutError):
+            code, retry_after = DATABASE_BUSY, float(DATABASE_BUSY_RETRY_AFTER_SECONDS)
     if not transient:
         try:
             abort_upload(runtime.storage.client(), runtime.storage, _target(plan, 1, "0" * 64))

@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import base64
 import fnmatch
+import http.client
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -97,6 +98,8 @@ from app.target_connectors.github_app_token_read_only_secret_integration import 
     GitHubRateLimitExceededError,
     GitHubRepositoryAccessDeniedError,
     default_github_connector_policy,
+    describe_connection_failure,
+    validate_peer_sha,
 )
 from app.target_connectors.github_branch_ref_resolver import (
     InvalidRefError,
@@ -231,8 +234,13 @@ def _get(
         response: GuardedResponse = fetch(
             url, policy, method=_HTTP_METHOD, headers=_headers(credential), timeout=timeout
         )
-    except OutboundGuardError as exc:
-        raise GitHubConnectionError(f"could not reach GitHub {context}: {exc}") from exc
+    except (OutboundGuardError, http.client.HTTPException) as exc:
+        # FTF-LOOP-F1: a connection GitHub dropped (http.client.RemoteDisconnected) is an
+        # HTTPException the outbound guard re-raises unwrapped: the same typed failure, named by
+        # class only, since its message can quote (reflected) request bytes.
+        raise GitHubConnectionError(
+            f"could not reach GitHub {context}: {describe_connection_failure(exc)}"
+        ) from exc
     if response.status != 200:
         _raise_for_non_200_status(response, context=context)
     return response
@@ -276,7 +284,7 @@ def fetch_commit_tree_sha(
             f"GitHub's own commit object for {commit_sha!r} in {repository_identity!r} carries "
             "no usable tree.sha"
         )
-    return tree_sha
+    return validate_peer_sha(tree_sha, what="commit object's tree.sha")
 
 
 def _parse_tree_entry(entry: object) -> GitHubTreeEntry:
@@ -289,13 +297,13 @@ def _parse_tree_entry(entry: object) -> GitHubTreeEntry:
     if not isinstance(path, str) or not path:
         raise GitHubConnectionError("GitHub's own tree entry is missing a real path")
     if entry_type not in ("blob", "tree", "commit"):
-        raise GitHubConnectionError(
-            f"GitHub's own tree entry has an unexpected type: {entry_type!r}"
-        )
+        # FTF-LOOP-F3: the peer's own value is not quoted.
+        raise GitHubConnectionError("GitHub's own tree entry has an unexpected type")
     if not isinstance(mode, str) or not mode:
         raise GitHubConnectionError("GitHub's own tree entry is missing a real mode")
     if not isinstance(sha, str) or not sha:
         raise GitHubConnectionError("GitHub's own tree entry is missing a real sha")
+    validate_peer_sha(sha, what="tree entry sha")
     size = entry.get("size")
     if size is not None and not isinstance(size, int):
         raise GitHubConnectionError("GitHub's own tree entry has a non-integer size")
@@ -307,13 +315,12 @@ def _parse_tree_entry(entry: object) -> GitHubTreeEntry:
 
 def _validate_entry_path_safety(path: str) -> None:
     if path.startswith("/") or "\x00" in path:
+        # FTF-LOOP-F3: the peer's own path is not quoted.
         raise UnsafeSourceTreeEntryError(
-            f"tree entry path is unsafe (absolute or contains a NUL byte): {path!r}"
+            "a tree entry path is unsafe (absolute or contains a NUL byte)"
         )
     if any(segment == ".." for segment in path.split("/")):
-        raise UnsafeSourceTreeEntryError(
-            f"tree entry path is unsafe (contains a '..' segment): {path!r}"
-        )
+        raise UnsafeSourceTreeEntryError("a tree entry path is unsafe (contains a '..' segment)")
 
 
 def list_tree_recursive(

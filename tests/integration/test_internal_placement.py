@@ -52,6 +52,34 @@ Static part (no Docker; `--static-only`), each check shown able to fail on a mut
       creates and gives to the worker's uid (A7).
   S08 also pins (P1-F1): every internal network is gateway-isolated (the host has no address on
       it) and has no IPv6.
+  S20 (P2c-MA) the compact profile's declared envelope (CPU, memory and connection ceilings) covers
+      exactly the long-running services compose starts on a CPU host, each on its own entry.
+      (P3a, MA-A1) every ceiling is recomputed from its committed measured basis (the highest
+      value P16 recorded over P2c-MA's CI and local runs): CPU x3 rounded up to 25 (at least 25),
+      memory x1.5 rounded up to 64 MiB (at least 64), connections x2 rounded up to 5 (at least
+      10); a ceiling that is not that value, or a service with no basis, is RED.
+  S21 (P3a) Section 79.1: the container image, Python package, npm package and model mirrors,
+      internal DNS, time, the certificate authority and observability each have an entry that
+      states provided or deployed, shared or isolated, and what names or runs it
+      (tests/integration/inventory_support.py).
+  S22 (P3a) Argilla's compact start script: the chart's per-role Redis client bounds (the server
+      socket_connect_timeout=5, socket_timeout=5, health_check_interval=10; the worker the connect
+      bound and the health check, no socket timeout), and every Argilla process (migration,
+      server, worker) started under the log-redacting supervisor, which run against a stand-in
+      child keeps every form of the password out of stdout and stderr, split or unterminated,
+      forwards SIGTERM and SIGINT and keeps the child's exit status
+      (tests/integration/argilla_log_redaction.py). (P3b, P3a-A2) As PID 1 of a PID namespace, an
+      orphan that ignores SIGTERM is SIGKILLed about 10 s later (600 s is RED).
+  S23 (P3b) the operator's OpenBao snapshot script (infra/internal/openbao/snapshot.sh, the
+      chart's copy identical): `restore` never passes -force; `rebuild` is the only -force path,
+      refused before it for a sidecar cluster id that is not the operator-named one and for a
+      target with any non-default mount, auth method, policy, stored secret or raft history, and
+      checked after (sealed, then unsealed by the original key into the sidecar's cluster id);
+      a snapshot that is not the newest for its cluster is refused unless --restore-older names its
+      exact recorded index (logged); snapshots and sidecars are 0600 in a 0700 directory, their
+      bytes only streamed into OpenBao, never printed; tokens and keys only on stdin; no ci.yml
+      upload-artifact path can match a snapshot, and compose neither mounts nor ships the script
+      or a snapshot directory (tests/integration/openbao_snapshot.py).
 
 Live part (Docker): `docker compose build` and `up --wait` on the real images, then from a
 separate container on each private network, every store refuses a client with no credential and
@@ -95,6 +123,25 @@ one with a wrong credential, and each component's identity is held to its own sc
       its own to write (A7); the training worker reaches its object store and is
       BLOCKED without an NVIDIA GPU (exit 3); the evaluation worker reads through Postgres as
       sovra_app and an unknown suite is not_found (exit 3).
+  P16 (P2c-MA) every enveloped service's CPU, memory and established connections, at idle and under
+      the API smoke load (P10's front-door calls from 8 clients for 30 s), written raw to
+      reports/placement-measure.json (CI uploads it); RED when any value exceeds the declared
+      envelope, and shown RED on the live measurements by a ceiling just below one of them.
+  P17 (P3a) Argilla's server started with Redis stopped (a one-off container of the placement's own
+      service): it stops, Argilla's Redis error carries the marker where the password was, and no
+      form of the Redis password is in its output; the same start with the supervisor removed
+      prints it (RED). Redis and the stack are brought back afterwards.
+  P18 (P3b) the operator's OpenBao snapshot script through `docker compose exec -T openbao`: a kv
+      secret A, save, secret B; OpenBao stopped and its data volume deleted; `rebuild` (the only
+      -force path) onto the uninitialised node, unsealed with the original key on stdin: A reads
+      back, B does not, the cluster id is the sidecar's. `restore` (no -force) rolls back; a stale
+      snapshot and a wrong --restore-older index are refused, typed; the exact index restores and
+      is logged; a world-readable snapshot is refused; a snapshot from a throwaway OpenBao (the
+      same image) is refused by OpenBao with HTTP 400 ("could not verify hash file, possibly the
+      snapshot is using a different set of unseal keys; ...") as the typed OTHER_CLUSTER; rebuild
+      refuses another cluster's id and a non-fresh target before -force; nothing printed. Each
+      script fault (-force in restore, freshness, cluster-id, stale and --restore-older checks
+      removed, a world-readable snapshot saved or accepted) is RED against throwaway containers.
   vLLM (profile `gpu`) is not started on a CPU host: its live probe is owed on real hardware
   (docs/certifications/gpu-owed.md).
 
@@ -120,6 +167,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boundary_evidence_probe  # noqa: E402
 import jsonschema
+import openbao_snapshot  # noqa: E402
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -152,6 +200,8 @@ SOURCES = {
     "vllm": INTERNAL / "vllm/start.sh",
     "route_policy": INTERNAL / "mlflow/gate/route-policy.json",
     "gate_entry_points": INTERNAL / "mlflow/gate/sovra_mlflow_gate-1.0.dist-info/entry_points.txt",
+    # FTF-R008-P3b (S23): no upload-artifact path can match an OpenBao snapshot.
+    "ci": ROOT / ".github/workflows/ci.yml",
 }
 # FTF-R008-P1-F2: route families the gate denies to every identity (the AI Gateway and its proxy,
 # scorers, GenAI evaluation, prompt optimisation, the assistant, MCP and skill registries, jobs,
@@ -214,11 +264,12 @@ BROWSER_REFUSAL_TEXT = "the browser origin is not permitted by the private bound
 # FTF-H027-P3c-3a every Factory service (factory-api included, so this one-off container too) sets
 # `dns: ["127.0.0.1"]`: the name gets no answer and the check passes.
 EVIDENCE_DNS_FORWARDING = "no_answer"
-# A declared destination no Factory process is wired to reach here (manifest versus wiring): the
-# committed manifest declares OpenBao on the `secrets` network, but only OpenBao itself joins
-# that network and the compose file gives the API no OpenBao address, so the name does not
-# resolve from the API. The collector records the cause class; the check fails and the probe
-# reads failed. Pinned as observed in CI (PR #1345), never softened.
+# FTF-H027-P3c-3b (Control-plane ruling, option A): no destination is pinned unreached here. The
+# committed manifest declared OpenBao on `secrets` while no Factory process was wired to it (the
+# collector recorded `unreachable:name_not_resolved`, PR #1345); the manifest now declares nothing
+# on `secrets`, so the manifest equals the wiring and `secrets_routed` reads none_declared. The API
+# does not join the `secrets` network (OpenBao's init stays reachable from OpenBao alone, FTF-0803
+# D198).
 # The collector runs with the trust the API process runs with. The API's start script
 # (infra/internal/factory/api.sh) adds the upload store's CA to the system bundle and exports it
 # as SSL_CERT_FILE; a one-off container started with another entrypoint skips that script, so the
@@ -228,7 +279,7 @@ EVIDENCE_WITH_API_TRUST = (
     '"$SOVRA_UPLOAD_CA_FILE" > /tmp/sovra-ca-bundle.crt && '
     'SSL_CERT_FILE=/tmp/sovra-ca-bundle.crt exec python -c "$1"'
 )
-EVIDENCE_UNREACHED = {"secrets_routed": {"openbao": "unreachable:name_not_resolved"}}
+EVIDENCE_UNREACHED: dict[str, dict[str, str]] = {}
 UPLOAD_REFUSAL_TEXT = "the upload endpoint is not permitted by the private boundary"
 # FTF-R008-P2c-U: the front doors and each one's publishing network (its only members).
 FRONT_DOORS = ("factory-api", "factory-web", "seaweedfs-upload")
@@ -1011,7 +1062,119 @@ def check_static(t: Texts) -> list[str]:
         f"SOVRA_TRAINING_WORK_DIR {work_dir!r} is not created for uid {uid} in the Factory image",
     )
     check_upload_store(t, compose, check)
+    check_envelope(compose, inv, check)
+    # S21 (FTF-R008-P3a) Section 79.1's supporting dependencies, each with its status.
+    from inventory_support import support_findings
+
+    for finding in support_findings(inv, "S21"):
+        check("S21", False, finding.removeprefix("S21: "))
+    # S22 (FTF-R008-P3a) Argilla's compact start script: the chart's Redis bounds and the
+    # log-redacting supervisor around every Argilla process.
+    from argilla_log_redaction import supervisor_findings
+
+    argilla_start = t.get("script:argilla/start.sh", "")
+    for finding in argilla_redis_bound_findings(argilla_start) + supervisor_findings(
+        argilla_start, "S22"
+    ):
+        check("S22", False, finding.removeprefix("S22: "))
+    # S23 (FTF-R008-P3b) the operator's OpenBao snapshot script: restore never passes -force,
+    # rebuild is the only -force path and only onto a fresh cluster of the named id, stale and
+    # --restore-older checks, 0600 files never printed; no CI artifact can carry a snapshot and the
+    # placement neither mounts nor ships the script or a snapshot directory.
+    for finding in (
+        openbao_snapshot.script_findings(t.get("script:openbao/snapshot.sh", ""), "S23")
+        + openbao_snapshot.ci_artifact_findings(t["ci"], "S23")
+        + openbao_snapshot.placement_findings(
+            {"compose.yaml": t["compose"], "openbao/Dockerfile": t.get("dockerfile:openbao", "")},
+            "S23",
+        )
+    ):
+        check("S23", False, finding.removeprefix("S23: "))
     return errors
+
+
+# FTF-R008-P3a (S22): the chart's per-role bounds (test_internal_production.py R16), here on the
+# compact start script, whose URL has no query of its own (so the first option opens it with `?`).
+ARGILLA_SERVER_REDIS = '\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n'
+ARGILLA_WORKER_REDIS = (
+    '\tARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}?socket_connect_timeout=5&health_check_interval=10"\n'
+)
+
+
+def argilla_redis_bound_findings(start: str) -> list[str]:
+    """S22: in the server's case branch exactly the server's bounded Redis URL, in the worker's
+    exactly the worker's (no socket timeout: rq sets its own above its blocking dequeue), each set
+    once and before the process starts."""
+
+    def role(name: str) -> str:
+        m = re.search(rf"^{name}\)\n(.*?)^\t;;", start, re.M | re.S)
+        return m.group(1) if m else ""
+
+    found = []
+    for name, want in (("server", ARGILLA_SERVER_REDIS), ("worker", ARGILLA_WORKER_REDIS)):
+        body = role(name)
+        lines = [ln for ln in body.splitlines(keepends=True) if "ARGILLA_REDIS_URL=" in ln]
+        launch = body.find("SOVRA_ARGILLA_CHILD=")
+        if lines != [want] or launch < body.find(want):
+            found.append(
+                f"Argilla's {name} Redis URL is not bounded as the chart's ({want.strip()})"
+            )
+    if "socket_timeout" in role("worker"):
+        found.append("Argilla's worker Redis URL sets socket_timeout (rq's own must stand)")
+    return found
+
+
+def check_envelope(
+    compose: dict[str, Any], inv: dict[str, Any], check: Callable[..., None]
+) -> None:
+    """S20 (FTF-R008-P2c-MA): the compact profile's declared envelope covers exactly the
+    long-running services compose starts on a CPU host (every `listens` service outside a profile),
+    each on the entry that runs it; P16 measures them against it."""
+    services = compose.get("services") or {}
+    long_running = {
+        s
+        for e in inv["entries"]
+        for s in (e.get("listens") or {})
+        if not (services.get(s) or {}).get("profiles")
+    }
+    declared: dict[str, Any] = {}
+    for e in inv["entries"]:
+        for s, ceiling in (e.get("envelope") or {}).items():
+            check("S20", s not in declared, f"{s} has two envelopes")
+            check(
+                "S20",
+                s in (e.get("compose_services") or []),
+                f"{e['id']} declares an envelope for {s}, which it does not run",
+            )
+            declared[s] = ceiling
+    check(
+        "S20",
+        set(declared) == long_running,
+        f"envelopes for {sorted(declared)}; the long-running services are {sorted(long_running)}",
+    )
+    # FTF-R008-P3a (MA-A1): each ceiling is the rule's value from its committed measured basis.
+    for s, ceiling in sorted(declared.items()):
+        basis = ceiling.get("basis")
+        if not isinstance(basis, dict):
+            check("S20", False, f"{s}: its envelope has no measured basis")
+            continue
+        want = envelope_ceilings(basis)
+        got = {m: ceiling.get(m) for m in want}
+        check("S20", got == want, f"{s}: ceilings {got} are not the rule's {want} from {basis}")
+
+
+def envelope_ceilings(basis: dict[str, Any]) -> dict[str, int]:
+    """FTF-R008-P2c-MA's ceiling rule on a measured basis: CPU x3 rounded up to 25 (at least 25),
+    memory x1.5 rounded up to 64 MiB (at least 64), connections x2 rounded up to 5 (at least 10)."""
+
+    def up(value: float, step: int) -> int:
+        return -(-round(value * 1000) // (step * 1000)) * step
+
+    return {
+        "cpu_percent": max(25, up(basis["cpu_percent"] * 3, 25)),
+        "memory_mib": max(64, up(basis["memory_mib"] * 1.5, 64)),
+        "connections": max(10, up(basis["connections"] * 2, 5)),
+    }
 
 
 def check_upload_store(t: Texts, compose: dict[str, Any], check: Callable[..., None]) -> None:
@@ -1230,6 +1393,198 @@ def _re(key: str, pattern: str, new: str) -> Callable[[Texts], Texts]:
 EXTRA_SERVICE = "\n  sidecar:\n    image: busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    networks: [data]\n"
 
 FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
+    # S20 (FTF-R008-P2c-MA) the declared envelope
+    (
+        "the web front door's envelope left out",
+        _re("inventory", r"^    envelope: \{factory-web: [^\n]*\n", ""),
+        "S20",
+    ),
+    (
+        "an envelope for vLLM (the gpu profile: not started on a CPU host, never measured)",
+        _sub(
+            "inventory",
+            "    listens: {vllm: [8000]}\n",
+            "    listens: {vllm: [8000]}\n    envelope: {vllm: {cpu_percent: 100, memory_mib: 100, connections: 1}}\n",
+        ),
+        "S20",
+    ),
+    (
+        "Redis's envelope declared on the OpenBao entry",
+        _sub(
+            "inventory",
+            "    envelope: {openbao: {",
+            "    envelope: {redis: {cpu_percent: 1, memory_mib: 1, connections: 1}, openbao: {",
+        ),
+        "S20",
+    ),
+    (
+        "MLflow's memory ceiling loosened, 4096 -> 99999 (the certifier's fault)",
+        _sub(
+            "inventory",
+            "mlflow: {cpu_percent: 50, memory_mib: 4096,",
+            "mlflow: {cpu_percent: 50, memory_mib: 99999,",
+        ),
+        "S20",
+    ),
+    (
+        "the API's CPU ceiling tightened below the rule, 425 -> 400",
+        _sub("inventory", "factory-api: {cpu_percent: 425,", "factory-api: {cpu_percent: 400,"),
+        "S20",
+    ),
+    (
+        "Redis's measured basis left out",
+        _re(
+            "inventory",
+            r"(redis: \{cpu_percent: 25, memory_mib: 64, connections: 10), basis: \{[^}]*\}\}",
+            r"\1}",
+        ),
+        "S20",
+    ),
+    (
+        "Postgres's connection basis raised so a looser ceiling would follow, ceiling unchanged",
+        _sub(
+            "inventory",
+            "connections: 125, basis: {cpu_percent: 4.98, memory_mib: 189.9, connections: 62}",
+            "connections: 125, basis: {cpu_percent: 4.98, memory_mib: 189.9, connections: 90}",
+        ),
+        "S20",
+    ),
+    # S21 (FTF-R008-P3a) Section 79.1's supporting dependencies, each with its status
+    (
+        "the model mirror left out",
+        _sub("inventory", "    serves: [model_weights]\n", "    serves: [go_modules]\n"),
+        "S21",
+    ),
+    (
+        "the package mirror no longer serves npm packages",
+        _sub(
+            "inventory",
+            "serves: [python_packages, npm_packages, go_modules]",
+            "serves: [python_packages, go_modules]",
+        ),
+        "S21",
+    ),
+    (
+        "the package mirror no longer serves Go modules (the OpenBao build)",
+        _sub(
+            "inventory",
+            "serves: [python_packages, npm_packages, go_modules]",
+            "serves: [python_packages, npm_packages]",
+        ),
+        "S21",
+    ),
+    (
+        "the internal DNS entry left out",
+        _re("inventory", r"^  - id: internal-dns\n.*?(?=^  - id: )", ""),
+        "S21",
+    ),
+    (
+        "time stated as neither shared nor isolated",
+        _re(
+            "inventory",
+            r"(  - id: time-source\n(?:    [^\n]*\n)*?)    placement: shared\n",
+            r"\1    placement: not_applicable\n",
+        ),
+        "S21",
+    ),
+    (
+        "observability deferred instead of provided",
+        _re(
+            "inventory",
+            r"(  - id: observability\n(?:    [^\n]*\n)*?)    provision: provided\n    declared_by: \[SOVRA_TELEMETRY_COLLECTOR_URL\]\n",
+            r"\1    provision: deferred\n    deferred_to: FTF-R011\n",
+        ),
+        "S21",
+    ),
+    (
+        "the model mirror deferred while vLLM is deployed",
+        _sub(
+            "inventory",
+            "    provision: provided\n    declared_by: [SOVRA_MODEL_MIRROR]\n",
+            "    provision: deferred\n    deferred_to: FTF-R008-P2c\n",
+        ),
+        "S21",
+    ),
+    # S22 (FTF-R008-P3a) Argilla's compact start script
+    (
+        "Argilla's server started without the supervisor (supervisor removed)",
+        _sub(
+            "script:argilla/start.sh",
+            '\tSOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            "\texec /bin/bash /home/argilla/start_argilla_server.sh\n",
+        ),
+        "S22",
+    ),
+    (
+        "the worker's Redis URL printed before the worker starts",
+        _sub(
+            "script:argilla/start.sh",
+            '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            '\techo "$ARGILLA_REDIS_URL" >&2\n\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+        ),
+        "S22",
+    ),
+    (
+        "Argilla's worker started without the supervisor",
+        _sub(
+            "script:argilla/start.sh",
+            '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            "\texec python -m argilla_server worker --num-workers 1\n",
+        ),
+        "S22",
+    ),
+    (
+        "Argilla's migration run outside the supervisor",
+        _sub(
+            "script:argilla/start.sh",
+            '\tSOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            "\tpython -m argilla_server database migrate\n",
+        ),
+        "S22",
+    ),
+    (
+        "the supervisor's program cut (it no longer compiles)",
+        _sub(
+            "script:argilla/start.sh", "def pump(src, dst, forms):\n", "def pump(src, dst, forms)\n"
+        ),
+        "S22",
+    ),
+    (
+        "no command timeout on Argilla's compact server",
+        _sub(
+            "script:argilla/start.sh",
+            "?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10",
+            "?socket_connect_timeout=5&health_check_interval=10",
+        ),
+        "S22",
+    ),
+    (
+        "no connect timeout on Argilla's compact server",
+        _sub(
+            "script:argilla/start.sh",
+            "?socket_connect_timeout=5&socket_timeout=5&health",
+            "?socket_timeout=5&health",
+        ),
+        "S22",
+    ),
+    (
+        "a socket timeout on Argilla's compact worker",
+        _sub(
+            "script:argilla/start.sh",
+            '?socket_connect_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker',
+            '?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker',
+        ),
+        "S22",
+    ),
+    (
+        "Argilla's compact server Redis URL unbounded",
+        _re(
+            "script:argilla/start.sh",
+            r"^\tARGILLA_REDIS_URL=\"\$\{ARGILLA_REDIS_URL\}\?socket_connect_timeout=5&socket_timeout=5[^\n]*\n",
+            "",
+        ),
+        "S22",
+    ),
     (
         "Redis's health check given its password as an argument",
         _sub(
@@ -2126,6 +2481,36 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         ),
         "S19",
     ),
+    # S23 (FTF-R008-P3b) the OpenBao snapshot script (tests/integration/openbao_snapshot.py).
+    *(
+        (label, _sub("script:openbao/snapshot.sh", old, new), "S23")
+        for label, old, new in openbao_snapshot.FAULTS
+    ),
+    (
+        "ci.yml uploads the operator's snapshot directory",
+        _sub(
+            "ci",
+            "          path: reports/placement-measure.json\n",
+            "          path: |\n            reports/placement-measure.json\n            ~/.sovra/openbao-snapshots/\n",
+        ),
+        "S23",
+    ),
+    (
+        "ci.yml uploads every snapshot by pattern",
+        _sub(
+            "ci", "          path: reports/ci-verdict.json\n", "          path: reports/**/*.snap\n"
+        ),
+        "S23",
+    ),
+    (
+        "compose mounts a snapshot directory into OpenBao",
+        _sub(
+            "compose",
+            "      - openbao_data:/openbao/data\n",
+            "      - openbao_data:/openbao/data\n      - ./openbao-snapshots:/snapshots\n",
+        ),
+        "S23",
+    ),
 ]
 
 
@@ -2167,11 +2552,39 @@ def run_static() -> int:
         print("FAIL clean sources no longer pass after the faults")
         return 1
     missed += gate_verdict_faults()
+    missed += envelope_selftest()
+    missed += argilla_supervisor_selftest(texts["script:argilla/start.sh"])
     if missed:
         print(f"FTF-R008 placement static: {missed} fault(s) not detected")
         return 1
     print(f"ok   static: {len(FAULTS)} faults RED")
     return 0
+
+
+def argilla_supervisor_selftest(start: str) -> int:
+    """S22 (FTF-R008-P3a): the compact start script's supervisor, run against a stand-in child,
+    keeps every form of every store password and the session key out of stdout and stderr (whole,
+    split at every offset, unterminated), forwards SIGTERM, SIGINT and SIGHUP and keeps the exit
+    status; its filter cut or its hold-back shortened is RED."""
+    from argilla_log_redaction import behaviour_findings, program_faults, supervisor_program
+
+    program = supervisor_program(start) or ""
+    found = behaviour_findings(program, "S22")
+    print(f"{'ok  ' if not found else 'FAIL'} S22 the Argilla supervisor's behaviour {found}")
+    missed = 1 if found else 0
+    for label, hit in program_faults(
+        program,
+        "S22",
+        (
+            "the filter cut",
+            "the hold-back one byte short (longest - 2)",
+            "no one-byte hold-back (range stop 1)",
+            "the PID-1 SIGKILL escalation after 600 s, not 10 s (P3a-A2)",
+        ),
+    ):
+        print(f"ok   fault '{label}' -> RED (S22)" if hit else f"FAIL fault '{label}' not detected")
+        missed += 0 if hit else 1
+    return missed
 
 
 def gate_verdict_faults() -> int:
@@ -2668,6 +3081,335 @@ def run_in(
         args += ["--entrypoint", entrypoint]
     out = sh([*args, image, *script], timeout=300)
     return (out.stdout + out.stderr).strip()
+
+
+# -- P16 (FTF-R008-P2c-MA): the compact profile measured against its declared envelope ------------
+
+MEASURE_REPORT = ROOT / "reports" / "placement-measure.json"
+METRICS = ("cpu_percent", "memory_mib", "connections")
+LOAD_SECONDS = 30
+LOAD_CLIENTS = 8
+_UNITS = {
+    "b": 1 / 1048576,
+    "kib": 1 / 1024,
+    "kb": 1 / 1024,
+    "mib": 1,
+    "mb": 1,
+    "gib": 1024,
+    "gb": 1024,
+}
+
+# Established TCP connections in a container's network namespace (both ends of a connection inside
+# it count once each).
+_ESTABLISHED = r"""
+n = 0
+for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        rows = open(name).read().splitlines()[1:]
+    except OSError:
+        continue
+    n += sum(1 for row in rows if row.split()[3] == "01")
+print(n)
+"""
+
+
+def memory_mib(usage: str) -> float:
+    """`docker stats` MemUsage ("123.4MiB / 7.7GiB") -> the used part in MiB."""
+    m = re.match(r"^\s*([0-9.]+)\s*([A-Za-z]+)\s*/", usage or "")
+    if not m or m.group(2).lower() not in _UNITS:
+        raise ValueError(f"unreadable memory usage {usage!r}")
+    return round(float(m.group(1)) * _UNITS[m.group(2).lower()], 3)
+
+
+def cpu_percent(text: str) -> float:
+    m = re.match(r"^\s*([0-9.]+)%\s*$", text or "")
+    if not m:
+        raise ValueError(f"unreadable CPU {text!r}")
+    return float(m.group(1))
+
+
+def envelope_breaches(
+    measured: dict[str, dict[str, dict[str, Any]]], envelope: dict[str, dict[str, Any]]
+) -> list[str]:
+    """Every value above its declared ceiling, in either phase; a service or metric with no
+    measurement is a breach too (fail closed). A value equal to its ceiling is within it."""
+    breaches = []
+    for service, ceiling in sorted(envelope.items()):
+        for phase in ("idle", "load"):
+            got = (measured.get(phase) or {}).get(service)
+            if not got:
+                breaches.append(f"{service} {phase}: not measured")
+                continue
+            for metric in METRICS:
+                value = got.get(metric)
+                if not isinstance(value, int | float) or isinstance(value, bool):
+                    breaches.append(f"{service} {phase} {metric}: not measured")
+                elif value > ceiling[metric]:
+                    breaches.append(f"{service} {phase} {metric} {value} > {ceiling[metric]}")
+    return breaches
+
+
+def envelope_selftest() -> int:
+    """Static (FTF-R008-P2c-MA, P16): the measured values' parsing and the envelope comparison,
+    each fault shown RED."""
+    envelope = {"postgres": {"cpu_percent": 200, "memory_mib": 1024, "connections": 200}}
+    within = {"cpu_percent": 3.5, "memory_mib": 80.0, "connections": 12}
+    good = {"idle": {"postgres": dict(within)}, "load": {"postgres": dict(within)}}
+    missed = 0
+
+    def expect(label: str, ok: bool) -> None:
+        nonlocal missed
+        print(f"{'ok  ' if ok else 'FAIL'} {label}")
+        missed += 0 if ok else 1
+
+    expect("P16 a service within its envelope: no breach", envelope_breaches(good, envelope) == [])
+    edge = {
+        p: {"postgres": {"cpu_percent": 200, "memory_mib": 1024, "connections": 200}}
+        for p in ("idle", "load")
+    }
+    expect("P16 a value equal to its ceiling is within it", envelope_breaches(edge, envelope) == [])
+    expect(
+        "P16 docker stats units: 1.5GiB, 512KiB, 0B, 12.5MiB",
+        [memory_mib(u) for u in ("1.5GiB / 7GiB", "512KiB / 7GiB", "0B / 0B", "12.5MiB / 1GiB")]
+        == [1536.0, 0.5, 0.0, 12.5]
+        and cpu_percent("123.45%") == 123.45,
+    )
+    for label, mutate in (
+        (
+            "CPU above its ceiling under load",
+            lambda m: m["load"]["postgres"].update(cpu_percent=200.01),
+        ),
+        (
+            "memory above its ceiling at idle",
+            lambda m: m["idle"]["postgres"].update(memory_mib=1025),
+        ),
+        (
+            "connections above their ceiling under load",
+            lambda m: m["load"]["postgres"].update(connections=201),
+        ),
+        ("a service not measured under load", lambda m: m["load"].pop("postgres")),
+        ("a metric not measured", lambda m: m["idle"]["postgres"].pop("connections")),
+        ("a metric read as text", lambda m: m["idle"]["postgres"].update(memory_mib="80MiB")),
+        (
+            "a connection reading missing (None)",
+            lambda m: m["load"]["postgres"].update(connections=None),
+        ),
+    ):
+        faulty = json.loads(json.dumps(good))
+        mutate(faulty)
+        expect(f"fault '{label}' -> RED (P16)", bool(envelope_breaches(faulty, envelope)))
+    expect(
+        "P16 a probe that printed no count reads None, never 0",
+        connection_count("") is None
+        and connection_count("err") is None
+        and connection_count("7\n") == 7,
+    )
+    merged: dict[str, dict[str, Any]] = {}
+    _merge_max(merged, {"postgres": {"connections": 3}})
+    _merge_max(merged, {"postgres": {"connections": None}})
+    _merge_max(merged, {"postgres": {"connections": 9}})
+    expect(
+        "P16 a missing reading in any sample stays missing (None) after the max",
+        merged["postgres"]["connections"] is None,
+    )
+    for label, bad in (("memory", "lots"), ("cpu", "12")):
+        try:
+            memory_mib(bad) if label == "memory" else cpu_percent(bad)
+            expect(f"fault 'unreadable {label} reading' -> RED (P16)", False)
+        except ValueError:
+            expect(f"fault 'unreadable {label} reading' -> RED (P16)", True)
+    return missed
+
+
+def declared_envelope() -> dict[str, dict[str, Any]]:
+    inv = yaml.safe_load(INVENTORY.read_text(encoding="utf-8"))
+    return {s: v for e in inv["entries"] for s, v in (e.get("envelope") or {}).items()}
+
+
+def stats_sample(targets: dict[str, str]) -> dict[str, dict[str, float]]:
+    """One `docker stats` reading of every target: {service: {cpu_percent, memory_mib}}."""
+    out = sh(
+        ["docker", "stats", "--no-stream", "--format", "{{json .}}", *targets.values()], timeout=120
+    )
+    by_id = {}
+    for line in out.stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        by_id[str(row.get("ID", ""))[:12]] = row
+    found = {}
+    for service, cid in targets.items():
+        row = by_id.get(cid[:12])
+        if row:
+            found[service] = {
+                "cpu_percent": cpu_percent(row.get("CPUPerc", "")),
+                "memory_mib": memory_mib(row.get("MemUsage", "")),
+            }
+    return found
+
+
+def connection_counts(targets: dict[str, str]) -> dict[str, int | None]:
+    """Established TCP connections in each target's network namespace, read from a probe container
+    that joins it (no tool is needed in the service's own image)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(cid: str) -> int | None:
+        out = sh(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                f"container:{cid}",
+                PY,
+                "python3",
+                "-c",
+                _ESTABLISHED,
+            ],
+            timeout=120,
+        )
+        return connection_count(out.stdout)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return dict(zip(targets, pool.map(one, targets.values()), strict=True))
+
+
+def connection_count(stdout: str) -> int | None:
+    """The probe's count, or None when it printed none: a missing reading is never 0."""
+    text = stdout.strip()
+    return int(text) if text.isdigit() else None
+
+
+def _merge_max(into: dict[str, dict[str, Any]], sample: dict[str, dict[str, Any]]) -> None:
+    """The maximum per metric; a missing reading (None) in any sample stays None (a breach)."""
+    for service, values in sample.items():
+        slot = into.setdefault(service, {})
+        for metric, value in values.items():
+            if metric in slot and slot[metric] is None:
+                continue
+            slot[metric] = None if value is None else max(slot.get(metric, value), value)
+
+
+def smoke_load(stop: Any, tally: dict[str, int]) -> None:
+    """P10's front-door calls, over and over until `stop` is set: the web UI at /, the API's
+    OpenAPI document, and a tenant route refused without a session."""
+    import urllib.error
+    import urllib.request
+
+    urls = (
+        "http://127.0.0.1:3000/",
+        "http://127.0.0.1:8080/openapi.json",
+        "http://127.0.0.1:8080/api/v1/organizations/00000000-0000-4000-8000-000000000001/projects",
+    )
+    i = 0
+    while not stop.is_set():
+        url = urls[i % len(urls)]
+        i += 1
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                r.read()
+                key = str(r.status)
+        except urllib.error.HTTPError as e:
+            key = str(e.code)
+        except OSError as e:
+            key = type(e).__name__
+        tally[key] = tally.get(key, 0) + 1
+
+
+def measure_live(env: dict[str, str]) -> None:
+    """P16 (FTF-R008-P2c-MA): every enveloped service's CPU, memory and established connections at
+    idle and under the API smoke load, written raw to reports/placement-measure.json (CI uploads it),
+    and RED when any value exceeds the declared envelope."""
+    import threading
+    import time
+
+    envelope = declared_envelope()
+    running = running_containers(env)
+    targets = {s: running[s] for s in envelope if s in running}
+    measured: dict[str, dict[str, dict[str, float]]] = {"idle": {}, "load": {}}
+    samples: dict[str, list[Any]] = {"idle": [], "load": []}
+    time.sleep(20)  # settle after the checks before
+    for _ in range(3):
+        sample = stats_sample(targets)
+        samples["idle"].append(sample)
+        _merge_max(measured["idle"], sample)
+    conns = connection_counts(targets)
+    samples["idle"].append({"connections": conns})
+    _merge_max(measured["idle"], {s: {"connections": n} for s, n in conns.items()})
+    stop = threading.Event()
+    tallies: list[dict[str, int]] = [{} for _ in range(LOAD_CLIENTS)]
+    clients = [
+        threading.Thread(target=smoke_load, args=(stop, tally), daemon=True) for tally in tallies
+    ]
+    began = time.monotonic()
+    for c in clients:
+        c.start()
+    time.sleep(5)
+    conns = connection_counts(targets)
+    samples["load"].append({"connections": conns})
+    _merge_max(measured["load"], {s: {"connections": n} for s, n in conns.items()})
+    while time.monotonic() - began < LOAD_SECONDS:
+        sample = stats_sample(targets)
+        samples["load"].append(sample)
+        _merge_max(measured["load"], sample)
+    stop.set()
+    for c in clients:
+        c.join(timeout=30)
+    load: dict[str, int] = {}
+    for tally in tallies:
+        for key, n in tally.items():
+            load[key] = load.get(key, 0) + n
+    breaches = envelope_breaches(measured, envelope)
+    MEASURE_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    MEASURE_REPORT.write_text(
+        json.dumps(
+            {
+                "profile": "INTERNAL_COMPACT",
+                "load": {"clients": LOAD_CLIENTS, "seconds": LOAD_SECONDS, "answers": load},
+                "envelope": envelope,
+                "measured": measured,
+                "samples": samples,
+                "breaches": breaches,
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    print(
+        f"info P16 measured (max per phase) -> {MEASURE_REPORT.relative_to(ROOT)}: {json.dumps(measured, sort_keys=True)}",
+        flush=True,
+    )
+    live_check(
+        "P16",
+        f"every enveloped service ran and was measured at idle and under the API smoke load ({len(envelope)} services)",
+        set(targets) == set(envelope)
+        and all(
+            set(measured[p].get(s, {})) == set(METRICS) for p in ("idle", "load") for s in envelope
+        ),
+        {"not running": sorted(set(envelope) - set(targets)), "measured": measured},
+    )
+    live_check(
+        "P16",
+        f"the smoke load ran ({LOAD_CLIENTS} clients, {LOAD_SECONDS}s) and the front doors answered it (200 and 401 only)",
+        sum(load.values()) >= LOAD_CLIENTS and set(load) <= {"200", "401"},
+        load,
+    )
+    live_check("P16", "no measured value exceeds the declared envelope", not breaches, breaches)
+    # The check on these very measurements, each ceiling just below a measured value: RED.
+    tight = json.loads(json.dumps(envelope))
+    for service in tight:
+        got = measured["load"].get(service) or {}
+        if "memory_mib" in got:
+            tight[service]["memory_mib"] = max(int(got["memory_mib"]) - 1, 0)
+            break
+    live_check(
+        "P16",
+        "fault 'a memory ceiling just below its measured use' -> RED on the live measurements",
+        any("memory_mib" in b for b in envelope_breaches(measured, tight)),
+        tight,
+    )
 
 
 def live(secrets_env: dict[str, str]) -> None:
@@ -3624,6 +4366,10 @@ EOF""",
         (status, login in page, hop_status, location[:120]),
     )
 
+    # P16 (FTF-R008-P2c-MA) the compact profile measured at idle and under the API smoke load,
+    # against its declared envelope (before any check that stops a service).
+    measure_live(env)
+
     # P11 (FTF-R008-P1b) the workers run from the Factory image as command-line jobs: the training
     # worker reaches its own object store and still reports BLOCKED without an NVIDIA GPU (exit 3,
     # never faked); the evaluation worker reaches Postgres as sovra_app and refuses an unknown suite.
@@ -3737,6 +4483,79 @@ EOF""",
     # store's refusals; P15 its CSP, CORS rule and egress.
     upload_live_checks(env, secrets_env)
 
+    # P18 (FTF-R008-P3b) the operator's OpenBao snapshot script: save, the data volume lost,
+    # rebuild; restore's rollback and refusals; rebuild's refusals; the script's faults.
+    openbao_snapshot_live_checks(env)
+
+    # P17 (FTF-R008-P3a) Argilla started with Redis stopped keeps the password out of its log; the
+    # supervisor removed, it does not (RED). It stops Redis, so it runs last.
+    argilla_redaction_live_checks(env, secrets_env)
+
+
+def argilla_redaction_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None:
+    from argilla_log_redaction import compose_redaction_live
+
+    rows = compose_redaction_live(
+        ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE)],
+        env,
+        secrets_env["SOVRA_REDIS_ARGILLA_PASSWORD"],
+        (INTERNAL / "argilla/start.sh").read_text(encoding="utf-8"),
+    )
+    for label, ok, detail in rows:
+        live_check("P17", label, ok, detail)
+    start = compose(env, "start", "redis")
+    up = compose(env, "up", "-d", "--no-build", "--wait", "--wait-timeout", "600")
+    live_check(
+        "P17",
+        "Redis and every service back after the check",
+        start.returncode == 0 and up.returncode == 0,
+        (start.stderr[-400:], up.stderr[-600:]),
+    )
+
+
+def openbao_snapshot_live_checks(env: dict[str, str]) -> None:
+    """P18 (FTF-R008-P3b): infra/internal/openbao/snapshot.sh through the runbook's transport
+    (`docker compose exec -T openbao`). P03 initialised OpenBao and kept no key, so the volume is
+    emptied and OpenBao initialised here first (its key and token kept in memory). Then: a kv
+    secret A, save, secret B; OpenBao stopped and its data volume deleted; rebuild onto the
+    uninitialised node with the original key on stdin; A reads back, B does not; restore's rollback,
+    stale, --restore-older, world-readable and other-cluster (a throwaway OpenBao of the same
+    image) refusals; rebuild's cluster-id and freshness refusals; each script fault RED against
+    throwaway containers (tests/integration/openbao_snapshot.py)."""
+    volume = f"{PROJECT}_openbao_data"
+    removed: list[bool] = []
+
+    def lose() -> None:
+        compose(env, "stop", "openbao")
+        compose(env, "rm", "-f", "openbao")
+        removed.append(sh(["docker", "volume", "rm", volume]).returncode == 0)
+        compose(env, "up", "-d", "--no-deps", "--no-build", "openbao")
+
+    main = openbao_snapshot.Cluster(
+        name="openbao",
+        prefix=["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), "exec", "-T", "openbao"],
+        host_env=env,
+        lose=lose,
+    )
+    lose()
+    main.status()
+    main.ready()
+    removed.clear()
+
+    def make_other(suffix: str) -> openbao_snapshot.Cluster:
+        return openbao_snapshot.docker_cluster(f"{PROJECT}-p3b-{suffix}", f"{PROJECT}-openbao")
+
+    for label, ok, detail in openbao_snapshot.scenario(
+        INTERNAL / "openbao/snapshot.sh", main, make_other
+    ):
+        live_check("P18", label, ok, detail)
+    live_check(
+        "P18",
+        "the data was lost with its volume (the compose volume deleted, not only the container)",
+        removed == [True],
+        removed,
+    )
+
 
 def _upload_ca(env: dict[str, str], directory: Path) -> Path:
     """The placement CA certificate the browser trusts for the upload store (public, no key)."""
@@ -3792,6 +4611,9 @@ def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None
 
     ids = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
     subject = "upload-journey-" + ids["org"][:8]
+    # U-F2 (FTF-R008-P2c-MA): a second organization, its own member and session.
+    other = {k: str(uuid.uuid4()) for k in ("org", "workspace", "project", "connection")}
+    other_subject = "upload-journey-" + other["org"][:8]
     seeded = compose(
         env,
         "exec",
@@ -3805,16 +4627,24 @@ def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None
         "-v",
         "ON_ERROR_STOP=1",
         "-Atc",
-        upload_journey.seed_sql(
-            org=ids["org"],
-            workspace=ids["workspace"],
-            project=ids["project"],
-            connection=ids["connection"],
-            issuer=SETTINGS["SOVRA_OIDC_ISSUER"],
-            subject=subject,
+        " ".join(
+            upload_journey.seed_sql(
+                org=tenant["org"],
+                workspace=tenant["workspace"],
+                project=tenant["project"],
+                connection=tenant["connection"],
+                issuer=SETTINGS["SOVRA_OIDC_ISSUER"],
+                subject=who,
+            )
+            for tenant, who in ((ids, subject), (other, other_subject))
         ),
     )
-    live_check("P14", "the upload tenant is seeded", seeded.returncode == 0, seeded.stderr[-600:])
+    live_check(
+        "P14",
+        "the upload tenant and a second organization are seeded",
+        seeded.returncode == 0,
+        seeded.stderr[-600:],
+    )
     with tempfile.TemporaryDirectory() as tmp:
         params = {
             "repo": str(ROOT),
@@ -3849,6 +4679,17 @@ def upload_live_checks(env: dict[str, str], secrets_env: dict[str, str]) -> None
                 secrets_env["SOVRA_S3_FACTORY_ACCESS_KEY"],
                 secrets_env["SOVRA_S3_FACTORY_SECRET_KEY"],
             ],
+            "foreign": {
+                "org": other["org"],
+                "project": other["project"],
+                "connection": other["connection"],
+                "cookie": upload_journey.session_cookie(
+                    str(ROOT),
+                    secrets_env["SOVRA_SESSION_SIGNING_KEY"].encode("utf-8"),
+                    issuer=SETTINGS["SOVRA_OIDC_ISSUER"],
+                    subject=other_subject,
+                ),
+            },
         }
         try:
             steps = upload_journey.run_journey(params)["steps"]
@@ -4608,6 +5449,11 @@ DNS_OWN_NAMES = {
     "evaluation-worker": ("postgres", "seaweedfs-factory"),
     "orphan-sweeper": ("postgres",),
 }
+# FTF-H027-P3c-3c: a reused engine that joins internal networks only and sets no resolver option
+# (MLflow: `data` and `control`). Docker's embedded resolver has no route out of an internal
+# network, so the public name gets no answer there too; this row shows it live instead of resting
+# on the engine version alone.
+DNS_ENGINE_NAMES = {"mlflow": ("postgres",)}
 _DNS_PROBE_PY = """
 import socket, sys
 for name in sys.argv[1:]:
@@ -4637,7 +5483,7 @@ def _dns_answers(stdout: str) -> dict[str, str]:
 def dns_live_checks(env: dict[str, str]) -> None:
     """FTF-H027-P3c-3a: inside every Factory service the placement's own names resolve and a
     public name gets no answer."""
-    for service, own in DNS_OWN_NAMES.items():
+    for service, own in {**DNS_OWN_NAMES, **DNS_ENGINE_NAMES}.items():
         names = [*own, DNS_PUBLIC_NAME]
         probe = (
             ["node", "-e", _DNS_PROBE_NODE]
@@ -4767,6 +5613,9 @@ def run_live() -> int:
     secrets_env = {name: "Aa1-" + secrets.token_hex(16) for name in SECRET_VARS}
     # The evaluation artifacts' SSE-C key is base64 of 32 bytes (case_artifact_writer.py).
     secrets_env["SOVRA_EVALUATION_SSE_C_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode()
+    secrets_env["SOVRA_ADAPTER_PACKAGE_SSE_C_KEY"] = base64.b64encode(
+        secrets.token_bytes(32)
+    ).decode()
     env = {**os.environ, **secrets_env, **SETTINGS}
     build_args = []
     ca = os.environ.get("SOVRA_BUILD_CA")

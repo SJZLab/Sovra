@@ -132,6 +132,8 @@ secrets:
   api: sovra-api
   # key: sse_c_key
   evaluation: sovra-evaluation
+  # key: sse_c_key (FTF-0715-P3: the training worker's adapter package key, never the evaluation's)
+  adapterPackage: sovra-adapter-package
 
 # The organisation's identity provider and LiteLLM gateway (provided, never deployed here) and the
 # URLs browsers use. Names of settings the Factory already reads.
@@ -257,8 +259,8 @@ clusterDns:
   # its pods (the only DNS egress allowed). Required: the chart does not render without it, and
   # it never falls back to the cluster's default resolver.
   nameservers: []
-# The cluster's Service network (CIDR): the API's in-cluster name resolves in it, so the boundary's
-# `preview` endpoint (the API itself) is declared on it. Required.
+# The cluster's Service network (CIDR): the release's own Services (MLflow, OpenBao, Argilla,
+# Temporal) resolve in it, so the boundary declares them on it. Required.
 clusterServiceNetwork: ""
 # The cluster's pod network (CIDR). Without the stand-ins, provided.network may overlap neither this
 # nor clusterServiceNetwork. Required.

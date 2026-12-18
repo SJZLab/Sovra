@@ -1683,13 +1683,14 @@ def contract_suite(m: Any) -> None:
         schema_patterns == {"^" + getattr(m, n).pattern + "$" for n in regex_names},
     )
     # P1 froze zero paths; FTF-0701-P3 declares exactly its own two experiments paths (three
-    # operations), and FTF-0703-P1 its one estimate path (proved by test_ftf_0703.py). Any other
-    # phase-07 path here is a placeholder endpoint (Law 11).
+    # operations), FTF-0703-P1 its one estimate path (proved by test_ftf_0703.py) and FTF-0711-P3
+    # its one run-metrics read (proved by test_ftf_0711_p3.py). Any other phase-07 path here is a
+    # placeholder endpoint (Law 11).
     check(
         "H4",
         "interface declares exactly the training/experiments paths FTF-0701 implements",
         _yaml_paths(OPENAPI_PATH.read_text(encoding="utf-8"))
-        == [*EXPERIMENT_PATHS, ESTIMATE_PATH_FTF_0703],
+        == [*EXPERIMENT_PATHS, ESTIMATE_PATH_FTF_0703, RUN_METRICS_PATH_FTF_0711],
     )
     resolved = defs["ResolvedConfigDocument"]
     server_keys = set(resolved["properties"]["server"]["properties"])
@@ -1787,6 +1788,9 @@ def sorted_like(
 
 ESTIMATE_PATH_FTF_0703 = (
     "/api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate"
+)
+RUN_METRICS_PATH_FTF_0711 = (
+    "/api/v1/organizations/{organization_id}/projects/{project_id}/training/runs/{job_id}/metrics"
 )
 EXPERIMENT_PATHS = (
     "/api/v1/organizations/{organization_id}/projects/{project_id}/training/experiments",

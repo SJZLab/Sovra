@@ -201,6 +201,16 @@ def synthetic_output(target: Path, steps: tuple[int, ...] = (4, 8)) -> Path:
                 "tokens/trainable": 6 * step,
             }
         )
+    # The trainer's log_history is CUMULATIVE, as HF / Axolotl write it: each checkpoint's
+    # trainer_state.json holds every record up to its step, the evaluation run at each earlier
+    # checkpoint step included (right after that step's train record). FTF-0711-F1 (the D5 flake,
+    # root-caused by the FTF-0711 certifier): a per-checkpoint log holding only its own eval made
+    # a poll that landed between checkpoints store an eval that no later log_history shows.
+    logged: list[dict[str, Any]] = []
+    for record in history:
+        logged.append(record)
+        if record["step"] in steps:
+            logged.append({"step": record["step"], "eval_loss": 4.1})
     for step in steps:
         checkpoint = target / f"checkpoint-{step}"
         checkpoint.mkdir()
@@ -208,7 +218,7 @@ def synthetic_output(target: Path, steps: tuple[int, ...] = (4, 8)) -> Path:
             (checkpoint / name).write_bytes(f"{name}:{step}".encode())
         state = {
             "global_step": step,
-            "log_history": history[:step] + [{"step": step, "eval_loss": 4.1}],
+            "log_history": [r for r in logged if r["step"] <= step],
         }
         (checkpoint / "trainer_state.json").write_text(json.dumps(state))
     for name in ("adapter_config.json", "adapter_model.safetensors", "README.md"):

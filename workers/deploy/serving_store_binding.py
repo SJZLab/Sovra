@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import uuid
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Any, Final
 
 from packages.security.boundary_database import create_platform_engine
@@ -57,6 +58,7 @@ def _row(deployment: ServingDeployment) -> DeploymentRow:
         provider_ref=deployment.provider_ref,
         state=deployment.state,
         failure_code=deployment.failure_code,
+        engine_key_ref=deployment.engine_key_ref,
     )
 
 
@@ -67,9 +69,12 @@ class SqlServingStore:
         organization_id: uuid.UUID,
         *,
         request_id: str,
+        approved_roots: tuple[Path, ...] = (),
     ) -> None:
         self._session_factory = session_factory
         self._context = TenantContext(organization_id=organization_id)
+        # FTF-0716: the serving roots a factory package's materialised copy must be under
+        self._approved_roots = approved_roots
         self._actor = ServingDeploymentActor(
             actor_type="worker", actor_id="vllm-serving-controller", request_id=request_id
         )
@@ -86,14 +91,24 @@ class SqlServingStore:
 
     @classmethod
     def from_environment(
-        cls, env: Mapping[str, str], organization_id: uuid.UUID, *, request_id: str
+        cls,
+        env: Mapping[str, str],
+        organization_id: uuid.UUID,
+        *,
+        request_id: str,
+        approved_roots: tuple[Path, ...] = (),
     ) -> SqlServingStore:
         url = env.get(DATABASE_URL_ENV, "")
         if not url:
             raise ValueError(f"{DATABASE_URL_ENV} is not set")
         engine = create_platform_engine(url)
         install_tenant_pool_reset_guard(engine)
-        return cls(sessionmaker(bind=engine), organization_id, request_id=request_id)
+        return cls(
+            sessionmaker(bind=engine),
+            organization_id,
+            request_id=request_id,
+            approved_roots=approved_roots,
+        )
 
     def approve(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> ApprovedVersion:
         with (
@@ -118,14 +133,18 @@ class SqlServingStore:
             tenant_scoped_session_for(self._session_factory, self._context) as session,
         ):
             approved = approve_adapter_for_serving(
-                session, self._context, project_id, adapter_version_id
+                session,
+                self._context,
+                project_id,
+                adapter_version_id,
+                approved_roots=self._approved_roots,
             )
             return ApprovedAdapter(
                 organization_id=str(self._context.organization_id),
                 project_id=str(approved.version.project_id),
                 model_version_id=str(approved.version.id),
                 weights_digest=str(approved.version.weights_digest),
-                source_uri=approved.artifact.source_uri,
+                source_uri=approved.local_source_uri,
                 base_weights_digest=approved.base_weights_digest,
             )
 

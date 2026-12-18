@@ -114,7 +114,8 @@ CREATE TABLE serving_deployments (
   endpoint VARCHAR(128) NOT NULL, health_endpoint VARCHAR(128) NOT NULL,
   provider_ref VARCHAR(128) NOT NULL, state VARCHAR(16) NOT NULL, failure_code VARCHAR(64),
   created_by VARCHAR(200) NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL, terminated_at DATETIME)
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL, terminated_at DATETIME,
+  engine_key_ref VARCHAR(512))
 """
 TRIGGER = """
 CREATE TRIGGER serving_deployments_lifecycle BEFORE UPDATE ON serving_deployments
@@ -997,6 +998,16 @@ class Secret:
         if isinstance(self.value, Exception):
             raise self.value
         return self.value
+
+    # FTF-1006-P3a: the per-deployment key, here the double's own value under a reference at the
+    # host reference's `deployments/<id>` path (read through `resolve`, so a double that
+    # overrides `resolve` fails minting the same way)
+    def deployment_key(self, reference: str, deployment_id: str) -> tuple[str, str]:
+        head, _, field = reference.rpartition("/")
+        return f"{head}/deployments/{deployment_id}/{field}", self.resolve(reference)
+
+    def delete(self, reference: str) -> None:
+        self.deleted = [*getattr(self, "deleted", []), reference]
 
 
 class Case:

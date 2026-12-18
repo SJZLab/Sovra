@@ -26,15 +26,20 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import fcntl
 import hashlib
+import itertools
+import json
 import os
 import random
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +187,27 @@ def part_equal(work: Path) -> None:
         "EQUAL",
         f"_minhash_signature == FTF-0513's original formula ({same.count(False)} differ)",
         all(same),
+    )
+
+    # Pass 1's per-record analysis: malformed content is not near-valid (no bands, nothing
+    # spilled, an issue on the text-hash path too); valid content has 16 bands and its parts.
+    good = t18.synthetic_record(1, "a valid record with enough words to shingle").content
+    bad = ss._analyse({"messages": "not a list", "metadata": {}}, "0" * 64, "0" * 64)
+    fine = ss._analyse(good, "0" * 64, "x")
+    check(
+        "EQUAL",
+        f"malformed content: not near-valid, no bands, nothing spilled ({bad.near_valid})",
+        bad.near_valid is False and bad.bands == () and bad.parts is None and bad.text_hash is None,
+    )
+    check(
+        "EQUAL",
+        "valid content: near-valid, 16 bands, its parts spilled; a bad hash is flagged",
+        fine.near_valid is True
+        and len(fine.bands) == 16
+        and fine.parts is not None
+        and fine.raw_valid
+        and not fine.normalized_valid
+        and fine.exact_codes == ("invalid_hash",),
     )
 
     # The features the streaming scan rebuilds from its spilled parts are the extracted ones.
@@ -346,6 +372,14 @@ def part_disk(work: Path) -> None:
         seen["parent"] = directory.parent
         seen["listing"] = sorted(p.name for p in directory.iterdir())
         seen["spill_links"] = os.fstat(self.spill_fd).st_nlink
+        probe = os.open(directory / ".lock", os.O_RDONLY)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen["locked"] = False
+        except BlockingIOError:
+            seen["locked"] = True
+        finally:
+            os.close(probe)
 
     ss._Scan.__init__ = spy  # type: ignore[method-assign]
     try:
@@ -360,10 +394,20 @@ def part_disk(work: Path) -> None:
     check("DISK", "the scan directory is inside work_dir", seen.get("parent") == work)
     check(
         "DISK",
-        f"only the database is visible, the spill file unlinked while open {seen.get('listing')}",
-        seen.get("listing") == ["scan.sqlite3"] and seen.get("spill_links") == 0,
+        f"only the lock and the database are visible, the spill file unlinked while open "
+        f"{seen.get('listing')}",
+        seen.get("listing") == [".lock", "scan.sqlite3"] and seen.get("spill_links") == 0,
     )
+    check("DISK", "the scan holds its directory's lock while it runs", seen.get("locked") is True)
     check("DISK", "nothing is left after a scan", not any(work.iterdir()))
+    before_fds = sorted(os.listdir("/proc/self/fd"))
+    ss.detect_split_leakage_streaming(manifest, iter(records), route=t18.ROUTE, work_dir=work)
+    after_fds = sorted(os.listdir("/proc/self/fd"))
+    check(
+        "DISK",
+        f"a scan closes every file it opened ({len(before_fds)} -> {len(after_fds)} descriptors)",
+        after_fds == before_fds,
+    )
 
     def poisoned() -> Iterator[sl.LeakageRecord]:
         yield from records[:20]
@@ -387,6 +431,9 @@ def part_disk(work: Path) -> None:
     assert child.stdout is not None
     line = child.stdout.readline().strip()
     left = list(work.iterdir())
+    # A scan that starts while another is running leaves the running scan's directory alone.
+    ss.detect_split_leakage_streaming(manifest, iter(records), route=t18.ROUTE, work_dir=work)
+    live_kept = list(work.iterdir()) == left
     child.send_signal(signal.SIGKILL)
     child.wait(timeout=30)
     check(
@@ -394,6 +441,7 @@ def part_disk(work: Path) -> None:
         f"the killed scan was mid-pass with its directory present ({line})",
         line == "mid-pass" and len(left) == 1,
     )
+    check("DISK", "a concurrent scan does not remove a running scan's directory", live_kept)
     check(
         "DISK",
         "the killed scan's directory survives the kill",
@@ -401,6 +449,67 @@ def part_disk(work: Path) -> None:
     )
     ss.detect_split_leakage_streaming(manifest, iter(records), route=t18.ROUTE, work_dir=work)
     check("DISK", "the next scan removes the killed scan's directory", not any(work.iterdir()))
+
+    # Not removed by the sweep: a link named like a scan directory, and a scan directory without
+    # a lock file yet (a scan starting up).
+    target = work / "elsewhere"
+    target.mkdir()
+    (target / "keep").write_text("x")
+    (target / ".lock").write_text("")  # a free lock: the worst case for a link
+    link = work / "split-leakage-link"
+    link.symlink_to(target)
+    starting = work / "split-leakage-starting"
+    starting.mkdir()
+    ss.detect_split_leakage_streaming(manifest, iter(records), route=t18.ROUTE, work_dir=work)
+    check(
+        "DISK",
+        "the sweep removes nothing through a link and leaves a directory without a lock",
+        (target / "keep").exists()
+        and (target / ".lock").exists()
+        and link.is_symlink()
+        and starting.is_dir(),
+    )
+    link.unlink(missing_ok=True)
+    shutil.rmtree(starting, ignore_errors=True)
+    shutil.rmtree(target, ignore_errors=True)
+
+    real_euid = os.geteuid
+    os.geteuid = lambda: real_euid() + 1
+    try:
+        check(
+            "DISK", "a work_dir owned by another user is refused", refused(manifest, records, work)
+        )
+    finally:
+        os.geteuid = real_euid
+    check(
+        "DISK",
+        "a work_dir given as a string is refused with the engine's error",
+        refused(manifest, records, str(work)),  # type: ignore[arg-type]
+    )
+    plain_file = work / "a-file"
+    plain_file.write_text("x")
+    plain_file.chmod(0o600)
+    check("DISK", "a regular file is refused as work_dir", refused(manifest, records, plain_file))
+    plain_file.unlink()
+    for processes in (1, 64):  # accepted: the scan gets as far as the (empty) record stream
+        try:
+            ss.detect_split_leakage_streaming(
+                manifest, iter(()), route=t18.ROUTE, work_dir=work, processes=processes
+            )
+            message = ""
+        except sl.LeakageEngineError as exc:
+            message = str(exc)
+        check(
+            "DISK",
+            f"processes={processes} is accepted ({message[:40]})",
+            message.startswith("records must be"),
+        )
+    for processes in (0, 65, True):
+        check(
+            "DISK",
+            f"processes={processes!r} is refused",
+            refused(manifest, records, work, processes=processes),
+        )
 
     for label, bad in (
         ("the shared temporary directory", Path(tempfile.gettempdir())),
@@ -434,8 +543,13 @@ def part_disk(work: Path) -> None:
                 "SELECT role_index, rid, grp FROM ranked ORDER BY role_index, rid",
             ):
                 plans += scan.db.execute(f"EXPLAIN QUERY PLAN {query}").fetchall()
+            # The scan's fixed memory base: a 16 MiB page cache, no memory-mapped file.
+            cache = scan.db.execute("PRAGMA cache_size").fetchone()[0]
+            mapped = scan.db.execute("PRAGMA mmap_size").fetchone()[0]
         finally:
             scan.close()
+    check("MEMORY", f"SQLite page cache is 16 MiB (cache_size {cache})", cache == -16384)
+    check("MEMORY", f"SQLite maps no file into memory (mmap_size {mapped})", mapped == 0)
     text = " ".join(str(row[-1]) for row in plans)
     check("DISK", f"no query uses a temporary B-tree ({text[:120]})", "TEMP B-TREE" not in text)
     source = Path(ss.__file__).read_text(encoding="utf-8")
@@ -446,10 +560,313 @@ def part_disk(work: Path) -> None:
     )
 
 
-def refused(manifest: Any, records: list[sl.LeakageRecord], work_dir: Path) -> bool:
+# ---------------------------------------------------------------------------------- FUZZ
+
+FUZZ_SEEDS = 300
+CAPS = (1, 2, 3, 5, 200)
+LIMITS = (1, 2, 3, 7, 50, 100_000)
+KEYS = ("k", "é-key", "nul\x00key", "😀", "K")
+
+
+def fuzz_content(rng: random.Random, words: list[str], kind: int) -> dict[str, Any]:
+    text = " ".join(words)
+    if kind == 0:  # assistant only: no user goal, no tool calls
+        messages = [{"role": "assistant", "content": [{"type": "text", "text": text}]}]
+    elif kind == 1:  # a tool trace
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": text[:40]}]},
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "calling"}],
+                "tool_calls": [
+                    {"id": "c1", "name": rng.choice(("lookup", "notify")), "arguments": {}}
+                ],
+            },
+            {"role": "assistant", "content": [{"type": "text", "text": f"done {len(words)}"}]},
+        ]
+    else:
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": text}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+        ]
+    return {"messages": messages, "metadata": {}}
+
+
+def fuzz_case(seed: int) -> tuple[Any, list[sl.LeakageRecord], tuple[Any, ...], dict[str, Any]]:
+    """A small corpus of clustered near-duplicates across roles with every awkward input the
+    scan handles: shared and malformed hashes, malformed content, assistant-only and tool-trace
+    contents, non-ASCII and NUL group keys, prior sources out of label and id order."""
+    rng = random.Random(seed)
+    bases = [sentence(rng, rng.randrange(3, 30)) for _ in range(rng.randrange(1, 5))]
+    records: list[sl.LeakageRecord] = []
+    placed: list[tuple[sl.LeakageRecord, str, tuple[str, ...]]] = []
+    roles = ("train", "validation", "development_eval", "final_qualification")
+    dirty = rng.random() < 0.5  # half the corpora carry malformed hashes or content
+
+    def make(rid: str) -> sl.LeakageRecord:
+        words = list(rng.choice(bases))
+        for k in range(len(words)):
+            if rng.random() < 0.15:
+                words[k] = rng.choice(WORDS)
+        content: Any = fuzz_content(rng, words, rng.randrange(4))
+        if dirty and rng.random() < 0.06:
+            content = {"messages": "not a list", "metadata": {}}
+        raw = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+        normalized = hashlib.sha256((raw + "n").encode()).hexdigest()
+        if records and rng.random() < 0.15:  # shares another record's hashes
+            other = rng.choice(records)
+            raw, normalized = other.record_sha256, rng.choice((normalized, other.normalized_sha256))
+        roll = rng.random() if dirty else 1.0
+        if roll < 0.05:
+            raw = ""
+        elif roll < 0.1:
+            normalized = "XYZ"
+        elif roll < 0.13:
+            raw = raw.upper()
+        keys = tuple(sorted({rng.choice(KEYS) for _ in range(rng.randrange(3))}))
+        record = sl.LeakageRecord(
+            record_id=rid,
+            content=content,
+            record_sha256=raw,
+            normalized_sha256=normalized,
+            group_keys=keys,
+        )
+        records.append(record)
+        return record
+
+    for i in range(rng.randrange(4, 41)):
+        placed.append((make(f"r{rng.randrange(10**6)}-{i}"), rng.choice(roles), (f"g{i}",)))
+    prior = []
+    for label in rng.sample(("zeta", "alpha", "mid", "beta"), rng.randrange(4)):
+        members = [make(f"{label}-{rng.randrange(10**6)}-{j}") for j in range(rng.randrange(1, 6))]
+        rng.shuffle(members)
+        prior.append(
+            t18.prior_source(
+                label, rng.choice(("development_eval", "final_qualification")), members
+            )
+        )
+    manifest, current = t18.split(placed)
+    options = {
+        "route": t18.ROUTE if rng.random() < 0.8 else t18.BLOCKED_ROUTE,
+        "max_semantic_partners": rng.choice(CAPS),
+        "max_findings": rng.choice(LIMITS),
+    }
+    return manifest, current, tuple(prior), options
+
+
+def semantic_limit_corpus() -> list[tuple[sl.LeakageRecord, str, tuple[str, ...]]]:
+    """12 near-identical texts and 4 tool traces (same goal, tools and answer, near-identical
+    long text, so both the threshold methods and the structural match fire on a trace pair)
+    across all four roles. Each record has its own words (so its own text hash), its own hashes
+    and its own group key."""
+    rng = random.Random(4242)
+    base = sentence(rng, 40)
+    roles = ("train", "validation", "development_eval", "final_qualification")
+    placed: list[tuple[sl.LeakageRecord, str, tuple[str, ...]]] = []
+    for i in range(12):
+        words = [*base, f"only{chr(97 + i)}word"]
+        placed.append((t18.synthetic_record(900 + i, " ".join(words)), roles[i % 4], (f"s{i}",)))
+    for i in range(4):
+        content = {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": f"{' '.join(base)} desk{chr(97 + i)}"}],
+                },
+                {"role": "user", "content": [{"type": "text", "text": "where is my order"}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "checking"}],
+                    "tool_calls": [{"id": "c1", "name": "lookup_order", "arguments": {}}],
+                },
+                {"role": "assistant", "content": [{"type": "text", "text": "it shipped"}]},
+            ],
+            "metadata": {},
+        }
+        canonical = json.dumps(content, sort_keys=True)
+        record = sl.LeakageRecord(
+            record_id=f"trace{i}",
+            content=content,
+            record_sha256=hashlib.sha256(("raw" + canonical).encode()).hexdigest(),
+            normalized_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+        )
+        placed.append((record, roles[i], (f"t{i}",)))
+    return placed
+
+
+def fuzz_outcomes(seed: int, work: Path) -> tuple[tuple[str, Any], tuple[str, Any]]:
+    manifest, current, prior, options = fuzz_case(seed)
+    want = outcome(lambda: _IN_MEMORY(manifest, current, prior_sources=prior, **options))
+    got = outcome(
+        lambda: ss.detect_split_leakage_streaming(
+            manifest, iter(current), prior_sources=prior, work_dir=work, **options
+        )
+    )
+    return want, got
+
+
+def part_fuzz(work: Path) -> None:
+    """Seeded randomized differential: streaming == in-memory (body and report_sha256)."""
+    differing: list[int] = []
+    reasons: set[str | None] = set()
+    for seed in range(FUZZ_SEEDS):
+        want, got = fuzz_outcomes(seed, work)
+        if got != want:
+            differing.append(seed)
+        if want[0] == "report":
+            reasons.add(want[1][0]["reason_code"])
+    check(
+        "FUZZ",
+        f"{FUZZ_SEEDS} seeded corpora: streaming == in-memory (differing seeds {differing[:5]})",
+        not differing,
+    )
+    wanted = {
+        None,
+        "invalid_input",
+        "security_profile_route_blocked",
+        "semantic_scan_saturated",
+        "finding_limit_exceeded",
+    }
+    check(
+        "FUZZ",
+        f"the corpora reach every outcome ({sorted(map(str, reasons))})",
+        wanted <= reasons,
+    )
+
+    # The finding limit inside the semantic stage: near-duplicates whose raw, normalized and
+    # text hashes and group keys all differ, so every finding is semantic or structural, at every
+    # limit from 1 to past the total.
+    semantic_corpus = semantic_limit_corpus()
+    manifest, current = t18.split(semantic_corpus)
+    total = len(_IN_MEMORY(manifest, current, route=t18.ROUTE).findings)
+    differing_limits = []
+    for limit in range(1, total + 2):
+        options: dict[str, Any] = {"route": t18.ROUTE, "max_findings": limit}
+        want = outcome(partial(_IN_MEMORY, manifest, current, **options))
+        got = outcome(
+            partial(
+                ss.detect_split_leakage_streaming, manifest, iter(current), work_dir=work, **options
+            )
+        )
+        if got != want:
+            differing_limits.append(limit)
+    check(
+        "FUZZ",
+        f"finding limit 1..{total + 1} inside the semantic stage: streaming == in-memory "
+        f"(differing limits {differing_limits[:5]})",
+        total >= 30 and not differing_limits,
+    )
+
+    # The bucket-pair walk is FTF-0518's, pair for pair, and lazy: a big cross-role duplicate
+    # group is never materialised as a list of all its pairs.
+    rng = random.Random(692)
+    same_order = True
+    for _ in range(50):
+        members = [
+            sl._Entry(
+                i,
+                f"r{i}",
+                rng.choice(t18.ROLES),
+                rng.choice((None, "p1", "p2")),
+                ss._PLACEHOLDER,
+                frozenset(),
+            )
+            for i in range(rng.randrange(1, 25))
+        ]
+        same_order &= list(ss._bucket_pairs(members)) == list(sl._bucket_pairs(members))
+    check("FUZZ", "the bucket-pair walk yields FTF-0518's pairs in its order", same_order)
+    big = [
+        sl._Entry(
+            i, f"r{i}", ("train", "final_qualification")[i % 2], None, ss._PLACEHOLDER, frozenset()
+        )
+        for i in range(200_000)
+    ]
+    started = time.monotonic()
+    first = list(itertools.islice(ss._bucket_pairs(big), 3))
+    check(
+        "FUZZ",
+        "the walk over 10^10 cross-role pairs yields its first pairs at once (it is lazy)",
+        len(first) == 3 and time.monotonic() - started < 2,
+    )
+
+    # A bucket of more than 256 members, so the walk prunes records at the partner cap.
+    text = " ".join(sentence(random.Random(256), 30))
+    placed: list[tuple[sl.LeakageRecord, str, tuple[str, ...]]] = [
+        (
+            t18.synthetic_record(i, text + (" x" if i % 3 else "")),
+            ("train", "validation")[i % 2],
+            (f"b{i}",),
+        )
+        for i in range(300)
+    ]
+    manifest, current = t18.split(placed)
+    for cap in (2, 3, 5):
+        options = {"route": t18.ROUTE, "max_semantic_partners": cap}
+        want = outcome(partial(_IN_MEMORY, manifest, current, **options))
+        got = outcome(
+            partial(
+                ss.detect_split_leakage_streaming, manifest, iter(current), work_dir=work, **options
+            )
+        )
+        check("FUZZ", f"a 300-member bucket, cap {cap}: streaming == in-memory", got == want)
+
+
+def part_read_ahead(work: Path) -> None:
+    """Pass 1 reads ahead of its results by exactly what it promises: one record in process,
+    2 x processes batches with workers. (Memory stays bounded; the order is the input's.)"""
+    content = t18.synthetic_record(1, "some words to analyse here").content
+    for processes, expected in ((1, 1), (2, 2 * 2 * ss._BATCH)):
+        pulled = 0
+
+        def pending(total: int = 3 * 2 * processes * ss._BATCH) -> Iterator[Any]:
+            nonlocal pulled
+            for i in range(total):
+                pulled += 1
+                yield (
+                    (i, f"r{i}", "train", None, "0" * 64, "0" * 64, ()),
+                    (
+                        content,
+                        "0" * 64,
+                        "0" * 64,
+                    ),
+                )
+
+        results = ss._analysed(pending(), processes)
+        first = next(results)
+        ahead = pulled
+        rest = [meta[0] for meta, _ in results]
+        check(
+            "SPLIT",
+            f"processes={processes}: {ahead} records read before the first result "
+            f"(want {expected}); results in input order",
+            ahead == expected and first[0][0] == 0 and rest == list(range(1, pulled)),
+        )
+
+
+def part_cpus(work: Path) -> None:
+    """`available_cpus`: the affinity, capped by a cgroup v2 quota in whole CPUs, at least 1."""
+    affinity = len(os.sched_getaffinity(0))
+    cases = (
+        ("max 100000", affinity),
+        ("50000 100000", 1),
+        ("100000 100000", 1),
+        ("250000 100000", min(affinity, 2)),
+        ("not a quota", affinity),
+        ("50000 zero", affinity),
+    )
+    for text, want in cases:
+        cpu_max = work / "cpu.max"
+        cpu_max.write_text(text)
+        got = ss.available_cpus(cpu_max)
+        cpu_max.unlink()
+        check("CPUS", f"cpu.max {text!r} -> {got} processes (want {want})", got == want)
+    check("CPUS", "no cpu.max file -> the affinity", ss.available_cpus(work / "none") == affinity)
+
+
+def refused(manifest: Any, records: list[sl.LeakageRecord], work_dir: Path, **kwargs: Any) -> bool:
     try:
         ss.detect_split_leakage_streaming(
-            manifest, iter(records), route=t18.ROUTE, work_dir=work_dir
+            manifest, iter(records), route=t18.ROUTE, work_dir=work_dir, **kwargs
         )
     except sl.LeakageEngineError:
         return True
@@ -539,7 +956,15 @@ def main() -> None:
         hang(Path(sys.argv[2]))
         return
     with private_dir() as work:
-        for part in (part_equal, part_planted, part_disk, part_negative):
+        for part in (
+            part_equal,
+            part_planted,
+            part_disk,
+            part_negative,
+            part_cpus,
+            part_read_ahead,
+            part_fuzz,
+        ):
             started = time.monotonic()
             part(work)
             print(f"{part.__name__}: {time.monotonic() - started:.1f}s", flush=True)

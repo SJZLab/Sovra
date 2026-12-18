@@ -52,6 +52,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth.audit_event_writer import AuditEvent, write_audit_event
@@ -183,8 +184,11 @@ def _fetch_project_or_raise(
 
 
 def _fetch_policy_or_raise(
-    session: Session, context: TenantContext, project_id: uuid.UUID
+    session: Session, context: TenantContext, project_id: uuid.UUID, *, for_update: bool = False
 ) -> BudgetPolicy:
+    """`for_update` reads the policy row FOR UPDATE: a read-check-write (revise) then holds the
+    row until it commits, so a second writer reads the committed row, never a stale one
+    (FTF-LOOP2-B1: these handlers now run concurrently in the threadpool)."""
     project = _fetch_project_or_raise(session, context, project_id)
     if project.budget_policy_id is None:
         raise BudgetPolicyNotFoundError(f"project {project_id} has no budget policy")
@@ -195,6 +199,8 @@ def _fetch_policy_or_raise(
     except ResourceAuthorizationError as exc:
         raise BudgetPolicyNotFoundError(str(exc)) from exc
     statement = select(BudgetPolicy).where(BudgetPolicy.id == project.budget_policy_id)
+    if for_update:
+        statement = statement.with_for_update()
     result = execute_tenant_scoped(session, context.organization_id, statement)
     row = result.scalars().one_or_none()
     if row is None or row.project_id != project_id:
@@ -238,7 +244,18 @@ def create_budget_policy(
         created_by=actor.actor_id,
     )
     session.add(policy)
-    session.flush()
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        # Two creates for one project at once: both saw no policy, the unique constraint lets one
+        # in, and the other is the same refusal as a create after the fact (FTF-LOOP2-B1). The
+        # request's transaction is rolled back as the refusal leaves the session scope.
+        name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+        if name == "uq_budget_policies_project_id":
+            raise BudgetPolicyStateError(
+                f"project {project_id} already has a budget policy"
+            ) from None
+        raise
     project.budget_policy_id = policy.id
     project.updated_at = _now()
     write_audit_event(
@@ -314,7 +331,7 @@ def revise_budget_policy(
     expected_row_version: int,
     actor: ActorInfo,
 ) -> BudgetPolicy:
-    policy = _fetch_policy_or_raise(session, context, project_id)
+    policy = _fetch_policy_or_raise(session, context, project_id, for_update=True)
     apply_revise_budget_policy(
         policy,
         total_amount=total_amount,
@@ -351,7 +368,9 @@ def reserve_budget_allocation(
     amount = validate_allocation_amount(amount)
     if scope not in BUDGET_SCOPES:
         raise BudgetPolicyValidationError(f"scope must be one of {BUDGET_SCOPES}, got {scope!r}")
-    policy = _fetch_policy_or_raise(session, context, project_id)
+    # FOR UPDATE: the scope check below must read the committed scopes, never a row a revise
+    # is about to change (FTF-LOOP2-B1).
+    policy = _fetch_policy_or_raise(session, context, project_id, for_update=True)
     if scope not in policy.scopes_json:
         raise BudgetPolicyScopeError(
             f"budget policy {policy.id} is not authorized for scope {scope!r} "

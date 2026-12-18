@@ -61,6 +61,7 @@ from app.target_connectors.github_repository_listing_crud import (
     ProjectNotFoundError,
     list_project_accessible_github_repositories,
 )
+from app.target_connectors.github_threads import run_github_off_loop
 
 __all__ = ["GITHUB_REPOSITORY_LISTING_ROLES", "build_github_repository_listing_router"]
 
@@ -159,6 +160,20 @@ def build_github_repository_listing_router(
         page = _optional_int(payload, "page", 1)
         per_page = _optional_int(payload, "per_page", DEFAULT_PER_PAGE)
         tenant_context = TenantContext.from_authorized_context(ctx)
+        # FTF-LOOP1B3: only the body read runs on the loop; the rest (database, GitHub) is
+        # one call on the GitHub handlers' own bounded threads (github_threads).
+        return await run_github_off_loop(
+            _list_repositories_off_loop, ctx, project_id, credential, page, per_page, tenant_context
+        )
+
+    def _list_repositories_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        credential: str,
+        page: int,
+        per_page: int,
+        tenant_context: TenantContext,
+    ) -> JSONResponse:
         actor = ActorInfo(
             actor_type="user", actor_id=ctx.principal.subject, request_id=uuid.uuid4().hex
         )

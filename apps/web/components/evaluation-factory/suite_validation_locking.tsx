@@ -52,6 +52,8 @@ import {
   type Locale,
   type UiError,
   accessError,
+  isDatabaseBusy,
+  serverError,
 } from "../ui";
 
 /** The reference final suite floors (Section 69.3), the same numbers the server enforces. */
@@ -790,6 +792,12 @@ async function readFailure(
   }
   if (lock && status === 409) return failure(t("errLockRefused", locale), "conflict");
   const detailKey = typeof detail === "string" ? ERROR_DETAIL_KEY[detail] : undefined;
+  // FTF-LOOP-2-T-W: a busy database is the shared busy text (what happened, how long to wait), not
+  // the bare "request failed" with "check your connection". Every other answer is unchanged.
+  const code = typeof detail === "string" ? detail : null;
+  if (detailKey === undefined && isDatabaseBusy(status, code)) {
+    return { error: serverError(status, code, resolveLocale(locale)), restricted: false };
+  }
   return failure(t(detailKey ?? "errGeneric", locale), kind);
 }
 

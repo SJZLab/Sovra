@@ -139,6 +139,32 @@ def s3_fixture() -> tuple[Any, Any]:
     return endpoint, credentials
 
 
+def _store_evidence(bucket: str, key: str, refused: BaseException) -> None:
+    """Prints what the live object store says about a refused write: the request, the store's
+    recent log (the compose `s3` service) and the runner's free disk. Diagnostics only."""
+    import subprocess
+
+    print(f"object store refused PUT {bucket}/{key}: {refused!r}", flush=True)
+    for argv in (
+        ["df", "-h", "/", "/var/lib/docker"],
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(ROOT / "infra/docker/docker-compose.yml"),
+            "logs",
+            "--tail",
+            "80",
+            "s3",
+        ],
+    ):
+        try:
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+            print(f"$ {' '.join(argv)}\n{done.stdout}{done.stderr}", flush=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"$ {' '.join(argv)}: {error!r}", flush=True)
+
+
 def check(description: str, condition: object) -> None:
     CHECKS[0] += 1
     if not condition:
@@ -270,6 +296,11 @@ class Live:
         self.boundary_without_training = self._write_boundary(training=False)
         self.boundary: Path | None = self.boundary_file
         self.seam_seen: list[Any] = []
+        # FTF-0715-P3: `training-job run` packages the adapter it published. This proof is about
+        # prepare and the run, so its runs use a recording packager; the real package store and
+        # registry are tests/integration/test_ftf_0715_p3_real_run.py's (`real_packager = True`).
+        self.real_packager = False
+        self.packaged: list[str] = []
         fx.budget()
         self.experiment = self.create_experiment("p5b-experiment")
         if object_store == "seaweedfs":
@@ -392,7 +423,15 @@ class Live:
         client = settings.client()
         client.create_bucket(settings.bucket)
         for key, data in self.proof.storage.objects.items():
-            client.put_object(settings.bucket, key, data)
+            try:
+                client.put_object(settings.bucket, key, data)
+            except Exception as refused:
+                # FTF-0711-F1 (3): CI refused a dataset upload here with SeaweedFS 400
+                # InvalidRequest before any check ran (job 154374364362). The store's own evidence
+                # (its log tail and the runner's free disk) is printed before the error is raised
+                # unchanged, so the next failure names its cause.
+                _store_evidence(settings.bucket, key, refused)
+                raise
         self.live_storage = DatasetObjectStorage(client=client, bucket=settings.bucket)
         check(
             "the dataset bytes are in the live object store (read back through its S3 API)",
@@ -510,6 +549,8 @@ class Live:
         }
         if self.object_store != "seaweedfs":
             patches["JOB_SOURCE"] = self._job_source
+        if not self.real_packager:
+            patches["ADAPTER_PACKAGER"] = lambda environ: _RecordingPackager(self.packaged)
         saved = {name: getattr(cli, name) for name in patches}
         saved_boundary = os.environ.get(pb.BOUNDARY_ENV_VAR)
         out, err = io.StringIO(), io.StringIO()
@@ -602,6 +643,20 @@ class Live:
         check(f"{label}: the lease was not beaten", self.beats(lease.lease_id) == [])
         check(f"{label}: nothing new in the work directory ({self.left()})", self.left() == left)
         check(f"{label}: no row was written", self.counts() == before)
+
+
+class _RecordingPackager:
+    """`training_job.JobPackager` that records the run's calls and registers nothing."""
+
+    def __init__(self, calls: list[str]) -> None:
+        self.calls = calls
+
+    def check(self, job: Any, request: Any) -> None:
+        self.calls.append("check")
+
+    def package(self, job: Any, request: Any) -> dict[str, Any]:
+        self.calls.append("package")
+        return {"model_version_id": "recorded-by-the-packager-double"}
 
 
 # ----------------------------------------------------------------------------------------

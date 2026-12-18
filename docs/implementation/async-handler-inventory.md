@@ -9,7 +9,7 @@ process until it returns, for every tenant. A plain `def` handler runs in FastAP
 proof (`tests/tasks/test_ftf_h012_p4.py`, part F). It lists every `async def` handler with a
 class, and `classify` checks that class against the handler's own body. A new async handler is
 RED, and so is a listed handler whose body no longer matches its class, or one that no longer
-exists. The route count it walks is pinned at 150. A handler leaves this list when it is fixed.
+exists. The route count it walks is pinned at 151. A handler leaves this list when it is fixed.
 
 Classes:
 - `no_await_net`: awaits nothing; makes a synchronous network, secret-manager or object-store
@@ -37,6 +37,10 @@ the three LiteLLM connection handlers, `read_capabilities`, `catalog` and the th
 handlers. `tests/security/async_handler_check.py` pins them in `DEF_HANDLERS`. Counts are now
 150 routes and 131 `async def` handlers: 0 `no_await_net`, 60 `awaits_then_blocks`, 70
 `no_await_db`, 1 `truly_async`. The rows stay below as the record of what each one blocked on.
+
+FTF-0711-P3 added the training run metrics read route as a plain `def` handler (`run_metrics`,
+synchronous database reads, run in the threadpool), so it is not listed: 151 routes, still 131
+`async def` handlers.
 
 ## Shared mutable state: a standing step for every LOOP slice (control-plane ruling, 2026-12-09)
 
@@ -73,6 +77,162 @@ FTF-LOOP1A's sweep, over the ten handlers and what they call:
   policies built by their factories.
 - **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools` cache
   is reachable from the ten.
+
+## FTF-LOOP1B1: the storage and mapping `awaits_then_blocks` handlers hand their work to the threadpool
+
+Nine of the 18 network-reaching `awaits_then_blocks` rows below now read the request body on the
+loop and then make one call, `await run_in_threadpool(_<name>_off_loop, ...)`. That function holds
+the rest of the old body, unchanged. The nine are:
+- the mapping handlers `probe`, `worksheets`, `preview`, `propose` and `approve`;
+- the upload handlers `create`, `part_urls` and `finalize`;
+- the dataset source `create`.
+
+They are listed `truly_async`. Counts are now 150 routes and 131 `async def` handlers: 0
+`no_await_net`, 51 `awaits_then_blocks`, 70 `no_await_db` and 10 `truly_async`. LOOP-1B2
+(LiteLLM and Argilla) and LOOP-1B3 (GitHub and target connections) take the other nine.
+
+The check now follows a handler's unawaited calls into its router's own closure functions
+(`_blocking_calls`). Before, a handler that called its off-loop function directly, without
+`run_in_threadpool`, still read as `truly_async`: the classifier skipped nested bodies and saw only
+a call to an unknown name. That change reclassified no other handler.
+
+FTF-LOOP1B1's shared-state sweep, over the nine handlers and what they call:
+- **Router closures** (`session_factory`, `storage_factory`, `secret_manager_config_factory`,
+  `clock`, the upload routes' `load` / `reject_in_new_transaction` / `expire_in_new_transaction`):
+  functions and factories only, with no mutable state. Each request builds its own session,
+  storage settings and OpenBao configuration.
+- **Clients:** `UploadStorageSettings.client()` builds a new `S3Client` on each call.
+  `DatasetObjectStorage` is built per request. The OpenBao calls take the per-request
+  configuration.
+- **Module-level tables** (`_DECISION_ACTION`, `_PROBE_SLOTS`, `_IMPORTER_VERSIONS`, the upload
+  content-type tables, the preview's event and type tables): constants, never mutated.
+- **`workers/data/normalized_duplicate_detector.py`:** two `functools.lru_cache` memos of pure
+  per-character Unicode properties. They are thread-safe in CPython and the same for every caller.
+- **The private boundary** (`packages/security/privacy_boundary`), reached by the S3 and OpenBao
+  calls: `_RUNTIME` is set once at start and then read-only, and `_REFUSALS` is a bounded `deque`
+  whose appends are thread-safe. Both are the same as in FTF-LOOP1A's sweep.
+- **Absent:** no `ContextVar`, `threading.local`, `request.state` or `app.state` is reachable from
+  the nine.
+
+Found by the certified suite `tests/integration/test_ftf_h011_routes_postgres_s3.py` (I8) once
+`approve` ran on threads, and fixed here: the mapping store's locked read
+(`dataset_mapping_store._fetch(for_update=True)`) now refreshes the columns a decision writes
+(`_DECISION_COLUMNS`, sovra_app's UPDATE grant) once the lock is held. `approve` reads the
+mapping unlocked and then again `FOR UPDATE`. On the loop no other decision could commit in
+between. On threads one can, and the session's identity map kept the stale `proposed` status, so
+every request waiting on the row lock tried to approve again and the database refused it
+(`approval_refused`, 409) instead of replaying the winner. Proven by
+`tests/integration/test_ftf_loop1b1_off_loop.py` X2 (RED without the refresh) and pinned by
+`tests/tasks/test_ftf_loop1b1.py` part L. A first version reloaded the whole row
+(`populate_existing`). That broke the certified SQLite proof `tests/tasks/test_ftf_h011_p2.py`
+ACC-APPROVE-3: SQLite drops the timezone of `created_at` on reload. Refreshing only the decision
+columns keeps the rest of the row as first read. The other locked reads the nine reach (the upload store's)
+are each the first read in a fresh session.
+
+Found while proving, not changed here: when the secret manager is unreachable, dataset source
+`create` fails with an untyped 500. The route does not map `SecretBackendError`. It is still a
+failure, never a success, and typing it as 503 is a separate fix.
+
+## FTF-LOOP1B2: the LiteLLM and Argilla `awaits_then_blocks` handlers hand their work to the threadpool
+
+Four more of the 18 network-reaching `awaits_then_blocks` rows below now read the request body on
+the loop and then make one call, `await run_in_threadpool(_<name>_off_loop, ...)`. That function
+holds the rest of the old body, unchanged. The four are:
+- catalog mapping `write_mapping` and model `probe` (LiteLLM);
+- review `create_queue` and `create_export` (Argilla).
+
+They are listed `truly_async`. With FTF-LOOP1B1 also merged, 14 handlers are `truly_async` and
+47 are `awaits_then_blocks`. `tests/tasks/test_ftf_loop1b2.py` also refuses a handler that calls
+its off-loop function itself.
+
+FTF-LOOP1B2's shared-state sweep, over the four handlers and what they call:
+- **The model catalog's per-connection registry** (`_registry`, `_pair_locks`): `probe` now runs
+  `_catalog_for` and its locked catalog read on a worker thread. These were guarded by FTF-LOOP1A
+  for exactly this (the router lock and the per-connection lock), and no lock is held across a
+  database or network call (`tests/tasks/test_ftf_loop1a.py` part L, re-run on this change).
+- **Router closures** (`session_factory`, `secret_manager_config_factory`,
+  `validation_policy_factory`, `discovery_function`, `openbao_factory`, `storage_factory`,
+  `argilla_policy_factory`): factories only. Each request builds its own session, OpenBao
+  configuration, policy, storage settings, Argilla transport and owner API.
+- **Module-level tables** in the four modules (error-code maps, field sets, regexes): constants,
+  never mutated.
+- **The private boundary** (`_RUNTIME`, `_REFUSALS`): as in FTF-LOOP1A and FTF-LOOP1B1.
+- **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools`
+  cache in `apps/api/app/reviews`, `apps/api/app/litellm` or `packages/litellm_client`.
+
+Locked reads the four reach (a Control-plane DoD clause since FTF-LOOP1B1's stale-row finding):
+- **`model_catalog_mapping_store.get_entry(for_update=True)`** (`write_mapping`): the first read
+  of the entry in its session, so no stale row. When the alias has no entry yet there is nothing to
+  lock, and racing first mappings collide on the insert. The store already maps that collision to
+  409 `catalog_version_conflict`, so no database error or second entry results. Proven through the
+  route by `tests/integration/test_ftf_loop1b2_off_loop.py` W: 8 identical mappings at once, one
+  changed, the rest unchanged or 409, one entry and one change row.
+- **`artifact_crud`'s locked read:** already `populate_existing`, and not on these handlers' write
+  path (`write_mapping` reads the artifact unlocked).
+- **`dataset_quality_store.load_resolved_quality_report`** (`create_queue`, `create_export`): the
+  first read of the report in its session.
+- **The review stores' own locks** (`FOR UPDATE` / `FOR UPDATE NOWAIT`): raw SQL, which bypasses
+  the ORM identity map.
+- **`dataset_mapping_store`:** these handlers call only `resolve_approved_mapping`, which takes no
+  lock.
+
+## FTF-LOOP1B3: the GitHub and target-connection `awaits_then_blocks` handlers, and the GitHub threads
+
+The last five network-reaching `awaits_then_blocks` rows below now read the request body on the
+loop and then make one awaited call holding the rest of the old body, unchanged:
+- GitHub `list_branches_endpoint`, `resolve_ref_endpoint`, `list_repositories` and `capture`, through
+  `run_github_off_loop` (app/target_connectors/github_threads.py);
+- target connection `create`, through `run_in_threadpool`.
+
+All five are listed `truly_async`. Counts are now 150 routes and 131 `async def` handlers: 0
+`no_await_net`, 42 `awaits_then_blocks`, 70 `no_await_db` and 19 `truly_async`. The 42 left in
+`awaits_then_blocks` make only database calls; none reaches the network or storage.
+
+**The GitHub threads (Control-plane bound, 2026-12-17).**
+- **Why:** a held GitHub request keeps its worker thread until the GitHub client gives up. Each
+  request is bounded by a 30 s per-read timeout, a 60 s header deadline and its body budget (120 s
+  per GitHub GET in the bounds below), and a capture makes up to four. With 40 captures held,
+  anyio's shared default limiter (40 workers) was exhausted: the other organization's
+  dataset-source `create`, an off-loop handler of another family, timed out (measured on a real
+  server).
+- **The fix:** the four GitHub handlers run on their own `GITHUB_THREAD_LIMIT` = 8 threads.
+  - A request past the bound waits on the loop, holding no thread, for at most
+    `GITHUB_CAPACITY_WAIT_S` = 30 s. It then answers a typed 503 `github_capacity_exhausted`.
+  - Two limiters: a gate acquired under the deadline, and the limiter the thread call runs under,
+    which only a gate holder reaches.
+- **Proven by:**
+  - `tests/integration/test_ftf_loop1b3_off_loop.py` B/B2/B3: 40 captures in flight, 8 at GitHub,
+    32 waiting, the other family answered in 0.01 s; after 30 s the 32 answer the typed 503 and
+    the 8 held ones are unaffected;
+  - `tests/tasks/test_ftf_loop1b3.py` part K, which pins both constants.
+- The bound is per API process. With several uvicorn workers, each has its own 8 GitHub threads.
+- Target connection `create` (OpenBao, a 5 s client timeout) stays on the default pool.
+
+FTF-LOOP1B3's shared-state sweep, over the five handlers and what they call:
+- **`github_threads._GATE` / `_THREADS`:** the only new shared state, by design. They are anyio
+  capacity limiters, safe for concurrent use.
+- **Router closures** (`session_factory`, `github_api_base_url_factory`,
+  `github_connection_policy_factory`, `secret_manager_config_factory`): factories only. Each
+  request builds its own session, GitHub client, policy and OpenBao configuration.
+- **Module-level tables:** constants.
+- **The private boundary** (`_RUNTIME`, `_REFUSALS`): as in FTF-LOOP1A.
+- **Absent:** no `ContextVar`, `threading.local`, `request.state`, `app.state` or `functools` cache
+  in `apps/api/app/target_connectors`, the GitHub connector or what they import.
+
+Locked reads and check-then-insert (Control-plane DoD):
+- No module these handlers import uses an ORM `with_for_update`.
+- **`capture`:** not check-then-insert. It appends an immutable snapshot row, and `supersedes`
+  only references an existing one, with no uniqueness on it.
+- **Target `create`:** not check-then-insert. It does no pre-check; the database's unique constraint
+  on (project, display name) refuses a duplicate.
+
+Found while proving, not changed here (follow-ups the Control plane logged):
+- **FTF-LOOP-F1:** the four GitHub handlers do not map a dropped GitHub connection
+  (`http.client.RemoteDisconnected`) and answer an untyped 500. It should be a typed 502
+  `github_unavailable`.
+- **FTF-LOOP-F2:** target `create` maps neither `SecretBackendError` (500, should be 503) nor the
+  display-name unique violation (500, should be 409). Both happen sequentially and concurrently
+  alike.
 
 ## Dependencies (LOOP-0)
 
@@ -279,3 +439,147 @@ Each value was traced in the code (read-only research, FTF-H012-P4-F1).
 | `app/training/training_experiment_routes.py` | `get_experiment` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
 | `app/training/training_experiment_routes.py` | `list_experiments` | `no_await_db` | synchronous database work (SQLAlchemy session) | no app-level bound: no statement_timeout / lock_timeout on the app's sessions (pool checkout waits up to 30 s) |
 | `app/datasets/dataset_source_ingestion_routes.py` | `create` | `truly_async` | body only; the snapshot pin runs in the threadpool | n/a: nothing blocks the loop |
+
+## FTF-LOOP-2-T: a bounded lock wait in the API process
+
+**Change.**
+- The API process's one engine (`apps/api/app/main.py`) connects with `options=-c lock_timeout=5000` (`app/db/database_busy.py`, `api_engine_connect_args`).
+- A lock wait that reaches the bound (SQLSTATE 55P03), or a pool with no free connection within its `pool_timeout` (SQLAlchemy defaults: pool_size 5, max_overflow 10, pool_timeout 30 s), answers 503 `database_busy` with `Retry-After: 5`, through app-level handlers.
+- Any other database error is unchanged (a 500).
+- Not changed:
+  - workers' engines and the shared `create_platform_engine`;
+  - the `sovra_app` role (no `ALTER ROLE`): workers' blocking advisory locks keep waiting, on purpose;
+  - `statement_timeout`: follow-up **FTF-LOOP-2-T-F1** evaluates it (exports and long reads).
+
+**Why.** Before this, nothing bounded a lock wait on an app session: no lock_timeout or statement_timeout on the engine, role or database, so PostgreSQL's default 0 applied. A request behind a stuck transaction kept its pooled connection, and the event loop or a threadpool token, for as long as that transaction lived. LOOP-2 moves DB handlers onto the shared 40-token limiter, which is safe only if a held lock cannot pin a thread indefinitely.
+
+**Lock-wait sweep, every lock wait reachable in the API process.** The effect of a 55P03 after 5 s:
+- Every API path runs inside `tenant_scoped_session_for` (`except BaseException: rollback; raise`), so a timed-out statement rolls back its own transaction.
+- Routes catch typed domain errors only, so a 55P03 reaches the 503 handler. In particular, `OperationalError` is not a `ValueError`.
+- `model_role_crud.assign_role` (:179) and `training_experiment_store` (:608) catch `DBAPIError` but re-raise anything without the expected constraint name, which includes a 55P03.
+
+| Lock site | Entry point (API process) | 55P03 after 5 s | False FAILED? |
+|---|---|---|---|
+| evaluation_case_store `_load_suite`/`_fetch_case` FOR UPDATE | evaluation_case import_batch, patch_one | 503, rolled back | no |
+| evaluation_suite_lock_gate `lock_suite_row` | evaluation_suite lock_endpoint | 503, suite stays draft (the lock comes before the savepoint) | no |
+| training_experiment_store `_locked_project` | create_experiment | 503 | no |
+| model_role_crud `revoke_role` FOR UPDATE, `assign_role` unique insert | model_role revoke, assign | 503 | no |
+| dataset_source_ingestion_store `_fetch` FOR UPDATE: claim | ingestion run (claim) | 503, no lease taken | no |
+| same, `_fenced` (commit_progress / release / complete) | ingestion run (steps) | caught by the service's `except Exception` (dataset_source_ingestion_service.py:879): recorded **blocked**, transient, code `internal_error`, retried by the next run; earlier committed pages kept by design | no: blocked, never failed. Generic label, see below |
+| same, `request_cancel` | ingestion cancel | 503 | no |
+| dataset_split_manifest_store `_fetch_manifest` FOR UPDATE | split_manifest approve, reject | 503 | no |
+| dataset_upload_store `_fetch_session` / `expire_open_sessions` FOR UPDATE | upload finalize / part_urls (also from ingestion completion, review export) | 503. The session stays open and a retry re-verifies idempotently. No rejection or expiry is recorded | no |
+| dataset_quality_store `submit_resolutions` | dataset_quality resolve | 503 | no |
+| dataset_mapping_store `_fetch` FOR UPDATE | dataset_mapping approve, reject | 503 | no |
+| model_catalog_mapping_store `get_entry` FOR UPDATE | write_mapping | 503 | no |
+| artifact_crud `_fetch_or_raise(lock=True)` | artifact update, accept, revoke, ready, archive | 503 | no |
+| review_export_store `_run` FOR UPDATE NOWAIT | review export create | NOWAIT fails at once; already mapped to `export_in_progress` (lock_timeout does not apply) | no |
+| review_export_store `_read` FOR SHARE, upload-session lock, `_record_stop`, `_claim` ON CONFLICT | review export create | `except BaseException` best-effort aborts objects, re-raise → 503; the export stays **pending** (only a non-transient `_Stop` records failed) | no |
+| review_queue_store `_existing_queue` FOR UPDATE; `submit_review_response` FOR UPDATE / FOR SHARE (before the Argilla write) | review queue create, respond | 503, nothing written anywhere | no |
+| review_queue_store `reconcile_review_queue` FOR UPDATE (one transaction per item) | review queue reconcile | 503; items already marked drift stay (they are real drift); the final reconciled audit is not written | no |
+| argilla_identity_store `sync_workspace_membership`: the Argilla add, then INSERT … ON CONFLICT on argilla_workspace_members (the row a `submit_review_response` FOR SHARE can hold across its Argilla call) | review queue sync_reviewers | 503 after 5 s with the Argilla membership added and the row not written; a retried sync converges (the add is idempotent) | no |
+| argilla_identity_store revoke: `UPDATE argilla_reviewer_identities` | review queue revoke | 503 before any external call; nothing changed | no |
+| model_import_validation (:236, :387 advisory, :466) and model_import_weights_validation (:618, :663 advisory) | **no production caller** (tests only) | `_finish` rolls back, so no FAILED. Dormant: `claim_model_import_job`'s `except DBAPIError` (:301) would map a 55P03 to `job_already_claimed`, a wrong refusal but not a failure. Follow-up **FTF-LOOP-2-T-F2** | no (dormant) |
+| dataset_split_manifest_store `_freeze_proposal`; mlflow durable_outbox | no API caller | n/a | no |
+| compute/lease_heartbeat_store, workers/training/adapter_package_registration (advisory) | workers only, on their own engines | unaffected (no lock_timeout) | no |
+
+Implicit waits are bounded too: a plain UPDATE on a locked row, a unique-index insert colliding with an uncommitted row, ON CONFLICT. They follow the same rollback → 503 path. No `LOCK TABLE`, session-level advisory lock, `SKIP LOCKED` or SERIALIZABLE retry exists on the API engine. There is no API-process background task. `upload_sweeper` is a separate CLI with its own engine, running SELECTs only.
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2t.py`: options, constants, main.py wiring, the handlers' mapping, and everything else still a 500.
+- `tests/integration/test_ftf_loop2t_database_busy.py`:
+  - the real `create_app()` engine reports `lock_timeout` 5 s;
+  - a held row lock gives 503 at about 5 s, the row unchanged, then 200;
+  - with the pool exhausted, another organization gets 503 within the pool bound and the holder 503 at the lock bound.
+
+**Follow-ups.**
+- FTF-LOOP-2-T-F1: evaluate `statement_timeout` for the API engine (exports and long reads).
+- FTF-LOOP-2-T-F2: the dormant `except DBAPIError` in `model_import_validation.claim_model_import_job` (:301) maps any database error, a 55P03 included, to `job_already_claimed`.
+- FTF-LOOP-2-T-F3: a busy-database fallback page for the OIDC login callback. It is a top-level navigation, so a 503 there shows raw JSON.
+- FTF-LOOP-2-T-W (the next slice): web screens that show the raw `database_busy` code; the ingestion service's `internal_error` label becomes `database_busy`.
+- FTF-LOOP-2-T-W2: the generic >= 500 unification, deliberately not in T-W (Control plane, option A): every 5xx with an unmapped code would show the shared server text. That changes 25 certified expectations in 11 web specs, among them deliberate pins (ux06's raw English code, 0500a's verbatim English detail, 0516/0520's "does not recognise (code)" reference, ux06's "Press Load cases again"). Each needs a Law 15 old/new/why decision.
+
+## FTF-LOOP2-B1: the project, cost-profile and budget handlers off the event loop
+
+**Change.** Eight `awaits_then_blocks` handlers read the request body on the loop, then make one call: `await run_in_threadpool(_<name>_off_loop, ...)`. That plain `def` holds the rest of the old body unchanged. The handlers are:
+- project `create`, `update` and `ui_state`;
+- cost profile `create`;
+- budget policy `create`, `revise`, `reserve` and `release`.
+
+They share the default anyio limiter (40 tokens). The bound on a stuck lock is LOOP-2-T's `lock_timeout` (503 `database_busy`).
+
+Counts are now:
+- 151 routes, 131 `async def` handlers;
+- 34 `awaits_then_blocks`, 70 `no_await_db`, 0 `no_await_net`, 27 `truly_async`.
+
+**Batch 0 classification.** Each of the 42 handlers that were still `awaits_then_blocks` was traced, through its own calls and the factories `main.py` injects, to decide whether it reaches anything besides the app's PostgreSQL. All eight above are database-only: their stores and the audit writer only use the session. The other 34 are in the table below. A handler that reaches a network peer moves in its own LOOP-2N slice with a bounded gate, as in 1B3, and gets a plan first.
+
+| Module (`app/...`) | Handlers | Class | Evidence | Batch |
+|---|---|---|---|---|
+| `artifacts/artifact_routes` | create, update | database-only | `create_artifact`, `update_artifact` | B4 |
+| `component_bindings/component_binding_routes` | create, update | database-only | `create_component_binding`, `update_component_binding`. The URL check is shape only and the boundary manifest is a file read; the health probe and `socket`/`ssl` use are in the plain-`def` `validate` only | B4 |
+| `datasets/dataset_mapping_routes` | reject | database-only | `reject_dataset_mapping`, request replay records; `storage_factory` unused here | B2 |
+| `datasets/dataset_quality_routes` | resolve | database-only | `submit_resolutions` and the pure quality engine | B2 |
+| `datasets/dataset_source_connection_routes` | authorize, update | database-only | `authorize_dataset_source_purpose`, `update_dataset_source_connection`; the OpenBao write is create-only (already off-loop) | B2 |
+| `datasets/dataset_split_manifest_routes` | approve, reject | database-only | `approve_split_manifest`, `reject_split_manifest`, `record_split_request` | B2 |
+| `evaluation/evaluation_case_routes` | import_batch, patch_one | database-only | `import_cases`, `update_case` | B3 |
+| `evaluation/evaluation_suite_routes` | create, update, lock_endpoint | database-only | `create_evaluation_suite`, `update_evaluation_suite`, `lock_validated_evaluation_suite` | B3 |
+| `litellm/connection_routes` | create, update | database-only | `create_connection`, `update_connection` (`validate_base_url` is `urlsplit` only); the secret, validation and capability factories are called only by the plain-`def` routes | B5 |
+| `model_versions/model_import_routes` | enqueue | database-only | `create_model_import_job`; no Temporal client in its graph | B5 |
+| `model_versions/model_role_routes` | assign, revoke | database-only | `assign_role`, `revoke_role` | B5 |
+| `model_versions/model_version_routes` | create | database-only | `create_model_version` | B5 |
+| `reviews/review_queue_routes` | respond | **network peer** | DNS through `scope_endpoint` → `resolve_and_validate` → `socket.getaddrinfo` (outbound_guard.py:169); OpenBao reads (`resolve_secret_ref`); Argilla `create_user` and the response write (argilla_identity_store.py:333, review_queue_store.py:933), all inline on the loop | LOOP-2N-1 (own slice, plan first) |
+| `target_connectors/agent_manifest_routes` | create, update_content, submit_for_review_endpoint, lock_endpoint | database-only | the agent manifest CRUD | B6 |
+| `target_connectors/discovered_agent_candidate_routes` | create | database-only | `create_discovered_agent_candidate` | B6 |
+| `target_connectors/manifest_evidence_routes` | create | database-only | `create_manifest_evidence` | B6 |
+| `target_connectors/target_application_connection_routes` | update | database-only | `update_target_application_connection`; the OpenBao write is create-only | B6 |
+| `target_connectors/target_source_snapshot_routes` | create | database-only | `create_target_source_snapshot` | B6 |
+| `tools/tool_definition_routes` | create, edit | database-only | `create_tool_definition`, `edit_tool_definition` | B4 |
+| `training/training_estimate_routes` | estimate | database-only | `estimate_training`: stored inputs are database reads, the estimate is pure; gateway and OpenBao modules are imported for types only | B3 |
+| `training/training_experiment_routes` | create_experiment | database-only | `create_training_experiment`; production uses the recorded (database) auto inputs | B3 |
+
+How the table was built: `main.py` passes every router only `session_factory`, `principal_resolver` and `role_lookup`, so every other injected factory is its module default. Each handler's call tree was then followed into its stores. Modules whose import graph reaches no OpenBao, outbound guard, socket, HTTP, S3, Temporal, MLflow, Argilla or gateway code were cleared from the graph alone.
+
+**Finding: `review_queue_routes.respond` reaches network peers on the loop.** `tests/security/async_handler_check.py` lists it as `awaits_then_blocks` like the others, but its `NET_CALLS` names don't see these calls, which sit behind `scope_endpoint`, `_converge_reviewer` and `submit_review_response`. So the earlier note that the remaining `awaits_then_blocks` were "all database-only" was wrong for this one handler. It leaves batch B4 for its own LOOP-2N-1 slice, which gets a bounded gate like 1B3's and a plan to the control plane first.
+
+
+**Locked reads and check-then-insert.** On the loop, one process ran these handlers one at a time. In the threadpool they run at once, and five races became live. Each was shown RED on a real server before its fix (`tests/integration/test_ftf_loop2b1_off_loop.py`):
+- **Budget revise** read the policy, checked `expected_row_version` in Python, then wrote. Six PATCHes with one version all answered 200: a lost update. Revise could also let `reserved_amount` pass `total_amount` against a concurrent reserve.
+  - Fix: `revise_budget_policy` reads the policy row FOR UPDATE (`_fetch_policy_or_raise(..., for_update=True)`).
+  - Now: one 200 and five 409s. A reserve or release waits for the revise to commit, and the reverse holds too.
+- **Project PATCH** had the same read-check-write on `row_version`.
+  - Fix: `update_project` reads the project row FOR UPDATE.
+  - Now: one 200 and five 409s.
+- **Budget create**, two at once for one project: both saw no policy. The unique constraint `uq_budget_policies_project_id` let one in, and the other answered 500.
+  - Fix: an IntegrityError on that constraint, raised at the flush, maps to the existing `BudgetPolicyStateError` (409, the same refusal as a create after the fact).
+  - Now: one 201 and five 409s, one row.
+- **Budget reserve's scope check** read `scopes_json` unlocked, and its conditional `UPDATE` re-checks only the amount. While a revise that drops the scope was in flight, a reserve passed the check against the old row and reserved against a scope the policy no longer authorized (200, found by the pre-review).
+  - Fix: `reserve_budget_allocation` reads the policy row FOR UPDATE. Reserves already serialize on that row through their `UPDATE`, and reserve takes no other row lock, so there is no new lock cycle.
+  - Now: once the revise commits, the reserve answers 400 and nothing is reserved (C6).
+- **Project `ui_state`'s archived refusal** read `status` unlocked. While an archive (still on the loop) was in flight, a save passed the check, then wrote onto the archived row (200, found by the pre-review).
+  - Fix: `save_ui_state` reads the project row FOR UPDATE.
+  - Now: 409, and the stored ui_state is unchanged (C7).
+- **Already safe, now proven:**
+  - Budget reserve and release are single conditional `UPDATE`s on the amount, so PostgreSQL re-checks it on the locked row. 25 reserves of 1 against 10 give ten 200s, fifteen 409s and 10 reserved; releases are symmetric. Release checks nothing else on the policy, so it keeps a plain read.
+  - Project create maps the workspace-unique name to `project_name_conflict`: one 201 and five 409s, one row.
+- **No race:** cost profile create inserts an immutable row with no uniqueness. Two `ui_state` saves are last-write-wins by design, with no version contract.
+- **Lock order:** budget create takes the new policy row, then the projects row. Revise, reserve and release take only the policy row; project update, `ui_state` and archive take only the projects row. There is no cycle.
+- **Bounded, not fixed here:** archive still runs on the loop (`no_await_db`). It can now wait on an off-loop update's or `ui_state`'s row lock, which stalls the loop for at most `lock_timeout` (5 s, then 503). It goes when archive moves in its batch.
+
+**Shared mutable state sweep.** It covered the three route modules, their CRUD and schema modules, and the audit writer:
+- no module-level or router-level mutable object;
+- no `app.state`, `functools` cache, `ContextVar`, `threading.local`, `asyncio` or `request.state`;
+- `_actor_from` only discards the request.
+
+Everything else is per request: the session (`tenant_scoped_session_for`, a fresh session from a thread-safe `sessionmaker`), the payload, and the `TenantContext`.
+
+**Saturation.** 20 reserves were held behind a row lock, more than the API engine's 15 connections (pool_size 5 + max_overflow 10):
+- Held 3 s: a request needing no database was answered within 1 s throughout, and all 20 answered 200 with 20 reserved.
+- Held 8 s, past `lock_timeout`: every answer was 200 or 503 `database_busy` with Retry-After 5, never a 500 or a hang, and the amount reserved equals the number of 200s.
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2b1.py`, source level: each handler is `truly_async`, awaits one `run_in_threadpool` of its `_<name>_off_loop`, and that function makes the store call.
+- `tests/integration/test_ftf_loop2b1_off_loop.py`, real uvicorn and PostgreSQL 16 as `sovra_app`:
+  - H: a held lock per handler, while another organization is answered within 2 s;
+  - C1-C7: the races;
+  - S1-S2: saturation.

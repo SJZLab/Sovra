@@ -18,11 +18,17 @@ Tables (ordinary and partitioned; `EXEMPT_TABLES` aside):
 
 * row-level security is ENABLED and FORCED, and the table has at least one policy;
 * the owner is the migration role, so no other role can lift FORCE or drop a policy;
-* the application role holds no TRUNCATE, REFERENCES or TRIGGER on it (TRUNCATE is not subject
+* no application role holds TRUNCATE, REFERENCES or TRIGGER on it (TRUNCATE is not subject
   to row-level security);
-* where the application role may SELECT, the plan of `SELECT *` run as that role carries a row
-  filter that reads the request's context (an expression the planner folds to `true` leaves a
-  bare scan);
+* each application role that holds any privilege on it is probed as that role (`SET LOCAL
+  ROLE`), and the plan must carry a row filter that reads the request's context (an expression
+  the planner folds to `true` leaves a bare scan). The probe is the first row-reading path the
+  role holds: `SELECT *` with table-level SELECT, `SELECT <the columns it may read>` with
+  column-level SELECT only (a system column such as `ctid` included), else `DELETE FROM`,
+  else `UPDATE ... SET <a column it may update> = DEFAULT`. A role whose only privileges read
+  no row (INSERT; TRUNCATE, REFERENCES and TRIGGER are reported anyway) is not probed on that
+  table, and one with no privilege at all on it is not either: both are counted, with the
+  reason, in `coverage`;
 * it has no rewrite rule (a rule runs with the table owner's rights);
 * a foreign table cannot carry row-level security at all and is refused.
 
@@ -41,8 +47,14 @@ policy grants access, so each of its expressions must:
   context and is refused: write `NULLIF(current_setting('...', true), '')`;
 * admit no row unless a row filter remains whenever some or all of the reviewed settings are
   set: the expression is also planned for every other combination of each setting absent or set
-  (to a value new on every run), and must then either fold to no rows or keep a per-row
-  condition that compares a column with a value that was set. Every top-level OR branch of
+  (to a value new on every run, and again to a second value of another shape where the
+  setting's type allows it), and must then either fold to no rows or keep a per-row condition
+  that compares a column for equality with a value that was set (`col = '<value>'`, at most
+  cast: naming the value in `(name || '<value>') <> ''`, `col <> '<value>'` or a wrapper such
+  as `(...) IS TRUE` or `COALESCE(...)` restricts nothing). Nothing under an anti join, on
+  either side or in its own condition, restricts or ties; a bare `SubPlan N` counts only if
+  the planner's tree shows it is an EXISTS test (a scalar `(SELECT count(*) >= 0 ...)` prints
+  the same). Every top-level OR branch of
   that condition must restrict the row this way (an AND needs one restricting term): a branch
   that only checks that a setting is present or that holds for every row
   (`org = <ctx> OR (<ctx> IS NOT NULL AND id IS NOT NULL)`) opens the table to any request
@@ -67,21 +79,26 @@ policy grants access, so each of its expressions must:
   about its answer for the application role;
 * and the policy must reference at least one column of its table.
 
-Roles:
+Roles. The application roles are `APP_ROLES` (GOV-F13: the API's `sovra_app`, and the
+restricted `sovra_worker` and `sovra_upload_sweeper` logins); `sovra_app` must exist, and one of
+the others that does not exist is skipped (it cannot log in, so it leaks nothing) and named in
+`coverage`. Every rule below runs for each application role that exists:
 
-* the application role exists, is not a superuser, has no BYPASSRLS, REPLICATION, CREATEROLE or
+* it is not a superuser, has no BYPASSRLS, REPLICATION, CREATEROLE or
   CREATEDB, may not CREATE in any schema or in the database, holds nothing on an exempt table,
-  and has been granted nothing on a system function or catalog (`pg_read_binary_file`,
-  `pg_authid`);
+  has been granted nothing on a system function or catalog (`pg_read_binary_file`,
+  `pg_authid`), and owns nothing (a function, procedure, type, operator, sequence, schema, large
+  object or any other object: its owner may alter or drop it, and a policy that calls it);
 * no other role created after initdb, the migration role aside, can log in (`REVIEWED_LOGIN_ROLES`),
-  is a superuser or has BYPASSRLS or REPLICATION, and none of them is a member of any role: every
-  grant is then judged through the one role that can reach the database;
+  is a superuser or has BYPASSRLS or REPLICATION, and none of them, an application role included,
+  is a member of any role: every grant is then judged through the roles that can reach the
+  database, each on its own;
 * no setting is stored for any role or database (a default tenant; a search path for the
   migration role), and no default privileges are defined (they would grant on tables not yet
   made).
 
 Built-in objects: no built-in function made SECURITY DEFINER, `current_setting` still STABLE (made
-IMMUTABLE, a cached plan keeps the first tenant it saw), and the application role cannot read a
+IMMUTABLE, a cached plan keeps the first tenant it saw), and no application role can read a
 secret-bearing catalog (`pg_authid`, `pg_statistic`, `pg_statistic_ext_data`, `pg_user_mapping`,
 `pg_largeobject`, `pg_subscription.subconninfo`), whether the grant names it or PUBLIC.
 
@@ -96,16 +113,26 @@ per-row condition on the table's own rows that names a set value is enough, what
 expression joins: `organization_id = <ctx> AND EXISTS (...)` is the plain tenant policy,
 narrowed. `org = <ctx> OR EXISTS (correlated membership)` (or `... OR org IN (SELECT ...)`)
 is reported although sound: with no subject the EXISTS becomes an InitPlan the no-rows rule
-does not read through. Write it as two permissive policies, one per branch. Nor does it see a
-built-in
-function marked LEAKPROOF by a migration: there is no record of the initdb marks to compare with.
+does not read through. Write it as two permissive policies, one per branch. The second
+value for the organization is a UUID too (it is compared as one), so a test on the shape of the
+organization setting (`length(<org>) <> 36`) is not caught; and a test that excludes both
+shapes of a subject or issuer (`length(<subject>) NOT IN (13, 36)`) dodges the second probe.
+`col = ANY (...)` against a context value is reported although it may be sound (the planner
+folds `string_to_array(<ctx>, ',')` to an array literal too): write `=`. A member-and-not-banned
+policy written as one permissive policy with `AND NOT EXISTS (...)` is reported although sound
+(nothing under an anti join counts): put the exclusion in a separate RESTRICTIVE policy. Nor
+does it see a built-in function marked LEAKPROOF by a migration: there is no record of the
+initdb marks to compare with.
 Nor that an expression compares the right column: it can pass every rule above and still
 compare the wrong one (`m.status = t.status`), or that an OR inside a tied subquery
 (`... WHERE m.subject = <ctx> OR m.role IS NOT NULL`) still filters. For wrong-column and
 OR-branch logic the per-table isolation proofs are the only defence.
 
 The hashed-SubPlan check reads the planner's tree through `debug_print_plan`, which this role can
-only send at LOG: the server log also receives one tree per probe. Its parsing is written for
+only send at LOG. The server log would receive one tree per probe too (thousands per judged
+state, millions of log lines for the integration proof, printed with the CI service container's
+log): when the migration role is a superuser, as in CI, the probes set `log_min_messages` to
+`panic` for their own savepoint, so the trees reach only this client. Its parsing is written for
 PostgreSQL 16 and fails closed on another version: PostgreSQL 17 folds `IS NULL` on a NOT NULL
 column and PostgreSQL 18 prints a hashed SubPlan as `ANY (x = (hashed SubPlan 1).col1)`, so an
 image bump can turn sound policies into reported ones (false positives, never a pass). The
@@ -121,7 +148,11 @@ import secrets
 import uuid
 from typing import Any
 
-APP_ROLE = "sovra_app"
+# The roles that log in to read and write tenant data. `sovra_app` is the API's and must exist;
+# the others are restricted logins (FTF-R008-P3c, migration 0069) judged by every same rule when
+# they exist. All of them are under the same FORCE'd policies (no policy has a TO clause).
+APP_ROLES = ("sovra_app", "sovra_worker", "sovra_upload_sweeper")
+APP_ROLE = APP_ROLES[0]
 # Tables that carry no tenant data and that the application role cannot touch at all.
 EXEMPT_TABLES = frozenset({"alembic_version"})
 REVIEWED_DEFINER_FUNCTIONS: frozenset[str] = frozenset()
@@ -131,7 +162,7 @@ REVIEWED_SETTINGS = frozenset(
 )
 
 # Roles created by a migration that may log in. Every other role is judged as unreachable.
-REVIEWED_LOGIN_ROLES = frozenset({APP_ROLE})
+REVIEWED_LOGIN_ROLES = frozenset(APP_ROLES)
 
 # polcmd values (pg_policy): r SELECT, a INSERT, w UPDATE, d DELETE, * ALL.
 _READS_ROWS = frozenset({"r", "w", "d", "*"})
@@ -149,6 +180,15 @@ ABSENT_CONTEXT = (("absent", "NULL::text"), ("empty", "''::text"))
 PRESENT_VALUES = {
     name: f"'{uuid.uuid4()}'::text"
     for name in ("app.current_organization_id", "app.current_subject", "app.current_issuer")
+}
+# A second value per setting, of another shape and length where the setting's type allows it
+# (the organization is compared as a uuid): every partial context is planned with both, and
+# must restrict the rows with both (`length(<subject>) <> 36` holds for no UUID, but for a
+# real subject).
+SECOND_VALUES = {
+    "app.current_organization_id": f"'{uuid.uuid4()}'::text",
+    "app.current_subject": f"'s{secrets.token_hex(6)}'::text",
+    "app.current_issuer": f"'https://i{secrets.token_hex(3)}.example/'::text",
 }
 # A per-row condition in a plan (a one-time filter gates the whole scan, not a row).
 _ROW_CONDITION = re.compile(
@@ -182,6 +222,18 @@ _LINE_BREAK_IN_TOKEN = "\x08"
 # `(workspaces.organization_id)::text`, `organization_id`.
 _COLUMN = rf"\(?(?:({_IDENTIFIER})\.)?{_IDENTIFIER}\)?(?:::(?:text|character varying|uuid))?"
 _EQUALITY = re.compile(rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_COLUMN}")
+# A column compared for equality with one string literal (the set value), at most cast:
+# `(organization_id = '...'::uuid)`, `((subject)::text = '...'::text)`. Naming the value in
+# anything else (`(name || '...') <> ''`, `id::text <> '...'`, `(... ) IS TRUE`) does not
+# restrict the row to it.
+_LITERAL_CAST = r"\(?''(?:::[a-z][a-z0-9_ ]*)?\)?(?:::[a-z][a-z0-9_ ]*)?"
+# PostgreSQL 16 prints `a IS NOT DISTINCT FROM b` as `NOT (a IS DISTINCT FROM b)`.
+_VALUE_EQUALITY = re.compile(
+    rf"{_COLUMN} (?:=|IS NOT DISTINCT FROM) {_LITERAL_CAST}"
+    rf"|{_LITERAL_CAST} (?:=|IS NOT DISTINCT FROM) {_COLUMN}"
+    rf"|NOT \({_COLUMN} IS DISTINCT FROM {_LITERAL_CAST}\)"
+    rf"|NOT \({_LITERAL_CAST} IS DISTINCT FROM {_COLUMN}\)"
+)
 
 
 def partial_contexts() -> list[tuple[str, dict[str, str]]]:
@@ -189,10 +241,11 @@ def partial_contexts() -> list[tuple[str, dict[str, str]]]:
     included), as (label, {setting: SQL value}); a setting left out of the mapping is absent."""
     names = sorted(PRESENT_VALUES)
     combos: list[tuple[str, dict[str, str]]] = []
-    for mask in range(1, 2 ** len(names)):
-        present = [n for i, n in enumerate(names) if mask >> i & 1]
-        label = "only " + " and ".join(n.removeprefix("app.current_") for n in present) + " set"
-        combos.append((label, {n: PRESENT_VALUES[n] for n in present}))
+    for values, suffix in ((PRESENT_VALUES, ""), (SECOND_VALUES, ", second values")):
+        for mask in range(1, 2 ** len(names)):
+            present = [n for i, n in enumerate(names) if mask >> i & 1]
+            label = "only " + " and ".join(n.removeprefix("app.current_") for n in present)
+            combos.append((f"{label} set{suffix}", {n: values[n] for n in present}))
     return combos
 
 
@@ -200,15 +253,54 @@ _NAME = (
     "CASE WHEN n.nspname = 'public' THEN quote_ident({rel}) "
     "ELSE quote_ident(n.nspname) || '.' || quote_ident({rel}) END"
 )
+_TABLE_FILTER = "c.relkind IN ('r', 'p', 'f') AND c.oid >= 16384 AND c.relpersistence <> 't'"
 TABLES_SQL = f"""
 SELECT {_NAME.format(rel="c.relname")}, c.relkind::text, c.relrowsecurity,
-       c.relforcerowsecurity, pg_get_userbyid(c.relowner),
-       ARRAY(SELECT p FROM unnest(ARRAY['TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p
-             WHERE has_table_privilege(to_regrole(:role)::oid, c.oid, p)),
-       COALESCE(has_table_privilege(to_regrole(:role)::oid, c.oid, 'SELECT'), false),
-       quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+       c.relforcerowsecurity, pg_get_userbyid(c.relowner)
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE c.relkind IN ('r', 'p', 'f') AND c.oid >= 16384 AND c.relpersistence <> 't'
+WHERE {_TABLE_FILTER}
+ORDER BY 1
+"""
+# What one application role may do on each table: the privileges reported outright, table-level
+# SELECT, the columns it may SELECT (a column grant or the table's; system columns such as
+# `ctid` included, a grant on one reads every row's), DELETE, the first column it may UPDATE,
+# and every privilege it holds of any kind (table- or column-level, system columns included:
+# has_any_column_privilege reads only the user columns).
+_ATTRIBUTES = "pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped"
+_COLUMNS = "pg_attribute a WHERE a.attrelid = c.oid AND a.attnum <> 0 AND NOT a.attisdropped"
+TABLE_RIGHTS_SQL = f"""
+SELECT {_NAME.format(rel="c.relname")},
+       ARRAY(SELECT p FROM unnest(ARRAY['TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p
+             WHERE has_table_privilege(r.oid, c.oid, p)),
+       has_table_privilege(r.oid, c.oid, 'SELECT'),
+       ARRAY(SELECT quote_ident(a.attname) FROM {_COLUMNS}
+               AND has_column_privilege(r.oid, c.oid, a.attnum, 'SELECT') ORDER BY a.attnum),
+       has_table_privilege(r.oid, c.oid, 'DELETE'),
+       (SELECT quote_ident(a.attname) FROM {_ATTRIBUTES} AND a.attgenerated = ''
+          AND has_column_privilege(r.oid, c.oid, a.attnum, 'UPDATE') ORDER BY a.attnum LIMIT 1),
+       ARRAY(SELECT p FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) AS p
+             WHERE has_any_column_privilege(r.oid, c.oid, p)
+                OR EXISTS (SELECT 1 FROM {_COLUMNS}
+                           AND has_column_privilege(r.oid, c.oid, a.attnum, p))
+             UNION
+             SELECT p FROM unnest(ARRAY['DELETE', 'TRUNCATE', 'TRIGGER']) AS p
+             WHERE has_table_privilege(r.oid, c.oid, p)
+             ORDER BY 1),
+       quote_ident(n.nspname) || '.' || quote_ident(c.relname), c.relkind::text
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+     (SELECT to_regrole(:role)::oid AS oid) AS r
+WHERE {_TABLE_FILTER} AND r.oid IS NOT NULL
+ORDER BY 1
+"""
+# Every object in this database (or shared) one role owns. An owner may ALTER or DROP what it
+# owns whatever its grants: a function a policy calls made IMMUTABLE or dropped with CASCADE (and
+# the policy with it), a type, operator, sequence, schema or large object changed under the
+# tables. No application role may own anything; the migration role owns it all.
+OWNED_SQL = """
+SELECT pg_describe_object(s.classid, s.objid, s.objsubid) FROM pg_shdepend s
+WHERE s.deptype = 'o' AND s.refclassid = 'pg_authid'::regclass
+  AND s.refobjid = to_regrole(:role)
+  AND s.dbid IN (0, (SELECT oid FROM pg_database WHERE datname = current_database()))
 ORDER BY 1
 """
 POLICIES_SQL = f"""
@@ -340,36 +432,15 @@ def collect(connection: Any) -> dict[str, Any]:
     def rows(sql: str, **params: str) -> list[tuple[Any, ...]]:
         return [tuple(r) for r in connection.execute(text(sql), params)]
 
-    tables = []
-    readable: list[tuple[str, str]] = []
-    for name, kind, rls, force, owner, privileges, selectable, quoted in rows(
-        TABLES_SQL, role=APP_ROLE
-    ):
-        tables.append(
-            {
-                "name": name,
-                "kind": kind,
-                "rls": bool(rls),
-                "force": bool(force),
-                "owner": owner,
-                "app_privileges": sorted(privileges),
-            }
-        )
-        if selectable and kind != "f" and name not in EXEMPT_TABLES:
-            readable.append((name, quoted))
-
-    # What the application role's own SELECT would run: the row filter, or its absence.
-    plans: dict[str, str] = {}
-    for name, quoted in readable:
-        savepoint = connection.begin_nested()
-        try:
-            connection.execute(text(f'SET LOCAL ROLE "{APP_ROLE}"'))
-            plan = connection.exec_driver_sql(f"EXPLAIN (COSTS OFF) SELECT * FROM {quoted}")
-            plans[name] = "\n".join(r[0] for r in plan)
-        except Exception as exc:  # noqa: BLE001 - an unreadable plan is reported, not skipped
-            plans[name] = f"PLAN-ERROR {type(exc).__name__}: {str(exc).splitlines()[0][:120]}"
-        finally:
-            savepoint.rollback()
+    tables = [
+        {"name": name, "kind": kind, "rls": bool(rls), "force": bool(force), "owner": owner}
+        for name, kind, rls, force, owner in rows(TABLES_SQL)
+    ]
+    roles = rows(ROLES_SQL)
+    existing = {r[0] for r in roles}
+    rights = {
+        role: _collect_rights(connection, rows, role) for role in APP_ROLES if role in existing
+    }
 
     policies = []
     for t, n, c, perm, u, w, quoted, alias, depends, col in rows(POLICIES_SQL):
@@ -395,6 +466,7 @@ def collect(connection: Any) -> dict[str, Any]:
     return {
         "migration_role": rows("SELECT current_user")[0][0],
         "tables": tables,
+        "rights": rights,
         "policies": policies,
         "roles": [
             {
@@ -406,26 +478,109 @@ def collect(connection: Any) -> dict[str, Any]:
                 "createdb": bool(cd),
                 "login": bool(login),
             }
-            for n, s, b, r, cr, cd, login in rows(ROLES_SQL)
+            for n, s, b, r, cr, cd, login in roles
         ],
         "memberships": [(r[0], r[1]) for r in rows(MEMBERSHIPS_SQL)],
         "settings": [r[0] for r in rows(SETTINGS_SQL)],
-        "system_grants": [r[0] for r in rows(SYSTEM_GRANTS_SQL, role=APP_ROLE)],
         "altered_builtins": [r[0] for r in rows(ALTERED_BUILTINS_SQL)],
         "rules": [r[0] for r in rows(RULES_SQL)],
         "foreign_servers": [r[0] for r in rows(FOREIGN_SERVERS_SQL)],
         "leakproof_functions": [r[0] for r in rows(LEAKPROOF_SQL)],
-        "create_grants": [r[0] for r in rows(CREATE_GRANTS_SQL, role=APP_ROLE)],
         "default_privileges": [r[0] for r in rows(DEFAULT_PRIVILEGES_SQL)],
-        "plans": plans,
         "views": [r[0] for r in rows(VIEWS_SQL)],
         "definer_functions": [r[0] for r in rows(DEFINER_SQL)],
+    }
+
+
+def _probe_sql(quoted: str, right: dict[str, Any]) -> tuple[str, str] | None:
+    """The first row-reading statement a role's privileges allow on a table, as (kind, SQL), or
+    None when they read no row."""
+    if right["select_all"]:
+        return "read", f"SELECT * FROM {quoted}"
+    if right["select_columns"]:
+        return "read", f"SELECT {', '.join(right['select_columns'])} FROM {quoted}"
+    if right["delete"]:
+        return "delete", f"DELETE FROM {quoted}"
+    if right["update_column"]:
+        return "update", f"UPDATE {quoted} SET {right['update_column']} = DEFAULT"
+    return None
+
+
+def _collect_rights(connection: Any, rows: Any, role: str) -> dict[str, Any]:
+    """What one application role holds, and the plan of what it may run on each table it holds
+    any privilege on (run as that role, `SET LOCAL ROLE`, in a savepoint rolled back)."""
+    from sqlalchemy import text
+
+    privileges: dict[str, list[str]] = {}
+    plans: dict[str, str] = {}
+    probes: dict[str, str] = {}
+    skipped: dict[str, str] = {}
+    for name, outright, select_all, columns, delete, update, held, quoted, kind in rows(
+        TABLE_RIGHTS_SQL, role=role
+    ):
+        privileges[name] = sorted(outright)
+        if kind == "f" or name in EXEMPT_TABLES:
+            continue  # reported by their own rules
+        right = {
+            "select_all": bool(select_all),
+            "select_columns": list(columns),
+            "delete": bool(delete),
+            "update_column": update,
+        }
+        probe = _probe_sql(quoted, right)
+        if probe is None:
+            skipped[name] = (
+                f"holds only {', '.join(held)}: no row is read through it"
+                if held
+                else "holds no privilege on it"
+            )
+            continue
+        probes[name], statement = probe
+        savepoint = connection.begin_nested()
+        try:
+            connection.execute(text(f'SET LOCAL ROLE "{role}"'))
+            plan = connection.exec_driver_sql(f"EXPLAIN (COSTS OFF) {statement}")
+            plans[name] = "\n".join(r[0] for r in plan)
+        except Exception as exc:  # noqa: BLE001 - an unreadable plan is reported, not skipped
+            plans[name] = f"PLAN-ERROR {type(exc).__name__}: {str(exc).splitlines()[0][:120]}"
+        finally:
+            savepoint.rollback()
+    return {
+        "privileges": privileges,
+        "plans": plans,
+        "probes": probes,
+        "skipped": skipped,
+        "system_grants": [r[0] for r in rows(SYSTEM_GRANTS_SQL, role=role)],
+        "owned": [r[0] for r in rows(OWNED_SQL, role=role)],
+        "create_grants": [r[0] for r in rows(CREATE_GRANTS_SQL, role=role)],
         "exempt_grants": [
             (table, r[0])
             for table in sorted(EXEMPT_TABLES)
-            for r in rows(EXEMPT_GRANT_SQL, role=APP_ROLE, table=f"public.{table}")
+            for r in rows(EXEMPT_GRANT_SQL, role=role, table=f"public.{table}")
         ],
     }
+
+
+def coverage(state: dict[str, Any]) -> str:
+    """One line on what was judged for each application role, and which were absent."""
+    parts = []
+    for role in APP_ROLES:
+        right = state["rights"].get(role)
+        if right is None:
+            parts.append(f"{role} absent (skipped: it cannot log in)")
+            continue
+        kinds = sorted(set(right.get("probes", {}).values()))
+        counted = ", ".join(
+            f"{sum(1 for k in right.get('probes', {}).values() if k == kind)} {kind}"
+            for kind in kinds
+        )
+        skipped = right.get("skipped", {})
+        none = sum(1 for reason in skipped.values() if reason == "holds no privilege on it")
+        parts.append(
+            f"{role}: {len(right['plans'])} plans ({counted or 'none'}), "
+            f"{none} tables with no privilege, {len(skipped) - none} with no row-reading one"
+        )
+    return "application roles: " + "; ".join(parts)
 
 
 def with_context(expression: str, values: dict[str, str], default: str) -> str | None:
@@ -460,25 +615,25 @@ def _probe_absent_context(
         if notice.message_primary == "plan:":
             trees.append(notice.message_detail or "")
 
-    def plan(probe: str | None) -> tuple[str, list[str]]:
-        """The text plan, and the hashed SubPlans whose test compares a column of the probed
-        row (read from the planner's own tree: the text plan does not show that test)."""
+    def plan(probe: str | None) -> tuple[str, list[str], list[str]]:
+        """The text plan, the hashed SubPlans whose test compares a column of the probed row,
+        and the SubPlans that are EXISTS tests (both read from the planner's own tree: the text
+        plan does not show them)."""
         if probe is None:
-            return "PROBE-ERROR a current_setting call in a form that cannot be replaced", []
+            return "PROBE-ERROR a current_setting call in a form that cannot be replaced", [], []
         inner = connection.begin_nested()
         trees.clear()
         try:
-            connection.exec_driver_sql("SET LOCAL client_min_messages = log")
-            connection.exec_driver_sql("SET LOCAL debug_pretty_print = off")
-            connection.exec_driver_sql("SET LOCAL debug_print_plan = on")
             result = connection.exec_driver_sql(
                 f"EXPLAIN (COSTS OFF) SELECT 1 FROM pg_temp.{_PROBE_TABLE} "
                 f"AS {alias} WHERE {probe}"
             )
             text_plan = "\n".join(r[0] for r in result)
-            return text_plan, sorted({t for tree in trees for t in hashed_ties(tree)})
+            ties = sorted({t for tree in trees for t in hashed_ties(tree)})
+            return text_plan, ties, sorted({e for tree in trees for e in exists_subplans(tree)})
         except Exception as exc:  # noqa: BLE001 - reported, never skipped
-            return f"PROBE-ERROR {type(exc).__name__}: {str(exc).splitlines()[0][:120]}", []
+            first = str(exc).splitlines()[0][:120]
+            return f"PROBE-ERROR {type(exc).__name__}: {first}", [], []
         finally:
             inner.rollback()
 
@@ -487,6 +642,14 @@ def _probe_absent_context(
 
     outer = connection.begin_nested()
     try:
+        # The planner's trees are read from the notices; keep them out of the server log when
+        # the role may say so (a superuser setting, undone with this savepoint).
+        if connection.exec_driver_sql("SELECT current_setting('is_superuser')").scalar() == "on":
+            connection.exec_driver_sql("SET LOCAL log_min_messages = panic")
+        # Set once for every probe of this policy (each probe's own savepoint keeps them).
+        connection.exec_driver_sql("SET LOCAL client_min_messages = log")
+        connection.exec_driver_sql("SET LOCAL debug_pretty_print = off")
+        connection.exec_driver_sql("SET LOCAL debug_print_plan = on")
         connection.exec_driver_sql(
             f"CREATE TABLE pg_temp.{_PROBE_TABLE} (LIKE {quoted_table}) ON COMMIT DROP"
         )
@@ -494,12 +657,18 @@ def _probe_absent_context(
             if expression is None:
                 continue
             for context, value in ABSENT_CONTEXT:
-                probe_plan, _ = plan(without_context(expression, value))
+                probe_plan, _, _ = plan(without_context(expression, value))
                 absent.append({"expression": label, "context": context, "plan": probe_plan})
             for context, values in partial_contexts():
-                probe_plan, ties = plan(with_context(expression, values, "NULL::text"))
+                probe_plan, ties, exists = plan(with_context(expression, values, "NULL::text"))
                 partial.append(
-                    {"expression": label, "context": context, "plan": probe_plan, "ties": ties}
+                    {
+                        "expression": label,
+                        "context": context,
+                        "plan": probe_plan,
+                        "ties": ties,
+                        "exists": exists,
+                    }
                 )
     except Exception as exc:  # noqa: BLE001 - reported, never skipped
         first = str(exc).splitlines()[0][:120]
@@ -549,10 +718,12 @@ def _mask(text: str) -> tuple[str, list[list[str]]]:
 def _plan_nodes(plan: str) -> list[dict[str, Any]]:
     """The plan's nodes in order: the relation and alias a scan reads (None for any other node),
     the per-row conditions printed under it (as (masked text, literals) pairs, see _mask), and
-    the SubPlans it sits in. (A bitmap index scan's condition is also printed as its heap scan's
-    Recheck Cond.)"""
+    the SubPlans it sits in, and whether it is an anti join or under one (its rows are the ones
+    that do NOT match: nothing there restricts or ties the probed row). (A bitmap index scan's
+    condition is also printed as its heap scan's Recheck Cond.)"""
     nodes: list[dict[str, Any]] = []
     subplans: list[tuple[int, str]] = []  # (indent, "SubPlan 2") blocks still open
+    path: list[tuple[int, bool]] = []  # (indent, anti) of the nodes above this line
     masked, literals = _mask(plan)
     for number, line in enumerate(masked.split("\n")):
         stripped = line.lstrip()
@@ -562,11 +733,23 @@ def _plan_nodes(plan: str) -> list[dict[str, Any]]:
         if _SUBPLAN_BLOCK.fullmatch(stripped):
             subplans.append((indent, stripped))
         elif number == 0 or stripped.startswith("->"):
+            while path and path[-1][0] >= indent:
+                path.pop()
             scan = _SCAN_NODE.search(stripped)
             relation = scan.group(1) if scan else None
             alias = (scan.group(2) or scan.group(1)) if scan else None
             blocks = {name for _, name in subplans}
-            nodes.append({"relation": relation, "alias": alias, "conditions": [], "blocks": blocks})
+            anti = "Anti Join" in stripped or any(above for _, above in path)
+            path.append((indent, anti))
+            nodes.append(
+                {
+                    "relation": relation,
+                    "alias": alias,
+                    "conditions": [],
+                    "blocks": blocks,
+                    "anti": anti,
+                }
+            )
         elif _ROW_CONDITION.match(line) and nodes:
             nodes[-1]["conditions"].append((stripped, literals[number]))
     return nodes
@@ -629,6 +812,20 @@ def hashed_ties(tree: str) -> list[str]:
     return tied
 
 
+def exists_subplans(tree: str) -> list[str]:
+    """The SubPlans in a planner tree that are EXISTS tests (:subLinkType 0). A bare
+    `SubPlan N` in a text plan can also be a scalar subquery (`(SELECT count(*) >= 0 ...)`),
+    which says nothing about whether a row matched."""
+    tree = " ".join(tree.split())
+    found: list[str] = []
+    for start in re.finditer(r"\{SUBPLAN ", tree):
+        node = _node_after(tree[start.start() :], "{SUBPLAN ") or ""
+        name = re.search(r":plan_name SubPlan\\ (\d+)", node)
+        if name and node.startswith("{SUBPLAN :subLinkType 0 "):
+            found.append(f"SubPlan {name.group(1)}")
+    return found
+
+
 def _split(expression: str, word: str) -> list[str]:
     """`expression` without its outer parentheses, split at `word` outside any parentheses."""
     while expression.startswith("(") and _closing(expression, 0) == len(expression) - 1:
@@ -667,7 +864,12 @@ def _with_literals(parts: list[str], literals: list[str]) -> list[tuple[str, lis
     return paired
 
 
-def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozenset()) -> bool:
+def _context_filters_rows(
+    plan: str,
+    alias: str,
+    ties: frozenset[str] = frozenset(),
+    exists: frozenset[str] = frozenset(),
+) -> bool:
     """A plan made with some settings set whose rows still depend on what was set.
 
     A condition restricts rows when every top-level OR branch of it does, and an AND does when
@@ -687,11 +889,13 @@ def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozense
         return False  # an InitPlan runs once and gates the whole scan
     if _LINE_BREAK_IN_TOKEN in _mask(plan)[0]:
         return False  # a name or literal with a line break in it could fake plan lines
-    values = [v.split("'")[1] for v in PRESENT_VALUES.values()]
+    values = [v.split("'")[1] for v in (*PRESENT_VALUES.values(), *SECOND_VALUES.values())]
     alias = _mask(alias)[0]
     nodes = _plan_nodes(plan)
     correlated: set[str] = set()
     for node in nodes:
+        if node["anti"]:
+            continue  # nothing under an anti join ties, its own condition included
         for condition, _ in node["conditions"]:
             for term in _conjuncts(condition):
                 equality = _EQUALITY.fullmatch(term)
@@ -713,7 +917,7 @@ def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozense
         return any(
             restricts(body, lits) and (hashed or ties_node(node, body))
             for node in nodes
-            if name in node["blocks"]
+            if name in node["blocks"] and not node["anti"]
             for condition, lits in node["conditions"]
             for body in [condition.split(":", 1)[1].strip()]
         )
@@ -725,16 +929,15 @@ def _context_filters_rows(plan: str, alias: str, ties: frozenset[str] = frozense
                 return combine(restricts(p, lits) for p, lits in _with_literals(parts, literals))
         atom = _split(expression, "AND")[0]
         if any(value in literal for literal in literals for value in values):
-            return True
+            return bool(_VALUE_EQUALITY.fullmatch(atom))
         hashed = _HASHED_SUBPLAN.fullmatch(atom)
         if hashed:
             return hashed.group(1) in ties and subplan_restricts(hashed.group(1), True)
-        correlated_subplan = re.fullmatch(r"SubPlan \d+", atom)
-        return bool(correlated_subplan) and subplan_restricts(atom, False)
+        return atom in exists and subplan_restricts(atom, False)
 
     for node in nodes:
-        if node["blocks"]:
-            continue  # inside a SubPlan: judged where the SubPlan is used
+        if node["blocks"] or (node["anti"] and node["relation"] != _PROBE_TABLE):
+            continue  # inside a SubPlan: judged where it is used; under an anti join: excluded
         for condition, lits in node["conditions"]:
             body = condition.split(":", 1)[1].strip()
             if not restricts(body, lits):
@@ -817,7 +1020,8 @@ def _policy_problems(policy: dict[str, Any]) -> list[str]:
     for probe in partial:
         plan = probe["plan"]
         ties = frozenset(probe.get("ties", ()))
-        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan, alias, ties):
+        exists = frozenset(probe.get("exists", ()))
+        if plan.strip() == _NO_ROWS_PLAN or _context_filters_rows(plan, alias, ties, exists):
             continue
         first = plan.splitlines()[0][:100] if plan else ""
         found.append(
@@ -833,9 +1037,13 @@ def _role_problems(state: dict[str, Any]) -> list[str]:
     app = [r for r in state["roles"] if r["name"] == APP_ROLE]
     if not app:
         found.append(f"the application role {APP_ROLE} does not exist: its rights were not judged")
+    for name in APP_ROLES:
+        exists = any(r["name"] == name for r in state["roles"])
+        if exists and name not in state["rights"]:
+            found.append(f"the application role {name} exists but its rights were not read")
     for role in state["roles"]:
-        is_app = role["name"] == APP_ROLE
-        who = f"the application role {APP_ROLE}" if is_app else f"role {role['name']}"
+        is_app = role["name"] in APP_ROLES
+        who = f"the application role {role['name']}" if is_app else f"role {role['name']}"
         if role["superuser"]:
             found.append(f"{who} is a superuser")
         if role["bypassrls"]:
@@ -849,19 +1057,25 @@ def _role_problems(state: dict[str, Any]) -> list[str]:
         if role["login"] and role["name"] not in REVIEWED_LOGIN_ROLES:
             found.append(f"{who} can log in and is not a reviewed login role")
     for member, group in state["memberships"]:
-        who = f"the application role {APP_ROLE}" if member == APP_ROLE else f"role {member}"
+        who = f"the application role {member}" if member in APP_ROLES else f"role {member}"
         found.append(f"{who} is a member of {group}")
     for setting in state["settings"]:
         found.append(f"a setting is stored for {setting[:100]}")
-    for target in state["create_grants"]:
-        found.append(f"the application role {APP_ROLE} may CREATE in {target}")
-    for grant in state["system_grants"]:
-        found.append(f"the application role {APP_ROLE} holds {grant}")
+    for name, right in state["rights"].items():
+        for target in right["create_grants"]:
+            found.append(f"the application role {name} may CREATE in {target}")
+        for grant in right["system_grants"]:
+            found.append(f"the application role {name} holds {grant}")
+        for owned in right["owned"]:
+            found.append(f"the application role {name} owns {owned}")
     for builtin in state["altered_builtins"]:
         found.append(f"built-in {builtin} (a migration altered it)")
     for entry in state["default_privileges"]:
         found.append(f"default privileges are defined: {entry[:120]}")
     return found
+
+
+_PROBE_VERBS = {"read": "readable", "delete": "deletable", "update": "updatable"}
 
 
 def violations(state: dict[str, Any]) -> list[str]:
@@ -886,16 +1100,18 @@ def violations(state: dict[str, Any]) -> list[str]:
             found.append(f"{name}: owned by {table['owner']}, not the migration role")
         if name not in with_policy:
             found.append(f"{name}: has no policy")
-        for privilege in table["app_privileges"]:
-            found.append(f"{name}: the application role {APP_ROLE} holds {privilege}")
-        plan = state["plans"].get(name)
-        if plan is not None and not (
-            _SETTING.search(_mask(plan)[0]) or plan.strip() == _NO_ROWS_PLAN
-        ):
-            first = plan.splitlines()[0][:100] if plan else ""
-            found.append(
-                f"{name}: readable by the application role with no row filter in its plan: {first}"
-            )
+        for role, right in state["rights"].items():
+            for privilege in right["privileges"].get(name, []):
+                found.append(f"{name}: the application role {role} holds {privilege}")
+            plan = right["plans"].get(name)
+            if plan is not None and not (
+                _SETTING.search(_mask(plan)[0]) or plan.strip() == _NO_ROWS_PLAN
+            ):
+                first = plan.splitlines()[0][:100] if plan else ""
+                # sovra_app keeps the wording its proofs pin; any other role is named
+                who = "the application role" + ("" if role == APP_ROLE else f" {role}")
+                verb = _PROBE_VERBS[right.get("probes", {}).get(name, "read")]
+                found.append(f"{name}: {verb} by {who} with no row filter in its plan: {first}")
 
     for policy in state["policies"]:
         found.extend(_policy_problems(policy))
@@ -906,8 +1122,9 @@ def violations(state: dict[str, Any]) -> list[str]:
     for function in state["definer_functions"]:
         if function not in REVIEWED_DEFINER_FUNCTIONS:
             found.append(f"{function}: SECURITY DEFINER function, not reviewed")
-    for table, privilege in state["exempt_grants"]:
-        found.append(f"{table}: exempt table, but {APP_ROLE} holds {privilege} on it")
+    for role, right in state["rights"].items():
+        for table, privilege in right["exempt_grants"]:
+            found.append(f"{table}: exempt table, but {role} holds {privilege} on it")
     for rule in state["rules"]:
         found.append(f"{rule} (a rewrite rule runs with the table owner's rights)")
     for server in state["foreign_servers"]:

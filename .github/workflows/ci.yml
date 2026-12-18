@@ -362,6 +362,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1001.py
       - name: FTF-1401 negative-test proof (API load-test measurement/aggregation catches real defects, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1401.py
+      - name: FTF-1402 negative-test proof (the million-record import's logic -- Q28 envelope constants, a streamed deterministic generator, the real importer satisfies validation while count-only uploads, a line-counting parser and a dropped/reordered record do not, every envelope and scale bound breaks above it, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1402.py
       - name: FTF-1702 negative-test proof (Tool environment catches real defects, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/reference/test_ftf_1702.py
       - name: FTF-1706 negative-test proof (Candidate discovery catches real defects, no DB required)
@@ -448,10 +450,28 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop1a.py
       - name: FTF-H012-P5 negative-test proof (the source form's contract generated from the API's own constants; the shared settings vectors through the API's real S3, PostgreSQL and REST parsers -- valid accepted, invalid refused; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p5.py
+      - name: FTF-H012-P5-F1 negative-test proof (a dataset source config checked at create, per source type -- the s3/minio, database, api and trace validators accept exactly what the ingestion grant parsers accept and refuse every malformed vector with source_config_invalid; the create refuses before any secret, row or audit write; the route answers 422 source_config_invalid; the ingestion start still parses the stored config; runtime and text faults, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p5_f1.py
       - name: FTF-H012-P6 negative-test proof (every typed code the ingestion API answers or records -- refusals, source verdicts, runner outcomes, claim verdicts, finalize verdicts -- worded in the panel's tables in English and Arabic; the panel's state words exactly the statuses the database admits; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h012_p6.py
       - name: LOOP-0 negative-test proof (every dependency reachable from a route walked and classified, none blocking the event loop; the real require_role and my-role guard on a real uvicorn loop with one organization's role lookup held -- other requests answered within the bound, RED with the lookup on the loop; tenant context explicit on the threadpool; no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_loop_0.py
+      - name: FTF-LOOP1B1 negative-test proof (the nine storage and mapping handlers read the body on the loop and hand the rest to run_in_threadpool, each listed truly_async; the check follows a handler's unawaited calls into its router's closure functions, so an off-loop body called inline is awaits_then_blocks; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop1b1.py
+      - name: FTF-LOOP1B2 negative-test proof (the four LiteLLM and Argilla handlers read the body on the loop and hand the rest to one run_in_threadpool call, each listed truly_async, none calling its off-loop body itself; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop1b2.py
+      - name: FTF-LOOP1B3 negative-test proof (the five GitHub and target-connection handlers read the body on the loop and hand the rest to one off-loop call, each listed truly_async; the four GitHub handlers on their own 8 threads with a 30 s bounded wait answering a typed 503 github_capacity_exhausted, the shared default limiter untouched; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop1b3.py
+      - name: FTF-LOOP-F1F2 negative-test proof (a GitHub connection dropped without a response is the handlers' typed GitHub failure at all four call sites, an unrelated error still propagating; target connection create answers 503 secret_manager_unavailable for a secret-manager failure and 409 display_name_taken for the display-name constraint only; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop_f1f2.py
+      - name: FTF-LOOP-F3 negative-test proof (target connection create flushes the row before writing the secret and removes a secret it wrote when anything after fails; PATCH to a display name already used answers 409 display_name_taken; GitHub's own names, paths and types are never quoted in typed failures and every Git object id GitHub returns must be 40 or 64 lowercase hex; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop_f3.py
+      - name: FTF-LOOP-2-T negative-test proof (the API engine connects with -c lock_timeout=5000 at main.py's one engine call and installs the database_busy handlers; a lock wait past the bound (55P03) and a pool timeout answer 503 database_busy with Retry-After 5, every other database error stays a 500; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop2t.py
+      - name: FTF-LOOP-2-T-W negative-test proof (an ingestion step that hits a busy database -- 55P03 or a pool timeout -- is recorded blocked as database_busy with a 5 s retry, never failed; any other error stays internal_error with no retry time; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop2t_w.py
+      - name: FTF-LOOP2-B1 negative-test proof (project create/update/ui_state, cost profile create and budget create/revise/reserve/release read the body on the loop and hand the rest to one run_in_threadpool call, each listed truly_async; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_loop2b1.py
       - name: FTF-0206 negative-test proof (`/model_group/info` enrichment, no DB required)
         # Same watchdog finding as FTF-0205 above -- this is the FTF-0206
         # half of that gap, now closeable since this task's test file
@@ -515,10 +535,16 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p1_f2.py
       - name: "FTF-R008-P2a negative-test proof (the chart's one-shot bucket and migrate entry points fail closed; no network beyond loopback required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2a.py
+      - name: "FTF-R008-P2c-MA negative-test proof (availability lines and R16, L23's kill-and-recover verdict - never success while down, data read back; the compact envelope (S20) and P16's comparison; U-F2's second organization against vulnerable API and store answers; L22's browser-under-CSP verdict; each with its faults; no cluster, Docker, browser or DB required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2c_ma.py
       - name: "FTF-R008-P2c-S negative-test proof (the BYOC serving pod's PriorityClass from SOVRA_SERVING_BYOC_PRIORITY_CLASS only - on the dry-run, admitted and created pod, a system- or other class refused, Job template drift; no simulated GPU in product code; L20's verdicts and their faults; no cluster or DB required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2c_s.py
       - name: "FTF-R008-P2c-U negative-test proof (an undeclared upload endpoint refuses API start and presigning, typed; both placements' upload declarations; the upload identities in the s3_identity inventory; no network beyond loopback required)"
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p2c_u.py
+      - name: "FTF-R008-P3a negative-test proof (Section 79.1 supporting dependencies with their status in both inventories; the compact Argilla Redis bounds; Argilla's store passwords kept out of its output by the start scripts' supervisor; the envelope ceilings from their measured basis; no cluster or Docker required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p3a.py
+      - name: "FTF-R008-P3b negative-test proof (the operator's OpenBao snapshot script - restore never -force, rebuild the only -force path onto a fresh cluster of the named id, stale and --restore-older refusals, 0600 files never printed or uploaded; S23 and R19 with their faults; the Argilla supervisor's PID-1 SIGKILL escalation; no cluster or Docker required)"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_r008_p3b.py
       - name: FTF-1506 negative-test proof (Dependency scanning, no network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1506.py
       - name: FTF-04A17 negative-test proof (DiscoveredAgentCandidate schema/API, no DB required)
@@ -655,6 +681,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_04a04_routes.py
       - name: FTF-04A05 negative-test proof (GitHub source snapshot capture connector, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_04a05.py
+      - name: FTF-04A31-P1 negative-test proof (the private-repository qualification harness -- without its four GitHub App inputs the live proof exits 2 BLOCKED_EXTERNAL naming them; only https://api.github.com is accepted; GitHub's grant for the minted token must be read-only and the mint request asks for contents:read and metadata:read on the one repository; the listing's own entry must say private; the App JWT is RS256, at most ten minutes; every router runs with its production defaults; faults in memory, no network)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_04a31.py
       - name: FTF-04A05 negative-test proof (GitHub source snapshot capture route-boundary, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_04a05_routes.py
       - name: FTF-0500B negative-test proof (S3/MinIO source validation + metadata preview, no DB required)
@@ -691,6 +719,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p4.py
       - name: FTF-1003-P4 negative-test proof (BYOC serving controller on FTF-0804's scripted kubectl -- lifecycle from the Job's verified state and pod readiness, the maximum serving duration, exposure refusals, replay, scoping; no cluster required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p4_byoc.py
+      - name: FTF-1003-P4-A8 negative-test proof (no endpoint key on a command line in the real-GPU proofs -- the BYOC proof sends the address and key on stdin to kubectl exec -i; a static scan of every tests/integration/*real_gpu*.py finds no key-bearing value in a subprocess argv, directly or through a helper's parameter, each historical leak shape RED; the BYOC proof still exits 2 BLOCKED_EXTERNAL with no inputs)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1003_p4_a8.py
       - name: FTF-1005 negative-test proof (Serving health checks -- liveness and readiness split, native endpoint only from the pinned release, a catch-all front is not live, strict loaded-model inference smoke; simulated engine, no GPU)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1005.py
       - name: FTF-1006 negative-test proof (Tool-call compatibility validation -- a structured call with the advertised name and schema-exact arguments through the engine and the LiteLLM route; text-JSON impersonation, wrong parser, truncation and an unconsumed tool result fail; simulated engine and gateway, no GPU)
@@ -699,6 +729,16 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p2a.py
       - name: FTF-1006-P2b negative-test proof (tool-call compatibility validation in live serving, both placements -- the version's recorded parser compiled in only when the verified template derives it; a wrong record refused before any launch (local controller) or by the pod (BYOC); the tool-call round trip in the readiness probe, six failing engines never ready; a caller cannot supply a parser; the compiled parser must be in the pinned engine's registry; no DB or network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p2b.py
+      - name: FTF-1006-P3a negative-test proof (gateway registration of a ready local deployment -- refusal order and codes recorded on the binding row, capability check before any gateway write, registered only on the gateway read-back, unregister best effort, the record names only its own engine key, no key in any answer; no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p3a.py
+      - name: FTF-1006-P3b negative-test proof (the tool-call probe through the gateway alias at registration -- auto call, forced call and tool result tagged as the probe, every malformed answer refused with its code, registered only when it passes, a failed probe's model removed and the removal verified against the gateway's own model list or recorded as residue; no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p3b.py
+      - name: FTF-1006-P3a-F1 negative-test proof (the per-deployment key deleted exactly once on every ending of serving start and on controller_lost; serving reconcile -- the grace period, interrupted registrations, residue retries, idempotent answers; serving start ending its deployment unregisters it; the management reference validated; the real controller on the simulated GPU host, no DB or network required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p3a_f1.py
+      - name: FTF-1006-P3a-F2 negative-test proof (unregister counts a model gone only from a parsed gateway list -- an error, an unreachable or unparseable list stays unregister_failed; a lost race reports the row as the other process left it; reconcile claims a registering row before touching the gateway and a registration that loses that claim removes its own model; the grace period stays >= 300 s above the worst-case registration computed from the gateway client's timeouts; a cleared residue is never re-checked; the store rule and cross-tenant invisibility on PostgreSQL are in the P3b LiteLLM suite; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1006_p3a_f2.py
+      - name: FTF-1008-P1 negative-test proof (the staging record -- transitions outside created -> staging -> qualified | failed | blocked, qualified -> withdrawn refused before any statement; identity copied from the deployment and its binding; every read and update scoped to the organization; staging_still_valid names each drift; migration 0073's columns, CHECKs without approval/canary/production states, live index, guard, grants without DELETE and forced row-level security; no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1008_p1.py
       - name: FTF-1206 negative-test proof (Organization gateway policy control -- no widening, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_1206.py
       - name: FTF-1206A negative-test proof (Organization gateway policy persistence -- RLS/GRANT migration shape + fault injection, no DB required)
@@ -721,6 +761,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0501.py
       - name: FTF-0501-F2 negative-test proof (declared text encoding -- sniff table, whole-object decode at finalize wherever the bad byte falls, create route and store, migration 0032 SQL + CHECK shape, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0501_f2.py
+      - name: FTF-0501-F4 negative-test proof (upload finalize and the ingestion finalize hash read whole objects in ETag-pinned Range windows through a server that cuts long responses; a change between windows is verification_mismatch / extract_mismatch; no production single-GET whole-object read remains, no DB required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0501_f4.py
       - name: FTF-0516-P1 negative-test proof (dataset quality issues -- migration SQL + RLS/GRANT/CHECK shape + fault injection, store on SQLite with the real detectors and engine, five routes, contract, mounted app, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0516_p1.py
       - name: FTF-0103A negative-test proof (live session principal + Membership -- every /api/v1 route wired to the real resolver/role lookup, fail-closed resolver, no DB required)
@@ -790,6 +832,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p3c2.py
       - name: FTF-H027-P3c-3a negative-test proof (DNS forwarding closed in the compact placement -- every service built from the Factory's own images forwards no name (its DNS server is its own loopback), no reused engine joins an external network or sets a resolver option, and the live placement proof asks the resolver inside every Factory service; faults applied to copies in memory, no Docker required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027p3c3a.py
+      - name: FTF-H027-P3c-3b negative-test proof (wiring agrees with the declared boundary -- the S3/MinIO metadata preview goes through the boundary on `source` like the ingestion fetches, the chart declares nothing on `preview`, the identity-provider and gateway stand-ins are TLS peers with a certificate from the proof CA so the chart evidence reaches them, the data-flow map on `source`; faults applied to copies in memory, no Docker required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027p3c3b.py
+      - name: FTF-H027-P3c-3c negative-test proof (FTF-H027 closure -- the closure table names every slice, every clause with its proof or an open follow-up, every per-deployment destination and the folded advisories; csp.mjs refuses credentials in the API base, a trailing-dot host and a plain-http upload origin; faults applied to copies, no Docker required)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027p3c3c.py
       - name: FTF-H027-P4c-B2 negative-test proof (component-binding health checks through the boundary on the component kind's surface -- MLflow on registry, Argilla on review, LiteLLM on gateway, Temporal on history; an unmapped kind refused while the boundary is enforced; a refusal typed as not permitted by the private boundary, never unhealthy, with the stored health state and audit trail unchanged and 403 at the route; fault-injected module copies, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_p4c_b2.py
       - name: FTF-H027-P4c-B3 negative-test proof (component health of declared plain-http components -- under an enforced boundary http only to an endpoint declared on the component kind's own surface, refused by the boundary with its event otherwise, https-only with no boundary; a caller-policy denial (port, userinfo) is destination_denied with no boundary event; enforcement decided once from the loaded boundary; the write path admits http only when declared, typed approved_endpoint_http_not_declared otherwise, create and update alike; fault-injected module copies, no DB required)
@@ -886,6 +932,8 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0809_p3_f1.py
       - name: Mutation gate negative-test proof (fault-injection gate catches weak tests, restores the tree)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_mutation_gate.py
+      - name: GOV-F14 source-roots proof (every apps/ and workers/ tree is a product-truth source root, workers/workflow included before its tree lands; dropping a root is RED)
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_gov_f14_source_roots.py
       - name: Product-truth check
         run: python3 scripts/product_truth_check.py --fail-on-unwired
       - name: Status tool
@@ -1226,8 +1274,10 @@ jobs:
     # security enabled and forced, a policy, the migration role as owner, a row filter in the
     # application role's own plan. Permissive policies: only the reviewed request-context
     # settings, a column of the table, and no row admitted when the context is absent or empty.
-    # Roles: the application role is the only login role a migration makes, with no BYPASSRLS,
-    # membership, TRUNCATE or CREATE; no stored setting. No foreign table or server, rewrite
+    # Roles: the application roles (APP_ROLES: sovra_app, and sovra_worker and
+    # sovra_upload_sweeper when a migration makes them, GOV-F13) are the only login roles a
+    # migration makes, each with no BYPASSRLS, membership, TRUNCATE or CREATE, and each probed on
+    # every table it holds a privilege on, column grants included; no stored setting. No foreign table or server, rewrite
     # rule, owner-rights view, LEAKPROOF or unreviewed SECURITY DEFINER function. It sees what
     # the static scripts/data_exposure_check.py cannot: a LATER migration that replaces a policy
     # with `USING (true)` or lifts FORCE. In every run the proof also opens each surface on the
@@ -1511,6 +1561,18 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0201_litellm_connection_crud.py
       - name: FTF-LOOP1A network-reaching handlers off the event loop on a real uvicorn server (one handler per peer kind -- secret manager, LLM gateway, component health, object store, Argilla -- with the peer held at the transport boundary; the other organization answered within the bound)
         run: uv run python3 tests/integration/test_ftf_loop1a_off_loop.py
+      - name: FTF-LOOP1B2 LiteLLM and Argilla handlers off the event loop (real uvicorn, PostgreSQL 16 as sovra_app, each handler's gateway or OpenBao peer held at the transport boundary while another organization's request is answered within 2 s; a failure once released)
+        run: uv run python3 tests/integration/test_ftf_loop1b2_off_loop.py
+      - name: FTF-LOOP1B3 GitHub and target-connection handlers off the event loop (real uvicorn, PostgreSQL 16 as sovra_app, each handler's GitHub or OpenBao peer held while another organization's request is answered within 2 s; 40 captures in flight against the 8-thread GitHub bound, the 30 s wait ending in a typed 503)
+        run: uv run python3 tests/integration/test_ftf_loop1b3_off_loop.py
+      - name: FTF-LOOP-F1F2 typed errors on a real server (GitHub and OpenBao peers that drop the connection; a duplicate display name, alone and eight at once, on PostgreSQL 16 as sovra_app)
+        run: uv run python3 tests/integration/test_ftf_loop_f1f2_typed_errors.py
+      - name: FTF-LOOP-F3 create and PATCH on a real server (a KV store that keeps what it is sent; a duplicate display name and eight creates at once leave no secret behind; a secret write whose answer is dropped is removed; PATCH to a used display name 409; PostgreSQL 16 as sovra_app)
+        run: uv run python3 tests/integration/test_ftf_loop_f3_create_patch.py
+      - name: FTF-LOOP-2-T a bounded lock wait on a real server (the real create_app() engine runs under lock_timeout 5 s; a row lock held past the bound answers 503 database_busy in about 5 s, the row unchanged; an exhausted pool answers 503 database_busy within its bound; PostgreSQL 16 as sovra_app)
+        run: uv run python3 tests/integration/test_ftf_loop2t_database_busy.py
+      - name: FTF-LOOP2-B1 project, cost-profile and budget handlers off the event loop (real uvicorn, PostgreSQL 16 as sovra_app, API lock_timeout; each handler held on a row or table lock while another organization is answered within 2 s; concurrent reserve/release, revise, project PATCH, budget create and project create each leave one winner and typed 409s; 20 reserves past the 15-connection pool stay 200 or 503 database_busy)
+        run: uv run python3 tests/integration/test_ftf_loop2b1_off_loop.py
 
   litellm-access-guard-integration:
     # FTF-H004: real Postgres authorized-access-guard evidence --
@@ -2754,8 +2816,10 @@ jobs:
   split-leakage-streaming-performance-integration:
     # FTF-0513-F1: the streaming split leakage scan at full size. Every FTF-0518 test and every
     # FTF-0519-P1 test with each scan also run in memory (same report and report_sha256), a
-    # 20,000-record planted corpus (same report), peak RSS at 10,000 vs 100,000 records (within
-    # a declared 48 MiB) and 100,000 records with 4 processes (time and ms per record).
+    # 20,000-record planted corpus (same report), memory at 10,000 vs 200,000 records (the
+    # scan's traced peak within a declared 8 MiB, each worker's within 8 MiB, verify_manifest
+    # within 2.5x the manifest) and time per record at 10,000 vs 100,000 records with 4 processes
+    # (within 1.2x; wall and CPU ms per record reported: the scan is CPU-bound).
     # Raw measurements: the uploaded JSON artifact. Selected on a PR that changes what it measures:
     #   workers/data/streaming_split_leakage.py
     #   workers/data/split_leakage_detector.py
@@ -2767,7 +2831,8 @@ jobs:
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' split-leakage-streaming-performance-integration ')
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # the traced memory phase alone took 80 min on a hosted runner (2026-12-17)
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -2777,14 +2842,76 @@ jobs:
         uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Install Python dependencies
         run: uv sync --all-packages --frozen
-      - name: Streaming vs in-memory, planted corpus, memory at 10k vs 100k, 100k with 4 processes
-        run: uv run --no-sync python3 tests/performance/split_leakage_streaming_test.py --equivalence --planted 20000 --memory 10000,100000 --scale 100000 --processes 4 --json reports/ftf-0513-f1.json
+      - name: Streaming vs in-memory, planted corpus, memory at 10k vs 200k, time per record at 10k vs 100k
+        run: uv run --no-sync python3 tests/performance/split_leakage_streaming_test.py --equivalence --planted 20000 --memory 10000,200000 --duplicates 2000,8000 --scale 10000,100000 --processes 4 --json reports/ftf-0513-f1.json
       - name: Upload the raw measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ftf-0513-f1-measurements
           path: reports/ftf-0513-f1.json
+          if-no-files-found: warn
+
+  dataset-million-import-performance-integration:
+    # FTF-1402 (Q28, Sections 49-50): exactly 1,000,000 records (~2.4 GB) through the real upload
+    # routes (presigned parts, interrupted and resumed), finalize and the reader's full
+    # parse/schema/hash in a worker subprocess, inside the declared envelope (<= 45 min import,
+    # <= 6 GiB worker RSS, the API's peak bounded and not growing with N), compared with a 100k run
+    # (peaks within 128 MiB, time <= 12x), with the count-only-upload negatives; then part B,
+    # `training-job prepare` over a split manifest of 100k records (the largest N the split
+    # leakage scan allows today, FTF-0513-F1). Raw measurements: the uploaded JSON artifact.
+    # Selected on a PR that changes what it measures:
+    #   apps/api/app/datasets/direct_object_storage_upload.py
+    #   apps/api/app/datasets/direct_object_storage_upload_routes.py
+    #   apps/api/app/datasets/dataset_upload_store.py
+    #   apps/api/app/datasets/dataset_record_reader.py
+    #   apps/api/app/datasets/dataset_object_source.py
+    #   apps/api/app/services/storage_semantics_client.py
+    #   workers/data/import_common.py
+    #   workers/data/jsonl_importer.py
+    #   workers/data/dataset_mapping_review.py
+    #   workers/training/training_data_mount.py
+    #   tests/performance/dataset_million_record_import_test.py
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' dataset-million-import-performance-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf1402
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf1402"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1402
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies with the axolotl extra (part B compiles the prepared job)
+        run: uv sync --all-packages --frozen --extra axolotl
+      - name: Import exactly 1,000,000 records within the Q28 envelope (100k comparison)
+        run: uv run --no-sync python3 tests/performance/dataset_million_record_import_test.py --records 1000000 --compare 100000 --json reports/ftf-1402-import.json
+      - name: Part B -- training-job prepare over a 100k-record split manifest
+        run: uv run --no-sync python3 tests/performance/dataset_million_record_import_test.py --records 0 --chain 100000 --json reports/ftf-1402-chain.json
+      - name: Upload the raw measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ftf-1402-measurements
+          path: reports/ftf-1402-*.json
           if-no-files-found: warn
 
   dataset-source-connection-integration:
@@ -3189,6 +3316,67 @@ jobs:
           bao version
       - name: Prove the real TargetApplicationConnection evidence against the live database and live OpenBao
         run: uv run python3 tests/integration/test_ftf_04a01_target_application_connection.py
+
+  private-github-integration:
+    # FTF-04A31-P1: a real private GitHub repository through the Factory's own routes
+    # (tests/integration/test_ftf_04a31_private_github.py): connection with an OpenBao secret
+    # reference (04A01) -> listing reports private (04A03) -> the ref resolves the real commit
+    # (04A04) -> the snapshot records the real commit and tree (04A05) -> nothing selected
+    # automatically (04A18), against https://api.github.com with a read-only GitHub App
+    # installation token minted in the run, live PostgreSQL 16 (sovra_app) and live OpenBao.
+    # It runs only when the owner's GitHub App secrets exist; without them the step does not run
+    # and the job says BLOCKED_EXTERNAL (tests/tasks/test_ftf_04a31.py proves the exit-2 path).
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' private-github-integration ')
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- the digest the other 04A jobs pin
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf04a31
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf04a31"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf04a31
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+      SOVRA_04A31_GITHUB_APP_ID: ${{ secrets.SOVRA_04A31_GITHUB_APP_ID }}
+      SOVRA_04A31_GITHUB_INSTALLATION_ID: ${{ secrets.SOVRA_04A31_GITHUB_INSTALLATION_ID }}
+      SOVRA_04A31_GITHUB_PRIVATE_KEY: ${{ secrets.SOVRA_04A31_GITHUB_PRIVATE_KEY }}
+      SOVRA_04A31_GITHUB_REPOSITORY: ${{ secrets.SOVRA_04A31_GITHUB_REPOSITORY }}
+    steps:
+      - name: Without the owner's GitHub App secrets the real run is BLOCKED_EXTERNAL
+        if: env.SOVRA_04A31_GITHUB_APP_ID == '' || env.SOVRA_04A31_GITHUB_INSTALLATION_ID == '' || env.SOVRA_04A31_GITHUB_PRIVATE_KEY == '' || env.SOVRA_04A31_GITHUB_REPOSITORY == ''
+        run: echo "::notice::BLOCKED_EXTERNAL FTF-04A31-P1 -- the owner's GitHub App secrets are not configured; the real private-repository run did not run (QUEUE.md Owner actions)."
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
+      - name: Install uv
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
+        run: uv sync --all-packages
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Qualify the real private repository through the Factory's routes
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
+        run: uv run python3 tests/integration/test_ftf_04a31_private_github.py
 
   argilla-identity-scope-integration:
     # FTF-R006-P1b: real Postgres + real OpenBao proof for the Argilla review-scope/
@@ -4003,6 +4191,22 @@ jobs:
         run: docker pull "$SOVRA_LITELLM_PROXY_IMAGE"
       - name: Prove registration capability detection against the real LiteLLM proxy (FTF-1201-F1)
         run: uv run python3 tests/integration/test_ftf_1201_f1_real_litellm.py
+      - name: Prove model registration in the real LiteLLM proxy (FTF-1006-P3a)
+        run: uv run python3 tests/integration/test_ftf_1006_p3a_real_litellm.py
+      - name: Install the pinned vLLM engine environment (its own lock; FTF-1006-P3b starts a deployment through the real serving entry)
+        run: uv sync --project workers/deploy/vllm_engine --frozen
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.23'
+      - name: Build the real OpenBao binary (pinned commit, the same as FTF-1003-P2-F1's; FTF-1006-P3b)
+        run: |
+          git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
+          cd /tmp/openbao-src
+          git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+          go build -o /usr/local/bin/bao .
+          bao version
+      - name: Prove a tool call through serving and the real LiteLLM proxy -- the registration probe, a client's auto tool request, and the negative acceptance live (FTF-1006-P3b)
+        run: uv run python3 tests/integration/test_ftf_1006_p3b_tool_call_litellm.py
 
   dependency-scanning-integration:
     # FTF-1506: real vulnerability-feed integration against OSV.dev's
@@ -4233,6 +4437,10 @@ jobs:
         run: uv run --no-sync python3 tests/integration/test_ftf_0715_p1_real_run.py
       - name: Prove the adapter package in write-once private storage (isolated faults) (FTF-0715-P2)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0715_p2.py
+      - name: Prove the adapter package on the training job's own path (base facts, run, refusals) (FTF-0715-P3)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0715_p3.py
+      - name: Prove the registered adapter package materialised, verified, under an approved serving root (FTF-0716-P1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p1.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
@@ -5072,6 +5280,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the real upload routes against PostgreSQL 16 and SeaweedFS
         run: uv run python3 tests/integration/test_ftf_0501_routes_postgres_s3.py
+      - name: Prove finalize and the ingestion hash read in windows past SeaweedFS's per-response limit (FTF-0501-F4)
+        run: uv run python3 tests/integration/test_ftf_0501_f4_windowed_finalize.py
       - name: Prove the abandoned-upload sweeper against PostgreSQL 16 and SeaweedFS
         # FTF-0501 round 3: SeaweedFS lists no Initiated, so age comes from the session's
         # expires_at (read as sovra_app); paging past 1000 uploads; exit codes through main().
@@ -6072,6 +6282,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the dataset mapping routes against PostgreSQL 16 and SeaweedFS
         run: uv run python3 tests/integration/test_ftf_h011_routes_postgres_s3.py
+      - name: FTF-LOOP1B1 storage and mapping handlers off the event loop (real uvicorn, PostgreSQL 16 as sovra_app, each handler's S3 or OpenBao peer held at the transport boundary while another organization's request is answered within 2 s; a typed failure once released)
+        run: uv run python3 tests/integration/test_ftf_loop1b1_off_loop.py
 
   model-import-integration:
     # FTF-H010-P1: real Postgres evidence for the model import fields +
@@ -6314,6 +6526,22 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p1.py
       - name: Prove a run's numeric metrics on the real stores, bound to the current worker generation; stale and malformed writes refused, never changing the run (FTF-0711-P1)
         run: uv run --no-sync python3 tests/integration/test_ftf_0711_p1_metrics.py --object-store seaweedfs
+      - name: Prove a run's metrics per attempt while it runs, the end row inside the beating window and a partial checkpoint retried (FTF-0711-P2)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p2.py
+      - name: Prove metrics while the real trainer runs and a failed attempt then its retry of the same generation on the real stores (FTF-0711-P2)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0711_p2_attempts.py --object-store seaweedfs
+      - name: Prove the run metrics read route (roles, query, identical 404s, latest attempt per generation, cost from the ledger) (FTF-0711-P3)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0711_p3.py
+      - name: Prove the run metrics read route on the real app over a real run's metrics and real ledger rows (FTF-0711-P3)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0711_p3_route.py --object-store seaweedfs
+      - name: Prove migration 0067's backfill and downgrade run as a NOSUPERUSER NOBYPASSRLS table owner, its FORCE lift exercised (FTF-0711-P3, P2-A2)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0711_p3_backfill_owner.py
+      - name: Prove a lease lost while a supervised check child runs is reported lease_lost, never the check's own code (FTF-0711-F1)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0711_f1.py
+      - name: Prove prepare, a real CPU run, the package in SeaweedFS and the version on PostgreSQL (FTF-0715-P3)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0715_p3_real_run.py
+      - name: Prove materialise and serving approval from the verified copy on SeaweedFS and PostgreSQL (FTF-0716-P1)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0716_p1_materialise.py
 
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity
@@ -6426,6 +6654,43 @@ jobs:
         run: uv sync --all-packages
       - name: Prove model role assignments, the roles and actions routes and the database guards against the live database
         run: uv run python3 tests/integration/test_ftf_h010_p4_model_roles.py
+
+  staging-record-integration:
+    # FTF-1008-P1: migration 0073 (deployment_stagings) on real PostgreSQL 16 as the restricted
+    # sovra_app role -- a staging copies its deployment's and binding's identity, moves only along
+    # created -> staging -> qualified | failed | blocked and qualified -> withdrawn, never holds an
+    # approval, canary or production state, one live staging per deployment, identity immutable,
+    # no DELETE, row-level security forced, references inside the organization; each listed fault
+    # turns its probe red -- tests/integration/test_ftf_1008_p1_staging_record.py.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' staging-record-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf1008p1
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf1008p1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf1008p1
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies (apps/api workspace member)
+        run: uv sync --all-packages
+      - name: Prove the staging record on PostgreSQL 16 as sovra_app (FTF-1008-P1)
+        run: uv run --no-sync python3 tests/integration/test_ftf_1008_p1_staging_record.py
 
   csv-import-integration:
     # FTF-0504: the CSV importer (workers/data/csv_importer.py) over PostgreSQL 16 as the
@@ -7018,6 +7283,13 @@ jobs:
         run: uv sync --all-packages
       - name: Build, boot and probe the internal compact placement
         run: uv run python3 tests/integration/test_internal_placement.py
+      - name: Upload the compact placement's measurements (FTF-R008-P2c-MA P16 raw results, no secret)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: internal-placement-measure
+          path: reports/placement-measure.json
+          if-no-files-found: warn
       - name: FTF-0809-P3 -- the deployed orphan sweeper with nobody invoking a CLI (compose; reuses the Factory image built above)
         run: uv run python3 tests/integration/test_ftf_0809_p3_sweeper_service.py
       - name: FTF-0809-P3-F1 -- the deployed sweeper on a SIMULATED GPU (the shipped service via docker compose run, a scripted nvidia-smi from tests/ added only by -v and -e on that command line, owner rule 2026-12-02; no compose file added); a free device's never-beaten lease released and CLEARED, a busy one held RECONCILIATION_REQUIRED, both kill points re-driven, no pid in any log (reuses the Factory image built above)
@@ -7063,6 +7335,18 @@ jobs:
           curl -Lo /tmp/kubectl https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl
           sudo install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
           kubectl version --client
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+      - name: Install JS/TS dependencies (FTF-R008-P2c-MA L22 drives the web workspace's Playwright)
+        run: pnpm install --frozen-lockfile
+      - name: Install Playwright Chromium (FTF-R008-P2c-MA L22, a real browser under the shipped CSP)
+        working-directory: apps/web
+        run: pnpm exec playwright install --with-deps chromium
       - name: Render, check, install and probe the production placement
         run: uv run python3 tests/integration/test_internal_production.py
 
@@ -7128,6 +7412,7 @@ jobs:
       - model-version-schema-api-integration
       - api-load-test-integration
       - split-leakage-streaming-performance-integration
+      - dataset-million-import-performance-integration
       - dataset-source-connection-integration
       - dataset-source-ingestion-integration
       - dataset-postgres-ingestion-integration
@@ -7139,6 +7424,7 @@ jobs:
       - argilla-review-export-integration
       - argilla-review-queue-integration
       - target-application-connection-integration
+      - private-github-integration
       - cross-project-body-refs-integration
       - target-connection-project-scoping-integration
       - target-source-snapshot-integration
@@ -7200,6 +7486,7 @@ jobs:
       - dataset-mapping-preview-integration
       - dataset-mapping-store-integration
       - dataset-mapping-routes-integration
+      - staging-record-integration
       - csv-import-integration
       - jsonl-import-integration
       - json-import-integration

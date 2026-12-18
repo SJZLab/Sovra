@@ -47,6 +47,69 @@ docker compose -f infra/internal/compose.yaml exec -e BAO_ADDR=http://127.0.0.1:
 
 Keep the unseal keys and the raft snapshots outside the deployment.
 
+Never seal OpenBao on a live placement without first stopping Temporal's clients; within one key refresh (1m) every Temporal call is refused until one refresh after the unseal.
+
+## OpenBao snapshots (FTF-R008-P3b)
+
+`infra/internal/openbao/snapshot.sh` runs on the operator's host and reaches OpenBao through `docker compose exec`. Compose neither mounts nor runs it.
+
+Tokens and keys go on the script's stdin, never on its command line. P18 in `tests/integration/test_internal_placement.py` proves this runbook live.
+
+```sh
+export SOVRA_BAO_EXEC="docker compose -p sovra-internal -f infra/internal/compose.yaml exec -T openbao"
+export SOVRA_SNAPSHOT_DIR=~/.sovra/openbao-snapshots
+
+# Backup. Stdin line 1 is an operator token. It prints the snapshot's path.
+infra/internal/openbao/snapshot.sh save < token-file
+
+# Rollback of the running cluster: the newest snapshot, or an older one by its exact index.
+infra/internal/openbao/snapshot.sh restore <snapshot> < token-file
+infra/internal/openbao/snapshot.sh restore <older snapshot> --restore-older <its raft_index> < token-file
+```
+
+**Lost storage** (the `openbao_data` volume is gone; OpenBao starts uninitialised):
+
+1. Bring OpenBao back up on an empty volume. Do not initialise it.
+2. Run:
+   ```sh
+   infra/internal/openbao/snapshot.sh rebuild <newest snapshot> --cluster-id <cluster_id from its .meta> < original-unseal-key-file
+   ```
+   Stdin line 1 is the original cluster's unseal key or keys, separated by spaces. Line 2 stays empty.
+3. What `rebuild` does:
+   - It initialises the empty node with a throwaway key, held only in memory inside the container and never printed or written.
+   - It checks that the node is fresh, restores with `-force`, and waits for the node to seal.
+   - It unseals the node with your original key, then checks that the cluster id is the sidecar's.
+4. The original root and operator tokens work again. Writes made after the snapshot are gone.
+5. **If `rebuild` fails after step 3's init**, the node is initialised with a throwaway key that nobody holds; the refusal says so. Stop OpenBao, delete the `openbao_data` volume again, start it, and rerun `rebuild`. A node that was restarted after its init is refused as `NOT_FRESH` for the same reason.
+
+**Which subcommand serves which incident.**
+
+| Incident | Subcommand | What it does |
+|---|---|---|
+| Routine backup | `save` | Snapshots the running, unsealed cluster. |
+| Bad writes or deleted secrets on a running cluster | `restore` | Rolls that same cluster back. It never passes `-force`. |
+| Lost storage (OpenBao starts uninitialised) | `rebuild` | Restores onto a fresh, empty cluster. It is the only path that passes `-force`. |
+
+**What the script refuses.** Each refusal prints `snapshot.sh: refused (<KIND>): ...` and exits with that kind's code:
+
+| Code | Kind | Meaning |
+|---|---|---|
+| 3 | `STALE` | The snapshot is not the newest saved for its cluster (by raft index). To restore an older one on purpose, pass `--restore-older <raft-index>` with that snapshot's exact recorded index. The choice is logged in `operator.log`. |
+| 4 | `WRONG_INDEX` | `--restore-older` named another index. |
+| 5 | `OTHER_CLUSTER` | OpenBao refused, with HTTP 400, a snapshot sealed with another cluster's unseal keys: "could not verify hash file, possibly the snapshot is using a different set of unseal keys; use the snapshot-force API to bypass this check". Do not force it. |
+| 6 | `CLUSTER_MISMATCH` | `rebuild`: the snapshot's sidecar names another cluster than `--cluster-id`. |
+| 7 | `NOT_FRESH` | `rebuild`: the target is not fresh. It holds a mount, an auth method, a policy, an entry in the presented token's cubbyhole or in identity, or any token other than the presented one (each token has a cubbyhole only it can list). Or its raft index is above 30: 29 was measured right after init and unseal, and a restart and re-unseal already reaches 33. `rebuild` never overwrites a cluster in use. |
+| 8 | `POSTCHECK` | After the restore, the cluster is not the snapshot's: it did not seal, the original key did not unseal it, or the cluster id differs. |
+| 9 | `FILE` | The snapshot, its sidecar or the directory is missing, altered or not private. |
+| 10 | `BAO` | OpenBao is unreachable or sealed, or failed another way. |
+
+**Files.**
+
+- Snapshots and their sidecars live in `SOVRA_SNAPSHOT_DIR` (default `~/.sovra/openbao-snapshots`). The directory is 0700 and owned by the operator; each file is 0600. The script refuses anything else.
+- Keep that directory off any shared or world-readable volume, and never attach it to a CI run or a ticket.
+- The script never prints a snapshot's bytes.
+- Keep the snapshots with the unseal keys, outside the deployment.
+
 ## Private boundary (FTF-H027-P3b)
 
 The placement runs with the private boundary enforced. `boundary.json` is the committed manifest:
@@ -62,7 +125,7 @@ The placement runs with the private boundary enforced. `boundary.json` is the co
 | `registry` | `mlflow:5000` | `data` + `control` (10.231.0.0/23) |
 | `history` | `temporal:7233` (tcp) | `data` + `control` |
 | `review` | `argilla-server:6900` | `data` + `review` + `control` (10.231.0.0/22) |
-| `secrets` | `openbao:8200` | `secrets` (10.231.4.0/24) |
+| `secrets` | none (FTF-H027-P3c-3b): no Factory process calls OpenBao in this placement, and none joins its network | |
 
 **Which processes enforce it.** These services read the manifest at `/etc/sovra/boundary.json` (`SOVRA_PRIVATE_BOUNDARY`): `factory-api`, `training-worker`, `evaluation-worker` and `orphan-sweeper`. The manifest is mounted read-only from `${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}`.
 
@@ -77,7 +140,8 @@ No Factory process resolves a public name. Every service built from the Factory'
 - **Provided hosts.** The identity provider and the LiteLLM gateway must resolve without DNS: name them by IP address. A hosts entry (`extra_hosts`) on a Factory service is refused by the static proofs (`tests/tasks/test_ftf_0803.py`, `tests/tasks/test_ftf_h027p3c3a.py`), because it is another way to resolve a name.
 - **Do not remove the option from a Factory service.** `factory-api` and `factory-web` join `edge`, the one network that is not internal; without the option the engine forwards their lookups to the host's resolvers.
 - **The reused engines** set no resolver option while they join internal networks only. The one exception is `seaweedfs-upload`, the upload store's front door: it joins `upload-edge`, which is not internal, so it carries the same option. Its image has no interpreter to ask the resolver from, so for it the option is pinned by the static proofs only, not by PB10.
-- **Proof.** `tests/tasks/test_ftf_h027p3c3a.py` checks the compose file; PB10 in `tests/integration/test_internal_placement.py` asks the resolver from inside each Factory service.
+- **Engine version.** The loopback resolver relies on Docker Engine 28.0 or later (the host requirement above): a `dns` server the operator sets replaces the host's resolvers, and Docker 28 resolves `127.0.0.1` inside the container's own namespace, where nothing listens. On an internal network the embedded resolver has no route out either; PB10 shows that live for MLflow, a reused engine that sets no option.
+- **Proof.** `tests/tasks/test_ftf_h027p3c3a.py` checks the compose file; PB10 in `tests/integration/test_internal_placement.py` asks the resolver from inside each Factory service and inside MLflow.
 
 ### The browser origin (`browser`)
 

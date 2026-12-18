@@ -240,6 +240,8 @@ NETWORK_LIBRARIES = (
     "psycopg_pool",
     "sqlalchemy",
     "asyncio",
+    # FTF-LOOP1B3: anyio (the GitHub thread gate); a closed list below.
+    "anyio",
     "httpx",
     "requests",
     "aiohttp",
@@ -352,6 +354,10 @@ LOCAL_MODULES: Mapping[str, str] = {
     "and a computed name is outside this static scan (docs section 5)",
     "logging": "local log records; its network paths, `logging.handlers` and the "
     "`logging.config.listen` socket, are network libraries",
+    "sqlite3": "an embedded database in a local file (the streaming split leakage scan's "
+    "per-run work directory, FTF-0513-F1); opens no connection",
+    "concurrent.futures": "runs callables in local threads or child processes; opens no "
+    "connection",
     "urllib.parse": "parses URLs; opens nothing",
     "urllib.error": "exception types",
     "http": "status codes (http.HTTPStatus); `http.client` and `http.server` are network libraries",
@@ -374,6 +380,9 @@ SCOPED_LOCAL_MODULES: Mapping[tuple[str, str], str] = {
     "(PR_SET_PDEATHSIG) on the trainer guard's own process; no socket",
     ("workers.evaluation.adapters.inspect_adapter.runtime_bridge", "ctypes"): "reads libc's "
     "`environ` (the C environment a child inherits) to check what git will see; no socket",
+    ("workers.data.streaming_split_leakage", "multiprocessing"): "the spawn context of a local "
+    "ProcessPoolExecutor (pipes to its own workers); `multiprocessing.connection` listeners "
+    "and managers, which can open sockets, are not used",
 }
 # Libraries that make network calls of their own (a model hub download, an evaluation
 # provider, an inbound server) which this map does not inventory: listed so each is a
@@ -402,6 +411,31 @@ CLOSED_NETWORK_NAMES: Mapping[str, tuple[frozenset[str], str]] = {
         "asyncio opens a connection or a listener only through these functions and the event "
         "loop's create_*/sock_* methods (LOOP_METHODS); run, sleep, gather, to_thread and the "
         "rest schedule work and open nothing",
+    ),
+    "anyio": (
+        frozenset(
+            {
+                "connect_tcp",
+                "connect_unix",
+                "create_tcp_listener",
+                "create_unix_listener",
+                "create_udp_socket",
+                "create_connected_udp_socket",
+                "create_unix_datagram_socket",
+                "create_connected_unix_datagram_socket",
+                "getaddrinfo",
+                "getnameinfo",
+                "wait_socket_readable",
+                "wait_socket_writable",
+                "wait_readable",
+                "wait_writable",
+                "run_process",
+                "open_process",
+            }
+        ),
+        "anyio opens a connection, a listener or a name lookup only through these functions "
+        "(and runs a child process only through run_process/open_process); CapacityLimiter, "
+        "fail_after, to_thread and the rest schedule and bound work and open nothing",
     ),
     "sqlalchemy": (
         frozenset(

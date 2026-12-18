@@ -78,10 +78,23 @@ OPERATIONS = {(COLLECTION, "post"), (COLLECTION, "get"), (ITEM, "get")}
 # Phase-07 paths another owner task declares in the same file under the `contracts:07` lock, with
 # the component schemas it adds; that task's own suite proves them (FTF-0703: test_ftf_0703.py).
 OTHER_OWNED_PATHS = {
-    "/api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate": "FTF-0703"
+    "/api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate": "FTF-0703",
+    "/api/v1/organizations/{organization_id}/projects/{project_id}/training/runs/{job_id}/metrics": (
+        "FTF-0711"
+    ),
 }
-OTHER_OWNED_SCHEMAS = {"TrainingEstimateRequest": "FTF-0703", "TrainingEstimate": "FTF-0703"}
-OTHER_OWNED_OPERATIONS = {(path, "post") for path in OTHER_OWNED_PATHS}
+OTHER_OWNED_SCHEMAS = {
+    "TrainingEstimateRequest": "FTF-0703",
+    "TrainingEstimate": "FTF-0703",
+    "TrainingRunMetrics": "FTF-0711",
+}
+OTHER_OWNED_OPERATIONS = {
+    ("/api/v1/organizations/{organization_id}/projects/{project_id}/training/estimate", "post"),
+    (
+        "/api/v1/organizations/{organization_id}/projects/{project_id}/training/runs/{job_id}/metrics",
+        "get",
+    ),
+}
 WRITERS = {Role.ML_ENGINEER, Role.ORGANIZATION_ADMIN}
 CANARY = "CANARY0701P3"
 

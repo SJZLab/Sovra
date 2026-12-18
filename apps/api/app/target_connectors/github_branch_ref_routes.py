@@ -70,6 +70,7 @@ from app.target_connectors.github_branch_ref_resolver import (
     InvalidRefError,
     InvalidRepositoryIdentityError,
 )
+from app.target_connectors.github_threads import run_github_off_loop
 
 __all__ = ["GITHUB_BRANCH_REF_ROLES", "build_github_branch_ref_router"]
 
@@ -208,6 +209,28 @@ def build_github_branch_ref_router(
         per_page = _optional_int(payload, "per_page", DEFAULT_PER_PAGE)
         tenant_context = TenantContext.from_authorized_context(ctx)
         actor = _actor_from(ctx, request)
+        # FTF-LOOP1B3: only the body read runs on the loop; the rest (database, GitHub) is
+        # one call on the GitHub handlers' own bounded threads (github_threads).
+        return await run_github_off_loop(
+            _list_branches_endpoint_off_loop,
+            project_id,
+            credential,
+            repository_identity,
+            page,
+            per_page,
+            tenant_context,
+            actor,
+        )
+
+    def _list_branches_endpoint_off_loop(
+        project_id: uuid.UUID,
+        credential: str,
+        repository_identity: str,
+        page: int,
+        per_page: int,
+        tenant_context: TenantContext,
+        actor: ActorInfo,
+    ) -> JSONResponse:
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
                 page_result = list_project_github_branches(
@@ -255,6 +278,28 @@ def build_github_branch_ref_router(
         connection_id = _require_connection_id(payload)
         tenant_context = TenantContext.from_authorized_context(ctx)
         actor = _actor_from(ctx, request)
+        # FTF-LOOP1B3: only the body read runs on the loop; the rest (database, GitHub) is
+        # one call on the GitHub handlers' own bounded threads (github_threads).
+        return await run_github_off_loop(
+            _resolve_ref_endpoint_off_loop,
+            project_id,
+            credential,
+            repository_identity,
+            ref,
+            connection_id,
+            tenant_context,
+            actor,
+        )
+
+    def _resolve_ref_endpoint_off_loop(
+        project_id: uuid.UUID,
+        credential: str,
+        repository_identity: str,
+        ref: str,
+        connection_id: uuid.UUID,
+        tenant_context: TenantContext,
+        actor: ActorInfo,
+    ) -> JSONResponse:
         try:
             with tenant_scoped_session_for(session_factory, tenant_context) as session:
                 resolved = resolve_project_github_ref(

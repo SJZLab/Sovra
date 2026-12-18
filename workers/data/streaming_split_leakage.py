@@ -20,8 +20,19 @@ needs about 7.5 h and 200 GiB. `detect_split_leakage_streaming` returns the same
           features rebuilt by `_features_from_parts` (a bounded cache of them), and FTF-0518's
           thresholds and dispositions are applied as `detect_split_leakage` applies them.
 
-What stays in memory: the manifest the caller already holds, one 4-byte partner counter per
-record, the current hash/LSH bucket and a bounded feature cache. Nothing else is O(records).
+Memory: peak <= max(verifier, base + c x largest bucket).
+  verifier  the scan first runs FTF-0512's `verify_manifest` over the manifest the caller already
+            holds in memory. That is O(N) in the manifest: 2.1-2.4x the manifest's own size in
+            Python allocations (1M records: a 160 MiB manifest, a 335 MiB verifier peak; RSS
+            grows 187 MiB, the rest reuses pages the manifest's construction freed).
+            FTF-0512-F1, streaming manifest verification, removes it; it is needed only beyond
+            Section 50's scale.
+  scan      after verification: a fixed base (a 16 MiB SQLite page cache; no mmap, SQLite's
+            default mmap_size 0; the read-ahead of 2 x `processes` batches; a 64-entry feature
+            cache), one 4-byte partner counter per record, and the current hash/LSH/group
+            bucket at about 620 B per member (a bucket holding every record of a 1M split peaks
+            near 0.6 GB). With many small
+            buckets, the common case, the scan's own peak does not grow with N.
 
 Signature: the LSH bands come from FTF-0513's own `_minhash_signature`, so the candidate set,
 and with it the report, is the in-memory scan's by construction. (A one-permutation MinHash, about
@@ -30,17 +41,22 @@ findings, token-reordered pairs whose character-shingle Jaccard is about 0.4, wh
 is a draw.) The signature dominates the cost; `processes` spreads pass 1 over CPUs.
 
 Disk: the database and the spill file live in a directory created 0700 (`tempfile.mkdtemp`)
-inside the caller's own `work_dir`, which must be a private directory (not world-writable, not
-the shared system temp directory). The spill file is unlinked as soon as it is opened, so it
-never outlives the process. The directory is removed in `finally`; one left by a killed process
-(its name carries the pid) is removed by the next scan in the same `work_dir`. SQLite keeps its
+inside the caller's own `work_dir`, which must be owned by this user and writable by no group
+or other user (so the shared system temp directory is refused). The spill file is unlinked as
+soon as it is opened, so it never outlives the process. The scan holds an exclusive `flock` on a
+lock file in its directory and removes the directory in `finally`; a directory left by a killed
+scan (the kernel released its lock) is removed by the next scan in the same `work_dir`, and a
+directory whose lock is held (a running scan) is never touched. SQLite keeps its
 own temporary structures in memory (`temp_store=MEMORY`), and no query needs one. Nothing is
 logged: no content, no record id.
 """
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
+import fcntl
+import itertools
 import json
 import multiprocessing
 import os
@@ -70,9 +86,10 @@ from workers.data.normalized_duplicate_detector import (
     compute_normalized_text_hash,
 )
 
-__all__ = ["detect_split_leakage_streaming"]
+__all__ = ["available_cpus", "detect_split_leakage_streaming"]
 
 _DIR_PREFIX: Final = "split-leakage-"
+_LOCK: Final = ".lock"
 _BATCH: Final = 512
 _FEATURE_CACHE: Final = 64  # one record's features hold ~2,000 shingles (~150 KB)
 _PLACEHOLDER: Final = sl.LeakageRecord(
@@ -157,12 +174,33 @@ def _analyse_batch(
     return [_analyse(content, raw, normalized) for content, raw, normalized in batch]
 
 
+# ---------------------------------------------------------------------------- processes
+
+
+def available_cpus(cpu_max: Path = Path("/sys/fs/cgroup/cpu.max")) -> int:
+    """The CPUs this process may use: its CPU affinity, capped by a cgroup v2 CPU quota
+    (`cpu.max` "<quota> <period>", whole CPUs, at least 1). The scan is CPU-bound, so this is
+    the `processes` a worker passes when it has no explicit setting."""
+    count = len(os.sched_getaffinity(0))
+    try:
+        quota, period = cpu_max.read_text(encoding="ascii").split()
+        if quota.isdigit():  # "max" means no quota
+            count = min(count, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return max(1, min(count, 64))
+
+
 # ---------------------------------------------------------------------------- the work directory
 
 
-def _private_dir(work_dir: Path) -> Path:
-    """A fresh 0700 directory inside `work_dir`, after removing any this function left behind
-    in a process that no longer exists (a scan that was killed)."""
+def _private_dir(work_dir: Path) -> tuple[Path, int]:
+    """A fresh 0700 directory inside `work_dir` and the descriptor of its lock, held (an
+    exclusive `flock`) for the scan's whole life. First, every scan directory in `work_dir`
+    whose lock nobody holds (its scan was killed: the kernel released the lock with the
+    process) is removed; a directory whose lock is held belongs to a running scan and is left.
+    `work_dir` must be a directory this user owns that no group or other user can write (the
+    shared temporary directory is world-writable, so it is refused here)."""
     if not isinstance(work_dir, Path):
         raise sl.LeakageEngineError("work_dir must be a pathlib.Path")
     try:
@@ -171,24 +209,38 @@ def _private_dir(work_dir: Path) -> Path:
         raise sl.LeakageEngineError("work_dir must be an existing directory") from None
     if not stat.S_ISDIR(info.st_mode):
         raise sl.LeakageEngineError("work_dir must be an existing directory")
+    if info.st_uid != os.geteuid():
+        raise sl.LeakageEngineError("work_dir must be owned by this user")
     if info.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
         raise sl.LeakageEngineError("work_dir must not be group- or world-writable")
-    if work_dir.resolve() == Path(tempfile.gettempdir()).resolve():
-        raise sl.LeakageEngineError("work_dir must not be the shared temporary directory")
     for stale in work_dir.glob(f"{_DIR_PREFIX}*"):
-        owner = stale.name.removeprefix(_DIR_PREFIX).split("-", 1)[0]
-        if owner.isdigit() and int(owner) != os.getpid() and not _alive(int(owner)):
+        if _abandoned(stale):
             shutil.rmtree(stale, ignore_errors=True)
-    return Path(tempfile.mkdtemp(prefix=f"{_DIR_PREFIX}{os.getpid()}-", dir=work_dir))
+    directory = Path(tempfile.mkdtemp(prefix=_DIR_PREFIX, dir=work_dir))
+    # The lock is taken under a temporary name and only then renamed into place, so a sweep
+    # never finds a `.lock` that is not yet held.
+    pending = directory / f"{_LOCK}.new"
+    lock = os.open(pending, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    os.rename(pending, directory / _LOCK)
+    return directory, lock
 
 
-def _alive(pid: int) -> bool:
+def _abandoned(candidate: Path) -> bool:
+    """True for a scan directory whose lock can be taken: no live process holds it. A directory
+    without a lock file is left (a non-directory has none). A link whose target holds a free
+    lock is reported, but `shutil.rmtree` refuses links, so the sweep removes nothing through it
+    (tests/tasks/test_ftf_0513_f1.py)."""
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        lock = os.open(candidate / _LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
         return False
-    except PermissionError:
-        return True
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(lock)
     return True
 
 
@@ -201,7 +253,7 @@ _SCHEMA: Final = (
     "CREATE TABLE assign (rid TEXT PRIMARY KEY, pos INTEGER NOT NULL, role TEXT NOT NULL,"
     " grp TEXT NOT NULL) WITHOUT ROWID",
     "CREATE TABLE rec (pos INTEGER PRIMARY KEY, rid TEXT NOT NULL, role TEXT NOT NULL,"
-    " label TEXT, near INTEGER NOT NULL, off INTEGER, len INTEGER)",
+    " label TEXT, off INTEGER, len INTEGER)",
     "CREATE TABLE issue (pos INTEGER NOT NULL, code TEXT NOT NULL, PRIMARY KEY (pos, code))"
     " WITHOUT ROWID",
     "CREATE TABLE near_issue (pos INTEGER PRIMARY KEY)",
@@ -218,10 +270,6 @@ _SCHEMA: Final = (
     "CREATE TABLE pair (a INTEGER NOT NULL, b INTEGER NOT NULL, PRIMARY KEY (a, b))"
     " WITHOUT ROWID",
 )
-
-
-class _Mismatch(Exception):
-    """The streamed record set is not the manifest's."""
 
 
 class _Scan:
@@ -267,13 +315,12 @@ class _Scan:
             off, length = self.spill_end, len(analysis.parts)
             os.pwrite(self.spill_fd, analysis.parts, off)
             self.spill_end += length
-        try:
-            self.db.execute(
-                "INSERT INTO rec (pos, rid, role, label, near, off, len) VALUES (?,?,?,?,?,?,?)",
-                (pos, rid, role, label, int(analysis.near_valid), off, length),
-            )
-        except sqlite3.IntegrityError:
-            raise _Mismatch from None
+        # A duplicate record id maps to a position already stored: it is ignored here and the
+        # record-set check sees it (more records streamed than stored).
+        self.db.execute(
+            "INSERT OR IGNORE INTO rec (pos, rid, role, label, off, len) VALUES (?,?,?,?,?,?)",
+            (pos, rid, role, label, off, length),
+        )
         self.db.executemany(
             "INSERT OR IGNORE INTO issue (pos, code) VALUES (?, ?)",
             [(pos, code) for code in analysis.exact_codes],
@@ -327,41 +374,27 @@ def _analysed(
     ],
     processes: int,
 ) -> Iterator[tuple[tuple[int, str, str, str | None, str, str, tuple[str, ...]], _Analysis]]:
-    """`pending` analysed in order, in `processes` workers when > 1 (at most 2 x processes
-    batches in flight, so memory stays bounded)."""
-    batch: list[
-        tuple[
-            tuple[int, str, str, str | None, str, str, tuple[str, ...]],
-            tuple[Mapping[str, object], str, str],
-        ]
-    ] = []
-    if processes <= 1:
+    """`pending` analysed in order, in `processes` workers when > 1. Exactly 2 x processes
+    batches are submitted before the oldest is collected, and one more each time one is
+    collected, so at most that many batches of records are read ahead of the results."""
+    if processes == 1:
         for meta, work in pending:
             yield meta, _analyse(*work)
         return
     context = multiprocessing.get_context("spawn")
     with concurrent.futures.ProcessPoolExecutor(processes, mp_context=context) as pool:
-        flight: list[
+        flight: collections.deque[
             tuple[
                 list[tuple[int, str, str, str | None, str, str, tuple[str, ...]]],
                 concurrent.futures.Future[list[_Analysis]],
             ]
-        ] = []
-
-        def submit() -> None:
-            metas = [meta for meta, _ in batch]
-            flight.append((metas, pool.submit(_analyse_batch, [w for _, w in batch])))
-            batch.clear()
-
-        for item in pending:
-            batch.append(item)
-            if len(batch) >= _BATCH:
-                submit()
-                while len(flight) >= 2 * processes:
-                    metas, future = flight.pop(0)
-                    yield from zip(metas, future.result(), strict=True)
-        if batch:
-            submit()
+        ] = collections.deque()
+        for chunk in itertools.batched(pending, _BATCH):
+            metas = [meta for meta, _ in chunk]
+            flight.append((metas, pool.submit(_analyse_batch, [work for _, work in chunk])))
+            if len(flight) == 2 * processes:
+                metas, future = flight.popleft()
+                yield from zip(metas, future.result(), strict=True)
         for metas, future in flight:
             yield from zip(metas, future.result(), strict=True)
 
@@ -386,7 +419,7 @@ def detect_split_leakage_streaming(
     )
     if type(processes) is not int or not 1 <= processes <= 64:
         raise sl.LeakageEngineError("processes must be an integer between 1 and 64")
-    directory = _private_dir(work_dir)
+    directory, lock = _private_dir(work_dir)
     try:
         return _scan(
             directory,
@@ -401,6 +434,7 @@ def detect_split_leakage_streaming(
         )
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+        os.close(lock)
 
 
 def _scan(
@@ -442,7 +476,6 @@ def _scan(
             )
             scan.db.execute("DELETE FROM ranked")
             assigned = len(manifest.assignments)
-        mismatch = False
         streamed = 0
 
         def pending() -> (
@@ -453,20 +486,17 @@ def _scan(
                 ]
             ]
         ):
-            nonlocal mismatch, streamed
+            nonlocal streamed
             for item in records:
                 if not isinstance(item, sl.LeakageRecord):
                     raise sl.LeakageEngineError(
                         "records must be a non-empty list or tuple of LeakageRecord"
                     )
                 streamed += 1
-                if not manifest_ok or mismatch:
-                    continue
                 row = scan.db.execute(
                     "SELECT pos, role, grp FROM assign WHERE rid = ?", (item.record_id,)
                 ).fetchone()
-                if row is None:
-                    mismatch = True
+                if row is None:  # not in the manifest (or no valid manifest): not stored
                     continue
                 keys = (row[2], *item.group_keys)
                 yield (
@@ -485,8 +515,6 @@ def _scan(
                 raise sl.LeakageEngineError(
                     "records must be a non-empty list or tuple of LeakageRecord"
                 )
-            if mismatch or not manifest_ok:
-                return
             position = assigned
             for source in sorted(prior_sources, key=lambda s: s.label):
                 for prior in sorted(source.records, key=lambda r: r.record_id):
@@ -505,26 +533,25 @@ def _scan(
                     position += 1
 
         for meta, analysis in _analysed(pending(), processes):
-            if mismatch:
-                continue  # the rest is still read: a malformed later item raises, as in memory
             pos, rid, role, label, raw, normalized, keys = meta
-            try:
-                scan.store(
-                    pos,
-                    analysis,
-                    rid=rid,
-                    role=role,
-                    label=label,
-                    raw=raw,
-                    normalized=normalized,
-                    keys=keys,
-                )
-            except _Mismatch:
-                mismatch = True
+            scan.store(
+                pos,
+                analysis,
+                rid=rid,
+                role=role,
+                label=label,
+                raw=raw,
+                normalized=normalized,
+                keys=keys,
+            )
         if not manifest_ok:
             return sl._failed("manifest_invalid")
+        # Every current record streamed is stored once, at its manifest position, or not at all
+        # (an id the manifest does not have). So a duplicate or an extra id streams more records
+        # than the manifest assigns, and a duplicate or an extra standing in for a missing record
+        # stores fewer: the two counts together catch every record set that is not the manifest's.
         current = scan.db.execute("SELECT count(*) FROM rec WHERE label IS NULL").fetchone()[0]
-        if mismatch or current != assigned or streamed != assigned:
+        if current != assigned or streamed != assigned:
             return sl._failed("record_set_mismatch")
         return _findings(scan, route, thresholds, max_semantic_partners, max_findings)
     finally:
@@ -557,7 +584,7 @@ def _findings(
         ("group", "h_group"),
     ):
         for members in scan.groups(table):
-            for a, b in sl._bucket_pairs([scan.entry(pos) for pos in members]):
+            for a, b in _bucket_pairs([scan.entry(pos) for pos in members]):
                 if not collector.add(method, a, b):
                     break
 
@@ -600,6 +627,17 @@ def _findings(
     return sl._sealed(replace(report, status=sl._derived_status(report)))
 
 
+def _bucket_pairs(members: Sequence[sl._Entry]) -> Iterator[tuple[sl._Entry, sl._Entry]]:
+    """FTF-0518's `_bucket_pairs`, the same pairs in the same order, yielded one at a time: a
+    large cross-role duplicate group costs one pair of memory, not all of its pairs, and the
+    collector's stop at the finding limit stops the walk."""
+    classes: dict[tuple[str | None, str], list[sl._Entry]] = {}
+    for entry in members:
+        classes.setdefault((entry.label, entry.role), []).append(entry)
+    for left, right in itertools.combinations(classes.values(), 2):
+        yield from itertools.product(left, right)
+
+
 def _semantic(
     scan: _Scan,
     collector: sl._Collector,
@@ -613,24 +651,24 @@ def _semantic(
     partners = array("I", bytes(4 * total))
     add_pair = "INSERT OR IGNORE INTO pair (a, b) VALUES (?, ?)"
     for members in scan.groups("band"):
-        # A record at the cap takes no new partner, so it is dropped from the walk; the pairs
-        # left are the in-memory scan's, in its order.
-        alive = members
-        index = 0
-        while index < len(alive):
-            a = alive[index]
-            if partners[a] < cap:
-                for b in alive[index + 1 :]:
+        # `live` holds the bucket's records that may still take a partner, in position order.
+        # A record leaves it the moment it reaches the cap (or when its own turn comes), so the
+        # walk sees exactly the pairs FTF-0513's loop adds, in its order, and a bucket full of
+        # capped records costs nothing. OrderedDict: O(1) to pop the first and to delete.
+        live = collections.OrderedDict.fromkeys(m for m in members if partners[m] < cap)
+        while live:
+            a, _ = live.popitem(last=False)
+            full: list[int] = []
+            for b in live:
+                if scan.db.execute(add_pair, (a, b)).rowcount == 1:
+                    partners[a] += 1
+                    partners[b] += 1
                     if partners[b] >= cap:
-                        continue
-                    if scan.db.execute(add_pair, (a, b)).rowcount == 1:
-                        partners[a] += 1
-                        partners[b] += 1
-                        if partners[a] >= cap:
-                            break
-            index += 1
-            if index % 256 == 0:
-                alive = alive[:index] + [p for p in alive[index:] if partners[p] < cap]
+                        full.append(b)
+                    if partners[a] >= cap:
+                        break
+            for b in full:
+                del live[b]
 
     @lru_cache(maxsize=_FEATURE_CACHE)
     def features(pos: int) -> tuple[nd._ConversationFeatures, tuple[float, ...]]:

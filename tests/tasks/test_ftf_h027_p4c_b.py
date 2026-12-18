@@ -313,7 +313,7 @@ SURFACE_CALLS: list[tuple[str, str, Callable[[], Any], Callable[[Any], bool]]] =
         _mlflow_refused,
     ),
     (
-        "preview",
+        "source",
         "S3/MinIO metadata preview",
         lambda: preview.validate_and_preview_s3_minio_source(_S3, policy=POLICY),
         _preview_refused,
@@ -705,7 +705,10 @@ def test_platform_database() -> None:
         and on_6000 == {"hostaddr": "127.0.0.1", "port": 6000},
     )
     sites = {
-        "apps/api/app/main.py": "create_platform_engine(app_settings.database_url)",
+        # FTF-LOOP-2-T: the API engine also bounds a lock wait (lock_timeout, its own options).
+        "apps/api/app/main.py": (
+            "create_platform_engine(app_settings.database_url, connect_args=api_connect)"
+        ),
         "apps/api/app/auth/membership_admin_cli.py": "create_platform_engine(database_url)",
         "apps/api/app/datasets/upload_sweeper.py": "create_platform_engine(database_url)",
         "workers/training/compute_estimate_binding.py": "create_platform_engine(url)",

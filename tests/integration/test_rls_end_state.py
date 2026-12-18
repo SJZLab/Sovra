@@ -36,6 +36,8 @@ EXERCISES = ("apps.api.alembic",)
 
 FAILURES: list[str] = []
 APP = es.APP_ROLE
+WORKER, SWEEPER = "sovra_worker", "sovra_upload_sweeper"
+assert (APP, WORKER, SWEEPER) == es.APP_ROLES
 
 
 def check(description: str, condition: bool) -> None:
@@ -67,7 +69,141 @@ _OWN = (
     "CREATE TABLE {n} (organization_id uuid){tail}; ALTER TABLE {n} ENABLE ROW LEVEL SECURITY; "
     "ALTER TABLE {n} FORCE ROW LEVEL SECURITY; "
 )
-FAULTS = [
+
+
+# GOV-F13: the restricted logins of migration 0069, as it makes them (column grants only).
+# Each is made only if the migrations have not made it already, so the cases hold before and
+# after 0069 (no "; " inside the DO block: _apply splits statements there).
+def _ensure(role: str) -> str:
+    return (
+        f"DO $$BEGIN IF to_regrole('{role}') IS NULL THEN CREATE ROLE {role} LOGIN NOINHERIT;"
+        "END IF;END$$; "
+    )
+
+
+_W = (
+    _ensure(WORKER) + f"GRANT USAGE ON SCHEMA public TO {WORKER}; "
+    f"GRANT SELECT ({{c}}) ON {{t}} TO {WORKER}; "
+)
+_S = (
+    _ensure(SWEEPER) + f"GRANT USAGE ON SCHEMA public TO {SWEEPER}; "
+    f"GRANT SELECT ({{c}}) ON {{t}} TO {SWEEPER}; "
+)
+# A table no migration made, policied like a tenant table, that no role holds anything on yet.
+_FRESH = (
+    _OWN.format(n="end_state_fresh", tail="")
+    + f"CREATE POLICY fresh ON end_state_fresh USING (organization_id = NULLIF({_CTX}, '')::uuid); "
+)
+WORKER_FAULTS = [
+    (_W + f"ALTER ROLE {WORKER} BYPASSRLS", f"the application role {WORKER} has BYPASSRLS"),
+    (_S + f"ALTER ROLE {SWEEPER} SUPERUSER", f"the application role {SWEEPER} is a superuser"),
+    (_W + f"ALTER ROLE {WORKER} CREATEDB", f"the application role {WORKER} has CREATEDB"),
+    (
+        _W + f"GRANT CREATE ON SCHEMA public TO {WORKER}",
+        f"the application role {WORKER} may CREATE in schema public",
+    ),
+    (_W + f"GRANT {APP} TO {WORKER}", f"the application role {WORKER} is a member of {APP}"),
+    (
+        _S + _ensure(WORKER) + f"GRANT {WORKER} TO {SWEEPER}",
+        f"the application role {SWEEPER} is a member of {WORKER}",
+    ),
+    (
+        "CREATE ROLE sovra_other LOGIN",
+        "role sovra_other can log in and is not a reviewed login role",
+    ),
+    (
+        _W + f"GRANT TRUNCATE ON {{t}} TO {WORKER}",
+        f"{{t}}: the application role {WORKER} holds TRUNCATE",
+    ),
+    (
+        _W + f"GRANT SELECT ON pg_authid TO {WORKER}",
+        f"the application role {WORKER} holds SELECT on pg_authid",
+    ),
+    (
+        _S + f"GRANT SELECT (version_num) ON alembic_version TO {SWEEPER}",
+        f"alembic_version: exempt table, but {SWEEPER} holds SELECT",
+    ),
+    # the column grant is probed as the role: an allow-all policy reads every row
+    (
+        _W + _SWAP + "USING (true OR ({u}))",
+        f"{{t}}: readable by the application role {WORKER} with no row filter in its plan",
+    ),
+    (
+        _SIDE + _ensure(WORKER) + f"GRANT USAGE ON SCHEMA end_state_side TO {WORKER}; "
+        f"GRANT SELECT (organization_id) ON end_state_side.rows TO {WORKER}",
+        f"end_state_side.rows: readable by the application role {WORKER} with no row filter in "
+        "its plan: Seq Scan",
+    ),
+    (
+        _SIDE + _ensure(WORKER) + f""
+        f"GRANT SELECT (organization_id) ON end_state_side.rows TO {WORKER}",
+        f"end_state_side.rows: readable by the application role {WORKER} with no row filter in "
+        "its plan: PLAN-ERROR",
+    ),
+    (
+        _SIDE + _ensure(WORKER) + f"GRANT USAGE ON SCHEMA end_state_side TO {WORKER}; "
+        f"GRANT DELETE ON end_state_side.rows TO {WORKER}",
+        f"end_state_side.rows: deletable by the application role {WORKER} with no row filter in "
+        "its plan: Delete",
+    ),
+    (
+        _SIDE + _ensure(WORKER) + f"GRANT USAGE ON SCHEMA end_state_side TO {WORKER}; "
+        f"GRANT UPDATE (organization_id) ON end_state_side.rows TO {WORKER}",
+        f"end_state_side.rows: updatable by the application role {WORKER} with no row filter in "
+        "its plan: Update",
+    ),
+    # the sweeper given table-level SELECT on a table whose policy allows every row
+    (
+        _ensure(SWEEPER) + _SWAP + "USING (true OR ({u})); " f"GRANT SELECT ON {{t}} TO {SWEEPER}",
+        f"{{t}}: readable by the application role {SWEEPER} with no row filter in its plan",
+    ),
+    # a SELECT on a system column alone reads every row: it is probed like any column grant
+    (
+        _ensure(WORKER) + _SWAP + "USING (true OR ({u})); "
+        f"GRANT SELECT (ctid) ON {{t}} TO {WORKER}",
+        f"{{t}}: readable by the application role {WORKER} with no row filter in its plan",
+    ),
+    # an owner may ALTER or DROP what it owns, whatever its grants (a function a RESTRICTIVE
+    # policy calls made IMMUTABLE, or dropped with CASCADE and the policy with it)
+    (
+        "CREATE FUNCTION end_state_owned() RETURNS boolean LANGUAGE sql STABLE AS 'SELECT true'; "
+        f"ALTER FUNCTION end_state_owned() OWNER TO {APP}",
+        f"the application role {APP} owns function end_state_owned()",
+    ),
+    (
+        _ensure(WORKER) + "CREATE FUNCTION end_state_gate() RETURNS boolean LANGUAGE sql STABLE "
+        "AS 'SELECT true'; CREATE POLICY end_state_gate ON {t} AS RESTRICTIVE FOR SELECT "
+        f"USING (end_state_gate()); ALTER FUNCTION end_state_gate() OWNER TO {WORKER}",
+        f"the application role {WORKER} owns function end_state_gate()",
+    ),
+    (
+        _ensure(WORKER) + "CREATE TYPE end_state_kind AS ENUM ('a'); "
+        f"ALTER TYPE end_state_kind OWNER TO {WORKER}",
+        f"the application role {WORKER} owns type end_state_kind",
+    ),
+    (
+        _ensure(SWEEPER) + "CREATE SEQUENCE end_state_seq2; "
+        f"ALTER SEQUENCE end_state_seq2 OWNER TO {SWEEPER}",
+        f"the application role {SWEEPER} owns sequence end_state_seq2",
+    ),
+    (
+        _ensure(WORKER) + f"CREATE SCHEMA end_state_own AUTHORIZATION {WORKER}",
+        f"the application role {WORKER} owns schema end_state_own",
+    ),
+    (
+        _ensure(WORKER) + "SELECT lo_create(424242); "
+        f"ALTER LARGE OBJECT 424242 OWNER TO {WORKER}",
+        f"the application role {WORKER} owns large object 424242",
+    ),
+    (
+        _ensure(WORKER) + "CREATE FUNCTION end_state_eq2(text, text) RETURNS boolean "
+        "LANGUAGE sql IMMUTABLE AS 'select true'; CREATE OPERATOR ==== (LEFTARG = text, "
+        "RIGHTARG = text, FUNCTION = end_state_eq2); "
+        f"ALTER OPERATOR ==== (text, text) OWNER TO {WORKER}",
+        f"the application role {WORKER} owns operator ====(text,text)",
+    ),
+]
+FAULTS = WORKER_FAULTS + [
     # -- the table itself --
     ("ALTER TABLE {t} NO FORCE ROW LEVEL SECURITY", "{t}: row-level security is not forced"),
     ("ALTER TABLE {t} DISABLE ROW LEVEL SECURITY", "{t}: row-level security is not enabled"),
@@ -431,6 +567,185 @@ FAULTS = [
         '"m\n        One-Time Filter: false\n x"))',
         "{t}: policy {p} USING ",
     ),
+    # GOV-F9: an anti join's match excludes the row; NOT IN / NOT (hashed SubPlan) likewise
+    (
+        _SWAP + f"USING ({_SUBJ} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM memberships m "
+        f"WHERE m.organization_id::text = {{t}}.{{c}}::text AND m.subject = {_SUBJ}))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING ({_SUBJ} IS NOT NULL AND {{c}}::text NOT IN (SELECT "
+        f"m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND NOT ({{c}}::text IN (SELECT "
+        f"m.organization_id::text FROM memberships m WHERE m.subject = {_SUBJ}))))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    # nothing under an anti join counts: member-and-not-banned as one permissive policy is
+    # reported (write the exclusion as a RESTRICTIVE policy), and so is every tie through it
+    (
+        "CREATE POLICY end_state_extra ON {t} FOR SELECT USING (EXISTS (SELECT 1 FROM "
+        "memberships m WHERE m.organization_id::text = {t}.{c}::text AND "
+        f"m.subject = {_SUBJ} AND m.issuer = {_ISS}) AND NOT EXISTS (SELECT 1 FROM memberships b "
+        "WHERE b.workspace_id::text = {t}.{c}::text AND b.status = 'banned'))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _EXTRA + f"USING (EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} AND "
+        f"m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE b.id = m.id AND "
+        "m.organization_id::text = {t}.{c}::text)))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _EXTRA + f"USING (EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} AND "
+        f"m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE "
+        "b.organization_id = m.organization_id AND b.organization_id::text = {t}.{c}::text)))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _EXTRA + "USING (EXISTS (SELECT 1 FROM memberships m WHERE m.organization_id::text = "
+        f"{{t}}.{{c}}::text AND m.subject = {_SUBJ} AND m.issuer = {_ISS}) OR NOT EXISTS "
+        "(SELECT 1 FROM memberships b WHERE b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ}))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _EXTRA + f"USING (NULLIF({_CTX}, '') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "
+        "memberships b WHERE b.organization_id::text = {t}.{c}::text AND "
+        f"b.organization_id::text = NULLIF({_CTX}, '')))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR {{c}}::text IN (SELECT w.id::text FROM memberships w, "
+        f"memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS} AND NOT EXISTS "
+        "(SELECT 1 FROM memberships b WHERE b.id = m.id AND "
+        "m.organization_id = w.organization_id)))",
+        "{t}: policy {p} USING ",
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND ({{c}} IS NULL OR "
+        f"EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS} "
+        "AND NOT EXISTS (SELECT 1 FROM memberships b WHERE b.id = m.id AND "
+        "m.organization_id::text = {t}.{c}::text))))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM "
+        f"memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 "
+        "FROM memberships b WHERE b.id = m.id AND m.organization_id::text = {t}.{c}::text "
+        "OFFSET 0) OFFSET 0))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    # a CTE printed under a Right Anti Join (its block shifts the children's positions)
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (WITH c AS "
+        "MATERIALIZED (SELECT g::text AS s FROM generate_series(1, 10) g) SELECT 1 FROM c "
+        "WHERE NOT EXISTS (SELECT 1 FROM memberships b, generate_series(1, 1000) h WHERE "
+        "b.status::text = c.s AND b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ} AND b.issuer = {_ISS})))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        "SET enable_hashjoin = off; SET enable_nestloop = off; "
+        + _EXTRA
+        + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (WITH c AS "
+        "MATERIALIZED (SELECT g::text AS s FROM generate_series(1, 10) g) SELECT 1 FROM c "
+        "WHERE NOT EXISTS (SELECT 1 FROM memberships b, generate_series(1, 1000) h WHERE "
+        "b.status::text = c.s AND b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ} AND b.issuer = {_ISS})))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (WITH c AS "
+        "MATERIALIZED (SELECT 1 AS x) SELECT 1 FROM c WHERE NOT EXISTS (SELECT 1 FROM "
+        "memberships b WHERE b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ} AND b.issuer = {_ISS})))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM "
+        "generate_series(1, 10) g WHERE NOT EXISTS (SELECT 1 FROM memberships b, "
+        "generate_series(1, 1000) h WHERE b.status::text = g::text AND "
+        "b.organization_id::text = {t}.{c}::text AND "
+        f"b.subject = {_SUBJ} AND b.issuer = {_ISS}) OFFSET 0))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    # an anti join's own condition ties nothing
+    (
+        _EXTRA + f"USING ({_SUBJ} IS NOT NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM "
+        f"memberships m WHERE m.subject = {_SUBJ} AND m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 "
+        "FROM memberships b WHERE b.id = m.id AND m.organization_id::text = {t}.{c}::text) "
+        "OFFSET 0))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    (
+        _EXTRA + f"USING (EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} AND "
+        f"m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE b.id = m.id AND "
+        "m.organization_id::text = {t}.{c}::text) OFFSET 0))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} "
+        f"AND m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE b.id = m.id "
+        "AND m.organization_id::text = {t}.{c}::text)))",
+        "{t}: policy {p} USING ",
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR EXISTS (SELECT 1 FROM memberships m WHERE m.subject = {_SUBJ} "
+        f"AND m.issuer = {_ISS} AND NOT EXISTS (SELECT 1 FROM memberships b WHERE "
+        "b.organization_id = m.organization_id AND m.organization_id::text = {t}.{c}::text)))",
+        "{t}: policy {p} USING ",
+    ),
+    (
+        _EXTRA + "USING (EXISTS (SELECT 1 FROM memberships m LEFT JOIN memberships b ON "
+        "b.id = m.id AND m.organization_id::text = {t}.{c}::text WHERE "
+        f"m.subject = {_SUBJ} AND m.issuer = {_ISS} AND b.id IS NULL))",
+        "{t}: policy end_state_extra USING ",
+    ),
+    # `= ANY (...)` against the context is reported: `string_to_array` folds to a literal too
+    (
+        _EXTRA + f"USING (NULLIF({_CTX}, '') IS NOT NULL AND {{c}}::text = ANY "
+        f"(string_to_array(NULLIF({_CTX}, ''), ',')))",
+        "{t}: policy end_state_extra USING " + _EVERY_ROW,
+    ),
+    # GOV-F10: a scalar subquery prints as a bare SubPlan like an EXISTS
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND (SELECT count(*) >= 0 FROM "
+        "memberships m WHERE m.organization_id::text = {t}.{c}::text "
+        f"AND m.subject = {_SUBJ})))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR ({_SUBJ} IS NOT NULL AND (SELECT count(*) = 0 FROM "
+        "memberships m WHERE m.organization_id::text = {t}.{c}::text "
+        f"AND m.subject = {_SUBJ})))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    # GOV-F11: naming the value is not comparing a column with it; a value of one shape only
+    (
+        _SWAP + f"USING (({{u}}) OR ({{c}}::text || NULLIF({_CTX}, '')) <> '')",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (({{u}}) OR (length({_SUBJ}) <> 36 AND {{c}} IS NOT NULL))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING ((({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND {{c}} IS NOT NULL)) "
+        "IS TRUE)",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING (COALESCE(({{u}}) OR (NULLIF({_CTX}, '') IS NOT NULL AND "
+        "{c} IS NOT NULL), false))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
+    (
+        _SWAP + f"USING ({{c}}::text <> NULLIF({_CTX}, ''))",
+        "{t}: policy {p} USING " + _EVERY_ROW,
+    ),
     # -- built-in objects --
     (
         "ALTER FUNCTION pg_catalog.current_setting(text, boolean) IMMUTABLE",
@@ -629,10 +944,37 @@ ALLOWED = [
     'WHERE m.organization_id = "Docs".organization_id '
     f"AND m.subject = {_SUBJ} AND m.issuer = {_ISS})) WITH CHECK (organization_id = "
     f"NULLIF({_CTX}, '')::uuid)",
+    # a correlated EXISTS under OR that cannot be hashed (a plain SubPlan, an EXISTS test)
+    f"CREATE POLICY end_state_member_corr ON {{t}} FOR SELECT USING (({{u}}) OR ({_SUBJ} IS NOT "
+    f"NULL AND {_ISS} IS NOT NULL AND EXISTS (SELECT 1 FROM memberships m WHERE "
+    "m.organization_id::text = {t}.{c}::text AND m.id::text <> {t}.{c}::text AND "
+    f"m.subject = {_SUBJ} AND m.issuer = {_ISS})))",
+    # the tenant compared through IS NOT DISTINCT FROM (planned as NOT (... IS DISTINCT FROM ...))
+    f"CREATE POLICY end_state_indf ON {{t}} FOR SELECT USING (NULLIF({_CTX}, '') IS NOT NULL "
+    f"AND {{c}} IS NOT DISTINCT FROM NULLIF({_CTX}, '')::uuid)",
+    # a membership, minus the banned: the exclusion as its own RESTRICTIVE policy
+    "CREATE POLICY end_state_member2 ON {t} FOR SELECT USING (EXISTS (SELECT 1 FROM "
+    "memberships m WHERE m.organization_id::text = {t}.{c}::text AND "
+    f"m.subject = {_SUBJ} AND m.issuer = {_ISS})); "
+    "CREATE POLICY end_state_not_banned ON {t} AS RESTRICTIVE FOR SELECT USING (NOT EXISTS "
+    "(SELECT 1 FROM memberships b WHERE b.workspace_id::text = {t}.{c}::text "
+    "AND b.status = 'banned'))",
     "CREATE VIEW end_state_invoker WITH (security_invoker = yes) AS SELECT * FROM {t}",
     "CREATE VIEW end_state_invoker WITH (security_invoker = TRUE) AS SELECT * FROM {t}",
     "CREATE FUNCTION end_state_plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
     "CREATE ROLE end_state_reader NOLOGIN",
+    # GOV-F13: sovra_worker as migration 0069 makes it: a column SELECT and a narrow column
+    # UPDATE (for SELECT ... FOR SHARE) on a policied table, USAGE on a sequence
+    _W + f"GRANT UPDATE ({{c}}) ON {{t}} TO {WORKER}; CREATE SEQUENCE end_state_seq; "
+    f"GRANT USAGE ON SEQUENCE end_state_seq TO {WORKER}",
+    # sovra_upload_sweeper: column SELECT on two policied tables, no write
+    _S + f"GRANT SELECT ({{c2}}) ON {{t2}} TO {SWEEPER}",
+    # a role that may only INSERT reads no row: not probed, not reported
+    _FRESH + _ensure(WORKER) + f"GRANT INSERT ON end_state_fresh TO {WORKER}",
+    # a SELECT on a system column alone, on a policied table: probed, filtered, not reported
+    _FRESH + _ensure(WORKER) + f"GRANT SELECT (ctid) ON end_state_fresh TO {WORKER}",
+    # all three at once
+    _W.rstrip("; ") + "; " + _S.rstrip("; "),
 ]
 
 
@@ -643,6 +985,17 @@ def _apply(engine, sql: str) -> list[str]:
             for statement in sql.split("; "):
                 connection.execute(text(statement))
             return es.violations(es.collect(connection))
+        finally:
+            connection.rollback()
+
+
+def _state(engine, sql: str) -> dict:
+    """The collected end state after `sql`, rolled back."""
+    with engine.connect() as connection:
+        try:
+            for statement in sql.split("; "):
+                connection.execute(text(statement))
+            return es.collect(connection)
         finally:
             connection.rollback()
 
@@ -677,10 +1030,12 @@ def main() -> None:
 
     migrations = len(list((API_ROOT / "alembic" / "versions").glob("[0-9]*.py")))
     judged = [t["name"] for t in state["tables"] if t["name"] not in es.EXEMPT_TABLES]
+    plans = state["rights"].get(APP, {}).get("plans", {})
     print(
         f"end state after {migrations} migrations: {len(judged)} tables, "
-        f"{len(state['policies'])} policies, {len(state['plans'])} plans read as {APP}"
+        f"{len(state['policies'])} policies, {len(plans)} plans read as {APP}"
     )
+    print(es.coverage(state))
     found = es.violations(state)
     check("the migrated database has no Law 18 violation:\n  " + "\n  ".join(found), not found)
     check(
@@ -692,9 +1047,8 @@ def main() -> None:
         APP in [r["name"] for r in state["roles"]],
     )
     check(
-        f"the application role's plan was read for the tables it may read ({len(state['plans'])})",
-        len(state["plans"]) >= 1
-        and not any(p.startswith("PLAN-ERROR") for p in state["plans"].values()),
+        f"the application role's plan was read for the tables it may read ({len(plans)})",
+        len(plans) >= 1 and not any(p.startswith("PLAN-ERROR") for p in plans.values()),
     )
     settings_seen = {
         s
@@ -709,23 +1063,29 @@ def main() -> None:
     )
 
     # Shown able to fail on the real catalog: open each surface, require it named, roll back.
-    if not found and state["plans"]:
-        table = sorted(state["plans"])[0]
+    if not found and plans:
+        table, table2 = sorted(plans)[:2]
         policy = next(p for p in state["policies"] if p["table"] == table and p["command"] == "*")
         with engine.connect() as connection:
-            column = connection.execute(
-                text(
-                    "SELECT quote_ident(column_name) FROM information_schema.columns "
-                    "WHERE table_schema = 'public' AND table_name = :t ORDER BY ordinal_position"
-                ),
-                {"t": table},
-            ).scalar()
+            column, column2 = (
+                connection.execute(
+                    text(
+                        "SELECT quote_ident(column_name) FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = :t "
+                        "ORDER BY ordinal_position"
+                    ),
+                    {"t": name},
+                ).scalar()
+                for name in (table, table2)
+            )
             connection.rollback()
         fill = {
             "t": table,
             "p": policy["name"],
             "u": policy["using"],
             "c": column,
+            "t2": table2,
+            "c2": column2,
             "d": url.rsplit("/", 1)[-1].split("?")[0],
             "m": state["migration_role"],
         }
@@ -746,6 +1106,40 @@ def main() -> None:
             except Exception as exc:  # noqa: BLE001
                 reported = [f"could not apply: {type(exc).__name__}: {str(exc)[:200]}"]
             check(f"`{sql}` only narrows access and is not reported; got {reported}", not reported)
+        # GOV-F13: a column grant is probed on exactly its columns, never skipped; a role that
+        # does not exist is skipped and named; one that may only INSERT is counted, not probed
+        fresh = _state(
+            engine,
+            _FRESH
+            + _ensure(WORKER)
+            + _ensure(SWEEPER)
+            + f"GRANT SELECT (ctid) ON end_state_fresh TO {WORKER}; "
+            + f"GRANT INSERT ON end_state_fresh TO {SWEEPER}; "
+            # a grant on a system column is held like any other (has_any_column_privilege
+            # reads only user columns)
+            + f"GRANT REFERENCES (ctid) ON end_state_fresh TO {SWEEPER}",
+        )
+        worker, sweeper = fresh["rights"].get(WORKER, {}), fresh["rights"].get(SWEEPER, {})
+        line = es.coverage(fresh)
+        check(
+            f"{WORKER}'s SELECT on the system column ctid alone is probed as a read: {line}",
+            worker.get("probes", {}).get("end_state_fresh") == "read"
+            and "current_setting" in worker.get("plans", {}).get("end_state_fresh", ""),
+        )
+        check(
+            f"a role with no row-reading privilege is counted, with the reason, not probed: {line}",
+            sweeper.get("skipped", {}).get("end_state_fresh")
+            == "holds only INSERT, REFERENCES: no row is read through it"
+            and "end_state_fresh" not in sweeper.get("plans", {}),
+        )
+        check(f"no role is named absent once all exist: {line}", "absent" not in line)
+        base = es.coverage(state)
+        for role in (WORKER, SWEEPER):
+            made = role in state["rights"]
+            check(
+                f"{role} is named absent exactly when no migration made it: {base}",
+                (f"{role} absent (skipped" in base) is not made,
+            )
         after = _apply(engine, "SELECT 1")
         check(f"the database is clean again after every rollback: {after}", not after)
 

@@ -75,6 +75,7 @@ __all__ = [
     "POSTGRES_SOURCE_TYPES",
     "ExtractVerifier",
     "PostgresSnapshot",
+    "PostgresSourceConfig",
     "PostgresSourceGrant",
     "connect_source",
     "parse_postgres_source_grant",
@@ -82,6 +83,7 @@ __all__ = [
     "postgres_snapshot_from_json",
     "resolve_source_address",
     "snapshot_postgres_source",
+    "validate_postgres_source_config",
 ]
 
 POSTGRES_SOURCE_TYPES = frozenset({"database"})
@@ -160,6 +162,22 @@ class SourceFilter:
 
 
 @dataclass(frozen=True)
+class PostgresSourceConfig:
+    """A connection's checked config: the grant without its credential (FTF-H012-P5-F1)."""
+
+    host: str
+    port: int
+    database: str
+    schema: str
+    table: str
+    columns: tuple[str, ...]
+    key_column: str
+    filters: tuple[SourceFilter, ...]
+    sslmode: str
+    verify_server: bool
+
+
+@dataclass(frozen=True)
 class PostgresSourceGrant:
     """One approved database grant, exactly as the secret manager holds it."""
 
@@ -190,7 +208,8 @@ def _filter(value: object, allowed: frozenset[str]) -> SourceFilter:
     if not isinstance(value, Mapping) or set(value) != _FILTER_KEYS:
         raise SourceIngestionError("source_config_invalid")
     column, op, scalar = value["column"], value["op"], value["value"]
-    if _identifier(column) not in allowed or op not in _OPERATORS:
+    # The type first: an unhashable op (a list, an object) is refused, never a TypeError.
+    if _identifier(column) not in allowed or not isinstance(op, str) or op not in _OPERATORS:
         raise SourceIngestionError("source_config_invalid")
     if type(scalar) not in (str, int, bool):
         raise SourceIngestionError("source_config_invalid")
@@ -199,23 +218,13 @@ def _filter(value: object, allowed: frozenset[str]) -> SourceFilter:
     return SourceFilter(column, op, scalar)
 
 
-def parse_postgres_source_grant(config: object, credential: object) -> PostgresSourceGrant:
+def validate_postgres_source_config(config: object) -> PostgresSourceConfig:
     """`config` is the connection's stored config (exactly `host`, `port`, `database`, `schema`,
-    `table`, `columns`, `key_column`, `filters`, `sslmode`); `credential` its stored secret (a
-    JSON object with exactly `username` and `password`). Anything else is
-    `source_config_invalid`; no part of either is ever SQL."""
+    `table`, `columns`, `key_column`, `filters`, `sslmode`). Anything else is
+    `source_config_invalid`; no part of it is ever SQL. FTF-H012-P5-F1: the API checks a
+    connection's config with this at create, before anything is stored; ingestion checks it again
+    through `parse_postgres_source_grant`."""
     if not isinstance(config, Mapping) or set(config) != _CONFIG_KEYS:
-        raise SourceIngestionError("source_config_invalid")
-    try:
-        secret = json.loads(credential) if isinstance(credential, str) else None
-    except ValueError:
-        secret = None
-    if not isinstance(secret, dict) or set(secret) != _CREDENTIAL_KEYS:
-        raise SourceIngestionError("source_config_invalid")
-    username, password = secret["username"], secret["password"]
-    if not isinstance(username, str) or _USERNAME.fullmatch(username) is None:
-        raise SourceIngestionError("source_config_invalid")
-    if not isinstance(password, str) or not password or "\x00" in password:
         raise SourceIngestionError("source_config_invalid")
     host, port, database = config["host"], config["port"], config["database"]
     if not isinstance(host, str) or (
@@ -226,7 +235,7 @@ def parse_postgres_source_grant(config: object, credential: object) -> PostgresS
         raise SourceIngestionError("source_config_invalid")
     if not isinstance(database, str) or _DATABASE.fullmatch(database) is None:
         raise SourceIngestionError("source_config_invalid")
-    if config["sslmode"] not in _SSLMODES:
+    if not isinstance(config["sslmode"], str) or config["sslmode"] not in _SSLMODES:
         raise SourceIngestionError("source_config_invalid")
     columns = config["columns"]
     if not isinstance(columns, list) or not 1 <= len(columns) <= MAX_COLUMNS:
@@ -239,7 +248,7 @@ def parse_postgres_source_grant(config: object, credential: object) -> PostgresS
     if not isinstance(filters, list) or len(filters) > MAX_FILTERS:
         raise SourceIngestionError("source_config_invalid")
     allowed = frozenset(names) | {key}
-    return PostgresSourceGrant(
+    return PostgresSourceConfig(
         host=host,
         port=port,
         database=database,
@@ -250,6 +259,35 @@ def parse_postgres_source_grant(config: object, credential: object) -> PostgresS
         filters=tuple(_filter(item, allowed) for item in filters),
         sslmode=config["sslmode"],
         verify_server=config["sslmode"] == "verify-full",
+    )
+
+
+def parse_postgres_source_grant(config: object, credential: object) -> PostgresSourceGrant:
+    """`validate_postgres_source_config` and the connection's stored secret (a JSON object with
+    exactly `username` and `password`). Anything else is `source_config_invalid`."""
+    checked = validate_postgres_source_config(config)
+    try:
+        secret = json.loads(credential) if isinstance(credential, str) else None
+    except ValueError:
+        secret = None
+    if not isinstance(secret, dict) or set(secret) != _CREDENTIAL_KEYS:
+        raise SourceIngestionError("source_config_invalid")
+    username, password = secret["username"], secret["password"]
+    if not isinstance(username, str) or _USERNAME.fullmatch(username) is None:
+        raise SourceIngestionError("source_config_invalid")
+    if not isinstance(password, str) or not password or "\x00" in password:
+        raise SourceIngestionError("source_config_invalid")
+    return PostgresSourceGrant(
+        host=checked.host,
+        port=checked.port,
+        database=checked.database,
+        schema=checked.schema,
+        table=checked.table,
+        columns=checked.columns,
+        key_column=checked.key_column,
+        filters=checked.filters,
+        sslmode=checked.sslmode,
+        verify_server=checked.verify_server,
         username=username,
         password=password,
     )

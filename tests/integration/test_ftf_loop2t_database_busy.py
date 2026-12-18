@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""FTF-LOOP-2-T -- a bounded lock wait in the API process, on a real uvicorn server and a real
+PostgreSQL 16 (as sovra_app).
+
+M  the REAL `app.main.create_app()` (fresh process, non-production settings, its database URL
+   pointed at this PostgreSQL): every session of its engine runs under `lock_timeout` = 5 s
+   (`SHOW lock_timeout` on a connection of that engine), and the app carries the database_busy
+   handlers -- the wiring itself, not a copy of it.
+L  a row lock held by another transaction for longer than the bound: a PATCH that must update
+   that row answers 503 `database_busy` with `Retry-After: 5` in about 5 s (never a 500, never a
+   hang); the row is unchanged; once the lock is released the same PATCH succeeds (200).
+P  the pool exhausted (an engine of one connection, pool_timeout 2 s, the API's lock options):
+   while the one connection waits on the held lock, another organization's request on the same
+   route (target create, which runs off the event loop since FTF-LOOP1B3) gets no connection and
+   answers 503 `database_busy` within the pool bound -- never a hang; the waiting create (blocked
+   on another transaction's uncommitted insert of the same display name) answers 503
+   `database_busy` at the lock bound, and succeeds once that transaction is gone.
+
+Requires SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD.
+Run: python3 tests/integration/test_ftf_loop2t_database_busy.py
+"""
+
+from __future__ import annotations
+
+import http.client
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+from fastapi import FastAPI, Request  # noqa: E402
+from packages.security.boundary_database import create_platform_engine  # noqa: E402
+from sqlalchemy import create_engine, text  # noqa: E402
+from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+
+from app.auth.membership_store import build_role_lookup, grant_membership  # noqa: E402
+from app.auth.organization_workspace_schema import Organization, Workspace  # noqa: E402
+from app.auth.rbac_middleware import AuthenticatedPrincipal  # noqa: E402
+from app.db.database_busy import (  # noqa: E402
+    api_engine_connect_args,
+    install_database_busy_handler,
+)
+from app.projects.project_schema import Project  # noqa: E402
+from app.target_connectors.target_application_connection_routes import (  # noqa: E402
+    build_target_application_connection_router,
+)
+
+CID = "FTF-LOOP-2-T"
+# CI selection (scripts/ci_policy.py reads dotted module names from the files a job runs).
+EXERCISES = (
+    "apps.api.app.db.database_busy",
+    "apps.api.app.main",
+)
+FAILURES: list[str] = []
+HERE = Path(__file__).resolve().parent
+ISSUER = "https://idp.loop2t.example"
+HOLD_S = 8.0
+
+
+def _load(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name[:-3], HERE / name)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+p1 = _load("test_ftf_0501_p1_dataset_uploads.py")
+
+
+def check(description: str, condition: object) -> None:
+    print(f"{'ok  ' if condition else 'FAIL'} [{CID}] {description}", flush=True)
+    if not condition:
+        FAILURES.append(description)
+
+
+def principal_from_header(request: Request) -> AuthenticatedPrincipal | None:
+    subject = request.headers.get("x-subject")
+    return AuthenticatedPrincipal(issuer=ISSUER, subject=subject) if subject else None
+
+
+def request(
+    port: int, method: str, path: str, *, subject: str, body: object = None, timeout: float = 30
+) -> tuple[Any, Any, dict[str, str], float]:
+    started = time.monotonic()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request(
+            method,
+            path,
+            body=None if body is None else json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "X-Subject": subject},
+        )
+        response = conn.getresponse()
+        raw = response.read()
+        headers = {k.lower(): v for k, v in response.getheaders()}
+        try:
+            payload: Any = json.loads(raw or b"null")
+        except ValueError:
+            payload = raw[:120]
+        return response.status, payload, headers, time.monotonic() - started
+    except TimeoutError:
+        return "timeout", None, {}, time.monotonic() - started
+    finally:
+        conn.close()
+
+
+_MAIN_ENV = {
+    "SOVRA_ENVIRONMENT": "staging",
+    "SOVRA_LITELLM_GATEWAY_URL": "https://litellm.internal.example",
+    "SOVRA_PRIVACY_POLICY": "standard",
+    "SOVRA_TLS_VERIFY": "true",
+    "SOVRA_MAX_TRAINING_BUDGET_USD": "500.00",
+    "SOVRA_LITELLM_API_KEY_SECRET_REF": "vault://sovra/litellm-api-key",
+    "SOVRA_DATABASE_PASSWORD_SECRET_REF": "openbao://sovra/db-password",
+    "SOVRA_OIDC_ISSUER": "http://idp.internal.example",
+    "SOVRA_OIDC_CLIENT_ID": "sovra-factory",
+    "SOVRA_OIDC_CLIENT_SECRET_REF": "vault://sovra/oidc-client-secret",
+    "SOVRA_OIDC_REDIRECT_URI": "http://factory.internal.example/auth/callback",
+    "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": "http://idp.internal.example/authorize",
+    "SOVRA_OIDC_TOKEN_ENDPOINT": "http://idp.internal.example/token",
+    "SOVRA_OIDC_JWKS_URI": "http://idp.internal.example/jwks",
+    "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": "vault://sovra/session-signing-key",
+    "SOVRA_OIDC_ALLOWED_ORIGIN": "http://factory.internal.example",
+    "SOVRA_OIDC_CLIENT_SECRET_VALUE": "not-a-real-secret",
+    "SOVRA_SESSION_SIGNING_KEY_VALUE": "not-a-real-signing-key",
+}
+_MAIN_SCRIPT = f"""
+import gc, json, sys
+sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / "apps" / "api")!r}]
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeoutError
+from app.main import create_app
+app = create_app()
+engines = [o for o in gc.get_objects() if isinstance(o, Engine)]
+settings = []
+for engine in engines:
+    with engine.connect() as conn:
+        settings.append(conn.exec_driver_sql("SHOW lock_timeout").scalar())
+print(json.dumps({{
+    "engines": len(engines),
+    "lock_timeouts": settings,
+    "handlers": sorted(
+        k.__name__ for k in app.exception_handlers if k in (DBAPIError, PoolTimeoutError)
+    ),
+}}))
+"""
+
+
+def part_m(app_url: str) -> None:
+    base = {k: v for k, v in os.environ.items() if k != "SOVRA_PRIVATE_BOUNDARY"}
+    proc = subprocess.run(
+        [sys.executable, "-c", _MAIN_SCRIPT],
+        env={**base, **_MAIN_ENV, "SOVRA_DATABASE_URL": app_url},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    try:
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        got = {"error": (proc.stderr or proc.stdout)[-300:]}
+    check(
+        f"M the real create_app(): its engine runs under lock_timeout 5 s and the app answers a "
+        f"busy database with its handlers ({got})",
+        got.get("engines") == 1
+        and got.get("lock_timeouts") == ["5s"]
+        and got.get("handlers") == ["DBAPIError", "TimeoutError"],
+    )
+
+
+def main() -> None:
+    migration_url = p1._required_env("SOVRA_DATABASE_URL")
+    app_password = p1._required_env("SOVRA_APP_DB_PASSWORD")
+    result = p1._alembic(["upgrade", "head"], migration_url)
+    check(f"alembic upgrade head ({result.stderr[-200:]})", result.returncode == 0)
+    if result.returncode == 0:
+        app_url = p1._app_role_url(migration_url, app_password)
+        part_m(app_url)
+        _run(migration_url, app_url)
+    _finish()
+
+
+def _seed(owner: Any, suffix: str) -> tuple[uuid.UUID, uuid.UUID, str]:
+    with Session(owner) as session:
+        org = Organization(name=f"LT {suffix}", slug=f"lt-{suffix}")
+        session.add(org)
+        session.flush()
+        space = Workspace(organization_id=org.id, name="Main", slug="main")
+        session.add(space)
+        session.flush()
+        project = Project(
+            organization_id=org.id,
+            workspace_id=space.id,
+            name="lt",
+            project_type="generic_model_tuning",
+            status="active",
+            security_profile="standard",
+            row_version=1,
+            created_by="seed",
+        )
+        session.add(project)
+        session.flush()
+        grant_membership(
+            session,
+            organization_id=org.id,
+            issuer=ISSUER,
+            subject=f"admin-{suffix}",
+            role="organization_admin",
+        )
+        session.commit()
+        return org.id, project.id, f"admin-{suffix}"
+
+
+def _app(factory: Any) -> FastAPI:
+    app = FastAPI()
+    install_database_busy_handler(app)
+    app.include_router(
+        build_target_application_connection_router(
+            factory,
+            secret_manager_config_factory=lambda: None,
+            principal_resolver=principal_from_header,
+            role_lookup=build_role_lookup(factory),
+        )
+    )
+    return app
+
+
+class RowLock:
+    """Another transaction (the migration owner, inside the row's tenant) holds a row lock on one
+    target connection until released."""
+
+    def __init__(self, owner: Any, org_id: uuid.UUID, connection_id: str) -> None:
+        self.conn = owner.connect()
+        self.tx = self.conn.begin()
+        self.conn.execute(
+            text("SELECT set_config('app.current_organization_id', :o, true)"), {"o": str(org_id)}
+        )
+        locked = self.conn.execute(
+            text("SELECT id FROM target_application_connections WHERE id = :i FOR UPDATE"),
+            {"i": connection_id},
+        ).all()
+        assert len(locked) == 1, locked
+
+    def release(self) -> None:
+        self.tx.rollback()
+        self.conn.close()
+
+
+class PendingInsert:
+    """Another transaction (the migration owner, inside the tenant) inserts a connection with a
+    display name and holds it uncommitted: a create of the same name must wait on that
+    transaction (the unique index), a lock wait like any other."""
+
+    def __init__(self, owner: Any, org_id: uuid.UUID, project_id: uuid.UUID, name: str) -> None:
+        self.conn = owner.connect()
+        self.tx = self.conn.begin()
+        self.conn.execute(
+            text("SELECT set_config('app.current_organization_id', :o, true)"), {"o": str(org_id)}
+        )
+        self.conn.execute(
+            text(
+                "INSERT INTO target_application_connections (id, organization_id, project_id, "
+                "connector_type, display_name, repository_identity, created_by) VALUES "
+                "(:i, :o, :p, 'local_repository', :n, 'acme/local', 'seed')"
+            ),
+            {"i": str(uuid.uuid4()), "o": str(org_id), "p": str(project_id), "n": name},
+        )
+
+    def release(self) -> None:
+        self.tx.rollback()
+        self.conn.close()
+
+
+def _create(port: int, targets: str, admin: str, name: str) -> str:
+    status, made, _h, _t = request(
+        port,
+        "POST",
+        targets,
+        subject=admin,
+        body={
+            "connector_type": "local_repository",
+            "display_name": name,
+            "repository_identity": "acme/local",
+        },
+    )
+    assert status == 201, (status, made)
+    return str(made["id"])
+
+
+def _name_of(owner: Any, org_id: uuid.UUID, connection_id: str) -> str:
+    with owner.connect() as conn:
+        conn.execute(
+            text("SELECT set_config('app.current_organization_id', :o, false)"), {"o": str(org_id)}
+        )
+        return str(
+            conn.execute(
+                text("SELECT display_name FROM target_application_connections WHERE id = :i"),
+                {"i": connection_id},
+            ).scalar_one()
+        )
+
+
+def _run(migration_url: str, app_url: str) -> None:
+    owner = create_engine(migration_url)
+    suffix = uuid.uuid4().hex[:8]
+    org_id, project_id, admin = _seed(owner, suffix)
+    other_org, other_project, other_admin = _seed(owner, f"{suffix}b")
+    targets = f"/api/v1/organizations/{org_id}/projects/{project_id}/target-connections"
+    other_targets = f"/api/v1/organizations/{other_org}/projects/{other_project}/target-connections"
+
+    # L: the API's own engine options (the same call main.py makes), default pool.
+    api_engine = create_platform_engine(app_url, connect_args=api_engine_connect_args())
+    with p1._running_app(_app(sessionmaker(bind=api_engine))) as base:
+        port = int(base.rsplit(":", 1)[1])
+        first = f"lt-first-{suffix}"
+        connection = _create(port, targets, admin, first)
+        lock = RowLock(owner, org_id, connection)
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                patching = pool.submit(
+                    request,
+                    port,
+                    "PATCH",
+                    f"{targets}/{connection}",
+                    subject=admin,
+                    body={"display_name": f"lt-renamed-{suffix}"},
+                )
+                status, answer, headers, elapsed = patching.result(timeout=60)
+            check(
+                f"L a PATCH waiting on a row lock held past the bound answers {status} {answer} "
+                f"Retry-After={headers.get('retry-after')} after {elapsed:.1f}s (lock held "
+                f"{HOLD_S:.0f}s)",
+                status == 503
+                and answer == {"detail": "database_busy"}
+                and headers.get("retry-after") == "5"
+                and 4.5 <= elapsed < 7.5,
+            )
+            remaining = HOLD_S - elapsed - 0.5
+            if remaining > 0:
+                time.sleep(remaining)
+        finally:
+            lock.release()
+        check(
+            f"L the refused PATCH changed nothing ({_name_of(owner, org_id, connection)!r})",
+            _name_of(owner, org_id, connection) == first,
+        )
+        status, answer, _h, elapsed = request(
+            port,
+            "PATCH",
+            f"{targets}/{connection}",
+            subject=admin,
+            body={"display_name": f"lt-renamed-{suffix}"},
+        )
+        check(
+            f"L once the lock is released the same PATCH succeeds ({status} in {elapsed:.2f}s)",
+            status == 200 and elapsed < 2.0,
+        )
+
+    # P: the pool exhausted -- one connection, a 2 s pool bound, the API's lock options.
+    small = create_platform_engine(
+        app_url,
+        connect_args=api_engine_connect_args(),
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=2,
+    )
+    with p1._running_app(_app(sessionmaker(bind=small))) as base:
+        port = int(base.rsplit(":", 1)[1])
+        racing = f"lt-pending-{suffix}"
+        pending = PendingInsert(owner, org_id, project_id, racing)
+        create_body = {
+            "connector_type": "local_repository",
+            "display_name": racing,
+            "repository_identity": "acme/local",
+        }
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                holding = pool.submit(
+                    request, port, "POST", targets, subject=admin, body=create_body
+                )
+                time.sleep(1.0)
+                status, answer, headers, elapsed = request(
+                    port,
+                    "POST",
+                    other_targets,
+                    subject=other_admin,
+                    body={**create_body, "display_name": f"lt-other2-{suffix}"},
+                )
+                check(
+                    f"P with the only connection waiting on a lock, another organization's create "
+                    f"gets no connection: {status} {answer} "
+                    f"Retry-After={headers.get('retry-after')} in {elapsed:.1f}s (pool bound 2s)",
+                    status == 503
+                    and answer == {"detail": "database_busy"}
+                    and headers.get("retry-after") == "5"
+                    and elapsed < 4.0,
+                )
+                status, answer, _h, elapsed = holding.result(timeout=60)
+                check(
+                    f"P the create holding the connection answers {status} {answer} at the lock "
+                    f"bound ({elapsed:.1f}s after it started)",
+                    status == 503 and answer == {"detail": "database_busy"} and elapsed < 7.5,
+                )
+        finally:
+            pending.release()
+        status, answer, _h, _t = request(port, "POST", targets, subject=admin, body=create_body)
+        check(
+            f"P once the other transaction is gone the same create succeeds ({status})",
+            status == 201,
+        )
+    small.dispose()
+    api_engine.dispose()
+    threading.Event().wait(0)
+
+
+def _finish() -> None:
+    if FAILURES:
+        print(f"{CID} database busy: {len(FAILURES)} failed")
+        for failure in FAILURES:
+            print("  FAIL " + failure)
+        sys.exit(1)
+    print(f"{CID} database busy: all checks passed")
+
+
+if __name__ == "__main__":
+    main()

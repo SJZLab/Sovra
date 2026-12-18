@@ -40,6 +40,8 @@ import {
   uiError,
   useSingleFlight,
   type UiError,
+  isDatabaseBusy,
+  serverError,
 } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
 import { Malformed, Refused, detailOf, must, refusalOf, send, type Refusal } from "./review_http";
@@ -627,6 +629,15 @@ function ReviewInner({
         const code = detailOf(reply.body);
         if (code === "review_version_conflict") {
           alert(tr("conflict"), "", "conflict");
+        } else if (!(code && reviewError(code, locale)) && isDatabaseBusy(reply.status, code)) {
+          // FTF-LOOP-2-T-W: a busy database is the shared busy text with its next step.
+          const server = serverError(reply.status, code, locale);
+          alert(
+            `${tr("failedRespond")} ${server.message}`,
+            server.recoveryText ?? "",
+            "refused",
+            null,
+          );
         } else {
           const text = code ? reviewError(code, locale) : null;
           alert(
@@ -689,6 +700,12 @@ function ReviewInner({
     // is the whole message (the raw code is not repeated to the user).
     const showCode = !!r.code && !!text && !isRbacCode(r.code);
     const kind = kindForStatus(r.status);
+    // FTF-LOOP-2-T-W: a busy database is the shared busy text, which names its own next step -- no
+    // "unexpected answer" and no code reference. Every other answer keeps this screen's wording.
+    const server =
+      !text && !r.blocking && isDatabaseBusy(r.status, r.code)
+        ? serverError(r.status, r.code, locale)
+        : null;
     return (
       <div data-testid={testId} data-kind={r.blocking ? "blocked" : "error"}>
         {r.blocking ? (
@@ -703,10 +720,14 @@ function ReviewInner({
           </p>
         ) : (
           <AlertMessage
-            error={uiError(
-              `${tr(lead)} ${reason}${showCode ? ` (${r.code})` : ""}`,
-              !text && kind === "retry" ? "verify-state" : kind,
-            )}
+            error={
+              server
+                ? { ...server, message: `${tr(lead)} ${server.message}` }
+                : uiError(
+                    `${tr(lead)} ${reason}${showCode ? ` (${r.code})` : ""}`,
+                    !text && kind === "retry" ? "verify-state" : kind,
+                  )
+            }
             locale={locale}
           />
         )}
@@ -714,7 +735,7 @@ function ReviewInner({
           text.next ? (
             <p data-testid={`${testId}-next`}>{text.next}</p>
           ) : null
-        ) : r.code ? (
+        ) : r.code && !server ? (
           refLine(`${testId}-next`, "unexpectedNext", r.code)
         ) : null}
         <Button data-testid={`${testId}-reload`} busy={busy} onClick={retry}>

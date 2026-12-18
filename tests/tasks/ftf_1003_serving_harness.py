@@ -107,6 +107,13 @@ class FixedSecret:
     def resolve(self, reference: str) -> str:
         return os.environ["FTF1003_TEST_API_KEY"]
 
+    def deployment_key(self, reference: str, deployment_id: str) -> tuple[str, str]:
+        head, _, field = reference.rpartition("/")
+        return f"{head}/deployments/{deployment_id}/{field}", self.resolve(reference)
+
+    def delete(self, reference: str) -> None:
+        return None
+
 
 def ftf_1005_problems(report: Any) -> list[str]:
     """FTF-1005's real-engine row, as checks on one fresh probe round (a new ServingHealthChecks):
@@ -145,6 +152,21 @@ if __name__ == "__main__":
         host.apps = t5.nv.CommandResult(0, os.environ["FTF1003_COMPUTE_APPS"], "")
     if "FTF1003_GPU_LIST" in os.environ:
         host.gpus = t5.nv.CommandResult(0, os.environ["FTF1003_GPU_LIST"], "")
+    gateway_options: dict[str, Any] = {}
+    if os.environ.get("FTF1006_TEST_GATEWAY_PORT"):
+        # FTF-1006-P3a-F2 (ADV-4): the live proof's LiteLLM proxy listens on loopback, which the
+        # production default policy refuses; HERE only, the gateway calls of this process (the
+        # unregister that ends a start) get a policy admitting that one loopback port
+        import ipaddress
+
+        from packages.security.url_policy import ConnectionPolicy
+
+        gateway_options["policy"] = ConnectionPolicy(
+            name="ftf1006-test-loopback-gateway",
+            allowed_schemes=frozenset({"https"}),
+            allowed_ports=frozenset({int(os.environ["FTF1006_TEST_GATEWAY_PORT"])}),
+            explicit_private_allowlist=(ipaddress.ip_network("127.0.0.0/8"),),
+        )
     raise SystemExit(
         main(
             sys.argv[1:],
@@ -153,5 +175,6 @@ if __name__ == "__main__":
             # the fixed test key when one is given; otherwise the CLI's real OpenBao source
             secrets_source=FixedSecret() if "FTF1003_TEST_API_KEY" in os.environ else None,
             controller_options=options,
+            gateway_options=gateway_options,
         )
     )
