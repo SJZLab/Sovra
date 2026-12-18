@@ -20,9 +20,10 @@ store stand-in (the FTF-0706 fixture store behind a loopback HTTP server).
   - C (`training-job prepare` through `workers.training.__main__.main`, the fetch seam left at
     None as in production): declared on `training` -> PREPARED, every request through the
     boundary on `training` only; no boundary, nothing declared, declared on `data` only, another
-    port, another host spelling -> BLOCKED `artifact_location_denied`, no request reached the
-    store, no beat, nothing left; a store whose host resolves outside its declared network and a
-    store that answers with a redirect to another host are refused (FTF-H006 stays in the path);
+    port, another scheme (either way), another host spelling -> BLOCKED
+    `artifact_location_denied`, no request reached the store, no beat, nothing left; a store
+    whose host resolves outside its declared network and a store that answers with a redirect
+    to another host are refused (FTF-H006 stays in the path);
   - V (`verify_base_artifact`, the function `preflight-calibration` and `record-auto-inputs`
     call, with no policy): the same routed / refused pair, and both commands pass no policy of
     their own.
@@ -275,6 +276,11 @@ def policy_suite() -> None:
             connection(),
         ),
         (
+            "P8b declared on training over http, asked over https (the reverse of P8)",
+            boundary(training=[endpoint()]),
+            connection(scheme="https"),
+        ),
+        (
             "P9 declared as `localhost`, asked as 127.0.0.1",
             boundary(training=[endpoint(host="localhost")]),
             connection(),
@@ -435,6 +441,19 @@ def command_suite() -> None:
             boundary(training=[endpoint(port=PORT + 1)]),
             [],
             shape,
+        )
+        refused(
+            "C7b declared on training over https, the worker configured with http",
+            boundary(training=[endpoint(scheme="https")]),
+            [],
+            shape,
+        )
+        refused(
+            "C7c declared on training over http, the worker configured with https",
+            boundary(training=[endpoint()]),
+            [],
+            shape,
+            scheme="https",
         )
         refused(
             "C8 declared as `localhost`, the worker configured with 127.0.0.1",

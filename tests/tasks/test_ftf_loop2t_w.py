@@ -1,6 +1,7 @@
 """FTF-LOOP-2-T-W task proof (no database): the ingestion step records a busy database as such.
 
-A step whose work hits a busy database -- a lock wait past the API's bound (SQLSTATE 55P03) or no
+A step whose work hits a busy database -- a lock wait past the API's bound (SQLSTATE 55P03), a
+statement cancelled at its bound (57014, FTF-LOOP-2-T-F3), or no
 free pooled connection (`sqlalchemy.exc.TimeoutError`) -- is recorded `blocked` (transient) with
 the code `database_busy` and a retry after one lock-wait bound (`not_before`), so the ingestion
 panel retries it on its own; never `failed` (Law 17). Any other unexpected error is still
@@ -103,6 +104,12 @@ def _step(raised: BaseException) -> dict[str, Any]:
 def main() -> int:
     busy: tuple[tuple[str, BaseException], ...] = (
         ("a lock wait past the bound (55P03)", OperationalError("UPDATE", {}, _Driver("55P03"))),
+        # FTF-LOOP-2-T-F3 (pre-review A1 of FTF-LOOP-2-T-F1): a statement cancelled at the API's
+        # statement_timeout is the same busy database.
+        (
+            "a statement cancelled at the bound (57014)",
+            OperationalError("UPDATE", {}, _Driver("57014")),
+        ),
         ("no free pooled connection", PoolTimeoutError("QueuePool limit reached")),
     )
     for label, exc in busy:

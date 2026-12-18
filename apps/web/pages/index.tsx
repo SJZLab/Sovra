@@ -1,9 +1,10 @@
 import Head from "next/head";
 import { useRouter } from "next/router";
-import { useEffect, type ReactElement } from "react";
+import { useEffect, useState, type ReactElement } from "react";
 
 import { OidcLoginButton } from "../components/identity-and-tenancy/oidc_login";
-import { Button, Field, dirFor, phrase, resolveLocale } from "../components/ui";
+import { Banner, Button, Field, dirFor, phrase, resolveLocale } from "../components/ui";
+import { DATABASE_BUSY, serverFailureText } from "../components/ui/errors";
 import type { Locale } from "../components/ui/phrases";
 import {
   JOURNEYS,
@@ -93,6 +94,11 @@ function JourneyForm({ journey: j, locale }: { journey: Journey; locale: Locale 
   );
 }
 
+// FTF-LOOP-2-T-F3: the `login` values the API's sign-in callback sends the browser back with. A
+// closed list: any other value shows nothing and is never echoed onto the page.
+const LOGIN_NOTICES: readonly string[] = [DATABASE_BUSY];
+const LOGIN_PARAM = "login";
+
 // Front door (CLAUDE.md Law 6): "/" is where a user starts. Each journey is a form here.
 // FTF-WEB-LOCALE: the door itself is bilingual. Its language is the same `lang` parameter the
 // journeys read (only "ar" selects Arabic), it sets <html lang dir>, and the two language links
@@ -106,6 +112,19 @@ export default function Home(): ReactElement {
     document.documentElement.lang = locale;
     document.documentElement.dir = dir;
   }, [locale, dir]);
+  // FTF-LOOP-2-T-F3: a sign-in that met a busy database lands here with `login=database_busy`.
+  // The notice is kept in state and the parameter is dropped from the address (a shallow replace,
+  // Next's own history.replaceState), so a refresh or a bookmark does not show a stale error.
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const loginValue = router.isReady ? first(router.query[LOGIN_PARAM]) : "";
+  useEffect(() => {
+    if (!router.isReady || !(LOGIN_PARAM in router.query)) return;
+    if (LOGIN_NOTICES.includes(loginValue)) setLoginNotice(loginValue);
+    const rest = Object.fromEntries(
+      Object.entries(router.query).filter(([key]) => key !== LOGIN_PARAM),
+    );
+    void router.replace({ pathname: "/", query: rest }, undefined, { shallow: true });
+  }, [router, loginValue]);
   return (
     <main lang={locale} dir={dir}>
       <Head>
@@ -132,6 +151,11 @@ export default function Home(): ReactElement {
       </nav>
       <section>
         <h2>{phrase("shellSignIn", locale)}</h2>
+        {loginNotice ? (
+          <Banner kind="error" locale={locale}>
+            {serverFailureText(503, DATABASE_BUSY, locale)}
+          </Banner>
+        ) : null}
         {apiBaseUrl ? (
           <OidcLoginButton apiBaseUrl={apiBaseUrl} locale={locale} />
         ) : (

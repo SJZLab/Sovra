@@ -3,18 +3,29 @@
 PostgreSQL 16 (as sovra_app).
 
 M  the REAL `app.main.create_app()` (fresh process, non-production settings, its database URL
-   pointed at this PostgreSQL): every session of its engine runs under `lock_timeout` = 5 s
-   (`SHOW lock_timeout` on a connection of that engine), and the app carries the database_busy
-   handlers -- the wiring itself, not a copy of it.
+   pointed at this PostgreSQL): every session of its engine runs under `lock_timeout` = 5 s and
+   `statement_timeout` = 30 s (FTF-LOOP-2-T-F1; `SHOW` on a connection of that engine), and the
+   app carries the database_busy handlers -- the wiring itself, not a copy of it.
 L  a row lock held by another transaction for longer than the bound: a PATCH that must update
    that row answers 503 `database_busy` with `Retry-After: 5` in about 5 s (never a 500, never a
    hang); the row is unchanged; once the lock is released the same PATCH succeeds (200).
+S  FTF-LOOP-2-T-F1: a statement past `statement_timeout` (the API's own connect options, the bounds
+   swapped for the test so the statement bound, 2 s, comes before the lock bound, 60 s): a PATCH
+   waiting on a held row lock is cancelled at 2 s (SQLSTATE 57014) and answers 503
+   `database_busy` with `Retry-After: 5`; the row is unchanged.
 P  the pool exhausted (an engine of one connection, pool_timeout 2 s, the API's lock options):
    while the one connection waits on the held lock, another organization's request on the same
    route (target create, which runs off the event loop since FTF-LOOP1B3) gets no connection and
    answers 503 `database_busy` within the pool bound -- never a hang; the waiting create (blocked
    on another transaction's uncommitted insert of the same display name) answers 503
    `database_busy` at the lock bound, and succeeds once that transaction is gone.
+
+C  FTF-LOOP-2-T-F3: the real OIDC sign-in callback (its router behind the database_busy handlers,
+   the real membership lookup on the app role; only the identity provider's token step is
+   stubbed): with the table locked by another transaction past the lock bound, and with the only
+   pooled connection taken, the callback answers 303 to the web origin's `/?login=database_busy`
+   (`allowed_origin`) with no session
+   cookie; once both are released the same sign-in succeeds (302 with a session cookie).
 
 Requires SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD.
 Run: python3 tests/integration/test_ftf_loop2t_database_busy.py
@@ -61,6 +72,7 @@ CID = "FTF-LOOP-2-T"
 EXERCISES = (
     "apps.api.app.db.database_busy",
     "apps.api.app.main",
+    "apps.api.app.auth.oidc_login",
 )
 FAILURES: list[str] = []
 HERE = Path(__file__).resolve().parent
@@ -146,12 +158,15 @@ from app.main import create_app
 app = create_app()
 engines = [o for o in gc.get_objects() if isinstance(o, Engine)]
 settings = []
+statements = []
 for engine in engines:
     with engine.connect() as conn:
         settings.append(conn.exec_driver_sql("SHOW lock_timeout").scalar())
+        statements.append(conn.exec_driver_sql("SHOW statement_timeout").scalar())
 print(json.dumps({{
     "engines": len(engines),
     "lock_timeouts": settings,
+    "statement_timeouts": statements,
     "handlers": sorted(
         k.__name__ for k in app.exception_handlers if k in (DBAPIError, PoolTimeoutError)
     ),
@@ -174,10 +189,12 @@ def part_m(app_url: str) -> None:
     except (IndexError, ValueError):
         got = {"error": (proc.stderr or proc.stdout)[-300:]}
     check(
-        f"M the real create_app(): its engine runs under lock_timeout 5 s and the app answers a "
+        f"M the real create_app(): its engine runs under lock_timeout 5 s and statement_timeout "
+        f"30 s, and the app answers a "
         f"busy database with its handlers ({got})",
         got.get("engines") == 1
         and got.get("lock_timeouts") == ["5s"]
+        and got.get("statement_timeouts") == ["30s"]
         and got.get("handlers") == ["DBAPIError", "TimeoutError"],
     )
 
@@ -191,7 +208,126 @@ def main() -> None:
         app_url = p1._app_role_url(migration_url, app_password)
         part_m(app_url)
         _run(migration_url, app_url)
+        part_c(migration_url, app_url)
     _finish()
+
+
+def part_c(migration_url: str, app_url: str) -> None:
+    from fastapi.testclient import TestClient
+
+    import app.auth.oidc_login as _oidc
+    from app.auth.membership_store import build_membership_status_lookup
+    from app.auth.oidc_settings import OidcSettings
+
+    oidc: Any = _oidc
+    owner = create_engine(migration_url)
+    suffix = uuid.uuid4().hex[:8]
+    _org, _project, subject = _seed(owner, f"c{suffix}")
+    settings = OidcSettings(
+        issuer=ISSUER,
+        client_id="factory",
+        client_secret_ref="secret://oidc/client-secret",
+        redirect_uri="http://testserver/auth/callback",
+        authorization_endpoint=f"{ISSUER}/authorize",
+        token_endpoint=f"{ISSUER}/token",
+        jwks_uri=f"{ISSUER}/jwks",
+        session_signing_key_secret_ref="secret://session/signing-key",
+        allowed_origin="http://localhost:3000",
+        post_login_redirect_path="/",
+        session_ttl_seconds=900,
+    )
+    claims = oidc.IdTokenClaims(
+        issuer=ISSUER,
+        subject=subject,
+        audience="factory",
+        expires_at=2_000_000_000,
+        email=None,
+        name=None,
+    )
+    replaced = {
+        "exchange_code_for_tokens": lambda *_a, **_k: {"id_token": "t"},
+        "fetch_jwks": lambda *_a, **_k: {},
+        "validate_id_token": lambda *_a, **_k: claims,
+    }
+    saved = {n: getattr(oidc, n) for n in replaced}
+    for n, v in replaced.items():
+        setattr(oidc, n, v)
+    # One pooled connection, a 2 s pool bound, the API's own lock and statement options.
+    small = create_platform_engine(
+        app_url,
+        connect_args=api_engine_connect_args(),
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=2,
+    )
+    try:
+        app = FastAPI()
+        install_database_busy_handler(app)
+        app.include_router(
+            oidc.build_oidc_login_router(
+                settings,
+                client_secret="s",
+                signing_key=b"k" * 32,
+                membership_lookup=build_membership_status_lookup(sessionmaker(bind=small)),
+            )
+        )
+        client = TestClient(app, base_url="https://testserver", raise_server_exceptions=False)
+
+        def sign_in() -> tuple[Any, float]:
+            login = client.get("/auth/login", follow_redirects=False)
+            query = login.headers["location"].split("?", 1)[1]
+            st = dict(kv.split("=", 1) for kv in query.split("&"))["state"]
+            started = time.monotonic()
+            got = client.get(f"/auth/callback?code=c&state={st}", follow_redirects=False)
+            return got, time.monotonic() - started
+
+        def session_set(got: Any) -> bool:
+            return any(c.startswith("sovra_session=") for c in got.headers.get_list("set-cookie"))
+
+        lock_conn = owner.connect()
+        lock_tx = lock_conn.begin()
+        lock_conn.execute(text("LOCK TABLE memberships IN ACCESS EXCLUSIVE MODE"))
+        try:
+            got, elapsed = sign_in()
+        finally:
+            lock_tx.rollback()
+            lock_conn.close()
+        check(
+            f"C with memberships locked past the lock bound the callback answers "
+            f"{got.status_code} -> {got.headers.get('location')} in {elapsed:.1f}s, "
+            f"session cookie {session_set(got)}",
+            got.status_code == 303
+            and got.headers.get("location") == "http://localhost:3000/?login=database_busy"
+            and not session_set(got)
+            and 4.5 <= elapsed < 8.0,
+        )
+        held = small.connect()
+        try:
+            got, elapsed = sign_in()
+        finally:
+            held.close()
+        check(
+            f"C with the only pooled connection taken the callback answers {got.status_code} -> "
+            f"{got.headers.get('location')} in {elapsed:.1f}s (pool bound 2s), session cookie "
+            f"{session_set(got)}",
+            got.status_code == 303
+            and got.headers.get("location") == "http://localhost:3000/?login=database_busy"
+            and not session_set(got)
+            and 1.5 <= elapsed < 4.0,
+        )
+        got, _elapsed = sign_in()
+        check(
+            f"C once both are released the same sign-in succeeds: {got.status_code} -> "
+            f"{got.headers.get('location')}, session cookie {session_set(got)}",
+            got.status_code == 302
+            and got.headers.get("location") == "http://localhost:3000/"
+            and session_set(got),
+        )
+    finally:
+        for n, v in saved.items():
+            setattr(oidc, n, v)
+        small.dispose()
+        owner.dispose()
 
 
 def _seed(owner: Any, suffix: str) -> tuple[uuid.UUID, uuid.UUID, str]:
@@ -369,6 +505,45 @@ def _run(migration_url: str, app_url: str) -> None:
             f"L once the lock is released the same PATCH succeeds ({status} in {elapsed:.2f}s)",
             status == 200 and elapsed < 2.0,
         )
+
+    # S: a statement cancelled at statement_timeout (FTF-LOOP-2-T-F1). The API's own connect
+    # options, with the bounds swapped so the statement bound fires first.
+    import app.db.database_busy as busy_module
+
+    saved = (busy_module.API_LOCK_TIMEOUT_MS, busy_module.API_STATEMENT_TIMEOUT_MS)
+    busy_module.API_LOCK_TIMEOUT_MS = 60000  # type: ignore[misc]
+    busy_module.API_STATEMENT_TIMEOUT_MS = 2000  # type: ignore[misc]
+    try:
+        short = create_platform_engine(app_url, connect_args=busy_module.api_engine_connect_args())
+    finally:
+        busy_module.API_LOCK_TIMEOUT_MS, busy_module.API_STATEMENT_TIMEOUT_MS = saved  # type: ignore[misc]
+    with p1._running_app(_app(sessionmaker(bind=short))) as base:
+        port = int(base.rsplit(":", 1)[1])
+        lock = RowLock(owner, org_id, connection)
+        try:
+            status, answer, headers, elapsed = request(
+                port,
+                "PATCH",
+                f"{targets}/{connection}",
+                subject=admin,
+                body={"display_name": f"lt-statement-{suffix}"},
+            )
+        finally:
+            lock.release()
+        check(
+            f"S a PATCH whose statement passes statement_timeout (2 s here, lock bound 60 s) "
+            f"answers {status} {answer} Retry-After={headers.get('retry-after')} after "
+            f"{elapsed:.1f}s",
+            status == 503
+            and answer == {"detail": "database_busy"}
+            and headers.get("retry-after") == "5"
+            and 1.5 <= elapsed < 4.5,
+        )
+        check(
+            f"S the cancelled PATCH changed nothing ({_name_of(owner, org_id, connection)!r})",
+            _name_of(owner, org_id, connection) == f"lt-renamed-{suffix}",
+        )
+    short.dispose()
 
     # P: the pool exhausted -- one connection, a 2 s pool bound, the API's lock options.
     small = create_platform_engine(

@@ -125,7 +125,7 @@ from app.datasets.source_s3 import (
 from app.db.database_busy import (
     DATABASE_BUSY,
     DATABASE_BUSY_RETRY_AFTER_SECONDS,
-    is_lock_not_available,
+    is_database_busy,
 )
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from app.services.storage_semantics_client import S3Error, S3ObjectChanged
@@ -886,10 +886,10 @@ def run_ingestion_step(
         # Only the exception's type is logged: its text may carry source content.
         _log.error("dataset source ingestion step failed: %s", type(exc).__name__)
         code, transient = "internal_error", True
-        # FTF-LOOP-2-T-W: a busy database (a lock wait past the API's bound, or no free pooled
-        # connection) is said as such, and retried after one lock-wait bound -- still blocked and
-        # transient, never failed (Law 17).
-        if is_lock_not_available(exc) or isinstance(exc, PoolTimeoutError):
+        # FTF-LOOP-2-T-W: a busy database (a lock wait or, FTF-LOOP-2-T-F3/A1, a statement past
+        # the API's bound, or no free pooled connection) is said as such, and retried after one
+        # lock-wait bound -- still blocked and transient, never failed (Law 17).
+        if is_database_busy(exc) or isinstance(exc, PoolTimeoutError):
             code, retry_after = DATABASE_BUSY, float(DATABASE_BUSY_RETRY_AFTER_SECONDS)
     if not transient:
         try:

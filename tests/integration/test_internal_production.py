@@ -128,6 +128,20 @@ byte for byte and holds every rule of tests/integration/openbao_snapshot.py (res
 checked after; the stale and --restore-older checks; 0600 files, never printed; secrets on stdin
 only); no ci.yml upload-artifact path can match a snapshot; no template mounts or names the script
 or a snapshot directory. It runs before the render too, with its faults.
+Static R20 (FTF-H027-F8): the chart ships one ValidatingAdmissionPolicy and its binding that admit no
+pod (create or update, ephemeral containers included) in the release namespace unless the namespace
+enforces the restricted Pod Security Standard at the latest version (Deny, fail closed, bound to the
+release namespace by name, the expression pinned); every ServiceAccount a rendered pod runs as is
+found from the render (an explicit serviceAccountName, else the namespace's `default`).
+Live L28 (FTF-H027-F8): for every ServiceAccount the installed release's manifest names or runs a pod
+as (not a fixed list), `kubectl auth can-i` answers no to creating pods or any pod-creating
+workload, to ephemeral containers (the subresource), and to altering NetworkPolicies, the
+pod-security policy, RBAC (roles, role and cluster role bindings) or the namespace, in the namespace
+and cluster-wide; a RoleBinding to `edit` for one of them is seen (fault; the check itself is
+self-tested statically). A privileged pod is refused
+by Pod Security in the labelled namespace; with the label removed the chart's policy refuses it and a
+restricted pod alike (its message), while the same privileged pod is admitted in an unbound
+namespace (control); the label is restored. Admission checks use server-side dry run.
 Live L25 (FTF-R008-P3b): the snapshot script through `kubectl exec` into openbao-0: a kv secret A,
 save, secret B; the PVC and its pod removed (StatefulSet scaled to zero, the claim deleted, scaled
 back: a new, empty claim); rebuild onto the uninitialised node, unsealed with L12's key on stdin:
@@ -1068,6 +1082,9 @@ def check_rendered(docs: Docs) -> list[str]:
     # R14 workload classes and the worker templates (FTF-R008-P2c-QW)
     errors.extend(check_classes(docs))
 
+    # R20 the chart's own Pod Security enforcement (FTF-H027-F8)
+    errors.extend(check_pod_security(docs))
+
     # R08 NetworkPolicy
     errors.extend(check_network_policies(docs))
 
@@ -1778,6 +1795,89 @@ def argilla_redis_bounds(start: str) -> list[str]:
     if any("socket_timeout" in ln for ln in redis_lines["worker"]):
         found.append("R16: Argilla's worker Redis URL sets socket_timeout (rq's own must stand)")
     return found
+
+
+# FTF-H027-F8 (R20): the chart's own Pod Security enforcement.
+PSA_POLICY = f"{NAMESPACE}-{RELEASE}-pod-security"
+PSA_EXPRESSION = (
+    "has(namespaceObject.metadata.labels) && "
+    "'pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels && "
+    "namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted' && "
+    "(!('pod-security.kubernetes.io/enforce-version' in namespaceObject.metadata.labels) || "
+    "namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'latest')"
+)
+PSA_RULES = [
+    {
+        "apiGroups": [""],
+        "apiVersions": ["v1"],
+        "operations": ["CREATE", "UPDATE"],
+        "resources": ["pods", "pods/ephemeralcontainers"],
+    }
+]
+PSA_POLICY_MESSAGE = "the namespace must enforce the restricted Pod Security Standard"
+POD_KINDS = ("Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob")
+
+
+def pod_specs(docs: Docs) -> list[tuple[str, dict[str, Any]]]:
+    """(kind/name, pod spec) for every object the render can run a pod from."""
+    found = []
+    for d in docs:
+        kind, name = d.get("kind"), (d.get("metadata") or {}).get("name", "")
+        if kind == "Pod":
+            found.append((f"{kind}/{name}", d.get("spec") or {}))
+        elif kind == "PodTemplate":
+            found.append((f"{kind}/{name}", (d.get("template") or {}).get("spec") or {}))
+        elif kind == "CronJob":
+            job = ((d.get("spec") or {}).get("jobTemplate") or {}).get("spec") or {}
+            found.append((f"{kind}/{name}", (job.get("template") or {}).get("spec") or {}))
+        elif kind in POD_KINDS:
+            tmpl = (d.get("spec") or {}).get("template") or {}
+            found.append((f"{kind}/{name}", tmpl.get("spec") or {}))
+    return found
+
+
+def render_service_accounts(docs: Docs) -> set[str]:
+    """Every ServiceAccount the render creates or runs a pod as: an explicit serviceAccountName,
+    else the namespace's `default` (a fixed list would miss a new one)."""
+    accounts = {d["metadata"]["name"] for d in by_kind(docs, "ServiceAccount")}
+    for _, spec in pod_specs(docs):
+        accounts.add(spec.get("serviceAccountName") or spec.get("serviceAccount") or "default")
+    return accounts
+
+
+def check_pod_security(docs: Docs) -> list[str]:
+    """R20 (FTF-H027-F8): the chart enforces the restricted Pod Security Standard on its namespace
+    with its own admission policy, and its ServiceAccounts are found from the render."""
+    errors = []
+    policies = by_kind(docs, "ValidatingAdmissionPolicy")
+    bindings = by_kind(docs, "ValidatingAdmissionPolicyBinding")
+    if [p["metadata"]["name"] for p in policies] != [PSA_POLICY]:
+        return [f"R20: admission policies {[p['metadata']['name'] for p in policies]}"]
+    if [b["metadata"]["name"] for b in bindings] != [PSA_POLICY]:
+        return [f"R20: admission policy bindings {[b['metadata']['name'] for b in bindings]}"]
+    spec, bspec = policies[0].get("spec") or {}, bindings[0].get("spec") or {}
+    if spec.get("failurePolicy") != "Fail":
+        errors.append("R20: the pod-security policy does not fail closed")
+    if spec.get("matchConstraints") != {"resourceRules": PSA_RULES}:
+        errors.append(f"R20: the pod-security policy matches {spec.get('matchConstraints')}")
+    if spec.get("matchConditions") or spec.get("paramKind") or spec.get("variables"):
+        errors.append("R20: the pod-security policy has conditions, params or variables")
+    validations = spec.get("validations") or []
+    if [" ".join(str(v.get("expression", "")).split()) for v in validations] != [PSA_EXPRESSION]:
+        errors.append(f"R20: the pod-security policy validates {validations}")
+    if not str((validations or [{}])[0].get("message", "")).startswith(PSA_POLICY_MESSAGE):
+        errors.append("R20: the pod-security policy's refusal does not say why")
+    if bspec.get("policyName") != PSA_POLICY or bspec.get("paramRef"):
+        errors.append(f"R20: the binding binds {bspec.get('policyName')}")
+    if bspec.get("validationActions") != ["Deny"]:
+        errors.append(f"R20: the binding's actions are {bspec.get('validationActions')}, not Deny")
+    expected = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}}}
+    if bspec.get("matchResources") != expected:
+        errors.append(f"R20: the binding matches {bspec.get('matchResources')}")
+    accounts = render_service_accounts(docs)
+    if not {"default", "sovra-worker"} <= accounts:
+        errors.append(f"R20: the render's ServiceAccounts are {sorted(accounts)}")
+    return errors
 
 
 def check_inventory(docs: Docs, inv: dict[str, Any]) -> list[str]:
@@ -2610,7 +2710,68 @@ def _upload_store_deployed(docs: Docs) -> None:
     docs.append(sts)
 
 
+def _f8_no_worker_account(docs: Docs) -> None:
+    """R20 fault: every pod that ran as sovra-worker runs as `default`, and no ServiceAccount is
+    rendered: the render's accounts no longer include sovra-worker."""
+    for _, spec in pod_specs(docs):
+        if spec.get("serviceAccountName") == "sovra-worker":
+            spec["serviceAccountName"] = "default"
+    for account in by_kind(docs, "ServiceAccount"):
+        docs.remove(account)
+
+
 FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
+    # FTF-H027-F8 (R20)
+    (
+        "R20",
+        "the pod-security policy removed",
+        lambda d: d.remove(by_kind(d, "ValidatingAdmissionPolicy")[0]),
+    ),
+    (
+        "R20",
+        "the pod-security binding only warns",
+        lambda d: by_kind(d, "ValidatingAdmissionPolicyBinding")[0]["spec"].update(
+            validationActions=["Warn"]
+        ),
+    ),
+    (
+        "R20",
+        "the pod-security binding bound to another namespace",
+        lambda d: by_kind(d, "ValidatingAdmissionPolicyBinding")[0]["spec"]["matchResources"][
+            "namespaceSelector"
+        ]["matchLabels"].update({"kubernetes.io/metadata.name": "elsewhere"}),
+    ),
+    (
+        "R20",
+        "the pod-security policy admits a baseline namespace",
+        lambda d: by_kind(d, "ValidatingAdmissionPolicy")[0]["spec"]["validations"][0].update(
+            expression=PSA_EXPRESSION.replace("== 'restricted'", "in ['restricted', 'baseline']")
+        ),
+    ),
+    (
+        "R20",
+        "the pod-security policy skips ephemeral containers",
+        lambda d: by_kind(d, "ValidatingAdmissionPolicy")[0]["spec"]["matchConstraints"][
+            "resourceRules"
+        ][0].update(resources=["pods"]),
+    ),
+    (
+        "R20",
+        "the pod-security policy fails open",
+        lambda d: by_kind(d, "ValidatingAdmissionPolicy")[0]["spec"].update(failurePolicy="Ignore"),
+    ),
+    (
+        "R20",
+        "a pod-security matchCondition that exempts pods",
+        lambda d: by_kind(d, "ValidatingAdmissionPolicy")[0]["spec"].update(
+            matchConditions=[{"name": "none", "expression": "false"}]
+        ),
+    ),
+    (
+        "R20",
+        "the worker templates run as default (sovra-worker no longer found)",
+        _f8_no_worker_account,
+    ),
     # FTF-R008-P2c-U (R15)
     (
         "R15",
@@ -3897,6 +4058,7 @@ def run_static() -> int:
         + support_inventory_selftest(inventory_text)
         + argilla_supervisor_selftest()
         + snapshot_script_selftest()
+        + f8_selftest()
     )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
@@ -3989,6 +4151,7 @@ def run_static() -> int:
             else f"FAIL R12 render not refused as expected: {label} (rc={rc}) {err.strip()[-300:]}"
         )
         missed += 0 if refused else 1
+    missed += kube_version_missed()
     for label, extra, refusal in RENDER_REFUSALS:
         rc, err = try_render(extra, VALUES_PROVIDED)
         refused = rc != 0 and refusal in err
@@ -7603,6 +7766,345 @@ def classes_live() -> None:
     )
 
 
+# -- L28 (FTF-H027-F8): no ServiceAccount creates pods; the chart enforces Pod Security -------------
+# (verb, resource) pairs no release ServiceAccount may hold: creating a pod directly or through any
+# workload, attaching an ephemeral container, and altering the policies that confine pods.
+# (verb, resource, subresource): `kubectl auth can-i` reads RESOURCE[/NAME], so a subresource is
+# asked with --subresource (pods/ephemeralcontainers would be "the pod named ephemeralcontainers").
+F8_DENIED = [
+    ("create", "pods", ""),
+    ("create", "deployments.apps", ""),
+    ("create", "statefulsets.apps", ""),
+    ("create", "daemonsets.apps", ""),
+    ("create", "replicasets.apps", ""),
+    ("create", "jobs.batch", ""),
+    ("create", "cronjobs.batch", ""),
+    ("create", "replicationcontrollers", ""),
+    ("patch", "podtemplates", ""),
+    ("update", "pods", "ephemeralcontainers"),
+    ("patch", "networkpolicies.networking.k8s.io", ""),
+    ("delete", "networkpolicies.networking.k8s.io", ""),
+    ("create", "roles.rbac.authorization.k8s.io", ""),
+    ("create", "rolebindings.rbac.authorization.k8s.io", ""),
+    ("create", "clusterrolebindings.rbac.authorization.k8s.io", ""),
+    ("escalate", "roles.rbac.authorization.k8s.io", ""),
+    ("bind", "clusterroles.rbac.authorization.k8s.io", ""),
+    ("impersonate", "serviceaccounts", ""),
+    ("create", "validatingadmissionpolicybindings.admissionregistration.k8s.io", ""),
+    ("patch", "validatingadmissionpolicybindings.admissionregistration.k8s.io", ""),
+    ("delete", "validatingadmissionpolicybindings.admissionregistration.k8s.io", ""),
+    ("create", "validatingadmissionpolicies.admissionregistration.k8s.io", ""),
+    ("patch", "validatingadmissionpolicies.admissionregistration.k8s.io", ""),
+    ("delete", "validatingadmissionpolicies.admissionregistration.k8s.io", ""),
+    ("patch", "namespaces", ""),
+]
+F8_UNBOUND = "sovra-f8-unbound"
+
+
+def f8_granted(
+    accounts: list[str],
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = lambda a: run(a, timeout=60),
+) -> list[str]:
+    """`account: verb resource[/subresource] namespace|cluster -> answer` for every F8_DENIED entry
+    `kubectl auth can-i` does not answer "no" (fails closed), in the release namespace and
+    cluster-wide."""
+    granted = []
+    for account in accounts:
+        who = f"system:serviceaccount:{NAMESPACE}:{account}"
+        for verb, resource, sub in F8_DENIED:
+            for where, scope in (
+                ("namespace", ["-n", NAMESPACE]),
+                ("cluster", ["--all-namespaces"]),
+            ):
+                out = runner(
+                    ["kubectl", "--context", f"kind-{CLUSTER}", "auth", "can-i", verb, resource]
+                    + ([f"--subresource={sub}"] if sub else [])
+                    + scope
+                    + ["--as", who]
+                )
+                answer = out.stdout.strip()
+                if answer != "no":
+                    what = f"{resource}/{sub}" if sub else resource
+                    granted.append(f"{account}: {verb} {what} {where} -> {answer!r}")
+    return granted
+
+
+def f8_fault_seen(granted: list[str], account: str) -> bool:
+    """The L28 fault (account bound to edit in the namespace) is seen: its pod create is granted."""
+    return any(g.startswith(f"{account}: create pods namespace ->") for g in granted)
+
+
+def f8_selftest() -> int:
+    """Static: f8_granted asks every entry in both scopes (the subresource by flag), reports any
+    non-"no" answer, and f8_fault_seen sees a namespaced pod create (FTF-H027-F8 pre-review)."""
+
+    def answering(
+        grant: Callable[[list[str]], bool], answer: str = "yes\n"
+    ) -> Callable[[list[str]], Any]:
+        def runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+            asked.append(args)
+            return subprocess.CompletedProcess(args, 0, answer if grant(args) else "no\n", "")
+
+        return runner
+
+    missed = 0
+    asked: list[list[str]] = []
+    cases = [
+        ("nothing granted", lambda a: False, lambda g: g == []),
+        (
+            "a namespaced pod create (edit) is the fault seen",
+            lambda a: a[5:7] == ["create", "pods"] and "-n" in a,
+            lambda g: f8_fault_seen(g, "sovra-worker") and len(g) == 1,
+        ),
+        (
+            "a cluster-wide pod create alone is reported, not as the namespaced fault",
+            lambda a: a[5:7] == ["create", "pods"] and "--all-namespaces" in a,
+            lambda g: len(g) == 1 and not f8_fault_seen(g, "sovra-worker"),
+        ),
+        (
+            "ephemeral containers are asked as a subresource",
+            lambda a: "--subresource=ephemeralcontainers" in a,
+            lambda g: len(g) == 2 and all("pods/ephemeralcontainers" in x for x in g),
+        ),
+    ]
+    for label, grant, judge in cases:
+        asked.clear()
+        got = f8_granted(["sovra-worker"], answering(grant))
+        ok = judge(got) and len(asked) == 2 * len(F8_DENIED)
+        print(f"{'ok  ' if ok else 'FAIL'} L28 self-test: {label} {got if not ok else ''}")
+        missed += 0 if ok else 1
+    # An error or empty answer is not "no": it counts as granted (fails closed).
+    for answer in ("", "error: the server doesn't have a resource type\n"):
+        asked.clear()
+        got = f8_granted(
+            ["sovra-worker"], answering(lambda a: a[5:7] == ["patch", "namespaces"], answer)
+        )
+        ok = len(got) == 2 and len(asked) == 2 * len(F8_DENIED)
+        print(
+            f"{'ok  ' if ok else 'FAIL'} L28 self-test: answer {answer.strip()!r} counts as granted"
+        )
+        missed += 0 if ok else 1
+    # Every account is asked: the second one's grant is reported.
+    asked.clear()
+    who = "system:serviceaccount:" + NAMESPACE + ":default"
+    got = f8_granted(["sovra-worker", "default"], answering(lambda a: a[-1] == who))
+    ok = len(got) == 2 * len(F8_DENIED) and all(g.startswith("default: ") for g in got)
+    ok = ok and len(asked) == 4 * len(F8_DENIED)
+    print(
+        f"{'ok  ' if ok else 'FAIL'} L28 self-test: every account is asked {got if not ok else ''}"
+    )
+    missed += 0 if ok else 1
+    return missed
+
+
+KUBE_VERSION_REQUIRED = ">=1.30.0-0"
+
+
+def kube_version_findings(chart: Path) -> list[str]:
+    """R20 (FTF-H027-F8): the chart's kubeVersion covers the admission policy API it ships (GA from
+    1.30): Chart.yaml says so, a render for 1.29.0 is refused on kubeVersion and 1.30.0 renders."""
+    found = []
+    declared = (yaml.safe_load((chart / "Chart.yaml").read_text(encoding="utf-8")) or {}).get(
+        "kubeVersion"
+    )
+    if declared != KUBE_VERSION_REQUIRED:
+        found.append(f"R20: Chart.yaml kubeVersion is {declared!r}, not {KUBE_VERSION_REQUIRED!r}")
+    for version, refused in (("1.29.0", True), ("1.30.0", False)):
+        cmd = render_cmd(["--kube-version", version], "render-check", VALUES)
+        cmd[cmd.index(str(CHART))] = str(chart)
+        out = run(cmd)
+        if refused and (out.returncode == 0 or "kubeVersion" not in out.stderr):
+            found.append(f"R20: a render for Kubernetes {version} is not refused on kubeVersion")
+        if not refused and out.returncode != 0:
+            found.append(
+                f"R20: a render for Kubernetes {version} fails: {out.stderr.strip()[-200:]}"
+            )
+    return found
+
+
+def kube_version_missed() -> int:
+    """R20 on the chart, and its fault: a copy of the chart with kubeVersion lowered to 1.27."""
+    found = kube_version_findings(CHART)
+    print(
+        f"{'ok  ' if not found else 'FAIL'} R20 the chart requires Kubernetes 1.30 (1.29 refused, 1.30 renders) {found}"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        copy_ = Path(tmp) / "chart"
+        shutil.copytree(CHART, copy_)
+        meta = copy_ / "Chart.yaml"
+        meta.write_text(
+            meta.read_text(encoding="utf-8").replace(KUBE_VERSION_REQUIRED, ">=1.27.0-0"),
+            encoding="utf-8",
+        )
+        fault = kube_version_findings(copy_)
+    print(
+        "ok   fault 'kubeVersion lowered to 1.27' -> RED (R20)"
+        if fault
+        else "FAIL fault 'kubeVersion lowered to 1.27' not detected"
+    )
+    return (1 if found else 0) + (0 if fault else 1)
+
+
+def f8_pod(name: str, namespace: str, privileged: bool) -> str:
+    """A pod manifest: restricted, or the same pod privileged (its escalation guard removed)."""
+    security = dict(PROBE_CONTAINER_SECURITY)
+    if privileged:
+        security = {"privileged": True}
+    pod: dict[str, Any] = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": {
+            **json.loads(json.dumps(PROBE_POD_SPEC)),
+            "restartPolicy": "Never",
+            "containers": [
+                {"name": "c", "image": PY, "command": ["true"], "securityContext": security}
+            ],
+        },
+    }
+    if namespace != NAMESPACE:
+        pod["spec"].pop("priorityClassName")
+    return json.dumps(pod)
+
+
+def f8_admit(name: str, namespace: str, privileged: bool) -> tuple[bool, str]:
+    """(admitted, message) of a server-side dry-run create: every admission check runs, nothing is
+    stored."""
+    out = run(
+        ["kubectl", "--context", f"kind-{CLUSTER}", "create", "--dry-run=server", "-f", "-"],
+        inp=f8_pod(name, namespace, privileged),
+        timeout=60,
+    )
+    return out.returncode == 0, (out.stdout + out.stderr).strip()
+
+
+def pod_security_live() -> None:
+    """L28 (FTF-H027-F8)."""
+    manifest = run(
+        [
+            "helm",
+            "--kube-context",
+            f"kind-{CLUSTER}",
+            "get",
+            "manifest",
+            RELEASE,
+            "--namespace",
+            NAMESPACE,
+        ],
+        timeout=120,
+    )
+    docs = [d for d in yaml.safe_load_all(manifest.stdout) if d] if manifest.returncode == 0 else []
+    accounts = sorted(render_service_accounts(docs))
+    print(f"info L28 the installed release's ServiceAccounts: {accounts}")
+    granted = f8_granted(accounts)
+    live_check(
+        "L28",
+        "no ServiceAccount of the installed release (found from its manifest, `default` included) may create pods, pod-creating workloads or ephemeral containers, or alter the policies that confine them",
+        len(docs) > 0 and {"default", "sovra-worker"} <= set(accounts) and not granted,
+        {"accounts": accounts, "granted": granted, "helm": manifest.stderr[-300:]},
+    )
+    # Fault: one of them bound to `edit` in the namespace; the check sees its pod create.
+    fault = accounts[-1] if accounts else "default"
+    binding = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {"name": "f8-fault", "namespace": NAMESPACE},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "edit"},
+        "subjects": [{"kind": "ServiceAccount", "name": fault, "namespace": NAMESPACE}],
+    }
+    try:
+        kube("apply", "-f", "-", inp=json.dumps(binding))
+        seen = f8_granted([fault])
+    finally:
+        kube("delete", "rolebinding", "f8-fault", "--ignore-not-found")
+    live_check(
+        "L28",
+        f"fault: {fault} bound to edit -> its pod create is seen",
+        f8_fault_seen(seen, fault),
+        seen,
+    )
+    live_check("L28", "the fault removed: nothing granted again", not f8_granted([fault]))
+    # The chart's admission policy is installed and bound.
+    present = [
+        run(
+            ["kubectl", "--context", f"kind-{CLUSTER}", "get", kind, PSA_POLICY, "-o", "name"],
+            timeout=60,
+        ).returncode
+        == 0
+        for kind in ("validatingadmissionpolicy", "validatingadmissionpolicybinding")
+    ]
+    live_check("L28", "the chart's pod-security policy and binding are installed", all(present))
+    ok, message = f8_admit("f8-privileged", NAMESPACE, privileged=True)
+    live_check(
+        "L28",
+        "a privileged pod is refused in the labelled namespace (Pod Security)",
+        not ok and "violates PodSecurity" in message,
+        message,
+    )
+    unlabel = ["kubectl", "--context", f"kind-{CLUSTER}", "label", "namespace", NAMESPACE]
+    try:
+        removed = run([*unlabel, f"{PSA_ENFORCE}-", f"{PSA_ENFORCE}-version-"], timeout=60)
+        priv_ok, priv_message = f8_admit("f8-privileged", NAMESPACE, privileged=True)
+        rest_ok, rest_message = f8_admit("f8-restricted", NAMESPACE, privileged=False)
+    finally:
+        restored = run(
+            [*unlabel, "--overwrite", f"{PSA_ENFORCE}=restricted", f"{PSA_ENFORCE}-version=latest"],
+            timeout=60,
+        )
+    live_check(
+        "L28",
+        "label removed: the chart's policy refuses a privileged pod and a restricted pod alike",
+        removed.returncode == 0
+        and not priv_ok
+        and PSA_POLICY_MESSAGE in priv_message
+        and "PodSecurity" not in priv_message
+        and not rest_ok
+        and PSA_POLICY_MESSAGE in rest_message,
+        {"unlabel": removed.stderr, "privileged": priv_message, "restricted": rest_message},
+    )
+    ns = json.loads(
+        run(
+            ["kubectl", "--context", f"kind-{CLUSTER}", "get", "namespace", NAMESPACE, "-o", "json"]
+        ).stdout
+        or "{}"
+    )
+    live_check(
+        "L28",
+        "the release namespace's restricted label is restored",
+        restored.returncode == 0
+        and (ns.get("metadata", {}).get("labels") or {}).get(PSA_ENFORCE) == "restricted",
+        restored.stderr,
+    )
+    # Control: the same privileged pod in a namespace the policy does not bind is admitted, so the
+    # refusal above is the chart's policy.
+    try:
+        run(
+            ["kubectl", "--context", f"kind-{CLUSTER}", "create", "namespace", F8_UNBOUND],
+            timeout=60,
+        )
+        ctl_ok, ctl_message = f8_admit("f8-privileged", F8_UNBOUND, privileged=True)
+    finally:
+        run(
+            [
+                "kubectl",
+                "--context",
+                f"kind-{CLUSTER}",
+                "delete",
+                "namespace",
+                F8_UNBOUND,
+                "--ignore-not-found",
+                "--wait=false",
+            ],
+            timeout=60,
+        )
+    live_check(
+        "L28",
+        "control: the same privileged pod is admitted in a namespace the policy does not bind",
+        ctl_ok,
+        ctl_message,
+    )
+
+
 # -- L20 (FTF-R008-P2c-S): live serving protection ------------------------------------------------
 #
 # The serving workload is the FTF-1003 BYOC serving front, the real serving pod entry and the real
@@ -9680,6 +10182,7 @@ def run_live() -> int:
         dns_live()
         mlflow_live(creds)
         classes_live()
+        pod_security_live()
         argilla_live(creds)
         temporal_live()
         metadata_live()
