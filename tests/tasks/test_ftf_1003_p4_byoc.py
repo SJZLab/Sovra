@@ -205,13 +205,15 @@ SETTINGS = bs.ByocServingSettings(
     ephemeral_storage_mib=512,
     gpu_count=0,
     max_serving_seconds=3600,
-    startup_timeout_s=30.0,
+    # FTF-1006-P2b-A2-F1 (Law 15: 30 s before): the pod's own deadline is derived from this one
+    # and must stay in range (200 - 60 start delay - 55 probe round - 30 stop grace - 1 poll = 54)
+    startup_timeout_s=200.0,
     poll_interval_s=1.0,
 )
 
 
-SLEEPS_TO_TIMEOUT = 31  # polls at 0..30 s wait on; the poll at 31 s ends the start
-SLEEP_BOUND = 500  # far above any wait here (startup_timeout_s 30 at poll_interval_s 1)
+SLEEPS_TO_TIMEOUT = 201  # polls at 0..200 s wait on; the poll at 201 s ends the start
+SLEEP_BOUND = 500  # far above any wait here (startup_timeout_s 200 at poll_interval_s 1)
 
 
 class World:
@@ -369,6 +371,12 @@ def happy(factory: Any) -> None:
         and plan.declaration.api_key_secret_ref == "kubernetes-secret://serving-key/api-key"
         and command[5::2] == ["--plan-part"] * (len(command) // 2 - 2)
         and all(len(a) <= 1024 for a in command),
+    )
+    check(
+        "job pod: the plan carries the pod's own startup deadline, the controller's less its "
+        f"margin ({plan.startup_timeout_s})",
+        plan.startup_timeout_s == SETTINGS.pod_startup_timeout_s == 200.0 - 60.0 - 55.0 - 30.0 - 1.0
+        and plan.startup_timeout_s < SETTINGS.startup_timeout_s,
     )
     check("job pod: the key value is nowhere in the Job", "sk-" not in json.dumps(job))
     service = w.k.objects[("service", name)]
@@ -949,7 +957,7 @@ def lifetimes(factory: Any) -> None:
         result.status == "TERMINATED"
         and result.code == "startup_timeout"
         and result.deployment.state == "terminated"
-        # startup_timeout_s 30 at poll_interval_s 1: the poll AT 30 s is not yet a timeout
+        # startup_timeout_s 200 at poll_interval_s 1: the poll AT 200 s is not yet a timeout
         and w.sleeps == SLEEPS_TO_TIMEOUT
         and not w.k.jobs
         and not w.k.objects
@@ -1881,17 +1889,56 @@ def boundaries(factory: Any) -> None:
         )
         == (1, 5.0, 900.0, 4000, 32768, 20480),
     )
+    # FTF-1006-P2b-A2-F1: the pod's deadline at the defaults: 900 - 60 (start delay) - 55 (one
+    # probe round at the pod's 5 s interval) - 30 (its stop grace) - 5 (this poll interval)
+    check(
+        f"settings: the pod's startup deadline at the defaults ({defaults.pod_start_delay_s} "
+        f"{defaults.pod_startup_timeout_s})",
+        (defaults.pod_start_delay_s, defaults.pod_startup_timeout_s) == (60.0, 750.0),
+    )
+    delayed = bs.ByocServingSettings.from_environment(
+        {**env, "SOVRA_SERVING_POD_START_DELAY_S": "240.5", "SOVRA_SERVING_PROBE_INTERVAL_S": "2"}
+    )
+    check(
+        f"settings: a declared pod start delay ({delayed.pod_startup_timeout_s})",
+        (delayed.pod_start_delay_s, delayed.pod_startup_timeout_s)
+        == (240.5, 900.0 - 240.5 - 55.0 - 30.0 - 2.0),
+    )
+    low = sp.POD_STARTUP_TIMEOUT_RANGE_S[0]
+    edge = 60.0 + 55.0 + 30.0 + 1.0 + low  # the smallest timeout leaving the pod its floor
+    for label, kwargs, accepted in (
+        ("a timeout leaving the pod exactly its floor", {"startup_timeout_s": edge}, True),
+        ("a timeout leaving the pod less", {"startup_timeout_s": edge - 0.5}, False),
+        ("no start delay", {"pod_start_delay_s": 0.0}, True),
+        ("a negative start delay", {"pod_start_delay_s": -1.0}, False),
+        ("a NaN start delay", {"pod_start_delay_s": float("nan")}, False),
+        ("a NaN startup timeout", {"startup_timeout_s": float("nan")}, False),
+        ("a start delay eating the timeout", {"pod_start_delay_s": 150.0}, False),
+        (
+            "a timeout beyond the pod's range",
+            {"startup_timeout_s": sp.POD_STARTUP_TIMEOUT_RANGE_S[1] + 200.0},
+            False,
+        ),
+    ):
+        try:
+            made = bs.ByocServingSettings(**{**SETTINGS.__dict__, **kwargs})
+            check(
+                f"settings: {label} accepted ({made.pod_startup_timeout_s})",
+                accepted and made.pod_startup_timeout_s >= low,
+            )
+        except ValueError:
+            check(f"settings: {label} refused", not accepted)
     given = bs.ByocServingSettings.from_environment(
         {
             **env,
             "SOVRA_SERVING_BYOC_GPU_COUNT": "2",
             "SOVRA_SERVING_PROBE_INTERVAL_S": "2.5",
-            "SOVRA_SERVING_STARTUP_TIMEOUT_S": "120",
+            "SOVRA_SERVING_STARTUP_TIMEOUT_S": "300",
         }
     )
     check(
         "settings: the environment's values",
-        (given.gpu_count, given.poll_interval_s, given.startup_timeout_s) == (2, 2.5, 120.0),
+        (given.gpu_count, given.poll_interval_s, given.startup_timeout_s) == (2, 2.5, 300.0),
     )
     for name in (
         "SOVRA_SERVING_BYOC_IMAGE",

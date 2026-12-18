@@ -90,7 +90,14 @@ _PLAN_KEYS: Final = frozenset(
     }
 )
 # present only when the deployment has them: adapters (FTF-1004-P3), a recorded parser (FTF-1006-P2)
-_OPTIONAL_PLAN_KEYS: Final = frozenset({"adapters", "tool_call_parser"})
+# and the controller's pod startup deadline (FTF-1006-P2b-A2-F1)
+_OPTIONAL_PLAN_KEYS: Final = frozenset({"adapters", "tool_call_parser", "startup_timeout_s"})
+# FTF-1006-P2b-A2-F1: the production pod runner's probe cadence and stop grace (`run_pod`'s
+# defaults), from which the BYOC controller derives the pod's startup deadline
+POD_PROBE_INTERVAL_S: Final = 5.0
+POD_STOP_GRACE_S: Final = 30.0
+# a plan's startup deadline lies in this range (seconds)
+POD_STARTUP_TIMEOUT_RANGE_S: Final = (30.0, 7 * 24 * 3600.0)
 
 Launcher = Callable[[Sequence[str], Mapping[str, str], Path], "subprocess.Popen[bytes]"]
 
@@ -108,6 +115,9 @@ class PodPlan:
     deployment_id: str
     # FTF-1004-P3: the approved adapters, each under the weights mount (empty: base only)
     adapters: tuple[ApprovedAdapterRef, ...] = ()
+    # FTF-1006-P2b-A2-F1: the controller's deadline for this pod to get ready, shorter than its
+    # own so the pod ends first and reports why (None: the runner's own default)
+    startup_timeout_s: float | None = None
 
     def to_json(self) -> str:
         return json.dumps(
@@ -134,6 +144,11 @@ class PodPlan:
                 **(
                     {"tool_call_parser": self.artifact.tool_call_parser}
                     if self.artifact.tool_call_parser is not None
+                    else {}
+                ),
+                **(
+                    {"startup_timeout_s": self.startup_timeout_s}
+                    if self.startup_timeout_s is not None
                     else {}
                 ),
                 "request": dict(self.request),
@@ -194,6 +209,12 @@ def parse_plan(text: str) -> PodPlan:
     parser = document.get("tool_call_parser", None)
     if "tool_call_parser" in document and (type(parser) is not str or not parser):
         raise ValueError("the pod plan's tool_call_parser must be a parser name when present")
+    deadline = document.get("startup_timeout_s", None)
+    if "startup_timeout_s" in document and not (
+        type(deadline) in (int, float)
+        and POD_STARTUP_TIMEOUT_RANGE_S[0] <= deadline <= POD_STARTUP_TIMEOUT_RANGE_S[1]
+    ):
+        raise ValueError("the pod plan's startup_timeout_s is out of range")
     listed = document.get("adapters", None)
     if "adapters" in document and (type(listed) is not list or not listed):
         raise ValueError("the pod plan's adapters must be a non-empty list when present")
@@ -234,6 +255,7 @@ def parse_plan(text: str) -> PodPlan:
         engine_port=document["engine_port"],
         deployment_id=document["deployment_id"],
         adapters=tuple(adapters),
+        startup_timeout_s=None if deadline is None else float(deadline),
     )
 
 
@@ -332,9 +354,9 @@ def run_pod(
     emit: Callable[[Mapping[str, object]], None],
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
-    probe_interval_s: float = 5.0,
+    probe_interval_s: float = POD_PROBE_INTERVAL_S,
     startup_timeout_s: float = 900.0,
-    stop_grace_s: float = 30.0,
+    stop_grace_s: float = POD_STOP_GRACE_S,
     final: Callable[[Mapping[str, object]], None],
     adapter_probe: Callable[[str, Sequence[str]], EngineProbe] | None = None,
 ) -> int:
@@ -455,7 +477,8 @@ def run_pod(
             state,
             stop,
             clock,
-            startup_timeout_s,
+            # FTF-1006-P2b-A2-F1: the controller's deadline for this pod when its plan carries one
+            startup_timeout_s if plan.startup_timeout_s is None else plan.startup_timeout_s,
             probe_interval_s,
         )
         state.live = state.ready = False

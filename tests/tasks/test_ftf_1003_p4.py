@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -665,6 +667,46 @@ def plan_suite(fx: Any) -> None:
             check(f"plan json: {bad} refused", False)
         except ValueError:
             pass
+    # FTF-1006-P2b-A2-F1: the controller's startup deadline for the pod, carried in the plan
+    check(
+        "plan json: a plan without a startup deadline carries no key and parses to None",
+        "startup_timeout_s" not in document and parsed.startup_timeout_s is None,
+    )
+    low, high = sp.POD_STARTUP_TIMEOUT_RANGE_S
+    for value in (low, 750, 750.5, high):
+        timed = dataclasses.replace(pod.plan(), startup_timeout_s=float(value))
+        try:
+            back = sp.parse_plan(timed.to_json())
+            check(
+                f"plan json: startup deadline {value} round-trips",
+                back == timed
+                and back.startup_timeout_s == float(value)
+                and type(back.startup_timeout_s) is float
+                and json.loads(timed.to_json())["startup_timeout_s"] == float(value),
+            )
+        except ValueError as exc:
+            check(f"plan json: startup deadline {value} accepted ({exc})", False)
+    for label, value in (
+        ("below the range", low - 0.5),
+        ("above the range", high + 1),
+        ("zero", 0),
+        ("negative", -1),
+        ("text", "750"),
+        ("true", True),
+        ("null", None),
+        ("a list", [750]),
+    ):
+        try:
+            sp.parse_plan(json.dumps({**document, "startup_timeout_s": value}))
+            check(f"plan json: startup deadline {label} refused", False)
+        except ValueError:
+            pass
+    for label, raw in (("NaN", "NaN"), ("infinity", "Infinity")):
+        try:
+            sp.parse_plan(text[:-1] + f',"startup_timeout_s":{raw}}}')
+            check(f"plan json: startup deadline {label} refused", False)
+        except ValueError:
+            pass
 
 
 # -- 3. the production pod runner through the test-only entry ------------------------------------
@@ -1135,6 +1177,45 @@ def pod_boundaries(fx: Any) -> None:
         stop.set()
         runner.join(30)
     check(f"health window: the pod stopped cleanly ({result})", result == [sp.EXIT_STOPPED])
+
+    # (e) FTF-1006-P2b-A2-F1: the supervisor's startup deadline is the plan's when it carries one
+    # (the controller's, shorter than its own), the runner's own otherwise
+    for label, planned, want in (
+        ("the plan's deadline", 45.0, 45.0),
+        ("no planned deadline: the runner's own", None, 30.0),
+    ):
+        seen: list[float] = []
+
+        def supervised(*args: Any, _seen: list[float] = seen) -> None:
+            _seen.append(args[8])
+            return None  # stopped
+
+        with mock.patch.object(sp, "_supervise", supervised):
+            rc = sp.run_pod(
+                dataclasses.replace(Pod(fx).plan(), startup_timeout_s=planned),
+                api_key="sk-pod-key",
+                validate=lambda compiled: None,
+                launch=entry.stand_in_launcher("serve"),
+                probe=ScriptedProbe(),
+                stop=threading.Event(),
+                run_dir=Path(pod.fx.base) / f"deadline-{uuid.uuid4().hex[:6]}",
+                events=lambda event: None,
+                emit=lambda document: None,
+                final=lambda document: None,
+                startup_timeout_s=30.0,
+                stop_grace_s=2.0,
+            )
+        check(f"supervise: {label} ({seen} {rc})", seen == [want] and rc == sp.EXIT_STOPPED)
+    check(
+        "pod runner: its probe interval and stop grace defaults are the constants the controller "
+        "derives the pod's deadline from",
+        inspect.signature(sp.run_pod).parameters["probe_interval_s"].default
+        == sp.POD_PROBE_INTERVAL_S
+        == 5.0
+        and inspect.signature(sp.run_pod).parameters["stop_grace_s"].default
+        == sp.POD_STOP_GRACE_S
+        == 30.0,
+    )
 
 
 class ScriptedProbe:

@@ -67,6 +67,9 @@ from workers.deploy.byoc_serving_manifests import (
 )
 from workers.deploy.serving_pod import (
     POD_OUTCOME_CODES,
+    POD_PROBE_INTERVAL_S,
+    POD_STARTUP_TIMEOUT_RANGE_S,
+    POD_STOP_GRACE_S,
     TERMINATION_MESSAGE_MAX_BYTES,
     PodPlan,
     plan_arguments,
@@ -432,6 +435,13 @@ class ByocServingSettings:
     max_serving_seconds: int
     startup_timeout_s: float = 900.0
     poll_interval_s: float = 5.0
+    # FTF-1006-P2b-A2-F1: how long after this controller's startup clock begins the pod's own
+    # can begin at the latest (scheduling, image pull, the runner's verified compile and engine
+    # launch). Default: the largest start measured in the BYOC CI jobs, 41.1 s over 13 jobs
+    # (case start to STARTED, which bounds it from above), with ~50% headroom; a cluster whose
+    # image pull or weights verification is slower declares its own
+    # (`SOVRA_SERVING_POD_START_DELAY_S`).
+    pod_start_delay_s: float = 60.0
 
     def __post_init__(self) -> None:
         if not _DIGEST_IMAGE.fullmatch(self.image):
@@ -445,6 +455,33 @@ class ByocServingSettings:
             or not 60 <= self.max_serving_seconds <= 7 * 24 * 3600
         ):
             raise ValueError("the maximum serving duration must lie in [60 s, 7 days]")
+        if not self.pod_start_delay_s >= 0:
+            raise ValueError("the pod start delay must be a non-negative number of seconds")
+        low, high = POD_STARTUP_TIMEOUT_RANGE_S
+        if not low <= self.pod_startup_timeout_s <= high:
+            raise ValueError(
+                "the startup timeout leaves the pod no startup deadline in range: raise it or "
+                "lower the pod start delay"
+            )
+
+    @property
+    def pod_startup_timeout_s(self) -> float:
+        """FTF-1006-P2b-A2-F1: the pod's own startup deadline, carried in its plan. Shorter than
+        this controller's by the margin it needs to read the pod's own ending first: the pod's
+        clock starts up to `pod_start_delay_s` later; past its deadline the pod notices within
+        one probe round (`readiness_window_s` at its probe interval), stops its engine within
+        its stop grace, and this controller reads the ended Job within one poll interval."""
+        from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
+            readiness_window_s,
+        )
+
+        return (
+            self.startup_timeout_s
+            - self.pod_start_delay_s
+            - readiness_window_s(POD_PROBE_INTERVAL_S)
+            - POD_STOP_GRACE_S
+            - self.poll_interval_s
+        )
 
     @classmethod
     def from_environment(cls, env: Mapping[str, str]) -> ByocServingSettings:
@@ -484,6 +521,7 @@ class ByocServingSettings:
             max_serving_seconds=int(required("SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS")),
             startup_timeout_s=float(env.get("SOVRA_SERVING_STARTUP_TIMEOUT_S", "900")),
             poll_interval_s=float(env.get("SOVRA_SERVING_PROBE_INTERVAL_S", "5")),
+            pod_start_delay_s=float(env.get("SOVRA_SERVING_POD_START_DELAY_S", "60")),
         )
 
     @property
@@ -596,6 +634,7 @@ class ByocServingController:
             engine_port=self._settings.engine_port,
             deployment_id=str(deployment_id),
             adapters=references,
+            startup_timeout_s=self._settings.pod_startup_timeout_s,
         )
         job = KubernetesJobRequest(
             holder_ref=f"serving:{project_id}:{deployment_key}",
