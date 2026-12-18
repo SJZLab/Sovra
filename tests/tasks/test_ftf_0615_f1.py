@@ -54,6 +54,15 @@ CHECKS = [0]
 VERSIONS = ROOT / "apps" / "api" / "alembic" / "versions"
 PREFLIGHT_DOC = ROOT / "docs" / "operations" / "upgrade_preflight.md"
 PREFLIGHT_MARKER = "<!-- preflight: 0063_case_status_reason_pair -->"
+# FTF-0615-F1B-A1: the block's first statement, checking the ROLE (so it holds on any connection,
+# even from a client that sends each statement separately and so drops `SET row_security`)
+ROLE_GUARD = """DO $$
+BEGIN
+  IF NOT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) THEN
+    RAISE EXCEPTION 'upgrade preflight: run as a superuser or a BYPASSRLS role';
+  END IF;
+END
+$$;"""
 
 
 def check(area: str, description: str, condition: bool) -> None:
@@ -237,6 +246,13 @@ def preflight_problems(doc: str) -> list[str]:
     if query is None:
         return ["the runbook has no sql block after the 0063 marker"]
     found: list[str] = []
+    role_guard, _, query = query.partition("$$;\n")
+    if f"{role_guard}$$;" != ROLE_GUARD:
+        # without it a client that runs each statement on its own connection loses the session
+        # guard below, and a non-bypass role lists nothing again (F1B-A1)
+        found.append(
+            "the block does not start with the role guard (a DO block raising unless superuser/BYPASSRLS)"
+        )
     guard, _, query = query.partition("\n")
     if guard != "SET row_security = off;":
         # without it a role that cannot bypass forced row-level security lists nothing (a
@@ -297,6 +313,13 @@ PREFLIGHT_FAULTS: list[tuple[str, str, str]] = [
     ),
     ("the marker renamed", PREFLIGHT_MARKER, "<!-- preflight: 0063 -->"),
     ("the row-security guard dropped", "SET row_security = off;\n", ""),
+    ("the role guard dropped", ROLE_GUARD + "\n", ""),
+    (
+        "the role guard admits a BYPASSRLS-less owner",
+        "rolsuper OR rolbypassrls",
+        "rolsuper OR true",
+    ),
+    ("the role guard only warns", "RAISE EXCEPTION 'upgrade", "RAISE NOTICE 'upgrade"),
 ]
 
 
