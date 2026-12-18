@@ -177,15 +177,17 @@ the whole address space.
 {{- if not (regexMatch (printf "^%s(\\.%s){3}/(8|9|[12][0-9]|3[0-2])$" $octet $octet) $c) -}}
 {{- fail (printf "%s must be an IPv4 CIDR narrower than /0 (a prefix of 8 to 32 bits)" .what) -}}
 {{- end -}}
-{{- /* FTF-H027-F7: never a network that overlaps link-local (169.254.0.0/16, the cloud metadata
-service's 169.254.169.254) or another cloud metadata address (100.100.100.200). Every egress ipBlock
+{{- /* FTF-H027-F7: never a network that overlaps link-local (169.254.0.0/16: the cloud metadata
+service's 169.254.169.254, and also ECS task credentials 169.254.170.2 and EKS Pod Identity
+169.254.170.23) or another cloud metadata address (100.100.100.200; FTF-H027-F7-F1: Azure WireServer
+168.63.129.16). Every egress ipBlock
 is built from these networks, so the default-deny keeps metadata unreachable only while none of
 them contains it. Two CIDRs overlap when their addresses agree on the shorter prefix. */ -}}
 {{- $parts := splitList "/" $c -}}
 {{- $o := splitList "." (index $parts 0) -}}
 {{- $ip := add (mul (atoi (index $o 0)) 16777216) (mul (atoi (index $o 1)) 65536) (mul (atoi (index $o 2)) 256) (atoi (index $o 3)) -}}
 {{- $p := atoi (index $parts 1) -}}
-{{- range $meta := list (list 2851995648 16 "169.254.0.0/16 (link-local, cloud metadata)" "169.254.0.0/16") (list 1684301000 32 "100.100.100.200 (cloud metadata)" "100.100.100.200") -}}
+{{- range $meta := list (list 2851995648 16 "169.254.0.0/16 (link-local, cloud metadata)" "169.254.0.0/16") (list 1684301000 32 "100.100.100.200 (cloud metadata)" "100.100.100.200") (list 2822734096 32 "168.63.129.16 (Azure WireServer)" "168.63.129.16") -}}
 {{- $m := min $p (index $meta 1) -}}
 {{- $unit := 1 -}}
 {{- range until (int (sub 32 $m)) }}{{ $unit = mul $unit 2 }}{{ end -}}

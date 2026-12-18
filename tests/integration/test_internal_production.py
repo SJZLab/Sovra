@@ -2154,6 +2154,28 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         ["--set", "provided.network=100.64.0.0/10"],
         "must not overlap 100.100.100.200 (cloud metadata): declare a narrower range that excludes 100.100.100.200",
     ),
+    # FTF-H027-F7-F1: link-local networks that do not contain 169.254.169.254 itself (ECS task
+    # credentials 169.254.170.2, EKS Pod Identity 169.254.170.23), and Azure WireServer.
+    (
+        "the provided network 169.254.170.0/24 (ECS task credentials, EKS Pod Identity)",
+        ["--set", "provided.network=169.254.170.0/24"],
+        "must not overlap 169.254.0.0/16 (link-local, cloud metadata)",
+    ),
+    (
+        "the identity provider network 169.254.170.23/32 (EKS Pod Identity)",
+        ["--set", "provided.identityProvider.network=169.254.170.23/32"],
+        "must not overlap 169.254.0.0/16 (link-local, cloud metadata)",
+    ),
+    (
+        "the provided network 168.63.129.16/32 (Azure WireServer)",
+        ["--set", "provided.network=168.63.129.16/32"],
+        "must not overlap 168.63.129.16 (Azure WireServer): declare a narrower range that excludes 168.63.129.16",
+    ),
+    (
+        "the upload store network 168.63.0.0/16 (it contains Azure WireServer)",
+        ["--set", "provided.objectStore.upload.network=168.63.0.0/16"],
+        "must not overlap 168.63.129.16 (Azure WireServer)",
+    ),
     # FTF-H027-P3c-2 (E2): the declared browser origin is the public web origin, or no render.
     (
         "a browser origin on another port than the public web origin",
@@ -4152,6 +4174,7 @@ def run_static() -> int:
         )
         missed += 0 if refused else 1
     missed += kube_version_missed()
+    missed += metadata_faults_missed()
     for label, extra, refusal in RENDER_REFUSALS:
         rc, err = try_render(extra, VALUES_PROVIDED)
         refused = rc != 0 and refusal in err
@@ -7922,6 +7945,54 @@ def kube_version_findings(chart: Path) -> list[str]:
     return found
 
 
+# FTF-H027-F7-F1: the refusals each chart fault must lose (labels of RENDER_REFUSALS rows).
+METADATA_ROW_FAULTS: list[tuple[str, str, str, str]] = [
+    (
+        "the link-local entry narrowed from 169.254.0.0/16 to 169.254.169.254/32",
+        '(list 2851995648 16 "169.254.0.0/16',
+        '(list 2852039166 32 "169.254.0.0/16',
+        "the provided network 169.254.170.0/24 (ECS task credentials, EKS Pod Identity)",
+    ),
+    (
+        "the Azure WireServer entry removed",
+        ' (list 2822734096 32 "168.63.129.16 (Azure WireServer)" "168.63.129.16")',
+        "",
+        "the provided network 168.63.129.16/32 (Azure WireServer)",
+    ),
+]
+
+
+def chart_refuses(chart: Path, label: str) -> bool:
+    """Whether `chart` refuses the RENDER_REFUSALS row `label` with its refusal."""
+    extra, refusal = next((e, r) for lbl, e, r in RENDER_REFUSALS if lbl == label)
+    cmd = render_cmd(extra, "render-check", VALUES_PROVIDED)
+    cmd[cmd.index(str(CHART))] = str(chart)
+    out = run(cmd)
+    return out.returncode != 0 and refusal in out.stderr
+
+
+def metadata_faults_missed() -> int:
+    """FTF-H027-F7-F1: each chart fault (a copy of the chart with its metadata entry narrowed or
+    removed) renders a network the shipped chart refuses."""
+    missed = 0
+    for description, old, new, label in METADATA_ROW_FAULTS:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_ = Path(tmp) / "chart"
+            shutil.copytree(CHART, copy_)
+            helpers = copy_ / "templates" / "_helpers.tpl"
+            text = helpers.read_text(encoding="utf-8")
+            applies = text.count(old) == 1
+            helpers.write_text(text.replace(old, new), encoding="utf-8")
+            red = applies and chart_refuses(CHART, label) and not chart_refuses(copy_, label)
+        print(
+            f"ok   fault '{description}' -> RED (R12: {label})"
+            if red
+            else f"FAIL fault '{description}' not detected (applies={applies})"
+        )
+        missed += 0 if red else 1
+    return missed
+
+
 def kube_version_missed() -> int:
     """R20 on the chart, and its fault: a copy of the chart with kubeVersion lowered to 1.27."""
     found = kube_version_findings(CHART)
@@ -7976,6 +8047,56 @@ def f8_admit(name: str, namespace: str, privileged: bool) -> tuple[bool, str]:
         timeout=60,
     )
     return out.returncode == 0, (out.stdout + out.stderr).strip()
+
+
+F8_TARGET = "f8-target"
+F8_DEBUG = "f8-debug"
+
+
+def f8_target(namespace: str) -> bool:
+    """A running pod in `namespace` (restricted, sleeping); True once it is Ready (bounded)."""
+    pod = json.loads(f8_pod(F8_TARGET, namespace, privileged=False))
+    pod["spec"]["containers"][0]["command"] = ["sleep", "600"]
+    ctx = ["kubectl", "--context", f"kind-{CLUSTER}", "-n", namespace]
+    run([*ctx, "create", "-f", "-"], inp=json.dumps(pod), timeout=60)
+    ready = run(
+        [*ctx, "wait", "--for=condition=Ready", f"pod/{F8_TARGET}", "--timeout=180s"], timeout=200
+    )
+    return ready.returncode == 0
+
+
+def f8_debug(namespace: str) -> tuple[bool, str]:
+    """(attached, output) of `kubectl debug`: an ephemeral container (the restricted profile, so
+    only the chart's policy can refuse it) on the running target pod."""
+    out = run(
+        [
+            "kubectl",
+            "--context",
+            f"kind-{CLUSTER}",
+            "-n",
+            namespace,
+            "debug",
+            f"pod/{F8_TARGET}",
+            f"--image={PY}",
+            f"--container={F8_DEBUG}",
+            "--profile=restricted",
+            "--",
+            "true",
+        ],
+        timeout=120,
+    )
+    return out.returncode == 0, (out.stdout + out.stderr).strip()
+
+
+def f8_ephemeral(namespace: str) -> list[str]:
+    """The names of the target pod's ephemeral containers."""
+    out = run(
+        ["kubectl", "--context", f"kind-{CLUSTER}", "-n", namespace]
+        + ["get", "pod", F8_TARGET, "-o", "json"],
+        timeout=60,
+    )
+    spec = (json.loads(out.stdout or "{}").get("spec") or {}) if out.returncode == 0 else {}
+    return [str(c.get("name")) for c in spec.get("ephemeralContainers") or []]
 
 
 def pod_security_live() -> None:
@@ -8041,11 +8162,15 @@ def pod_security_live() -> None:
         not ok and "violates PodSecurity" in message,
         message,
     )
+    # FTF-H027-F7-F1 (F8-A1): a running pod to attach an ephemeral container to, started while
+    # the namespace is labelled (restricted, its class).
+    target_ready = f8_target(NAMESPACE)
     unlabel = ["kubectl", "--context", f"kind-{CLUSTER}", "label", "namespace", NAMESPACE]
     try:
         removed = run([*unlabel, f"{PSA_ENFORCE}-", f"{PSA_ENFORCE}-version-"], timeout=60)
         priv_ok, priv_message = f8_admit("f8-privileged", NAMESPACE, privileged=True)
         rest_ok, rest_message = f8_admit("f8-restricted", NAMESPACE, privileged=False)
+        debug_ok, debug_message = f8_debug(NAMESPACE)
     finally:
         restored = run(
             [*unlabel, "--overwrite", f"{PSA_ENFORCE}=restricted", f"{PSA_ENFORCE}-version=latest"],
@@ -8062,6 +8187,15 @@ def pod_security_live() -> None:
         and PSA_POLICY_MESSAGE in rest_message,
         {"unlabel": removed.stderr, "privileged": priv_message, "restricted": rest_message},
     )
+    attached = f8_ephemeral(NAMESPACE)
+    live_check(
+        "L28",
+        "label removed: the chart's policy refuses an ephemeral container on a running pod "
+        "(kubectl debug), and none is attached",
+        target_ready and not debug_ok and PSA_POLICY_MESSAGE in debug_message and attached == [],
+        {"target_ready": target_ready, "debug": debug_message, "attached": attached},
+    )
+    kube("delete", "pod", F8_TARGET, "--ignore-not-found", "--wait=false")
     ns = json.loads(
         run(
             ["kubectl", "--context", f"kind-{CLUSTER}", "get", "namespace", NAMESPACE, "-o", "json"]
@@ -8083,6 +8217,9 @@ def pod_security_live() -> None:
             timeout=60,
         )
         ctl_ok, ctl_message = f8_admit("f8-privileged", F8_UNBOUND, privileged=True)
+        ctl_target = f8_target(F8_UNBOUND)
+        ctl_debug_ok, ctl_debug = f8_debug(F8_UNBOUND)
+        ctl_attached = f8_ephemeral(F8_UNBOUND)
     finally:
         run(
             [
@@ -8102,6 +8239,12 @@ def pod_security_live() -> None:
         "control: the same privileged pod is admitted in a namespace the policy does not bind",
         ctl_ok,
         ctl_message,
+    )
+    live_check(
+        "L28",
+        "control: the same kubectl debug attaches an ephemeral container in that namespace",
+        ctl_target and ctl_debug_ok and ctl_attached == [F8_DEBUG],
+        {"target_ready": ctl_target, "debug": ctl_debug, "attached": ctl_attached},
     )
 
 
