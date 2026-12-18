@@ -4109,6 +4109,7 @@ def run_static() -> int:
             else f"FAIL R12 render not refused as expected: {label} (rc={rc}) {err.strip()[-300:]}"
         )
         missed += 0 if refused else 1
+    missed += kube_version_missed()
     for label, extra, refusal in RENDER_REFUSALS:
         rc, err = try_render(extra, VALUES_PROVIDED)
         refused = rc != 0 and refusal in err
@@ -7727,6 +7728,54 @@ def f8_selftest() -> int:
     )
     missed += 0 if ok else 1
     return missed
+
+
+KUBE_VERSION_REQUIRED = ">=1.30.0-0"
+
+
+def kube_version_findings(chart: Path) -> list[str]:
+    """R20 (FTF-H027-F8): the chart's kubeVersion covers the admission policy API it ships (GA from
+    1.30): Chart.yaml says so, a render for 1.29.0 is refused on kubeVersion and 1.30.0 renders."""
+    found = []
+    declared = (yaml.safe_load((chart / "Chart.yaml").read_text(encoding="utf-8")) or {}).get(
+        "kubeVersion"
+    )
+    if declared != KUBE_VERSION_REQUIRED:
+        found.append(f"R20: Chart.yaml kubeVersion is {declared!r}, not {KUBE_VERSION_REQUIRED!r}")
+    for version, refused in (("1.29.0", True), ("1.30.0", False)):
+        cmd = render_cmd(["--kube-version", version], "render-check", VALUES)
+        cmd[cmd.index(str(CHART))] = str(chart)
+        out = run(cmd)
+        if refused and (out.returncode == 0 or "kubeVersion" not in out.stderr):
+            found.append(f"R20: a render for Kubernetes {version} is not refused on kubeVersion")
+        if not refused and out.returncode != 0:
+            found.append(
+                f"R20: a render for Kubernetes {version} fails: {out.stderr.strip()[-200:]}"
+            )
+    return found
+
+
+def kube_version_missed() -> int:
+    """R20 on the chart, and its fault: a copy of the chart with kubeVersion lowered to 1.27."""
+    found = kube_version_findings(CHART)
+    print(
+        f"{'ok  ' if not found else 'FAIL'} R20 the chart requires Kubernetes 1.30 (1.29 refused, 1.30 renders) {found}"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        copy_ = Path(tmp) / "chart"
+        shutil.copytree(CHART, copy_)
+        meta = copy_ / "Chart.yaml"
+        meta.write_text(
+            meta.read_text(encoding="utf-8").replace(KUBE_VERSION_REQUIRED, ">=1.27.0-0"),
+            encoding="utf-8",
+        )
+        fault = kube_version_findings(copy_)
+    print(
+        "ok   fault 'kubeVersion lowered to 1.27' -> RED (R20)"
+        if fault
+        else "FAIL fault 'kubeVersion lowered to 1.27' not detected"
+    )
+    return (1 if found else 0) + (0 if fault else 1)
 
 
 def f8_pod(name: str, namespace: str, privileged: bool) -> str:
