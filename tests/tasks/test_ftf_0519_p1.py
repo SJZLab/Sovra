@@ -2250,6 +2250,19 @@ def s_verified_content(world: World) -> None:
         lambda: world.propose("v-unreadable", [a, b, d, h]),
         "F1B-READ",
     )
+    # The same when the unreadable version is the first one read (no earlier version's state
+    # can stand in for it).
+    first = min((a, b, d, h), key=lambda x: str(x.id))
+    world.unreadable.clear()
+    world.unreadable[first.id] = DatasetRecordReadError("source_unreadable")
+    refuses(
+        world,
+        "the first version read cannot be opened",
+        "source_unreadable",
+        lambda: world.propose("v-unreadable-first", [a, b, d, h]),
+        "F1B-READ",
+    )
+    world.unreadable.clear()
     world.unreadable[d.id] = ImportAborted("failed", "source_changed")
     refuses(
         world,
@@ -2337,6 +2350,32 @@ def s_verified_content(world: World) -> None:
             manifest_id=migrated.id
         )
     }
+    alone = store.migrate_legacy_split_manifest(
+        world.session,
+        _CTX,
+        project_id=_PROJECT,
+        name="v-legacy-alone",
+        legacy=legacy_one,
+        sources=[world.source(a)],
+        development_dataset_id=None,
+        prior_sources=(),
+        route=ROUTE,
+        normalization_version="text-normalization-v1",
+        tokenizer_identity=None,
+        actor=ADMIN,
+        storage=world.storage,
+        work_dir=world.work_dir,
+        now=_NOW,
+    )
+    check(
+        "F1B-READ",
+        "legacy migration: a source with nothing placed is never scanned (leakage "
+        f"{migrated.leakage_status}, the same report as migrating without it: "
+        f"{migrated.leakage_report_sha256 == alone.leakage_report_sha256})",
+        migrated.leakage_status == "clear"
+        and migrated.leakage_report_sha256 == alone.leakage_report_sha256
+        and migrated.leakage_report == alone.leakage_report,
+    )
     check(
         "F1B-READ",
         "legacy migration: a source with nothing placed is read and checked, and granted nothing "
