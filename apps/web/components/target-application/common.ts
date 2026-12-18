@@ -200,6 +200,11 @@ const SELECTOR_WORDS = {
     en: "The connection or snapshot was not found, or you do not have access to it. Reload the page, or ask an administrator.",
     ar: "لم يتم العثور على الاتصال أو اللقطة، أو ليست لديك صلاحية الوصول إليها. أعد تحميل الصفحة أو اطلب المساعدة من مسؤول.",
   },
+  // FTF-LOOP1B3-F1: the Factory's own GitHub threads are all busy (a 503 at the wait).
+  capacityBusy: {
+    en: "Too many GitHub requests are running right now, and nothing was changed. Wait a few seconds, then try again.",
+    ar: "يجري الآن عدد كبير جدًا من طلبات GitHub، ولم يتغير شيء. انتظر بضع ثوانٍ ثم حاول مرة أخرى.",
+  },
   rateLimited: {
     en: "GitHub is limiting requests right now. Wait a few minutes, then try again.",
     ar: "يحدّ GitHub من الطلبات حاليًا. انتظر بضع دقائق ثم حاول مرة أخرى.",
@@ -256,6 +261,10 @@ export function selectorFailureMessage(
       return failureMessage(failure, locale);
     case 429:
       return selectorWord("rateLimited", locale);
+    case 503:
+      return failure.detail === "github_capacity_exhausted"
+        ? selectorWord("capacityBusy", locale)
+        : failureMessage(failure, locale);
     case 400:
     case 422:
       return selectorWord("invalid", locale);

@@ -1835,6 +1835,23 @@ const REAL_CASES: RealCase[] = [
     ar: "تحقق من الرمز",
   },
   {
+    // FTF-LOOP1B3-F1: the Factory's own GitHub threads are all busy.
+    name: "503 GitHub capacity exhausted",
+    status: 503,
+    body: { detail: "github_capacity_exhausted" },
+    en: "Too many GitHub requests are running right now, and nothing was changed. Wait a few seconds",
+    ar: "يجري الآن عدد كبير جدًا من طلبات GitHub، ولم يتغير شيء. انتظر بضع ثوانٍ",
+    only: ["04A03 list", "04A04 branches", "04A04 resolve"],
+  },
+  {
+    name: "503 another outage",
+    status: 503,
+    body: { detail: "storage_unavailable" },
+    en: "The service had a problem (503)",
+    ar: "واجهت الخدمة مشكلة (503)",
+    only: ["04A03 list", "04A04 branches", "04A04 resolve"],
+  },
+  {
     name: "502 GitHub upstream",
     status: 502,
     body: { detail: "GitHub returned an unexpected response (HTTP 500)" },
