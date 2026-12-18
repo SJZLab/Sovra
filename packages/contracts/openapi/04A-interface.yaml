@@ -831,8 +831,149 @@ paths:
             Missing, belongs to a different organization, or belongs to a
             different manifest than the one named in the path -- identical
             in every case.
+  # FTF-LOOP1B3-F1: the four GitHub-backed routes (FTF-04A03, FTF-04A04, FTF-04A05), each answered on
+  # the GitHub handlers' own bounded threads (FTF-LOOP1B3). Minimal operations: only the responses the
+  # routes actually return. Error codes with a fixed status: `x-github-target-error-status`.
+  /api/v1/organizations/{organization_id}/projects/{project_id}/target-connections/github-repositories:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: List the GitHub repositories a credential can access (organization admin; FTF-04A03).
+      operationId: listGitHubRepositories
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [credential]
+              properties:
+                credential: {type: string}
+                page: {type: integer}
+                per_page: {type: integer}
+      responses:
+        '200': {description: One page of accessible repositories.}
+        '400': {description: 'A malformed body, a missing credential or an invalid page.'}
+        '401': {description: '`not_authenticated`, or GitHub rejected the credential.'}
+        '403': {description: '`role_not_authorized`, or the GitHub destination policy refused the call.'}
+        '404': {description: '`project_not_found`.'}
+        '429': {description: GitHub is rate limiting.}
+        '502': {description: GitHub answered unexpectedly.}
+        '503': {$ref: '#/components/responses/GitHubHandlersBusy'}
+  /api/v1/organizations/{organization_id}/projects/{project_id}/target-connections/github-branches:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: List a GitHub repository's branches (FTF-04A04).
+      operationId: listGitHubBranches
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [credential, repository_identity]
+              properties:
+                credential: {type: string}
+                repository_identity: {type: string}
+                page: {type: integer}
+                per_page: {type: integer}
+      responses:
+        '200': {description: One page of branches.}
+        '400': {description: 'A malformed body, a missing field, an invalid page or repository identity.'}
+        '401': {description: '`not_authenticated`, or GitHub rejected the credential.'}
+        '403': {description: '`role_not_authorized`, or the GitHub destination policy refused the call.'}
+        '404': {description: '`project_not_found`, or the repository is not visible to the credential.'}
+        '429': {description: GitHub is rate limiting.}
+        '502': {description: GitHub answered unexpectedly.}
+        '503': {$ref: '#/components/responses/GitHubHandlersBusy'}
+  /api/v1/organizations/{organization_id}/projects/{project_id}/target-connections/github-resolve-ref:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: Resolve a branch or ref to its immutable commit SHA (FTF-04A04).
+      operationId: resolveGitHubRef
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [credential, repository_identity, ref, target_application_connection_id]
+              properties:
+                credential: {type: string}
+                repository_identity: {type: string}
+                ref: {type: string}
+                target_application_connection_id: {type: string, format: uuid}
+      responses:
+        '200': {description: The resolved ref and its commit SHA.}
+        '400': {description: 'A malformed body, a missing field, an invalid ref, repository identity or connection id.'}
+        '401': {description: '`not_authenticated`, or GitHub rejected the credential.'}
+        '403': {description: '`role_not_authorized`, or the GitHub destination policy refused the call.'}
+        '404': {description: '`not_found` (project or connection), or the repository or ref is not visible to the credential.'}
+        '409': {description: The connection is not active (revoked).}
+        '429': {description: GitHub is rate limiting.}
+        '502': {description: GitHub answered unexpectedly.}
+        '503': {$ref: '#/components/responses/GitHubHandlersBusy'}
+  /api/v1/organizations/{organization_id}/projects/{project_id}/target-connections/{connection_id}/github-source-snapshot:
+    parameters:
+      - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: project_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: connection_id, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: Capture an immutable source snapshot of a GitHub ref (FTF-04A05).
+      operationId: captureGitHubSourceSnapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [credential, repository_identity, ref]
+              properties:
+                credential: {type: string}
+                repository_identity: {type: string}
+                ref: {type: string}
+                supersedes_snapshot_id: {type: [string, 'null'], format: uuid}
+      responses:
+        '201':
+          description: The captured target source snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TargetSourceSnapshot'
+        '400': {description: 'A malformed body, a missing field, or an invalid repository identity, ref or snapshot id.'}
+        '401': {description: '`not_authenticated`, or GitHub rejected the credential.'}
+        '403': {description: '`role_not_authorized`, or the GitHub destination policy refused the call.'}
+        '404': {description: '`not_found` (project, connection or superseded snapshot), or the repository is not visible to the credential.'}
+        '422': {description: The source tree is incomplete or has an unsafe entry.}
+        '429': {description: GitHub is rate limiting.}
+        '502': {description: GitHub answered unexpectedly.}
+        '503': {$ref: '#/components/responses/GitHubHandlersBusy'}
 components:
   responses:
+    GitHubHandlersBusy:
+      description: >-
+        `github_capacity_exhausted`: every GitHub handler thread stayed busy for the whole wait,
+        nothing was changed (FTF-LOOP1B3-F1); or `database_busy`. Retry after `Retry-After` seconds.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying (5 for `github_capacity_exhausted`).
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [detail]
+            properties:
+              detail:
+                type: string
+                enum: [github_capacity_exhausted, database_busy]
     NotAuthenticated:
       description: No authenticated session.
     RoleNotAuthorized:
@@ -1372,3 +1513,7 @@ components:
             - organization_id
             - agent_manifest_id
             - created_at
+x-github-target-error-status:
+  # FTF-LOOP1B3-F1: every code the GitHub handlers' gate (app.target_connectors.github_threads) answers
+  # with, and its HTTP status; tests/tasks/test_ftf_loop1b3_f1.py keeps both equal, both ways.
+  github_capacity_exhausted: 503

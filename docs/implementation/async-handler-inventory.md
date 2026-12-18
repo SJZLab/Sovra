@@ -656,3 +656,16 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 **Follow-ups.**
 - FTF-LOOP2N-1-F2: still open (`respond`'s session held across the scope's DNS lookup and OpenBao read).
 - FTF-LOOP2N-1-F4: if the winner's OpenBao write fails after Argilla's `create_user`, the Argilla user is left without an identity row. That reviewer's later responds meet a create conflict and an empty poll, and now answer 503 `reviewer_identity_pending` again and again rather than 403. This predates the move; the user needs cleaning up, or adopting.
+
+## FTF-LOOP1B3-F1: the GitHub gate's code in the contract and the copy; its 503 says when to retry
+
+- `github_threads.run_github_off_loop`'s 503 `github_capacity_exhausted` now carries `Retry-After: 5` (`GITHUB_RETRY_AFTER_S`), the same 5 s as the Argilla gate (FTF-LOOP2N-1-F5).
+- 04A-interface.yaml declares the four gated routes as minimal operations, with only the responses they actually return: github-repositories (FTF-04A03), github-branches and github-resolve-ref (FTF-04A04), and `{connection_id}/github-source-snapshot` (FTF-04A05).
+  - Each 503 is the shared `GitHubHandlersBusy` response, which declares `Retry-After` as a formal `headers:` object and names `github_capacity_exhausted` (and `database_busy`).
+  - `x-github-target-error-status` lists the gate's code with its status. `tests/tasks/test_ftf_loop1b3_f1.py` keeps it equal to the codes `github_threads` raises, both ways.
+- The three GitHub selectors (repository list, branch list, ref resolve) word the code in en and ar. The message says that nothing was changed and that retrying in a few seconds will work. Any other 503 keeps the generic text.
+- Proofs:
+  - task proof (M map, C contract, H header);
+  - FTF-LOOP1B3's live B3 now also asserts `Retry-After: 5` on every typed 503 (32 of 32);
+  - the selectors spec, both languages × three screens;
+  - the UX03 browser spec: three new "GitHub busy" states, each checked with axe, four viewports, 200 % zoom, keyboard, focus and RTL, in en and ar, light and dark.
