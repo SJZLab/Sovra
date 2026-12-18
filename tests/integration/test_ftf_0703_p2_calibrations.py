@@ -82,7 +82,11 @@ _GUARD: collectors_guard.CollectorsGuard | None = None
 
 
 def _finish() -> None:
-    if _GUARD is not None:
+    # Fail closed: a guard that was never started (main() not run, or `global _GUARD` lost) is a
+    # failure, never a silently skipped fold.
+    if _GUARD is None:
+        FAILURES.append(f"FAIL [{CID}] collectors guard not started (FTF-TESTXMOD-F1)")
+    else:
         FAILURES.extend(_GUARD.foreign_failures())
     if FAILURES:
         print(f"{CID} calibration real proof: {len(FAILURES)} of {CHECKS[0]} failed")

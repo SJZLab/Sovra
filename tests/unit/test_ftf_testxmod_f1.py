@@ -8,6 +8,7 @@ here). The driver prints the guard's findings as JSON.
 
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 import subprocess
@@ -234,3 +235,55 @@ def test_each_swept_file_wires_the_guard() -> None:
     assert "collectors_guard.track(mod)" in (ROOT / "tests/tasks/test_ftf_0804.py").read_text(
         encoding="utf-8"
     )
+
+
+#: The integration proofs that fold the guard in at `_finish()` through a module-level `_GUARD`.
+GLOBAL_GUARDED = ("test_ftf_0703_estimate", "test_ftf_0703_p2_calibrations")
+
+
+def test_integration_folds_fail_closed_without_a_started_guard() -> None:
+    # A `_finish()` reached with no started guard (main() not run, or `global _GUARD` deleted so
+    # main() only set a local) records a failure and exits 1 -- it never skips the fold silently.
+    driver = textwrap.dedent(
+        """
+        import json, sys
+        sys.path[:0] = [".", "../tasks", "../..", "../../apps/api"]
+        import importlib
+        out = {}
+        for name in sys.argv[1:]:
+            module = importlib.import_module(name)
+            module._GUARD = None
+            try:
+                module._finish()
+                code = 0
+            except SystemExit as stop:
+                code = stop.code
+            out[name] = [code, list(module.FAILURES)]
+        print("RESULT " + json.dumps(out))
+        """
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", driver, *GLOBAL_GUARDED],
+        cwd=ROOT / "tests" / "integration",
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    line = [x for x in run.stdout.splitlines() if x.startswith("RESULT ")]
+    assert line, run.stdout[-2000:] + run.stderr[-2000:]
+    for name, (code, failures) in json.loads(line[-1][len("RESULT ") :]).items():
+        assert code == 1, name
+        assert any("collectors guard not started" in f for f in failures), name
+
+
+def test_integration_mains_bind_the_module_guard() -> None:
+    # `main()` must assign the MODULE's `_GUARD` (a missing `global` would only bind a local, and
+    # `_finish()` would then fail closed on every run).
+    for name in GLOBAL_GUARDED:
+        tree = ast.parse(
+            (ROOT / "tests" / "integration" / f"{name}.py").read_text(encoding="utf-8")
+        )
+        main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        declared = any(isinstance(n, ast.Global) and "_GUARD" in n.names for n in ast.walk(main))
+        assert declared, name
