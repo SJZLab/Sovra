@@ -47,6 +47,7 @@ established "reads are not audited" scope in this repository.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import uuid
 from dataclasses import dataclass
@@ -62,6 +63,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from packages.litellm_client.secret_manager_integration import (  # noqa: E402
     OpenBaoConfig,
+    build_secret_ref,
+    delete_secret_ref,
     store_secret_ref,
 )
 
@@ -130,6 +133,7 @@ _PROJECT_ORG_COLUMN = _PROJECT_TABLE.c.organization_id
 # collide at the same backend path.
 _SECRET_MOUNT = "secret"
 _SECRET_PATH_PREFIX = "dataset-sources"
+_LOGGER = logging.getLogger(__name__)
 
 
 class ProjectNotFoundError(LookupError):
@@ -281,6 +285,29 @@ def _store_credential_and_config(
     return credential_ref, config_ref
 
 
+def _discard_secrets(
+    secret_manager_config: OpenBaoConfig, organization_id: uuid.UUID, connection_id: uuid.UUID
+) -> None:
+    """FTF-H012-F2: best-effort removal of whatever this create wrote (or may have written) to
+    the secret backend before it failed: one field stored and the next refused, or both stored
+    and the row or audit write failing. The path is this connection's own new id, so nothing
+    else lives there (`delete_secret_ref` removes the whole path); a path already gone is not
+    an error. A failure to remove it never replaces the create's own error: it is logged by
+    exception class only (never a value or the exception's text)."""
+    path = f"{_SECRET_PATH_PREFIX}/{organization_id}/{connection_id}"
+    try:
+        delete_secret_ref(
+            build_secret_ref(mount=_SECRET_MOUNT, path=path, field="credential"),
+            config=secret_manager_config,
+        )
+    except Exception as exc:  # noqa: BLE001 -- must not replace the create's own error
+        _LOGGER.warning(
+            "could not remove the secrets of a failed dataset source create (%s): %s",
+            connection_id,
+            type(exc).__name__,
+        )
+
+
 def validate_connection_config(source_type: str, connection_config: object) -> None:
     """FTF-H012-P5-F1: the same config check ingestion runs at start, for the source types that
     have a connector (`s3`/`minio`, `database`, `api` and the trace types); other types are not
@@ -325,6 +352,45 @@ def create_dataset_source_connection(
     if connection_config is not None:
         validate_connection_config(source_type, connection_config)
     connection_id = uuid.uuid4()
+    try:
+        return _store_and_insert(
+            session,
+            context,
+            connection_id=connection_id,
+            project_id=project_id,
+            source_type=source_type,
+            display_name=display_name,
+            allowed_purposes=allowed_purposes,
+            security_classification=security_classification,
+            credential=credential,
+            connection_config=connection_config,
+            secret_manager_config=secret_manager_config,
+            actor=actor,
+        )
+    except BaseException:
+        # FTF-H012-F2: a write that failed (or timed out) may still have landed, so anything
+        # this create may have stored is removed; the caller's transaction drops the row.
+        wrote = credential is not None or connection_config is not None
+        if wrote and secret_manager_config is not None:
+            _discard_secrets(secret_manager_config, context.organization_id, connection_id)
+        raise
+
+
+def _store_and_insert(
+    session: Session,
+    context: TenantContext,
+    *,
+    connection_id: uuid.UUID,
+    project_id: uuid.UUID,
+    source_type: str,
+    display_name: str,
+    allowed_purposes: list[str],
+    security_classification: str,
+    credential: str | None,
+    connection_config: dict[str, object] | None,
+    secret_manager_config: OpenBaoConfig | None,
+    actor: ActorInfo,
+) -> DatasetSourceConnection:
     credential_ref, config_ref = _store_credential_and_config(
         secret_manager_config=secret_manager_config,
         organization_id=context.organization_id,
@@ -357,6 +423,8 @@ def create_dataset_source_connection(
         resource_id=str(connection.id),
         request_id=actor.request_id,
     )
+    # The audit row too, so only the caller's final COMMIT is outside the cleanup.
+    session.flush()
     return connection
 
 

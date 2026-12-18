@@ -446,37 +446,49 @@ TEXT_FAULTS: list[tuple[str, str, str, str]] = [
 
 
 class _Backend:
-    """A secret backend on a real loopback socket that answers every request with `status`
-    (FTF-H012-F2: a backend that is up but failing), or no listener at all (`status=None`: the
-    backend is down). The secret manager client, its requests and its errors are the real ones."""
+    """A secret backend on a real loopback socket (FTF-H012-F2). `answer(method, path, posts)`
+    gives the status for each request (`posts` = data writes so far, this one included), or
+    `answer=None` for a backend that is down (nothing listens). The secret manager client, its
+    requests, retries and errors are the real ones; every request is recorded."""
 
-    def __init__(self, status: int | None) -> None:
+    def __init__(self, answer: Callable[[str, str, int], int] | None) -> None:
         import socket
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         self.requests: list[str] = []
-        if status is None:
+        if answer is None:
             probe = socket.socket()
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
             probe.close()  # nothing listens on this port now
-            self.server = None
+            self.server: ThreadingHTTPServer | None = None
             return
         seen = self.requests
-        code: int = status
+        script: Callable[[str, str, int], int] = answer
 
         class Handler(BaseHTTPRequestHandler):
             def _answer(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
                 seen.append(f"{self.command} {self.path}")
-                body = b'{"errors":["internal error"]}'
-                self.send_response(code)
+                posts = sum(1 for r in seen if r.startswith("POST /v1/secret/data/"))
+                status = script(self.command, self.path, posts)
+                body = (
+                    b""
+                    if status == 204
+                    else json.dumps(
+                        {"data": {"version": 1}} if status < 400 else {"errors": ["internal"]}
+                    ).encode()
+                )
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
-            do_GET = do_POST = do_PUT = _answer
+            do_GET = do_POST = do_PUT = do_DELETE = _answer
 
             def log_message(self, *_a: object) -> None:
                 return
@@ -493,30 +505,83 @@ class _Backend:
             self.server.shutdown()
             self.server.server_close()
 
+    def deletes(self) -> list[str]:
+        return [r for r in self.requests if r.startswith("DELETE /v1/secret/metadata/")]
+
+
+def _kv(fail_post_from: int | None = None, delete: int = 204) -> Callable[[str, str, int], int]:
+    """A KV v2 backend: an absent path reads 404, a data write answers 200 until the
+    `fail_post_from`-th one (500 from then on), a metadata delete answers `delete`."""
+
+    def answer(method: str, path: str, posts: int) -> int:
+        if method == "GET":
+            return 404
+        if method == "POST" and path.startswith("/v1/secret/data/"):
+            return 500 if fail_post_from is not None and posts >= fail_post_from else 200
+        if method == "DELETE" and path.startswith("/v1/secret/metadata/"):
+            return delete
+        return 400
+
+    return answer
+
+
+class _FailingFlush(_Session):
+    def flush(self) -> None:
+        raise RuntimeError("the row write failed")
+
+
+UNAVAILABLE = (503, {"detail": "secret_manager_unavailable"})
+
 
 def outage_problems() -> list[str]:
     """FTF-H012-F2: create, through the real route, the real CRUD create and the real secret
     manager client, with the secret backend down or failing. Only the database session, the
-    project authorization and the audit write are recorded instead of performed. The answer is a
-    typed 503 `secret_manager_unavailable`, never an untyped 500; nothing is written."""
+    project authorization and the audit write are recorded instead of performed. A backend
+    failure is a typed 503 `secret_manager_unavailable`, never an untyped 500; nothing is
+    written, and whatever the create stored before it failed is deleted (its own path)."""
     import contextlib
 
     found: list[str] = []
     written: list[str] = []
-    session = _Session()
+    sessions: list[_Session] = []
 
     @contextlib.contextmanager
     def session_for(_factory: Any, _ctx: Any) -> Any:
-        yield session
+        yield sessions[-1]
 
     restores = [
         _swap(routes, "tenant_scoped_session_for", session_for),
         _swap(crud, "_authorize_project_or_raise", lambda *a, **k: None),
         _swap(crud, "write_audit_event", lambda *a, **k: written.append("audit")),
     ]
+    org, project = uuid.UUID(int=40), uuid.UUID(int=41)
+    prefix = f"DELETE /v1/secret/metadata/dataset-sources/{org}/"
+    # (label, backend, session, expected answer, the create's own path deleted)
+    cases: list[tuple[str, Any, _Session, tuple[int, Any], bool]] = [
+        ("down (nothing listens)", None, _Session(), UNAVAILABLE, False),
+        # a failed request may still have landed, so the create's own path is deleted too
+        ("failing every request (HTTP 500)", lambda m, p, n: 500, _Session(), UNAVAILABLE, True),
+        (
+            "the credential stored, the config write refused",
+            _kv(fail_post_from=2),
+            _Session(),
+            UNAVAILABLE,
+            True,
+        ),
+        (
+            "...and the clean-up refused too (the create's own error stands)",
+            _kv(fail_post_from=2, delete=500),
+            _Session(),
+            UNAVAILABLE,
+            True,
+        ),
+        ("both stored, the row write failing", _kv(), _FailingFlush(), (500, None), True),
+    ]
     try:
-        for label, status in (("down (nothing listens)", None), ("failing (HTTP 500)", 500)):
-            backend = _Backend(status)
+        for label, answer, session, expected, cleaned in cases:
+            backend = _Backend(answer)
+            sessions.append(session)
+            written.clear()
             app = FastAPI()
             app.include_router(
                 routes.build_dataset_source_connection_router(
@@ -527,11 +592,8 @@ def outage_problems() -> list[str]:
                 )
             )
             client = TestClient(app, raise_server_exceptions=False)
-            session.added.clear()
-            written.clear()
-            org, project = uuid.UUID(int=40), uuid.UUID(int=41)
             try:
-                answer = client.post(
+                reply = client.post(
                     f"/api/v1/organizations/{org}/projects/{project}/dataset-sources",
                     json={
                         "source_type": "s3",
@@ -545,14 +607,19 @@ def outage_problems() -> list[str]:
             finally:
                 backend.close()
             try:
-                body = answer.json()
+                body = reply.json()
             except ValueError:
                 body = None  # an untyped server error is not JSON
-            if (answer.status_code, body) != (503, {"detail": "secret_manager_unavailable"}):
-                found.append(f"backend {label}: {answer.status_code} {answer.text[:120]}")
-            if session.added or written:
+            if (reply.status_code, body) != expected:
+                found.append(f"backend {label}: {reply.status_code} {reply.text[:120]}")
+            if written or (session.added and type(session) is _Session):
                 found.append(f"backend {label}: wrote {len(session.added)} row(s), {written}")
-            if status is not None and not backend.requests:
+            deletes = backend.deletes()
+            if cleaned and not (deletes and all(d.startswith(prefix) for d in deletes)):
+                found.append(f"backend {label}: its stored secret was not deleted ({deletes})")
+            if not cleaned and deletes:
+                found.append(f"backend {label}: a delete with nothing stored ({deletes})")
+            if answer is not None and not backend.requests:
                 found.append(f"backend {label}: the secret manager was never asked")
     finally:
         for restore in restores:
