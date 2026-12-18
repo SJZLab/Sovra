@@ -4,6 +4,17 @@
 # OpenSearch user over TLS verified against the search node's CA. Nothing comes from the compose
 # file or this repository. Usage: start.sh server | worker
 set -euo pipefail
+# FTF-R008-P3a-F2/F3: until its final exec this shell is the container's PID 1, and the kernel
+# drops a signal sent to a PID 1 that has no handler for it. So TERM, INT and HUP are trapped from
+# the first line: a stop that comes while the script reads its secrets or between its steps is
+# kept, ends the start (128 + the signal) before the next step or exec, and one that comes during
+# a step is also forwarded to it (see `forwarding`).
+stop="" child=""
+on_signal() { stop=$1; [ -z "$child" ] || kill "-$1" "$child" 2>/dev/null || true; }
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
+trap 'on_signal HUP' HUP
+stop_if_asked() { [ -z "$stop" ] || exit $((128 + $(kill -l "$stop"))); }
 secret() {
 	local value
 	value=$(cat "/run/secrets/$1")
@@ -135,9 +146,9 @@ for signum in FORWARDED:
 signal.pthread_sigmask(signal.SIG_UNBLOCK, FORWARDED)
 started = subprocess.Popen(CHILDREN[role], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 # The pump threads start with the forwarded signals blocked (a thread inherits its creator's
-# mask), so the kernel delivers them only to this main thread: its waitpid is interrupted and the
-# handler runs at once. A signal delivered to a pump thread instead would only set a flag that
-# the main thread, blocked in waitpid, does not see until the child exits by itself.
+# mask), so the kernel delivers them only to this main thread, where the handler runs: at once if
+# it interrupts the poll loop's sleep, otherwise at the next bytecode. A signal delivered to a pump
+# thread instead would only set a flag, which the main thread sees only after its next check.
 signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
 child = started
 pumps = [
@@ -200,27 +211,22 @@ PY
 # connect bound and the health check only: rq sets its own socket timeout above its blocking
 # dequeue (a 5 s one stops it).
 
-# FTF-R008-P3a-F2: until its final exec this shell is the container's PID 1, and the kernel drops
-# a signal sent to a PID 1 that has no handler for it -- a stop during the migration or the owner
-# step was lost until SIGKILL. Each step runs as a child that the shell waits for (a trapped
-# signal interrupts the wait), each of TERM, INT and HUP is forwarded to it, one that came before
-# the child existed is forwarded once it does, and a signalled start ends 128 + the signal once
-# the child is gone. stdin is passed on explicitly (an asynchronous command gets /dev/null).
+# FTF-R008-P3a-F2: each step before the final exec runs as a child that the shell waits for (a
+# trapped signal interrupts the wait); a stop is forwarded to it -- also one that came before it
+# existed -- and the start ends 128 + the signal once the child is gone. stdin is passed on
+# explicitly (an asynchronous command gets /dev/null).
 forwarding() {
-	local child="" got="" status
-	trap 'got=TERM; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true' TERM
-	trap 'got=INT; [ -z "$child" ] || kill -INT "$child" 2>/dev/null || true' INT
-	trap 'got=HUP; [ -z "$child" ] || kill -HUP "$child" 2>/dev/null || true' HUP
+	local status
 	"$@" <&0 &
 	child=$!
-	[ -z "$got" ] || kill "-$got" "$child" 2>/dev/null || true
+	[ -z "$stop" ] || kill "-$stop" "$child" 2>/dev/null || true
 	while :; do
 		status=0
 		wait "$child" || status=$?
 		kill -0 "$child" 2>/dev/null || break
 	done
-	trap - TERM INT HUP
-	[ -z "$got" ] || exit $((128 + $(kill -l "$got")))
+	child=""
+	stop_if_asked
 	return "$status"
 }
 
@@ -258,10 +264,12 @@ PY
 		exit 1
 	fi
 	unset USERNAME PASSWORD API_KEY
+	stop_if_asked
 	SOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	;;
 worker)
 	ARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}?socket_connect_timeout=5&health_check_interval=10"
+	stop_if_asked
 	SOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	;;
 *)
