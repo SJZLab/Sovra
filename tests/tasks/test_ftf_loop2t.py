@@ -26,8 +26,10 @@ F  FTF-LOOP-2-T-F3: the OIDC sign-in callback (the real router, behind the app's
    the login-transaction cookie (with the attributes it was set with) and sets no session; any
    other database error (40001, no SQLSTATE, an IntegrityError) and any other exception still
    reach the app's handlers as themselves (a 500); an active membership still signs in (302 to
-   the post-login path with a session cookie), and a rejected ID token is still refused (401)
-   before the lookup.
+   the post-login path ON THE WEB ORIGIN, the same `web_front_door_url` helper, with a session
+   cookie); the helper and the configuration refuse a post-login path that is not same-origin
+   (an absolute URL, "//host", a backslash, whitespace or a control character); and a rejected
+   ID token is still refused (401) before the lookup.
 
 The live behaviour (a real row lock, the real create_app() engine, an exhausted pool) is
 tests/integration/test_ftf_loop2t_database_busy.py.
@@ -391,14 +393,63 @@ def part_f() -> None:
                 )
                 and not any(c.startswith("sovra_session=") for c in set_cookies),
             )
-        slash = oidc.login_database_busy_url(
-            dataclasses.replace(settings, allowed_origin="https://factory.example/")
+        slash = oidc.web_front_door_url(
+            dataclasses.replace(settings, allowed_origin="https://factory.example/"),
+            oidc.LOGIN_DATABASE_BUSY_PATH,
         )
         check(
             "F",
             f"an origin with a trailing slash lands on {slash}",
             slash == "https://factory.example/?login=database_busy",
         )
+        from app.auth.oidc_settings import OidcConfigurationError
+
+        env = {
+            "SOVRA_OIDC_ISSUER": settings.issuer,
+            "SOVRA_OIDC_CLIENT_ID": "factory",
+            "SOVRA_OIDC_CLIENT_SECRET_REF": settings.client_secret_ref,
+            "SOVRA_OIDC_REDIRECT_URI": settings.redirect_uri,
+            "SOVRA_OIDC_AUTHORIZATION_ENDPOINT": settings.authorization_endpoint,
+            "SOVRA_OIDC_TOKEN_ENDPOINT": settings.token_endpoint,
+            "SOVRA_OIDC_JWKS_URI": settings.jwks_uri,
+            "SOVRA_SESSION_SIGNING_KEY_SECRET_REF": settings.session_signing_key_secret_ref,
+            "SOVRA_OIDC_ALLOWED_ORIGIN": settings.allowed_origin,
+        }
+        default = OidcSettings.from_env(env, production=False)
+        check(
+            "F",
+            f"the default post-login path is {default.post_login_redirect_path!r}, landing on "
+            f"{oidc.web_front_door_url(default, default.post_login_redirect_path)}",
+            default.post_login_redirect_path == "/"
+            and oidc.web_front_door_url(default, "/") == "http://localhost:3000/",
+        )
+        for bad in (
+            "https://evil.example/steal",
+            "//evil.example/steal",
+            "/\\evil.example/steal",
+            "\\\\evil.example",
+            "/ evil",
+            "/\tevil",
+            "projects",
+        ):
+            try:
+                oidc.web_front_door_url(settings, bad)
+                helper: Any = "accepted"
+            except ValueError:
+                helper = "refused"
+            try:
+                OidcSettings.from_env(
+                    {**env, "SOVRA_OIDC_POST_LOGIN_REDIRECT_PATH": bad}, production=False
+                )
+                configured: Any = "accepted"
+            except OidcConfigurationError:
+                configured = "refused"
+            check(
+                "F",
+                f"a post-login path {bad!r} is not same-origin: helper {helper}, "
+                f"configuration {configured}",
+                helper == "refused" and configured == "refused",
+            )
         other_cases: tuple[tuple[str, BaseException], ...] = (
             ("another SQLSTATE (40001)", _operational("40001")),
             ("a driver error without a SQLSTATE", _operational(None)),
@@ -436,7 +487,7 @@ def part_f() -> None:
             f"an active membership still signs in: {got.status_code} -> "
             f"{got.headers.get('location')}",
             got.status_code == 302
-            and got.headers.get("location") == "/projects"
+            and got.headers.get("location") == "http://localhost:3000/projects"
             and any(c.startswith("sovra_session=") for c in cookies(got)),
         )
     finally:

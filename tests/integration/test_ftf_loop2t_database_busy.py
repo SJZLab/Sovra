@@ -319,7 +319,9 @@ def part_c(migration_url: str, app_url: str) -> None:
         check(
             f"C once both are released the same sign-in succeeds: {got.status_code} -> "
             f"{got.headers.get('location')}, session cookie {session_set(got)}",
-            got.status_code == 302 and got.headers.get("location") == "/" and session_set(got),
+            got.status_code == 302
+            and got.headers.get("location") == "http://localhost:3000/"
+            and session_set(got),
         )
     finally:
         for n, v in saved.items():

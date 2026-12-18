@@ -89,12 +89,24 @@ def _validate_secret_ref(name: str, raw: str) -> str:
     return raw
 
 
+def is_internal_redirect_path(raw: str) -> bool:
+    """True only for a same-origin path: one leading "/", no scheme or host, no backslash (some
+    browsers read "/\\host" as "//host") and no whitespace or control character (FTF-LOOP-2-T-F3).
+    An absolute URL, "//host" or "/\\host" would be an open-redirect primitive."""
+    if not raw.startswith("/") or raw.startswith("//") or "\\" in raw:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw):
+        return False
+    parts = urlsplit(raw)
+    return not parts.scheme and not parts.netloc
+
+
 def _validate_redirect_path(name: str, raw: str) -> str:
     # Only an internal, single-leading-slash path is permitted as a
     # post-login redirect target -- an absolute URL or "//host" would be an
     # open-redirect primitive (Section 65.4's outbound-guard intent applied
     # to the one browser-facing redirect this task itself introduces).
-    if not raw.startswith("/") or raw.startswith("//"):
+    if not is_internal_redirect_path(raw):
         raise OidcConfigurationError(
             f"{name} must be an internal path starting with '/' (got {raw!r})"
         )

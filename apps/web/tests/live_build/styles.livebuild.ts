@@ -521,6 +521,46 @@ async function axeOn(page: Page): Promise<string[]> {
   }, AXE_TAGS);
 }
 
+// FTF-LOOP-2-T-F3: the API's sign-in callback sends a sign-in that met a busy database to the
+// web origin's "/?login=database_busy" (tests/tasks/test_ftf_loop2t.py part F). On the real build:
+// "/" is served by web (200), the busy notice is an announced alert with the shared text in the
+// door's language, the address loses `login` (lang kept), a reload shows no stale notice, an
+// unknown value shows nothing, and the page stays axe-clean.
+test("FTF-LOOP-2-T-F3 real build: a busy sign-in lands on the front door with the notice; the address is cleaned (en and ar)", async () => {
+  const BUSY = {
+    en: "The service is busy right now and could not finish this. Wait a few seconds, then try again.",
+    ar: "الخدمة مشغولة الآن ولم تتمكن من إكمال هذا. انتظر بضع ثوانٍ ثم حاول مرة أخرى.",
+  } as const;
+  // `main`: Next's own route announcer (outside main) is also role=alert.
+  for (const locale of ["en", "ar"] as const) {
+    const context = await newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage();
+    const suffix = locale === "ar" ? `&${LANG_PARAM}=ar` : "";
+    const response = await page.goto(`${base}/?login=database_busy${suffix}`, {
+      waitUntil: "networkidle",
+    });
+    expect(response?.status(), locale).toBe(200);
+    const alert = page.locator('main [role="alert"]');
+    await expect.poll(() => alert.count(), { timeout: 15_000 }).toBe(1);
+    expect(await alert.innerText()).toContain(BUSY[locale]);
+    expect(await alert.getAttribute("lang")).toBe(locale);
+    await page.waitForURL((u) => !u.searchParams.has("login"));
+    const url = new URL(page.url());
+    expect(url.pathname).toBe("/");
+    expect(url.searchParams.get(LANG_PARAM)).toBe(locale === "ar" ? "ar" : null);
+    expect(await alert.count()).toBe(1);
+    expect(await page.locator("main").innerText()).not.toContain("database_busy");
+    expect(await axeOn(page)).toEqual([]);
+    await page.reload({ waitUntil: "networkidle" });
+    expect(await page.locator('main [role="alert"]').count()).toBe(0);
+    await page.goto(`${base}/?login=%3Cimg%20src%3Dx%3E${suffix}`, { waitUntil: "networkidle" });
+    await page.waitForURL((u) => !u.searchParams.has("login"));
+    expect(await page.locator('main [role="alert"]').count()).toBe(0);
+    expect(await page.locator("main img").count()).toBe(0);
+    await context.close();
+  }
+}, 120_000);
+
 test("(5) axe on the real build: every journey, en and ar, light and dark", async () => {
   const rows: string[] = [];
   const all: string[] = [];
