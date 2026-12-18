@@ -1077,8 +1077,10 @@ def refusals(factory: Any) -> None:
     for kind, mutate, label in (
         (
             "NetworkPolicy",
-            lambda p: p["metadata"]["name"].endswith("-ingress")
-            and p["spec"].__setitem__("podSelector", {}),
+            lambda p: (
+                p["metadata"]["name"].endswith("-ingress")
+                and p["spec"].__setitem__("podSelector", {})
+            ),
             "an ingress allowance selecting every pod",
         ),
         ("Service", lambda s: s["spec"].__setitem__("type", "NodePort"), "a NodePort Service"),
@@ -1095,14 +1097,17 @@ def refusals(factory: Any) -> None:
         ),
         (
             "NetworkPolicy",
-            lambda p: p["spec"].get("ingress")
-            and p["spec"]["ingress"][0]["from"].__setitem__(0, {}),
+            lambda p: (
+                p["spec"].get("ingress") and p["spec"]["ingress"][0]["from"].__setitem__(0, {})
+            ),
             "an open ingress peer",
         ),
         (
             "NetworkPolicy",
-            lambda p: p["spec"].get("ingress")
-            and p["spec"]["ingress"][0]["from"].append({"ipBlock": {"cidr": "0.0.0.0/0"}}),
+            lambda p: (
+                p["spec"].get("ingress")
+                and p["spec"]["ingress"][0]["from"].append({"ipBlock": {"cidr": "0.0.0.0/0"}})
+            ),
             "an ipBlock ingress peer",
         ),
         (
@@ -1112,40 +1117,52 @@ def refusals(factory: Any) -> None:
         ),
         (
             "NetworkPolicy",
-            lambda p: p["spec"].get("ingress")
-            and p["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"].__setitem__(
-                "app", "other"
+            lambda p: (
+                p["spec"].get("ingress")
+                and p["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"].__setitem__(
+                    "app", "other"
+                )
             ),
             "a different client's pod labels",
         ),
         (
             "NetworkPolicy",
-            lambda p: p["spec"].get("ingress")
-            and p["spec"]["ingress"][0]["from"][0].pop("namespaceSelector"),
+            lambda p: (
+                p["spec"].get("ingress")
+                and p["spec"]["ingress"][0]["from"][0].pop("namespaceSelector")
+            ),
             "the client's namespace selector dropped (any namespace)",
         ),
         (
             "NetworkPolicy",
-            lambda p: p["metadata"]["name"].endswith("-isolation")
-            and p["spec"].__setitem__("ingress", [{}]),
+            lambda p: (
+                p["metadata"]["name"].endswith("-isolation")
+                and p["spec"].__setitem__("ingress", [{}])
+            ),
             "an isolation policy admitting all ingress",
         ),
         (
             "NetworkPolicy",
-            lambda p: p["metadata"]["name"].endswith("-isolation")
-            and p["spec"].__setitem__("egress", [{}]),
+            lambda p: (
+                p["metadata"]["name"].endswith("-isolation")
+                and p["spec"].__setitem__("egress", [{}])
+            ),
             "an isolation policy admitting all egress",
         ),
         (
             "NetworkPolicy",
-            lambda p: p["metadata"]["name"].endswith("-isolation")
-            and p["spec"].__setitem__("policyTypes", ["Ingress"]),
+            lambda p: (
+                p["metadata"]["name"].endswith("-isolation")
+                and p["spec"].__setitem__("policyTypes", ["Ingress"])
+            ),
             "an isolation policy without Egress",
         ),
         (
             "NetworkPolicy",
-            lambda p: p["metadata"]["name"].endswith("-isolation")
-            and p["spec"].__setitem__("podSelector", {}),
+            lambda p: (
+                p["metadata"]["name"].endswith("-isolation")
+                and p["spec"].__setitem__("podSelector", {})
+            ),
             "an isolation policy selecting every pod",
         ),
     ):

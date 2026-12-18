@@ -1945,8 +1945,8 @@ def recording_suite() -> None:
             and hw[2]["actor"] == inputs_store.RecordingActor("training-worker", "req-7"),
         )
         calls.clear()
-        recording.get_artifact = (
-            lambda s, c, artifact_id: artifact
+        recording.get_artifact = lambda s, c, artifact_id: (
+            artifact
             if artifact_id == artifact.id
             else (_ for _ in ()).throw(inputs_store.ArtifactNotFoundError("x"))
         )

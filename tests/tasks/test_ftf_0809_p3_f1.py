@@ -611,7 +611,7 @@ def section_a() -> None:
     script = textwrap.dedent(
         f"""
         import sys, time, types, uuid
-        sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / 'apps' / 'api')!r}]
+        sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / "apps" / "api")!r}]
         import workers.training.__main__ as w
         w.PASS_DEADLINE_FACTOR = float(sys.argv[2])
         calls = {{"n": 0}}

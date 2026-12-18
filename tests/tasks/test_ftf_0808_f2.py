@@ -459,7 +459,7 @@ def section_p(module: Any = bk) -> list[bool]:
         and ev(result)
         == {
             "state": "unwritten",
-            "reason": f"the record {ORG}/{bk_name()}/" f"{lease_of(k)} is already cleared",
+            "reason": f"the record {ORG}/{bk_name()}/{lease_of(k)} is already cleared",
             "path": "lease_fence",
         }
         and len(store.rows) == 2

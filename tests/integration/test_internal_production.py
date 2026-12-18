@@ -3100,9 +3100,11 @@ FAULTS: list[tuple[str, str, Callable[[Docs], None]]] = [
     (
         "R14",
         "a chart pod marked with the simulated GPU (FTF-R008-P2c-S)",
-        lambda d: _first(d, "Deployment", "mlflow")["spec"]["template"]["metadata"]
-        .setdefault("annotations", {})
-        .update({SIM_GPU_LABEL: "true"}),
+        lambda d: (
+            _first(d, "Deployment", "mlflow")["spec"]["template"]["metadata"]
+            .setdefault("annotations", {})
+            .update({SIM_GPU_LABEL: "true"})
+        ),
     ),
     (
         "R14",

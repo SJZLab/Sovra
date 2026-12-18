@@ -1021,8 +1021,8 @@ def part_m_survivors() -> None:
     )
     saved = binding.load_cost_inputs
     calls: list[Any] = []
-    binding.load_cost_inputs = (
-        lambda factory, org, **ids: calls.append((factory, org, ids)) or "stored"
+    binding.load_cost_inputs = lambda factory, org, **ids: (
+        calls.append((factory, org, ids)) or "stored"
     )
     try:
         loader = entry._cost_inputs_loader({"SOVRA_DATABASE_URL": "sqlite://"})

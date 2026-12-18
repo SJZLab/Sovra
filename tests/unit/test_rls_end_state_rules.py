@@ -192,7 +192,7 @@ _JOINED = (
     f"  ->  Materialize\n        ->  {_MEMBER}"
 )
 _HASHED = (
-    "Seq Scan on end_state_probe datasets\n  Filter: {test}\n  SubPlan 2\n" f"    ->  {_MEMBER}"
+    f"Seq Scan on end_state_probe datasets\n  Filter: {{test}}\n  SubPlan 2\n    ->  {_MEMBER}"
 )
 # A value named on a relation tied to the probed rows: the rows depend on what was set.
 TIED = {

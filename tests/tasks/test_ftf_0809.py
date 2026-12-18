@@ -2145,8 +2145,8 @@ def section_j(sweeper=None) -> list[bool]:
             (result.status == "BLOCKED") is blocked,
         )
     w = world()
-    w.leases.list_active = (
-        lambda: [
+    w.leases.list_active = lambda: (
+        [
             types.SimpleNamespace(
                 lease_record_id="r",
                 resource_id="x",
@@ -2415,9 +2415,9 @@ def section_l() -> None:
             k = t4.FakeK8s()
             worker.KUBECTL_FACTORY = lambda context, k=k: k
             worker.BYOC_CONTROLS = t4.Controls()
-            worker.BYOC_JOB_LEASES = lambda environ, org, k=k, b=built: b.append(
-                org
-            ) or t4.leases_of(k)
+            worker.BYOC_JOB_LEASES = lambda environ, org, k=k, b=built: (
+                b.append(org) or t4.leases_of(k)
+            )
             worker.BYOC_IDENTITY_KEY = lambda environ, r=resolved: r.append(1) or t4.IDENTITY_KEY
             out, err = io.StringIO(), io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):
@@ -3908,12 +3908,12 @@ def section_o() -> None:
         (
             unsigned,
             ("REFUSED", "holder_conflict"),
-            "a Job of the holder's name without a valid " "signed identity is never re-adopted",
+            "a Job of the holder's name without a valid signed identity is never re-adopted",
         ),
         (
             store_down,
             ("BLOCKED", "lease_store_unavailable"),
-            "a lease store that refuses the " "re-adoption's acquire is BLOCKED, never a replay",
+            "a lease store that refuses the re-adoption's acquire is BLOCKED, never a replay",
         ),
     ):
         got, acquired, w = replay_after(tamper)

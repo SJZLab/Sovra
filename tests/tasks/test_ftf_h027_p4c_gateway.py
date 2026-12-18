@@ -350,8 +350,7 @@ def test_families() -> None:
                     events = pb.refusal_events()[events_before:]
                 check(
                     "FTF-H027-P4C-SEP" if "judge" in label else "FTF-H027-P4C-GW",
-                    f"{family}: {label} is the family's typed denial, with no request "
-                    f"({refused})",
+                    f"{family}: {label} is the family's typed denial, with no request ({refused})",
                     _is_denial(refused, denial) and GATEWAY.requests == before,
                 )
                 check(

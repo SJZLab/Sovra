@@ -708,9 +708,9 @@ def test_start_ending_unregisters() -> None:
     deployment = str(uuid.uuid4())
     calls: list[Any] = []
     saved = (cli._unregister_after_stop, cli.ServingController.start)
-    cli._unregister_after_stop = lambda env, org, deployment, options: calls.append(deployment) or [
-        {"status": "UNREGISTERED"}
-    ]
+    cli._unregister_after_stop = lambda env, org, deployment, options: (
+        calls.append(deployment) or [{"status": "UNREGISTERED"}]
+    )
     out = io.StringIO()
     try:
         for state, expect in (("terminated", True), ("ready", False)):
@@ -830,8 +830,9 @@ def test_sql_store_binding_and_audit() -> None:
     seen: list[Any] = []
     saved = (gb.tenant_scoped_session_for, gb.binding_of, gb.audit_binding)
     gb.tenant_scoped_session_for = session_for
-    gb.binding_of = lambda s, c, d, b: seen.append(("of", s, c.organization_id, d, b)) or (
-        (Row(), 1234.5) if b == uuid.UUID(int=7) else None
+    gb.binding_of = lambda s, c, d, b: (
+        seen.append(("of", s, c.organization_id, d, b))
+        or ((Row(), 1234.5) if b == uuid.UUID(int=7) else None)
     )
     gb.audit_binding = lambda s, c, a, **kw: seen.append(("audit", s, a.actor_id, kw))
     org = uuid.uuid4()
@@ -874,9 +875,9 @@ def test_sql_store_residues() -> None:
     seen: list[Any] = []
     saved = (gb.tenant_scoped_session_for, gb.residue_bindings)
     gb.tenant_scoped_session_for = session_for
-    gb.residue_bindings = lambda s, c, d: seen.append((s, c.organization_id, d)) or [
-        uuid.UUID(int=3)
-    ]
+    gb.residue_bindings = lambda s, c, d: (
+        seen.append((s, c.organization_id, d)) or [uuid.UUID(int=3)]
+    )
     org = uuid.uuid4()
     try:
         got = gb.SqlRegistrationStore("factory", org, request_id="r").residues(DEPLOYMENT)
@@ -950,9 +951,9 @@ def test_store_functions() -> None:
             return self.row
 
     saved_exec = bs.execute_tenant_scoped
-    bs.execute_tenant_scoped = lambda session, organization_id, statement: captured.append(
-        (organization_id, statement)
-    ) or Result(("ROW", 61.25))
+    bs.execute_tenant_scoped = lambda session, organization_id, statement: (
+        captured.append((organization_id, statement)) or Result(("ROW", 61.25))
+    )
     try:
         found = bs.binding_of("s", context, DEPLOYMENT, uuid.UUID(int=7))
         bs.execute_tenant_scoped = lambda session, organization_id, statement: Result(None)

@@ -387,7 +387,7 @@ LIVE_CONFIG = "vitest.live-build.config.ts"
 
 
 # The suite's own guards, pinned by their exact text (a substring elsewhere in the file is not one).
-MODE_GUARD = 'if (SERVER_MODE !== undefined && SERVER_MODE !== "https") {\n' "  throw new Error(\n"
+MODE_GUARD = 'if (SERVER_MODE !== undefined && SERVER_MODE !== "https") {\n  throw new Error(\n'
 MODE_FLAG = "const SERVER_MODE = process.env.LIVE_BUILD_SERVER;"
 HTTPS_FLAG = 'const HTTPS = SERVER_MODE === "https";'
 BASE_GUARD = (

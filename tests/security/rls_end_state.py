@@ -625,8 +625,7 @@ def _probe_absent_context(
         trees.clear()
         try:
             result = connection.exec_driver_sql(
-                f"EXPLAIN (COSTS OFF) SELECT 1 FROM pg_temp.{_PROBE_TABLE} "
-                f"AS {alias} WHERE {probe}"
+                f"EXPLAIN (COSTS OFF) SELECT 1 FROM pg_temp.{_PROBE_TABLE} AS {alias} WHERE {probe}"
             )
             text_plan = "\n".join(r[0] for r in result)
             ties = sorted({t for tree in trees for t in hashed_ties(tree)})

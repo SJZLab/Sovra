@@ -411,9 +411,9 @@ def _children(preflight: str | None = None, checkpoints: str | None = None) -> s
     """The preflight and checkpoint-content children: the correct stubs, or the given commands."""
     return (
         f'case "$2" in *preflight_step.py) '
-        f'{preflight or f"exec {sys.executable} {t2.PREFLIGHT_STUB} $3"};;\n'
+        f"{preflight or f'exec {sys.executable} {t2.PREFLIGHT_STUB} $3'};;\n"
         f"  *checkpoint_check.py) "
-        f'{checkpoints or f"shift 2; exec {sys.executable} {t2.CHECKPOINT_STUB} $@"};; esac\n'
+        f"{checkpoints or f'shift 2; exec {sys.executable} {t2.CHECKPOINT_STUB} $@'};; esac\n"
     )
 
 

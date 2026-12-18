@@ -499,13 +499,11 @@ def part_g() -> None:
             ),
             **kw,
         ),
-        "validate: a full_name that does not match": lambda: (
-            validate_github_repository_access(
-                "acme/widgets",
-                access_mode="read_only",
-                fetch=_answer({"full_name": PEER_SECRET, "default_branch": "main"}),
-                **kw,
-            )
+        "validate: a full_name that does not match": lambda: validate_github_repository_access(
+            "acme/widgets",
+            access_mode="read_only",
+            fetch=_answer({"full_name": PEER_SECRET, "default_branch": "main"}),
+            **kw,
         ),
     }
     for label, call in cases.items():

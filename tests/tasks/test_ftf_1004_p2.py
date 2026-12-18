@@ -633,8 +633,9 @@ def readiness(fx: Any, gate: Any, factory: Any, registry: Registry) -> None:
         store=case.store,
         secrets_source=case.secret,
         provider=case.provider,
-        adapter_probe=lambda served, names: chosen.append((served, tuple(names)))
-        or case.controller._probe,
+        adapter_probe=lambda served, names: (
+            chosen.append((served, tuple(names))) or case.controller._probe
+        ),
     )
     injected._probe_for("support-agent-v7", compiled)
     check(

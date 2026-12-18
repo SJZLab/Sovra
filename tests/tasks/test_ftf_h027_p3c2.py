@@ -2267,7 +2267,7 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         BOUNDARY,
         "a manifest that does not load cached as no boundary (fail open)",
         r"            _record_manifest_invalid\(exc\)\n            raise\n",
-        "            _record_manifest_invalid(exc)\n" '            _RUNTIME["boundary"] = None\n',
+        '            _record_manifest_invalid(exc)\n            _RUNTIME["boundary"] = None\n',
     ),
     (
         BOUNDARY,

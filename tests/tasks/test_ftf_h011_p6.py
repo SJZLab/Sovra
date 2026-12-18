@@ -634,7 +634,7 @@ def _package_cases() -> list[tuple[str, bytes, str]]:
                     "xl/worksheets/_rels/sheet1.xml.rels",
                     (
                         f'{t505.XML_HEAD}<Relationships xmlns="{t505.PKG}">'
-                        f'{ext.format(mode="External")}</Relationships>'
+                        f"{ext.format(mode='External')}</Relationships>"
                     ).encode(),
                 ),
             ),

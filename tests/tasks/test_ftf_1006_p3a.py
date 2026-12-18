@@ -1613,12 +1613,12 @@ def test_sql_registration_store() -> None:
     )
     saved = {n: getattr(gb, n) for n in names}
     gb.tenant_scoped_session_for = session_for
-    gb.get_deployment = (
-        lambda s, c, p, d: log.append(("deployment", (s, c.organization_id, p, d))) or "row"
+    gb.get_deployment = lambda s, c, p, d: (
+        log.append(("deployment", (s, c.organization_id, p, d))) or "row"
     )
     gb._row = lambda row: f"value-of-{row}"
-    gb.get_connection = (
-        lambda s, c, i: log.append(("connection", (s, c.organization_id, i))) or Conn()
+    gb.get_connection = lambda s, c, i: (
+        log.append(("connection", (s, c.organization_id, i))) or Conn()
     )
     gb.begin_binding = lambda s, c, a, **f: log.append(("begin", (s, a.actor_id, f))) or Binding(7)
     gb.finish_binding = lambda s, c, a, **f: log.append(("finish", (s, a.actor_id, f)))

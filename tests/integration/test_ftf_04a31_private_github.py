@@ -39,7 +39,7 @@ Not in P1 (ruling): the FTF-H007 analysis of the snapshot's code (FTF-04A31-P2, 
 GitHub-snapshot source acquisition path exists), and the listing, ref and snapshot routes reading
 the connection's stored reference instead of taking the token per request (FTF-04A31-F1).
 
-Run directly: python3 tests/integration/test_ftf_04a31_private_github.py
+Run directly: python3 tests/integration/test_ftf_04a31_private_github.py [--inputs-only]
 """
 
 from __future__ import annotations
@@ -113,6 +113,12 @@ class Refused(Exception):
 
 def blocked(reason: str) -> None:
     print(f"BLOCKED_EXTERNAL: {reason}")
+    # FTF-04A31-F2: in CI the job summary says the run did not happen, so a green job is never
+    # read as a qualified repository.
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as out:
+            out.write(f"**BLOCKED_EXTERNAL** FTF-04A31-P1: did not run -- {reason}\n")
     sys.exit(2)
 
 
@@ -707,14 +713,27 @@ def _walk(
     check(f"a credential GitHub did not issue is refused ({status})", status == 401)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    """Exit 2 BLOCKED_EXTERNAL when none of the four inputs is set; exit 1 MISCONFIGURED when
+    some but not all are (FTF-04A31-F2: a partial configuration is a failure, never BLOCKED).
+    `--inputs-only` stops after that check (exit 0 when all four are set; stdlib only, no call)."""
+    args = sys.argv[1:] if argv is None else argv
     env = dict(os.environ)
     missing = missing_github_inputs(env)
-    if missing:
+    if len(missing) == len(GITHUB_INPUTS):
         blocked(
             "the private-repository qualification needs a GitHub App installed read-only on a "
             f"private repository; missing: {', '.join(missing)}"
         )
+    if missing:
+        print(
+            "MISCONFIGURED: some of the four GitHub App inputs are set but not all; "
+            f"missing: {', '.join(missing)}"
+        )
+        return 1
+    if args == ["--inputs-only"]:
+        print("FTF-04A31-P1: all four GitHub App inputs are set")
+        return 0
     code = run(env)
     if FAILURES:
         print(f"FTF-04A31-P1: {len(FAILURES)} failure(s)")

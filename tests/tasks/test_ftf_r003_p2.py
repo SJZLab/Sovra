@@ -2307,7 +2307,7 @@ def gpu_dispatch_suite() -> None:
     try:
         done = on_gpu(swapped, swapped_host, 1, truthful)
     except Exception as raised:  # noqa: BLE001
-        check(f"FTF-0705-F1: certifier case ran (got {getattr(raised, "code", raised)!r})", False)
+        check(f"FTF-0705-F1: certifier case ran (got {getattr(raised, 'code', raised)!r})", False)
     check(
         "FTF-0705-F1: the certifier case runs on the A100, GPU 1, never the A10G",
         done is not None

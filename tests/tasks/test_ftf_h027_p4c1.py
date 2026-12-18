@@ -854,8 +854,7 @@ def test_boundary_transport_edges() -> None:
     stream.close()
     check(
         "FTF-H027-P4C1-E",
-        f"closing a guarded stream twice closes the underlying stream once "
-        f"({_Underlying.closes})",
+        f"closing a guarded stream twice closes the underlying stream once ({_Underlying.closes})",
         _Underlying.closes == 1,
     )
 

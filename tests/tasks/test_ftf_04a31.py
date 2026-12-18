@@ -4,8 +4,12 @@
 The live proof (tests/integration/test_ftf_04a31_private_github.py) runs only with the owner's
 GitHub App credentials. This proof shows, without them and without a network:
 
-  BLOCKED   without its four GitHub inputs the live proof exits 2 and prints BLOCKED_EXTERNAL,
-            naming what is missing (never a pass, never a skip); with some missing, the same
+  BLOCKED   with none of its four GitHub inputs the live proof exits 2, prints BLOCKED_EXTERNAL
+            naming them and writes BLOCKED_EXTERNAL to the CI job summary (never a pass, never a
+            skip); with some but not all set it exits 1 MISCONFIGURED naming exactly the missing
+            ones (FTF-04A31-F2); `--inputs-only` with all four set exits 0 without any call
+  CIGATE    (FTF-04A31-F2) the CI job runs that inputs check first, fails on any exit but 0 or 2,
+            and gates every later step on its result, never on the raw secrets
   HOST      only https://api.github.com, spelled exactly, is accepted (`github_host_refused`)
   READONLY  the token's grant from GitHub is accepted only when it is exactly the requested
             contents:read and metadata:read (`write_scoped_token_refused`); a refused mint is a
@@ -22,7 +26,7 @@ GitHub App credentials. This proof shows, without them and without a network:
             grant, checks `private` on the listing's own entry, and builds every router with its
             production defaults (no GitHub base-URL or policy override)
 
-Criterion ids FTF-04A31-P1-BLOCKED, -HOST, -READONLY, -PRIVATE, -JWT, -WALK, -WIRING. Every fault
+Criterion ids FTF-04A31-F2-CIGATE, FTF-04A31-P1-BLOCKED, -HOST, -READONLY, -PRIVATE, -JWT, -WALK, -WIRING. Every fault
 (in-memory) must turn it RED. Run: uv run python3 tests/tasks/test_ftf_04a31.py
 """
 
@@ -68,27 +72,78 @@ def _refused(fn: Callable[[], object]) -> str | None:
     return None
 
 
-def blocked_problems(script: Path = LIVE) -> list[str]:
-    found: list[str] = []
-    base_env = {k: v for k, v in os.environ.items() if not k.startswith("SOVRA_04A31_")}
-    for label, extra in (
-        ("no inputs", {}),
-        ("three of four", {n: "x" for n in live.GITHUB_INPUTS[:3]}),
-        ("an empty value", {**{n: "x" for n in live.GITHUB_INPUTS[:3]}, live.GITHUB_INPUTS[3]: ""}),
-    ):
+def _run_live(script: Path, extra: dict[str, str], *args: str) -> tuple[int, str, str]:
+    import tempfile
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("SOVRA_04A31_") and k != "GITHUB_STEP_SUMMARY"
+    }
+    with tempfile.TemporaryDirectory() as d:
+        summary = Path(d) / "summary.md"
         run = subprocess.run(
-            [sys.executable, str(script)],
-            env={**base_env, **extra},
+            [sys.executable, str(script), *args],
+            env={**base_env, "GITHUB_STEP_SUMMARY": str(summary), **extra},
             capture_output=True,
             text=True,
             timeout=120,
             check=False,
         )
-        missing = [n for n in live.GITHUB_INPUTS if not extra.get(n)]
-        if run.returncode != 2 or "BLOCKED_EXTERNAL" not in run.stdout:
-            found.append(f"{label}: exit {run.returncode}, {run.stdout.strip()[-120:]}")
-        elif not all(n in run.stdout for n in missing):
-            found.append(f"{label}: the missing inputs are not named")
+        written = summary.read_text(encoding="utf-8") if summary.exists() else ""
+    return run.returncode, run.stdout, written
+
+
+def blocked_problems(script: Path = LIVE) -> list[str]:
+    found: list[str] = []
+    # none set: BLOCKED_EXTERNAL, exit 2, all four named, and the job summary says it did not run
+    code, out, summary = _run_live(script, {})
+    if code != 2 or "BLOCKED_EXTERNAL" not in out:
+        found.append(f"no inputs: exit {code}, {out.strip()[-120:]}")
+    elif not all(n in out for n in live.GITHUB_INPUTS):
+        found.append("no inputs: the missing inputs are not named")
+    if "BLOCKED_EXTERNAL" not in summary or "did not run" not in summary:
+        found.append(f"no inputs: the job summary does not say BLOCKED_EXTERNAL ({summary!r})")
+    # some set (FTF-04A31-F2): a failure, exit 1, naming exactly what is missing, never BLOCKED
+    for label, extra in (
+        ("one of four", {live.GITHUB_INPUTS[0]: "x"}),
+        ("three of four", {n: "x" for n in live.GITHUB_INPUTS[:3]}),
+        ("an empty value", {**{n: "x" for n in live.GITHUB_INPUTS[:3]}, live.GITHUB_INPUTS[3]: ""}),
+    ):
+        for args in ((), ("--inputs-only",)):
+            code, out, summary = _run_live(script, extra, *args)
+            missing = [n for n in live.GITHUB_INPUTS if not extra.get(n)]
+            where = f"{label}{' --inputs-only' if args else ''}"
+            if code != 1 or "MISCONFIGURED" not in out or "BLOCKED_EXTERNAL" in out + summary:
+                found.append(f"{where}: exit {code}, {out.strip()[-120:]}")
+            elif not all(n in out for n in missing) or any(
+                n in out.split("missing:")[-1] for n in live.GITHUB_INPUTS if n not in missing
+            ):
+                found.append(f"{where}: the missing inputs are not named exactly")
+    # all four set: --inputs-only passes without any call
+    code, out, _ = _run_live(script, {n: "x" for n in live.GITHUB_INPUTS}, "--inputs-only")
+    if code != 0:
+        found.append(f"all four --inputs-only: exit {code}, {out.strip()[-120:]}")
+    return found
+
+
+def ci_gate_problems(ci: str) -> list[str]:
+    """The CI job runs the inputs check first, fails on anything but 0 or 2, and runs every
+    later step only when it said all four inputs are set."""
+    found: list[str] = []
+    start = ci.index("\n  private-github-integration:")
+    end = ci.index("\n  argilla-identity-scope-integration:")
+    job = ci[start:end]
+    if "python3 tests/integration/test_ftf_04a31_private_github.py --inputs-only" not in job:
+        found.append("the job does not check its inputs with --inputs-only")
+    if 'elif [ "$code" = 2 ]' not in job or 'else\n            exit "$code"' not in job:
+        found.append("the inputs check does not fail on a partial configuration")
+    steps = job.split("\n      - ")[1:]
+    gated = [s for s in steps if "steps.inputs.outputs.run == 'true'" in s]
+    if len(gated) != len(steps) - 2:
+        found.append(f"{len(steps) - 2 - len(gated)} later step(s) are not gated on the check")
+    if "env.SOVRA_04A31_GITHUB_" in job.split("steps:", 1)[1]:
+        found.append("a step is still gated on the raw secrets instead of the check")
     return found
 
 
@@ -546,11 +601,50 @@ def _blocked_with(old: str, new: str) -> list[str]:
 
 
 TEXT = LIVE.read_text(encoding="utf-8")
+CI = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+
+def _in_job(old: str, new: str) -> str:
+    """The CI text with one change made inside the private-github-integration job only."""
+    start = CI.index("\n  private-github-integration:")
+    end = CI.index("\n  argilla-identity-scope-integration:")
+    job = CI[start:end]
+    if job.count(old) != 1:
+        return CI  # the fault no longer applies: not RED, so the row fails loudly
+    return CI[:start] + job.replace(old, new) + CI[end:]
+
 
 _ORIG_HOST, _ORIG_READ, _ORIG_PRIVATE = live.check_host, live.check_read_only, live.check_private
 
 FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
     ("BLOCKED exits 0", lambda: _blocked_with("sys.exit(2)", "sys.exit(0)")),
+    (
+        "a partial configuration is BLOCKED (F2)",
+        lambda: _blocked_with("if len(missing) == len(GITHUB_INPUTS):", "if missing:"),
+    ),
+    (
+        "a partial configuration passes (F2)",
+        lambda: _blocked_with(
+            "        return 1\n    if args ==", "        return 0\n    if args =="
+        ),
+    ),
+    (
+        "the job summary is not written (F2)",
+        lambda: _blocked_with('summary = os.environ.get("GITHUB_STEP_SUMMARY")', "summary = None"),
+    ),
+    (
+        "the CI check tolerates any exit (F2)",
+        lambda: ci_gate_problems(_in_job('            exit "$code"\n', "            true\n")),
+    ),
+    (
+        "a CI step runs on the raw secrets (F2)",
+        lambda: ci_gate_problems(
+            _in_job(
+                "if: steps.inputs.outputs.run == 'true'\n        run: uv sync",
+                "if: env.SOVRA_04A31_GITHUB_APP_ID != ''\n        run: uv sync",
+            )
+        ),
+    ),
     (
         "BLOCKED skips silently",
         lambda: _blocked_with('print(f"BLOCKED_EXTERNAL: {reason}")', "pass"),
@@ -600,9 +694,9 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
         "a missing private flag accepted",
         lambda: _with(
             "check_private",
-            lambda e: None
-            if isinstance(e, dict) and e.get("private") is not False
-            else _ORIG_PRIVATE(e),
+            lambda e: (
+                None if isinstance(e, dict) and e.get("private") is not False else _ORIG_PRIVATE(e)
+            ),
             private_problems,
         ),
     ),
@@ -680,6 +774,7 @@ _ORIGINAL_JWT = live.app_jwt
 def main() -> int:
     for cid, fn in (
         ("FTF-04A31-P1-BLOCKED", blocked_problems),
+        ("FTF-04A31-F2-CIGATE", lambda: ci_gate_problems(CI)),
         ("FTF-04A31-P1-HOST", host_problems),
         ("FTF-04A31-P1-READONLY", lambda: readonly_problems() + mint_problems()),
         ("FTF-04A31-P1-PRIVATE", private_problems),
