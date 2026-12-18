@@ -16,7 +16,14 @@ F4C (Q3) the wait loop ends when `wait` answers 127 (the pid is no longer this s
 F4D the remaining lines, pinned statically: each exec is preceded by `stop_if_asked`, and
     `forwarding` clears `child` once its step is gone (a later stop then signals no stale pid);
 F4E each of F4A-F4C turns RED when its line is taken away: the wait loop collapsed to one
-    `wait`, the replay of an earlier stop removed, the 127 break removed.
+    `wait`, the replay of an earlier stop removed, the 127 break removed;
+F4F (F3 RETURN 1) a stop sent right before the server's (and the worker's) final exec ends the
+    start with 128 + the signal instead of being lost in the exec -- the script's own traps and
+    branch tail in a harness -- and removing the server's check is RED, in both copies;
+F4G (S1) the supervisor installs its stop handlers before its other imports (it is PID 1 after
+    the exec and drops a stop it has no handler for): static on each copy, the PROGRAM_FAULTS move
+    of the install after the imports RED, and live, a stop sent the moment the handler is in place
+    ends the worker start promptly with 128 + the signal.
 F4A, F4B and F4E need root or `sudo -n` (a PID and mount namespace), as P3b's PID-1 proof does.
 """
 
@@ -91,6 +98,42 @@ def main() -> int:
     for label, broken, finder in faults:
         found = finder(broken, "F4E") if broken != compose else []
         check("F4E", f"fault '{label}' is RED ({[f[:90] for f in found]})", bool(found))
+
+    # F3 RETURN (1): the check right before each exec, live in a harness, RED in both copies.
+    server_check = "\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=server exec"
+    for where, script in scripts.items():
+        found = redaction.pre_exec_findings(script, f"F4F {where}")
+        check(
+            "F4F",
+            f"a stop just before the {where} server/worker exec ends the start ({found})",
+            not found,
+        )
+        broken = script.replace(server_check, "\tSOVRA_ARGILLA_CHILD=server exec")
+        found = redaction.pre_exec_findings(broken, "F4F") if broken != script else []
+        check(
+            "F4F",
+            f"fault 'the {where} server exec'd without the check' is RED ({found})",
+            len(found) == 1 and "server exec" in found[0],
+        )
+
+    # S1: the supervisor installs its handlers before its other imports (static, each copy, and
+    # the PROGRAM_FAULTS move RED), and a stop right after its exec ends the start promptly.
+    label = "the stop handlers installed after the other imports (P3a-F4)"
+    for where, script in scripts.items():
+        program = redaction.supervisor_program(script) or ""
+        check(
+            "F4G",
+            f"the {where} supervisor installs its handlers first",
+            bool(program) and redaction.handler_order_findings(program, "F4G") == [],
+        )
+        rows = dict(redaction.program_faults(program, "F4G", (label,)))
+        check("F4G", f"fault '{label}' is RED in the {where} copy", rows.get(label) is True)
+        found = redaction.post_exec_findings(script, f"F4G {where}")
+        check(
+            "F4G",
+            f"a stop right after the {where} supervisor's exec ends the start ({found})",
+            not found,
+        )
 
     failed = RESULTS.count(False)
     print(f"FTF-R008-P3a-F4: {len(RESULTS) - failed}/{len(RESULTS)} checks passed")

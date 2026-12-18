@@ -50,13 +50,28 @@ export ARGILLA_SEARCH_ENGINE=opensearch ARGILLA_ENABLE_TELEMETRY=0 HF_HUB_DISABL
 # as PID 1 it reaps orphans and stops what is left when the child ends. The child is picked by name
 # from SOVRA_ARGILLA_CHILD (no argument reaches it), so nothing new is on any command line.
 IFS= read -r -d '' SOVRA_ARGILLA_SUPERVISOR <<'PY' || true
-import json, os, re, signal, subprocess, sys, threading, time, urllib.parse
+# FTF-R008-P3a-F4 (S1): as PID 1 this process drops a stop it has no handler for, so its handlers
+# are its first statements, before the other imports; from here on a stop is recorded, forwarded
+# to the child once there is one, and replayed to it if it came first.
+import os, signal
+FORWARDED = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+signals = []
+child = None
+def forward(signum, _frame):
+    signals.append((signum, child is not None))
+    if child is not None and child.returncode is None:
+        try:
+            os.kill(child.pid, signum)
+        except ProcessLookupError:
+            pass
+for signum in FORWARDED:
+    signal.signal(signum, forward)
+import json, re, subprocess, sys, threading, time, urllib.parse
 CHILDREN = {
     "migrate": ["python", "-m", "argilla_server", "database", "migrate"],
     "server": ["/bin/bash", "/home/argilla/start_argilla_server.sh"],
     "worker": ["python", "-m", "argilla_server", "worker", "--num-workers", "1"],
 }
-FORWARDED = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
 MARKER = b"[redacted]"
 def secret_forms():
     forms = set()
@@ -130,17 +145,6 @@ role = os.environ.pop("SOVRA_ARGILLA_CHILD", "")
 if role not in CHILDREN:
     sys.exit("argilla supervisor: unknown process")
 forms = secret_forms()
-signals = []
-child = None
-def forward(signum, _frame):
-    signals.append((signum, child is not None))
-    if child is not None and child.returncode is None:
-        try:
-            os.kill(child.pid, signum)
-        except ProcessLookupError:
-            pass
-for signum in FORWARDED:
-    signal.signal(signum, forward)
 # A mask inherited from whoever started this process is cleared: a signal it held pending arrives
 # now, is recorded, and is replayed to the child once the child exists.
 signal.pthread_sigmask(signal.SIG_UNBLOCK, FORWARDED)

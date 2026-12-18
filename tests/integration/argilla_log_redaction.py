@@ -308,6 +308,21 @@ if stop_here:
     if mode == "hang":
         time.sleep(HANG_SECONDS)
         sys.exit(0)
+if step is None and os.getpid() == 1 and os.environ.get("FAKE_POST_EXEC_STOP"):
+    # FTF-R008-P3a-F4 (S1): the start script has exec'd the supervisor; a helper stops PID 1 the
+    # moment the supervisor's TERM handler is in place (SigCgt), and logs how long that took.
+    began = time.monotonic()
+    me = os.readlink("/proc/self")  # this process in /proc's (the host's) numbering
+    if os.fork() == 0:
+        while True:
+            with open("/proc/%s/status" % me) as status:
+                caught = next(l for l in status if l.startswith("SigCgt:")).split()[1]
+            if int(caught, 16) & (1 << (signal.SIGTERM - 1)):
+                break
+            time.sleep(0.0005)
+        log("handler-after-ms %d" % ((time.monotonic() - began) * 1000))
+        os.kill(1, signal.SIGTERM)
+        os._exit(0)
 if step is None or step == "quote":  # the supervisor itself and the quoting: the real interpreter
     os.execv(os.environ["SOVRA_REAL_PYTHON"], [os.environ["SOVRA_REAL_PYTHON"], *args])
 sys.exit(0)  # every other step succeeds at once
@@ -515,6 +530,73 @@ def replay_findings(script: str, tag: str) -> list[str]:
             f"{took:.1f}s, steps {steps.split()}, {logged[-200:]!r})"
         ]
     return []
+
+
+def post_exec_findings(script: str, tag: str) -> list[str]:
+    """FTF-R008-P3a-F4 (S1): a stop that reaches the supervisor right after the start script has
+    exec'd it -- as soon as its handlers are in place, before its other imports, its secrets and
+    its child -- ends the start promptly with 128 + the signal (worker role, a worker that would
+    run 3 s if left alone)."""
+    code, took, steps, logged, _key = start_as_pid1(
+        script, "worker", {"FAKE_POST_EXEC_STOP": "1", "FAKE_SLOW_STEP": "worker"}
+    )
+    seen = steps.split()
+    if (
+        code != 128 + signal.SIGTERM
+        or took > 2.5
+        or "worker-done" in seen
+        or "handler-after-ms" not in seen
+    ):
+        return [
+            f"{tag}: a stop right after the supervisor's exec did not end the start promptly "
+            f"({code} after {took:.1f}s, steps {seen}, {logged[-200:]!r})"
+        ]
+    return []
+
+
+def pre_exec_findings(script: str, tag: str) -> list[str]:
+    """FTF-R008-P3a-F3/F4: a stop recorded just before the final exec ends the start (128 + the
+    signal) instead of being lost in the exec: the script's own traps, stop_if_asked and the
+    lines of each branch from its last step on, with the stop sent right before them and a
+    stand-in `python` that says if it was exec'd."""
+    found = []
+    tails = {
+        "server": ("\tunset USERNAME PASSWORD API_KEY\n", "SOVRA_ARGILLA_CHILD=server exec python"),
+        "worker": (
+            "\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker",
+            "SOVRA_ARGILLA_CHILD=worker exec python",
+        ),
+    }
+    with tempfile.TemporaryDirectory(prefix="sovra-p3a-f4-") as tmp:
+        stub = Path(tmp) / "python"
+        stub.write_text("#!/bin/sh\necho EXECED\n", encoding="utf-8")
+        stub.chmod(0o755)
+        for role, (first, last) in tails.items():
+            if first not in script or last not in script:
+                found.append(f"{tag}: the {role} branch's tail is not in the script")
+                continue
+            start = script.index(first)
+            end = script.index("\n", script.index(last, start)) + 1
+            harness = (
+                "set -euo pipefail\n"
+                + forwarding_function(script)
+                + "kill -TERM $$\n"
+                + script[start:end]
+                + "echo FELL-THROUGH\n"
+            )
+            run = subprocess.run(
+                ["/bin/bash", "-c", harness],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ.get('PATH', '')}"},
+            )
+            if run.returncode != 128 + signal.SIGTERM or "EXECED" in run.stdout:
+                found.append(
+                    f"{tag}: a stop just before the {role} exec did not end the start with "
+                    f"{128 + signal.SIGTERM} ({run.returncode}, {run.stdout.strip()!r})"
+                )
+    return found
 
 
 def forwarding_function(script: str) -> str:
@@ -779,6 +861,45 @@ def blocking_wait_findings(program: str, tag: str) -> list[str]:
     return found
 
 
+def handler_order_findings(program: str, tag: str) -> list[str]:
+    """FTF-R008-P3a-F4 (S1): the supervisor's stop handlers are installed before any import but
+    `os` and `signal`. Exec'd as PID 1 it drops a stop it has no handler for, so every statement
+    run before the handlers -- the other imports above all -- widens that window."""
+    try:
+        tree = ast.parse(program)
+    except SyntaxError:
+        return []
+    install = None
+    first_other_import = None
+    for index, stmt in enumerate(tree.body):
+        names: list[str] = []
+        if isinstance(stmt, ast.Import):
+            names = [alias.name for alias in stmt.names]
+        elif isinstance(stmt, ast.ImportFrom):
+            names = [stmt.module or ""]
+        if names and first_other_import is None and set(names) - {"os", "signal"}:
+            first_other_import = index
+        installs = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "signal"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "signal"
+            for node in ast.walk(stmt)
+        )
+        if installs and install is None:
+            install = index
+    if install is None:
+        return [f"{tag}: the supervisor installs no stop handler at its top level"]
+    if first_other_import is not None and first_other_import < install:
+        return [
+            f"{tag}: the supervisor imports other modules (statement {first_other_import + 1}) "
+            f"before it installs its stop handlers (statement {install + 1}): a stop that lands "
+            "in between is dropped while it is PID 1"
+        ]
+    return []
+
+
 def behaviour_findings(program: str | None, tag: str, first_only: bool = False) -> list[str]:
     """The supervisor program against the stand-in child: every form of every store password and
     the session key, whole and split at every offset, on both streams; an unterminated line and a
@@ -786,7 +907,7 @@ def behaviour_findings(program: str | None, tag: str, first_only: bool = False) 
     statuses."""
     if not program:
         return [f"{tag}: no supervisor program to run"]
-    found: list[str] = blocking_wait_findings(program, tag)
+    found: list[str] = blocking_wait_findings(program, tag) + handler_order_findings(program, tag)
     redis_pw, db_pw, search_pw = _password(), _password(), _password()
     key = secrets.token_urlsafe(24)
     # The Redis URL writes its password in a form none of the encoders produce (its first letter
@@ -1005,6 +1126,13 @@ PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
         "a blocking waitpid in the main loop (P3a-F1)",
         "        pid, raw_status = os.waitpid(-1, os.WNOHANG)\n",
         "        pid, raw_status = os.waitpid(-1, 0)\n",
+    ),
+    (
+        "the stop handlers installed after the other imports (P3a-F4)",
+        "for signum in FORWARDED:\n    signal.signal(signum, forward)\n"
+        "import json, re, subprocess, sys, threading, time, urllib.parse\n",
+        "import json, re, subprocess, sys, threading, time, urllib.parse\n"
+        "for signum in FORWARDED:\n    signal.signal(signum, forward)\n",
     ),
     (
         "waitpid called by another name (P3a-F2)",
