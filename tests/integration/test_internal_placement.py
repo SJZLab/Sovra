@@ -1571,8 +1571,8 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "a socket timeout on Argilla's compact worker",
         _sub(
             "script:argilla/start.sh",
-            '?socket_connect_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker',
-            '?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker',
+            '?socket_connect_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker',
+            '?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker',
         ),
         "S22",
     ),

@@ -1047,9 +1047,11 @@
       "blockers": []
     },
     "FTF-0614": {
-      "status": "NOT_STARTED",
+      "status": "CERTIFIED",
       "commits": [],
-      "evidence": [],
+      "evidence": [
+        "089b42b65f3650f161fbcbd05e4afe73423ed204"
+      ],
       "independent_review": null,
       "blockers": []
     },

@@ -9737,16 +9737,40 @@ FTF-0613:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0613.py
 FTF-0614:
-  certification_state: NONE
+  certification_state: CERTIFIED
   criticality: MUST
   description: Inspect integration with the actual agent runtime
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=AF-12; scenarios=Q16, Q17, Q18; deps=FTF-0210, FTF-04A25,
-    FTF-04A26, FTF-0601, FTF-R004
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: 089b42b65f3650f161fbcbd05e4afe73423ed204
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=AF-12; scenarios=Q16, Q17, Q18; deps=FTF-0210, FTF-04A25,
+    FTF-04A26, FTF-0601, FTF-R004. Inspect runs the registered agent runtime adapter through the
+    evaluation job runner (workers/evaluation/job_runner.py run_development_suite). P1 (PR #1143,
+    merge 12948c63, migration 0049_evaluation_case_artifacts): case artifact references (raw output,
+    tool trace) with digest, tenant and case-prefix rules, ENABLE and FORCE row-level security,
+    served only to artifact reader roles through the evidence view. P2 (PR #1177, merge e4198766)
+    with P2-F1 (PR #1220, merge 5d205db5): deadline, maximum steps and tool policy enforced by the
+    runner at the RuntimeAdapterProtocol boundary for any adapter (LimitedRuntimeAdapter.observing;
+    an out-of-policy call never reaches the backend, exactly max_steps calls do, a thread outliving
+    the run blocks it), step traces and encrypted artifacts. P3 (PR #1247, merge a748ab7b) with
+    P3-F1 (PR #1280, merge 4cea4f07): model traffic goes through one admitted LiteLLM gateway route
+    derived from the evaluated target (gateway_route.target_model_route), a mismatch is refused
+    before any secret is read, a failed or refused model request blocks the run with nothing
+    recorded, and a recorded run carries its model route, connection and model request counts. F1
+    (PR #1434, merge 089b42b6): that route on PostgreSQL 16 under row-level security as the
+    application role. Live caller: `python -m workers.evaluation run-development-suite`
+    (workers/evaluation/__main__.py) -> run_development_suite -> _resolve_route ->
+    target_model_route. Certified whole task 2026-12-18 by session_01TEaAUwd5Rwr9hiZo4p2t8v on
+    089b42b6 (PR #1434, head 732cab2b). It rests on FTF-R004's certified slices P1 to P6 (the
+    bridge), not on the FTF-R004 parent's closure. Owed before release under the real-cloud rule of
+    2026-12-09, extended by Control-plane ruling to the organisation's LiteLLM gateway key
+    (docs/certifications/gpu-owed.md, FTF-0614 row): one screened model turn through the real
+    gateway, tests/integration/test_ftf_0614_p3_gateway.py; production returns BLOCKED_EXTERNAL
+    gateway_key_not_configured and records nothing. A target runtime in its own process belongs to
+    FTF-H008. Follow-up: FTF-0614-F2 (advisories F1-A1 and F1-A2).
+  proof_state: L2-CERTIFIED
+  proving_symbol: run_development_suite
+  proving_test: tests/tasks/test_ftf_0614_p1.py, tests/tasks/test_ftf_0614_p2.py, tests/tasks/test_ftf_0614_p3.py, tests/integration/test_ftf_0614_p1_case_artifacts.py, tests/integration/test_ftf_0614_p2_job_runner.py, tests/integration/test_ftf_0614_f1_route_pg.py
 FTF-0615:
   certification_state: CERTIFIED
   criticality: MUST

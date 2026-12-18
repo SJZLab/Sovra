@@ -49,6 +49,9 @@ CID = "FTF-LOOP2N-1-F2"
 EXERCISES = (
     "apps.api.app.reviews.review_queue_routes",
     "apps.api.app.reviews.review_export_routes",
+    # FTF-LOOP2N-1-F4's live proof, run from this step:
+    "apps.api.app.reviews.argilla_identity_store",
+    "packages.integrations.argilla.client",
 )
 FAILURES: list[str] = []
 HERE = Path(__file__).resolve().parent
@@ -130,6 +133,18 @@ def main() -> None:
     check(f"alembic upgrade head ({result.stderr[-200:]})", result.returncode == 0)
     if result.returncode == 0:
         _run(migration_url, p1._app_role_url(migration_url, app_password))
+        # FTF-LOOP2N-1-F4's live proof runs in this same CI step (one step for both slices keeps
+        # ci.yml under GitHub's workflow size limit):
+        # tests/integration/test_ftf_loop2n1_f4_off_loop.py
+        import subprocess
+
+        done = subprocess.run(
+            [sys.executable, str(HERE / "test_ftf_loop2n1_f4_off_loop.py")],
+            capture_output=True,
+            text=True,
+        )
+        print(done.stdout, end="", flush=True)
+        check(f"FTF-LOOP2N-1-F4's live proof passes (rc {done.returncode})", done.returncode == 0)
     _finish()
 
 
