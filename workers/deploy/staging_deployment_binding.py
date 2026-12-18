@@ -13,6 +13,7 @@ import contextlib
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from app.litellm.connection_crud import get_connection
 from app.serving.deployment_staging_store import (
     DeploymentStagingError,
     create_staging,
+    interrupt_staging,
     qualify_staging,
     staging_of,
     transition_staging,
@@ -198,12 +200,23 @@ class SqlStagingStore:
                 smoke_evidence_sha256=smoke_evidence_sha256, gate=gate,
             )  # fmt: skip
 
-    def withdraw(self, project_id: uuid.UUID, staging_id: uuid.UUID) -> None:
+    def withdraw(
+        self, project_id: uuid.UUID, staging_id: uuid.UUID, *, interrupt_after: timedelta
+    ) -> bool:
+        """Withdraw a qualified staging (False), or interrupt one a stage left behind (True:
+        `created` / `staging`, unchanged for longer than `interrupt_after`)."""
         with self._session() as session:
             staging = staging_of(session, self._context, staging_id)
             if staging is None or staging.project_id != project_id:
                 raise DeploymentStagingError("not_found")
+            if staging.state in ("created", "staging"):
+                interrupt_staging(
+                    session, self._context, self._actor, staging_id=staging_id,
+                    older_than=interrupt_after,
+                )  # fmt: skip
+                return True
             transition_staging(
                 session, self._context, self._actor, staging_id=staging_id, observed="qualified",
                 state="withdrawn",
             )  # fmt: skip
+            return False

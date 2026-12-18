@@ -607,7 +607,12 @@ def _staging_command(
     try:
         if args.unstaging:
             outcome = staging_deployment.unstage(
-                store=store, project_id=project_id, staging_id=_uuid(args.staging_id)
+                store=store,
+                project_id=project_id,
+                staging_id=_uuid(args.staging_id),
+                interrupt_after=options.get(
+                    "staging_interrupt_after", staging_deployment.STAGE_INTERRUPT_AFTER
+                ),
             )
         else:
             outcome = staging_deployment.stage_candidate(

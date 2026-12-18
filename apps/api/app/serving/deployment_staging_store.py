@@ -40,7 +40,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final
 
 from sqlalchemy import DateTime, String, func, select, update
@@ -63,6 +63,8 @@ from app.serving.serving_deployment_store import (
 __all__ = [
     "DeploymentStaging",
     "DeploymentStagingError",
+    "STAGE_INTERRUPTED",
+    "interrupt_staging",
     "LIVE_STATES",
     "STATES",
     "create_staging",
@@ -80,6 +82,12 @@ _TRANSITIONS: Final = {
     "created": {"staging": (False, False)},
     "staging": {"qualified": (False, True), "failed": (True, False), "blocked": (True, False)},
     "qualified": {"withdrawn": (False, False)},
+}
+STAGE_INTERRUPTED: Final = "stage_interrupted"
+# the guard's only edges from a state a stage leaves behind to `failed`
+_INTERRUPT_STEPS: Final[dict[str, tuple[tuple[str, str, str | None], ...]]] = {
+    "created": (("created", "staging", None), ("staging", "failed", STAGE_INTERRUPTED)),
+    "staging": (("staging", "failed", STAGE_INTERRUPTED),),
 }
 _CODE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
@@ -390,3 +398,40 @@ def qualify_staging(
         smoke_evidence_sha256=smoke_evidence_sha256,
     )  # fmt: skip
     return None
+
+
+def interrupt_staging(
+    session: Session,
+    context: TenantContext,
+    actor: ServingDeploymentActor,
+    *,
+    staging_id: uuid.UUID,
+    older_than: timedelta,
+) -> None:
+    """FTF-1008-P2-F1: end a staging a `serving stage` left behind (its process ended after the
+    row was written): a `created` or `staging` row unchanged for longer than `older_than`, by the
+    database's own clock, read under the row lock, becomes `failed stage_interrupted` (a `created`
+    row through `staging`, the only edges the guard admits). A younger one is refused
+    `staging_in_progress` (a stage may still be running; one that later tries to finish meets
+    `state_changed` and never qualifies); any other state is `state_changed`; an id this
+    organization does not hold is `not_found`."""
+    if not isinstance(older_than, timedelta) or older_than <= timedelta(0):
+        raise DeploymentStagingError("invalid_request")
+    staging: DeploymentStaging | None = locked_row(
+        session, context.organization_id, DeploymentStaging, staging_id, share=False
+    )
+    if staging is None:
+        raise DeploymentStagingError("not_found")
+    steps = _INTERRUPT_STEPS.get(staging.state)
+    if steps is None:
+        raise DeploymentStagingError("state_changed")
+    now: datetime = execute_tenant_scoped(
+        session, context.organization_id, select(func.now())
+    ).scalar_one()
+    if now - staging.updated_at <= older_than:
+        raise DeploymentStagingError("staging_in_progress")
+    for observed, state, code in steps:
+        transition_staging(
+            session, context, actor, staging_id=staging_id, observed=observed, state=state,
+            failure_code=code,
+        )  # fmt: skip

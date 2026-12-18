@@ -101,6 +101,7 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -638,6 +639,15 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 and stagings() == [],
             )
             gateway(["unregister", "--deployment-id", str(row[0])])
+            # FTF-1008-P2-F1 (A6): an alias that is only the namespace registers (the gateway's
+            # alias rule admits it) but names nothing to stage
+            code, answer = register(row[0], sd.STAGING_NAMESPACE)
+            code, answer = stage(answer.get("binding_id", ""))
+            check(
+                f"stage: a binding whose alias is only `sovra-staging/` is REFUSED staging_alias_invalid, nothing written ({code}, {answer})",
+                code == 3 and answer.get("code") == "staging_alias_invalid" and stagings() == [],
+            )
+            gateway(["unregister", "--deployment-id", str(row[0])])
             code, answer = register(row[0], f"{sd.STAGING_NAMESPACE}tools-1")
             staged_binding = answer.get("binding_id", "")
             staged_model = answer.get("gateway_model_id")
@@ -738,6 +748,78 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 code == 0 and answer.get("status") == "QUALIFIED",
             )
             gateway(["unstage", "--staging-id", str(answer.get("staging_id"))])
+
+            # FTF-1008-P2-F1 (N2, N3): the binding's OWN entry -- the deployment's engine -- answers
+            # the smoke without a completion (the stand-in told so through its tool_switch file):
+            # no choice, then a blank message. Never qualified
+            smoke_switch = engine_cwd / "tool-mode"
+            for smoke_mode, label in (
+                ("smoke_empty", "no choice"),
+                ("smoke_blank", "a blank message"),
+            ):
+                smoke_switch.write_text(smoke_mode)
+                try:
+                    code, answer = stage(staged_binding)
+                finally:
+                    smoke_switch.unlink()
+                check(
+                    f"stage: the binding's own entry answering the smoke with {label} is FAILED smoke_no_completion ({code}, {answer})",
+                    code == 3
+                    and answer.get("code") == "smoke_no_completion"
+                    and answer.get("gateway_model_id") == staged_model
+                    and stagings()[-1][1:4] == ("failed", "smoke_no_completion", None),
+                )
+
+            # FTF-1008-P2-F1 (A1): a stage interrupted mid-smoke (the operator's Ctrl-C: nothing
+            # after it runs) leaves its row `staging`. `unstage` refuses it while it may still be
+            # running, then ends it `failed stage_interrupted`, and the deployment stages again
+            def interrupted(base_url: str, model: str, key: str, nonce: str) -> Any:
+                raise KeyboardInterrupt
+
+            try:
+                stage(staged_binding, gateway_chat=interrupted)
+                crashed = False
+            except KeyboardInterrupt:
+                crashed = True
+            left_row = stagings()[-1]
+            code, answer = stage(staged_binding)
+            check(
+                f"stage: an interrupted stage leaves its row staging, and the deployment cannot be staged again (staging_in_use) ({crashed}, {left_row[1:3]}, {answer})",
+                crashed
+                and left_row[1:3] == ("staging", None)
+                and answer.get("code") == "staging_in_use",
+            )
+            code, answer = gateway(["unstage", "--staging-id", left_row[0]])
+            check(
+                f"unstage: a stuck staging younger than the bound is refused staging_in_progress, untouched ({code}, {answer})",
+                code == 3
+                and answer.get("code") == "staging_in_progress"
+                and stagings()[-1][1] == "staging",
+            )
+            time.sleep(1.5)
+            code, answer = gateway(
+                ["unstage", "--staging-id", left_row[0]],
+                staging_interrupt_after=timedelta(seconds=1),
+            )
+            check(
+                f"unstage: past the bound (the database's clock) it is INTERRUPTED, the row failed stage_interrupted ({code}, {answer}, {stagings()[-1][1:3]})",
+                code == 0
+                and answer.get("status") == "INTERRUPTED"
+                and stagings()[-1][1:4] == ("failed", "stage_interrupted", None),
+            )
+            code, answer = stage(staged_binding)
+            check(
+                f"stage: after the interruption the deployment stages again ({code}, {answer})",
+                code == 0 and answer.get("status") == "QUALIFIED",
+            )
+            code, withdrawn_answer = gateway(
+                ["unstage", "--staging-id", str(answer.get("staging_id"))],
+                staging_interrupt_after=timedelta(seconds=1),
+            )
+            check(
+                f"unstage: a qualified staging is withdrawn, never interrupted, whatever the bound ({code}, {withdrawn_answer})",
+                code == 0 and withdrawn_answer.get("status") == "WITHDRAWN",
+            )
 
             # the licence revoked between the smoke and the commit: the commit re-reads it
             def probe_then_revoke(base_url: str, model: str, key: str) -> Any:
@@ -1445,11 +1527,77 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 f"tools: the stop has no live binding and no pending residue left to retry ({final.get('gateway')})",
                 final.get("gateway") == [],
             )
-            code, answer = stage(staged_binding)
-            check(
-                f"stage: a deployment that is no longer ready is REFUSED deployment_not_ready ({code}, {answer})",
-                code == 3 and answer.get("code") == "deployment_not_ready",
-            )
+
+            # FTF-1008-P2-F1 (A3): a deployment that is not ready, its staging binding still
+            # registered: the engine stops answering its health check (the stand-in's toggle), the
+            # controller moves the deployment `ready -> unknown`, and the stage is refused for that
+            # alone -- once the engine answers again, the same binding qualifies
+            proc = start("p3b-toggle", ids["unrecorded"], "toggle")
+            toggled = ready_row("p3b-toggle")
+            check("not-ready: a toggle deployment reaches ready", toggled is not None)
+            if toggled is not None:
+                code, answer = register(toggled[0], f"{sd.STAGING_NAMESPACE}toggle-1")
+                toggle_binding = answer.get("binding_id", "")
+                down = engine_record(toggled)[1] / "engine-down"
+
+                def deployment_state(want: str) -> bool:
+                    deadline = time.monotonic() + 60
+                    while time.monotonic() < deadline:
+                        with owner.connect() as conn:
+                            found = conn.execute(
+                                text(f"SELECT state FROM {p2i.TABLE} WHERE id = :d"),
+                                {"d": toggled[0]},
+                            ).scalar_one()
+                        if found == want:
+                            return True
+                        time.sleep(0.2)
+                    return False
+
+                def stage_toggled() -> tuple[int, dict[str, Any]]:
+                    return gateway(
+                        [
+                            "stage",
+                            "--deployment-id",
+                            str(toggled[0]),
+                            "--binding-id",
+                            str(toggle_binding),
+                        ]
+                    )
+
+                def toggled_stagings() -> int:
+                    return len(
+                        p3a._tenant_rows(
+                            app_url, org1,
+                            "SELECT id FROM deployment_stagings WHERE serving_deployment_id = :d",
+                            {"d": toggled[0]},
+                        )
+                    )  # fmt: skip
+
+                down.touch()
+                went_unknown = deployment_state("unknown")
+                code, answer = stage_toggled()
+                check(
+                    f"stage: a deployment gone unknown, its staging binding still registered, is REFUSED deployment_not_ready, nothing written ({went_unknown}, {binding_row(toggle_binding)}, {code}, {answer})",
+                    went_unknown
+                    and (binding_row(toggle_binding) or ("",))[0] == "registered"
+                    and code == 3
+                    and answer.get("code") == "deployment_not_ready"
+                    and toggled_stagings() == 0,
+                )
+                down.unlink()
+                back = deployment_state("ready")
+                code, answer = stage_toggled()
+                check(
+                    f"stage: the same binding qualifies once the deployment is ready again ({back}, {code}, {answer})",
+                    back
+                    and code == 0
+                    and answer.get("status") == "QUALIFIED"
+                    and toggled_stagings() == 1,
+                )
+                gateway(["unstage", "--staging-id", str(answer.get("staging_id"))])
+                stop(toggled, proc)
+            else:
+                proc.kill()
 
             # 6. a version without a recorded parser: registered without the probe
             proc = start("p3b-plain", ids["unrecorded"], "serve")
@@ -1575,7 +1723,9 @@ def _correct_backend() -> int:
                 self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}"
             )
             messages = body.get("messages", [])
-            if messages and messages[-1].get("role") == "tool":
+            if "tools" not in body:  # a plain chat call (the staging smoke): a plain answer
+                message, finish = {"role": "assistant", "content": "ok"}, "stop"
+            elif messages and messages[-1].get("role") == "tool":
                 message, finish = {"role": "assistant", "content": "It shipped."}, "stop"
             else:
                 user = next((m["content"] for m in messages if m.get("role") == "user"), "")
