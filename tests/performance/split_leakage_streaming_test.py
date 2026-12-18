@@ -63,7 +63,9 @@ RSS_SLACK_BYTES = 48 << 20  # declared: the larger duplicate group may peak this
 # ~16 MiB at 200k records and fails it.
 SCAN_TRACED_SLACK_BYTES = 8 << 20
 SCAN_RSS_CEILING_BYTES = 128 << 20  # declared: coarse RSS ceiling of the scan after verification
-VERIFY_RATIO_LIMIT = 2.5  # declared: verify_manifest's peak over the manifest's own size
+# declared: verify_manifest's peak over the manifest's own size (FTF-0517-F1: measured x0.32 /
+# x0.34 at 10k / 200k records; the certified dict-based verifier was x2.15 / x2.33)
+VERIFY_RATIO_LIMIT = 0.45
 WORKER_SLACK_BYTES = 8 << 20  # declared: a worker process may peak this much higher
 # Per-record bounds on the scan's phases, where the worker read-ahead window (the noise in the
 # whole-scan peak) is not in play, tight enough that a compact O(N) array (4 B per record) fails:
