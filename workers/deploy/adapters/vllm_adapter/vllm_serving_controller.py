@@ -291,8 +291,9 @@ def startup_failure_code(probe: EngineProbe) -> str:
     code = getattr(probe, "last_code", None)
     if type(code) is not str:
         return "startup_timeout"
-    # the closed set's own member, or none: never the probe's object echoed back
-    return next((member for member in READINESS_CODES if member == code), "startup_timeout")
+    # the closed set's own member, or none: never the probe's object echoed back (a set
+    # difference keeps the left operand's own elements, so this is the member equal to `code`)
+    return next(iter(READINESS_CODES - (READINESS_CODES - {code})), "startup_timeout")
 
 
 def readiness_probe(
