@@ -651,6 +651,8 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
   - K: four held responds and four held queue creates fill the one gate, and an item read answers 503 `argilla_capacity_exhausted` at the wait while a shared-limiter project create answers 201;
   - R: two first responds race against a local Argilla and OpenBao (the winner's key write held 3 s). The loser answers 503 `reviewer_identity_pending` with Retry-After 5 after its 1 s poll, the winner is not refused, and one identity row is written.
 
+**Trade-off, recorded.** The gate's 8 slots are process-wide, across organizations. `create_export` holds a slot through its storage work, and `sync_reviewers` holds one for every member's Argilla calls (30 s client timeout each). So eight concurrent exports or syncs, from one tenant, make every tenant's `list_items` and `respond` answer 503 `argilla_capacity_exhausted` after 30 s. That is visible and bounded (Law 17) and was approved as designed. Follow-up FTF-LOOP2N-1-F5: a sub-limit for the bulk admin handlers, or per-organization fairness, and a `Retry-After` on the gate's 503.
+
 **Follow-ups.**
 - FTF-LOOP2N-1-F2: still open (`respond`'s session held across the scope's DNS lookup and OpenBao read).
 - FTF-LOOP2N-1-F4: if the winner's OpenBao write fails after Argilla's `create_user`, the Argilla user is left without an identity row. That reviewer's later responds meet a create conflict and an empty poll, and now answer 503 `reviewer_identity_pending` again and again rather than 403. This predates the move; the user needs cleaning up, or adopting.

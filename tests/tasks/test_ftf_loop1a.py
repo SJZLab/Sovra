@@ -4,8 +4,9 @@ The API serves every request from one uvicorn process with one event loop. Ten r
 were `async def` and awaited nothing, yet called the network synchronously -- the secret manager,
 the LiteLLM gateway, the object store, a component's health endpoint, Argilla -- ON the loop, so
 one slow or silent peer stalled every request in the process (docs/implementation/
-async-handler-inventory.md, class `no_await_net`). They are now plain `def`: FastAPI runs them in
-its threadpool. Their bodies are unchanged.
+async-handler-inventory.md, class `no_await_net`). They were made plain `def`: FastAPI runs them in
+its threadpool, bodies unchanged. Three of them (the review `list_items`, `reconcile` and
+`sync_reviewers`) later moved onto the Argilla handlers' own bounded threads (FTF-LOOP2N-1-F1).
 
 S  tests/security/async_handler_check.py on the real app: 151 routes, 134 async handlers, none
    `no_await_net`; seven of the ten are pinned in `DEF_HANDLERS` (served, plain `def`); the three

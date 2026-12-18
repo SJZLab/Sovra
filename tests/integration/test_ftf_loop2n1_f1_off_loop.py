@@ -50,6 +50,7 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from app.auth.membership_store import build_role_lookup  # noqa: E402
 from app.projects.project_routes import build_project_router  # noqa: E402
+from app.reviews import argilla_identity_store as identities  # noqa: E402
 from app.reviews import argilla_threads  # noqa: E402
 from app.reviews.review_export_routes import build_review_export_router  # noqa: E402
 from app.reviews.review_queue_routes import build_review_queue_router  # noqa: E402
@@ -439,8 +440,13 @@ def _run(migration_url: str, app_url: str) -> None:
             f"{loser[3] if loser else 0:.2f}s; refused 403: {len(refused)}; identity rows {rows}",
             len(pending) == 1
             and pending[0][2].get("retry-after") == "5"
-            and pending[0][3] >= 1.0
+            # The loser's poll sleeps (attempts - 1) x delay before giving up.
+            and pending[0][3]
+            >= (identities._CONFLICT_POLL_ATTEMPTS - 1) * identities._CONFLICT_POLL_DELAY_SECONDS
             and not refused
+            # The winner got past its identity and met the fake's missing workspace endpoint.
+            and [r for r in answers if r is not pending[0]][0][:2]
+            == (409, {"detail": "argilla_rejected"})
             and rows == 1
             and len(Bao.writes) == 1
             and list(Argilla.users.values()) == [2],

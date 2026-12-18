@@ -234,7 +234,8 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
 }  # fmt: skip
 
 
-# FTF-LOOP1A: the ten handlers that reached the network on the loop, made plain `def`. Each must
+# FTF-LOOP1A: the handlers that reached the network on the loop, made plain `def` (ten; the three
+# review handlers moved onto the Argilla gate as `async def` in FTF-LOOP2N-1-F1). Each must
 # still be served, and stay a plain `def` (FastAPI's threadpool), never `async def` again.
 DEF_HANDLERS: frozenset[tuple[str, str]] = frozenset(
     {

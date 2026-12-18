@@ -1500,7 +1500,8 @@ paths:
             A missing live dependency (`argilla_not_configured`, `argilla_credential_unavailable`,
             `storage_not_configured`: nothing written) or an outage after the claim
             (`argilla_unavailable`, `storage_unavailable`, `source_unreadable`,
-            `dataset_version_conflict`: `export` is the `pending` row; retry with the same key).
+            `dataset_version_conflict`: `export` is the `pending` row; retry with the same key), or
+            `argilla_capacity_exhausted` before anything is read or written (retry).
           content:
             application/json:
               schema:
@@ -1603,7 +1604,7 @@ paths:
         '404': {description: '`not_found`: a missing dataset, one of another project, or one the role may not see.'}
         '409': {description: 'A refusal of the queue store or the mapping (see `x-review-queue-error-status`).'}
         '413': {description: '`request_too_large`.'}
-        '503': {description: 'A missing dependency or an Argilla outage; the queue stays `building`, never `ready`.'}
+        '503': {description: 'A missing dependency or an Argilla outage; the queue stays `building`, never `ready`. Or `argilla_capacity_exhausted` when every Argilla handler thread is busy (retry).'}
     get:
       summary: The project's review queues, ordered by id.
       operationId: listReviewQueues
@@ -1648,7 +1649,7 @@ paths:
         '401': {$ref: '#/components/responses/NotAuthenticated'}
         '403': {$ref: '#/components/responses/RoleNotAuthorized'}
         '404': {description: '`not_found`.'}
-        '503': {description: '`argilla_unavailable` (never an empty text) or a missing binding.'}
+        '503': {description: '`argilla_unavailable` (never an empty text) or a missing binding. Or `argilla_capacity_exhausted` when every Argilla handler thread is busy (retry).'}
   /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}/responses:
     parameters:
       - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -1687,7 +1688,7 @@ paths:
         '401': {$ref: '#/components/responses/NotAuthenticated'}
         '403': {description: '`role_not_authorized` (including ml_engineer).'}
         '404': {description: '`not_found`.'}
-        '503': {description: '`argilla_unavailable` with nothing changed, or a missing binding.'}
+        '503': {description: '`argilla_unavailable` with nothing changed, or a missing binding. Or `argilla_capacity_exhausted` when every Argilla handler thread is busy (retry).'}
   /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/reviewers/sync:
     parameters:
       - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -1702,7 +1703,7 @@ paths:
         '401': {$ref: '#/components/responses/NotAuthenticated'}
         '403': {description: '`role_not_authorized` (including ml_engineer).'}
         '404': {description: '`not_found`: the project has no review scope.'}
-        '503': {description: 'An outage mid-sync; `progress` reports what already converged.'}
+        '503': {description: 'An outage mid-sync, or `reviewer_identity_pending` (`Retry-After`); `progress` reports what already converged. Or `argilla_capacity_exhausted` when every Argilla handler thread is busy (retry).'}
   /api/v1/organizations/{organization_id}/projects/{project_id}/dataset-sources/{connection_id}/ingestions:
     parameters:
       - name: organization_id
