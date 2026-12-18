@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+# ruff: noqa: E501
+"""FTF-H027-F5 -- no Temporal dead-letter queue, UI or archival export ships; the FTF-1601 backup
+tool backs up the Temporal databases (H027 C11; §12, §48; ruling 2026-12-17).
+
+The exclusion is enumerated, never a fixed allow-list of names: every shipped placement's services,
+workloads and images are read from the files that ship them and pinned, so a NEW service, workload,
+image or inventory entry is RED here until it is reviewed into these pins.
+
+  X1 the compact placement (infra/internal/compose.yaml): every service with its image repository.
+  X2 the chart (infra/internal/helm): every template's workload kinds, and every image in
+     values.yaml `images`.
+  X3 both dependency inventories: every entry id.
+  X4 no Temporal UI image (temporalio/ui) and no service, workload, image or inventory entry named
+     for a Temporal UI, archival store or dead-letter queue, in any compose file, the chart or an
+     inventory.
+  X5 no archival, dead-letter-queue or history-export setting in any shipped infra file (compose
+     files, chart templates and files, Temporal start and schema scripts, inventories).
+  B1 the FTF-1601 tool reads a database without Alembic (Temporal's): it asks whether
+     alembic_version exists first and records no revision, instead of failing the query (the
+     relation was named unconditionally before FTF-H027-F5, so the tool could not back up the
+     Temporal databases). An Alembic database still records its revision.
+
+The live proof of the backups (both Temporal databases dumped by the FTF-1601 tool, the dumps
+inspected for canaries and restored) is tests/integration/test_ftf_h027_f5_temporal_backup.py
+(CI job temporal-history-integration).
+
+Run as CI does: python3 tests/tasks/test_ftf_h027_f5.py
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+INFRA = ROOT / "infra"
+CID = "FTF-H027-F5"
+FAILURES: list[str] = []
+CHECKS = [0]
+
+COMPACT_SERVICES = {
+    "argilla-server": "argilla/argilla-server",
+    "argilla-worker": "argilla/argilla-server",
+    "evaluation-worker": "build",
+    "factory-api": "build",
+    "factory-buckets": "build",
+    "factory-migrate": "build",
+    "factory-web": "build",
+    "mlflow": "build",
+    "mlflow-bucket": "build",
+    "openbao": "build",
+    "opensearch": "opensearchproject/opensearch",
+    "opensearch-tls-volume": "opensearchproject/opensearch",
+    "orphan-sweeper": "build",
+    "postgres": "postgres",
+    "redis": "redis",
+    "seaweedfs-factory": "chrislusf/seaweedfs",
+    "seaweedfs-mlflow": "chrislusf/seaweedfs",
+    "seaweedfs-tls": "python",
+    "seaweedfs-upload": "chrislusf/seaweedfs",
+    "temporal": "temporalio/server",
+    "temporal-schema": "temporalio/admin-tools",
+    "temporal-tls": "python",
+    "training-worker": "build",
+    "upload-bucket": "build",
+    "vllm": "vllm/vllm-openai",
+}
+CHART_WORKLOADS = {
+    "argilla.yaml": ["Deployment"],
+    "factory.yaml": ["Deployment", "Deployment", "Job", "Job", "Job"],
+    "mlflow.yaml": ["Deployment", "Job"],
+    "openbao.yaml": ["StatefulSet"],
+    "opensearch.yaml": ["StatefulSet"],
+    "redis.yaml": ["Deployment"],
+    "standin-objectstore.yaml": ["StatefulSet"],
+    "standin-postgres.yaml": ["StatefulSet"],
+    "temporal.yaml": ["Deployment", "Job"],
+    "worker-probe.yaml": ["Job"],
+    "workers.yaml": ["Deployment", "PodTemplate"],
+}
+CHART_IMAGES = {
+    "argilla": "argilla/argilla-server",
+    "factory": "sovra-internal-factory-api",
+    "mlflow": "sovra-internal-mlflow",
+    "openbao": "sovra-internal-openbao",
+    "opensearch": "opensearchproject/opensearch",
+    "postgres": "postgres",
+    "redis": "redis",
+    "seaweedfs": "chrislusf/seaweedfs",
+    "temporal": "temporalio/server",
+    "temporalAdminTools": "temporalio/admin-tools",
+    "web": "sovra-internal-factory-web",
+}
+INVENTORY_IDS = {
+    "infra/internal/dependency-inventory.yaml": {
+        "argilla", "axolotl", "evaluation-worker", "factory-api", "factory-buckets",
+        "factory-migrate", "factory-web", "identity-provider", "image-mirror", "inspect-ai",
+        "internal-dns", "litellm", "mlflow", "mlflow-bucket", "model-mirror", "observability",
+        "openbao", "opensearch", "opensearch-tls-volume", "organization-ca", "orphan-sweeper",
+        "package-mirror", "postgres", "redis", "seaweedfs-factory", "seaweedfs-mlflow",
+        "seaweedfs-tls", "seaweedfs-upload", "temporal", "temporal-schema", "temporal-tls",
+        "time-source", "training-worker", "upload-bucket", "vllm",
+    },
+    "infra/internal/helm/dependency-inventory.yaml": {
+        "argilla", "axolotl", "cluster-dns", "evaluation-worker", "factory-api", "factory-buckets",
+        "factory-migrate", "factory-web", "identity-provider", "image-mirror", "inspect-ai",
+        "litellm", "mlflow", "model-mirror", "object-store-factory", "object-store-mlflow",
+        "object-store-upload", "observability", "openbao", "opensearch", "organization-ca",
+        "orphan-sweeper", "package-mirror", "postgres", "redis", "temporal", "time-source",
+        "training-worker", "upload-bucket", "vllm",
+    },
+}  # fmt: skip
+# A name or image that is a Temporal UI, an archival store or a dead-letter queue.
+FORBIDDEN_NAME = re.compile(r"temporalio/ui|temporal[-_]?ui|archiv|dlq|dead[-_ ]?letter", re.I)
+# A setting that turns on archival, a dead-letter queue or a history export.
+FORBIDDEN_SETTING = re.compile(
+    r"archival|ARCHIVAL|\bdlq\b|DLQ|dead[-_ ]?letter|history[-_ ]?export|TEMPORAL_UI|temporalio/ui",
+)
+# Files a shipped placement is made of (scanned for settings).
+SHIPPED_GLOBS = (
+    "infra/internal/compose.yaml",
+    "infra/internal/temporal/*",
+    "infra/internal/helm/templates/*",
+    "infra/internal/helm/files/**/*",
+    "infra/internal/helm/values.yaml",
+    "infra/internal/dependency-inventory.yaml",
+    "infra/internal/helm/dependency-inventory.yaml",
+)
+
+
+def check(check_id: str, description: str, condition: object) -> None:
+    CHECKS[0] += 1
+    if not condition:
+        FAILURES.append(f"FAIL [{CID}] {check_id} {description}")
+
+
+def compose_services(path: Path) -> dict[str, str]:
+    doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return {
+        name: str(spec.get("image") or "build").split("@")[0].split(":")[0]
+        for name, spec in (doc.get("services") or {}).items()
+    }
+
+
+def chart_workloads(templates: Path) -> dict[str, list[str]]:
+    kinds = re.compile(
+        r"(?m)^kind:\s*(Deployment|StatefulSet|DaemonSet|Job|CronJob|Pod|PodTemplate|ReplicaSet)\s*$"
+    )
+    found: dict[str, list[str]] = {}
+    for template in sorted(templates.glob("*")):
+        workload = sorted(kinds.findall(template.read_text(encoding="utf-8")))
+        if workload:
+            found[template.name] = workload
+    return found
+
+
+def chart_images(values: Path) -> dict[str, str]:
+    images = (yaml.safe_load(values.read_text(encoding="utf-8")) or {}).get("images") or {}
+    out: dict[str, str] = {}
+    for key, value in images.items():
+        if isinstance(value, dict) and "repository" in value:
+            out[key] = str(value["repository"])
+        elif isinstance(value, str) and "/" in value or isinstance(value, str) and "@" in value:
+            out[key] = value.split("@")[0].split(":")[0]
+    return out
+
+
+def inventory_ids(path: Path) -> set[str]:
+    doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return {str(e.get("id")) for e in doc.get("entries") or [] if isinstance(e, dict)}
+
+
+def shipped_files() -> list[Path]:
+    files: set[Path] = set()
+    for pattern in SHIPPED_GLOBS:
+        files.update(p for p in ROOT.glob(pattern) if p.is_file())
+    return sorted(files)
+
+
+def part_x() -> None:
+    compact = compose_services(INFRA / "internal" / "compose.yaml")
+    check(
+        "X1",
+        f"the compact placement's services and images are the reviewed set (new: {sorted(set(compact.items()) - set(COMPACT_SERVICES.items()))}; gone: {sorted(set(COMPACT_SERVICES.items()) - set(compact.items()))})",
+        compact == COMPACT_SERVICES,
+    )
+    workloads = chart_workloads(INFRA / "internal" / "helm" / "templates")
+    check(
+        "X2",
+        f"the chart's workloads are the reviewed set ({ {k: v for k, v in workloads.items() if CHART_WORKLOADS.get(k) != v} })",
+        workloads == CHART_WORKLOADS,
+    )
+    images = chart_images(INFRA / "internal" / "helm" / "values.yaml")
+    check(
+        "X2",
+        f"the chart's images are the reviewed set (new or changed: { {k: v for k, v in images.items() if CHART_IMAGES.get(k) != v} })",
+        images == CHART_IMAGES,
+    )
+    for rel, expected in INVENTORY_IDS.items():
+        ids = inventory_ids(ROOT / rel)
+        check(
+            "X3",
+            f"{rel}: the inventory's entries are the reviewed set (new: {sorted(ids - expected)}; gone: {sorted(expected - ids)})",
+            ids == expected,
+        )
+    every_compose = sorted(p for p in INFRA.rglob("*compose*.y*ml") if p.is_file())
+    names: list[str] = []
+    for path in every_compose:
+        for service, image in compose_services(path).items():
+            names += [f"{path.relative_to(ROOT)}:{service}", f"{path.relative_to(ROOT)}:{image}"]
+    names += [f"chart:{k}" for k in workloads] + [f"chart:{v}" for v in images.values()]
+    names += [f"{rel}:{i}" for rel in INVENTORY_IDS for i in inventory_ids(ROOT / rel)]
+    bad = [n for n in names if FORBIDDEN_NAME.search(n.split(":", 1)[1])]
+    check(
+        "X4",
+        f"no Temporal UI, archival store or dead-letter queue is a service, workload, image or inventory entry ({len(every_compose)} compose files, {len(names)} names; found {bad})",
+        len(every_compose) >= 3 and not bad,
+    )
+    hits = []
+    files = shipped_files()
+    for path in files:
+        for number, line in enumerate(
+            path.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+        ):
+            if FORBIDDEN_SETTING.search(line):
+                hits.append(f"{path.relative_to(ROOT)}:{number}")
+    check(
+        "X5",
+        f"no archival, dead-letter-queue or history-export setting in a shipped infra file ({len(files)} files; found {hits[:5]})",
+        len(files) > 20 and not hits,
+    )
+
+
+def part_b() -> None:
+    spec = importlib.util.spec_from_file_location(
+        "ftf_1601_backup_f5", ROOT / "scripts" / "postgres_backup.py"
+    )
+    assert spec is not None and spec.loader is not None
+    backup: Any = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = backup
+    spec.loader.exec_module(backup)
+
+    def fake(has_alembic: bool) -> tuple[list[str], Any]:
+        asked: list[str] = []
+
+        def rows(dsn: str, sql: str, *, separator: str = "|") -> list[list[str]]:
+            asked.append(sql)
+            if sql.startswith("SELECT to_regclass('public.alembic_version')"):
+                return [["t" if has_alembic else "f"]]
+            if "FROM alembic_version" in sql:
+                if not has_alembic:
+                    raise backup.BackupError('relation "alembic_version" does not exist')
+                return [["0068_head"]]
+            if sql.startswith("SHOW server_version"):
+                return [["16.4"]]
+            if "FROM pg_tables" in sql:
+                return [["executions"], ["history_node"]]
+            return [[""]]
+
+        return asked, rows
+
+    for has_alembic, revision in ((False, None), (True, "0068_head")):
+        asked, rows = fake(has_alembic)
+        real = backup._psql_rows
+        backup._psql_rows = rows
+        try:
+            metadata = backup.capture_metadata("postgresql://x@h/db", database_name="temporal")
+        except Exception as error:  # noqa: BLE001
+            metadata = {"error": repr(error)}
+        finally:
+            backup._psql_rows = real
+        version_asked = [s for s in asked if "FROM alembic_version" in s]
+        check(
+            "B1",
+            f"a database {'with' if has_alembic else 'without'} Alembic: revision {revision!r}, the version table read only when it exists ({metadata.get('migration_head_revision', metadata)}, {version_asked})",
+            metadata.get("migration_head_revision") == revision
+            and metadata.get("tables") == ["executions", "history_node"]
+            and asked[1].startswith("SELECT to_regclass('public.alembic_version') IS NOT NULL")
+            and version_asked
+            == ([] if not has_alembic else ["SELECT version_num FROM alembic_version;"]),
+        )
+
+
+def main() -> None:
+    part_x()
+    part_b()
+    if FAILURES:
+        print("\n".join(FAILURES))
+        print(f"{len(FAILURES)} of {CHECKS[0]} {CID} check(s) failed")
+        sys.exit(1)
+    print(
+        f"{CID} no Temporal DLQ, UI or archival ships; the backup tool reads Temporal's databases: all {CHECKS[0]} checks passed"
+    )
+
+
+if __name__ == "__main__":
+    main()
