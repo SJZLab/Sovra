@@ -388,8 +388,11 @@ class Harness:
         "get_dataset",
         "dataset_visibility",
         "resolve_approved_mapping",
-        "resolve_org_endpoint",
-        "resolve_scope_endpoint",
+        # FTF-LOOP2N-1-F2: the binding is read in the session and resolved after it closes.
+        "read_org_binding",
+        "read_scope_binding",
+        "endpoint_of",
+        "require_binding_unchanged",
     )
     _ID_NAMES = (
         "ensure_review_scope",
@@ -468,21 +471,29 @@ class Harness:
                 self.binding, f"http://127.0.0.1:{port}", policy, env.server.owner_key
             )
 
-        def org_endpoint(session: Any, context: Any, **kw: Any) -> Any:
-            h.calls.append(("org_endpoint", kw))
+        def org_binding(session: Any, context: Any) -> Any:
+            h.calls.append(("org_endpoint", {}))
+            return SimpleNamespace(scope_id=None)
+
+        def scope_binding(session: Any, context: Any, **kw: Any) -> Any:
+            h.calls.append(("scope_endpoint", kw))
+            return SimpleNamespace(scope_id=kw["scope_id"])
+
+        def resolve(binding: Any, **_kw: Any) -> Any:
             return endpoint()
 
-        def scope_endpoint(session: Any, context: Any, **kw: Any) -> Any:
-            h.calls.append(("scope_endpoint", kw))
-            return endpoint()
+        def unchanged(session: Any, context: Any, binding: Any) -> None:
+            return None
 
         qr.execute_tenant_scoped = passthrough
         qr.tenant_scoped_session_for = scoped
         qr.get_dataset = get_dataset
         qr.dataset_visibility = visibility
         qr.resolve_approved_mapping = mapping
-        qr.resolve_org_endpoint = org_endpoint
-        qr.resolve_scope_endpoint = scope_endpoint
+        qr.read_org_binding = org_binding
+        qr.read_scope_binding = scope_binding
+        qr.endpoint_of = resolve
+        qr.require_binding_unchanged = unchanged
 
         def identity_of(subject: str) -> Any:
             rows = env.sql(

@@ -804,7 +804,11 @@ class Routes:
         "tenant_scoped_session_for",
         "get_dataset",
         "resolve_approved_mapping",
-        "resolve_owner_api",
+        # FTF-LOOP2N-1-F2: the binding is read in the session, resolved after it closes and
+        # re-read before the export writes.
+        "read_scope_binding",
+        "owner_api_of",
+        "require_binding_unchanged",
     )
 
     def __init__(self, env: Any, *, storage: Any = "memory") -> None:
@@ -858,8 +862,11 @@ class Routes:
                 raise MappingStoreError(harness.mapping_error)
             return SimpleNamespace(mapping=env.mapping)
 
-        def resolve_owner(session: Any, context: Any, **kw: Any) -> Any:
+        def scope_binding(session: Any, context: Any, **kw: Any) -> Any:
             harness.owner_calls.append(kw["scope_id"])
+            return SimpleNamespace(scope_id=kw["scope_id"])
+
+        def owner_api_of(binding: Any, **_kw: Any) -> Any:
             if harness.owner_error is not None:
                 raise routes.OwnerApiError(harness.owner_error)
             return harness.owner_api
@@ -868,7 +875,9 @@ class Routes:
         routes.tenant_scoped_session_for = scoped
         routes.get_dataset = get_dataset
         routes.resolve_approved_mapping = resolve_mapping
-        routes.resolve_owner_api = resolve_owner
+        routes.read_scope_binding = scope_binding
+        routes.owner_api_of = owner_api_of
+        routes.require_binding_unchanged = lambda *_a: None
 
         def audit(session: Any, **kw: Any) -> None:
             # The store's audit writer: recorded for assertions AND written to the table the

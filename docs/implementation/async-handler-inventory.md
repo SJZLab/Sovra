@@ -656,3 +656,79 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 **Follow-ups.**
 - FTF-LOOP2N-1-F2: still open (`respond`'s session held across the scope's DNS lookup and OpenBao read).
 - FTF-LOOP2N-1-F4: if the winner's OpenBao write fails after Argilla's `create_user`, the Argilla user is left without an identity row. That reviewer's later responds meet a create conflict and an empty poll, and now answer 503 `reviewer_identity_pending` again and again rather than 403. This predates the move; the user needs cleaning up, or adopting.
+
+## FTF-LOOP2N-1-F4: adopt the Argilla user a failed key write left behind
+
+**Change.**
+- `ArgillaClient.find_user(username)` lists `/users` and returns the user whose username matches exactly, read back by id; a readback with another id or username is rejected. A listing over the page bound (`MAX_PAGE_ITEMS`) or not a list is rejected, never searched partially.
+- `ensure_reviewer_identity` now creates or adopts. On a create conflict it polls for the winner's identity row as before (20 × 0.05 s). If none appears, it looks the user up:
+  - found with role `annotator` (what the Factory creates): adopt it, write its key to `argilla-reviewers/{org}/{user id}` and insert the identity row (an insert conflict returns the winner's row);
+  - found with any other role: raise `ReviewerIdentityOrphanedError`, never adopt, nothing written;
+  - found as an `annotator` that already belongs to a workspace (read with `GET /me/workspaces` under the user's own key): the Factory creates its users with no workspace and adds memberships only after the identity row exists, so this is someone else's user. If a winner's row has appeared meanwhile it is returned; otherwise `ReviewerIdentityOrphanedError`, nothing written;
+  - not found: create once more; a second miss raises `ReviewerIdentityOrphanedError`.
+- `ReviewerIdentityPendingError` and the 503 `reviewer_identity_pending` (with its `Retry-After`) are removed. `respond` and `sync_reviewers` answer the orphaned error as 409 `reviewer_identity_orphaned`, with no `Retry-After`, because retrying will not help. It is in `ERROR_STATUS`, `x-review-queue-error-status` (05-interface.yaml) and the review screen's copy (en and ar).
+- This closes F3's remaining half and F1's F4 follow-up: a reviewer whose first key write failed is no longer stuck answering 403 or 503 forever.
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2n1_f4.py`: C (find_user exact match, near names, page bound over and at the limit, malformed list), A (bind, conflict with a row, adopt, wrong role, recreate, two misses, adoption insert conflict, pending class gone), R (409 mapping with no Retry-After, contract code).
+- `tests/integration/test_ftf_loop2n1_f4_off_loop.py`, against a local Argilla and OpenBao:
+  - O: the first respond's key write fails (503 `argilla_credential_unavailable`), Argilla keeps the user; the next respond adopts and binds it (one row, one key write to its path), and a third reuses the row;
+  - R: two first responds race with the key write held 3 s; both bind, one identity row;
+  - G: a user that conflicts but is never listed answers 409 `reviewer_identity_orphaned` after two creates, no row;
+  - W: a user with role `admin` under the reviewer's username answers 409 `reviewer_identity_orphaned`, no row, no key write;
+  - M: an `annotator` under the reviewer's username that already belongs to a foreign workspace answers 409 `reviewer_identity_orphaned`, no row, no key write.
+- F1's pending checks (task proof P and R's pending half, integration part R) are removed under Law 15; R's race is now F4's live part R.
+
+## FTF-LOOP2N-1-F2: the Argilla binding resolved after the session closes, re-read before writing
+
+**Change.**
+- `review_export_routes` splits the binding resolution:
+  - `read_scope_binding` / `read_org_binding`: the binding row, read in the handler's session (database only), as a frozen `ArgillaBinding` snapshot;
+  - `endpoint_of` / `owner_api_of`: the URL shape, real DNS and the OpenBao key, called with no session open;
+  - `require_binding_unchanged`: re-reads the row under a share lock (`FOR SHARE OF b`, or `FOR SHARE` for the organization's binding), so an edit in flight is waited for, not missed. Any difference (binding id, mode, endpoint, key reference, a vanished row) answers 409 `argilla_binding_changed`.
+  - `resolve_scope_endpoint`, `resolve_org_endpoint` and `resolve_owner_api` keep their behaviour by composing the two halves.
+- All six Argilla-reaching review handlers read the snapshot inside their session and resolve it after the session closes:
+  - create_queue, respond, reconcile, sync_reviewers and create_export write, so they re-check the binding (`resolve_for_write`) in a short session before their first write;
+  - list_items only reads, so it does not re-check (control-plane ruling). A key or endpoint that changes mid-read fails closed through the existing codes.
+- Before: each held handler kept one pooled connection idle in a transaction across DNS and the OpenBao read (measured in FTF-LOOP2N-1 H). Now it keeps none.
+- The response write is guarded where it is written (control-plane change before ready): `submit_review_response(before_write=...)` runs `require_binding_unchanged` inside its own write transaction, on the session that holds the item `FOR UPDATE`, immediately before the Argilla write. The binding row stays share-locked until the response commits, so no edit can land between that check and the write. `_converge_reviewer` has no transaction spanning its Argilla calls (`ensure_reviewer_identity` creates the user before any transaction; `sync_workspace_membership` closes its check before `add_workspace_user`), so it keeps the separate `resolve_for_write` re-check. create_queue, reconcile, sync_reviewers and create_export do the same. Holding a transaction across those Argilla calls would bring back the idle-in-transaction connection this slice removes.
+- Cost of the in-transaction guard: the binding row stays share-locked for the whole Argilla response write, up to the 30 s client timeout. A concurrent edit or health validation of the same organization's Argilla binding waits that long, and under the API's 5 s `lock_timeout` it answers a typed 503 `database_busy` (Law 17).
+- The new code is in both routers' `ERROR_STATUS`, `x-review-queue-error-status` and `x-review-export-error-status` (05-interface.yaml, with 409 descriptions on every writing route) and the review screen's copy (en and ar). The copy says retrying uses the new settings.
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2n1_f2.py`:
+  - S: from the syntax trees, each handler reads its binding inside a session block and resolves nothing there; each writer re-checks, and the reader does not.
+  - B: snapshot, resolve and re-check units, including each changed field and the lock clauses.
+  - R: at run time, read at session depth 1, resolve at depth 0, re-check at depth 1. respond, reconcile, sync_reviewers and create_queue answer 409 before any write; list_items never re-checks. A deterministic interleaving (the binding edited after respond's own re-check) is refused by the guard inside the write;
+  - W: on the real store (SQLite, the fake Argilla), the guard runs on the write transaction's own session, after the item lock and before the Argilla write. A refusing guard leaves Argilla, the rows and the audit untouched.
+- `tests/integration/test_ftf_loop2n1_f2_off_loop.py` (real uvicorn, PostgreSQL 16 as sovra_app, a local OpenBao whose answer is held and a local Argilla that records requests):
+  - I: eight responds held at the OpenBao read leave 0 sovra_app connections idle in a transaction, and fifteen concurrent reads by another organization all answer 200 within 2 s;
+  - C: a binding edited during a held respond answers 409 `argilla_binding_changed`, with no Argilla request and no response row;
+  - E: the same for an export, with no export row.
+- `tests/integration/test_argilla_real_server.py` (control-plane A2), against the real argilla-server: a duplicate username is a conflict; `GET /users` lists the user under its exact name and reads it back by id; `/me/workspaces` under the user's own key lists none, then exactly the workspace it was added to.
+
+**Follow-ups.**
+- FTF-LOOP2N-1-F7 (control-plane ruling): a tighter converge guard, a conditional binding re-check folded into `sync_workspace_membership`'s final UPSERT that undoes the add the way the revoke race does.
+- create_queue and create_export still read the approved mapping from object storage inside their session (`resolve_approved_mapping`). That is a storage peer, not Argilla, and outside this slice.
+
+## FTF-LOOP2N-1-F5: the Argilla gate's slots shared fairly; its 503 says when to retry
+
+**Change.** `run_argilla_off_loop(function, *args, org=..., bulk=...)` (apps/api/app/reviews/argilla_threads.py):
+- One organization holds at most `ARGILLA_ORG_LIMIT` (4) of the 8 slots.
+- The bulk admin handlers hold at most `ARGILLA_BULK_LIMIT` (3): create_queue, create_export, reconcile and sync_reviewers, each of which makes an Argilla call per item or per member. So list_items and respond always have at least 5.
+- One organization's bulk calls hold at most `ARGILLA_ORG_BULK_LIMIT` (2), so another organization always has a bulk slot.
+- The limiters are taken in one fixed order: the organization's bulk limiter, the bulk limiter, the organization's limiter, the gate. All are taken under the single `ARGILLA_CAPACITY_WAIT_S` deadline and released on every path (an `AsyncExitStack`). A per-organization limiter exists only while a request of that organization holds or waits on it.
+- Every `argilla_capacity_exhausted` 503 carries `Retry-After: 5` (`ARGILLA_RETRY_AFTER_S`). The contract states this on every gated route's 503. The copy's next step already says to wait a few seconds.
+- This closes F1's recorded trade-off: eight exports or syncs from one tenant can no longer make every tenant's list_items and respond answer 503.
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2n1_f5.py`:
+  - O: the organization cap.
+  - B: the bulk and organization-bulk caps, and the fixed order (a bulk call waiting on a full gate already holds its bulk tokens).
+  - L: no token leaks after errors or refusals, nor beside a long call that keeps an organization's limiters alive.
+  - H: the header.
+  - S: each handler's `org=` and `bulk=` arguments.
+- `tests/integration/test_ftf_loop2n1_f5_off_loop.py` (real uvicorn, PostgreSQL 16 as sovra_app, OpenBao held):
+  - B: organization A's 2 held bulk calls refuse its 3rd, with `Retry-After: 5`, while organization B's bulk call is served;
+  - O: organization A's 4 held responds refuse its 5th while organization B is served.
+- Law 15: the K cases of FTF-LOOP2N-1 (task and live) and FTF-LOOP2N-1-F1 (live) now fill the 8 slots from two organizations, 4 each, since one organization holds at most 4. F1 live K also asserts the `Retry-After`.

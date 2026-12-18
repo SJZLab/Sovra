@@ -122,7 +122,13 @@ from app.reviews.review_queue_store import QUEUE_PURPOSES
 
 __all__ = [
     "ERROR_STATUS",
+    "ArgillaBinding",
     "ArgillaEndpoint",
+    "endpoint_of",
+    "owner_api_of",
+    "read_org_binding",
+    "read_scope_binding",
+    "require_binding_unchanged",
     "check_endpoint",
     "resolve_org_endpoint",
     "resolve_scope_endpoint",
@@ -161,6 +167,7 @@ _ROUTE_CODES: Final = frozenset(
         "argilla_not_configured",
         "argilla_credential_unavailable",
         "argilla_capacity_exhausted",
+        "argilla_binding_changed",
         "storage_not_configured",
         "mapping_not_found",
         "mapping_reapproval_required",
@@ -313,6 +320,99 @@ def _endpoint_of(
     return ArgillaEndpoint(binding_id=row[0], url=row[2], policy=policy, api_key=api_key)
 
 
+@dataclass(frozen=True)
+class ArgillaBinding:
+    """The FTF-R002 binding row an endpoint is resolved from (FTF-LOOP2N-1-F2). A handler reads it
+    inside its database session, resolves it (DNS + OpenBao, `endpoint_of`) only after the session
+    has closed, and re-reads it (`require_binding_unchanged`) before anything is written, so no
+    pooled connection waits idle in a transaction on a peer."""
+
+    binding_id: uuid.UUID
+    deployment_mode: str
+    approved_endpoint: str | None
+    secret_reference: str | None
+    scope_id: uuid.UUID | None  # None: the organization's binding (no review scope yet)
+
+
+_SCOPE_BINDING_SQL = (
+    "SELECT b.id, b.deployment_mode, b.approved_endpoint, b.secret_reference "
+    "FROM argilla_review_scopes s JOIN component_bindings b "
+    "ON b.organization_id = s.organization_id AND b.id = s.component_binding_id "
+    "WHERE s.id = :scope AND b.component_key = 'argilla'"
+)
+_ORG_BINDING_SQL = (
+    "SELECT id, deployment_mode, approved_endpoint, secret_reference "
+    "FROM component_bindings WHERE organization_id = :org AND component_key = 'argilla'"
+)
+
+
+def _binding_of(row: Any, scope_id: uuid.UUID | None) -> ArgillaBinding | None:
+    if row is None:
+        return None
+    return ArgillaBinding(
+        binding_id=row[0],
+        deployment_mode=row[1],
+        approved_endpoint=row[2],
+        secret_reference=row[3],
+        scope_id=scope_id,
+    )
+
+
+def read_scope_binding(
+    session: Session, context: TenantContext, *, scope_id: uuid.UUID
+) -> ArgillaBinding | None:
+    """One review scope's binding row; database only."""
+    row = execute_tenant_scoped(
+        session, context.organization_id, text(_SCOPE_BINDING_SQL), {"scope": scope_id}
+    ).first()
+    return _binding_of(row, scope_id)
+
+
+def read_org_binding(session: Session, context: TenantContext) -> ArgillaBinding | None:
+    """The organization's one Argilla binding row (unique per organization and component key),
+    for a project that has no review scope yet; database only."""
+    row = execute_tenant_scoped(
+        session, context.organization_id, text(_ORG_BINDING_SQL), {"org": context.organization_id}
+    ).first()
+    return _binding_of(row, None)
+
+
+def endpoint_of(
+    binding: ArgillaBinding | None,
+    *,
+    openbao_config: OpenBaoConfig | None,
+    policy: ConnectionPolicy,
+) -> ArgillaEndpoint:
+    """The endpoint `binding` names: the URL shape, real DNS and the OpenBao key. Called with no
+    database session open. Raises `OwnerApiError` exactly as the in-session resolution did."""
+    row = (
+        None
+        if binding is None
+        else (
+            binding.binding_id,
+            binding.deployment_mode,
+            binding.approved_endpoint,
+            binding.secret_reference,
+        )
+    )
+    return _endpoint_of(row, openbao_config, policy)
+
+
+def require_binding_unchanged(
+    session: Session, context: TenantContext, binding: ArgillaBinding
+) -> None:
+    """Re-read `binding` under a share lock (an edit in flight is waited for, not missed) and
+    refuse with `argilla_binding_changed` when its endpoint, key reference, mode, or the binding
+    a scope points at changed since it was read: nothing is then written anywhere."""
+    if binding.scope_id is not None:
+        sql, params = _SCOPE_BINDING_SQL + " FOR SHARE OF b", {"scope": binding.scope_id}
+    else:
+        sql, params = _ORG_BINDING_SQL + " FOR SHARE", {"org": context.organization_id}
+    row = execute_tenant_scoped(session, context.organization_id, text(sql), params).first()
+    if _binding_of(row, binding.scope_id) != binding:
+        raise OwnerApiError("argilla_binding_changed")
+
+
 def resolve_scope_endpoint(
     session: Session,
     context: TenantContext,
@@ -322,18 +422,11 @@ def resolve_scope_endpoint(
     policy: ConnectionPolicy,
 ) -> ArgillaEndpoint:
     """The Argilla endpoint of one review scope, from that scope's own FTF-R002 binding."""
-    row = execute_tenant_scoped(
-        session,
-        context.organization_id,
-        text(
-            "SELECT b.id, b.deployment_mode, b.approved_endpoint, b.secret_reference "
-            "FROM argilla_review_scopes s JOIN component_bindings b "
-            "ON b.organization_id = s.organization_id AND b.id = s.component_binding_id "
-            "WHERE s.id = :scope AND b.component_key = 'argilla'"
-        ),
-        {"scope": scope_id},
-    ).first()
-    return _endpoint_of(row, openbao_config, policy)
+    return endpoint_of(
+        read_scope_binding(session, context, scope_id=scope_id),
+        openbao_config=openbao_config,
+        policy=policy,
+    )
 
 
 def resolve_org_endpoint(
@@ -343,18 +436,23 @@ def resolve_org_endpoint(
     openbao_config: OpenBaoConfig | None,
     policy: ConnectionPolicy,
 ) -> ArgillaEndpoint:
-    """The organization's one Argilla binding (unique per organization and component key), for
-    a project that has no review scope yet."""
-    row = execute_tenant_scoped(
-        session,
-        context.organization_id,
-        text(
-            "SELECT id, deployment_mode, approved_endpoint, secret_reference "
-            "FROM component_bindings WHERE organization_id = :org AND component_key = 'argilla'"
-        ),
-        {"org": context.organization_id},
-    ).first()
-    return _endpoint_of(row, openbao_config, policy)
+    """The organization's one Argilla binding, for a project that has no review scope yet."""
+    return endpoint_of(
+        read_org_binding(session, context), openbao_config=openbao_config, policy=policy
+    )
+
+
+def owner_api_of(
+    binding: ArgillaBinding | None,
+    *,
+    openbao_config: OpenBaoConfig | None,
+    policy: ConnectionPolicy,
+) -> ArgillaReviewApi:
+    """The provisioning client `binding` names, resolved with no session open (FTF-LOOP2N-1-F2).
+    Raises `OwnerApiError` as `resolve_owner_api` does."""
+    return ArgillaReviewApi(
+        endpoint_of(binding, openbao_config=openbao_config, policy=policy).transport()
+    )
 
 
 def resolve_owner_api(
@@ -708,6 +806,8 @@ def build_review_export_router(
             target_purpose,
             dataset_name,
             context,
+            org=ctx.organization_id,
+            bulk=True,  # FTF-LOOP2N-1-F5: reads every item and response
         )
 
     def _create_export_off_loop(
@@ -763,18 +863,20 @@ def build_review_export_router(
                     )
                 except MappingStoreError as exc:
                     return _error(_MAPPING_CODES.get(exc.code, "mapping_reapproval_required"))
-                try:
-                    owner_api = resolve_owner_api(
-                        session,
-                        context,
-                        scope_id=queue.scope_id,
-                        openbao_config=openbao_factory(),
-                        policy=argilla_policy_factory(),
-                    )
-                except OwnerApiError as exc:
-                    return _error(exc.code)
+                binding = read_scope_binding(session, context, scope_id=queue.scope_id)
         except TenantContextError as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
+        # FTF-LOOP2N-1-F2: DNS and OpenBao only once the session is closed, and the binding
+        # re-read before the export writes anything.
+        try:
+            owner_api = owner_api_of(
+                binding, openbao_config=openbao_factory(), policy=argilla_policy_factory()
+            )
+            assert binding is not None  # endpoint_of refuses a missing binding
+            with tenant_scoped_session_for(session_factory, context) as session:
+                require_binding_unchanged(session, context, binding)
+        except OwnerApiError as exc:
+            return _error(exc.code)
 
         failure: str | None = None
         request_id = uuid.uuid4().hex

@@ -93,6 +93,18 @@ class FakeArgillaServer:
                     return
                 if server._review_route(self, "GET"):
                     return
+                if self.path == f"{_API}/me/workspaces" and not self._authorized():
+                    # a non-owner's key lists only its own memberships, as argilla-server does
+                    me = server._whoami(self.headers.get("X-Argilla-Api-Key"))
+                    if me is None:
+                        self._detail(401, "Unauthorized")
+                        return
+                    mine = {wid for (wid, uid) in server.memberships if uid == me["id"]}
+                    self._reply(
+                        200,
+                        {"items": [w for w in server.workspaces.values() if w["id"] in mine]},
+                    )
+                    return
                 if not self._authorized():
                     self._detail(401, "Unauthorized")
                     return
@@ -116,6 +128,11 @@ class FakeArgillaServer:
                         if wid == workspace_id
                     ]
                     self._reply(200, {"items": members})
+                    return
+                if self.path == f"{_API}/users":
+                    # the owner's user listing, as argilla-server answers it (FTF-LOOP2N-1-F4:
+                    # find_user adopts the user a failed identity write left behind)
+                    self._reply(200, {"items": list(server.users.values())})
                     return
                 if self.path.startswith(f"{_API}/users/"):
                     user_id = self.path.rsplit("/", 1)[-1]

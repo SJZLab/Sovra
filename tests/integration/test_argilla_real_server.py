@@ -56,6 +56,7 @@ sys.path.insert(0, str(API_ROOT))
 
 from packages.integrations.argilla.client import (  # noqa: E402
     ArgillaClient,
+    ArgillaConflictError,
     ArgillaRejectedError,
 )
 from packages.security.url_policy import ConnectionPolicy  # noqa: E402
@@ -209,12 +210,64 @@ def main() -> None:
         dead_result == "unhealthy",
     )
 
+    _users_against_the_real_server(real_client)
+
     if FAILURES:
         for failure in FAILURES:
             print(failure)
         print(f"{len(FAILURES)} failure(s)")
         sys.exit(1)
     print("All FTF-R006-P1b real-Argilla-server checks passed.")
+
+
+def _users_against_the_real_server(owner: ArgillaClient) -> None:
+    """FTF-LOOP2N-1-F4/F2 (Control-plane A2): what adopting an orphaned reviewer relies on, on the
+    real server: a duplicate username is a conflict, `GET /users` lists the user under its exact
+    name with a readback by id, and `/me/workspaces` under the user's OWN key lists only its
+    memberships (none until one is added)."""
+    import secrets
+    import uuid
+
+    name = "sovra-real-" + uuid.uuid4().hex[:12]
+    created = owner.create_user(username=name, role="annotator", password=secrets.token_urlsafe(16))
+    try:
+        check(
+            "the real server rejects a second user under the same username as a conflict",
+            _raises(
+                ArgillaConflictError,
+                lambda: owner.create_user(
+                    username=name, role="annotator", password=secrets.token_urlsafe(16)
+                ),
+            ),
+        )
+        found = owner.find_user(name)
+        check(
+            "the real GET /users lists the user under its exact name, read back by id with its key",
+            found is not None
+            and found.id == created.id
+            and found.role == "annotator"
+            and bool(found.api_key),
+        )
+        check(
+            "the real listing is matched exactly: another case of the name is not the user",
+            owner.find_user(name.upper()) is None,
+        )
+        assert found is not None
+        check(
+            "the real /me/workspaces under the new user's own key lists no workspace",
+            owner.workspaces_of(found) == [],
+        )
+        workspace = owner.ensure_workspace("sovra-real-ws-" + uuid.uuid4().hex[:8])
+        owner.add_workspace_user(workspace.id, found.id)
+        mine = owner.workspaces_of(found)
+        check(
+            "once a member, the real /me/workspaces under the user's key lists exactly that "
+            f"workspace ({[w.name for w in mine]})",
+            [w.id for w in mine] == [workspace.id],
+        )
+        owner.remove_workspace_user(workspace.id, found.id)
+    finally:
+        owner.delete_user(created.id)
 
 
 if __name__ == "__main__":

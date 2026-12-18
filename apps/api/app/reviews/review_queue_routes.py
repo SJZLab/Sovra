@@ -97,10 +97,13 @@ from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from app.reviews import argilla_identity_store as identities
 from app.reviews.argilla_threads import run_argilla_off_loop
 from app.reviews.review_export_routes import (
+    ArgillaBinding,
     ArgillaEndpoint,
     OwnerApiError,
-    resolve_org_endpoint,
-    resolve_scope_endpoint,
+    endpoint_of,
+    read_org_binding,
+    read_scope_binding,
+    require_binding_unchanged,
 )
 from app.reviews.review_queue_store import (
     CODES as QUEUE_CODES,
@@ -134,8 +137,9 @@ _ROUTE_CODES: Final = frozenset(
         "invalid_limit",
         "invalid_after",
         "reviewer_revoked",
-        "reviewer_identity_pending",
+        "reviewer_identity_orphaned",
         "argilla_capacity_exhausted",
+        "argilla_binding_changed",
         "argilla_not_configured",
         "argilla_credential_unavailable",
         "storage_not_configured",
@@ -160,19 +164,9 @@ _UNAVAILABLE: Final = frozenset(
         "storage_not_configured",
         "storage_unavailable",
         "source_unreadable",
-        "reviewer_identity_pending",
         "argilla_capacity_exhausted",
     }
 )
-# The wait a `reviewer_identity_pending` answer asks for: the winner's OpenBao write (5 s client
-# timeout) must finish before its identity row appears.
-IDENTITY_PENDING_RETRY_AFTER_S: Final = 5
-
-
-def _identity_pending(**extra: Any) -> JSONResponse:
-    response = _error("reviewer_identity_pending", **extra)
-    response.headers["Retry-After"] = str(IDENTITY_PENDING_RETRY_AFTER_S)
-    return response
 
 
 def _status_for(code: str) -> int:
@@ -369,14 +363,21 @@ def build_review_queue_router(
         require_role(ADMIN_ROLES, principal_resolver=principal_resolver, role_lookup=role_lookup)
     )
 
-    def scope_endpoint(session: Session, context: TenantContext, scope_id: uuid.UUID) -> Any:
-        return resolve_scope_endpoint(
-            session,
-            context,
-            scope_id=scope_id,
-            openbao_config=openbao_factory(),
-            policy=argilla_policy_factory(),
+    # FTF-LOOP2N-1-F2: a handler reads its binding row inside its session and resolves it (DNS,
+    # OpenBao) only after the session has closed; one that writes re-reads the row first.
+    def resolve_binding(binding: ArgillaBinding | None) -> ArgillaEndpoint:
+        return endpoint_of(
+            binding, openbao_config=openbao_factory(), policy=argilla_policy_factory()
         )
+
+    def resolve_for_write(
+        context: TenantContext, binding: ArgillaBinding | None
+    ) -> ArgillaEndpoint:
+        endpoint = resolve_binding(binding)
+        assert binding is not None  # endpoint_of refuses a missing binding
+        with tenant_scoped_session_for(session_factory, context) as session:
+            require_binding_unchanged(session, context, binding)
+        return endpoint
 
     # -- queues -----------------------------------------------------------------------------
 
@@ -398,7 +399,13 @@ def build_review_queue_router(
         # secret manager, storage) is one call off the loop -- on the Argilla handlers' own
         # bounded threads since FTF-LOOP2N-1-F1.
         return await run_argilla_off_loop(
-            _create_queue_off_loop, ctx, project_id, dataset_id, context
+            _create_queue_off_loop,
+            ctx,
+            project_id,
+            dataset_id,
+            context,
+            org=ctx.organization_id,
+            bulk=True,  # FTF-LOOP2N-1-F5: one Argilla record per item
         )
 
     def _create_queue_off_loop(
@@ -454,17 +461,13 @@ def build_review_queue_router(
                     )
                 except MappingStoreError as exc:
                     return _error(_MAPPING_CODES.get(exc.code, "mapping_reapproval_required"))
-                try:
-                    endpoint = resolve_org_endpoint(
-                        session,
-                        context,
-                        openbao_config=openbao_factory(),
-                        policy=argilla_policy_factory(),
-                    )
-                except OwnerApiError as exc:
-                    return _error(exc.code)
+                binding = read_org_binding(session, context)
         except TenantContextError as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
+        try:
+            endpoint = resolve_for_write(context, binding)
+        except OwnerApiError as exc:
+            return _error(exc.code)
         try:
             identities.ensure_review_scope(
                 session_factory,
@@ -557,7 +560,7 @@ def build_review_queue_router(
         limit = _parse_int(request, "limit", _MAX_ITEMS_LIMIT, 1, _MAX_ITEMS_LIMIT, "invalid_limit")
         after = _parse_int(request, "after_position", -1, 0, 10**9, "invalid_after")
         return await run_argilla_off_loop(
-            _list_items_off_loop, ctx, project_id, queue_id, limit, after
+            _list_items_off_loop, ctx, project_id, queue_id, limit, after, org=ctx.organization_id
         )
 
     def _list_items_off_loop(
@@ -603,12 +606,13 @@ def build_review_queue_router(
                         "limit": limit,
                     },
                 ).all()
-                try:
-                    endpoint = scope_endpoint(session, context, queue.scope_id)
-                except OwnerApiError as exc:
-                    return _error(exc.code)
+                binding = read_scope_binding(session, context, scope_id=queue.scope_id)
         except TenantContextError as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
+        try:
+            endpoint = resolve_binding(binding)  # a read: no re-check (FTF-LOOP2N-1-F2)
+        except OwnerApiError as exc:
+            return _error(exc.code)
         api = ArgillaReviewApi(endpoint.transport())
         items: list[dict[str, Any]] = []
         for row in rows:
@@ -666,7 +670,15 @@ def build_review_queue_router(
         # FTF-LOOP2N-1: only the body read and its type checks run on the loop; the database,
         # DNS, OpenBao and Argilla work is one call on the Argilla handlers' own bounded threads.
         return await run_argilla_off_loop(
-            _respond_off_loop, ctx, project_id, queue_id, record_id, decision, rationale, expected
+            _respond_off_loop,
+            ctx,
+            project_id,
+            queue_id,
+            record_id,
+            decision,
+            rationale,
+            expected,
+            org=ctx.organization_id,
         )
 
     def _respond_off_loop(
@@ -703,14 +715,17 @@ def build_review_queue_router(
                     # A decision feeds the approved export: a reviewer who may only see masked
                     # text never decides blind.
                     return _error("reviewer_not_authorized")
-                try:
-                    endpoint = scope_endpoint(session, context, queue.scope_id)
-                except OwnerApiError as exc:
-                    return _error(exc.code)
+                binding = read_scope_binding(session, context, scope_id=queue.scope_id)
                 scope = _scope_record(session, context, queue.scope_id)
         except TenantContextError as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
-        assert openbao_config is not None  # resolve_scope_endpoint refuses a missing OpenBao
+        try:
+            endpoint = resolve_for_write(context, binding)
+        except OwnerApiError as exc:
+            return _error(exc.code)
+        assert openbao_config is not None  # endpoint_of refuses a missing OpenBao
+        assert binding is not None  # endpoint_of refuses a missing binding
+        snapshot: ArgillaBinding = binding
         client = _owner_client(endpoint)
         try:
             refused = _converge_reviewer(
@@ -739,15 +754,20 @@ def build_review_queue_router(
                 reviewer_api_factory=lambda key: ArgillaReviewApi(endpoint.transport(key)),
                 openbao_config=openbao_config,
                 request_id=uuid.uuid4().hex,
+                # FTF-LOOP2N-1-F2: the binding re-read inside the response's own write
+                # transaction, share-locked until the Argilla write commits.
+                before_write=lambda write: require_binding_unchanged(write, context, snapshot),
             )
+        except OwnerApiError as exc:
+            return _error(exc.code)
         except ReviewQueueError as exc:
             return _error(exc.code)
         except ArgillaClientError as exc:
             return _error(_argilla_code(exc))
         except SecretManagerError:
             return _error("argilla_credential_unavailable")
-        except identities.ReviewerIdentityPendingError:
-            return _identity_pending()
+        except identities.ReviewerIdentityOrphanedError:
+            return _error("reviewer_identity_orphaned")
         except identities.ArgillaIdentityError:
             return _error("reviewer_not_authorized")
         body = {
@@ -774,7 +794,9 @@ def build_review_queue_router(
         ctx: AuthorizedContext = admin_dependency,
     ) -> JSONResponse:
         del organization_id
-        return await run_argilla_off_loop(_reconcile_off_loop, ctx, project_id, queue_id)
+        return await run_argilla_off_loop(
+            _reconcile_off_loop, ctx, project_id, queue_id, org=ctx.organization_id, bulk=True
+        )
 
     def _reconcile_off_loop(
         ctx: AuthorizedContext,
@@ -785,12 +807,13 @@ def build_review_queue_router(
         try:
             with tenant_scoped_session_for(session_factory, context) as session:
                 queue = _queue_row(session, context, project_id, queue_id)
-                try:
-                    endpoint = scope_endpoint(session, context, queue.scope_id)
-                except OwnerApiError as exc:
-                    return _error(exc.code)
+                binding = read_scope_binding(session, context, scope_id=queue.scope_id)
         except TenantContextError as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
+        try:
+            endpoint = resolve_for_write(context, binding)
+        except OwnerApiError as exc:
+            return _error(exc.code)
         try:
             findings = reconcile_review_queue(
                 session_factory,
@@ -826,7 +849,9 @@ def build_review_queue_router(
         ctx: AuthorizedContext = admin_dependency,
     ) -> JSONResponse:
         del organization_id
-        return await run_argilla_off_loop(_sync_reviewers_off_loop, ctx, project_id)
+        return await run_argilla_off_loop(
+            _sync_reviewers_off_loop, ctx, project_id, org=ctx.organization_id, bulk=True
+        )
 
     def _sync_reviewers_off_loop(
         ctx: AuthorizedContext,
@@ -844,10 +869,7 @@ def build_review_queue_router(
                 ).scalar()
                 if scope_id is None:
                     return _error("not_found")
-                try:
-                    endpoint = scope_endpoint(session, context, scope_id)
-                except OwnerApiError as exc:
-                    return _error(exc.code)
+                binding = read_scope_binding(session, context, scope_id=scope_id)
                 scope = _scope_record(session, context, scope_id)
                 reviewers = execute_tenant_scoped(
                     session,
@@ -862,6 +884,10 @@ def build_review_queue_router(
                 ).all()
         except TenantContextError as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
+        try:
+            endpoint = resolve_for_write(context, binding)
+        except OwnerApiError as exc:
+            return _error(exc.code)
         assert openbao_config is not None
         client = _owner_client(endpoint)
         counts = {"members": 0, "removed": 0, "revocations_completed": 0, "revoked": 0}
@@ -901,8 +927,8 @@ def build_review_queue_router(
             return _error(_argilla_code(exc), progress=counts)
         except SecretManagerError:
             return _error("argilla_credential_unavailable", progress=counts)
-        except identities.ReviewerIdentityPendingError:
-            return _identity_pending(progress=counts)
+        except identities.ReviewerIdentityOrphanedError:
+            return _error("reviewer_identity_orphaned", progress=counts)
         return JSONResponse({"scope_id": str(scope_id), **counts})
 
     return router
