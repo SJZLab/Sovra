@@ -136,7 +136,7 @@ def equivalence(work: Path) -> dict[str, Any]:
 
     store_comparator = StoreComparator(work)
     streaming = store.detect_split_leakage_streaming
-    store.detect_split_leakage_streaming = store_comparator
+    setattr(store, "detect_split_leakage_streaming", store_comparator)  # noqa: B010 -- hook
     try:
         try:
             t19.main()
