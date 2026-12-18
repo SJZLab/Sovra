@@ -783,19 +783,67 @@ def part_c() -> None:
     )
 
     def rollback_after_commit() -> None:
+        # FTF-LOOP0-F3: the second transaction WRITES, so only the commit mark (which `begin`
+        # must clear after the first, successful COMMIT) keeps its lost ROLLBACK untagged.
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
             conn.commit()
             state["rollback"] = sqlite3.OperationalError("lost during ROLLBACK")
-            conn.execute(text("SELECT 1"))
+            conn.execute(text("INSERT INTO w VALUES (5)"))
             conn.rollback()
 
+    prepare()
     got = outcome(rollback_after_commit)
     state.clear()
+    outage = busy.database_outage(got) if isinstance(got, Exception) else None
     check(
         "C",
-        f"a rollback that fails after a successful commit is not tagged ({type(got).__name__})",
+        f"a rollback that fails after a write, following a successful commit, is not tagged and "
+        f"answers database_unavailable ({type(got).__name__}, {outage.detail if outage else None})",
+        isinstance(got, Exception)
+        and getattr(got, "sovra_commit_outcome_unknown", False) is False
+        and outage is not None
+        and outage.detail == "database_unavailable",
+    )
+
+    def write_then_failing_statement() -> None:
+        # FTF-LOOP0-F3: a driver error on a later statement, after a write, is a lost statement,
+        # not a lost COMMIT -- the commit mark, not the write mark, decides.
+        with engine.connect() as conn:
+            conn.execute(text("INSERT INTO w VALUES (6)"))
+            conn.execute(text("INSERT INTO no_such_table VALUES (1)"))
+
+    prepare()
+    got = outcome(write_then_failing_statement)
+    check(
+        "C",
+        f"a statement that fails after a write (no COMMIT) is not tagged ({type(got).__name__})",
         isinstance(got, Exception) and getattr(got, "sovra_commit_outcome_unknown", False) is False,
+    )
+
+    # A failed reconnect of an invalidated connection: the handler leaves it alone (one reconnect
+    # attempt, the driver's own error), instead of reconnecting again from inside itself.
+    attempts = {"n": 0, "fail": False}
+
+    def creator() -> Any:
+        attempts["n"] += 1
+        if attempts["fail"]:
+            raise sqlite3.OperationalError("server down on reconnect")
+        return sqlite3.connect(":memory:", check_same_thread=False)
+
+    flaky = create_engine("sqlite://", creator=creator)
+    lost_conn = flaky.connect()
+    lost_conn.execute(text("SELECT 1"))
+    lost_conn.commit()
+    lost_conn.invalidate()
+    attempts.update(n=0, fail=True)
+    got = outcome(lambda: lost_conn.execute(text("SELECT 1")))
+    flaky.dispose()
+    check(
+        "C",
+        f"FTF-LOOP0-F3: a failed reconnect is reported once and as itself ({attempts['n']} "
+        f"attempt(s), {type(got).__name__}: {str(got).splitlines()[0][:60]})",
+        attempts["n"] == 1 and "server down on reconnect" in str(got),
     )
 
     def second_commit_ok_then_fail() -> None:

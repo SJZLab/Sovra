@@ -202,6 +202,10 @@ def _tag_commit_failure(context: Any) -> None:
     # has no SQLAlchemy wrapper: never touch it -- it must surface exactly as raised.
     if wrapped is None or conn is None:
         return
+    # An already-invalidated connection (a failed reconnect) is never a COMMIT in flight, and
+    # reading its `info` would try to reconnect again from inside this handler.
+    if conn.invalidated:
+        return
     # Both marks stay until the next `begin` clears them (a failed COMMIT invalidates the
     # connection, so nothing else can fail on it before then).
     if conn.info.get(_COMMITTING, False) and conn.info.get(_WROTE, False):
