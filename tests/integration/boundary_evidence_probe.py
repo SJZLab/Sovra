@@ -141,7 +141,12 @@ def problems(
         got.get("raw") or {},
     )
     found: list[str] = []
-    want: dict[str, str] = {"manifest_bound": "bound", "dns_forwarding_closed": dns_expected}
+    # FTF-H027-F10: every egress surface's refused dial is counted once by the boundary.
+    want: dict[str, str] = {
+        "manifest_bound": "bound",
+        "dns_forwarding_closed": dns_expected,
+        "blocked_egress_counted": "counted",
+    }
     for surface in SURFACES:
         count = declared.get(surface)
         want[f"{surface}_refused"] = "refused_no_connection"

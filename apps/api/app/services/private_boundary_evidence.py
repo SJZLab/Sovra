@@ -18,6 +18,12 @@ each check records what was observed, and the report computes the status.
 * `<surface>_routed` -- every destination the manifest declares on the surface is dialled
   through the same function; observed is `<reached>/<declared>`, or `none_declared`.
   `browser` origins are never dialled: each must be admitted by the start check's function.
+* `blocked_egress_counted` -- the boundary's blocked-egress counters (FTF-H027-F10): each
+  egress surface's refused dial above added exactly one count, on that surface and under one
+  refusal code, to the process's own counters (`privacy_boundary.refusal_counts`), and nothing
+  else (another surface, `unknown`) was counted during that dial. The detail holds each
+  surface's counted (code, count) and the process's counters at the end. `browser` is ingress
+  (the start check counts nothing).
 * `dns_forwarding_closed` -- the deployment's resolver is asked for one public name the
   manifest does not declare. An answer means the resolver carries queries outside (a path the
   boundary does not govern): the check fails.
@@ -60,6 +66,7 @@ from packages.security.zero_egress_qualification_report import (
     BOUNDARY_EVIDENCE_SURFACES,
     BOUNDARY_MANIFEST_RAW,
     BOUNDARY_PROBE,
+    COUNTED,
     NONE_DECLARED,
     ZeroEgressReportError,
     write_probe_evidence,
@@ -295,6 +302,40 @@ def _refused_check(surface: str, listener: _Listener) -> tuple[str, dict[str, An
     return ("connection_reached_listener" if connections else "control_dial_failed"), detail
 
 
+def _counted(
+    before: dict[tuple[str, str], int], after: dict[tuple[str, str], int]
+) -> dict[str, int]:
+    """What the boundary counted between two reads of its counters, as {"surface/code": n}."""
+    return {
+        f"{surface}/{code}": n - before.get((surface, code), 0)
+        for (surface, code), n in sorted(after.items())
+        if n != before.get((surface, code), 0)
+    }
+
+
+_COUNTED_SURFACES = tuple(s for s in BOUNDARY_EVIDENCE_SURFACES if s != "browser")
+
+
+def _counter_check(counted: dict[str, dict[str, int]]) -> tuple[str, dict[str, Any]]:
+    """`counted` when every egress surface's refused dial added exactly one count, on that surface
+    under one code, and nothing else was counted during that dial."""
+    uncounted = sorted(
+        surface
+        for surface in _COUNTED_SURFACES
+        if len(delta := counted.get(surface, {})) != 1
+        or next(iter(delta.values())) != 1
+        or not next(iter(delta)).startswith(f"{surface}/")
+    )
+    totals = {f"{s}/{c}": n for (s, c), n in sorted(pb.refusal_counts().items())}
+    detail = {
+        "counted": counted,
+        "uncounted": uncounted,
+        "not_counted": {"browser": "ingress: the start check refuses an origin, no egress"},
+        "counters": totals,
+    }
+    return (COUNTED if not uncounted else "not_counted"), detail
+
+
 def _browser_refused_check(listener: _Listener) -> tuple[str, dict[str, Any]]:
     outcome = _dial("browser", "http", _LOOPBACK, listener.port)
     detail = {"outcome": outcome, "ingress": True}
@@ -379,15 +420,19 @@ def collect(out_dir: Path) -> Path:
     bound = (reloaded.boundary_id, reloaded.digest) == (boundary.boundary_id, boundary.digest)
     add("manifest_bound", "bound" if bound else "manifest_changed_since_start", {"bound": bound})
     listener = _Listener(declared)
+    counted: dict[str, dict[str, int]] = {}
     try:
         for surface in BOUNDARY_EVIDENCE_SURFACES:
             if surface == "browser":
                 add(f"{surface}_refused", *_browser_refused_check(listener))
             else:
+                before = pb.refusal_counts()
                 add(f"{surface}_refused", *_refused_check(surface, listener))
+                counted[surface] = _counted(before, pb.refusal_counts())
             add(f"{surface}_routed", *_routed_check(surface, boundary))
     finally:
         listener.close()
+    add("blocked_egress_counted", *_counter_check(counted))
     add("dns_forwarding_closed", *_dns_check({host for host, _ in declared}))
     return write_probe_evidence(
         out_dir,
