@@ -1015,6 +1015,101 @@ def _run_checks(migration_url: str, app_password: str) -> None:
         and after == before
         and rows_named("prod-support-bucket") == 1,
     )
+    # FTF-H012-F7 (certifier advisory F6-A1): a COMMIT error while the server is still
+    # committing. A real create holds its transaction open in a worker thread while the cleanup
+    # asks a fresh session for that transaction's status (`pg_xact_status`). At that moment no
+    # row is visible (F6's row lookup would have removed the secrets of a row about to appear);
+    # the status reads `in progress` and is asked again: committed within the retries keeps the
+    # secrets, still open after them keeps them (unknown), rolled back within them removes them.
+    import queue
+
+    from app.datasets.dataset_source_connection_crud import (
+        ActorInfo,
+        create_dataset_source_connection,
+        created_connection_secrets,
+        discard_connection_secrets,
+    )
+    from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+    from app.db.transaction_outcome import IN_PROGRESS_RETRIES, IN_PROGRESS_WAIT_SECONDS
+
+    tenant = TenantContext(organization_id=org1_id)
+    app_sessions = sessionmaker(bind=app_engine)
+    window = IN_PROGRESS_RETRIES * IN_PROGRESS_WAIT_SECONDS
+
+    class _HeldRollback(Exception):
+        pass
+
+    def held_create(name: str, hold: float, finish: str) -> dict[str, Any]:
+        snapshots: queue.Queue[Any] = queue.Queue()
+
+        def run() -> None:
+            try:
+                with tenant_scoped_session_for(app_sessions, tenant) as session:
+                    connection = create_dataset_source_connection(
+                        session,
+                        tenant,
+                        project_id=project1_id,
+                        source_type="upload",
+                        display_name=name,
+                        allowed_purposes=["training"],
+                        security_classification="internal",
+                        credential="h012-f7-credential",
+                        connection_config={"note": "h012-f7"},
+                        secret_manager_config=bao_config,
+                        actor=ActorInfo("user", "h012-f7", uuid.uuid4().hex),
+                    )
+                    snapshots.put(created_connection_secrets(connection, session))
+                    time.sleep(hold)
+                    if finish == "rollback":
+                        raise _HeldRollback
+            except _HeldRollback:
+                pass
+            except BaseException as exc:  # noqa: BLE001 -- handed to the main thread
+                snapshots.put(exc)
+
+        before = _stored_connection_paths(org1_id)
+        worker = threading.Thread(target=run)
+        worker.start()
+        held = snapshots.get(timeout=60)
+        if isinstance(held, BaseException):
+            raise held
+        visible = rows_named(name)
+        stored = _stored_connection_paths(org1_id) - before
+        started = time.monotonic()
+        discard_connection_secrets(
+            bao_config,
+            held,
+            fresh_session=lambda: tenant_scoped_session_for(app_sessions, tenant),
+        )
+        took = time.monotonic() - started
+        worker.join(timeout=60)
+        return {
+            "transaction_id": held.transaction_id,
+            "visible_while_held": visible,
+            "stored_while_held": len(stored),
+            "took": round(took, 2),
+            "rows": rows_named(name),
+            "left": sorted(_stored_connection_paths(org1_id) - before),
+        }
+
+    for name, hold, finish, removed in (
+        ("h012-f7-commit-in-window", window / 2, "commit", False),
+        ("h012-f7-commit-after-window", window + 1.0, "commit", False),
+        ("h012-f7-rollback-in-window", window / 2, "rollback", True),
+    ):
+        seen = held_create(name, hold, finish)
+        check(
+            "FTF-H012-F7",
+            f"dataset source, a COMMIT still in progress when the cleanup asks ({finish} after "
+            f"{hold:.1f} s, retries {window:.1f} s): no row visible then, asked again, secrets "
+            f"{'removed' if removed else 'kept'} ({seen})",
+            isinstance(seen["transaction_id"], int)
+            and seen["visible_while_held"] == 0
+            and seen["stored_while_held"] == 1
+            and seen["took"] >= IN_PROGRESS_WAIT_SECONDS
+            and seen["rows"] == (0 if finish == "rollback" else 1)
+            and len(seen["left"]) == (0 if removed else 1),
+        )
 
     # -- grant-surface: the restricted sovra_app role cannot DELETE a
     # dataset_source_connections row directly --

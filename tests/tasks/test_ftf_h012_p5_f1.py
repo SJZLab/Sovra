@@ -39,7 +39,7 @@ import uuid
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -767,16 +767,33 @@ def outage_problems() -> list[str]:
         # secrets the create stored (dataset source and target connection alike); the error stands
         from sqlalchemy.exc import OperationalError as _CommitLost
 
+        # FTF-H012-F6/F7: the route's first session is the create's, whose COMMIT raises; any later
+        # one is the fresh check of the create's transaction status (`pg_xact_status`), answered
+        # in turn from probe["statuses"]. The create's transaction id is TXID, read from the
+        # create's own session.
+        from app.db import transaction_outcome as txo
         from app.target_connectors import target_application_connection_crud as tcrud
         from app.target_connectors import target_application_connection_routes as troutes
 
-        # FTF-H012-F6: the route's first session is the create's, whose COMMIT raises; any later
-        # one is the fresh check of whether the row was committed after all, answered by `probe`
-        probe: dict[str, Any] = {"row": None, "fails": False, "opened": 0}
+        TXID = 4242
+        probe: dict[str, Any] = {"statuses": [], "fails": False, "opened": 0, "asked": 0}
         opened = [0]
+        read_from: list[Any] = []
+
+        def transaction_id_of(session: Any) -> int:
+            read_from.append(session)
+            return TXID
 
         class _Probe:
-            pass
+            def execute(self, statement: Any, params: Any = None) -> Any:
+                if probe["fails"]:
+                    raise _CommitLost("SELECT", {}, Exception("connection refused"))
+                if "pg_xact_status" not in str(statement) or params != {"transaction_id": TXID}:
+                    raise AssertionError(f"an unexpected check: {statement} {params}")
+                probe["asked"] += 1
+                answers = probe["statuses"]
+                status = answers.pop(0) if len(answers) > 1 else answers[0]
+                return SimpleNamespace(scalar=lambda: status)
 
         def commit_fails(_factory: Any, _ctx: Any) -> Any:
             opened[0] += 1
@@ -793,43 +810,6 @@ def outage_problems() -> list[str]:
 
             return session_scope()
 
-        def probing(real: Any) -> Any:
-            def execute(session: Any, organization_id: Any, statement: Any, *a: Any) -> Any:
-                if not isinstance(session, _Probe):
-                    return real(session, organization_id, statement, *a)
-                if probe["fails"]:
-                    raise _CommitLost("SELECT", {}, Exception("connection refused"))
-                if organization_id != org:
-                    raise AssertionError("the check ran outside the caller's tenant")
-                # the check must read exactly the created row by its own id (an answer to any
-                # other statement would let a wrong query pass)
-                from sqlalchemy import select as _select
-
-                from app.datasets.dataset_source_connection_schema import (
-                    DatasetSourceConnection as _Dataset,
-                )
-                from app.target_connectors.target_application_connection_schema import (
-                    TargetApplicationConnection as _Target,
-                )
-
-                def text_of(query: Any) -> str:
-                    return str(query.compile(compile_kwargs={"literal_binds": True}))
-
-                expected = {
-                    text_of(_select(model.id).where(model.id == row.id))
-                    for row in cast("list[Any]", sessions[-1].added)
-                    for model in (_Dataset, _Target)
-                    if isinstance(row, model)
-                } | {
-                    text_of(_select(model.id).where(model.id == known))
-                    for model, known in probe.get("extra", ())
-                }
-                if text_of(statement) not in expected:
-                    raise AssertionError(f"an unexpected check: {text_of(statement)}")
-                return SimpleNamespace(first=lambda: probe["row"])
-
-            return execute
-
         dataset_path = f"/api/v1/organizations/{org}/projects/{project}/dataset-sources"
         target_path = f"/api/v1/organizations/{org}/projects/{project}/target-connections"
         target_body = {
@@ -845,11 +825,20 @@ def outage_problems() -> list[str]:
         credential_only = {k: v for k, v in _REQUEST.items() if k != "connection_config"}
         from types import SimpleNamespace
 
-        committed_row = SimpleNamespace(id="the committed row")
         dataset_prefix, target_prefix = f"dataset-sources/{org}/", f"target-connections/{org}/"
-        # (label, routes, path, body, own path prefix, deleted?, committed row, check fails)
-        for which, module, path, body_json, prefix_of, cleaned, row, check_fails in (
-            ("dataset source", routes, dataset_path, _REQUEST, dataset_prefix, True, None, False),
+        aborted, committed = ["aborted"], ["committed"]
+        # (label, routes, path, body, own path prefix, deleted?, statuses answered, check fails)
+        for which, module, path, body_json, prefix_of, cleaned, statuses, check_fails in (
+            (
+                "dataset source",
+                routes,
+                dataset_path,
+                _REQUEST,
+                dataset_prefix,
+                True,
+                aborted,
+                False,
+            ),
             (
                 "dataset source, credential only",
                 routes,
@@ -857,7 +846,7 @@ def outage_problems() -> list[str]:
                 credential_only,
                 dataset_prefix,
                 True,
-                None,
+                aborted,
                 False,
             ),
             (
@@ -867,7 +856,7 @@ def outage_problems() -> list[str]:
                 no_secrets,
                 "",
                 False,
-                None,
+                aborted,
                 False,
             ),
             (
@@ -877,7 +866,7 @@ def outage_problems() -> list[str]:
                 _REQUEST,
                 dataset_prefix,
                 False,
-                committed_row,
+                committed,
                 False,
             ),
             (
@@ -887,7 +876,7 @@ def outage_problems() -> list[str]:
                 _REQUEST,
                 dataset_prefix,
                 False,
-                None,
+                aborted,
                 True,
             ),
             (
@@ -897,7 +886,7 @@ def outage_problems() -> list[str]:
                 target_body,
                 target_prefix,
                 True,
-                None,
+                aborted,
                 False,
             ),
             (
@@ -907,7 +896,7 @@ def outage_problems() -> list[str]:
                 target_body,
                 target_prefix,
                 False,
-                committed_row,
+                committed,
                 False,
             ),
             (
@@ -917,18 +906,75 @@ def outage_problems() -> list[str]:
                 target_body,
                 target_prefix,
                 False,
-                None,
+                aborted,
                 True,
+            ),
+            # FTF-H012-F7: still committing when first asked, then committed: kept, never removed
+            (
+                "dataset source, COMMIT still in progress, then committed",
+                routes,
+                dataset_path,
+                _REQUEST,
+                dataset_prefix,
+                False,
+                ["in progress", "in progress", "committed"],
+                False,
+            ),
+            (
+                "target connection, COMMIT still in progress, then committed",
+                troutes,
+                target_path,
+                target_body,
+                target_prefix,
+                False,
+                ["in progress", "committed"],
+                False,
+            ),
+            # ... still in progress after every retry: unknown, kept (and logged)
+            (
+                "dataset source, COMMIT still in progress after the retries",
+                routes,
+                dataset_path,
+                _REQUEST,
+                dataset_prefix,
+                False,
+                ["in progress"],
+                False,
+            ),
+            # ... in progress, then aborted: removed
+            (
+                "target connection, COMMIT in progress, then aborted",
+                troutes,
+                target_path,
+                target_body,
+                target_prefix,
+                True,
+                ["in progress", "aborted"],
+                False,
+            ),
+            # ... a NULL status (the id too old or wrapped): unknown, kept (and logged)
+            (
+                "target connection, no status for the id",
+                troutes,
+                target_path,
+                target_body,
+                target_prefix,
+                False,
+                [None],
+                False,
             ),
         ):
             opened[0] = 0
-            probe.update(row=row, fails=check_fails, opened=0)
+            read_from.clear()
+            probe.update(statuses=list(statuses), fails=check_fails, opened=0, asked=0)
+            unknown = check_fails or statuses[-1] not in ("committed", "aborted")
             backend = _Backend(_kv())
             sessions.append(_Session())
             commit_undo = [
                 _swap(module, "tenant_scoped_session_for", commit_fails),
-                _swap(crud, "execute_tenant_scoped", probing(crud.execute_tenant_scoped)),
-                _swap(tcrud, "execute_tenant_scoped", probing(tcrud.execute_tenant_scoped)),
+                _swap(crud, "current_transaction_id", transaction_id_of),
+                _swap(tcrud, "current_transaction_id", transaction_id_of),
+                _swap(txo, "IN_PROGRESS_WAIT_SECONDS", 0.0),
                 _swap(tcrud, "_authorize_project_or_raise", lambda *a, **k: None),
                 _swap(tcrud, "write_audit_event", lambda *a, **k: None),
             ]
@@ -967,25 +1013,44 @@ def outage_problems() -> list[str]:
                 and backend.deletes() == [f"DELETE /v1/secret/metadata/{own}"]
             )
             nothing_to_remove = not backend.requests and not warned_commit
-            # FTF-H012-F6: a committed row, or a check that could not tell, keeps what was stored
-            # (the check's failure logged); the answer is the COMMIT's own error either way
+            # FTF-H012-F6/F7: committed, still in progress after the retries, or a check that
+            # could not tell keeps what was stored (an unknown outcome logged); the answer is the
+            # COMMIT's own error either way. The status is asked once per answer up to the last
+            # one (in progress is asked again, at most IN_PROGRESS_RETRIES times), from the id
+            # read on the create's own session.
             kept = (
                 own is not None
                 and own.startswith(prefix_of)
                 and bool(backend.written)
                 and backend.deletes() == []
                 and probe["opened"] == 1
-                and len(warned_commit) == (1 if check_fails else 0)
+                and len(warned_commit) == (1 if unknown else 0)
             )
-            if reply.status_code != 500 or not (
-                (stored_and_removed and probe["opened"] == 1)
-                if cleaned
-                else (kept if prefix_of else nothing_to_remove and probe["opened"] == 0)
+            asked_as_expected = not prefix_of or (
+                read_from == [sessions[-1]]
+                and (
+                    check_fails
+                    or probe["asked"]
+                    == (
+                        txo.IN_PROGRESS_RETRIES + 1
+                        if statuses == ["in progress"]
+                        else len(statuses)
+                    )
+                )
+            )
+            if (
+                reply.status_code != 500
+                or not asked_as_expected
+                or not (
+                    (stored_and_removed and probe["opened"] == 1)
+                    if cleaned
+                    else (kept if prefix_of else nothing_to_remove and probe["opened"] == 0)
+                )
             ):
                 found.append(
                     f"{which}: a failed COMMIT after create: {reply.status_code}, stored at {own}, "
                     f"deletes {backend.deletes()}, warnings {warned_commit}, "
-                    f"checks {probe['opened']}"
+                    f"checks {probe['opened']}, statuses asked {probe['asked']}"
                 )
         # the store's own guards: nothing supplied stores nothing (even with no secret manager);
         # a value supplied with no secret manager is refused, never written in plaintext
@@ -1013,20 +1078,18 @@ def outage_problems() -> list[str]:
             except crud.DatasetSourceConnectionConfigurationError:
                 pass
         # the discard helpers: remove only what a connection holds, and only with a secret manager
-        from types import SimpleNamespace
 
         discarded: list[str] = []
         real_secrets, real_credential = crud._discard_secrets, tcrud._discard_credential
 
         @contextlib.contextmanager
-        def absent_scope() -> Any:  # the fresh check reads no such row
-            opened[0] = 2
-            probe.update(row=None, fails=False)
+        def aborted_scope() -> Any:  # the fresh check reads the create's transaction aborted
+            probe.update(statuses=["aborted"], fails=False)
             yield _Probe()
 
         undo_probe = [
-            _swap(crud, "execute_tenant_scoped", probing(crud.execute_tenant_scoped)),
-            _swap(tcrud, "execute_tenant_scoped", probing(tcrud.execute_tenant_scoped)),
+            _swap(crud, "current_transaction_id", transaction_id_of),
+            _swap(tcrud, "current_transaction_id", transaction_id_of),
         ]
         crud._discard_secrets = lambda _c, o, i: discarded.append(f"dataset {o}/{i}")  # type: ignore[assignment]
         tcrud._discard_credential = lambda _c, ref: discarded.append(f"target {ref}")  # type: ignore[assignment]
@@ -1086,29 +1149,11 @@ def outage_problems() -> list[str]:
                 discarded.clear()
                 row_like = SimpleNamespace(organization_id=org, id=uuid.uuid4(), **held)
                 held_by = (
-                    crud.created_connection_secrets(row_like)  # type: ignore[arg-type]
+                    crud.created_connection_secrets(row_like, None)  # type: ignore[arg-type]
                     if call is crud.discard_connection_secrets
-                    else tcrud.created_connection_credential(row_like)  # type: ignore[arg-type]
+                    else tcrud.created_connection_credential(row_like, None)  # type: ignore[arg-type]
                 )
-                from app.datasets.dataset_source_connection_schema import (
-                    DatasetSourceConnection as _HeldDataset,
-                )
-                from app.target_connectors.target_application_connection_schema import (
-                    TargetApplicationConnection as _HeldTarget,
-                )
-
-                probe["extra"] = [
-                    (
-                        _HeldDataset if call is crud.discard_connection_secrets else _HeldTarget,
-                        cast(Any, held_by).connection_id,
-                    )
-                ]
-                call(
-                    cfg,
-                    held_by,  # type: ignore[arg-type]
-                    fresh_session=absent_scope,
-                    context=SimpleNamespace(organization_id=org),  # type: ignore[arg-type]
-                )
+                call(cfg, held_by, fresh_session=aborted_scope)  # type: ignore[arg-type]
                 if bool(discarded) != expect_call or len(discarded) > 1:
                     found.append(f"discard helper, {which}: {discarded}")
         finally:
@@ -1363,6 +1408,135 @@ def _swap(module: Any, name: str, replacement: Any) -> Callable[[], None]:
     return lambda: setattr(module, name, saved)
 
 
+def outcome_problems() -> list[str]:
+    """FTF-H012-F7: `transaction_outcome` and `current_transaction_id` on stubbed sessions, one
+    case per status branch (the live answers are in the 0500/04a01 integration proofs)."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import OperationalError
+
+    from app.db import transaction_outcome as txo
+
+    found: list[str] = []
+    log: dict[str, Any] = {}
+
+    def scope(answers: list[Any], *, fails_open: bool = False, fails_query: bool = False) -> Any:
+        @contextlib.contextmanager
+        def fresh() -> Any:
+            log["opened"] += 1
+            if fails_open:
+                raise OperationalError("connect", {}, Exception("refused"))
+
+            class _S:
+                def execute(self, statement: Any, params: Any) -> Any:
+                    if fails_query:
+                        raise OperationalError("SELECT", {}, Exception("permission denied"))
+                    log["queries"].append((str(statement), params))
+                    status = answers.pop(0) if len(answers) > 1 else answers[0]
+                    return SimpleNamespace(scalar=lambda: status)
+
+            yield _S()
+
+        return fresh
+
+    def outcome(answers: list[Any], txid: int | None = 7, **kw: Any) -> str:
+        log.update(opened=0, queries=[], sleeps=[])
+        return txo.transaction_outcome(scope(list(answers), **kw), txid, sleep=log["sleeps"].append)
+
+    expected_query = (
+        "SELECT pg_xact_status(CAST(CAST(:transaction_id AS text) AS xid8))",
+        {"transaction_id": 7},
+    )
+    for label, answers, kw, want, queries in (
+        ("committed", ["committed"], {}, "committed", 1),
+        ("aborted", ["aborted"], {}, "aborted", 1),
+        ("a NULL status (too old or wrapped)", [None], {}, "unknown", 1),
+        ("an unexpected status", ["sub-committed"], {}, "unknown", 1),
+        ("in progress, then committed", ["in progress", "committed"], {}, "committed", 2),
+        ("in progress, then aborted", ["in progress", "in progress", "aborted"], {}, "aborted", 3),
+        ("in progress throughout", ["in progress"], {}, "unknown", txo.IN_PROGRESS_RETRIES + 1),
+        ("the status query fails", ["aborted"], {"fails_query": True}, "unknown", 0),
+        ("the fresh session fails to open", ["aborted"], {"fails_open": True}, "unknown", 0),
+    ):
+        got = outcome(answers, **kw)
+        sleeps = max(queries - 1, 0)
+        if (
+            got != want
+            or len(log["queries"]) != queries
+            or any(q != expected_query for q in log["queries"])
+            or log["sleeps"] != [txo.IN_PROGRESS_WAIT_SECONDS] * sleeps
+            or log["opened"] != 1
+        ):
+            found.append(f"outcome, {label}: {got} after {log}")
+    if outcome(["aborted"], txid=None) != "unknown" or log["opened"] != 0:
+        found.append(f"outcome, no transaction id: asked anyway ({log})")
+    if (txo.IN_PROGRESS_RETRIES, txo.IN_PROGRESS_WAIT_SECONDS) != (3, 0.2):
+        found.append("the in-progress retries are not the ruled 3 x 200 ms")
+
+    def bound(dialect: str, result: Any = 41) -> Any:
+        ran: list[str] = []
+
+        class _S:
+            def get_bind(self) -> Any:
+                return SimpleNamespace(dialect=SimpleNamespace(name=dialect))
+
+            def execute(self, statement: Any) -> Any:
+                ran.append(str(statement))
+                if isinstance(result, Exception):
+                    raise result
+                return SimpleNamespace(scalar_one=lambda: result)
+
+        return _S(), ran
+
+    session, ran = bound("postgresql")
+    got_id = txo.current_transaction_id(session)
+    if got_id != 41 or ran != ["SELECT txid_current()"]:
+        found.append(f"transaction id on PostgreSQL: {got_id} {ran}")
+    session, ran = bound("sqlite")
+    if txo.current_transaction_id(session) is not None or ran:
+        found.append(f"transaction id on another database: read anyway ({ran})")
+    session, ran = bound("postgresql", OperationalError("SELECT", {}, Exception("x")))
+    if txo.current_transaction_id(session) is not None:
+        found.append("transaction id: a failed read is not None")
+    return found
+
+
+def _in_progress_as_aborted(
+    fresh_session: Any, transaction_id: Any, **_k: Any
+) -> str:  # the fault: a COMMIT still in progress read as not committed
+    from app.db import transaction_outcome as txo
+
+    try:
+        with fresh_session() as session:
+            status = session.execute(txo._STATUS, {"transaction_id": transaction_id}).scalar()
+    except Exception:  # noqa: BLE001 -- as the real one: an error is unknown
+        return "unknown"
+    return "aborted" if status in ("aborted", "in progress") else str(status)
+
+
+def outcome_faults() -> list[tuple[str, Callable[[], Callable[[], None]]]]:
+    """FTF-H012-F7 faults, each checked against the route proof (`outage_problems`)."""
+    from app.target_connectors import target_application_connection_crud as tcrud
+
+    def both(name: str, value: Any) -> Callable[[], Callable[[], None]]:
+        def apply() -> Callable[[], None]:
+            undo = [_swap(crud, name, value), _swap(tcrud, name, value)]
+
+            def restore_all() -> None:
+                for restore in undo:
+                    restore()
+
+            return restore_all
+
+        return apply
+
+    return [
+        ("in progress treated as aborted", both("transaction_outcome", _in_progress_as_aborted)),
+        ("the status check skipped", both("transaction_outcome", lambda *a, **k: "aborted")),
+    ]
+
+
 def runtime_faults() -> list[tuple[str, Callable[[], Callable[[], None]]]]:
     return [
         (
@@ -1420,6 +1594,19 @@ def main() -> int:
         "crud": CRUD.read_text(encoding="utf-8"),
         "service": SERVICE.read_text(encoding="utf-8"),
     }
+    found = outcome_problems()
+    check(
+        "FTF-H012-F7",
+        f"a COMMIT error is decided by the transaction's status, in-progress retried ({found})",
+        not found,
+    )
+    for description, apply in outcome_faults():
+        restore = apply()
+        try:
+            reported = outage_problems()
+        finally:
+            restore()
+        check("FTF-H012-F7-FAULT", f"fault -> RED: {description} ({reported[:1]})", bool(reported))
     found = route_problems(texts["routes"], texts["crud"], texts["service"])
     check(
         "FTF-H012-P5-F1-ROUTE",
@@ -1453,7 +1640,8 @@ def main() -> int:
         print(f"FTF-H012-P5-F1: {len(FAILURES)} failure(s)")
         return 1
     print(
-        f"FTF-H012-P5-F1: all checks passed ({len(TEXT_FAULTS) + len(runtime_faults())} faults RED)"
+        "FTF-H012-P5-F1: all checks passed "
+        f"({len(TEXT_FAULTS) + len(runtime_faults()) + len(outcome_faults())} faults RED)"
     )
     return 0
 

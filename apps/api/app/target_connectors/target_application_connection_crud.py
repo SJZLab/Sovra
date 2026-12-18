@@ -75,6 +75,10 @@ from app.auth.resource_authorization import (  # noqa: E402
 )
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped  # noqa: E402
 from app.db.tenant_context import TenantContext  # noqa: E402
+from app.db.transaction_outcome import (  # noqa: E402
+    current_transaction_id,
+    transaction_outcome,
+)
 from app.projects.project_schema import Project  # noqa: E402
 from app.target_connectors.target_application_connection_schema import (  # noqa: E402
     TargetApplicationConnection,
@@ -304,45 +308,41 @@ def _discard_credential(secret_manager_config: OpenBaoConfig, ref: str) -> None:
 class CreatedConnectionCredential:
     """FTF-H012-F6: what a create's cleanup needs, read from the new row while its session is
     open (before the COMMIT). After a COMMIT that went through and then raised, the ORM row is
-    expired and detached: reading it then fails, so the cleanup never reads the row object."""
+    expired and detached: reading it then fails, so the cleanup never reads the row object.
+    FTF-H012-F7: also the transaction's id, read in the same open transaction."""
 
     connection_id: uuid.UUID
     credential_secret_ref: str | None
+    transaction_id: int | None
 
 
 def created_connection_credential(
-    connection: TargetApplicationConnection,
+    connection: TargetApplicationConnection, session: Session
 ) -> CreatedConnectionCredential:
     return CreatedConnectionCredential(
-        connection_id=connection.id, credential_secret_ref=connection.credential_secret_ref
+        connection_id=connection.id,
+        credential_secret_ref=connection.credential_secret_ref,
+        transaction_id=current_transaction_id(session),
     )
 
 
 def _definitely_uncommitted(
     fresh_session: Callable[[], AbstractContextManager[Session]],
-    context: TenantContext,
     connection: CreatedConnectionCredential,
 ) -> bool:
-    """FTF-H012-F6: True only when a fresh session (the caller's own tenant scope) definitely reads
-    no row with this connection's id. A COMMIT that raised may still have committed (the server
-    committed, then the connection dropped): the row then exists and its secrets must stay. A
-    check that fails is not an answer, so it is False (keep: the backstop sweep owns what is
-    left) and logged by exception class only."""
-    try:
-        with fresh_session() as session:
-            statement = select(TargetApplicationConnection.id).where(
-                TargetApplicationConnection.id == connection.connection_id
-            )
-            found = execute_tenant_scoped(session, context.organization_id, statement).first()
-    except Exception as exc:  # noqa: BLE001 -- an unknown outcome keeps the credential
+    """FTF-H012-F7: True only when the create's transaction definitely aborted (`pg_xact_status`
+    from a fresh session; FTF-H012-F6 looked for the row instead, which a COMMIT still in
+    progress does not show yet). A COMMIT that raised may still have committed, or may still be
+    committing: the row then exists, or is about to, and its credential must stay. Committed,
+    still in progress after the retries, or unknown is False (keep: the backstop sweep owns
+    what is left)."""
+    outcome = transaction_outcome(fresh_session, connection.transaction_id)
+    if outcome == "unknown":
         _LOGGER.warning(
-            "could not tell whether target connection %s was committed; its credential is "
-            "kept: %s",
+            "could not tell whether target connection %s was committed; its credential is kept",
             connection.connection_id,
-            type(exc).__name__,
         )
-        return False
-    return found is None
+    return outcome == "aborted"
 
 
 def discard_connection_credential(
@@ -350,18 +350,17 @@ def discard_connection_credential(
     connection: CreatedConnectionCredential,
     *,
     fresh_session: Callable[[], AbstractContextManager[Session]],
-    context: TenantContext,
 ) -> None:
     """FTF-H012-F5: best-effort removal of a created connection's credential when its create was
     not committed after all (the caller's COMMIT, or anything after the create, failed). Nothing
     to do for a connection that holds no credential ref; a failure to remove is logged, never
-    raised over the caller's own error. FTF-H012-F6: removed only when a fresh session reads no
-    such row (a COMMIT error is ambiguous: the row may have been committed, and its credential is
-    then kept)."""
+    raised over the caller's own error. FTF-H012-F6/F7: removed only when the create's
+    transaction definitely aborted (a COMMIT error is ambiguous: it may have committed or still
+    be committing, and its credential is then kept)."""
     if (
         connection.credential_secret_ref
         and secret_manager_config is not None
-        and _definitely_uncommitted(fresh_session, context, connection)
+        and _definitely_uncommitted(fresh_session, connection)
     ):
         _discard_credential(secret_manager_config, connection.credential_secret_ref)
 

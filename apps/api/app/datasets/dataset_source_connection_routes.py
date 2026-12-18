@@ -273,13 +273,13 @@ def build_dataset_source_connection_router(
                         secret_manager_config=secret_config,
                         actor=_actor_from(ctx, request),
                     )
-                    created.append(created_connection_secrets(connection))
+                    created.append(created_connection_secrets(connection, session))
                     body = _serialize(connection)
             except BaseException:
                 # FTF-H012-F5: the create returned but its transaction did not commit (the COMMIT,
                 # or anything after the create, failed): its secrets are removed, best effort;
-                # the error stands. A create that raised already removed its own. FTF-H012-F6:
-                # only once a fresh session reads no such row (a COMMIT error is ambiguous).
+                # the error stands. A create that raised already removed its own. FTF-H012-F7:
+                # only once its transaction definitely aborted (a COMMIT error is ambiguous).
                 if created:
                     discard_connection_secrets(
                         secret_config,
@@ -287,7 +287,6 @@ def build_dataset_source_connection_router(
                         fresh_session=lambda: tenant_scoped_session_for(
                             session_factory, tenant_context
                         ),
-                        context=tenant_context,
                     )
                 raise
         except (ProjectNotFoundError, TenantContextError) as exc:

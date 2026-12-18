@@ -254,22 +254,21 @@ def build_target_application_connection_router(
                         actor=_actor_from(ctx, request),
                         access_mode=_optional_str(payload, "access_mode") or "read_only",
                     )
-                    created.append(created_connection_credential(connection))
+                    created.append(created_connection_credential(connection, session))
                     body = _serialize(connection)
             except BaseException:
                 # FTF-H012-F5: the create returned but its transaction did not commit (the COMMIT,
                 # or anything after the create, failed): its credential is removed, best effort;
                 # the error stands. A create that raised already removed its own.
                 if created:
-                    # FTF-H012-F6: only once a fresh session reads no such row (a COMMIT error
-                    # is ambiguous: the row may have been committed)
+                    # FTF-H012-F7: only once its transaction definitely aborted (a COMMIT error
+                    # is ambiguous: it may have committed or still be committing)
                     discard_connection_credential(
                         secret_config,
                         created[0],
                         fresh_session=lambda: tenant_scoped_session_for(
                             session_factory, tenant_context
                         ),
-                        context=tenant_context,
                     )
                 raise
         except (ProjectNotFoundError, TenantContextError) as exc:

@@ -276,7 +276,7 @@ def part_r() -> None:
         "create_target_application_connection": create,
         "_serialize": lambda row: {"row": row},
         # FTF-H012-F6: the route snapshots what its cleanup needs from the created row
-        "created_connection_credential": lambda row: row,
+        "created_connection_credential": lambda row, _session: row,
     }
     saved = {name: getattr(tr, name) for name in replaced}
     for name, value in replaced.items():

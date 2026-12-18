@@ -852,6 +852,103 @@ def _run_checks(migration_url: str, app_password: str) -> None:
         and others == 1,
     )
 
+    # -- FTF-H012-F7 (certifier advisory F6-A1): a COMMIT error while the server is still
+    # committing. A real create holds its transaction open in a worker thread while the cleanup
+    # asks a fresh session for that transaction's status (`pg_xact_status`). No row is visible
+    # then (F6's row lookup would have removed the credential of a row about to appear); the
+    # status reads `in progress` and is asked again: committed within the retries keeps the
+    # credential, still open after them keeps it (unknown), rolled back within them removes it --
+    import queue
+
+    from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+    from app.db.transaction_outcome import IN_PROGRESS_RETRIES, IN_PROGRESS_WAIT_SECONDS
+    from app.target_connectors.target_application_connection_crud import (
+        ActorInfo,
+        create_target_application_connection,
+        created_connection_credential,
+        discard_connection_credential,
+    )
+
+    tenant = TenantContext(organization_id=org1_id)
+    app_sessions = sessionmaker(bind=app_engine)
+    window = IN_PROGRESS_RETRIES * IN_PROGRESS_WAIT_SECONDS
+
+    class _HeldRollback(Exception):
+        pass
+
+    def held_create(name: str, hold: float, finish: str) -> dict[str, Any]:
+        snapshots: queue.Queue[Any] = queue.Queue()
+
+        def run() -> None:
+            try:
+                with tenant_scoped_session_for(app_sessions, tenant) as session:
+                    connection = create_target_application_connection(
+                        session,
+                        tenant,
+                        project_id=project1_id,
+                        connector_type="github",
+                        display_name=name,
+                        repository_identity=f"acme/{name}",
+                        repository_url_redacted=f"https://github.com/acme/{name}",
+                        default_branch=None,
+                        selected_branch=None,
+                        credential="ghs_h012-f7-token",
+                        secret_manager_config=bao_config,
+                        actor=ActorInfo("user", "h012-f7", uuid.uuid4().hex),
+                    )
+                    snapshots.put(created_connection_credential(connection, session))
+                    time.sleep(hold)
+                    if finish == "rollback":
+                        raise _HeldRollback
+            except _HeldRollback:
+                pass
+            except BaseException as exc:  # noqa: BLE001 -- handed to the main thread
+                snapshots.put(exc)
+
+        before = stored_target_paths()
+        worker = threading.Thread(target=run)
+        worker.start()
+        held = snapshots.get(timeout=60)
+        if isinstance(held, BaseException):
+            raise held
+        visible = rows_named(name)
+        stored = stored_target_paths() - before
+        started = time.monotonic()
+        discard_connection_credential(
+            bao_config,
+            held,
+            fresh_session=lambda: tenant_scoped_session_for(app_sessions, tenant),
+        )
+        took = time.monotonic() - started
+        worker.join(timeout=60)
+        return {
+            "transaction_id": held.transaction_id,
+            "visible_while_held": visible,
+            "stored_while_held": len(stored),
+            "took": round(took, 2),
+            "rows": rows_named(name),
+            "left": sorted(stored_target_paths() - before),
+        }
+
+    for name, hold, finish, removed in (
+        ("h012-f7-commit-in-window", window / 2, "commit", False),
+        ("h012-f7-commit-after-window", window + 1.0, "commit", False),
+        ("h012-f7-rollback-in-window", window / 2, "rollback", True),
+    ):
+        seen = held_create(name, hold, finish)
+        check(
+            "FTF-H012-F7",
+            f"target, a COMMIT still in progress when the cleanup asks ({finish} after "
+            f"{hold:.1f} s, retries {window:.1f} s): no row visible then, asked again, credential "
+            f"{'removed' if removed else 'kept'} ({seen})",
+            isinstance(seen["transaction_id"], int)
+            and seen["visible_while_held"] == 0
+            and seen["stored_while_held"] == 1
+            and seen["took"] >= IN_PROGRESS_WAIT_SECONDS
+            and seen["rows"] == (0 if finish == "rollback" else 1)
+            and len(seen["left"]) == (0 if removed else 1),
+        )
+
     # -- grant-surface: the restricted sovra_app role cannot DELETE a
     # target_application_connections row directly --
     with Session(app_engine) as session:
