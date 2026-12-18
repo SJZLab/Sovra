@@ -237,6 +237,11 @@ def preflight_problems(doc: str) -> list[str]:
     if query is None:
         return ["the runbook has no sql block after the 0063 marker"]
     found: list[str] = []
+    guard, _, query = query.partition("\n")
+    if guard != "SET row_security = off;":
+        # without it a role that cannot bypass forced row-level security lists nothing (a
+        # false all-clear) instead of failing
+        found.append(f"the block does not start with `SET row_security = off;` ({guard!r})")
     where = _normal(query).partition(" WHERE ")[2].partition(" ORDER BY ")[0]
     if where != f"NOT ({m63.condition()})":
         found.append("its filter is not NOT (<0063's condition>)")
@@ -291,6 +296,7 @@ PREFLIGHT_FAULTS: list[tuple[str, str, str]] = [
         "IN ('loop_detected', 'completed', 'error'",
     ),
     ("the marker renamed", PREFLIGHT_MARKER, "<!-- preflight: 0063 -->"),
+    ("the row-security guard dropped", "SET row_security = off;\n", ""),
 ]
 
 

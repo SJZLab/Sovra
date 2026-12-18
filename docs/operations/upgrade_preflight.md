@@ -1,7 +1,11 @@
 # Upgrade preflight queries
 
-Run these before `alembic upgrade` on a database that already holds data, as the migration owner
-(the role the upgrade runs as). Each query is read-only. A migration that only adds a CHECK
+Run these before `alembic upgrade` on a database that already holds data, as a role that is a
+superuser or has BYPASSRLS (the Factory's tables force row-level security, so any other role,
+even the table owner, sees only the rows of the organization its session names, or none). Each
+block starts with `SET row_security = off;`: for a role that cannot bypass row-level security
+the query then fails with "query would be affected by row-level security policy" instead of
+returning a misleading empty result. Each query only reads. A migration that only adds a CHECK
 constraint fails the whole upgrade, changing nothing, if any stored row already breaks the check;
 its query lists those rows first, so they can be dealt with on purpose instead of by a failed
 release. An empty result means the upgrade can add the constraint.
@@ -21,6 +25,7 @@ condition is false. The condition never evaluates to NULL, so no refused row is 
 
 <!-- preflight: 0063_case_status_reason_pair -->
 ```sql
+SET row_security = off;
 SELECT id, organization_id, project_id, evaluation_run_id, case_id, status, termination_reason
 FROM evaluation_case_results
 WHERE NOT (

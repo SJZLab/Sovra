@@ -69,12 +69,19 @@ def _preflight_query() -> str:
     proof pins it to the migration's condition; here it runs on PostgreSQL 16)."""
     doc = PREFLIGHT_DOC.read_text(encoding="utf-8")
     rest = doc[doc.index(PREFLIGHT_MARKER) + len(PREFLIGHT_MARKER) :].lstrip("\n")
-    return rest.removeprefix("```sql\n").partition("\n```")[0]
+    body, fence, _ = rest.removeprefix("```sql\n").partition("\n```")
+    assert fence, "the runbook's 0063 block is not closed"  # noqa: S101 -- a broken runbook
+    return body
 
 
 def _listed(engine: Any) -> list[Any]:
+    """The block as an operator runs it: its statements in order on one session (the
+    `SET row_security = off;` guard, then the query); the ids the query lists."""
+    *guards, query = (part.strip() for part in _preflight_query().split(";\n") if part.strip())
     with engine.connect() as conn:
-        return [row.id for row in conn.execute(text(_preflight_query()))]
+        for statement in guards:
+            conn.execute(text(statement))
+        return [row.id for row in conn.execute(text(query))]
 
 
 def check(description: str, condition: bool) -> None:
@@ -393,6 +400,32 @@ def main() -> None:
             "... and while it is stored, 0063's check cannot be added (what the upgrade would do)",
             added is False,
         )
+        # a table owner that is neither superuser nor BYPASSRLS: forced row-level security hides
+        # every row from it, so the guard must make the query fail, never list nothing
+        owner_role = f"f1b_owner_{uuid.uuid4().hex[:8]}"
+        with scratch_owner.begin() as conn:
+            conn.execute(
+                text(
+                    f"CREATE ROLE {owner_role} LOGIN PASSWORD 'f1b-ci-only' "
+                    "NOSUPERUSER NOBYPASSRLS"
+                )
+            )
+            conn.execute(text(f'GRANT CONNECT ON DATABASE "{scratch_name}" TO {owner_role}'))
+            conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {owner_role}"))
+            conn.execute(text(f"ALTER TABLE evaluation_case_results OWNER TO {owner_role}"))
+        restricted = create_engine(
+            source.set(database=scratch_name, username=owner_role, password="f1b-ci-only")
+        )
+        try:
+            got_rows = _listed(restricted)
+            outcome = f"listed {got_rows}"
+        except DBAPIError as exc:
+            outcome = str(exc.orig).splitlines()[0]
+        restricted.dispose()
+        check(
+            f"... as a table owner that cannot bypass row-level security the block fails, never an empty all-clear ({outcome})",
+            "row-level security" in outcome,
+        )
         with scratch_owner.connect() as conn:
             stored = conn.execute(
                 text(
@@ -426,6 +459,10 @@ def main() -> None:
     finally:
         with admin.connect() as conn:
             conn.execute(text(f'DROP DATABASE IF EXISTS "{scratch_name}" WITH (FORCE)'))
+            for (role,) in conn.execute(
+                text("SELECT rolname FROM pg_roles WHERE rolname LIKE 'f1b_owner_%'")
+            ):
+                conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
         admin.dispose()
     _finish()
 
