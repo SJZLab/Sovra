@@ -335,8 +335,8 @@ def alembic_sql(action: str, revisions: str) -> str:
 
 
 def part_d_migration() -> None:
-    up = alembic_sql("upgrade", "0068_gateway_alias_bindings:0072_checkpoint_publications")
-    down = alembic_sql("downgrade", "0072_checkpoint_publications:0068_gateway_alias_bindings")
+    up = alembic_sql("upgrade", "0073_deployment_stagings:0072_checkpoint_publications")
+    down = alembic_sql("downgrade", "0072_checkpoint_publications:0073_deployment_stagings")
     table = "training_checkpoint_publications"
     flat_up = " ".join(up.split())
     check(

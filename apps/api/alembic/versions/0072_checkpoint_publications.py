@@ -30,7 +30,7 @@ Insert-only: `sovra_app` has SELECT and INSERT (without `published_at`), no UPDA
 ENABLE + FORCE row-level security with the `tenant_isolation` policy.
 
 Revision ID: 0072_checkpoint_publications
-Revises: 0068_gateway_alias_bindings
+Revises: 0073_deployment_stagings
 Create Date: 2026-12-17
 """
 
@@ -44,7 +44,7 @@ from alembic import op
 revision = "0072_checkpoint_publications"
 # The Control plane assigns the number and the order (0069 to 0071 are in open pull requests); it
 # re-points this to the head it merges after.
-down_revision = "0068_gateway_alias_bindings"
+down_revision = "0073_deployment_stagings"
 branch_labels = None
 depends_on = None
 
