@@ -644,21 +644,88 @@ def part_c() -> None:
         except BaseException as caught:  # noqa: BLE001
             return caught
 
+    # A connection that fails a ROLLBACK is invalidated, and a new in-memory database has no
+    # tables: each case creates the one it writes to.
+    ensure_w = "CREATE TABLE IF NOT EXISTS w (x int)"
+
+    def prepare() -> None:
+        with engine.begin() as conn:
+            conn.execute(text(ensure_w))
+
     def commit_once() -> None:
+        # FTF-LOOP0-F3: a transaction that wrote (raw INSERT text, no ORM flush).
         with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+            conn.execute(text("INSERT INTO w VALUES (1)"))
+            conn.commit()
+
+    def read_only_commit() -> None:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT x FROM w"))
+            conn.execute(text("  select 1"))
             conn.commit()
 
     state.clear()
+    prepare()
     state["commit"] = sqlite3.OperationalError("the connection went away during COMMIT")
     got = outcome(commit_once)
     check(
         "C",
-        f"a driver error raised by COMMIT is tagged outcome-unknown ({type(got).__name__}, "
-        f"{busy.is_commit_outcome_unknown(got)})",
+        f"a driver error raised by COMMIT after a raw INSERT is tagged outcome-unknown "
+        f"({type(got).__name__}, {busy.is_commit_outcome_unknown(got)})",
         busy.is_commit_outcome_unknown(got)
         and busy.database_outage(got) is not None
         and busy.database_outage(got).detail == "database_outcome_unknown",  # type: ignore[union-attr]
+    )
+    state.clear()
+    prepare()
+    state["commit"] = sqlite3.OperationalError("the connection went away during a read COMMIT")
+    got = outcome(read_only_commit)
+    outage = busy.database_outage(got) if isinstance(got, Exception) else None
+    check(
+        "C",
+        f"FTF-LOOP0-F3: the same error raised by a read-only COMMIT (SELECTs only) is not tagged "
+        f"and answers database_unavailable ({type(got).__name__}, "
+        f"{outage.detail if outage else None})",
+        isinstance(got, Exception)
+        and not busy.is_commit_outcome_unknown(got)
+        and outage is not None
+        and outage.detail == "database_unavailable",
+    )
+
+    from sqlalchemy import Column, Integer
+    from sqlalchemy.orm import DeclarativeBase, Session
+
+    class _Base(DeclarativeBase):
+        pass
+
+    class _Row(_Base):
+        __tablename__ = "orm_rows"
+        id = Column(Integer, primary_key=True)
+
+    state.clear()
+    _Base.metadata.create_all(engine)
+
+    def orm_write() -> None:
+        with Session(engine) as session:
+            session.add(_Row(id=1))
+            session.commit()
+
+    def orm_read() -> None:
+        with Session(engine) as session:
+            session.get(_Row, 1)
+            session.commit()
+
+    state["commit"] = sqlite3.OperationalError("lost during the ORM COMMIT")
+    got_write = outcome(orm_write)
+    got_read = outcome(orm_read)
+    check(
+        "C",
+        f"FTF-LOOP0-F3: an ORM session that flushed a row is tagged on a lost COMMIT "
+        f"({busy.is_commit_outcome_unknown(got_write)}); one that only read is not "
+        f"({busy.is_commit_outcome_unknown(got_read)})",
+        busy.is_commit_outcome_unknown(got_write)
+        and isinstance(got_read, Exception)
+        and not busy.is_commit_outcome_unknown(got_read),
     )
     state.clear()
 
@@ -692,9 +759,9 @@ def part_c() -> None:
 
     def second_commit_ok_then_fail() -> None:
         with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+            conn.execute(text(ensure_w))
             conn.commit()
-            conn.execute(text("SELECT 2"))
+            conn.execute(text("UPDATE w SET x = 2"))
             state["commit"] = sqlite3.OperationalError("lost during the second COMMIT")
             conn.commit()
 
@@ -702,14 +769,39 @@ def part_c() -> None:
     state.clear()
     check(
         "C",
-        f"a later COMMIT on the same connection that fails is tagged ({type(got).__name__})",
+        f"a later COMMIT on the same connection that wrote and fails is tagged "
+        f"({type(got).__name__})",
         busy.is_commit_outcome_unknown(got),
+    )
+
+    def write_then_read_only_fail() -> None:
+        with engine.connect() as conn:
+            conn.execute(text(ensure_w))
+            conn.execute(text("INSERT INTO w VALUES (3)"))
+            conn.commit()
+            state["first_commit"] = "ok"
+            conn.execute(text("SELECT x FROM w"))
+            state["commit"] = sqlite3.OperationalError("lost during the read-only COMMIT")
+            conn.commit()
+
+    got = outcome(write_then_read_only_fail)
+    state_first = state.get("first_commit")
+    state.clear()
+    check(
+        "C",
+        f"FTF-LOOP0-F3: an earlier transaction's write does not mark a later read-only COMMIT on "
+        f"the same connection ({type(got).__name__}, {busy.is_commit_outcome_unknown(got)})",
+        state_first == "ok"
+        and isinstance(got, Exception)
+        and not busy.is_commit_outcome_unknown(got)
+        and busy.is_database_unavailable(got),
     )
 
     class _Cancelled(BaseException):
         pass
 
     cancelled = _Cancelled()
+    prepare()
     state["commit"] = cancelled
     got = outcome(commit_once)
     state.clear()
