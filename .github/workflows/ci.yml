@@ -150,8 +150,21 @@ jobs:
         run: uv run python3 tests/tasks/test_ftf_0904.py
 
   gate:
+    # GOV-F16: five legs under this one job id. `core` runs every step that does not go through
+    # ci_gate_step (lint, unit tests, the harness check, the spec and exposure gates, the shard
+    # coverage check); p1..p4 share the per-task proof steps by ci/gate-shards.json (a step not
+    # listed: p(1 + sha256(key) mod 4)), so each proof runs in exactly one leg. ci-verdict's
+    # `needs: gate` aggregates the legs: one failed leg fails `gate`.
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, p1, p2, p3, p4]
     env:
+      # Read by scripts/ci_gate_shard.py (installed as $RUNNER_TEMP/ci_gate_step.py): the leg this
+      # job runs. A proof step of another leg exits 0 at once; a value that is not a proof leg runs
+      # every step.
+      SOVRA_GATE_SHARD: ${{ matrix.shard }}
       # Read by scripts/ci_gate_step.py: on a pull request a per-task proof step runs only when the
       # change touches its inputs (its test file, a file or module the test names, a suite-wide
       # input, or `ci-full` in the PR body). The nightly run on main runs every step.
@@ -167,14 +180,21 @@ jobs:
           # stale_commit. Full history is required for that check to mean
           # anything.
           fetch-depth: 0
-      - name: Use the base branch's gate-step script
+      - name: Use the base branch's gate-step scripts
         run: |
           # The base copy decides which proofs run, so a PR cannot rewrite its own skip rule.
-          if ! git show "origin/${BASE_REF}:scripts/ci_gate_step.py" > "$RUNNER_TEMP/ci_gate_step.py" 2>/dev/null; then
+          if ! git show "origin/${BASE_REF}:scripts/ci_gate_step.py" > "$RUNNER_TEMP/ci_gate_decide.py" 2>/dev/null; then
             echo "::warning::base has no scripts/ci_gate_step.py yet (bootstrap PR); using this PR's copy"
-            cp scripts/ci_gate_step.py "$RUNNER_TEMP/ci_gate_step.py"
+            cp scripts/ci_gate_step.py "$RUNNER_TEMP/ci_gate_decide.py"
+          fi
+          # GOV-F16: every proof step calls $RUNNER_TEMP/ci_gate_step.py; that is the base branch's
+          # leg filter, which hands the steps of this leg to the decide script above.
+          if ! git show "origin/${BASE_REF}:scripts/ci_gate_shard.py" > "$RUNNER_TEMP/ci_gate_step.py" 2>/dev/null; then
+            echo "::warning::base has no scripts/ci_gate_shard.py yet (bootstrap PR); using this PR's copy"
+            cp scripts/ci_gate_shard.py "$RUNNER_TEMP/ci_gate_step.py"
           fi
       - name: Verify CLAUDE.md.sha256
+        if: matrix.shard == 'core'
         run: |
           if [ ! -f CLAUDE.md ]; then
             echo "CLAUDE.md not found — nothing to verify."
@@ -224,11 +244,13 @@ jobs:
         working-directory: apps/web
         run: pnpm exec playwright install --with-deps chromium
       - name: Python lint + format + type check (FTF-0002)
+        if: matrix.shard == 'core'
         run: |
           uv run ruff check .
           uv run ruff format --check .
           uv run mypy .
       - name: TypeScript lint + format + type check (FTF-0002)
+        if: matrix.shard == 'core'
         run: |
           pnpm run lint
           pnpm run format:check
@@ -236,10 +258,13 @@ jobs:
       - name: FTF-0002 negative-test proof (checks catch real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_0002.py
       - name: Python unit tests (FTF-0003)
+        if: matrix.shard == 'core'
         run: uv run pytest tests/unit --junitxml=reports/pytest-junit.xml -ra
       - name: TypeScript unit tests (FTF-0003)
+        if: matrix.shard == 'core'
         run: pnpm exec vitest run --reporter=default --reporter=junit --outputFile.junit=reports/vitest-junit.xml
       - name: FTF-0003 negative-acceptance gate (zero-tests / skipped / focused)
+        if: matrix.shard == 'core'
         run: python3 scripts/check_test_harness.py --junit reports/pytest-junit.xml --junit reports/vitest-junit.xml
       - name: FTF-0003 negative-test proof (harness catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_0003.py
@@ -250,12 +275,14 @@ jobs:
       - name: FTF-0006 negative-test proof (observability foundation catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_0006.py
       - name: FTF-H001 executable specification validator
+        if: matrix.shard == 'core'
         run: python3 scripts/validate_spec.py --strict
       - name: FTF-H001 negative-test proof (gate bootstrap catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_h001.py
       - name: FTF-R001 negative-test proof (reuse architecture/version-lock schemas catch real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_r001.py
       - name: FTF-H002 release-scope lock validation
+        if: matrix.shard == 'core'
         run: python3 scripts/release_scope_lock.py
       - name: FTF-H002 negative-test proof (release scope/compatibility/preflight catch real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_h002.py
@@ -272,12 +299,15 @@ jobs:
       - name: FTF-R015 negative-test proof (isolated concurrent execution catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/implementation/test_safe_parallel_executor.py
       - name: FTF-R011 deployment-profile assertion-level release matrix validation
+        if: matrix.shard == 'core'
         run: python3 scripts/validate_profile_scope.py
       - name: FTF-R011 negative-test proof (connected/air-gap release matrix catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/security/test_profile_scope.py
       - name: FTF-R017 component-maintenance/OSS-lifecycle validation
+        if: matrix.shard == 'core'
         run: python3 scripts/validate_component_maintenance.py
       - name: FTF-R017 storage-profile validation
+        if: matrix.shard == 'core'
         run: python3 scripts/validate_storage_profile.py
       - name: FTF-R017 negative-test proof (storage/OSS-lifecycle qualification catches real defects)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_r017.py
@@ -568,6 +598,7 @@ jobs:
       - name: FTF-0512-F1 look-alike gaps (NFKC + Cf folding, symmetric generated-value removal, generated table + per-class faults, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0512_f1.py
       - name: FTF-0512-F1 look-alike gaps on the declared CPython 3.11 floor (NFKD stream-safe bound is version-sensitive, no DB required)
+        if: matrix.shard == 'core'
         run: uv run --no-project --python 3.11 python3 tests/tasks/test_ftf_0512_f1.py
       - name: FTF-0513 negative-test proof (Near-duplicate detector, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0513.py
@@ -798,6 +829,7 @@ jobs:
       - name: FTF-0903 negative-test proof (content-free telemetry -- bounded workflow/log/span schemas, no snippet/traceback/prompt leak, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0903.py
       - name: FTF-0904 negative-test proof (log redaction -- secret headers/URLs/tokens/exception chains redacted at ingress and sink, redactor failure logs a constant marker only, fault-injected copies of the module, no DB required)
+        if: matrix.shard == 'core'
         # Behavioural checks here; the fault matrix (every fault-injected copy of the module) runs
         # in the sharded ftf0904-fault-matrix job whenever its inputs change (owner-approved
         # 2026-10-21 scope rule; sharded 2026-10-23 so a ~2.5 h serial run takes minutes).
@@ -943,13 +975,16 @@ jobs:
       - name: GOV-F14 source-roots proof (every apps/ and workers/ tree is a product-truth source root, workers/workflow included before its tree lands; dropping a root is RED)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_gov_f14_source_roots.py
       - name: Product-truth check
+        if: matrix.shard == 'core'
         run: python3 scripts/product_truth_check.py --fail-on-unwired
       - name: Status tool
+        if: matrix.shard == 'core'
         run: python3 scripts/status.py
       # Law 18 (SECURE BY DEFAULT): every Alembic table needs ENABLE + FORCE RLS
       # and a non-allow-all policy; no anonymous S3 identity. Backends must match
       # CLAUDE.md DATASTORE_BACKENDS.
       - name: Data exposure check
+        if: matrix.shard == 'core'
         run: python3 scripts/data_exposure_check.py --backends postgres_rls,s3_identity --fail-on-exposure
       # Knowledge graph ingestion — commented out until M0 closes (N/A for fresh
       # repo, but left disabled until FTF-0001 lands so there is something to ingest).
@@ -957,6 +992,9 @@ jobs:
       #   run: |
       #     pip install cognee --quiet
       #     cognee-cli remember .
+      - name: "GOV-F16 gate-shard coverage (every proof step runs in exactly one proof leg; an entry for a step that is gone is RED)"
+        if: matrix.shard == 'core'
+        run: python3 scripts/ci_gate_shard.py --coverage
 
   secret-scanning:
     # FTF-1505 round 2: the live release-blocking scan itself (Section 53 "CI

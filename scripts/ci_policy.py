@@ -101,6 +101,7 @@ FULL_LINE = re.compile(r"^[ \t]*ci-full[ \t]*$", re.M | re.I)
 # A change to one of these can move the result of every job, so the whole suite runs.
 FULL_RUN_FILES = {
     "scripts/ci_policy.py",
+    "scripts/ci_gate_shard.py",
     "pyproject.toml",
     "uv.lock",
     "package.json",
