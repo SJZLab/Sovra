@@ -789,6 +789,171 @@ def section_h() -> None:
         )
 
 
+def section_i() -> None:
+    """The result document, the bucket restorer and the command line."""
+    log: list[str] = []
+    p = ports(log)
+    result = run_restore(p)
+    check(
+        "I: the result document names the status, restore id, counts and the database backup id",
+        result
+        == {
+            "status": "RESTORED_PAUSED",
+            "restore_id": str(RID),
+            "organizations": 2,
+            "held": 2,
+            "object_restores": 2,
+            "database_backup_id": "b",
+        },
+    )
+    import object_storage_backup as osb
+
+    seen: list[Any] = []
+
+    class Store:
+        def __init__(self, client: Any, bucket: str) -> None:
+            self.client, self.bucket = client, bucket
+
+    def restore_objects(backup: Any, dest: Any, backup_id: str, **kw: Any) -> str:
+        seen.append((backup.bucket, dest.bucket, backup_id, kw))
+        return "restored"
+
+    with (
+        mock.patch.object(osb, "_client_from_env", lambda: "client"),
+        mock.patch.object(osb, "S3ObjectStore", Store),
+        mock.patch.object(osb, "restore_backup", restore_objects),
+    ):
+        runner = ra._object_restorer(SimpleNamespace(target_bucket="t", restore_bucket="r"))
+        out1 = runner("org-1", {"backup_id": "b1", "manifest_sha256": "m1"})
+        runner("org-2", {"backup_id": "b2"})
+    check(
+        "I: each organisation is restored from the backup bucket into the clean bucket with its own backup id, organisation and manifest digest",
+        out1 == "restored"
+        and seen[0]
+        == ("t", "r", "b1", {"organization_id": "org-1", "expected_manifest_sha256": "m1"})
+        and seen[1]
+        == ("t", "r", "b2", {"organization_id": "org-2", "expected_manifest_sha256": None}),
+    )
+
+    def cli(argv: list[str], **patches: Any) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for target, name, value in patches.get("patch", []):
+                stack.enter_context(mock.patch.object(target, name, value))
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = ra.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    holds = [{"organization_id": "o", "state": "held"}]
+    code, out, _ = cli(
+        ["restore-status", "--dsn", "d", "--restore-id", str(RID)],
+        patch=[(ra, "read_holds", lambda dsn, rid: holds if (dsn, rid) == ("d", RID) else [])],
+    )
+    check(
+        "I: restore-status prints the holds of that restore id and exits 0",
+        code == 0 and json.loads(out) == {"restore_id": str(RID), "holds": holds},
+    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        backups = Path(tmp) / "o.json"
+        org = str(uuid.uuid4())
+        backups.write_text(json.dumps({org: {"backup_id": "b"}}), encoding="utf-8")
+        captured: dict[str, Any] = {}
+
+        def fake_restore(**kw: Any) -> dict[str, Any]:
+            captured.update(kw)
+            return {"status": "RESTORED_PAUSED"}
+
+        argv = [
+            "restore",
+            "--dsn",
+            "d",
+            "--backup-file",
+            "bf",
+            "--metadata-file",
+            "mf",
+            "--database-name",
+            "n",
+            "--object-backups",
+            str(backups),
+            "--target-bucket",
+            "t",
+            "--restore-bucket",
+            "r",
+        ]
+        patches = [
+            (ra, "restore", fake_restore),
+            (ra, "_object_restorer", lambda args: "restorer"),
+            (ra.pgb, "required_env", lambda name: "key"),
+        ]
+        code, out, _ = cli(argv, patch=patches)
+        check(
+            "I: restore passes the dsn, files, database name, key, parsed object backups, a fresh restore id and the bucket restorer",
+            code == 0
+            and json.loads(out) == {"status": "RESTORED_PAUSED"}
+            and captured["dsn"] == "d"
+            and captured["backup_file"] == Path("bf")
+            and captured["metadata_file"] == Path("mf")
+            and captured["database_name"] == "n"
+            and captured["encryption_key"] == "key"
+            and captured["object_backups"] == {org: {"backup_id": "b"}}
+            and isinstance(captured["restore_id"], uuid.UUID)
+            and captured["ports"].restore_objects == "restorer",
+        )
+
+        def refuse(**kw: Any) -> Any:
+            raise ra.RestoreAutomationError("target_not_clean", "x")
+
+        code, out, err = cli(argv, patch=[*patches[1:], (ra, "restore", refuse)])
+        doc = json.loads(err)
+        check(
+            "I: a refusal prints BLOCKED with its code on stderr and exits 3",
+            code == 3
+            and out == ""
+            and doc["status"] == "BLOCKED"
+            and doc["code"] == "target_not_clean",
+        )
+
+        def broken(**kw: Any) -> Any:
+            raise ra.pgb.BackupError("bad")
+
+        code, _, err = cli(argv, patch=[*patches[1:], (ra, "restore", broken)])
+        check(
+            "I: a backup error is BLOCKED `restore_failed`",
+            code == 3 and json.loads(err)["code"] == "restore_failed",
+        )
+    check(
+        "I: a sibling process pins the hold actor",
+        ra.HOLD_ACTOR == "restore-operator" and ra.TABLE == "restore_effect_holds",
+    )
+
+
+def section_j() -> None:
+    """`_restore_hold` of the deploy worker puts apps/api on the path once."""
+    import workers.deploy.__main__ as deploy
+
+    api = str(ROOT / "apps" / "api")
+    saved = list(sys.path)
+    try:
+        sys.path[:] = [x for x in sys.path if x != api]
+        saved_reader = effect_gate.GATE_READER
+        effect_gate.GATE_READER = reader(None)
+        try:
+            deploy._restore_hold(ENV, ORG)
+            first = sys.path.count(api), sys.path[0] == api
+            deploy._restore_hold(ENV, ORG)
+            second = sys.path.count(api)
+        finally:
+            effect_gate.GATE_READER = saved_reader
+    finally:
+        sys.path[:] = saved
+    check(
+        "J: the deploy gate puts apps/api first on the path, once",
+        first == (1, True) and second == 1,
+    )
+
+
 def main() -> None:
     for section in (
         section_a,
