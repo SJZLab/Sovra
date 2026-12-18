@@ -1002,6 +1002,8 @@ jobs:
       - name: "GOV-F16 gate-shard coverage (every proof step runs in exactly one proof leg; an entry for a step that is gone is RED)"
         if: matrix.shard == 'core'
         run: python3 scripts/ci_gate_shard.py --coverage
+      - name: "GOV-F16 canary (CI proof only, removed before merge): a proof that always fails"
+        run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_gov_f16_canary.py
 
   secret-scanning:
     # FTF-1505 round 2: the live release-blocking scan itself (Section 53 "CI
