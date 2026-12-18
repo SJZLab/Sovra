@@ -21,11 +21,13 @@ M  FTF-LOOP-2-T-F2: `claim_model_import_job` maps a refused claim update to
 F  FTF-LOOP-2-T-F3: the OIDC sign-in callback (the real router, behind the app's database_busy
    handlers as in main.py, the identity provider's token step stubbed): a membership lookup that
    meets a busy database -- a pool with no free connection, a lock wait (55P03) or a statement
-   (57014) past its bound -- answers 303 to `/?login=database_busy`, drops the login-transaction
-   cookie and sets no session; any other database error (40001, no SQLSTATE, an IntegrityError)
-   and any other exception still reach the app's handlers as themselves (a 500); an active
-   membership still signs in (302 to the post-login path with a session cookie), and a rejected
-   ID token is still refused (401) before the lookup.
+   (57014) past its bound -- answers 303 to the WEB origin's `/?login=database_busy`
+   (`allowed_origin`: the API has no "/"; a trailing slash on the origin is not doubled), drops
+   the login-transaction cookie (with the attributes it was set with) and sets no session; any
+   other database error (40001, no SQLSTATE, an IntegrityError) and any other exception still
+   reach the app's handlers as themselves (a 500); an active membership still signs in (302 to
+   the post-login path with a session cookie), and a rejected ID token is still refused (401)
+   before the lookup.
 
 The live behaviour (a real row lock, the real create_app() engine, an exhausted pool) is
 tests/integration/test_ftf_loop2t_database_busy.py.
@@ -298,6 +300,8 @@ def part_m() -> None:
 
 
 def part_f() -> None:
+    import dataclasses
+
     import app.auth.oidc_login as _oidc
     from app.auth.oidc_settings import OidcSettings
 
@@ -377,11 +381,24 @@ def part_f() -> None:
                 f"{label}: {got.status_code} -> {got.headers.get('location')}, "
                 f"cookies {[c.split(';')[0] for c in set_cookies]}",
                 got.status_code == 303
-                and got.headers.get("location") == "/?login=database_busy"
-                and oidc.LOGIN_DATABASE_BUSY_REDIRECT == "/?login=database_busy"
-                and any(c.startswith('sovra_oidc_txn=""') and "Max-Age=0" in c for c in set_cookies)
+                and got.headers.get("location") == "http://localhost:3000/?login=database_busy"
+                and any(
+                    c.startswith('sovra_oidc_txn=""')
+                    and "Max-Age=0" in c
+                    and "Secure" in c
+                    and "HttpOnly" in c
+                    for c in set_cookies
+                )
                 and not any(c.startswith("sovra_session=") for c in set_cookies),
             )
+        slash = oidc.login_database_busy_url(
+            dataclasses.replace(settings, allowed_origin="https://factory.example/")
+        )
+        check(
+            "F",
+            f"an origin with a trailing slash lands on {slash}",
+            slash == "https://factory.example/?login=database_busy",
+        )
         other_cases: tuple[tuple[str, BaseException], ...] = (
             ("another SQLSTATE (40001)", _operational("40001")),
             ("a driver error without a SQLSTATE", _operational(None)),

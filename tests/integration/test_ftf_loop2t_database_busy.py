@@ -23,7 +23,8 @@ P  the pool exhausted (an engine of one connection, pool_timeout 2 s, the API's 
 C  FTF-LOOP-2-T-F3: the real OIDC sign-in callback (its router behind the database_busy handlers,
    the real membership lookup on the app role; only the identity provider's token step is
    stubbed): with the table locked by another transaction past the lock bound, and with the only
-   pooled connection taken, the callback answers 303 to `/?login=database_busy` with no session
+   pooled connection taken, the callback answers 303 to the web origin's `/?login=database_busy`
+   (`allowed_origin`) with no session
    cookie; once both are released the same sign-in succeeds (302 with a session cookie).
 
 Requires SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD.
@@ -296,7 +297,7 @@ def part_c(migration_url: str, app_url: str) -> None:
             f"{got.status_code} -> {got.headers.get('location')} in {elapsed:.1f}s, "
             f"session cookie {session_set(got)}",
             got.status_code == 303
-            and got.headers.get("location") == "/?login=database_busy"
+            and got.headers.get("location") == "http://localhost:3000/?login=database_busy"
             and not session_set(got)
             and 4.5 <= elapsed < 8.0,
         )
@@ -310,7 +311,7 @@ def part_c(migration_url: str, app_url: str) -> None:
             f"{got.headers.get('location')} in {elapsed:.1f}s (pool bound 2s), session cookie "
             f"{session_set(got)}",
             got.status_code == 303
-            and got.headers.get("location") == "/?login=database_busy"
+            and got.headers.get("location") == "http://localhost:3000/?login=database_busy"
             and not session_set(got)
             and 1.5 <= elapsed < 4.0,
         )

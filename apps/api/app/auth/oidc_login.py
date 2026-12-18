@@ -99,9 +99,18 @@ SESSION_COOKIE_NAME = _SESSION_COOKIE_NAME
 _TXN_TTL_SECONDS = 600
 _TXN_SALT = "sovra-oidc-txn"
 # FTF-LOOP-2-T-F3: where a sign-in that met a busy database lands. The callback is a top-level
-# browser navigation, so a 503 JSON body would be a raw page; the front door ("/") reads this
-# one closed `login` value and shows the shared busy text above the sign-in button.
-LOGIN_DATABASE_BUSY_REDIRECT = "/?login=database_busy"
+# browser navigation, so a 503 JSON body would be a raw page; the web front door ("/" on the web
+# origin, `OidcSettings.allowed_origin` -- the API serves /auth/* on its own origin and has no
+# "/") reads this one closed `login` value and shows the shared busy text above sign-in.
+LOGIN_DATABASE_BUSY_PATH = "/?login=database_busy"
+
+
+def login_database_busy_url(settings: OidcSettings) -> str:
+    """The web front door's busy-sign-in address: the validated web origin plus the fixed path
+    (no request input, so never an open redirect)."""
+    return settings.allowed_origin.rstrip("/") + LOGIN_DATABASE_BUSY_PATH
+
+
 _SESSION_SALT = "sovra-oidc-session"
 
 
@@ -591,14 +600,14 @@ def build_oidc_login_router(
             membership = membership_lookup(claims.issuer, claims.subject)
         except (PoolTimeoutError, DBAPIError) as exc:
             # FTF-LOOP-2-T-F3: a busy database (no free pooled connection, a lock wait or a
-            # statement past its bound) sends the browser back to the front door with the shared
+            # statement past its bound) sends the browser back to the web front door with the shared
             # busy notice, never a raw 503 JSON page. The login transaction is spent (its code
             # was exchanged), so its cookie goes; signing in again starts a fresh one. Any other
             # database error still reaches the app's handlers unchanged.
             if isinstance(exc, DBAPIError) and not is_database_busy(exc):
                 raise
-            busy = RedirectResponse(LOGIN_DATABASE_BUSY_REDIRECT, status_code=303)
-            busy.delete_cookie(_TXN_COOKIE_NAME)
+            busy = RedirectResponse(login_database_busy_url(settings), status_code=303)
+            busy.delete_cookie(_TXN_COOKIE_NAME, secure=True, httponly=True, samesite="lax")
             return busy
         if membership is not MembershipStatus.ACTIVE:
             return JSONResponse(
