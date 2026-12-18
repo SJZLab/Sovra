@@ -383,6 +383,23 @@ def part_e() -> None:
         over == 5 and len(reg) == 3,
     )
 
+    # (c2) An exception inside a pinned block still releases the pin, so the record stays evictable.
+    reg = mcr._CatalogRegistry(cap=1)
+    try:
+        with reg.pinned(ids[0]):
+            raise RuntimeError("request failed")
+    except RuntimeError:
+        pass
+    leaked = reg._records[ids[0]].pins
+    with reg.pinned(ids[1]):
+        pass
+    check(
+        "E",
+        f"a request that raises releases its pin ({leaked}) and its record is then evictable "
+        f"({[k.int for k in reg._records]})",
+        leaked == 0 and list(reg._records) == [ids[1]],
+    )
+
     # (d) A second request for a connection, while its first request holds the record's lock and
     # evictions churn the registry, gets the SAME record and so serialises on the same lock.
     reg = mcr._CatalogRegistry(cap=2)
@@ -423,6 +440,11 @@ def part_e() -> None:
     # tenant's probes of unknown ids cannot push another tenant's idle record out of the registry.
     import datetime as _dt
     import types
+
+    from packages.litellm_client.access_guard import (
+        ModelAccessDenialReason,
+        ModelAccessDeniedError,
+    )
 
     from app.litellm.connection_crud import ConnectionNotFoundError
 
@@ -465,9 +487,13 @@ def part_e() -> None:
     def access_allowed(*_a: Any, **_k: Any) -> None:
         # Called inside the probe's pinned block, with the record's guarded catalog.
         pins_seen["probe"].append(pins_now())
+        if _a[-1] == "denied":
+            raise ModelAccessDeniedError(ModelAccessDenialReason.CONNECTION_NOT_OWNED)
 
     def chat_probe(**_k: Any) -> Any:
         pins_seen["probe"].append(pins_now())
+        if _k["model_id"] == "crashes":
+            raise RuntimeError("gateway client bug")
         return types.SimpleNamespace(
             state=types.SimpleNamespace(value="succeeded"),
             route_identity_state=types.SimpleNamespace(value="matched"),
@@ -490,14 +516,14 @@ def part_e() -> None:
         )
         app = FastAPI()
         app.include_router(router)
-        client = TestClient(app)
+        client = TestClient(app, raise_server_exceptions=False)
         registry = router.catalog_registry
         base = f"/api/v1/organizations/{uuid.UUID(int=0xA)}/connections/litellm"
         project = uuid.UUID(int=1)
 
-        def probe(connection_id: uuid.UUID) -> int:
+        def probe(connection_id: uuid.UUID, model: str = "m") -> int:
             return client.post(
-                f"{base}/{connection_id}/models/m/probe?project_id={project}",
+                f"{base}/{connection_id}/models/{model}/probe?project_id={project}",
                 json={"probe_type": "chat"},
             ).status_code
 
@@ -555,6 +581,20 @@ def part_e() -> None:
             and pins_now() == 0
             and own_record is not None
             and registry._records.get(own) is own_record,
+        )
+
+        # A denied (403) or failing (500) probe of the caller's own connection still releases its
+        # pin, so the routine 403 path can never leave records pinned past the cap.
+        pins_seen["probe"].clear()
+        denied, crashed = probe(own, "denied"), probe(own, "crashes")
+        check(
+            "E",
+            f"a denied probe ({denied}) and a failing probe ({crashed}) each held the pin while "
+            f"working (pins {pins_seen['probe']}) and released it after ({pins_now()})",
+            denied == 403
+            and crashed == 500
+            and pins_seen["probe"] == [1, 1, 1]
+            and pins_now() == 0,
         )
     finally:
         for name, value in saved.items():
