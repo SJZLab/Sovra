@@ -126,7 +126,12 @@ def part_c() -> None:
     got = _outcome(lambda: api.find_user(mixed))
     check("C", f"a name is never case-folded to match: {got} (reads {reads})", got is None)
     listed: list[str] = []
-    api._call = lambda method, path, **_k: listed.append(path) or {"items": []}
+
+    def listing_call(method: str, path: str, **_k: Any) -> Any:
+        listed.append(path)
+        return {"items": []}
+
+    api._call = listing_call
     got = _outcome(lambda: api.find_user("not a name!"))
     check(
         "C",
