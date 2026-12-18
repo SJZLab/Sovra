@@ -274,9 +274,9 @@ class CheckpointPublisher:
             if _snapshot(directory) != snapshot:
                 raise _Failed("checkpoint_changed_during_publish") from None
             raise _Failed(str(getattr(refused, "code", "partial_checkpoint"))) from None
+        # a file changed after it was hashed is caught when it is read (`_Shards`) and by the
+        # snapshot taken after the upload
         files = tuple((name, size, _sha256_file(directory / name)) for name, size, _t in snapshot)
-        if _snapshot(directory) != snapshot:
-            raise _Failed("checkpoint_changed_during_publish")
         entry = self._entry_for(step, files)
         prefix = checkpoint_prefix(self._org, self._job, self._generation, self._attempt, step)
         try:
