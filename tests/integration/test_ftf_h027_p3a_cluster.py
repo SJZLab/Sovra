@@ -264,6 +264,7 @@ spec:
               wget -q -T 2 -O /dev/null http://{METADATA_V4}/ &&
               wget -q -T 2 -O /dev/null http://[{METADATA_V6}]/
         periodSeconds: 2
+        timeoutSeconds: 5
 """,
             f"""
 apiVersion: v1
