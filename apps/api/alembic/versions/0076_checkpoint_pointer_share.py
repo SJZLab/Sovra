@@ -6,11 +6,13 @@ of `compute_device_leases`) did not wait for an open pointer insert, and an inse
 a release was uncommitted read the lease as still active: a pointer row could commit after its
 lease was released. This revision replaces the guard function only:
 
-1. the lease row is read FOR SHARE (as 0067 reads it for the metrics guard). A release or a reap
-   claim waits for an open pointer insert to commit or abort. An insert that meets an
-   uncommitted release waits for it, and under READ COMMITTED (the tenant session's default,
-   which FTF-0712-P3's pointer session keeps) then reads the released row and is refused
-   `checkpoint_pointer_lease_not_active`;
+1. the lease row is read FOR SHARE (as 0067 reads it for the metrics guard). A release waits for
+   an open pointer insert to commit or abort. An insert that meets an uncommitted release waits
+   for it, and under READ COMMITTED (the tenant session's default, which FTF-0712-P3's pointer
+   session keeps) then reads the released row and is refused
+   `checkpoint_pointer_lease_not_active`. A reap claim updates `compute_lease_heartbeats`, not the
+   lease row, so it is not serialised by this lock (the same window as 0067's guard); the reap's
+   verified-termination release is;
 2. every name in the function resolves through `search_path = pg_catalog, public`, never the
    caller's (as 0067 does).
 
