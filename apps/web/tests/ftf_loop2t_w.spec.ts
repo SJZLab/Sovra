@@ -654,6 +654,24 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expectW2NoCodeNotBusy();
   });
 
+  // FTF-LOOP-2-T-W2: the screen's own codes are mapped first, even on a 5xx: a 500 carrying a code
+  // this screen knows (quality_report_not_found) keeps its own sentence, never the shared text.
+  // Moving the 5xx shortcut ahead of the known-code lookup turns this red.
+  test("W2-E7c issue resolution: a 5xx carrying a code the screen maps keeps the screen's own sentence", async () => {
+    stub([
+      {
+        method: "GET",
+        match: starts(`${ISSUE_BASE}/quality-report`),
+        reply: ok({ detail: "quality_report_not_found" }, 500),
+      },
+    ]);
+    renderIssues();
+    await waitFor(() => expect(screen.getByTestId("issues-error")).toBeTruthy());
+    const text = screen.getByTestId("issues-error").textContent ?? "";
+    expect(text).toContain("No quality report has been recorded for this dataset yet.");
+    expect(text).not.toContain(EN_SERVER(500));
+  });
+
   // FTF-LOOP-2-T-W2: a 500 with another code is the shared server text (no code); a non-5xx keeps
   // the certified "does not recognise (code)" wording (ftf_0516_f1 AR-4).
   test("E7b issue resolution: a 500 with another code is the shared server text; a 4xx keeps the screen's own wording", async () => {
