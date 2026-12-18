@@ -23,8 +23,9 @@ the prepared-job record (`<job>/axolotl/compiled.json`, under its inputs digest)
              its base manifest re-recorded so only the fingerprint can notice), its quantization
              (the compiled config, re-recorded) or the recorded fingerprint differs; an unchanged
              job passes it (it reaches the next check, `key_not_configured`); a job prepared
-             without a fingerprint is BLOCKED `fingerprint_missing`; an unreadable tokenizer
-             config is BLOCKED `fingerprint_unavailable`
+             without a fingerprint (one prepared before this slice) is BLOCKED
+             `fingerprint_missing`, its reason telling the operator to re-prepare it; an
+             unreadable tokenizer config is BLOCKED `fingerprint_unavailable`
   RESUME     `resume_axolotl_run` with the recorded fingerprint refuses a resume config whose
              quantization differs before it launches (and removes that resume config); with an
              unchanged one it launches; `run_compiled_job` hands the fingerprint to the resume
@@ -500,11 +501,12 @@ def run_problems() -> list[str]:
     changed, _d, _c = prepared_job()
     manifest = json.loads((changed / "axolotl" / "compiled.json").read_text())
     del manifest["template_quantization_fingerprint"]
-    expect(
-        "no fingerprint recorded",
-        _direct(changed, _write_manifest(changed, manifest)),
-        "fingerprint_missing",
-    )
+    missing = _direct(changed, _write_manifest(changed, manifest))
+    expect("no fingerprint recorded", missing, "fingerprint_missing")
+    if "re-prepare" not in str(missing.reason):
+        found.append(
+            f"a job prepared before the fingerprint is not told to re-prepare: {missing.reason}"
+        )
     # the tokenizer config is unreadable
     changed, _d, _c = prepared_job()
     (changed / "base" / "tokenizer_config.json").write_text("{not json")

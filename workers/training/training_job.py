@@ -354,7 +354,9 @@ def _recorded_fingerprint(job: Any) -> tuple[str, str] | JobOutcome:
     under the inputs digest), or BLOCKED `fingerprint_missing`."""
     recorded = job.template_quantization_fingerprint
     if recorded is None:
-        return _blocked("fingerprint_missing", "job_prepared_without_its_template_fingerprint")
+        # A job prepared before FTF-H014-P2 (or compiled without a revision): typed, never a crash;
+        # the operator re-prepares it (`training-job prepare`), which records the fingerprint.
+        return _blocked("fingerprint_missing", "prepared_without_a_fingerprint_re-prepare_the_job")
     return recorded["sha256"], recorded["tokenizer_revision"]
 
 
