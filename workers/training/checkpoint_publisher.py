@@ -46,6 +46,7 @@ __all__ = [
     "CheckpointsUnconfigured",
     "PointerPort",
     "PointerRefused",
+    "read_through_pointer",
 ]
 
 _CHECKPOINT: Final = re.compile(r"checkpoint-([1-9][0-9]{0,8})")
@@ -153,6 +154,30 @@ class _Shards(Mapping[str, bytes]):
 
     def __len__(self) -> int:
         return len(self._files)
+
+
+def read_through_pointer(
+    *,
+    store: ac.ObjectStore,
+    manifest_prefix: str,
+    manifest_sha256: str | None,
+    run_id: str,
+    min_epoch: int,
+    signing_key: bytes,
+) -> ac.ResumableCheckpoint:
+    """The one way a published checkpoint is read: the manifest the database pointer names, at the
+    pointer's prefix, whose bytes must hash to the pointer's sha (binding note 2026-12-09) -- never
+    a manifest found by listing, never one without a pointer row (`no_pointer`)."""
+    if manifest_sha256 is None:
+        raise ac.CheckpointRefused("no_pointer")
+    return ac.read_checkpoint(
+        store=store,
+        prefix=manifest_prefix,
+        run_id=run_id,
+        min_epoch=min_epoch,
+        signing_key=signing_key,
+        expected_manifest_sha256=manifest_sha256,
+    )
 
 
 class CheckpointPublisher:
