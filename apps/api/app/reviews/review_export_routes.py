@@ -72,7 +72,6 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from packages.integrations.argilla.client import ArgillaTransport
 from packages.integrations.argilla.export import is_approved
@@ -111,6 +110,7 @@ from app.datasets.dataset_source_connection_routes import DATASET_SOURCE_ROLES
 from app.datasets.dataset_upload_store import DatasetNotFoundError, get_dataset
 from app.datasets.direct_object_storage_upload import UploadStorageSettings
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+from app.reviews.argilla_threads import run_argilla_off_loop
 from app.reviews.review_export_store import (
     CODES as EXPORT_CODES,
 )
@@ -160,6 +160,7 @@ _ROUTE_CODES: Final = frozenset(
         "invalid_after",
         "argilla_not_configured",
         "argilla_credential_unavailable",
+        "argilla_capacity_exhausted",
         "storage_not_configured",
         "mapping_not_found",
         "mapping_reapproval_required",
@@ -180,7 +181,12 @@ _BAD_REQUEST_CODES: Final = frozenset(
     }
 )
 _UNAVAILABLE_CODES: Final = _PENDING_CODES | frozenset(
-    {"argilla_not_configured", "argilla_credential_unavailable", "storage_not_configured"}
+    {
+        "argilla_not_configured",
+        "argilla_credential_unavailable",
+        "argilla_capacity_exhausted",
+        "storage_not_configured",
+    }
 )
 
 
@@ -691,8 +697,9 @@ def build_review_export_router(
         target_purpose, dataset_name = await _read_body(request)
         context = TenantContext.from_authorized_context(ctx)
         # FTF-LOOP1B2: only the body read runs on the loop; the rest (database, gateway, Argilla,
-        # secret manager, storage) is one call in the threadpool.
-        return await run_in_threadpool(
+        # secret manager, storage) is one call off the loop -- on the Argilla handlers' own
+        # bounded threads since FTF-LOOP2N-1-F1.
+        return await run_argilla_off_loop(
             _create_export_off_loop,
             ctx,
             project_id,
