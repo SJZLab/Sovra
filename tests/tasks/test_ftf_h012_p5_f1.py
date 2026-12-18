@@ -554,6 +554,22 @@ class _FailingAuditFlush(_Session):
             raise RuntimeError("the audit write failed")
 
 
+class _ConstraintFlush(_Session):
+    """The row insert refused by a named constraint, as psycopg reports it (`orig.diag`)."""
+
+    def __init__(self, constraint: str) -> None:
+        super().__init__()
+        self.constraint = constraint
+
+    def flush(self) -> None:
+        from types import SimpleNamespace
+
+        from sqlalchemy.exc import IntegrityError
+
+        orig = SimpleNamespace(diag=SimpleNamespace(constraint_name=self.constraint))
+        raise IntegrityError("INSERT", {}, orig)  # type: ignore[arg-type]
+
+
 class _InterruptedFlush(_Session):
     def flush(self) -> None:
         raise KeyboardInterrupt
@@ -650,6 +666,22 @@ def outage_problems() -> list[str]:
             "both stored, the audit row's write failing",
             _kv(),
             _FailingAuditFlush(),
+            (500, None),
+            True,
+            {},
+        ),
+        (
+            "the display name taken (FTF-H012-F3: 409, as target create answers it)",
+            _kv(),
+            _ConstraintFlush("uq_dataset_source_connections_project_id_display_name"),
+            (409, {"detail": "display_name_taken"}),
+            True,
+            {},
+        ),
+        (
+            "another constraint refusing the row (still a server error, never a conflict)",
+            _kv(),
+            _ConstraintFlush("ck_dataset_source_connections_source_type"),
             (500, None),
             True,
             {},
