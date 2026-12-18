@@ -120,6 +120,17 @@ def test_count(tmp: Path) -> None:
         set(delta) == {f"unknown/{key[1]}", "unknown/boundary_manifest_invalid"},
     )
     check(cid, "the counters are a copy (a caller cannot edit them)", _copy_safe())
+    # A surface is counted under its own name only when it is spelled exactly: any other
+    # spelling is `unknown` (never normalised onto a surface).
+    for spelling in (" data", "data ", "DATA", "Data", "da ta"):
+        before = pb.refusal_counts()
+        pb._record_refusal(spelling, exc)
+        delta = pbe._counted(before, pb.refusal_counts())
+        check(
+            cid,
+            f"the surface spelled {spelling!r} is counted as unknown ({delta})",
+            delta == {f"unknown/{key[1]}": 1},
+        )
 
 
 def _copy_safe() -> bool:
@@ -262,12 +273,68 @@ def test_live_judge() -> None:
     )
 
 
+def test_counter_check() -> None:
+    """The judgement itself, on hand-made counts."""
+    cid = "FTF-H027-F10-JUDGE"
+    good = {s: {f"{s}/security_profile_route_blocked": 1} for s in EGRESS}
+    cases: list[tuple[str, dict[str, dict[str, int]], str, list[str]]] = [
+        ("every surface once on its own surface", good, "counted", []),
+        ("nothing counted at all", {}, "not_counted", sorted(EGRESS)),
+        (
+            "one surface absent",
+            {s: d for s, d in good.items() if s != "data"},
+            "not_counted",
+            ["data"],
+        ),
+        (
+            "one surface booked on another",
+            {**good, "history": {"data/x": 1}},
+            "not_counted",
+            ["history"],
+        ),
+        (
+            "one surface booked as unknown",
+            {**good, "judge": {"unknown/x": 1}},
+            "not_counted",
+            ["judge"],
+        ),
+        (
+            "one surface counted twice",
+            {**good, "source": {"source/x": 2}},
+            "not_counted",
+            ["source"],
+        ),
+        (
+            "one surface plus another key",
+            {**good, "review": {"review/x": 1, "unknown/y": 1}},
+            "not_counted",
+            ["review"],
+        ),
+    ]
+    for label, counted, want, uncounted in cases:
+        observed, detail = pbe._counter_check(counted)
+        check(
+            cid,
+            f"{label}: {want}, uncounted {uncounted} ({observed}, {detail['uncounted']})",
+            observed == want and detail["uncounted"] == uncounted,
+        )
+
+
 def _dropping(surface: str) -> Any:
     real = pb._record_refusal
 
     def record(name: object, exc: BaseException) -> None:
         if name != surface:
             real(name, exc)
+
+    return record
+
+
+def _misbooking(surface: str, onto: str) -> Any:
+    real = pb._record_refusal
+
+    def record(name: object, exc: BaseException) -> None:
+        real(onto if name == surface else name, exc)
 
     return record
 
@@ -305,6 +372,12 @@ def test_faults(tmp: Path) -> None:
             _doubling("telemetry"),
             ["telemetry"],
         ),
+        (
+            "a recorder that books history's refusal on data",
+            "_record_refusal",
+            _misbooking("history", "data"),
+            ["history"],
+        ),
         ("frozen counters", "refusal_counts", lambda: dict(frozen), sorted(EGRESS)),
     ]
     for n, (label, name, value, uncounted) in enumerate(faults):
@@ -341,6 +414,7 @@ def main() -> int:
         test_count(tmp)
         test_collect(tmp)
         test_report(tmp)
+        test_counter_check()
         test_live_judge()
         test_faults(tmp)
     finally:

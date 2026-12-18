@@ -21,8 +21,9 @@ each check records what was observed, and the report computes the status.
 * `blocked_egress_counted` -- the boundary's blocked-egress counters (FTF-H027-F10): each
   egress surface's refused dial above added exactly one count, on that surface and under one
   refusal code, to the process's own counters (`privacy_boundary.refusal_counts`), and nothing
-  was counted as `unknown`. The detail holds each surface's counted (code, count) and the
-  process's counters at the end. `browser` is ingress (the start check counts nothing).
+  else (another surface, `unknown`) was counted during that dial. The detail holds each
+  surface's counted (code, count) and the process's counters at the end. `browser` is ingress
+  (the start check counts nothing).
 * `dns_forwarding_closed` -- the deployment's resolver is asked for one public name the
   manifest does not declare. An answer means the resolver carries queries outside (a path the
   boundary does not govern): the check fails.
@@ -312,13 +313,16 @@ def _counted(
     }
 
 
+_COUNTED_SURFACES = tuple(s for s in BOUNDARY_EVIDENCE_SURFACES if s != "browser")
+
+
 def _counter_check(counted: dict[str, dict[str, int]]) -> tuple[str, dict[str, Any]]:
     """`counted` when every egress surface's refused dial added exactly one count, on that surface
-    under one code, and nothing else was counted."""
+    under one code, and nothing else was counted during that dial."""
     uncounted = sorted(
         surface
-        for surface, delta in counted.items()
-        if len(delta) != 1
+        for surface in _COUNTED_SURFACES
+        if len(delta := counted.get(surface, {})) != 1
         or next(iter(delta.values())) != 1
         or not next(iter(delta)).startswith(f"{surface}/")
     )
@@ -329,7 +333,7 @@ def _counter_check(counted: dict[str, dict[str, int]]) -> tuple[str, dict[str, A
         "not_counted": {"browser": "ingress: the start check refuses an origin, no egress"},
         "counters": totals,
     }
-    return (COUNTED if counted and not uncounted else "not_counted"), detail
+    return (COUNTED if not uncounted else "not_counted"), detail
 
 
 def _browser_refused_check(listener: _Listener) -> tuple[str, dict[str, Any]]:

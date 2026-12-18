@@ -352,6 +352,8 @@ _REFUSALS: deque[tuple[str, str]] = deque(maxlen=_REFUSAL_LOG_MAX)
 # (surface, code) for the life of the process; unlike the bounded log, a count is never dropped.
 # Content-free like the log: a surface and a refusal code, never a destination.
 _REFUSAL_COUNTS: Counter[tuple[str, str]] = Counter()
+# One lock for the log and the counters: concurrent refusals in a serving process lose no count.
+_REFUSAL_LOCK = threading.Lock()
 _REFUSAL_LOGGER = logging.getLogger("sovra.boundary")
 
 
@@ -362,7 +364,8 @@ def refusal_events() -> tuple[tuple[str, str], ...]:
 
 def refusal_counts() -> dict[tuple[str, str], int]:
     """The blocked-egress counters: how many refusals this process recorded, by (surface, code)."""
-    return dict(_REFUSAL_COUNTS)
+    with _REFUSAL_LOCK:
+        return dict(_REFUSAL_COUNTS)
 
 
 def _record_refusal(surface: object, exc: BaseException) -> None:
@@ -374,8 +377,9 @@ def _record_refusal(surface: object, exc: BaseException) -> None:
     if type(code) is not str or not code:
         code = "profile_refused"
     event = emit_event("log", {"level": "warning", "message_code": f"boundary_refused_{name}"})
-    _REFUSALS.append((name, code))
-    _REFUSAL_COUNTS[(name, code)] += 1
+    with _REFUSAL_LOCK:
+        _REFUSALS.append((name, code))
+        _REFUSAL_COUNTS[(name, code)] += 1
     _REFUSAL_LOGGER.warning("%s: %s", event.fields["message_code"], code)
 
 
@@ -384,8 +388,9 @@ def _record_manifest_invalid(exc: InvalidBoundaryManifestError) -> None:
     `boundary_manifest_invalid` in the same bounded process log as the refusals. No surface is
     known where the manifest is loaded, so it is recorded as `unknown`."""
     event = emit_event("log", {"level": "error", "message_code": exc.code})
-    _REFUSALS.append(("unknown", exc.code))
-    _REFUSAL_COUNTS[("unknown", exc.code)] += 1
+    with _REFUSAL_LOCK:
+        _REFUSALS.append(("unknown", exc.code))
+        _REFUSAL_COUNTS[("unknown", exc.code)] += 1
     _REFUSAL_LOGGER.error("%s", event.fields["message_code"])
 
 
