@@ -766,8 +766,77 @@ def test_lettered_sub_and_fix_slices_are_distinct_items():
     assert _v(title="[relay] FTF-0809-P2a: context binding", number=1231, prs=[p2]) == []
     # the same slice twice is still one item
     assert _v(title="[relay] FTF-0809-P2a: again", number=1240, prs=[p2a]) != []
-    # an unknown continuation falls back to the parent id, never to a shorter slice id
-    assert ids("[relay] FTF-0809-P2ab: x") == {"FTF-0809"}
+    # GOV-F18: an unknown continuation is part of the id (it no longer falls back to the parent),
+    # and it is never read as a shorter slice id
+    assert ids("[relay] FTF-0809-P2ab: x") == {"FTF-0809-P2AB"}
+    assert "FTF-0809-P2" not in ids("[relay] FTF-0809-P2ab: x")
+
+
+#: GOV-F18: real titles of recent pull requests and the item each is. The first group parsed as a
+#: truncated parent id before (FTF-TEST, FTF-BYOC, FTF-R008, FTF-0513, ...), which made distinct
+#: items collide; every other title keeps the item it had.
+REAL_TITLES = [
+    # previously truncated (the collisions this fixes)
+    (
+        "[relay] FTF-TEST-TMPDIR-F1: task suites remove their own ftf* scratch",
+        {"FTF-TEST-TMPDIR-F1"},
+    ),
+    ("[relay] FTF-TESTPYTEST-F1: tests/tasks fail under pytest", {"FTF-TESTPYTEST-F1"}),
+    ("[relay] FTF-TEST-PYTEST-F1: tests/tasks fail under pytest", {"FTF-TEST-PYTEST-F1"}),
+    ("[relay] FTF-BYOC-KIND-F1: pre-pull SeaweedFS into kind", {"FTF-BYOC-KIND-F1"}),
+    ("[relay] FTF-BYOC-KIND-F2: node_name() for the dump's df", {"FTF-BYOC-KIND-F2"}),
+    ("[relay] FTF-BYOC-KIND-F3: the P4 wait uses the worker's states", {"FTF-BYOC-KIND-F3"}),
+    ("[relay] FTF-R008-P2a2b-F3: the command-line sampler's control", {"FTF-R008-P2A2B-F3"}),
+    ("[relay] FTF-R008-P2a2b-F4: P13 control wait shown load-bearing", {"FTF-R008-P2A2B-F4"}),
+    ("[relay] FTF-0615-F1B-A1: the 0063 preflight block guards itself", {"FTF-0615-F1B-A1"}),
+    ("[relay] FTF-0513-F1b: the split manifest store streams content", {"FTF-0513-F1B"}),
+    ("[relay] FTF-0513-F1c: the worker-memory probe counts a child", {"FTF-0513-F1C"}),
+    ("[relay] FTF-H027-J2-F1: IPv4-mapped resolver refused", {"FTF-H027-J2-F1"}),
+    ("[relay] FTF-LOOP2T-W2: every 5xx a screen does not map", {"FTF-LOOP2T-W2"}),
+    ("[relay] FTF-LOOP2N-1: review respond on its own bounded threads", {"FTF-LOOP2N-1"}),
+    ("[relay] FTF-LOOP-2-T: bounded lock wait in the API process", {"FTF-LOOP-2-T"}),
+    ("[relay] FTF-LOOP-2-T-W: busy database in shared words", {"FTF-LOOP-2-T-W"}),
+    ("[relay] FTF-WEB-LOCALE: journey locale and bilingual shell", {"FTF-WEB-LOCALE"}),
+    (
+        "[relay] FTF-0805-F1b: FTF-0805 proof pins the serving allowance",
+        {"FTF-0805-F1B", "FTF-0805"},
+    ),
+    # unchanged (already complete before)
+    ("[relay] FTF-LOOP0-F3: a lost read-only COMMIT is database_unavailable", {"FTF-LOOP0-F3"}),
+    ("[relay] FTF-LOOP1A-F1: cap the per-connection catalog registry", {"FTF-LOOP1A-F1"}),
+    ("[relay] FTF-TESTXMOD-F1: task scripts fail on foreign checks", {"FTF-TESTXMOD-F1"}),
+    ("[relay] FTF-1006-P2b-A2-F1: the BYOC pod's startup deadline", {"FTF-1006-P2B-A2-F1"}),
+    ("[relay] FTF-1006-P2b-A2: a never-ready tool deployment closes", {"FTF-1006-P2B-A2"}),
+    ("[relay] FTF-1006-P2b-A1+A3: status reads the compiled parser", {"FTF-1006-P2B-A1"}),
+    ("[relay] FTF-R008-P2a-F1-A4: L15's seal token read checks", {"FTF-R008-P2A-F1"}),
+    ("[relay] FTF-R003-P5c-F3: a connection-policy refusal names the layer", {"FTF-R003-P5C-F3"}),
+    ("[relay] FTF-R008-P3a-F1: S22 signal finding shows phases", {"FTF-R008-P3A-F1"}),
+    ("[relay] FTF-1006-P3b-G: the real-GPU proof of a tool call", {"FTF-1006-P3B-G"}),
+    ("[relay] FTF-R008-P2c-MA: availability (L21), measurement (P16)", {"FTF-R008-P2C"}),
+    ("[relay] FTF-R008-P2c-S: serving protection (simulated GPU)", {"FTF-R008-P2C-S"}),
+    ("[relay] FTF-H027-P3c-2: per-deployment private-boundary evidence", {"FTF-H027-P3C"}),
+    ("[relay] FTF-H012-F5: owner-scoped scratch", {"FTF-H012-F5"}),
+    ("[relay] FTF-R008-P16-F1: measured serving allowance", {"FTF-R008-P16-F1"}),
+    ("[relay] FTF-0614-P2-F1: limits", {"FTF-0614-P2-F1"}),
+]
+
+
+@pytest.mark.parametrize(("title", "expected"), REAL_TITLES)
+def test_real_titles_parse_to_their_items(title, expected):
+    assert cp.item_ids(title) == expected
+
+
+def test_multi_word_ids_no_longer_collide():
+    tmpdir = {"number": 1514, "title": "[relay] FTF-TEST-TMPDIR-F1: scratch directories"}
+    # 2026-12-18: this title was refused as a duplicate of the open pull request above
+    assert _v(title="[relay] FTF-TEST-PYTEST-F1: pytest", number=1517, prs=[tmpdir]) == []
+    kind1 = {"number": 1490, "title": "[relay] FTF-BYOC-KIND-F1: pre-pull"}
+    assert _v(title="[relay] FTF-BYOC-KIND-F2: node_name", number=1495, prs=[kind1]) == []
+    # the same multi-word item twice is still one item
+    assert _v(title="[relay] FTF-TEST-TMPDIR-F1: again", number=1530, prs=[tmpdir]) != []
+    # a suffix (F<n>, A<n>, P<n>...) ends the id: words after it are not part of it
+    assert cp.item_ids("[relay] FTF-0615-A1-RETRY: x") == {"FTF-0615-A1"}
+    assert cp.item_ids("[relay] FTF-0513-F1-NOTE: x") == {"FTF-0513-F1"}
 
 
 def test_non_relay_open_prs_do_not_own_items():
@@ -987,6 +1056,63 @@ def test_select_new_or_changed_job_block(tmp_path):
     ]
     changed = _SELECT_WF.replace("test_db.py", "test_db.py --strict")
     assert _select(tmp_path, ["x.md"], head=changed)[0] == ["db-integration"]
+
+
+def test_select_job_whose_test_reads_a_file_through_a_path_constant(tmp_path):
+    """GOV-F18: a test that reads `CHART / "dependency-inventory.yaml"` names no whole path, yet a
+    change to that file must select the job that runs it."""
+    tests = tmp_path / "tests" / "integration"
+    tests.mkdir(parents=True)
+    (tests / "test_db.py").write_text(
+        "from pathlib import Path\n"
+        "ROOT = Path(__file__).resolve().parents[2]\n"
+        'CHART = ROOT / "infra/internal/helm"\n'
+        'INVENTORY = CHART / "dependency-inventory.yaml"\n'
+        'SCHEMA: Path = ROOT.joinpath("infra", "internal", "inventory.schema.json")\n'
+        'VALUES = Path(__file__).with_name("values.yaml")\n'
+        'UP = Path(__file__).parent.parent / "fixtures" / "seed.json"\n'
+        'OUTSIDE = ROOT.parent / "elsewhere.yaml"\n'
+        'BACK = ROOT / "infra/../secrets.json"\n'
+        'FAR = Path(__file__).resolve().parents[5] / "far.yaml"\n'
+    )
+    (tests / "test_s3.py").write_text("from packages.storage import s3_client\n")
+    jobs = ["db-integration", "s3-integration"]
+
+    def pick(files):
+        return cp.select_jobs(files, _SELECT_WF, _SELECT_WF, "", jobs, root=tmp_path)[0]
+
+    assert pick(["infra/internal/helm/dependency-inventory.yaml"]) == ["db-integration"]
+    assert pick(["infra/internal/inventory.schema.json"]) == ["db-integration"]
+    assert pick(["tests/integration/values.yaml"]) == ["db-integration"]
+    assert pick(["tests/fixtures/seed.json"]) == ["db-integration"]
+    # a directory constant (CHART, ROOT) does not select on every change under it
+    assert pick(["infra/internal/helm/values.yaml"]) == []
+    # a path above the repository root, or through "..", is never resolved
+    assert pick(["secrets.json"]) == []
+    assert pick(["far.yaml"]) == []
+    read = cp._read_paths((tests / "test_db.py").read_text(), "tests/integration/test_db.py")
+    assert read == {
+        "infra/internal/helm/dependency-inventory.yaml",
+        "infra/internal/inventory.schema.json",
+        "tests/integration/values.yaml",
+        "tests/fixtures/seed.json",
+    }
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "infra/internal/helm/dependency-inventory.yaml",
+        "infra/internal/dependency-inventory.schema.json",
+    ],
+)
+def test_the_dependency_inventory_selects_the_internal_production_job(changed):
+    """GOV-F18 (from #1520's verdict, AE2): tests/integration/test_internal_production.py reads
+    both files (R11) through `INVENTORY = CHART / "dependency-inventory.yaml"` and `SCHEMA`."""
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs = [j for j in cp.workflow_jobs(workflow) if j.endswith("-integration")]
+    selected, _ = cp.select_jobs([changed], workflow, workflow, "", jobs, root=ROOT)
+    assert "internal-production-integration" in selected
 
 
 def test_select_reports_unknown_ci_run_names(tmp_path):
