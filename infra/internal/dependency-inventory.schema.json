@@ -170,7 +170,7 @@
             "additionalProperties": false,
             "required": ["cpu_percent", "memory_mib", "connections"],
             "properties": {
-              "cpu_percent": {"type": "number", "exclusiveMinimum": 0, "description": "Ceiling on `docker stats` CPU % (100 = one core), any sample."},
+              "cpu_percent": {"type": "number", "exclusiveMinimum": 0, "description": "Ceiling on `docker stats` CPU % (100 = one core), judged on the highest mean of 3 consecutive samples per phase (a single burst only throttles)."},
               "memory_mib": {"type": "integer", "minimum": 1, "description": "Ceiling on the container's memory use in MiB, any sample."},
               "connections": {"type": "integer", "minimum": 1, "description": "Ceiling on established TCP connections in the container's network namespace, any sample."},
               "basis": {
