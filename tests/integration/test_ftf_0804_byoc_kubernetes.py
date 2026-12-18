@@ -972,17 +972,17 @@ def _identity(name: str, key: str, secret: str, bucket: str) -> dict[str, object
     }
 
 
-def pull_into_node(image: str, attempts: int = 4) -> None:
+def pull_into_node(image: str, attempts: int = 3) -> None:
     """Pull the image into the kind node before its pod exists, retrying a failed or stalled
     registry pull, so the readiness wait below times the server's start-up, not Docker Hub."""
     node = node_name()
     for attempt in range(1, attempts + 1):
         try:
             result = npt.run(
-                "docker", "exec", node, "crictl", "pull", image, check=False, timeout=240
+                "docker", "exec", node, "crictl", "pull", image, check=False, timeout=90
             )
         except subprocess.TimeoutExpired:
-            print(f"pull of {image} attempt {attempt}: no answer in 240s", flush=True)
+            print(f"pull of {image} attempt {attempt}: no answer in 90s", flush=True)
         else:
             if result.returncode == 0:
                 return
@@ -1004,11 +1004,17 @@ def wait_ready_or_dump(namespace: str, pod: str, timeout: float) -> None:
             ("-n", namespace, "logs", pod, "--all-containers", "--tail=200"),
             ("-n", namespace, "logs", pod, "--all-containers", "--previous", "--tail=200"),
         ):
-            result = k(*args, check_rc=False)
-            print(result.stdout, result.stderr, flush=True)
+            try:
+                result = k(*args, check_rc=False)
+                print(result.stdout, result.stderr, flush=True)
+            except Exception as exc:  # the dump never replaces the readiness failure
+                print(f"diagnostic {args[2:]} failed: {exc!r}", flush=True)
         node = f"{CLUSTER}-control-plane"
-        disk = npt.run("docker", "exec", node, "df", "-h", "/var", check=False, timeout=30)
-        print(disk.stdout, disk.stderr, flush=True)
+        try:
+            disk = npt.run("docker", "exec", node, "df", "-h", "/var", check=False, timeout=30)
+            print(disk.stdout, disk.stderr, flush=True)
+        except Exception as exc:
+            print(f"diagnostic df failed: {exc!r}", flush=True)
         raise
 
 
