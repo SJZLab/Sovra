@@ -158,7 +158,15 @@ async function refusalText(response: Response, locale: Locale): Promise<string> 
   } catch {
     // fall through
   }
-  return phrase("requestFailedRetryable", locale);
+  return noDetailText(response.status, locale);
+}
+
+/** FTF-LOOP-2-T-W2: a reply with no readable code -- a 5xx is the shared server text (an HTML
+ * 502 from a proxy, say), anything else the panel's own retryable sentence. */
+function noDetailText(status: number, locale: Locale): string {
+  return isServerFailure(status)
+    ? serverFailureText(status, null, locale)
+    : phrase("requestFailedRetryable", locale);
 }
 
 // FTF-H012-P6-F1: the statuses the API (its status CHECK) can answer; any other is not an import.
@@ -358,7 +366,7 @@ export function DatasetSourceIngestionPanel({
         }
         setMessage(
           detail === null
-            ? phrase("requestFailedRetryable", locale)
+            ? noDetailText(response.status, locale)
             : detailText(response.status, detail, locale),
         );
         setDriving(false);

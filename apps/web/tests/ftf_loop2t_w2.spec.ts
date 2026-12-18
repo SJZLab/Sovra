@@ -12,6 +12,7 @@ import {
   serverFailureText,
 } from "../components/ui/errors";
 import { PHRASES } from "../components/ui/phrases";
+import { mandateFailureMessage } from "../components/project-mandate/strings_project_mandate";
 
 describe("[LOOP2TW2-UNAVAILABLE] the shared text for a database the API cannot reach", () => {
   test.each(["en", "ar"] as const)("%s: message, next step, retryable, no raw code", (locale) => {
@@ -57,5 +58,26 @@ describe("[LOOP2TW2-UNAVAILABLE] the shared text for a database the API cannot r
       true,
       false,
     ]);
+  });
+});
+
+// FTF-LOOP-2-T-W2 (pre-review r2 A1): the project and budget screens hand a 5xx's code to the
+// shared server text, so a busy or unreachable database gets its own words (never the raw code);
+// any other 5xx is the generic text. Reverting to `detail: null` gives "(503)" for both: red.
+describe("[LOOP2TW2-MANDATE] project / budget failures on a 5xx", () => {
+  test.each(["en", "ar"] as const)("%s", (locale) => {
+    const busy = { kind: "http", status: 503, detail: DATABASE_BUSY } as const;
+    const down = { kind: "http", status: 503, detail: DATABASE_UNAVAILABLE } as const;
+    const other = { kind: "http", status: 500, detail: "w2_unmapped_code" } as const;
+    for (const area of ["project", "budget"] as const) {
+      expect(mandateFailureMessage(busy, area, locale)).toBe(
+        serverFailureText(503, DATABASE_BUSY, locale),
+      );
+      expect(mandateFailureMessage(down, area, locale)).toBe(
+        serverFailureText(503, DATABASE_UNAVAILABLE, locale),
+      );
+      expect(mandateFailureMessage(other, area, locale)).toBe(serverFailureText(500, null, locale));
+      expect(mandateFailureMessage(other, area, locale)).not.toContain("w2_unmapped_code");
+    }
   });
 });

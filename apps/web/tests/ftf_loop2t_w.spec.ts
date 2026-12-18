@@ -1665,6 +1665,42 @@ describe("(W2) a 5xx with no readable code, and the follow-up screens", () => {
     expectW2NoCodeNotBusy();
   });
 
+  // Revert the panel's no-detail branch (noDetailText) -> "Something went wrong loading this. You
+  // can retry." for an HTML 502, on the list and on a step: red.
+  test("W2-E16d ingestion panel: an HTML 502 list load is the shared server text, not the panel's own retry sentence", async () => {
+    stub([{ method: "GET", match: eq(`${IBASE}?limit=50`), reply: HTML_502 }]);
+    mountIngestion("en");
+    await waitFor(() => expect(screen.getByTestId("ingestion-list-error")).toBeTruthy());
+    expect(screen.getByTestId("ingestion-list-error").textContent).toBe(
+      `${EN_SERVER(502)} ${EN_SERVER_NEXT}`,
+    );
+    expect(document.body.textContent).not.toContain("Something went wrong loading this");
+  });
+
+  test("W2-E16e ingestion panel: an HTML 502 step is the shared server text, never Completed", async () => {
+    stub([
+      { method: "GET", match: eq(`${IBASE}?limit=50`), reply: ok({ items: [] }) },
+      { method: "POST", match: eq(IBASE), reply: ok(iview(), 201) },
+      { method: "GET", match: eq(`${IBASE}/${ING}`), reply: ok(iview()) },
+      { method: "POST", match: eq(`${IBASE}/${ING}/run`), reply: HTML_502 },
+    ]);
+    mountIngestion("en");
+    await waitFor(() => expect(screen.getByTestId("ingestion-list-empty")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("ingestion-dataset-name"), {
+      target: { value: "tickets" },
+    });
+    fireEvent.click(screen.getByTestId("ingestion-start"));
+    await waitFor(
+      () =>
+        expect(screen.getByTestId("ingestion-message").textContent).toBe(
+          `${EN_SERVER(502)} ${EN_SERVER_NEXT}`,
+        ),
+      { timeout: 3000 },
+    );
+    expect(screen.getByTestId("ingestion-state").textContent).not.toBe("Completed");
+    expect(document.body.textContent).not.toContain("Something went wrong loading this");
+  });
+
   // ------------------------------------------------------------- target-application/common.ts
   // Revert failureMessage to the busy-only branch (or safeFailureMessage to `detail: null`) ->
   // "The service had a problem (503)." instead of the unavailable text, red.
