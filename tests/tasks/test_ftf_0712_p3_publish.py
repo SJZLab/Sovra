@@ -644,7 +644,9 @@ def manifest_problems(pub: Any) -> list[str]:
 
 
 def snapshot_problems(pub: Any) -> list[str]:
-    """Only a plain directory of plain files is ever published; an empty one is not either."""
+    """Only a plain directory of plain files is ever published: anything else, once stable, is the
+    step's failure (`checkpoint_not_plain_files`); an empty one is not published either. An
+    unexpected error while a step is published is that step's failure, and the next publishes."""
     found: list[str] = []
     for label, build in (
         ("a symlinked checkpoint directory", "symlink_dir"),
@@ -668,8 +670,34 @@ def snapshot_problems(pub: Any) -> list[str]:
         w.settle()
         if w.pointer.rows or w.store.objects or w.checked:
             found.append(f"{label} was published or checked")
-        if w.publisher.outcome().status != "NONE":
-            found.append(f"{label}: {w.publisher.outcome()}")
+        want = ("NONE", None) if build == "empty" else ("FAILED", "checkpoint_not_plain_files")
+        outcome = w.publisher.outcome()
+        if (outcome.status, outcome.code) != want:
+            found.append(f"{label}: {outcome}")
+    entries: list[int] = []
+
+    def entry_for(step: int, files: Any) -> Any:
+        entries.append(step)
+        if step == 4:
+            raise RuntimeError("unexpected")
+        return checkpoint_entry(step, files, CONFIG)
+
+    w = World(pub, entry_for=entry_for)
+    write_checkpoint(w.out, 4)
+    write_checkpoint(w.out, 8)
+    try:
+        w.settle()
+    except Exception as exc:  # noqa: BLE001
+        found.append(f"an unexpected error escaped the poll: {exc!r}")
+    outcome = w.publisher.outcome()
+    if (outcome.status, outcome.code, [r["step"] for r in w.pointer.rows]) != (
+        "PARTIAL",
+        "checkpoint_publish_failed",
+        [8],
+    ):
+        found.append(
+            f"an unexpected error while step 4 is published: {outcome} {len(w.pointer.rows)} rows"
+        )
     return found
 
 
@@ -1501,6 +1529,18 @@ FAULTS: tuple[tuple[str, Path, str, str], ...] = (
         PUBLISHER,
         "    def outcome(self) -> CheckpointsOutcome:\n        with self._state:",
         "    def outcome(self) -> CheckpointsOutcome:\n        with self._lock:",
+    ),
+    (
+        "a non-plain checkpoint not reported",
+        PUBLISHER,
+        '                if now == _NOT_PLAIN:\n                    self._fail("checkpoint_not_plain_files")\n                    continue\n',
+        "",
+    ),
+    (
+        "an unexpected error ends the publisher",
+        PUBLISHER,
+        "                except Exception:  # noqa: BLE001 -- the step's failure, never the thread's end\n                    self._fail(\"checkpoint_publish_failed\")\n",
+        "",
     ),
     (
         "a missing customer key accepted",

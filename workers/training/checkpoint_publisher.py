@@ -15,7 +15,9 @@ metrics ingest (`watching()`), and publishes each `output/checkpoint-<N>` the tr
 
 A directory that changes or disappears while it is published (Axolotl's `save_total_limit`
 rotates old checkpoints away) is a failed publication of that step
-(`checkpoint_changed_during_publish`): never a crash, never a pointer row. No publication starts
+(`checkpoint_changed_during_publish`): never a crash, never a pointer row. A stable checkpoint that
+is not a plain directory of plain files is `checkpoint_not_plain_files`, and any other error while
+a step is published is `checkpoint_publish_failed`; either way the next step is still published. No publication starts
 once the lease is lost (`lease_lost`), and the pointer is never advanced after it. A failure
 never advances the pointer and is reported in the outcome (`outcome()`), which never changes the
 run's status: `PUBLISHED` (every stable checkpoint published), `PARTIAL` (some published, one or
@@ -62,6 +64,9 @@ FINAL_SECONDS: Final = 3600.0
 DEFAULT_MAX_SHARD_BYTES: Final = 1 << 30
 
 Snapshot = tuple[tuple[str, int, int], ...]
+# A checkpoint directory that is not a plain directory of plain files (a subdirectory, a link):
+# never published, and reported once it is stable (`checkpoint_not_plain_files`).
+_NOT_PLAIN: Final[Snapshot] = (("", -1, -1),)
 
 
 class _Joined:
@@ -125,16 +130,18 @@ class _Failed(Exception):
 
 
 def _snapshot(directory: Path) -> Snapshot | None:
-    """The directory's plain files (name, size, mtime), or None when it is not a plain directory
-    of plain files (gone, a link, or holding anything else)."""
+    """The directory's plain files (name, size, mtime); None when it is gone; `_NOT_PLAIN` when it
+    is a link or holds anything but plain files."""
     try:
-        if directory.is_symlink() or not directory.is_dir():
+        if directory.is_symlink():
+            return _NOT_PLAIN
+        if not directory.is_dir():
             return None
         rows = []
         for entry in directory.iterdir():
             info = entry.lstat()
             if not entry.is_file() or entry.is_symlink():
-                return None
+                return _NOT_PLAIN
             rows.append((entry.name, info.st_size, info.st_mtime_ns))
     except OSError:
         return None
@@ -269,6 +276,9 @@ class CheckpointPublisher:
                     self._seen[step] = now
                     continue  # stable only once two polls agree
                 self._done.add(step)
+                if now == _NOT_PLAIN:
+                    self._fail("checkpoint_not_plain_files")
+                    continue
                 if not self._lease_alive():
                     self._fail("lease_lost")
                     continue
@@ -279,6 +289,8 @@ class CheckpointPublisher:
                 except OSError:
                     # a file gone while it was hashed or read (rotated away): the step's failure
                     self._fail("checkpoint_changed_during_publish")
+                except Exception:  # noqa: BLE001 -- the step's failure, never the thread's end
+                    self._fail("checkpoint_publish_failed")
 
     def _steps(self) -> list[int]:
         try:
