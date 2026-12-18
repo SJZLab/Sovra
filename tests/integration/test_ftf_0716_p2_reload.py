@@ -36,6 +36,7 @@ import tempfile
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -155,9 +156,32 @@ def local_scene(owner: Any, base: Any, location: str, digest: str) -> tuple[uuid
 
 def main() -> None:
     migration_url = reg._required_env("SOVRA_DATABASE_URL")
-    app_password = reg._required_env("SOVRA_APP_DB_PASSWORD")
+    reg._required_env("SOVRA_APP_DB_PASSWORD")
     done = reg._alembic(["upgrade", "head"], migration_url)
     check(f"alembic upgrade head runs cleanly\n{done.stderr[-600:]}", done.returncode == 0)
+    world = real_world()
+    try:
+        _proof(world)
+    finally:
+        shutil.rmtree(world.root, ignore_errors=True)
+    if FAILURES:
+        print(f"{CID} reload real proof: {len(FAILURES)} of {CHECKS[0]} failed")
+        print("\n".join(FAILURES))
+        sys.exit(1)
+    print(f"{CID} reload real proof: all {CHECKS[0]} checks passed")
+
+
+# the base of the last world built (FTF-0716-P4's proof seeds another organization with it)
+LAST_BASE: list[Any] = []
+
+
+def real_world() -> SimpleNamespace:
+    """The world of this proof, also FTF-0716-P4's: a real CPU training by the pinned Axolotl,
+    packaged into the real SeaweedFS S3 API (SSE-C) and registered on PostgreSQL as `sovra_app`
+    against the project's local base version, materialised under a fresh serving root. Needs
+    SOVRA_DATABASE_URL and SOVRA_APP_DB_PASSWORD; the caller removes `root`."""
+    migration_url = reg._required_env("SOVRA_DATABASE_URL")
+    app_password = reg._required_env("SOVRA_APP_DB_PASSWORD")
     # the real CPU training first (no service is needed for it)
     _case, prepared, compiled = rr.compiled_job()
     job = prepared.job_directory
@@ -176,27 +200,8 @@ def main() -> None:
         endpoint=endpoint, credentials=credentials, bucket=bucket, sse_c_key=secrets.token_bytes(32)
     )
     root = Path(tempfile.mkdtemp(prefix="ftf0716p2-root-"))
-    try:
-        _proof(migration_url, app_password, prepared, compiled, job, store, root)
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
-    if FAILURES:
-        print(f"{CID} reload real proof: {len(FAILURES)} of {CHECKS[0]} failed")
-        print("\n".join(FAILURES))
-        sys.exit(1)
-    print(f"{CID} reload real proof: all {CHECKS[0]} checks passed")
-
-
-def _proof(
-    migration_url: str,
-    app_password: str,
-    prepared: Any,
-    compiled: Any,
-    job: Path,
-    store: apr.PackageStorage,
-    root: Path,
-) -> None:
     base = prepared.base
+    LAST_BASE[:] = [base]
     location = f"bases/{uuid.uuid4().hex[:12]}"
     shutil.copytree(base.directory, root / location)
     digest = f"sha256:{resolve_local_artifact(root, location).manifest_sha256}"
@@ -243,6 +248,20 @@ def _proof(
         serving_roots=(root,),
         actor=ACTOR,
     )
+    return SimpleNamespace(
+        root=root, base=base, location=location, base_digest=digest, owner=owner,
+        app_url=app_url, factory=factory, org=org, project=project, base_artifact=base_artifact,
+        base_version=base_version, registered=registered, version=version,
+        materialised=materialised, adapter_digest=registered.weights_digest,
+    )  # fmt: skip
+
+
+def _proof(world: SimpleNamespace) -> None:
+    root, base, location, digest = world.root, world.base, world.location, world.base_digest
+    owner, app_url, factory = world.owner, world.app_url, world.factory
+    org, project, base_artifact = world.org, world.project, world.base_artifact
+    base_version, registered, version = world.base_version, world.registered, world.version
+    materialised = world.materialised
     env = {"SOVRA_DATABASE_URL": app_url, "SOVRA_SERVING_APPROVED_ROOTS": str(root)}
     argv = [
         "training-job",
