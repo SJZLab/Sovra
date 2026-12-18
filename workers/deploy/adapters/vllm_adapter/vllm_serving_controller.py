@@ -283,8 +283,13 @@ def startup_failure_code(probe: EngineProbe) -> str:
     """FTF-1006-P2b-A2: why a deployment that never got ready ended. The tool-call round trip's
     own latest code when that probe (`ToolCallReadinessProbe.last_code`, from its closed
     `READINESS_CODES`) refused one; `startup_timeout` otherwise."""
+    # imported here: that module imports this one
+    from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+        READINESS_CODES,
+    )
+
     code = getattr(probe, "last_code", None)
-    return code if type(code) is str else "startup_timeout"
+    return code if type(code) is str and code in READINESS_CODES else "startup_timeout"
 
 
 def readiness_probe(

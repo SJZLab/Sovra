@@ -440,9 +440,9 @@ class ToolCallReadinessProbe:
     it reads ready, one tool-call round trip through the same serving address must pass before
     this probe ever reads ready. The configuration is immutable for the process, so a passed
     round trip is not repeated on later rounds; a failed one is retried and the deployment is
-    never ready while it fails (its code is the probe's code). `last_code` keeps the latest failed
-    round trip's code (one of `READINESS_CODES`, FTF-1006-P2b-A2); a base or adapter result this
-    probe passes through never sets it."""
+    never ready while it fails (its code is the probe's code). `last_code` is the latest round
+    trip's code while that is the current cause (one of `READINESS_CODES`, FTF-1006-P2b-A2): a
+    base or adapter result this probe passes through clears it, never sets it."""
 
     def __init__(
         self,
@@ -460,7 +460,12 @@ class ToolCallReadinessProbe:
         self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
     ) -> ProbeResult:
         result = self._inner.probe(endpoint, served_model_name, api_key, engine=engine)
-        if not result.ready or self._passed:
+        if not result.ready:
+            # the deployment's own probe is not ready: no round trip ran, so no round-trip code
+            # is the current cause (a code from an earlier round never outlives this)
+            self.last_code = None
+            return result
+        if self._passed:
             return result
         report = self._check.check_serving(
             serving_endpoint=endpoint,

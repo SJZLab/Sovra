@@ -585,6 +585,24 @@ def probe_suite() -> None:
         f"A2: a code outside the closed set is never kept ({stray.last_code})",
         stray.last_code is None,
     )
+    # the base reads not ready after a failed round trip: that round trip is no longer the cause
+    stale_check = _Check(["tool_call_request_failed"])
+    stale = tcv.ToolCallReadinessProbe(_Inner([ready, waiting]), 512, stale_check)  # type: ignore[arg-type]
+    stale.probe("e", BASE, KEY)
+    after_failure = stale.last_code
+    stale.probe("e", BASE, KEY)
+    check(
+        f"A2: a failed round trip is the cause ({after_failure}) until the base reads not ready, which clears it ({stale.last_code})",
+        after_failure == "tool_call_request_failed" and stale.last_code is None,
+    )
+    replaced_check = _Check(["tool_call_in_text", "not_a_readiness_code"])
+    replaced = tcv.ToolCallReadinessProbe(_Inner([ready, ready]), 512, replaced_check)  # type: ignore[arg-type]
+    replaced.probe("e", BASE, KEY)
+    replaced.probe("e", BASE, KEY)
+    check(
+        f"A2: a later out-of-set code never leaves the earlier one standing ({replaced.last_code})",
+        replaced.last_code is None,
+    )
     look_alike = tcv.ToolCallReadinessProbe(_Inner([ready]), 512, _Check([" Tool_Call_In_Text "]))  # type: ignore[arg-type]
     look_alike.probe("e", BASE, KEY)
     check(
@@ -604,6 +622,12 @@ def probe_suite() -> None:
             type("P", (), {"last_code": 7})(),
             "startup_timeout",
         ),
+        (
+            "a probe whose last_code is outside the closed set",
+            type("P", (), {"last_code": "adapter_route_missing"})(),
+            "startup_timeout",
+        ),
+        ("a probe whose last_code is empty", type("P", (), {"last_code": ""})(), "startup_timeout"),
     ):
         got = vc.startup_failure_code(probe_obj)  # type: ignore[arg-type]
         check(f"A2: startup_failure_code, {label} -> {want} ({got})", got == want)
