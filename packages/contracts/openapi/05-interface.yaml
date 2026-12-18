@@ -1673,8 +1673,8 @@ paths:
         '401': {$ref: '#/components/responses/NotAuthenticated'}
         '403': {description: '`role_not_authorized`, `reviewer_not_authorized` or `reviewer_revoked`.'}
         '404': {description: '`not_found` or `review_item_not_found`.'}
-        '409': {description: '`review_version_conflict`, `review_item_drift`, `queue_not_ready`, `argilla_rejected`, `response_author_mismatch`.'}
-        '503': {description: '`argilla_unavailable` (the Factory row is unchanged), a missing binding / credential, `argilla_capacity_exhausted` (the Argilla handlers are all busy; retry) or `reviewer_identity_pending` (the reviewer''s Argilla account is still being set up; `Retry-After`).'}
+        '409': {description: '`review_version_conflict`, `review_item_drift`, `queue_not_ready`, `argilla_rejected`, `response_author_mismatch`, or `reviewer_identity_orphaned` (an Argilla user holds the reviewer''s own username but is not one the Factory can bind; an administrator must resolve it).'}
+        '503': {description: '`argilla_unavailable` (the Factory row is unchanged), a missing binding / credential, or `argilla_capacity_exhausted` (the Argilla handlers are all busy; retry).'}
   /api/v1/organizations/{organization_id}/projects/{project_id}/reviews/{queue_id}/reconcile:
     parameters:
       - {name: organization_id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -1703,7 +1703,8 @@ paths:
         '401': {$ref: '#/components/responses/NotAuthenticated'}
         '403': {description: '`role_not_authorized` (including ml_engineer).'}
         '404': {description: '`not_found`: the project has no review scope.'}
-        '503': {description: 'An outage mid-sync, or `reviewer_identity_pending` (`Retry-After`); `progress` reports what already converged. Or `argilla_capacity_exhausted` when every Argilla handler thread is busy (retry).'}
+        '409': {description: '`reviewer_identity_orphaned` for a member whose Argilla user the Factory cannot bind; `progress` reports what already converged.'}
+        '503': {description: 'An outage mid-sync; `progress` reports what already converged. Or `argilla_capacity_exhausted` when every Argilla handler thread is busy (retry).'}
   /api/v1/organizations/{organization_id}/projects/{project_id}/dataset-sources/{connection_id}/ingestions:
     parameters:
       - name: organization_id
@@ -3428,7 +3429,7 @@ x-review-queue-error-status:
   review_item_not_found: 404
   review_version_conflict: 409
   reviewer_not_authorized: 403
-  reviewer_identity_pending: 503
+  reviewer_identity_orphaned: 409
   reviewer_revoked: 403
   scope_not_found: 409
   sealed_purpose_refused: 409

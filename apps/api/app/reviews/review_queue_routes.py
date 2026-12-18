@@ -134,7 +134,7 @@ _ROUTE_CODES: Final = frozenset(
         "invalid_limit",
         "invalid_after",
         "reviewer_revoked",
-        "reviewer_identity_pending",
+        "reviewer_identity_orphaned",
         "argilla_capacity_exhausted",
         "argilla_not_configured",
         "argilla_credential_unavailable",
@@ -160,19 +160,9 @@ _UNAVAILABLE: Final = frozenset(
         "storage_not_configured",
         "storage_unavailable",
         "source_unreadable",
-        "reviewer_identity_pending",
         "argilla_capacity_exhausted",
     }
 )
-# The wait a `reviewer_identity_pending` answer asks for: the winner's OpenBao write (5 s client
-# timeout) must finish before its identity row appears.
-IDENTITY_PENDING_RETRY_AFTER_S: Final = 5
-
-
-def _identity_pending(**extra: Any) -> JSONResponse:
-    response = _error("reviewer_identity_pending", **extra)
-    response.headers["Retry-After"] = str(IDENTITY_PENDING_RETRY_AFTER_S)
-    return response
 
 
 def _status_for(code: str) -> int:
@@ -746,8 +736,8 @@ def build_review_queue_router(
             return _error(_argilla_code(exc))
         except SecretManagerError:
             return _error("argilla_credential_unavailable")
-        except identities.ReviewerIdentityPendingError:
-            return _identity_pending()
+        except identities.ReviewerIdentityOrphanedError:
+            return _error("reviewer_identity_orphaned")
         except identities.ArgillaIdentityError:
             return _error("reviewer_not_authorized")
         body = {
@@ -901,8 +891,8 @@ def build_review_queue_router(
             return _error(_argilla_code(exc), progress=counts)
         except SecretManagerError:
             return _error("argilla_credential_unavailable", progress=counts)
-        except identities.ReviewerIdentityPendingError:
-            return _identity_pending(progress=counts)
+        except identities.ReviewerIdentityOrphanedError:
+            return _error("reviewer_identity_orphaned", progress=counts)
         return JSONResponse({"scope_id": str(scope_id), **counts})
 
     return router

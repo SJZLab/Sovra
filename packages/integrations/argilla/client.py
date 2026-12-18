@@ -286,6 +286,13 @@ class ArgillaTransport:
         self._api_key = api_key
         self._timeout = float(timeout)
 
+    def with_api_key(self, api_key: str) -> ArgillaTransport:
+        """The same server, policy and deadline under another key (FTF-LOOP2N-1-F4: a found
+        user's own view of its workspaces)."""
+        if not isinstance(api_key, str) or not api_key:
+            raise ArgillaRejectedError("a user key is required")
+        return ArgillaTransport(self._base, self._policy, api_key=api_key, timeout=self._timeout)
+
     def call(
         self, method: str, path: str, *, query: dict[str, str] | None = None, body: Any = None
     ) -> dict[str, Any]:
@@ -521,6 +528,35 @@ class ArgillaClient:
             body={"first_name": username, "username": username, "role": role, "password": password},
         )
         return _user_of(created, roles=_CREATABLE_ROLES)
+
+    def find_user(self, username: str) -> ArgillaUser | None:
+        """The user named exactly `username`, with its api_key, or None. `GET /users` (the owner's
+        listing, bounded by MAX_PAGE_ITEMS) names its id; `get_user` reads it whole, so only the
+        id and the exact name are taken from the listing (FTF-LOOP2N-1-F4: adopting the Argilla
+        user a failed identity write left behind)."""
+        _require_username(username)
+        listing = self._call("GET", "/users")
+        items = listing.get("items")
+        if not isinstance(items, list):
+            raise ArgillaRejectedError("Argilla returned a malformed user list")
+        if len(items) > MAX_PAGE_ITEMS:
+            raise ArgillaRejectedError("Argilla user list exceeds the page bound")
+        for item in items:
+            if isinstance(item, dict) and item.get("username") == username:
+                user_id = _require_uuid_text(item.get("id"), name="user id")
+                found = self.get_user(user_id)
+                if found.id != user_id or found.username != username:
+                    raise ArgillaRejectedError("Argilla user readback does not match the listing")
+                return found
+        return None
+
+    def workspaces_of(self, user: ArgillaUser) -> list[ArgillaWorkspace]:
+        """The workspaces `user` belongs to: `GET /me/workspaces` under the user's OWN key, which
+        for a non-owner the server answers with that user's memberships (FTF-LOOP2N-1-F4: a user
+        the Factory creates has none until its identity row exists)."""
+        return _workspace_list(
+            self.transport.with_api_key(user.api_key).call("GET", "/me/workspaces")
+        )
 
     def get_user(self, user_id: str) -> ArgillaUser:
         _require_uuid_text(user_id, name="user_id")

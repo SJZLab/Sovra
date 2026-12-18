@@ -14,12 +14,8 @@ K  one bound for all of them: with the wait shortened to CAPACITY_WAIT_S, four h
    four held create_queue calls fill the eight Argilla threads; a list_items past the bound
    answers 503 `argilla_capacity_exhausted` at the wait without reaching the peer, while the
    other organization's project create (the shared default limiter) answers 201.
-R  the F3 race, against a local Argilla (plain http, loopback) and a local OpenBao KV: two first
-   responds by one reviewer not yet provisioned, at once. Argilla creates the user for the first
-   and answers the second 409 (the username is the identity's own hash); the winner's OpenBao
-   write of the new key is held WRITE_HOLD_S, longer than the loser's 1 s poll. The loser answers
-   503 `reviewer_identity_pending` with Retry-After 5 -- never 403 `reviewer_not_authorized` --
-   and the winner is not refused; exactly one identity row is written.
+(The F3 race -- two first responds by one reviewer -- is proven by FTF-LOOP2N-1-F4's live proof,
+tests/integration/test_ftf_loop2n1_f4_off_loop.py: the loser now adopts the user, never waits.)
 
 Requires SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD.
 Run: python3 tests/integration/test_ftf_loop2n1_f1_off_loop.py
@@ -35,7 +31,6 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +45,6 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from app.auth.membership_store import build_role_lookup  # noqa: E402
 from app.projects.project_routes import build_project_router  # noqa: E402
-from app.reviews import argilla_identity_store as identities  # noqa: E402
 from app.reviews import argilla_threads  # noqa: E402
 from app.reviews.review_export_routes import build_review_export_router  # noqa: E402
 from app.reviews.review_queue_routes import build_review_queue_router  # noqa: E402
@@ -67,7 +61,6 @@ FAILURES: list[str] = []
 HERE = Path(__file__).resolve().parent
 IN_FLIGHT_S = 2.0
 CAPACITY_WAIT_S = 3.0
-WRITE_HOLD_S = 3.0
 
 
 def _load(name: str) -> Any:
@@ -124,81 +117,6 @@ def call(
         conn.close()
 
 
-class _Json(BaseHTTPRequestHandler):
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
-
-    def _json(self, status: int, payload: object) -> None:
-        body = json.dumps(payload).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _read(self) -> Any:
-        length = int(self.headers.get("Content-Length") or 0)
-        return json.loads(self.rfile.read(length) or b"null")
-
-
-class Bao(_Json):
-    """A local OpenBao KV v2: the scope's Argilla owner key; reviewer keys written (each write held
-    WRITE_HOLD_S, so the race's winner is still writing when the loser's poll ends)."""
-
-    writes: list[float] = []
-
-    def do_GET(self) -> None:  # noqa: N802
-        if self.headers.get("X-Vault-Token") != TOKEN:
-            self._json(403, {"errors": ["permission denied"]})
-        elif self.path == "/v1/secret/data/argilla":
-            self._json(
-                200, {"data": {"data": {"api_key": "owner-key"}, "metadata": {"version": 1}}}
-            )
-        else:
-            self._json(404, {"errors": []})
-
-    def do_POST(self) -> None:  # noqa: N802
-        self._read()
-        if self.path.startswith("/v1/secret/data/argilla-reviewers/"):
-            type(self).writes.append(time.monotonic())
-            time.sleep(WRITE_HOLD_S)
-            self._json(200, {"data": {"version": 1}})
-        else:
-            self._json(404, {"errors": []})
-
-
-class Argilla(_Json):
-    """A local Argilla: the first `POST /users` for a username creates it, any later one is the
-    409 a real server answers for an existing username. Anything else is unknown (404)."""
-
-    lock = threading.Lock()
-    users: dict[str, int] = {}
-
-    def do_POST(self) -> None:  # noqa: N802
-        body = self._read()
-        if self.path != "/api/v1/users":
-            self._json(404, {"detail": "not here"})
-            return
-        with type(self).lock:
-            seen = type(self).users.get(body["username"], 0)
-            type(self).users[body["username"]] = seen + 1
-        if seen:
-            self._json(409, {"detail": {"code": "argilla.api.errors::NotUniqueError"}})
-        else:
-            self._json(
-                200,
-                {
-                    "id": str(uuid.uuid4()),
-                    "username": body["username"],
-                    "role": body["role"],
-                    "api_key": "reviewer-key-" + uuid.uuid4().hex,
-                },
-            )
-
-    def do_GET(self) -> None:  # noqa: N802
-        self._json(404, {"detail": "not here"})
-
-
 def main() -> None:
     migration_url = p1._required_env("SOVRA_DATABASE_URL")
     app_password = p1._required_env("SOVRA_APP_DB_PASSWORD")
@@ -252,10 +170,6 @@ def _run(migration_url: str, app_url: str) -> None:
                 ),
                 {"o": a["org"], "q": ids["queue"], "r": f"rec-{n}", "n": n, "h": "0" * 64},
             )
-        # The reviewer sync walks the scope's members: one member, so it reaches the endpoint.
-        scope = conn.execute(
-            text("SELECT scope_id FROM review_queues WHERE id = :q"), {"q": ids["queue"]}
-        ).scalar_one()
     reviews = f"/api/v1/organizations/{a['org']}/projects/{a['project']}/reviews"
     queue = f"{reviews}/{ids['queue']}"
     other_read = f"/api/v1/organizations/{b['org']}/projects/{b['project']}/reviews"
@@ -388,69 +302,6 @@ def _run(migration_url: str, app_url: str) -> None:
         finally:
             argilla_threads.ARGILLA_CAPACITY_WAIT_S = saved_wait  # type: ignore[misc]
             peer.close()
-
-        # R: the F3 race against a local Argilla and OpenBao.
-        bao = ThreadingHTTPServer(("127.0.0.1", 0), Bao)
-        argilla = ThreadingHTTPServer(("127.0.0.1", 0), Argilla)
-        for server in (bao, argilla):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-        routing["argilla_bao"] = bao.server_address[1]
-        with owner.begin() as conn:
-            conn.execute(
-                text("SELECT set_config('app.current_organization_id', :o, true)"),
-                {"o": str(a["org"])},
-            )
-            conn.execute(
-                text(
-                    "UPDATE component_bindings SET approved_endpoint = :u WHERE id = "
-                    "(SELECT component_binding_id FROM argilla_review_scopes WHERE id = :s)"
-                ),
-                {"u": f"http://127.0.0.1:{argilla.server_address[1]}", "s": scope},
-            )
-        try:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                race = [pool.submit(respond, n) for n in (5, 6)]
-                answers = [f.result(timeout=90) for f in race]
-        finally:
-            bao.shutdown()
-            argilla.shutdown()
-        statuses = sorted(str(r[0]) for r in answers)
-        pending = [
-            r for r in answers if r[0] == 503 and r[1] == {"detail": "reviewer_identity_pending"}
-        ]
-        refused = [r for r in answers if r[0] == 403]
-        with owner.connect() as conn:
-            conn.execute(
-                text("SELECT set_config('app.current_organization_id', :o, false)"),
-                {"o": str(a["org"])},
-            )
-            rows = conn.execute(
-                text(
-                    "SELECT count(*) FROM argilla_reviewer_identities WHERE organization_id = :o "
-                    "AND subject = :s"
-                ),
-                {"o": a["org"], "s": a["admin"]},
-            ).scalar_one()
-        loser = pending[0] if pending else None
-        check(
-            f"R two first responds at once ({statuses}; Argilla users created "
-            f"{dict(Argilla.users)}; {len(Bao.writes)} OpenBao write(s) held {WRITE_HOLD_S}s): "
-            f"the loser answers {loser[0] if loser else None} {loser[1] if loser else None} with "
-            f"Retry-After {loser[2].get('retry-after') if loser else None} after "
-            f"{loser[3] if loser else 0:.2f}s; refused 403: {len(refused)}; identity rows {rows}",
-            len(pending) == 1
-            and pending[0][2].get("retry-after") == "5"
-            # The loser's poll sleeps (attempts - 1) x delay before giving up.
-            and pending[0][3]
-            >= (identities._CONFLICT_POLL_ATTEMPTS - 1) * identities._CONFLICT_POLL_DELAY_SECONDS
-            and not refused
-            # The winner got past its identity and met the fake's missing workspace endpoint.
-            and [r for r in answers if r is not pending[0]][0][:2]
-            == (409, {"detail": "argilla_rejected"})
-            and rows == 1
-            and len(Bao.writes) == 1
-            and list(Argilla.users.values()) == [2],
-        )
 
 
 def _finish() -> None:
