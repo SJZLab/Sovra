@@ -91,7 +91,6 @@
                 "not_a_network_service"
               ]
             },
-            "principals": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
             "tls": {"type": "boolean"}
           }
         },
@@ -193,8 +192,7 @@
           "description": "For a component the Factory calls: whether the Factory's own client can authenticate to it as deployed here. False is stated, never hidden."
         },
         "backup": {"type": "string", "minLength": 3},
-        "license": {"type": "string", "minLength": 2},
-        "notes": {"type": "string"}
+        "license": {"type": "string", "minLength": 2}
       },
       "allOf": [
         {"if": {"properties": {"provision": {"const": "deferred"}}}, "then": {"required": ["deferred_to"]}},
