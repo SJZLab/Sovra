@@ -274,12 +274,34 @@ if step == "owner":
         print("api key:", key, file=sys.stderr, flush=True)
 if step is not None and (step != "quote" or stop_here):
     log(step)
+if step is not None and step == os.environ.get("FAKE_SLOW_STEP") and not stop_here:
+    # FTF-R008-P3a-F4 Q1: a step that a stop which came before it must not let run to its end:
+    # told, it says so and ends; untold, it finishes after 3 s.
+    def told(signum, _frame):
+        log(step + "-told")
+        sys.exit(128 + signum)
+
+    for each in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(each, told)
+    time.sleep(3)
+    log(step + "-done")
+    sys.exit(0)
 if stop_here:
     open(fired, "w").close()
     signum = int(os.environ["FAKE_STOP_SIGNAL"])
     mode = os.environ.get("FAKE_STOP_MODE", "hang")
     if mode == "ignore":
         signal.signal(signum, signal.SIG_IGN)  # the step ends well; the stop is the script's
+    if mode == "drain":
+        # FTF-R008-P3a-F4 Q2: a step that takes a moment to stop cleanly; the start script (PID 1)
+        # must wait for it, or the namespace ends and the step is killed mid-way.
+        def drain(got, _frame):
+            time.sleep(1)
+            log(step + "-drained")
+            sys.exit(128 + got)
+
+        signal.signal(signum, drain)
+        mode = "hang"
     # The stop arrives at the container's PID 1 -- the start script. It is sent from inside the
     # namespace: the kernel drops it the same way when PID 1 has no handler.
     os.kill(1, signum)
@@ -452,6 +474,81 @@ def between_findings(
                 f"{logged[-200:]!r})"
             )
     return found
+
+
+def drain_findings(script: str, tag: str) -> list[str]:
+    """FTF-R008-P3a-F4 Q2: a stop during a step waits for that step to finish stopping: the step
+    traps the signal, takes 1 s and records that it drained, and that record exists once the
+    start script (PID 1) has ended -- with 128 + the signal, within the bound."""
+    found = []
+    for step, signum in (("migrate", signal.SIGTERM), ("owner", signal.SIGTERM)):
+        code, took, steps, logged, _key = start_as_pid1(
+            script,
+            "server",
+            {"FAKE_STOP_AT": step, "FAKE_STOP_SIGNAL": str(int(signum)), "FAKE_STOP_MODE": "drain"},
+        )
+        if f"{step}-drained" not in steps.split() or code != 128 + signum:
+            found.append(
+                f"{tag}: the start script did not wait for the {step} step to drain "
+                f"({code} after {took:.1f}s, steps {steps.split()}, {logged[-200:]!r})"
+            )
+    return found
+
+
+def replay_findings(script: str, tag: str) -> list[str]:
+    """FTF-R008-P3a-F4 Q1: a stop that came before a step started is delivered to that step: the
+    stop lands in the preamble, and the migration (which would run 3 s if left alone) does not
+    run to its end; the start ends with 128 + the signal within the bound."""
+    code, took, steps, logged, _key = start_as_pid1(
+        script,
+        "server",
+        {
+            "FAKE_STOP_AT": "quote",
+            "FAKE_STOP_SIGNAL": str(int(signal.SIGTERM)),
+            "FAKE_STOP_MODE": "continue",
+            "FAKE_SLOW_STEP": "migrate",
+        },
+    )
+    if "migrate-done" in steps.split() or code != 128 + signal.SIGTERM or took > 2.5:
+        return [
+            f"{tag}: a stop before the migration was not replayed to it ({code} after "
+            f"{took:.1f}s, steps {steps.split()}, {logged[-200:]!r})"
+        ]
+    return []
+
+
+def forwarding_function(script: str) -> str:
+    """The `forwarding` function and the stop handling it uses, cut from a start script."""
+    start = script.index('stop="" child=""')
+    trap_end = script.index("stop_if_asked() {")
+    trap_end = script.index("\n", trap_end) + 1
+    body_start = script.index("forwarding() {")
+    body_end = script.index("\n}\n", body_start) + 3
+    return script[start:trap_end] + script[body_start:body_end]
+
+
+def orphan_wait_findings(script: str, tag: str) -> list[str]:
+    """FTF-R008-P3a-F4 Q3: when `wait` answers 127 (the pid is no longer this shell's child) the
+    wait loop ends, even if some process now holds that pid (`kill -0` succeeds). Run against the
+    script's own `forwarding`, with `wait` answering 127 and every pid alive."""
+    harness = (
+        "set -euo pipefail\n"
+        + forwarding_function(script)
+        + "wait() { return 127; }\n"
+        + 'kill() { [ "$1" = -0 ] && return 0; command kill "$@"; }\n'
+        + 'forwarding true || echo "loop-ended $?"\n'
+    )
+    try:
+        run = subprocess.run(
+            ["/bin/bash", "-c", harness], capture_output=True, text=True, timeout=5
+        )
+    except subprocess.TimeoutExpired:
+        return [f"{tag}: the wait loop spins when wait answers 127 and the pid is alive"]
+    if "loop-ended 127" not in run.stdout:
+        return [
+            f"{tag}: forwarding did not return when wait answered 127 ({run.returncode}, {run.stderr[-200:]!r})"
+        ]
+    return []
 
 
 def owner_output_findings(script: str, tag: str) -> list[str]:

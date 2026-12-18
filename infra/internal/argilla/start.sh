@@ -223,6 +223,9 @@ forwarding() {
 	while :; do
 		status=0
 		wait "$child" || status=$?
+		# 127: the pid is no longer this shell's child (reaped; the number may now be another
+		# process's), so `kill -0` proves nothing; FTF-R008-P3a-F4.
+		[ "$status" -ne 127 ] || break
 		kill -0 "$child" 2>/dev/null || break
 	done
 	child=""
@@ -234,13 +237,11 @@ case "${1:-}" in
 server)
 	ARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"
 	forwarding env SOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"
-	# The owner user is created here, not by the upstream start script: that script prints the new
-	# user's API key to the log. Every output of the create step is discarded; an existing owner
-	# is not an error (idempotent restart), any other failure stops the start with a fixed message.
-	# argilla_server's own user creation, called in-process: the password and API key are read from
-	# their Secret files here, never passed on a command line (FTF-R008-P2a2b-F1). It skips an
-	# existing owner (an idempotent restart). Its output names the key, so all of it is discarded;
-	# any failure stops the start with a fixed message.
+	# The owner user is created here, not by the upstream start script (which prints the new user's
+	# API key to the log), by argilla_server's own user creation called in-process: the password and
+	# API key are read from their Secret files, never passed on a command line (FTF-R008-P2a2b-F1).
+	# An existing owner is skipped (an idempotent restart). The step's output names the key, so all
+	# of it is discarded; any failure stops the start with a fixed message.
 	if ! forwarding python - > /dev/null 2>&1 <<'PY'
 import asyncio, signal
 # Started in the background by `forwarding`, which leaves SIGINT ignored: it stops this step again.
