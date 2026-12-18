@@ -12,6 +12,10 @@ on the simulated GPU host) is tests/integration/test_ftf_0716_p3_serving.py.
   compiled in with adapters.
 - S: the stand-in's adapter-only tool modes (tests/tasks/ftf_1003_stand_in_engine.py) against the
   real check: the base route passes while an adapter route answers as text or truncated.
+- B: an adapter directory may carry `tokenizer.json` / `tokenizer_config.json` only when each is
+  sha256-identical to the served base's own verified file (ruled 2026-12-18; a factory package
+  carries the base's tokenizer); a changed byte, a base without the file, a link, or any other
+  unlisted file stays refused with the existing codes.
 - R: a reference answer only for a comparison on exactly its own serving profile
   (`reference_for_profile`, FTF-1004-F1's rule); simulated evidence never qualifies.
 
@@ -348,8 +352,102 @@ def reference_suite() -> None:
     )
 
 
+def _load(name: str, path: Path) -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)  # helpers only; its suites do not run
+    return module
+
+
+def base_identical_suite() -> None:
+    t1004: Any = _load("ftf1004_for_0716_p3", ROOT / "tests" / "tasks" / "test_ftf_1004.py")
+    ll = t1004.ll
+    vocabulary = json.dumps({"version": "1.0", "model": {"vocab": {"a": 0, "b": 1}}})
+    base_config = json.dumps(
+        {"chat_template": t1004.TEMPLATE, "added_tokens_decoder": {"2": {"content": "<x>"}}}
+    )
+
+    def world(**adapter: Any) -> Any:
+        fx = t1004.Fixture()
+        fx.write(
+            "models/base", {"tokenizer.json": vocabulary, "tokenizer_config.json": base_config}
+        )
+        package = {"tokenizer.json": vocabulary, "tokenizer_config.json": base_config, **adapter}
+        fx.write("adapters/tone", {k: v for k, v in package.items() if v is not None})
+        fx.refresh()
+        return fx
+
+    def outcome(fx: Any) -> object:
+        try:
+            fx.verify()
+        except ll.VllmServingConfigError as exc:
+            return (exc.code, exc.reason)
+        finally:
+            fx.close()
+        return "accepted"
+
+    check(
+        "B1 a package carrying the base's own tokenizer files (added tokens included) is accepted",
+        outcome(world()) == "accepted",
+    )
+    unlisted = ("adapter_tokenizer_additions_refused", "adapter_carries_unlisted_files")
+    adds = ("adapter_tokenizer_additions_refused", "adapter_adds_tokens")
+    changed = vocabulary.replace('"b": 1', '"b": 3')
+    check(
+        "B2 a tokenizer.json one byte different from the base's is refused",
+        outcome(world(**{"tokenizer.json": changed})) == unlisted,
+    )
+    other_config = json.dumps(
+        {"chat_template": t1004.TEMPLATE, "added_tokens_decoder": {"3": {"content": "<y>"}}}
+    )
+    check(
+        "B3 a tokenizer_config.json that differs from the base's and adds tokens is refused",
+        outcome(world(**{"tokenizer_config.json": other_config})) == adds,
+    )
+    fx = world()
+    (fx.root / "models/base/tokenizer.json").unlink()
+    fx.refresh()
+    check(
+        "B4 a base without tokenizer.json: the adapter's copy is refused", outcome(fx) == unlisted
+    )
+    check(
+        "B5 any other unlisted file stays refused beside identical tokenizer files",
+        outcome(world(**{"vocab.txt": "a\nb\n"})) == unlisted,
+    )
+    fx = world(**{"tokenizer.json": None})
+    (fx.root / "adapters/tone/tokenizer.json").symlink_to(fx.root / "models/base/tokenizer.json")
+    got = outcome(fx)
+    check(f"B6 a tokenizer.json linked to the base's file is refused ({got})", got != "accepted")
+    plain = t1004.Fixture()
+    check(
+        "B7 an adapter without tokenizer files is unchanged: accepted", outcome(plain) == "accepted"
+    )
+
+
+def owed_suite() -> None:
+    rows = [
+        line
+        for line in (ROOT / "docs" / "certifications" / "gpu-owed.md").read_text().splitlines()
+        if line.startswith("| FTF-0716 |")
+    ]
+    check(
+        f"O1 the real-GPU clauses are owed: the factory adapter served on the real engine with "
+        f"same-profile equality, and the tool round trip on a factory adapter route ({len(rows)})",
+        len(rows) == 2
+        and all(line.split("|")[5].strip() == "open" for line in rows)
+        and "same real serving profile" in rows[0]
+        and "adapter ROUTE" in rows[1],
+    )
+
+
 def main() -> None:
+    owed_suite()
     tool_probe_suite()
+    base_identical_suite()
     wiring_suite()
     reference_suite()
     stand_in_suite()
