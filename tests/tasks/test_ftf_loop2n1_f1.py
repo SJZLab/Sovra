@@ -8,12 +8,9 @@ drain the shared default limiter: `create_queue` and `create_export` (off the lo
 limiter since FTF-LOOP1B2) and `list_items`, `reconcile` and `sync_reviewers` (plain `def` on
 FastAPI's threadpool since FTF-LOOP1A, now `async def` with the old body off the loop).
 
-Finding F3 of FTF-LOOP2N-1's pre-review: on threads two first responds by a reviewer not yet
-provisioned race in `ensure_reviewer_identity`. The loser's Argilla create conflicts and it polls
-the database for the winner's row for 1 s, while the winner writes the key to OpenBao (5 s
-timeout) before inserting it. An exhausted poll now raises `ReviewerIdentityPendingError`, which
-the routes answer as 503 `reviewer_identity_pending` with `Retry-After: 5`, never 403
-`reviewer_not_authorized`.
+Finding F3 of FTF-LOOP2N-1's pre-review (a concurrent first respond) was first answered here as a
+retryable 503; FTF-LOOP2N-1-F4 replaced that with adopting the Argilla user, so its proofs live in
+tests/tasks/test_ftf_loop2n1_f4.py.
 
 S  tests/security/async_handler_check.py on the real app: 151 routes, 134 async handlers (33
    `awaits_then_blocks`, 0 `awaits_then_net`, 70 `no_await_db`, 0 `no_await_net`, 31
@@ -21,18 +18,12 @@ S  tests/security/async_handler_check.py on the real app: 151 routes, 134 async 
    and awaits exactly one `run_argilla_off_loop` of its router's plain-`def` `_<name>_off_loop`,
    making no blocking call itself; none of them is a plain `def` or pinned in `DEF_HANDLERS`;
    no review route module awaits `run_in_threadpool` any more.
-P  `ensure_reviewer_identity`, with its session, Argilla client and clock replaced: a create
-   conflict whose row never appears raises `ReviewerIdentityPendingError` (an
-   `ArgillaIdentityError`) after the bounded poll and never writes OpenBao; a row that appears
-   on the third poll returns it; a revoked row that appears is still refused as revoked.
-R  through FastAPI's TestClient with the routes' helpers replaced: `respond` whose convergence
-   raises the pending error answers 503 `reviewer_identity_pending` with `Retry-After: 5`;
-   any other identity-store error still answers 403 `reviewer_not_authorized`; `sync_reviewers`
-   answers the pending error the same way, with its progress. Both new codes are in the routes'
-   ERROR_STATUS (503).
+R  through FastAPI's TestClient with the routes' helpers replaced: an identity-store error on
+   `respond` is still 403 `reviewer_not_authorized`; `argilla_capacity_exhausted` is a 503 code of
+   both review route modules.
 
-The behaviour on a real server and PostgreSQL (each moved handler with its peer held, the shared
-bound across handlers, and a live two-respond race) is
+The behaviour on a real server and PostgreSQL (each moved handler with its peer held, and the shared
+bound across handlers) is
 tests/integration/test_ftf_loop2n1_f1_off_loop.py.
 """
 
@@ -153,87 +144,6 @@ def part_s() -> None:
         )
 
 
-def part_p() -> None:
-    from packages.integrations.argilla.client import ArgillaConflictError
-
-    from app.reviews import argilla_identity_store as _ids
-
-    ids: Any = _ids
-    org = uuid.UUID(int=51)
-    state: dict[str, Any] = {}
-
-    @contextlib.contextmanager
-    def session(_factory: Any, _org: Any) -> Any:
-        yield object()
-
-    def identity_row(*_a: Any, **_k: Any) -> Any:
-        state["polls"] += 1
-        appear = state.get("appear_at")
-        if appear is not None and state["polls"] >= appear:
-            return state["row"]
-        return None
-
-    class Client:
-        def create_user(self, **_k: Any) -> Any:
-            state["creates"] += 1
-            raise ArgillaConflictError("username exists")
-
-    names = ("tenant_scoped_session", "_identity_row", "store_secret_ref")
-    saved = {n: getattr(ids, n) for n in names}
-    saved_sleep = ids.time.sleep
-    ids.tenant_scoped_session = session
-    ids._identity_row = identity_row
-    ids.store_secret_ref = lambda **_k: state.__setitem__("stored", True)
-    ids.time.sleep = lambda s: state["slept"].append(s)
-
-    def run() -> str:
-        try:
-            got = ids.ensure_reviewer_identity(
-                lambda: None,
-                organization_id=org,
-                issuer="https://i",
-                subject="s",
-                client=Client(),
-                openbao_config=object(),
-            )
-        except Exception as exc:  # noqa: BLE001 - the type is what is checked
-            return type(exc).__name__
-        return f"returned {got.status}"
-
-    try:
-        state.update(polls=0, creates=0, slept=[], stored=False)
-        got = run()
-        check(
-            "P",
-            f"a conflict whose row never appears: {got} after {state['polls'] - 1} polls "
-            f"(sleeps {len(state['slept'])}); OpenBao written: {state['stored']}",
-            got == "ReviewerIdentityPendingError"
-            and issubclass(ids.ReviewerIdentityPendingError, ids.ArgillaIdentityError)
-            and state["polls"] - 1 == ids._CONFLICT_POLL_ATTEMPTS == 20
-            and len(state["slept"]) == 19
-            and state["stored"] is False,
-        )
-        row = SimpleNamespace(status="active", id=uuid.uuid4())
-        state.update(polls=0, creates=0, slept=[], stored=False, appear_at=4, row=row)
-        got = run()
-        check(
-            "P",
-            f"a row that appears on the third poll: {got} (polls {state['polls'] - 1})",
-            got == "returned active" and state["polls"] - 1 == 3,
-        )
-        state.update(polls=0, slept=[], appear_at=2, row=SimpleNamespace(status="revoked", id=1))
-        got = run()
-        check(
-            "P",
-            f"a revoked row that appears is refused: {got}",
-            got == "ReviewerIdentityRevokedError",
-        )
-    finally:
-        for n, v in saved.items():
-            setattr(ids, n, v)
-        ids.time.sleep = saved_sleep
-
-
 def part_r() -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -301,16 +211,6 @@ def part_r() -> None:
         base = f"/api/v1/organizations/{org}/projects/{project}/reviews"
         body = {"record_id": "rec-1", "decision": "accept", "expected_version": 0}
 
-        state["raise"] = identities.ReviewerIdentityPendingError("pending")
-        r = client.post(f"{base}/{queue_id}/responses", json=body)
-        check(
-            "R",
-            f"respond whose identity is still pending: {r.status_code} {r.json()} Retry-After "
-            f"{r.headers.get('retry-after')}",
-            r.status_code == 503
-            and r.json() == {"detail": "reviewer_identity_pending"}
-            and r.headers.get("retry-after") == "5",
-        )
         state["raise"] = identities.ArgillaIdentityError("other")
         r = client.post(f"{base}/{queue_id}/responses", json=body)
         check(
@@ -321,20 +221,6 @@ def part_r() -> None:
             and r.json() == {"detail": "reviewer_not_authorized"}
             and "retry-after" not in r.headers,
         )
-        state["raise"] = identities.ReviewerIdentityPendingError("pending")
-        r = client.post(f"{base}/reviewers/sync")
-        check(
-            "R",
-            f"sync_reviewers meeting a pending identity: {r.status_code} {r.json()} Retry-After "
-            f"{r.headers.get('retry-after')}",
-            r.status_code == 503
-            and r.json()
-            == {
-                "detail": "reviewer_identity_pending",
-                "progress": {"members": 0, "removed": 0, "revocations_completed": 0, "revoked": 0},
-            }
-            and r.headers.get("retry-after") == "5",
-        )
     finally:
         for name, value in saved.items():
             setattr(qr, name, value)
@@ -342,18 +228,14 @@ def part_r() -> None:
 
     check(
         "R",
-        "reviewer_identity_pending and argilla_capacity_exhausted are 503 codes of the queue "
-        "routes; argilla_capacity_exhausted of the export routes; the retry wait is 5 s",
-        qr.ERROR_STATUS.get("reviewer_identity_pending") == 503
-        and qr.ERROR_STATUS.get("argilla_capacity_exhausted") == 503
-        and er.ERROR_STATUS.get("argilla_capacity_exhausted") == 503
-        and qr.IDENTITY_PENDING_RETRY_AFTER_S == 5,
+        "argilla_capacity_exhausted is a 503 code of the queue and the export routes",
+        qr.ERROR_STATUS.get("argilla_capacity_exhausted") == 503
+        and er.ERROR_STATUS.get("argilla_capacity_exhausted") == 503,
     )
 
 
 def main() -> int:
     part_s()
-    part_p()
     part_r()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")

@@ -69,6 +69,7 @@ from packages.integrations.argilla.client import (
     ArgillaConflictError,
     ArgillaNotFoundError,
     ArgillaRejectedError,
+    ArgillaUser,
 )
 from packages.litellm_client.secret_manager_integration import OpenBaoConfig, store_secret_ref
 from sqlalchemy import text
@@ -127,11 +128,10 @@ class ArgillaIdentityError(Exception):
     `ArgillaClientError`, which always propagates as-is -- Law 17)."""
 
 
-class ReviewerIdentityPendingError(ArgillaIdentityError):
-    """Argilla already holds this identity's user (a concurrent caller is provisioning it), but its
-    database row did not appear within the conflict poll -- the winner may still be writing its
-    key to OpenBao. Transient: the caller answers a retryable 503, never a refusal
-    (FTF-LOOP2N-1-F1, finding F3)."""
+class ReviewerIdentityOrphanedError(ArgillaIdentityError):
+    """Argilla holds a user under this identity's own username that the Factory cannot bind: not
+    the role the Factory creates, or gone again after a second create conflicted. Not
+    retryable: the caller answers a typed 409 naming the condition (FTF-LOOP2N-1-F4)."""
 
 
 class ReviewerIdentityRevokedError(ArgillaIdentityError):
@@ -335,26 +335,9 @@ def ensure_reviewer_identity(
             return _require_active(existing)
 
     username = _username_for(organization_id, issuer, subject)
-    password = secrets.token_urlsafe(_PASSWORD_BYTES)
-    try:
-        user = client.create_user(username=username, role="annotator", password=password)
-    except ArgillaConflictError:
-        # A concurrent caller already won the race for this exact identity (the username is
-        # deterministic, so this can only be our own identity's winner) -- poll the database
-        # for the row it is about to commit rather than treating this as a real failure.
-        for attempt in range(_CONFLICT_POLL_ATTEMPTS):
-            with tenant_scoped_session(session_factory, organization_id) as session:
-                existing = _identity_row(session, organization_id, issuer, subject)
-            if existing is not None:
-                return _require_active(existing)
-            if attempt + 1 < _CONFLICT_POLL_ATTEMPTS:
-                time.sleep(_CONFLICT_POLL_DELAY_SECONDS)
-        raise ReviewerIdentityPendingError(
-            f"Argilla rejected username {username!r} as already existing, but no matching "
-            f"identity row ever appeared for (organization, issuer, subject) after "
-            f"{_CONFLICT_POLL_ATTEMPTS} attempts"
-        ) from None
-    del password  # never keep the plaintext password alive past the create call.
+    user = _create_or_adopt(session_factory, organization_id, issuer, subject, username, client)
+    if isinstance(user, ReviewerIdentityRecord):
+        return user
     credential_secret_ref = store_secret_ref(
         config=openbao_config,
         mount=_OPENBAO_MOUNT,
@@ -400,6 +383,52 @@ def ensure_reviewer_identity(
             credential_secret_ref=credential_secret_ref,
             status=row[1],
         )
+
+
+def _create_or_adopt(
+    session_factory: Callable[[], Session],
+    organization_id: uuid.UUID,
+    issuer: str,
+    subject: str,
+    username: str,
+    client: ArgillaClient,
+) -> ArgillaUser | ReviewerIdentityRecord:
+    """The Argilla user to bind to this identity: a new `annotator`, or -- when Argilla already
+    holds the identity's own username -- the row a concurrent winner commits (a short poll), else
+    that existing user ADOPTED (FTF-LOOP2N-1-F4). The username is a deterministic hash of exactly
+    (organization, issuer, subject) and only the Factory creates such users, so the user found is
+    this identity's: a concurrent winner still writing its key, or one a failed key write left
+    without a row. Adoption writes the same key to the same OpenBao path and inserts the row; a
+    winner that lands first is returned by the insert's conflict. A user that is not an
+    `annotator` is never adopted; one gone again is created once more; otherwise
+    `ReviewerIdentityOrphanedError`."""
+    for _attempt in range(2):
+        password = secrets.token_urlsafe(_PASSWORD_BYTES)
+        try:
+            return client.create_user(username=username, role="annotator", password=password)
+        except ArgillaConflictError:
+            pass
+        finally:
+            del password  # never keep the plaintext password alive past the create call.
+        for attempt in range(_CONFLICT_POLL_ATTEMPTS):
+            with tenant_scoped_session(session_factory, organization_id) as session:
+                existing = _identity_row(session, organization_id, issuer, subject)
+            if existing is not None:
+                return _require_active(existing)
+            if attempt + 1 < _CONFLICT_POLL_ATTEMPTS:
+                time.sleep(_CONFLICT_POLL_DELAY_SECONDS)
+        found = client.find_user(username)
+        if found is None:
+            continue  # gone between the conflict and the lookup: create it once more
+        if found.role != "annotator":
+            raise ReviewerIdentityOrphanedError(
+                f"Argilla user {username!r} has role {found.role!r}, not the annotator the "
+                "Factory creates; it is not adopted"
+            )
+        return found
+    raise ReviewerIdentityOrphanedError(
+        f"Argilla user {username!r} conflicts on create but cannot be found to adopt"
+    )
 
 
 def _membership_row(

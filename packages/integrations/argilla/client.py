@@ -522,6 +522,23 @@ class ArgillaClient:
         )
         return _user_of(created, roles=_CREATABLE_ROLES)
 
+    def find_user(self, username: str) -> ArgillaUser | None:
+        """The user named exactly `username`, with its api_key, or None. `GET /users` (the owner's
+        listing, bounded by MAX_PAGE_ITEMS) names its id; `get_user` reads it whole, so only the
+        id and the exact name are taken from the listing (FTF-LOOP2N-1-F4: adopting the Argilla
+        user a failed identity write left behind)."""
+        _require_username(username)
+        listing = self._call("GET", "/users")
+        items = listing.get("items")
+        if not isinstance(items, list):
+            raise ArgillaRejectedError("Argilla returned a malformed user list")
+        if len(items) > MAX_PAGE_ITEMS:
+            raise ArgillaRejectedError("Argilla user list exceeds the page bound")
+        for item in items:
+            if isinstance(item, dict) and item.get("username") == username:
+                return self.get_user(_require_uuid_text(item.get("id"), name="user id"))
+        return None
+
     def get_user(self, user_id: str) -> ArgillaUser:
         _require_uuid_text(user_id, name="user_id")
         found = self._call("GET", f"/users/{user_id}")
