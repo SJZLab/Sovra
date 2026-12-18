@@ -268,6 +268,71 @@ def request_suite() -> None:
         )
 
 
+def child_settings_suite() -> None:
+    """R6 (FTF-0716-P3, P2 review G17/G20): the child never runs code shipped with the files, and
+    never adds special tokens of its own to the rendered prompt."""
+    for label, plant in (("the base's config", "model"), ("the package's tokenizer", "tokenizer")):
+        world = World()
+        marker = Path(tempfile.mkdtemp(prefix="ftf0716p2-marker-")) / "ran"
+        try:
+            base, adapter = world.root / BASE_LOCATION, world.root / world.location
+            ran = f"open({str(marker)!r}, 'w').write('ran')\n"
+            if plant == "model":
+                config = json.loads((base / "config.json").read_text())
+                config["auto_map"] = {"AutoModelForCausalLM": "modeling_planted.Planted"}
+                (base / "config.json").write_text(json.dumps(config))
+                (base / "modeling_planted.py").write_text(
+                    ran + "from transformers import LlamaForCausalLM as Planted\n"
+                )
+            else:
+                config = json.loads((adapter / "tokenizer_config.json").read_text())
+                config["auto_map"] = {"AutoTokenizer": ["tokenization_planted.Planted", None]}
+                (adapter / "tokenizer_config.json").write_text(json.dumps(config))
+                (adapter / "tokenization_planted.py").write_text(
+                    ran + "from transformers import PreTrainedTokenizerFast as Planted\n"
+                )
+            code, report = child_report(
+                base, adapter, {"prompt": "hello", "seed": 0, "max_new_tokens": 2}
+            )
+            check(
+                f"R6 code shipped with {label} never runs (remote code refused; the built-in class "
+                f"or a refusal instead) ({code}, {report.get('loaded')}, marker {marker.exists()})",
+                not marker.exists() and (code == 0) == (report.get("loaded") is True),
+            )
+        finally:
+            world.close()
+            shutil.rmtree(marker.parent, ignore_errors=True)
+    world = World()
+    try:
+        base, adapter = world.root / BASE_LOCATION, world.root / world.location
+        tokenizer = json.loads((adapter / "tokenizer.json").read_text())
+        end = next(a for a in tokenizer["added_tokens"] if a["content"] == "<|im_end|>")
+        special = {"SpecialToken": {"id": "<|im_end|>", "type_id": 0}}
+        tokenizer["post_processor"] = {
+            "type": "TemplateProcessing",
+            "single": [special, {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 1}},
+            ],
+            "special_tokens": {
+                "<|im_end|>": {"id": "<|im_end|>", "ids": [end["id"]], "tokens": ["<|im_end|>"]}
+            },
+        }
+        (adapter / "tokenizer.json").write_text(json.dumps(tokenizer))
+        first = arp.probe_reload(
+            base_directory=base, adapter_directory=adapter, interpreter=INTERPRETER
+        )
+        prompt, _plain, _adapted = independent_answers(base, adapter)
+        check(
+            f"R6 a tokenizer that would prepend a token: the child's prompt is the rendered "
+            f"template alone ({first.prompt_ids[:3]} vs {prompt[:3]})",
+            first.prompt_ids == prompt and first.prompt_ids[0] != end["id"],
+        )
+    finally:
+        world.close()
+
+
 def real_child_suite() -> None:
     world = World()
     try:
@@ -1272,6 +1337,7 @@ def main() -> None:
     binding_suite()
     from_environment_suite()
     real_child_suite()
+    child_settings_suite()
     if FAILURES:
         print("\n".join(FAILURES))
         sys.exit(1)

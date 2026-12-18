@@ -4462,6 +4462,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p1.py
       - name: Prove the final adapter reloaded on CPU over its verified base, changing the model (FTF-0716-P2)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p2.py
+      - name: Prove the tool round trip on every adapter route, the stand-in's adapter-only tool modes and the same-profile reference rule (FTF-0716-P3)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p3.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
@@ -6495,6 +6497,48 @@ jobs:
       - name: Prove the recorded preflight calibrations against the live database and route
         run: uv run python3 tests/integration/test_ftf_0703_p2_calibrations.py
 
+  factory-adapter-serving-integration:
+    # FTF-0716-P3: a factory-trained adapter served on the simulated GPU with the tool protocol. A
+    # real CPU training by the pinned Axolotl (the `axolotl` extra) is packaged, stored in the live
+    # SeaweedFS S3 API (the compose `s3` service, booted by the proof) and registered on real
+    # PostgreSQL 16 as sovra_app, materialised under the serving root, then served by the real
+    # `python -m workers.deploy serving start` with the FTF-1003 stand-in engine; the pinned vLLM
+    # engine environment is installed so the compiled argv passes the release's own serve parser.
+    needs: classify
+    if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' factory-adapter-serving-integration ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571 # postgres:16-alpine (amd64) -- same digest every prior integration job already pinned
+        env:
+          POSTGRES_USER: sovra_migrate
+          POSTGRES_PASSWORD: sovra_migrate_ci_only
+          POSTGRES_DB: sovra_ftf0716p3
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sovra_migrate -d sovra_ftf0716p3"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SOVRA_DATABASE_URL: postgresql+psycopg://sovra_migrate:sovra_migrate_ci_only@localhost:5432/sovra_ftf0716p3
+      SOVRA_APP_DB_PASSWORD: sovra_app_ci_only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+      - name: Install Python dependencies with the axolotl extra
+        run: uv sync --all-packages --frozen --extra axolotl
+      - name: Install the pinned vLLM engine environment (its own lock)
+        run: uv sync --project workers/deploy/vllm_engine --frozen
+      - name: Prove the factory adapter served on the simulated GPU with the tool round trip on its route, on SeaweedFS and PostgreSQL (FTF-0716-P3)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0716_p3_serving.py
+
   training-prepare-integration:
     # FTF-R003-P5b: `training-job prepare` then `training-job run` through the worker's own entry
     # point on real PostgreSQL 16 as sovra_app, with the dataset bytes read from the live
@@ -7529,6 +7573,7 @@ jobs:
       - training-experiment-store-integration
       - training-experiment-routes-integration
       - training-preflight-calibration-integration
+      - factory-adapter-serving-integration
       - training-prepare-integration
       - worker-heartbeat-integration
     runs-on: ubuntu-24.04

@@ -38,6 +38,8 @@ real-GPU evidence.
   tool_text        the call comes back as `<tool_call>` markup in `content` (the wrong parser)
   tool_text_auto   as tool_text, but only when `tool_choice` is "auto" (a forced call is built
                    by the engine without the parser, so only the auto request shows a wrong one)
+  adapter_<mode>   (FTF-0716-P3) the adapter routes answer tool requests as <mode> (for example
+                   adapter_tool_text_auto, adapter_tool_truncated); the base answers as `serve`
   tool_truncated   the call is cut short (finish `length`)
   tool_wrong_name  the call names another function
   tool_bad_args    the call's arguments are not the advertised schema
@@ -254,6 +256,9 @@ def main() -> None:
                     if mode == "tool_switch" and switched.exists()
                     else mode
                 )
+                if current.startswith("adapter_"):
+                    # FTF-0716-P3: only the adapter routes answer tool requests this way
+                    current = current[len("adapter_") :] if route in adapters else "serve"
                 message, finish = tool_answer(current, body)
                 self._send(200, {"id": "chatcmpl-stand-in", "model": route,
                                  "choices": [{"index": 0, "finish_reason": finish,
