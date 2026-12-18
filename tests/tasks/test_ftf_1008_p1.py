@@ -380,7 +380,7 @@ def part_c_statements() -> None:
         "failure_code='smoke_failed'" in sql
         and "smoke_evidence_sha256" not in sql.split("WHERE")[0],
     )
-    with doubles([Result(rowcount=0)]) as (_ran, audits):
+    with doubles([Result(rowcount=0), Result("ROW")]) as (ran, audits):
         lost = code_of(
             ds.transition_staging,
             Session(),
@@ -391,8 +391,27 @@ def part_c_statements() -> None:
             state="staging",
         )
     check(
-        "C: a row no longer in the observed state is state_changed, not audited",
-        lost == "state_changed" and audits == [],
+        "C: a row of this organization no longer in the observed state is state_changed, not audited",
+        lost == "state_changed"
+        and audits == []
+        and len(ran) == 2
+        and f"deployment_stagings.id = '{sid}'" in render(ran[1][1])
+        and f"deployment_stagings.organization_id = '{ORG}'" in render(ran[1][1]),
+    )
+    # FTF-1008-P2 (P1 advisory): an id this organization does not hold is not_found
+    with doubles([Result(rowcount=0), Result(None)]) as (_ran, audits):
+        unknown = code_of(
+            ds.transition_staging,
+            Session(),
+            CTX,
+            ACTOR,
+            staging_id=uuid.uuid4(),
+            observed="created",
+            state="staging",
+        )
+    check(
+        "C: an unknown (or another organization's) staging id is not_found, not audited",
+        unknown == "not_found" and audits == [],
     )
     with doubles([db_error(DBAPIError, "deployment_staging_transition_refused")]) as (_ran, audits):
         refused = code_of(
