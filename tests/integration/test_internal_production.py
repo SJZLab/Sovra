@@ -2023,6 +2023,34 @@ def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
 
 # R12: values the chart must refuse to render (a substring of the refusal it must give).
 RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
+    # FTF-H027-F7: no declared network may overlap link-local (cloud metadata 169.254.169.254) or
+    # 100.100.100.200: every egress ipBlock is built from them, so default-deny keeps metadata
+    # unreachable only while none of them contains it.
+    (
+        "the provided network 169.254.0.0/16 (link-local, cloud metadata)",
+        ["--set", "provided.network=169.254.0.0/16"],
+        "must not overlap 169.254.0.0/16",
+    ),
+    (
+        "the upload store network 169.254.169.254/32 (the metadata address itself)",
+        ["--set", "provided.objectStore.upload.network=169.254.169.254/32"],
+        "must not overlap 169.254.0.0/16",
+    ),
+    (
+        "the identity provider network 169.0.0.0/8 (it contains link-local)",
+        ["--set", "provided.identityProvider.network=169.0.0.0/8"],
+        "must not overlap 169.254.0.0/16",
+    ),
+    (
+        "the cluster service network 100.100.100.200/32 (cloud metadata)",
+        ["--set", "clusterServiceNetwork=100.100.100.200/32"],
+        "must not overlap 100.100.100.200",
+    ),
+    (
+        "the provided network 100.64.0.0/10 (it contains 100.100.100.200)",
+        ["--set", "provided.network=100.64.0.0/10"],
+        "must not overlap 100.100.100.200",
+    ),
     # FTF-H027-P3c-2 (E2): the declared browser origin is the public web origin, or no render.
     (
         "a browser origin on another port than the public web origin",
