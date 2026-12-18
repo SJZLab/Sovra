@@ -361,6 +361,7 @@ def main() -> int:
             ],
             capture_output=True,
             text=True,
+            cwd=tmp,  # a mutant that loses --shards writes into tmp, never the repository's map
         )
         data = json.loads(out.read_text()) if out.is_file() else {}
         check(
