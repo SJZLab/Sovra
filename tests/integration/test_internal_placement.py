@@ -3352,9 +3352,9 @@ def envelope_selftest() -> int:
     def judged(readings: list[Any]) -> dict[str, Any]:
         m: dict[str, Any] = {"idle": {"postgres": dict(within)}, "load": {}}
         cpu: dict[str, Any] = {}
-        judge_cpu(
-            m["load"], cpu, [{"postgres": {"cpu_percent": r, "memory_mib": 80.0}} for r in readings]
-        )
+        phase: list[Any] = [{"postgres": {"cpu_percent": r, "memory_mib": 80.0}} for r in readings]
+        phase.insert(1, {"connections": {"postgres": 12}})  # measure_live's phases carry these too
+        judge_cpu(m["load"], cpu, phase)
         m["load"]["postgres"].update(memory_mib=80.0, connections=12)
         return {"measured": m, "cpu": cpu}
 
@@ -3370,6 +3370,14 @@ def envelope_selftest() -> int:
         f"P16-F1 three consecutive samples above the ceiling: breach ({long['cpu']['postgres']['window_mean']})",
         any("cpu_percent" in b for b in envelope_breaches(long["measured"], envelope)),
     )
+    for where, run in (
+        ("at the end of the phase", [1.0, 1.0, 1.0, 210.0, 210.0, 210.0]),
+        ("at the start of the phase", [210.0, 210.0, 210.0, 1.0, 1.0, 1.0]),
+    ):
+        expect(
+            f"P16-F1 three samples above the ceiling {where}: breach (every window is judged)",
+            any("cpu_percent" in b for b in envelope_breaches(judged(run)["measured"], envelope)),
+        )
     expect(
         "P16-F1 fewer than 3 samples: the mean of what exists, never skipped",
         cpu_window_mean([300.0, 100.0]) == 200.0
