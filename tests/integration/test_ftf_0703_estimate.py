@@ -60,6 +60,7 @@ sys.path.insert(0, str(API_ROOT))
 sys.path.insert(0, str(ROOT / "tests" / "integration"))
 sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 
+import collectors_guard  # noqa: E402  (FTF-TESTXMOD-F1)
 import test_ftf_0519_p1_split_manifests as split_proof  # noqa: E402
 import test_ftf_0701_routes as routes_proof  # noqa: E402
 import test_ftf_0702_p2 as unit  # noqa: E402
@@ -95,7 +96,18 @@ def check(description: str, condition: object) -> None:
         FAILURES.append(f"FAIL [{CID}] {description}")
 
 
+#: FTF-TESTXMOD-F1: started by main(); autoproof.record_all's checks record into
+#: test_ftf_0702_p2_auto_inputs' collector, which this proof folds in here.
+_GUARD: collectors_guard.CollectorsGuard | None = None
+
+
 def _finish() -> None:
+    # Fail closed: a guard that was never started (main() not run, or `global _GUARD` lost) is a
+    # failure, never a silently skipped fold.
+    if _GUARD is None:
+        FAILURES.append(f"FAIL [{CID}] collectors guard not started (FTF-TESTXMOD-F1)")
+    else:
+        FAILURES.extend(_GUARD.foreign_failures())
     if FAILURES:
         print(f"{CID} training estimate real proof: {len(FAILURES)} of {CHECKS[0]} failed")
         for failure in FAILURES:
@@ -580,6 +592,8 @@ def section_access(env: Any, client: Any, fx: Any, foreign: Any, state: dict[str
 
 
 def main() -> None:
+    global _GUARD
+    _GUARD = collectors_guard.start(__file__)
     migration_url = split_proof._required_env("SOVRA_DATABASE_URL")
     app_password = split_proof._required_env("SOVRA_APP_DB_PASSWORD")
     result = split_proof._alembic(["upgrade", "head"], migration_url)

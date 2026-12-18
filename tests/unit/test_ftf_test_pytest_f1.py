@@ -114,6 +114,8 @@ def _run(directory: Path, *, with_conftest: bool) -> dict[tuple[str, str], tuple
         (directory / name).write_text(textwrap.dedent(body), encoding="utf-8")
     if with_conftest:
         shutil.copyfile(CONFTEST, directory / "conftest.py")
+        # FTF-TESTXMOD-F1: the conftest reads other task modules through the guard.
+        shutil.copyfile(CONFTEST.parent / "collectors_guard.py", directory / "collectors_guard.py")
     report = directory / "junit.xml"
     subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}"],
