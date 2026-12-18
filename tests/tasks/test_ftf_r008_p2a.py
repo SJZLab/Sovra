@@ -327,7 +327,9 @@ def c4_migrate_main() -> None:
         and seen.get("url") == "postgresql+psycopg://factory_migrate@db.sovra.invalid:6432/factory"
         and connect.get("host") == "db.sovra.invalid"
         and connect.get("port") == 6432
-        and seen["statements"] == 3,
+        # CONNECT, limit and password for each runtime role (FTF-R008-P3c: the API's, the
+        # workers' and the upload sweeper's).
+        and seen["statements"] == 9,
         seen,
     )
     seen.clear()

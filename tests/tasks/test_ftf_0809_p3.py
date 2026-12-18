@@ -19,7 +19,7 @@ workers/training/__main__.py (`device-lease sweep`):
      lease or device); unwritable = exit 3; each pass is bounded by SIGALRM at 5 x --every.
   B  --every bounds 10..3600 pinned; the live caller wires the probe and the lease store.
 infra/internal (compose `orphan-sweeper`, factory/run.sh `sweeper`, sweeper.sh, sweeper_health.py):
-  I  the service runs the role with sovra_app only, the liveness file on its own tmpfs, the
+  I  the service runs the role with sovra_worker only (FTF-R008-P3c), the liveness file on its own tmpfs, the
      healthcheck reads it; nothing depends on its health; the role dispatch and the health script.
   M  each pin RED on its mutant.
 
@@ -728,10 +728,11 @@ def section_i() -> None:
     env = svc.get("environment", {})
     check(
         "I1",
-        "the service runs the sweeper role as sovra_app, with its own secret only",
+        "the service runs the sweeper role as sovra_worker (FTF-R008-P3c), with its own secret only",
         env.get("SOVRA_FACTORY_ROLE") == "sweeper"
-        and env.get("SOVRA_DATABASE_URL") == "postgresql+psycopg://sovra_app@postgres:5432/factory"
-        and svc.get("secrets") == ["sovra_db_sovra_app"]
+        and env.get("SOVRA_DATABASE_URL")
+        == "postgresql+psycopg://sovra_worker@postgres:5432/factory"
+        and svc.get("secrets") == ["sovra_db_sovra_worker"]
         and svc.get("user") == "10001:10001"
         and svc.get("networks") == ["data"],
     )
@@ -769,11 +770,11 @@ def section_i() -> None:
     sweeper_sh = (ROOT / "infra/internal/factory/sweeper.sh").read_text(encoding="utf-8")
     check(
         "I6",
-        "run.sh dispatches the sweeper role; sweeper.sh reads only sovra_app's secret and execs the "
+        "run.sh dispatches the sweeper role; sweeper.sh reads only sovra_worker's secret and execs the "
         "long-lived local sweep",
         'sweeper) exec /bin/sh "$here/sweeper.sh" ;;' in run_sh
         and sweeper_sh.count("/run/secrets/") == 1
-        and "PGPASSWORD=$(secret sovra_db_sovra_app)\n" in sweeper_sh
+        and "PGPASSWORD=$(secret sovra_db_sovra_worker)\n" in sweeper_sh
         and "exec python -m workers.training device-lease sweep --passes 100000" in sweeper_sh
         and '--every "${SOVRA_SWEEP_EVERY_SECONDS:-60}"' in sweeper_sh
         and 100000 <= sw.MAX_PASSES,

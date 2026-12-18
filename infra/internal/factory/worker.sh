@@ -1,7 +1,8 @@
 #!/bin/sh
 # FTF-R008-P1b -- a Factory worker command: `worker.sh training|evaluation <command> [args]` runs
 # `python -m workers.<kind> <command>` (each worker is a command-line job its supervisor starts,
-# not a daemon). It connects to Postgres as `sovra_app` and to the Factory's own SeaweedFS instance
+# not a daemon). It connects to Postgres as `sovra_worker` (FTF-R008-P3c: the workers no longer
+# hold the API's grants) and to the Factory's own SeaweedFS instance
 # with the factory identity. Credentials are read from Docker secret files into this process's
 # environment only, under the names the workers read; none is in the image, a URL or a log.
 set -eu
@@ -22,7 +23,7 @@ training | evaluation) ;;
 	exit 2
 	;;
 esac
-PGPASSWORD=$(secret sovra_db_sovra_app)
+PGPASSWORD=$(secret sovra_db_sovra_worker)
 access=$(secret sovra_s3_factory_access_key)
 key=$(secret sovra_s3_factory_secret_key)
 SOVRA_STORAGE_S3_ACCESS_KEY=$access

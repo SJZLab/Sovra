@@ -76,7 +76,10 @@ MOUNT_PATH = "/etc/sovra/boundary.json"
 MOUNT_SOURCE = "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}"
 FACTORY_DOCKERFILE = "infra/internal/factory/Dockerfile"
 # Every Factory product service that makes outbound calls carries the boundary.
-CARRIERS = frozenset({"factory-api", "training-worker", "evaluation-worker", "orphan-sweeper"})
+# FTF-R008-P3c: the upload sweeper too (its database engine and its S3 client are both routed).
+CARRIERS = frozenset(
+    {"factory-api", "training-worker", "evaluation-worker", "orphan-sweeper", "upload-sweeper"}
+)
 # Built from the Factory image but not carriers, each with the reason (stated in the PR):
 # one-shot setup jobs whose clients are not routed (migrate.py's psycopg, buckets.py's boto3);
 # they are covered at the network level only (the internal `data` network, no route out).

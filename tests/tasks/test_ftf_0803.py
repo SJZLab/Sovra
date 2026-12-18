@@ -824,6 +824,7 @@ INTERNAL_SERVICES = frozenset(
         "factory-migrate",
         "factory-buckets",
         "upload-bucket",
+        "upload-sweeper",
         "factory-api",
         "factory-web",
         "training-worker",
@@ -833,7 +834,14 @@ INTERNAL_SERVICES = frozenset(
     }
 )
 INTERNAL_PRODUCTS = frozenset(
-    {"evaluation-worker", "factory-api", "factory-web", "orphan-sweeper", "training-worker"}
+    {
+        "evaluation-worker",
+        "factory-api",
+        "factory-web",
+        "orphan-sweeper",
+        "training-worker",
+        "upload-sweeper",
+    }
 )
 # FTF-H027-P3b: the committed boundary manifest, read-only, in every Factory product service
 # that makes outbound calls; an operator points SOVRA_BOUNDARY_MANIFEST at their own copy.
@@ -856,6 +864,7 @@ INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
     (INTERNAL_COMPOSE, "upload-bucket"): (UPLOAD_CA_MOUNT,),
     (INTERNAL_COMPOSE, "training-worker"): (BOUNDARY_MOUNT_RAW,),
     (INTERNAL_COMPOSE, "orphan-sweeper"): (BOUNDARY_MOUNT_RAW,),
+    (INTERNAL_COMPOSE, "upload-sweeper"): (BOUNDARY_MOUNT_RAW, UPLOAD_CA_MOUNT),
     (INTERNAL_COMPOSE, "evaluation-worker"): (BOUNDARY_MOUNT_RAW,),
     (INTERNAL_COMPOSE, "postgres"): (
         ("bind", "./postgres/pg_hba.conf", "/etc/sovra/pg_hba.conf", True),
@@ -932,6 +941,7 @@ INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
     (INTERNAL_COMPOSE, "upload-bucket"): (UPLOAD_CA_MOUNT,),
     (INTERNAL_COMPOSE, "training-worker"): (BOUNDARY_MOUNT_RESOLVED,),
     (INTERNAL_COMPOSE, "orphan-sweeper"): (BOUNDARY_MOUNT_RESOLVED,),
+    (INTERNAL_COMPOSE, "upload-sweeper"): (BOUNDARY_MOUNT_RESOLVED, UPLOAD_CA_MOUNT),
     (INTERNAL_COMPOSE, "evaluation-worker"): (BOUNDARY_MOUNT_RESOLVED,),
     (INTERNAL_COMPOSE, "postgres"): (
         ("bind", "infra/internal/postgres/pg_hba.conf", "/etc/sovra/pg_hba.conf", True),
@@ -1191,6 +1201,21 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
             "volumes",
         }
     ),
+    # FTF-R008-P3c: plain keys only (no profile, device, pid, tmpfs or healthcheck: a failed sweep
+    # ends the process, so its state is the restart count).
+    (INTERNAL_COMPOSE, "upload-sweeper"): frozenset(
+        {
+            "build",
+            "depends_on",
+            "dns",
+            "environment",
+            "networks",
+            "restart",
+            "secrets",
+            "user",
+            "volumes",
+        }
+    ),
 }
 # FTF-H027-P3c-3a (Control-plane ruling 2026-12-09): the services built from the Factory's own
 # images, and the one reused engine on a network that is not internal (the upload store's front
@@ -1205,6 +1230,7 @@ INTERNAL_DNS_SERVICES = frozenset(
         "training-worker",
         "evaluation-worker",
         "orphan-sweeper",
+        "upload-sweeper",
         "upload-bucket",
         "seaweedfs-upload",
     }
@@ -1232,6 +1258,8 @@ INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "training-worker"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"data"}),
+    # FTF-R008-P3c: Postgres (data) and the upload store (upload), nothing else
+    (INTERNAL_COMPOSE, "upload-sweeper"): frozenset({"data", "upload"}),
     (INTERNAL_COMPOSE, "vllm"): frozenset({"control"}),
 }
 FRONT_DOOR_NETWORKS = {
@@ -1273,6 +1301,9 @@ INFRA_SECRETS: dict[tuple[str, str], frozenset[str]] = {
             "sovra_s3_upload_api_secret_key",
             "sovra_s3_upload_reader_access_key",
             "sovra_s3_upload_reader_secret_key",
+            # FTF-R008-P3c: the upload sweeper's own identity
+            "sovra_s3_upload_sweeper_access_key",
+            "sovra_s3_upload_sweeper_secret_key",
         }
     ),
     (INTERNAL_COMPOSE, "upload-bucket"): frozenset(
@@ -1319,7 +1350,13 @@ INFRA_SECRETS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "temporal-schema"): frozenset({"sovra_db_temporal"}),
     (INTERNAL_COMPOSE, "temporal"): frozenset({"sovra_db_temporal"}),
     (INTERNAL_COMPOSE, "factory-migrate"): frozenset(
-        {"sovra_db_factory_migrate", "sovra_db_sovra_app"}
+        {
+            "sovra_db_factory_migrate",
+            "sovra_db_sovra_app",
+            # FTF-R008-P3c: migrate.py applies each restricted role's password
+            "sovra_db_sovra_worker",
+            "sovra_db_sovra_upload_sweeper",
+        }
     ),
     (INTERNAL_COMPOSE, "factory-buckets"): frozenset(
         {"sovra_s3_factory_access_key", "sovra_s3_factory_secret_key"}
@@ -1359,7 +1396,7 @@ PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "factory-web"): frozenset(),
     (INTERNAL_COMPOSE, "training-worker"): frozenset(
         {
-            "sovra_db_sovra_app",
+            "sovra_db_sovra_worker",
             "sovra_s3_factory_access_key",
             "sovra_s3_factory_secret_key",
             # FTF-0715-P3: the adapter package key, the training worker's own
@@ -1368,13 +1405,21 @@ PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
     ),
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset(
         {
-            "sovra_db_sovra_app",
+            "sovra_db_sovra_worker",
             "sovra_evaluation_sse_c_key",
             "sovra_s3_factory_access_key",
             "sovra_s3_factory_secret_key",
         }
     ),
-    (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"sovra_db_sovra_app"}),
+    (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"sovra_db_sovra_worker"}),
+    # FTF-R008-P3c: its own database role and its own upload-store identity, nothing else
+    (INTERNAL_COMPOSE, "upload-sweeper"): frozenset(
+        {
+            "sovra_db_sovra_upload_sweeper",
+            "sovra_s3_upload_sweeper_access_key",
+            "sovra_s3_upload_sweeper_secret_key",
+        }
+    ),
 }
 # product service -> every interpolated value it may hold: field path -> exact literal
 PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
@@ -1414,6 +1459,10 @@ PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
         "volumes.0.source": "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}",
         "environment.SOVRA_SWEEP_ORGANIZATIONS": "${SOVRA_SWEEP_ORGANIZATIONS:-}",
         "environment.SOVRA_SWEEP_EVERY_SECONDS": "${SOVRA_SWEEP_EVERY_SECONDS:-60}",
+    },
+    (INTERNAL_COMPOSE, "upload-sweeper"): {
+        "volumes.0.source": "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}",
+        "environment.SOVRA_UPLOAD_SWEEP_EVERY_SECONDS": "${SOVRA_UPLOAD_SWEEP_EVERY_SECONDS:-900}",
     },
 }
 FRONT_DOOR_PORTS_RAW: dict[tuple[str, str], list[object]] = {
@@ -1489,6 +1538,7 @@ INTERNAL_BUILDS_RAW: dict[str, object] = {
     "training-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
     "evaluation-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
     "orphan-sweeper": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "upload-sweeper": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
 # resolved: the context is the repository root (made absolute before comparing)
 INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
@@ -1504,6 +1554,7 @@ INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
     "training-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
     "evaluation-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
     "orphan-sweeper": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "upload-sweeper": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
 # FTF-R008-P1-F1 (P1a-1): an internal network of this file is exactly internal AND gateway-isolated,
 # so the host has no address on the bridge and cannot reach a store directly; no IPv6 (enable_ipv6
@@ -1544,6 +1595,8 @@ INTERNAL_TOP_SECRETS = {
     "sovra_db_superuser": {"environment": "SOVRA_DB_SUPERUSER_PASSWORD"},
     "sovra_db_factory_migrate": {"environment": "SOVRA_DB_FACTORY_MIGRATE_PASSWORD"},
     "sovra_db_sovra_app": {"environment": "SOVRA_DB_SOVRA_APP_PASSWORD"},
+    "sovra_db_sovra_worker": {"environment": "SOVRA_DB_SOVRA_WORKER_PASSWORD"},
+    "sovra_db_sovra_upload_sweeper": {"environment": "SOVRA_DB_SOVRA_UPLOAD_SWEEPER_PASSWORD"},
     "sovra_db_temporal": {"environment": "SOVRA_DB_TEMPORAL_PASSWORD"},
     "sovra_db_mlflow": {"environment": "SOVRA_DB_MLFLOW_PASSWORD"},
     "sovra_db_argilla": {"environment": "SOVRA_DB_ARGILLA_PASSWORD"},
@@ -1555,6 +1608,8 @@ INTERNAL_TOP_SECRETS = {
     "sovra_s3_upload_api_secret_key": {"environment": "SOVRA_S3_UPLOAD_API_SECRET_KEY"},
     "sovra_s3_upload_reader_access_key": {"environment": "SOVRA_S3_UPLOAD_READER_ACCESS_KEY"},
     "sovra_s3_upload_reader_secret_key": {"environment": "SOVRA_S3_UPLOAD_READER_SECRET_KEY"},
+    "sovra_s3_upload_sweeper_access_key": {"environment": "SOVRA_S3_UPLOAD_SWEEPER_ACCESS_KEY"},
+    "sovra_s3_upload_sweeper_secret_key": {"environment": "SOVRA_S3_UPLOAD_SWEEPER_SECRET_KEY"},
     "sovra_mlflow_admin_password": {"environment": "SOVRA_MLFLOW_ADMIN_PASSWORD"},
     "sovra_mlflow_factory_password": {"environment": "SOVRA_MLFLOW_FACTORY_PASSWORD"},
     "sovra_mlflow_flask_secret_key": {"environment": "SOVRA_MLFLOW_FLASK_SECRET_KEY"},

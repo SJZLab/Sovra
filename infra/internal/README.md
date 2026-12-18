@@ -127,7 +127,7 @@ The placement runs with the private boundary enforced. `boundary.json` is the co
 | `review` | `argilla-server:6900` | `data` + `review` + `control` (10.231.0.0/22) |
 | `secrets` | none (FTF-H027-P3c-3b): no Factory process calls OpenBao in this placement, and none joins its network | |
 
-**Which processes enforce it.** These services read the manifest at `/etc/sovra/boundary.json` (`SOVRA_PRIVATE_BOUNDARY`): `factory-api`, `training-worker`, `evaluation-worker` and `orphan-sweeper`. The manifest is mounted read-only from `${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}`.
+**Which processes enforce it.** These services read the manifest at `/etc/sovra/boundary.json` (`SOVRA_PRIVATE_BOUNDARY`): `factory-api`, `training-worker`, `evaluation-worker`, `orphan-sweeper` and `upload-sweeper`. The manifest is mounted read-only from `${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}`.
 
 **Which ones do not.** Some containers are covered at the network level only:
 - The one-shot setup jobs: `factory-migrate` (psycopg), `factory-buckets` and `upload-bucket` (boto3). Their clients are not routed.
@@ -135,7 +135,7 @@ The placement runs with the private boundary enforced. `boundary.json` is the co
 
 ### Name resolution (FTF-H027-P3c-3a)
 
-No Factory process resolves a public name. Every service built from the Factory's own images (`factory-api`, `factory-web`, `factory-migrate`, `factory-buckets`, `upload-bucket`, `training-worker`, `evaluation-worker`, `orphan-sweeper`) sets `dns: ["127.0.0.1"]`. Docker's embedded resolver still answers the placement's own service names; every other name is forwarded to the container's own loopback, where nothing listens, so a public name gets no answer and no query leaves the container. No resolver service is added.
+No Factory process resolves a public name. Every service built from the Factory's own images (`factory-api`, `factory-web`, `factory-migrate`, `factory-buckets`, `upload-bucket`, `training-worker`, `evaluation-worker`, `orphan-sweeper`, `upload-sweeper`) sets `dns: ["127.0.0.1"]`. Docker's embedded resolver still answers the placement's own service names; every other name is forwarded to the container's own loopback, where nothing listens, so a public name gets no answer and no query leaves the container. No resolver service is added.
 
 - **Provided hosts.** The identity provider and the LiteLLM gateway must resolve without DNS: name them by IP address. A hosts entry (`extra_hosts`) on a Factory service is refused by the static proofs (`tests/tasks/test_ftf_0803.py`, `tests/tasks/test_ftf_h027p3c3a.py`), because it is another way to resolve a name.
 - **Do not remove the option from a Factory service.** `factory-api` and `factory-web` join `edge`, the one network that is not internal; without the option the engine forwards their lookups to the host's resolvers.
@@ -183,11 +183,28 @@ Build the report in the same image (`python -m app.services.zero_egress_qualific
 
 A manifest that does not load stops every process that reads it, and each refused operation records one content-free event, `boundary_manifest_invalid` (the code only: no path, no manifest text).
 
+## Database roles: the API, the workers and the upload sweeper (FTF-R008-P3c)
+
+Each Factory process connects to the `factory` database as its own role; only the API holds the API's grants.
+
+| Process | Role | Secret (compose env var) |
+|---|---|---|
+| `factory-api` | `sovra_app` (migration 0001) | `sovra_db_sovra_app` (`SOVRA_DB_SOVRA_APP_PASSWORD`) |
+| `training-worker`, `evaluation-worker`, `orphan-sweeper` | `sovra_worker` (migration 0069) | `sovra_db_sovra_worker` (`SOVRA_DB_SOVRA_WORKER_PASSWORD`) |
+| `upload-sweeper` | `sovra_upload_sweeper` (migration 0069) | `sovra_db_sovra_upload_sweeper` (`SOVRA_DB_SOVRA_UPLOAD_SWEEPER_PASSWORD`) |
+
+- **Grants are declared, not discovered.** `packages/security/worker_role_grants.py` (`ROLE_GRANTS`) lists every privilege each restricted role holds; migration 0069 grants exactly that set. `sovra_worker` reads and appends what the worker commands use and updates only lease, heartbeat and reconciliation columns. It holds nothing on the API-only tables (memberships, reviews, gateway policy, component bindings and the rest). `sovra_upload_sweeper` may SELECT only the id, tenant and expiry columns of the two tables that date an upload. Neither role holds DELETE.
+- **Both roles are NOSUPERUSER, NOBYPASSRLS and NOINHERIT, and members of nothing.** Row-level security binds them exactly as it binds the API.
+- **Passwords are applied at deploy time.** 0069 creates the roles with no password, so a role cannot log in until its placement supplies one. `factory-migrate` grants each role CONNECT, sets its connection limit (`sovra_worker` 20, `sovra_upload_sweeper` 2) and applies its password from its own secret on every run, so a rotated secret takes effect on the next run.
+- **Downgrade.** `alembic downgrade 0068_gateway_alias_bindings` refuses while either role has a session. Stop the workers and the upload sweeper first.
+
+**The upload sweeper** (`upload-sweeper`, always up) runs one sweep every `SOVRA_UPLOAD_SWEEP_EVERY_SECONDS` (default 900, from 60 to 3600). Each sweep aborts the multipart uploads whose session has expired (Section 67.5: at most 24 hours) and keeps every other upload. It uses its own identity on the upload store: read, list and write on `sovra-uploads` only. SeaweedFS lists multipart uploads only for Read and aborts them only for Write, and its actions cannot be narrowed below one bucket. So this identity's separation is its own credentials and its single bucket, not a narrower action set. Its database role is what keeps it away from upload metadata. A sweep that fails, cannot date an upload, or ends its page budget early stops the container with the sweep's own exit code, and the restart count shows it. `SOVRA_UPLOAD_SWEEP_ONCE=1` runs a single sweep and exits with that sweep's code, for an operator's own scheduler.
+
 ## The dataset upload store (FTF-R008-P2c-U)
 
 Browsers upload dataset parts straight to object storage with presigned URLs; the API never proxies object bytes. Publishing the Factory's own store to browsers is refused (Control-plane ruling, 2026-12-09), so uploads go to their own SeaweedFS instance, `seaweedfs-upload`, the **third front door**:
 
-- **One bucket, two identities, no Factory identity.** It holds only the bucket `sovra-uploads`, which its start script creates through its own loopback master (no identity has Admin). Its identities are declared in `seaweedfs/upload-s3-identity.json` (inventoried by `scripts/data_exposure_check.py`): `upload-api` (the API, the single writer: read, list and write on `sovra-uploads` only) and `upload-reader` (read and list on `sovra-uploads` only, for the training mount). Their keys are the secrets `SOVRA_S3_UPLOAD_API_ACCESS_KEY`, `SOVRA_S3_UPLOAD_API_SECRET_KEY`, `SOVRA_S3_UPLOAD_READER_ACCESS_KEY` and `SOVRA_S3_UPLOAD_READER_SECRET_KEY`. The Factory's own identity is refused at this door.
+- **One bucket, three identities, no Factory identity.** (FTF-R008-P3c added the upload sweeper's: its own credentials, read, list and write on `sovra-uploads` only.) It holds only the bucket `sovra-uploads`, which its start script creates through its own loopback master (no identity has Admin). Its identities are declared in `seaweedfs/upload-s3-identity.json` (inventoried by `scripts/data_exposure_check.py`): `upload-api` (the API, the single writer: read, list and write on `sovra-uploads` only) and `upload-reader` (read and list on `sovra-uploads` only, for the training mount). Their keys are the secrets `SOVRA_S3_UPLOAD_API_ACCESS_KEY`, `SOVRA_S3_UPLOAD_API_SECRET_KEY`, `SOVRA_S3_UPLOAD_READER_ACCESS_KEY` and `SOVRA_S3_UPLOAD_READER_SECRET_KEY`. The Factory's own identity is refused at this door.
 - **Unsigned requests are refused for every verb.** The only thing a browser can do is PUT the part of a presigned URL: bound to one object key, one method (PUT), one part number and its length, and valid for at most 300 seconds (`PRESIGN_MAX_EXPIRES_SECONDS`), never past the upload session's own expiry.
 - **CORS answers the web origin only.** The one-shot `upload-bucket` writes the bucket's CORS rule on every start with the API's identity: `PUT` from exactly `SOVRA_PUBLIC_WEB_ORIGIN`, no wildcard. It reads the rule back and fails, stopping the API's start, if it is anything else.
 - **TLS, one name.** The store serves S3 over TLS only, with a certificate from the placement's SeaweedFS CA (`seaweedfs-tls`) naming `seaweedfs-upload`. The browser and the API use that one name, because a presigned URL signs its host. The API reaches it on the internal network `upload`. **The browser's machine must resolve `seaweedfs-upload` to the front door address and trust that CA** (in the volume `seaweedfs_upload_ca`, file `ca.pem`), or use the organization's DNS and PKI.
