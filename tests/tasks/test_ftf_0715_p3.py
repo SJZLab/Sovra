@@ -613,6 +613,9 @@ def _job(base_id: uuid.UUID, *, facts: bool = True, tokenizer: bool = True) -> J
         renderer=prepared.chat_renderer,
         splits=case.splits(),
         base_facts=recorded,
+        # FTF-H014-P2: the fingerprint's revision is the base facts' own when they are recorded.
+        tokenizer_revision=(recorded or {}).get("tokenizer_revision")
+        or case.config.doc["tokenizer"]["revision"],
     )
     source = p1.t2.synthetic_output(p1.scratch("syn") / "output")
     if tokenizer:
