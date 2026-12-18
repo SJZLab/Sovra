@@ -554,6 +554,22 @@ class _FailingAuditFlush(_Session):
             raise RuntimeError("the audit write failed")
 
 
+class _ConstraintFlush(_Session):
+    """The row insert refused by a named constraint, as psycopg reports it (`orig.diag`)."""
+
+    def __init__(self, constraint: str) -> None:
+        super().__init__()
+        self.constraint = constraint
+
+    def flush(self) -> None:
+        from types import SimpleNamespace
+
+        from sqlalchemy.exc import IntegrityError
+
+        orig = SimpleNamespace(diag=SimpleNamespace(constraint_name=self.constraint))
+        raise IntegrityError("INSERT", {}, orig)  # type: ignore[arg-type]
+
+
 class _InterruptedFlush(_Session):
     def flush(self) -> None:
         raise KeyboardInterrupt
@@ -655,6 +671,22 @@ def outage_problems() -> list[str]:
             {},
         ),
         (
+            "the display name taken (FTF-H012-F3: 409, as target create answers it)",
+            _kv(),
+            _ConstraintFlush("uq_dataset_source_connections_project_id_display_name"),
+            (409, {"detail": "display_name_taken"}),
+            True,
+            {},
+        ),
+        (
+            "another constraint refusing the row (still a server error, never a conflict)",
+            _kv(),
+            _ConstraintFlush("ck_dataset_source_connections_source_type"),
+            (500, None),
+            True,
+            {},
+        ),
+        (
             "nothing to store, the row write failing (no delete: nothing was written)",
             _kv(),
             _FailingFlush(),
@@ -712,6 +744,34 @@ def outage_problems() -> list[str]:
                 found.append(f"backend {label}: a delete with nothing stored ({deletes})")
             if answer is not None and not backend.requests and change.get("credential", 1):
                 found.append(f"backend {label}: the secret manager was never asked")
+        # FTF-H012-F3: another constraint's refusal propagates as itself (never swallowed into a
+        # different server error)
+        from sqlalchemy.exc import IntegrityError
+
+        backend = _Backend(_kv())
+        sessions.append(_ConstraintFlush("ck_dataset_source_connections_source_type"))
+        app = FastAPI()
+        app.include_router(
+            routes.build_dataset_source_connection_router(
+                lambda: None,  # type: ignore[arg-type,return-value]
+                principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                secret_manager_config_factory=backend.config,
+            )
+        )
+        propagated: str | None = None
+        try:
+            TestClient(app, raise_server_exceptions=True).post(
+                f"/api/v1/organizations/{org}/projects/{project}/dataset-sources", json=_REQUEST
+            )
+        except IntegrityError:
+            propagated = "IntegrityError"
+        except Exception as exc:  # noqa: BLE001 -- any other error is the finding
+            propagated = type(exc).__name__
+        finally:
+            backend.close()
+        if propagated != "IntegrityError":
+            found.append(f"another constraint's refusal surfaced as {propagated}")
         # the same create with the backend up: stored and inserted with the request's own values
         backend = _Backend(_kv())
         sessions.append(_Session())

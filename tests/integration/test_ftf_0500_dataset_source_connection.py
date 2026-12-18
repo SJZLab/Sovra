@@ -28,6 +28,7 @@ FTF-H012-F2, on the same real services: create with OpenBao unreachable (nothing
 configured address) and with OpenBao refusing the Factory's token (a real read-only policy, 403)
 answers 503 `secret_manager_unavailable`; a create whose real row insert fails after both secrets
 reached the real OpenBao (a taken display name) leaves no secret path behind; no row in any case.
+FTF-H012-F3: that taken display name answers 409 `display_name_taken`, as target create does.
 
 Requires a real Postgres reachable at `SOVRA_DATABASE_URL` (the migration
 owner role) plus `SOVRA_APP_DB_PASSWORD`, and a `bao` (or `vault`-API-
@@ -845,7 +846,13 @@ def _run_checks(migration_url: str, app_password: str) -> None:
         "FTF-H012-F2",
         f"a create whose row insert fails after both secrets were written leaves no secret in "
         f"the real OpenBao ({r.status}, new paths {sorted(after - before)})",
-        r.status >= 500 and after == before and rows_named("prod-support-bucket") == 1,
+        after == before and rows_named("prod-support-bucket") == 1,
+    )
+    check(
+        "FTF-H012-F3",
+        f"... and that taken display name answers 409 display_name_taken, as target create does "
+        f"({r.status} {r.body[:80]!r})",
+        r.status == 409 and json.loads(r.body) == {"detail": "display_name_taken"},
     )
 
     # -- grant-surface: the restricted sovra_app role cannot DELETE a

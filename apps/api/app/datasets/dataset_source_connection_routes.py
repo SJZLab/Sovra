@@ -38,6 +38,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -91,6 +92,7 @@ DATASET_SOURCE_ROLES: frozenset[Role] = frozenset(
 
 _COLLECTION_PATH = "/api/v1/organizations/{organization_id}/projects/{project_id}/dataset-sources"
 _ITEM_PATH = _COLLECTION_PATH + "/{connection_id}"
+_DISPLAY_NAME_UNIQUE = "uq_dataset_source_connections_project_id_display_name"
 _AUTHORIZE_PATH = _ITEM_PATH + "/authorize"
 
 
@@ -267,6 +269,14 @@ def build_dataset_source_connection_router(
             # same pair ingestion start answers `secret_manager_unavailable`
             # (dataset_source_ingestion_service.py `_resolve`). No row was written.
             raise HTTPException(status_code=503, detail="secret_manager_unavailable") from exc
+        except IntegrityError as exc:
+            # FTF-H012-F3: the display name is already used in this project (the unique
+            # constraint), as target connection create answers it; the create removed any secret
+            # it had stored. Any other constraint is still a server error, never a conflict.
+            diag = getattr(exc.orig, "diag", None)
+            if getattr(diag, "constraint_name", None) == _DISPLAY_NAME_UNIQUE:
+                raise HTTPException(status_code=409, detail="display_name_taken") from exc
+            raise
         except DatasetSourceConnectionConfigInvalidError as exc:
             # FTF-H012-P5-F1: the validator's own code (source_config_invalid or
             # trace_time_range_invalid), exactly what the ingestion start answers for the same
