@@ -84,6 +84,71 @@ def check(description: str, condition: bool) -> None:
             sys.exit(1)
 
 
+def publication_named(job: Path, result: dict[str, Any]) -> bool:
+    """FTF-R003-P4-F3: the receipt names the publication by hash -- read only once the run says
+    COMPLETED and the publication exists. A run that did not complete has no publication to hash:
+    the check fails, the proof never crashes on a missing file."""
+    if result.get("status") != "COMPLETED":
+        return False
+    publication = job / "publication.json"
+    if not publication.is_file():
+        return False
+    receipt = result.get("receipt")
+    return isinstance(receipt, dict) and receipt.get("publication_sha256") == t2.sha(publication)
+
+
+def publication_named_suite() -> None:
+    import tempfile
+
+    job = Path(tempfile.mkdtemp(prefix="ftfr003p4f3-"))
+
+    def named(result: dict[str, Any]) -> object:
+        try:
+            return publication_named(job, result)
+        except Exception as exc:  # noqa: BLE001 -- a crash is the fault this suite pins
+            return exc
+
+    cases: list[tuple[str, dict[str, Any]]] = [
+        ("a FAILED run, no publication", {"status": "FAILED", "receipt": {}}),
+        ("a BLOCKED run, no publication", {"status": "BLOCKED"}),
+        (
+            "a run claiming COMPLETED with no publication",
+            {"status": "COMPLETED", "receipt": {"publication_sha256": "x"}},
+        ),
+        (
+            "a status that only resembles COMPLETED",
+            {"status": "completed", "receipt": {"publication_sha256": "x"}},
+        ),
+    ]
+    for label, result in cases:
+        check(
+            f"F3: {label} -> not named, never a crash ({named(result)!r})", named(result) is False
+        )
+    (job / "publication.json").write_text('{"generation": 1}', "ascii")
+    digest = t2.sha(job / "publication.json")
+    check(
+        "F3: a COMPLETED run whose receipt names the publication's hash -> named",
+        named({"status": "COMPLETED", "receipt": {"publication_sha256": digest}}) is True,
+    )
+    wrong: list[tuple[str, dict[str, Any]]] = [
+        ("another hash", {"status": "COMPLETED", "receipt": {"publication_sha256": "0" * 64}}),
+        ("no receipt", {"status": "COMPLETED"}),
+        ("a receipt that is not an object", {"status": "COMPLETED", "receipt": [digest]}),
+        (
+            "the right hash on a run that did not complete",
+            {"status": "FAILED", "receipt": {"publication_sha256": digest}},
+        ),
+    ]
+    for label, result in wrong:
+        check(f"F3: {label} -> not named ({named(result)!r})", named(result) is False)
+    (job / "publication.json").unlink()
+    (job / "publication.json").mkdir()
+    check(
+        "F3: a publication path that is not a file -> not named, never a crash",
+        named({"status": "COMPLETED", "receipt": {"publication_sha256": digest}}) is False,
+    )
+
+
 def expect(label: str, action: Callable[[], object], code: str, reason: str | None = None) -> None:
     try:
         action()
@@ -672,16 +737,16 @@ def run_suite() -> None:
         and type(receipt.get("final_loss")) is float
         and receipt.get("gpu_indices") == [],
     )
-    publication = job / "publication.json"
     check(
         "the receipt names the published artifact by its manifest hash",
         receipt.get("artifact_manifest_sha256")
         == sv._publish(job / "output", None).manifest_sha256,
     )
     check(
-        "the receipt names the publication by hash",
-        receipt.get("publication_sha256") == t2.sha(publication),
+        "the receipt names the publication by hash (read only after COMPLETED)",
+        publication_named(job, result),
     )
+    publication = job / "publication.json"
     check("the trainer was launched once", len(launches(record)) == 1)
     check(
         "every supervised child's process group was recorded for this lease, holder and epoch "
@@ -1884,6 +1949,7 @@ def main() -> None:
     logging.disable(logging.CRITICAL)
     # Cheapest first: under the mutation gate the first failed check ends the run.
     store_suite()
+    publication_named_suite()
     wiring_suite()
     edges_suite()
     lease_suite()

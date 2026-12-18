@@ -80,8 +80,8 @@ def main() -> None:
         and receipt.get("training_config_sha256") == compiled.training_config_sha256,
     )
     check(
-        "the receipt names the publication by hash",
-        receipt.get("publication_sha256") == task.t2.sha(job / "publication.json"),
+        "the receipt names the publication by hash (read only after COMPLETED)",
+        task.publication_named(job, result),
     )
     beats = len(store.beats)
     check(
