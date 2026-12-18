@@ -567,9 +567,11 @@ def probe_suite() -> None:
         f"A2: READINESS_CODES is exactly every code a round trip refuses with ({sorted(refused ^ tcv.READINESS_CODES)})",
         tcv.READINESS_CODES == refused and len(refused) >= 10,
     )
-    kept = tcv.ToolCallReadinessProbe(
-        _Inner([waiting, ready, ready]), 512, _Check(["tool_call_truncated", "tool_call_in_text"])
-    )  # type: ignore[arg-type]
+    kept_inner, kept_check = (
+        _Inner([waiting, ready, ready]),
+        _Check(["tool_call_truncated", "tool_call_in_text"]),
+    )
+    kept = tcv.ToolCallReadinessProbe(kept_inner, 512, kept_check)  # type: ignore[arg-type]
     seen = [kept.probe("e", BASE, KEY) for _ in range(1)]
     before = kept.last_code
     seen += [kept.probe("e", BASE, KEY) for _ in range(2)]
