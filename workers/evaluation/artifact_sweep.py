@@ -87,6 +87,16 @@ def _artifact_key(organization_id: uuid.UUID) -> re.Pattern[str]:
     )
 
 
+def _run_key(key: str) -> str:
+    """The run key an artifact's file name starts with (`<run key>.<kind>.json`)."""
+    return key.rsplit("/", 1)[1].split(".", 1)[0]
+
+
+def _newest(times: list[datetime | None]) -> datetime | None:
+    """A run's newest write, or None when any of its times is unreadable (never old enough)."""
+    return None if any(t is None for t in times) else max(t for t in times if t is not None)
+
+
 def _last_modified(entry: dict[str, Any]) -> datetime | None:
     text = entry.get("LastModified")
     if not isinstance(text, str) or not text:
@@ -161,25 +171,20 @@ def sweep_orphan_artifacts(
     for entry in listed:
         key = entry.get("Key")
         if isinstance(key, str) and pattern.fullmatch(key):
-            run_key = key.rsplit("/", 1)[1].split(".", 1)[0]
-            groups.setdefault(run_key, []).append(_last_modified(entry))
+            groups.setdefault(_run_key(key), []).append(_last_modified(entry))
             if f"s3://{storage.bucket}/{key}" in referenced:
-                recorded_groups.add(run_key)
-    newest = {
-        run_key: None if any(t is None for t in times) else max(times)  # type: ignore[type-var]
-        for run_key, times in groups.items()
-    }
+                recorded_groups.add(_run_key(key))
+    newest = dict(zip(groups, map(_newest, groups.values()), strict=True))
     counts = {"referenced": 0, "within_grace": 0, "not_an_artifact": 0, "deleted": 0}
     for entry in listed:
         key = entry.get("Key")
         if not isinstance(key, str) or not pattern.fullmatch(key):
             counts["not_an_artifact"] += 1
             continue
-        run_key = key.rsplit("/", 1)[1].split(".", 1)[0]
-        if run_key in recorded_groups:
+        if _run_key(key) in recorded_groups:
             counts["referenced"] += 1
             continue
-        written = newest[run_key]
+        written = newest[_run_key(key)]
         if written is None or written > cutoff:
             counts["within_grace"] += 1  # an unreadable time is never old enough
             continue

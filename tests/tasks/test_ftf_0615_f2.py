@@ -376,13 +376,28 @@ def part_sweep() -> None:
     object.__setattr__(storage, "bucket", "sovra-evaluation")
 
     def session(rows: Any) -> Any:
+        """A session over case rows `(uri, uri)` (this organization's) or `(org, uri, uri)`, which
+        applies the query's own organization predicate, so a reader that filtered wrongly sees
+        another organization's rows."""
+
+        def execute(_self: Any, query: Any) -> Any:
+            compiled = query.compile()
+            sql, params = str(compiled), compiled.params
+            want = next(v for k, v in params.items() if k.startswith("organization_id"))
+            full = [r if len(r) == 3 else (org, *r) for r in rows]
+            if "organization_id = " in sql:
+                kept = [r[1:] for r in full if r[0] == want]
+            elif "organization_id != " in sql:
+                kept = [r[1:] for r in full if r[0] != want]
+            else:
+                kept = [r[1:] for r in full]
+            return type("R", (), {"all": lambda _s: kept})()
+
         @contextlib.contextmanager
         def open_session() -> Any:
             if isinstance(rows, BaseException):
                 raise rows
-            yield type(
-                "S", (), {"execute": lambda self, q: type("R", (), {"all": lambda s: rows})()}
-            )()
+            yield type("S", (), {"execute": execute})()
 
         return open_session
 
@@ -428,7 +443,11 @@ def part_sweep() -> None:
         check(
             "SWEEP",
             f"(e) {label}: blocked {code}, nothing deleted ({got.document()})",
-            got.status == "blocked" and got.code == code and not s3.deleted and got.deleted == 0,
+            got.status == "blocked"
+            and got.code == code
+            and not s3.deleted
+            and got.deleted == 0
+            and got.listed == (0 if fail == "list" else 5),
         )
     s3 = _SweepS3(objects)
     s3.fail = "delete"
@@ -438,7 +457,8 @@ def part_sweep() -> None:
         f"(e) a delete that fails stops the sweep, blocked, visible ({got.document()})",
         got.status == "blocked"
         and got.code == sw.CODE_STORAGE_UNAVAILABLE
-        and orphan in s3.objects,
+        and orphan in s3.objects
+        and got.listed == 5,
     )
     for grace in (sw.GRACE_FLOOR_SECONDS - 1, 3600, 0):
         s3 = _SweepS3(objects)
@@ -480,6 +500,65 @@ def part_sweep() -> None:
         "SWEEP",
         "a run a recorded row references is kept whole",
         rec_a in s3.objects and rec_b in s3.objects,
+    )
+    # another organization's row naming this organization's object is not this organization's
+    mine = key(org)
+    s3 = _SweepS3({mine: old})
+    got = sw.sweep_orphan_artifacts(
+        storage, session([(other, f"s3://sovra-evaluation/{mine}", None)]), org, now=now, client=s3
+    )
+    check(
+        "SWEEP",
+        f"the rows read are this organization's only ({got.document()})",
+        mine not in s3.objects,
+    )
+    # an object written exactly at the cutoff is past it; a later one is not
+    at, after = key(org), key(org)
+    cut = now - timedelta(seconds=sw.GRACE_FLOOR_SECONDS)
+    s3 = _SweepS3({at: cut.isoformat(), after: (cut + timedelta(seconds=1)).isoformat()})
+    sw.sweep_orphan_artifacts(storage, session([]), org, now=now, client=s3)
+    check(
+        "SWEEP",
+        "written exactly at the cutoff: deleted; a second later: kept",
+        at not in s3.objects and after in s3.objects,
+    )
+    # malformed listing entries are kept and never crash the sweep
+    odd = _SweepS3({})
+    odd.list_objects_page = lambda bucket, *, prefix, token="": (  # type: ignore[method-assign]
+        [{"Key": 5, "LastModified": old}, {"Key": key(org), "LastModified": 5}, {"Key": key(org)}],
+        None,
+    )
+    got = sw.sweep_orphan_artifacts(storage, session([]), org, now=now, client=odd)
+    check(
+        "SWEEP",
+        f"a non-text key, a non-text or missing time: kept, counted, no crash ({got.document()})",
+        (got.status, got.not_an_artifact, got.within_grace, got.deleted) == ("swept", 1, 2, 0),
+    )
+    check(
+        "SWEEP",
+        "the result document carries every count",
+        sw.SweepResult("swept", None, 7, 1, 2, 3, 1).document()
+        == {
+            "status": "swept",
+            "code": None,
+            "listed": 7,
+            "referenced": 1,
+            "within_grace": 2,
+            "not_an_artifact": 3,
+            "deleted": 1,
+        },
+    )
+    # a run split across list pages, its fresh artifact on the later page: kept whole
+    split = uuid.uuid4().hex
+    early = f"organizations/{org}/evaluation-case-artifacts/{'0' * 8}-0000-4000-8000-{'0' * 12}/{split}.raw_output.json"
+    late = f"organizations/{org}/evaluation-case-artifacts/{'f' * 8}-ffff-4fff-8fff-{'f' * 12}/{split}.tool_trace.json"
+    filler = {key(org): old for _ in range(4)}
+    s3 = _SweepS3({early: old, late: fresh, **filler}, page=2)
+    got = sw.sweep_orphan_artifacts(storage, session([]), org, now=now, client=s3)
+    check(
+        "SWEEP",
+        f"a run split across pages, its fresh artifact on the last page: kept whole ({len(s3.prefixes)} pages, {got.document()})",
+        early in s3.objects and late in s3.objects and len(s3.prefixes) == 3 and got.deleted == 4,
     )
     many = {key(org): old for _ in range(7)}
     s3 = _SweepS3(many, page=2)
@@ -546,6 +625,19 @@ def part_list_page() -> None:
         "an empty listing",
         client(empty)[0].list_objects_page("bkt", prefix="p/") == ([], None),
     )
+    check(
+        "LIST",
+        "a body that is no listing at all",
+        client("<x>text</x>")[0].list_objects_page("bkt", prefix="p/") == ([], None),
+    )
+    for given, following in (("t1", "T1"), ("T1", "t1")):
+        body = two.replace("<NextContinuationToken>t2", f"<NextContinuationToken>{following}")
+        page, token = client(body)[0].list_objects_page("bkt", prefix="p/", token=given)
+        check(
+            "LIST",
+            f"tokens are opaque and case-sensitive: {given!r} then {following!r} advances",
+            token == following,
+        )
     for label, body in (
         (
             "truncated with no token",
@@ -565,6 +657,104 @@ def part_list_page() -> None:
         )
 
 
+def part_cli() -> None:
+    """FTF-0615-F2-D: `python -m workers.evaluation sweep-artifacts` (the sweep itself replaced)."""
+    import base64
+    import contextlib
+    import io
+    import json as _json
+
+    from workers.evaluation import __main__ as cli
+    from workers.evaluation import artifact_sweep as sw
+
+    org = uuid.uuid4()
+    s3_env = {
+        "SOVRA_EVALUATION_S3_ENDPOINT": "http://127.0.0.1:9",
+        "SOVRA_EVALUATION_S3_BUCKET": "sovra-evaluation",
+        "SOVRA_EVALUATION_S3_ACCESS_KEY": "a",
+        "SOVRA_EVALUATION_S3_SECRET_KEY": "b",
+        "SOVRA_EVALUATION_S3_SSE_C_KEY": base64.b64encode(b"k" * 32).decode(),
+    }
+    calls: list[dict[str, Any]] = []
+    outcome = {"result": sw.SweepResult("swept", None, 3, 1, 1, 0, 1)}
+    real = sw.sweep_orphan_artifacts
+
+    def fake(storage: Any, open_session: Any, organization_id: Any, **kw: Any) -> Any:
+        calls.append({"bucket": storage.bucket, "org": organization_id, **kw})
+        return outcome["result"]
+
+    def run(argv: list[str], environ: dict[str, str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv, environ)
+        return code, out.getvalue(), err.getvalue()
+
+    sw.sweep_orphan_artifacts = fake
+    try:
+        base = ["sweep-artifacts", "--organization-id", str(org)]
+        code, out, err = run(base, dict(s3_env))
+        check(
+            "CLI",
+            f"no database URL: a usage error, exit 2 ({code}, {err!r})",
+            code == 2 and "SOVRA_DATABASE_URL" in err and not calls,
+        )
+        code, out, _ = run(base, {"SOVRA_DATABASE_URL": "sqlite://"})
+        check(
+            "CLI",
+            f"no evaluation store configured: blocked, exit 3 ({code}, {out!r})",
+            code == 3
+            and _json.loads(out)["code"] == "case_artifact_storage_not_configured"
+            and not calls,
+        )
+        env = {"SOVRA_DATABASE_URL": "sqlite://", **s3_env}
+        code, out, _ = run(base, env)
+        check(
+            "CLI",
+            f"a sweep: exit 0, the result document printed, the floor as the default grace ({code}, {calls})",
+            code == 0
+            and _json.loads(out) == outcome["result"].document()
+            and calls[-1]["grace_seconds"] == sw.GRACE_FLOOR_SECONDS
+            and calls[-1]["org"] == org
+            and calls[-1]["bucket"] == "sovra-evaluation",
+        )
+        run([*base, "--grace-seconds", "200000"], env)
+        check("CLI", "a grace given is passed on", calls[-1]["grace_seconds"] == 200000)
+        outcome["result"] = sw.SweepResult("blocked", sw.CODE_STORE_UNAVAILABLE)
+        code, out, _ = run(base, env)
+        check(
+            "CLI",
+            f"a blocked sweep: exit 3 ({code})",
+            code == 3 and _json.loads(out)["status"] == "blocked",
+        )
+    finally:
+        sw.sweep_orphan_artifacts = real
+    seen: list[str] = []
+    original = cli.run_development_suite_command
+    cli.run_development_suite_command = lambda args, environ: (
+        seen.append(args.command) or (0, {"ok": 1})
+    )
+    try:
+        ids = ["--organization-id", str(org), "--project-id", str(org), "--suite-id", str(org)]
+        rest = [
+            "--model-version-id",
+            str(org),
+            "--adapter",
+            "a",
+            "--expected-source-fingerprint",
+            "f",
+        ]
+        more = ["--tenant-namespace", "t", "--bridge-run-id", "b", "--max-steps", "1"]
+        last = ["--case-seconds", "1", "--run-seconds", "1", "--allowed-tool", "x"]
+        code, out, _ = run(["run-development-suite", *ids, *rest, *more, *last], {})
+        check(
+            "CLI",
+            f"run-development-suite still reaches its own command ({seen})",
+            seen == ["run-development-suite"] and code == 0,
+        )
+    finally:
+        cli.run_development_suite_command = original
+
+
 def main() -> None:
     part_gateway_blocked()
     part_gateway_logic()
@@ -572,6 +762,7 @@ def main() -> None:
     part_loop_state()
     part_sweep()
     part_list_page()
+    part_cli()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)
