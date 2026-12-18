@@ -45,6 +45,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+# FTF-TEST-TMPDIR-F1: this suite's own ftf* scratch directories are removed at exit.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tmp_scope  # noqa: E402, F401
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
