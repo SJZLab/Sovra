@@ -372,6 +372,18 @@ export const REVIEW_ERRORS: Record<
     next_en: "Try again in a few minutes.",
     next_ar: "حاول مجددًا بعد بضع دقائق.",
   },
+  argilla_capacity_exhausted: {
+    en: "Too many review requests are running right now. Nothing was changed.",
+    ar: "يجري الآن عدد كبير جدًا من طلبات المراجعة. لم يتغير شيء.",
+    next_en: "Wait a few seconds, then try again.",
+    next_ar: "انتظر بضع ثوانٍ ثم حاول مرة أخرى.",
+  },
+  reviewer_identity_pending: {
+    en: "Your reviewer account is still being set up. Nothing was saved yet.",
+    ar: "لا يزال حساب المراجع الخاص بك قيد الإعداد. لم يُحفظ شيء بعد.",
+    next_en: "Wait a few seconds, then send your decision again.",
+    next_ar: "انتظر بضع ثوانٍ ثم أرسل قرارك مرة أخرى.",
+  },
   argilla_rejected: {
     en: "Argilla refused the change.",
     ar: "رفض Argilla التغيير.",
