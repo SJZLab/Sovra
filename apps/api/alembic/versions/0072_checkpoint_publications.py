@@ -42,8 +42,8 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "0072_checkpoint_publications"
-# The Control plane assigns the number and the order (0069 to 0071 are in open pull requests); it
-# re-points this to the head it merges after.
+# Chains on main's head when re-homed (0073; the number is the Control plane's, so 0072 follows
+# 0073): the Control plane re-points this to whatever head it merges after.
 down_revision = "0073_deployment_stagings"
 branch_labels = None
 depends_on = None
