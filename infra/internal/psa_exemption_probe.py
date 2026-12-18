@@ -195,6 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.service_account,
             args.image,
             args.priority_class,
+            runner=_run,
             users=args.as_user,
         )
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
