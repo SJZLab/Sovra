@@ -46,7 +46,7 @@ import {
   type UiError,
   useFocusNext,
   accessError,
-  isDatabaseBusy,
+  isServerFailure,
   serverError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
@@ -532,7 +532,7 @@ function replyError(lead: string, reply: Reply, locale: Locale): UiError {
   if (access) return { ...access, message: `${lead} ${access.message}` };
   // FTF-LOOP-2-T-W: a busy database is the shared busy text (wait a few seconds), never "not
   // recognised" with the raw code. Every other answer keeps this screen's wording.
-  if (!(code && Object.hasOwn(REASON_MESSAGES, code)) && isDatabaseBusy(reply.status, code)) {
+  if (!(code && Object.hasOwn(REASON_MESSAGES, code)) && isServerFailure(reply.status)) {
     const server = serverError(reply.status, code, locale);
     return { ...server, message: `${lead} ${server.message}` };
   }
@@ -722,7 +722,7 @@ function Inner({
         // A retry whose first request did land: the role IS revoked. Show that state, not an error.
         attempt.current = null;
         setOutcome({ kind: "notice", text: "alreadyRevoked", role: a.role });
-      } else if (isDatabaseBusy(reply.status, code)) {
+      } else if (isServerFailure(reply.status)) {
         // FTF-LOOP-2-T-W: a busy database (503, its transaction rolled back) changed nothing: keep
         // the attempt -- an assign retry reuses its key and replays, a revoke retry
         // that did land answers role_not_assigned (shown as revoked above) -- and offer retry.

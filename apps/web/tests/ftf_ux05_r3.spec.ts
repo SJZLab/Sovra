@@ -19,7 +19,7 @@ import { ModelToArtifactMappingUI } from "../components/artifact-capabilities/mo
 import { CostProfileSearchPanel } from "../components/cost-and-model-search/costprofile_schema_ui";
 import { ModelCatalogUI } from "../components/litellm-gateway/model_catalog_ui";
 import { AlertMessage } from "../components/ui/AlertMessage";
-import type { RecoveryKind } from "../components/ui/errors";
+import { serverError, type RecoveryKind } from "../components/ui/errors";
 import { phrase } from "../components/ui/phrases";
 
 const API = "http://localhost:8000";
@@ -1319,11 +1319,22 @@ describe("1301 has a way to re-run a failed search", () => {
 
 describe("faults the independent reviewer found GREEN", () => {
   test("R3-F03 the alert message is isolated in <bdi>", async () => {
-    stub({ method: "GET", path: PROJECTS_PATH, status: 503, body: { detail: "בדיקה" } });
+    // FTF-LOOP-2-T-W2: a 5xx shows the shared server text (still in its <bdi>), never the server's
+    // detail; the server's own detail is isolated on a non-5xx answer (400).
+    stub({ method: "GET", path: PROJECTS_PATH, status: 400, body: { detail: "בדיקה" } });
     renderCatalog("en");
     fireEvent.click(screen.getByTestId("load-projects-button"));
     await waitFor(() => expect(screen.getByTestId("projects-error")).toBeTruthy());
     expect(screen.getByTestId("projects-error").querySelector("bdi")?.textContent).toBe("בדיקה");
+    cleanup();
+    stub({ method: "GET", path: PROJECTS_PATH, status: 503, body: { detail: "בדיקה" } });
+    renderCatalog("en");
+    fireEvent.click(screen.getByTestId("load-projects-button"));
+    await waitFor(() => expect(screen.getByTestId("projects-error")).toBeTruthy());
+    expect(screen.getByTestId("projects-error").querySelector("bdi")?.textContent).toBe(
+      serverError(503, "בדיקה", "en").message,
+    );
+    expect(screen.getByTestId("projects-error").textContent).not.toContain("בדיקה");
   });
 
   test("R3-F17/F18 the Arabic 'why' texts of the new empty states", async () => {

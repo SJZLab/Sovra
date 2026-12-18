@@ -166,7 +166,7 @@ import {
   useSingleFlight,
   type UiError,
   accessError,
-  isDatabaseBusy,
+  isServerFailure,
   serverError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
@@ -285,7 +285,7 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
       const access = accessError(body.detail, locale);
       if (access) return access;
       // FTF-LOOP-2-T-W: a busy database is the shared busy text, never the raw code.
-      if (isDatabaseBusy(response.status, body.detail)) {
+      if (isServerFailure(response.status)) {
         return serverError(response.status, body.detail, locale);
       }
       return uiError(body.detail, kind);

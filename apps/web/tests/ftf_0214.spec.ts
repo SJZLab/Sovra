@@ -27,6 +27,7 @@ import {
   probeUrl,
   projectsListUrl,
 } from "../components/litellm-gateway/model_catalog_ui";
+import { serverError } from "../components/ui";
 
 const API_BASE = "http://localhost:8000";
 const ORG_ID = "11111111-1111-1111-1111-111111111111";
@@ -634,9 +635,11 @@ test("UX05 round 2: a raw backend error detail is treated as data (wrapped, no c
     }),
   );
   const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+  // FTF-LOOP-2-T-W2: a 5xx is no longer the backend's string but the shared server text, so the
+  // raw-data rule is pinned on a non-5xx answer (400), and the 5xx on the shared Arabic text.
   fetchMock.mockResolvedValueOnce({
     ok: false,
-    status: 500,
+    status: 400,
     json: async () => ({ detail: "boom" }),
   });
   fireEvent.click(screen.getByTestId("load-projects-button"));
@@ -646,6 +649,20 @@ test("UX05 round 2: a raw backend error detail is treated as data (wrapped, no c
   // longer claims a `lang` for text whose language is the backend's choice, not this component's.
   expect(errorParagraph.textContent).toBe("boom");
   expect(errorParagraph.getAttribute("lang")).toBeNull();
+
+  fetchMock.mockResolvedValueOnce({
+    ok: false,
+    status: 500,
+    json: async () => ({ detail: "boom" }),
+  });
+  fireEvent.click(screen.getByTestId("load-projects-button"));
+  const server = serverError(500, "boom", "ar");
+  await waitFor(() =>
+    expect(screen.getByTestId("projects-error").textContent).toBe(server.message),
+  );
+  expect(screen.getByTestId("projects-error-recovery").textContent).toBe(server.recoveryText);
+  expect(screen.getByTestId("projects-error").getAttribute("lang")).toBeNull();
+  expect(screen.getByTestId("projects-error").textContent).not.toContain("boom");
 });
 
 test("UX05 round 2: opening the confirm dialog moves focus off the disabled-to-be trigger and into the dialog (WAI-ARIA Alert Dialog Pattern)", async () => {

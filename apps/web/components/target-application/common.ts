@@ -4,7 +4,7 @@
  * sibling `strings_*.ts` file; this file owns only the mechanism.
  */
 import { rbacText } from "../ui/rbac";
-import { isDatabaseBusy, resolveLocale, serverFailureText, type Locale } from "../ui";
+import { isServerFailure, resolveLocale, serverFailureText, type Locale } from "../ui";
 
 export type CatalogueEntry = { readonly en: string; readonly ar: string };
 
@@ -102,7 +102,7 @@ export function failureMessage(failure: Failure, locale: Locale | string = "en")
       if (failure.status === 401) return failureWord("unauthenticated", locale);
       if (failure.status === 403) return failureWord("forbidden", locale);
       // FTF-LOOP-2-T-W: a busy database says so (the shared text); any other 5xx is unchanged.
-      if (isDatabaseBusy(failure.status, failure.detail)) {
+      if (isServerFailure(failure.status)) {
         return serverFailureText(failure.status, failure.detail, resolveLocale(locale));
       }
       if (failure.status >= 500) return failureWord("server", locale, { status: failure.status });

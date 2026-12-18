@@ -114,7 +114,7 @@ import {
   useSingleFlight,
   type UiError,
   accessError,
-  isDatabaseBusy,
+  isServerFailure,
   serverError,
 } from "../ui";
 import { dirFor, phrase, PHRASES, resolveLocale, type Locale } from "../ui/phrases";
@@ -225,7 +225,7 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
       if (access) return access;
       const key = ERROR_PHRASE_KEYS[body.detail as keyof typeof ERROR_PHRASE_KEYS];
       // FTF-LOOP-2-T-W: a busy database is the shared busy text, never the raw code.
-      if (!key && isDatabaseBusy(response.status, body.detail)) {
+      if (!key && isServerFailure(response.status)) {
         return serverError(response.status, body.detail, locale);
       }
       // An unrecognized code is raw backend data (its language is the backend's choice, not this
