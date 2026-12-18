@@ -772,6 +772,45 @@ def outage_problems() -> list[str]:
             backend.close()
         if propagated != "IntegrityError":
             found.append(f"another constraint's refusal surfaced as {propagated}")
+        # FTF-H012-F4: a rename refused by the display-name unique constraint is 409; any other
+        # constraint propagates as itself (the update's database work replaced by its refusal)
+        from types import SimpleNamespace
+
+        for constraint, expected in (
+            ("uq_dataset_source_connections_project_id_display_name", "409 display_name_taken"),
+            ("ck_dataset_source_connections_security_classification", "IntegrityError"),
+        ):
+
+            def refused(*_a: Any, _name: str = constraint, **_k: Any) -> Any:
+                orig = SimpleNamespace(diag=SimpleNamespace(constraint_name=_name))
+                raise IntegrityError("UPDATE", {}, orig)  # type: ignore[arg-type]
+
+            restore = _swap(routes, "update_dataset_source_connection", refused)
+            sessions.append(_Session())
+            app = FastAPI()
+            app.include_router(
+                routes.build_dataset_source_connection_router(
+                    lambda: None,  # type: ignore[arg-type,return-value]
+                    principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                    role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                    secret_manager_config_factory=lambda: None,
+                )
+            )
+            try:
+                reply = TestClient(app, raise_server_exceptions=True).patch(
+                    f"/api/v1/organizations/{org}/projects/{project}/dataset-sources/"
+                    f"{uuid.uuid4()}",
+                    json={"display_name": "taken"},
+                )
+                got = f"{reply.status_code} {reply.json().get('detail')}"
+            except IntegrityError:
+                got = "IntegrityError"
+            except Exception as exc:  # noqa: BLE001 -- any other error is the finding
+                got = type(exc).__name__
+            finally:
+                restore()
+            if got != expected:
+                found.append(f"a rename refused by {constraint}: {got}, not {expected}")
         # the same create with the backend up: stored and inserted with the request's own values
         backend = _Backend(_kv())
         sessions.append(_Session())

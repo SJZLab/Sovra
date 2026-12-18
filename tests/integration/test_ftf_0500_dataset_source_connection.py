@@ -29,6 +29,7 @@ configured address) and with OpenBao refusing the Factory's token (a real read-o
 answers 503 `secret_manager_unavailable`; a create whose real row insert fails after both secrets
 reached the real OpenBao (a taken display name) leaves no secret path behind; no row in any case.
 FTF-H012-F3: that taken display name answers 409 `display_name_taken`, as target create does.
+FTF-H012-F4: renaming another source to a taken display name answers the same 409, unchanged.
 
 Requires a real Postgres reachable at `SOVRA_DATABASE_URL` (the migration
 owner role) plus `SOVRA_APP_DB_PASSWORD`, and a `bao` (or `vault`-API-
@@ -853,6 +854,43 @@ def _run_checks(migration_url: str, app_password: str) -> None:
         f"... and that taken display name answers 409 display_name_taken, as target create does "
         f"({r.status} {r.body[:80]!r})",
         r.status == 409 and json.loads(r.body) == {"detail": "display_name_taken"},
+    )
+    # FTF-H012-F4: renaming another source to that taken name is 409 too, and changes nothing
+    with _running_app(router_with(bao_config)) as base_url:
+        made = _request(
+            base_url,
+            "POST",
+            collection_path(org1_id, project1_id),
+            principal=org1_mle,
+            payload={
+                "source_type": "upload",
+                "display_name": "h012-f4-other",
+                "allowed_purposes": ["training"],
+                "security_classification": "internal",
+            },
+        )
+        other_id = json.loads(made.body)["id"]
+        r = _request(
+            base_url,
+            "PATCH",
+            item_path(org1_id, project1_id, other_id),
+            principal=org1_mle,
+            payload={"display_name": "prod-support-bucket"},
+        )
+        kept = json.loads(
+            _request(
+                base_url, "GET", item_path(org1_id, project1_id, other_id), principal=org1_mle
+            ).body
+        )
+    check(
+        "FTF-H012-F4",
+        f"a rename to a taken display name answers 409 display_name_taken and changes nothing "
+        f"({made.status}; {r.status} {r.body[:80]!r}; kept {kept.get('display_name')!r})",
+        made.status == 201
+        and r.status == 409
+        and json.loads(r.body) == {"detail": "display_name_taken"}
+        and kept.get("display_name") == "h012-f4-other"
+        and rows_named("prod-support-bucket") == 1,
     )
 
     # -- grant-surface: the restricted sovra_app role cannot DELETE a
