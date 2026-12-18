@@ -18,8 +18,9 @@ checkpoints every 4 steps.
     validation files only (Law 12). The trainer trained on exactly the compiled rows (A4): the
     manifest's train row count is the split's served count, the trainer's own train dataset
     (the preflight child's `train_rows`) holds that many rows, and the run's global step, the
-    trainer state's and its `max_steps` are ceil(ceil(rows / micro batch) / accumulation) x
-    epochs from the compiled config, the trainer state reporting that micro batch.
+    trainer state's and its `max_steps` are Axolotl's ceil(rows x epochs / (micro batch x
+    accumulation)) from the compiled config, whose three values must be the experiment's own, the
+    trainer state reporting that micro batch.
   - A5: L2 and L3 run whenever L1 left a completed first run with checkpoint 4, whatever else L1
     judged; when it left none, each section that could not run is reported as a failure naming
     it, so a red L1 never hides the checks that did not run.
@@ -355,6 +356,23 @@ def section_first_run(job: Job) -> dict[int, float] | None:
         config.get("gradient_accumulation_steps"),
         config.get("num_epochs"),
     )
+    # The compiled values are the code under test: they must be the experiment's own choice (its
+    # stored config, an independent source), or a compile that maps them wrong would pass here.
+    chosen = (getattr(live.experiment, "config_json", None) or {}).get("hyperparameters", {})
+    check(
+        f"L1 the compiled micro batch, accumulation and epochs are the experiment's "
+        f"({micro}, {accumulate}, {epochs} vs {chosen.get('micro_batch_size')}, "
+        f"{chosen.get('gradient_accumulation_steps')}, {chosen.get('epochs')})",
+        micro is not None
+        and (micro, accumulate, epochs)
+        == (
+            chosen.get("micro_batch_size"),
+            chosen.get("gradient_accumulation_steps"),
+            chosen.get("epochs"),
+        ),
+    )
+    # Axolotl's own step count (`axolotl.utils.trainer.calculate_total_num_steps`, no sample
+    # packing, one device): ceil(rows x epochs / (micro batch x accumulation)), set as max_steps.
     expected: int | None = None
     if (
         type(compiled) is int
@@ -363,13 +381,13 @@ def section_first_run(job: Job) -> dict[int, float] | None:
         and type(epochs) is int
         and min(compiled, micro, accumulate, epochs) > 0
     ):
-        expected = math.ceil(math.ceil(compiled / micro) / accumulate) * epochs
+        expected = math.ceil(compiled * epochs / (micro * accumulate))
     check(
         f"L1 the trainer stepped through exactly the compiled rows: global_step "
         f"{receipt.get('global_step')} (trainer_state {state.get('global_step')}, max_steps "
         f"{state.get('max_steps')}, batch {state.get('train_batch_size')}) == "
-        f"ceil(ceil({compiled} rows / micro batch {micro}) / accumulation {accumulate}) x "
-        f"{epochs} epoch(s) = {expected}",
+        f"ceil({compiled} rows x {epochs} epoch(s) / (micro batch {micro} x accumulation "
+        f"{accumulate})) = {expected}",
         expected is not None
         and state.get("train_batch_size") == micro
         and receipt.get("global_step") == expected
