@@ -16,6 +16,11 @@ R  the routes at run time: the binding is read inside a session, resolved with n
    re-checked inside a new one; a changed binding answers 409 `argilla_binding_changed` from
    respond, reconcile, sync_reviewers and create_queue before any write; list_items never
    re-checks; both routers state the code as 409.
+W  the response's own write transaction: `submit_review_response(before_write=...)` runs the
+   guard on the very session that locked the item and later inserts the row, after the lock and
+   before the Argilla write; a guard that refuses leaves Argilla, the rows and the audit
+   untouched. respond passes `require_binding_unchanged` as that guard: an edit committed after
+   the route's own re-check (a deterministic interleaving) is still refused 409 before the write.
 
 No database required. Run: python3 tests/tasks/test_ftf_loop2n1_f2.py
 """
@@ -313,8 +318,9 @@ def part_r() -> None:
         events.append(("resolve", state["depth"]))
         return SimpleNamespace(transport=lambda k=None: k, binding_id=uuid.UUID(int=95))
 
-    def recheck(*_a: Any) -> None:
+    def recheck(*a: Any) -> None:
         events.append(("recheck", state["depth"]))
+        state["recheck_session"] = a[0]
         if state["changed"]:
             raise xr.OwnerApiError("argilla_binding_changed")
 
@@ -340,6 +346,7 @@ def part_r() -> None:
         "_owner_client": lambda _e: "owner-client",
         "_converge_reviewer": wrote,
         "reconcile_review_queue": wrote,
+        "submit_review_response": wrote,
         "ArgillaReviewApi": lambda transport: transport,
     }
     saved = {name: getattr(qr, name) for name in replaced}
@@ -381,6 +388,31 @@ def part_r() -> None:
                 and r.json() == {"detail": "argilla_binding_changed"}
                 and events == [("read", 1), ("resolve", 0), ("recheck", 1)],
             )
+        # A deterministic interleaving: the binding is edited AFTER the route's own re-check and
+        # before the response's write; the guard inside the write transaction still refuses it.
+        state["changed"] = False
+
+        def interleaved_submit(*_a: Any, **kw: Any) -> Any:
+            state["changed"] = True  # the edit commits now
+            guard = kw.get("before_write")
+            if guard is not None:
+                guard("write-transaction")
+            events.append(("argilla_write", state["depth"]))
+            raise AssertionError("the Argilla write ran after a changed binding")
+
+        qr._converge_reviewer = lambda *_a, **_k: None
+        qr.submit_review_response = interleaved_submit
+        events.clear()
+        r = sends["respond"]()
+        check(
+            "R",
+            f"respond with the binding edited after its own re-check: {r.status_code} "
+            f"{r.text[:60]}; {events}; last re-check on {state.get('recheck_session')!r}",
+            r.status_code == 409
+            and r.json() == {"detail": "argilla_binding_changed"}
+            and ("argilla_write", 0) not in events
+            and state.get("recheck_session") == "write-transaction",
+        )
         events.clear()
         state["changed"] = False
         r = client.get(f"{base}/{queue_id}/items")
@@ -400,10 +432,83 @@ def part_r() -> None:
     )
 
 
+def part_w() -> None:
+    import importlib.util
+
+    from app.reviews import review_export_routes as _xr
+    from app.reviews import review_queue_store as _store
+
+    xr: Any = _xr
+    store: Any = _store
+    spec = importlib.util.spec_from_file_location(
+        "r006_p2", ROOT / "tests/tasks/test_ftf_r006_p2.py"
+    )
+    assert spec is not None and spec.loader is not None
+    p2: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(p2)
+
+    seen: list[tuple[int, str]] = []
+    with p2.env_of(records=3) as env:
+        queue = p2.ready_queue(env)
+        alice = env.reviewer("alice")
+        real_execute = store.execute_tenant_scoped  # the env's own, installed when it started
+
+        def recording(session: Any, org: Any, statement: Any, params: Any = None) -> Any:
+            seen.append((id(session), str(statement)))
+            return real_execute(session, org, statement, params)
+
+        store.execute_tenant_scoped = recording
+        try:
+            guarded: list[Any] = []
+
+            def guard(session: Any) -> None:
+                guarded.append((id(session), len(p2.writes(env.server)), len(seen)))
+
+            before = len(p2.writes(env.server))
+            env.respond(queue.id, p2.rid(env, 0), alice, "accept", "", before_write=guard)
+            sid, writes_then, at = guarded[0] if guarded else (None, None, 0)
+            locked = [i for i, sql in seen[:at] if "FOR UPDATE" in sql]
+            inserted = [i for i, sql in seen[at:] if "INSERT INTO review_responses" in sql]
+            check(
+                "W",
+                f"the guard runs once on the write transaction's own session, after the item lock "
+                f"and before the Argilla write (writes then {writes_then}, before {before})",
+                len(guarded) == 1
+                and locked[-1:] == [sid]
+                and inserted == [sid]
+                and writes_then == before
+                and len(p2.writes(env.server)) > before,
+            )
+
+            def refuse(_session: Any) -> None:
+                raise xr.OwnerApiError("argilla_binding_changed")
+
+            rows = env.sql("SELECT count(*) FROM review_responses")[0][0]
+            audits, before = len(env.audits), len(p2.writes(env.server))
+            got = _outcome(
+                lambda: env.respond(
+                    queue.id, p2.rid(env, 1), alice, "accept", "", before_write=refuse
+                )
+            )
+            check(
+                "W",
+                f"a refusing guard: {got}; Argilla writes {len(p2.writes(env.server)) - before}, "
+                f"rows {env.sql('SELECT count(*) FROM review_responses')[0][0] - rows}, audits "
+                f"{len(env.audits) - audits}",
+                got == "argilla_binding_changed"
+                and len(p2.writes(env.server)) == before
+                and env.sql("SELECT count(*) FROM review_responses")[0][0] == rows
+                and len(env.audits) == audits,
+            )
+        finally:
+            store.execute_tenant_scoped = real_execute
+
+
 def main() -> int:
     part_s()
     part_b()
     part_r()
+    part_w()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

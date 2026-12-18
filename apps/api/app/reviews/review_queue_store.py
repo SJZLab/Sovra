@@ -818,9 +818,15 @@ def submit_review_response(
     reviewer_api_factory: Callable[[str], ArgillaReviewApi],
     openbao_config: OpenBaoConfig,
     request_id: str,
+    before_write: Callable[[Session], None] | None = None,
 ) -> ReviewResponseRecord:
     """Records one reviewer's decision. `expected_version` is 0 for a first response and the
-    stored `row_version` for a change; anything else is `review_version_conflict`."""
+    stored `row_version` for a change; anything else is `review_version_conflict`.
+
+    `before_write(session)` runs inside the write transaction -- the item locked, the reviewer
+    re-authorized, the version checked -- immediately before the Argilla write, so whatever it
+    verifies (FTF-LOOP2N-1-F2: the scope's Argilla binding, share-locked) cannot change before
+    the write; an exception from it rolls the transaction back and nothing reaches Argilla."""
     if (
         not _is_uuid(queue_id)
         or type(expected_version) is not int
@@ -929,6 +935,8 @@ def submit_review_response(
         current_version = 0 if current is None else current[2]
         if expected_version != current_version:
             raise ReviewQueueError("review_version_conflict")
+        if before_write is not None:
+            before_write(session)
         try:
             written = _write_argilla_response(
                 reviewer_api,

@@ -710,6 +710,8 @@ def build_review_queue_router(
         except OwnerApiError as exc:
             return _error(exc.code)
         assert openbao_config is not None  # endpoint_of refuses a missing OpenBao
+        assert binding is not None  # endpoint_of refuses a missing binding
+        snapshot: ArgillaBinding = binding
         client = _owner_client(endpoint)
         try:
             refused = _converge_reviewer(
@@ -738,7 +740,12 @@ def build_review_queue_router(
                 reviewer_api_factory=lambda key: ArgillaReviewApi(endpoint.transport(key)),
                 openbao_config=openbao_config,
                 request_id=uuid.uuid4().hex,
+                # FTF-LOOP2N-1-F2: the binding re-read inside the response's own write
+                # transaction, share-locked until the Argilla write commits.
+                before_write=lambda write: require_binding_unchanged(write, context, snapshot),
             )
+        except OwnerApiError as exc:
+            return _error(exc.code)
         except ReviewQueueError as exc:
             return _error(exc.code)
         except ArgillaClientError as exc:

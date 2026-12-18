@@ -691,14 +691,15 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
   - create_queue, respond, reconcile, sync_reviewers and create_export write, so they re-check the binding (`resolve_for_write`) in a short session before their first write;
   - list_items only reads, so it does not re-check (control-plane ruling). A key or endpoint that changes mid-read fails closed through the existing codes.
 - Before: each held handler kept one pooled connection idle in a transaction across DNS and the OpenBao read (measured in FTF-LOOP2N-1 H). Now it keeps none.
-- Remaining window: the re-check's lock ends with its transaction, so a binding edited between the re-check and the write is not seen. Before F2 the read held no lock at all, so this window is no wider than before.
+- The response write is guarded where it is written (control-plane change before ready): `submit_review_response(before_write=...)` runs `require_binding_unchanged` inside its own write transaction, on the session that holds the item `FOR UPDATE`, immediately before the Argilla write. The binding row stays share-locked until the response commits, so no edit can land between that check and the write. `_converge_reviewer` has no transaction spanning its Argilla calls (`ensure_reviewer_identity` creates the user before any transaction; `sync_workspace_membership` closes its check before `add_workspace_user`), so it keeps the separate `resolve_for_write` re-check. create_queue, reconcile, sync_reviewers and create_export do the same. Holding a transaction across those Argilla calls would bring back the idle-in-transaction connection this slice removes.
 - The new code is in both routers' `ERROR_STATUS`, `x-review-queue-error-status` and `x-review-export-error-status` (05-interface.yaml, with 409 descriptions on every writing route) and the review screen's copy (en and ar). The copy says retrying uses the new settings.
 
 **Proofs.**
 - `tests/tasks/test_ftf_loop2n1_f2.py`:
   - S: from the syntax trees, each handler reads its binding inside a session block and resolves nothing there; each writer re-checks, and the reader does not.
   - B: snapshot, resolve and re-check units, including each changed field and the lock clauses.
-  - R: at run time, read at session depth 1, resolve at depth 0, re-check at depth 1. respond, reconcile, sync_reviewers and create_queue answer 409 before any write; list_items never re-checks.
+  - R: at run time, read at session depth 1, resolve at depth 0, re-check at depth 1. respond, reconcile, sync_reviewers and create_queue answer 409 before any write; list_items never re-checks. A deterministic interleaving (the binding edited after respond's own re-check) is refused by the guard inside the write;
+  - W: on the real store (SQLite, the fake Argilla), the guard runs on the write transaction's own session, after the item lock and before the Argilla write. A refusing guard leaves Argilla, the rows and the audit untouched.
 - `tests/integration/test_ftf_loop2n1_f2_off_loop.py` (real uvicorn, PostgreSQL 16 as sovra_app, a local OpenBao whose answer is held and a local Argilla that records requests):
   - I: eight responds held at the OpenBao read leave 0 sovra_app connections idle in a transaction, and fifteen concurrent reads by another organization all answer 200 within 2 s;
   - C: a binding edited during a held respond answers 409 `argilla_binding_changed`, with no Argilla request and no response row;
