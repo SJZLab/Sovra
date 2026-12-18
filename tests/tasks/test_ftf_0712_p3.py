@@ -689,6 +689,14 @@ def construct_problems(m: Any) -> list[str]:
         s3.length_header = header
         if _code(functools.partial(store_of(m, s3).get, key)) != "download_size_mismatch":
             found.append(f"get accepts an object {label} than HEAD announced")
+    # `get` stops reading a stream longer than HEAD announced instead of buffering it all
+    s3 = FakeS3()
+    s3.objects[(BUCKET, key)] = (b"x" * 10_000, FakeS3.customer_key(storage(m).sse_c_headers()))
+    s3.length_header = "150"
+    s3.chunks_yielded = 0
+    got = _code(functools.partial(store_of(m, s3, chunk_bytes=100, window_bytes=100).get, key))
+    if got != "download_size_mismatch" or s3.chunks_yielded > 3:
+        found.append(f"get reads a longer stream to its end ({got}, {s3.chunks_yielded} chunks)")
     # `get_to_file`: an empty object of expected size 0; a stream longer than expected stops early;
     # a partial file already there is never written over
     s3 = FakeS3()
