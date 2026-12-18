@@ -1,0 +1,59 @@
+# FTF-R008-F6 -- the licence of every image and build the internal placements deploy that is not
+# one of the seven reused components (those are spec/component-maintenance.yaml). Each entry names
+# the software the image runs, its SPDX licence, the version the placement pins and the project's
+# own licence file at that version, read from upstream on 2026-12-18. The placement test (S26,
+# tests/integration/inventory_readers.py) compares every inventory entry's `license` with this
+# registry or with spec/component-maintenance.yaml; an image or build missing here is RED.
+#
+# images: an image reference's repository (before `@sha256:`). builds: a `build:` path.
+# `component`: the image runs a reused component; its licence is spec/component-maintenance.yaml's.
+images:
+  postgres:
+    software: PostgreSQL
+    spdx: PostgreSQL
+    version: "16 (16-alpine)"
+    source: https://raw.githubusercontent.com/postgres/postgres/REL_16_STABLE/COPYRIGHT
+  python:
+    software: CPython (the TLS jobs' certificate scripts run on it)
+    spdx: PSF-2.0
+    version: "3.11 (3.11-slim)"
+    source: https://raw.githubusercontent.com/python/cpython/3.11/LICENSE
+  chrislusf/seaweedfs:
+    software: SeaweedFS
+    spdx: Apache-2.0
+    version: "3.99"
+    source: https://raw.githubusercontent.com/seaweedfs/seaweedfs/3.99/LICENSE
+  redis:
+    software: Redis
+    spdx: BSD-3-Clause
+    version: "7.2.13 (7.2.13-alpine; Redis 7.4 and later are not BSD-3-Clause)"
+    source: https://raw.githubusercontent.com/redis/redis/7.2.13/COPYING
+  opensearchproject/opensearch:
+    software: OpenSearch
+    spdx: Apache-2.0
+    version: "2.19.1"
+    source: https://raw.githubusercontent.com/opensearch-project/OpenSearch/2.19.1/LICENSE.txt
+  temporalio/admin-tools:
+    software: Temporal admin tools (temporal server tools, tctl, temporal CLI)
+    spdx: MIT
+    version: "1.24.2-tctl-1.18.1-cli-0.13.2"
+    source: https://raw.githubusercontent.com/temporalio/temporal/v1.24.2/LICENSE
+    also: [https://raw.githubusercontent.com/temporalio/tctl/v1.18.1/LICENSE, https://raw.githubusercontent.com/temporalio/cli/v0.13.2/LICENSE]
+  temporalio/server: {component: temporal}
+  argilla/argilla-server: {component: argilla}
+  vllm/vllm-openai: {component: vllm}
+builds:
+  infra/internal/openbao:
+    software: OpenBao (built from source)
+    spdx: MPL-2.0
+    version: "commit e98dc184344fe84ee4e69965ac3f4217d5b6a45d (infra/internal/openbao/Dockerfile)"
+    source: https://raw.githubusercontent.com/openbao/openbao/e98dc184344fe84ee4e69965ac3f4217d5b6a45d/LICENSE
+  infra/internal/mlflow: {component: mlflow}
+  infra/internal/factory:
+    software: the Factory (this repository)
+    spdx: proprietary
+    source: this repository, owner-held; no open-source licence file
+  infra/internal/web:
+    software: the Factory web app (this repository)
+    spdx: proprietary
+    source: this repository, owner-held; no open-source licence file

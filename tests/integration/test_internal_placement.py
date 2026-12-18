@@ -166,6 +166,7 @@ from typing import Any
 # script or is loaded by path from another proof (tests/tasks/test_ftf_r008_p2c_s.py).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boundary_evidence_probe  # noqa: E402
+import inventory_readers  # noqa: E402
 import jsonschema
 import openbao_snapshot  # noqa: E402
 import yaml
@@ -180,6 +181,11 @@ PG_HBA = INTERNAL / "postgres/pg_hba.conf"
 SOURCES = {
     "compose": COMPOSE,
     "inventory": INVENTORY,
+    "schema": SCHEMA,
+    # FTF-R008-F6 (S26): the production inventory and the licence registries
+    "helm_inventory": INTERNAL / "helm/dependency-inventory.yaml",
+    "component_maintenance": ROOT / "spec/component-maintenance.yaml",
+    "third_party_licenses": ROOT / "spec/third-party-licenses.yaml",
     "init": INIT_DB,
     "hba": PG_HBA,
     "redis": INTERNAL / "redis/start.sh",
@@ -307,6 +313,9 @@ def read_sources() -> Texts:
             texts[f"script:{path.relative_to(INTERNAL)}"] = path.read_text(encoding="utf-8")
     for path in DOCKERFILES:
         texts[f"dockerfile:{path.parent.name}"] = path.read_text(encoding="utf-8")
+    # FTF-R008-F6 (S25): every proof that reads an inventory key, so S25 can see it still does.
+    for rel in inventory_readers.FILES:
+        texts[f"reader:{rel}"] = (ROOT / rel).read_text(encoding="utf-8")
     return texts
 
 
@@ -379,11 +388,29 @@ def check_static(t: Texts) -> list[str]:
         inv = yaml.safe_load(t["inventory"])
     except yaml.YAMLError as exc:
         return [f"S00: YAML does not parse ({type(exc).__name__})"]
-    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+    schema = json.loads(t["schema"])
     problems = [e.message for e in jsonschema.Draft202012Validator(schema).iter_errors(inv)]
     check("S01", not problems, f"inventory invalid: {problems[:2]}")
     if problems:
         return errors
+    # S25 (FTF-R008-F6): every key the schema allows is read by a named proof, and that proof still
+    # reads it (schema_version: the schema's const, which S01 just applied).
+    for finding in inventory_readers.reader_findings(
+        t["schema"],
+        {k.removeprefix("reader:"): v for k, v in t.items() if k.startswith("reader:")},
+        "S25",
+    ):
+        check("S25", False, finding.removeprefix("S25: "))
+    # S26 (FTF-R008-F6): every entry of both inventories states the licence the registry records
+    # for its image or build (spec/third-party-licenses.yaml) or its reused component
+    # (spec/component-maintenance.yaml); every registered third-party licence names its source.
+    for finding in inventory_readers.license_findings(
+        {"compact": inv, "production": yaml.safe_load(t["helm_inventory"])},
+        yaml.safe_load(t["component_maintenance"]),
+        yaml.safe_load(t["third_party_licenses"]),
+        "S26",
+    ):
+        check("S26", False, finding.removeprefix("S26: "))
     services: dict[str, Any] = compose.get("services") or {}
     entries: list[dict[str, Any]] = inv["entries"]
     deployed = [e for e in entries if e["provision"] == "deployed"]
@@ -1986,8 +2013,8 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "a network service that does not state TLS",
         _sub(
             "inventory",
-            "auth: {method: acl_password, principals: [argilla], tls: false}",
-            "auth: {method: acl_password, principals: [argilla]}",
+            "auth: {method: acl_password, tls: false}",
+            "auth: {method: acl_password}",
         ),
         "S12",
     ),
@@ -2510,6 +2537,86 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
             "      - openbao_data:/openbao/data\n      - ./openbao-snapshots:/snapshots\n",
         ),
         "S23",
+    ),
+    # S25 (FTF-R008-F6) every inventory key is read by a named proof
+    (
+        "the schema gains a key nothing reads",
+        _sub(
+            "schema",
+            '"backup": {"type": "string", "minLength": 3},',
+            '"backup": {"type": "string", "minLength": 3},\n        "rack": {"type": "string"},',
+        ),
+        "S25",
+    ),
+    (
+        "the mirror check no longer reads what a mirror serves",
+        _sub(f"reader:{inventory_readers.SUPPORT}", 'e.get("serves")', 'e.get("served")', count=99),
+        "S25",
+    ),
+    (
+        "the availability check no longer reads its failure effect",
+        _sub(
+            f"reader:{inventory_readers.P2C_MA}", '"failure_effect"', '"failure_effects"', count=99
+        ),
+        "S25",
+    ),
+    (
+        "a mapped reader is renamed away",
+        _sub(
+            f"reader:{inventory_readers.PRODUCTION}",
+            "def check_inventory(",
+            "def check_inventory_v2(",
+        ),
+        "S25",
+    ),
+    # S26 (FTF-R008-F6) every inventory's licences agree with the registries
+    (
+        "the compact inventory states a licence its image does not have",
+        _sub("inventory", "    license: BSD-3-Clause\n", "    license: Apache-2.0\n"),
+        "S26",
+    ),
+    (
+        "the production inventory states a licence its image does not have",
+        _sub("helm_inventory", "    license: MPL-2.0\n", "    license: Apache-2.0\n"),
+        "S26",
+    ),
+    (
+        "a deployed image the licence registry does not record",
+        _sub("third_party_licenses", "\n  redis:\n", "\n  redis-stack:\n"),
+        "S26",
+    ),
+    (
+        "a registered licence without its upstream source",
+        _sub(
+            "third_party_licenses",
+            "    source: https://raw.githubusercontent.com/redis/redis/7.2.13/COPYING\n",
+            "",
+        ),
+        "S26",
+    ),
+    (
+        "a reused component's licence changes in the component record only",
+        _sub(
+            "component_maintenance",
+            "    spdx_license_id: MIT\n",
+            "    spdx_license_id: Apache-2.0\n",
+        ),
+        "S26",
+    ),
+    (
+        "a provided store claims its vendor's licence",
+        _sub("helm_inventory", "    license: organization\n", "    license: PostgreSQL\n"),
+        "S26",
+    ),
+    (
+        "the inventory's schema_version is not 1",
+        _sub("inventory", "schema_version: 1", "schema_version: 2"),
+        "S01",
+    ),
+    (
+        "the schema no longer pins schema_version",
+        _sub("schema", '"schema_version": {"const": 1},', '"schema_version": {"type": "integer"},'),
+        "S25",
     ),
 ]
 
