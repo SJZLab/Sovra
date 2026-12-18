@@ -6,8 +6,9 @@ its organisation holds a restore hold (`app.operations.effect_hold_store`) the c
 typed BLOCKED result and launches nothing.
 
 - Held -> `effects_paused_after_restore`.
-- The hold table cannot be read (database down, a refused read) -> `effect_hold_unreadable`:
-  an unreadable gate is a closed gate, never a pass (Law 17).
+- The database cannot be reached -> `store_unavailable`, the typed refusal every worker command
+  already gives; the hold table cannot be read (a missing table, a refused read) ->
+  `effect_hold_unreadable`. An unreadable gate is a closed gate, never a pass (Law 17).
 - No `SOVRA_DATABASE_URL`: the process has no system of record to be restored into, so there is
   no hold to read; the command's own store checks refuse it as before.
 
@@ -20,8 +21,11 @@ import uuid
 from collections.abc import Callable, Mapping
 from typing import Any, Final
 
+from sqlalchemy.exc import InterfaceError, OperationalError
+
 DATABASE_URL_ENV: Final = "SOVRA_DATABASE_URL"
 UNREADABLE_CODE: Final = "effect_hold_unreadable"
+STORE_UNAVAILABLE_CODE: Final = "store_unavailable"
 _TIMEOUT_SECONDS: Final = 5
 
 
@@ -69,6 +73,9 @@ def restore_hold_block(
         GATE_READER(environ, organization_id)
     except EffectsPausedAfterRestore as paused:
         return blocked_result(paused.code)
+    except (OperationalError, InterfaceError):
+        # the database cannot be reached: the same typed refusal every worker command gives
+        return blocked_result(STORE_UNAVAILABLE_CODE)
     except Exception:
         return blocked_result(UNREADABLE_CODE)
     return None

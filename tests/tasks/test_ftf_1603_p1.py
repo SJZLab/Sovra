@@ -38,6 +38,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "scripts")]
 
 import restore_automation as ra  # noqa: E402
 from sqlalchemy.dialects import postgresql  # noqa: E402
+from sqlalchemy.exc import InterfaceError, OperationalError  # noqa: E402
 
 from app.db.tenant_context import TenantContext  # noqa: E402
 from app.operations import effect_gate  # noqa: E402
@@ -228,6 +229,16 @@ def section_c() -> None:
             effect_gate.restore_hold_block(ENV, ORG)
             == {"status": "BLOCKED", "code": "effect_hold_unreadable", "launched": False},
         )
+        for down in (
+            OperationalError("s", {}, Exception("x")),
+            InterfaceError("s", {}, Exception("x")),
+        ):
+            effect_gate.GATE_READER = reader(down)
+            check(
+                f"C: an unreachable database ({type(down).__name__}) is BLOCKED `store_unavailable`",
+                effect_gate.restore_hold_block(ENV, ORG)
+                == {"status": "BLOCKED", "code": "store_unavailable", "launched": False},
+            )
         effect_gate.GATE_READER = reader(None)
         check("C: a released organisation passes", effect_gate.restore_hold_block(ENV, ORG) is None)
         effect_gate.GATE_READER = reader(store.EffectsPausedAfterRestore([RID]))

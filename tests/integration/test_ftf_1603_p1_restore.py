@@ -460,16 +460,32 @@ def main() -> None:
                 f"E: {name} passes the gate once released (it fails later, not on the hold)",
                 CODE not in output,
             )
-        # F: an unreadable gate is a closed gate (never a pass)
-        dead = {"SOVRA_DATABASE_URL": "postgresql+psycopg://sovra_app:x@127.0.0.1:1/none"}
-        for name, (code, output) in entry_points(org_a, project, dead).items():
-            doc = next(
-                (json.loads(line) for line in output.splitlines() if line.startswith("{")), {}
-            )
-            check(
-                f"F: {name} with an unreadable hold table is BLOCKED effect_hold_unreadable",
-                code == 3 and doc.get("code") == "effect_hold_unreadable",
-            )
+        # F: an unreachable database and an unreadable hold table are closed gates (never a pass)
+        empty = f"sovra_ftf1603_e_{uuid.uuid4().hex[:8]}"
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f'CREATE DATABASE "{empty}"')
+        for label, url, expected in (
+            (
+                "an unreachable database",
+                "postgresql+psycopg://sovra_app:x@127.0.0.1:1/none",
+                "store_unavailable",
+            ),
+            (
+                "a database without the hold table",
+                as_role(with_database(migration_url, empty), "sovra_app", app_password),
+                "effect_hold_unreadable",
+            ),
+        ):
+            for name, (code, output) in entry_points(
+                org_a, project, {"SOVRA_DATABASE_URL": url}
+            ).items():
+                doc = next(
+                    (json.loads(line) for line in output.splitlines() if line.startswith("{")), {}
+                )
+                check(
+                    f"F: {name} with {label} is BLOCKED {expected}",
+                    code == 3 and doc.get("code") == expected,
+                )
     if FAILURES:
         print(f"FTF-1603-P1 restore real proof: {len(FAILURES)} failed")
         sys.exit(1)
