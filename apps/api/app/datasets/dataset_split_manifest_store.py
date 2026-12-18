@@ -51,6 +51,7 @@ whole proposal is one transaction. Audit rows (`dataset_split_manifest.proposed`
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -216,6 +217,7 @@ _RESOURCE = "dataset_split_manifest"
 _MAX_PAGE_SIZE = 200
 _MAX_KEY = 400
 _CHUNK = 5000
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 _INT_ARRAY = ARRAY(Integer).with_variant(JSON(), "sqlite")
 _TEXT_ARRAY = ARRAY(String).with_variant(JSON(), "sqlite")
@@ -770,6 +772,13 @@ def _prepare_source(
             raise SplitManifestError("invalid_request")
         if type(record.group_keys) is not tuple or not all(
             type(key) is str and len(key) <= _MAX_KEY and pg_safe(key) for key in record.group_keys
+        ):
+            raise SplitManifestError("invalid_request")
+        # Malformed is a bad request, refused before any read; a well-formed hash the version
+        # does not have is `record_set_mismatch`, found while the version is read.
+        if not all(
+            type(digest) is str and _SHA256.fullmatch(digest)
+            for digest in (record.record_sha256, record.normalized_sha256)
         ):
             raise SplitManifestError("invalid_request")
         listed[record.batch_position] = record
