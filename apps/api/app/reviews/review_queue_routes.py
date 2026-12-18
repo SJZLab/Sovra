@@ -57,7 +57,6 @@ from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from packages.integrations.argilla.client import (
     ArgillaClient,
@@ -135,6 +134,8 @@ _ROUTE_CODES: Final = frozenset(
         "invalid_limit",
         "invalid_after",
         "reviewer_revoked",
+        "reviewer_identity_pending",
+        "argilla_capacity_exhausted",
         "argilla_not_configured",
         "argilla_credential_unavailable",
         "storage_not_configured",
@@ -159,8 +160,19 @@ _UNAVAILABLE: Final = frozenset(
         "storage_not_configured",
         "storage_unavailable",
         "source_unreadable",
+        "reviewer_identity_pending",
+        "argilla_capacity_exhausted",
     }
 )
+# The wait a `reviewer_identity_pending` answer asks for: the winner's OpenBao write (5 s client
+# timeout) must finish before its identity row appears.
+IDENTITY_PENDING_RETRY_AFTER_S: Final = 5
+
+
+def _identity_pending(**extra: Any) -> JSONResponse:
+    response = _error("reviewer_identity_pending", **extra)
+    response.headers["Retry-After"] = str(IDENTITY_PENDING_RETRY_AFTER_S)
+    return response
 
 
 def _status_for(code: str) -> int:
@@ -383,8 +395,11 @@ def build_review_queue_router(
         dataset_id = uuid.UUID(raw_id)
         context = TenantContext.from_authorized_context(ctx)
         # FTF-LOOP1B2: only the body read runs on the loop; the rest (database, gateway, Argilla,
-        # secret manager, storage) is one call in the threadpool.
-        return await run_in_threadpool(_create_queue_off_loop, ctx, project_id, dataset_id, context)
+        # secret manager, storage) is one call off the loop -- on the Argilla handlers' own
+        # bounded threads since FTF-LOOP2N-1-F1.
+        return await run_argilla_off_loop(
+            _create_queue_off_loop, ctx, project_id, dataset_id, context
+        )
 
     def _create_queue_off_loop(
         ctx: AuthorizedContext,
@@ -529,9 +544,9 @@ def build_review_queue_router(
     # -- items ------------------------------------------------------------------------------
 
     @router.get(_QUEUE + "/items")
-    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
-    # never run on the event loop.
-    def list_items(
+    # FTF-LOOP2N-1-F1: its Argilla, OpenBao and DNS calls run on the Argilla handlers' own
+    # bounded threads (was a plain def on the shared threadpool since FTF-LOOP1A).
+    async def list_items(
         request: Request,
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
@@ -541,6 +556,17 @@ def build_review_queue_router(
         del organization_id
         limit = _parse_int(request, "limit", _MAX_ITEMS_LIMIT, 1, _MAX_ITEMS_LIMIT, "invalid_limit")
         after = _parse_int(request, "after_position", -1, 0, 10**9, "invalid_after")
+        return await run_argilla_off_loop(
+            _list_items_off_loop, ctx, project_id, queue_id, limit, after
+        )
+
+    def _list_items_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        queue_id: uuid.UUID,
+        limit: int,
+        after: int,
+    ) -> JSONResponse:
         context = TenantContext.from_authorized_context(ctx)
         try:
             with tenant_scoped_session_for(session_factory, context) as session:
@@ -720,6 +746,8 @@ def build_review_queue_router(
             return _error(_argilla_code(exc))
         except SecretManagerError:
             return _error("argilla_credential_unavailable")
+        except identities.ReviewerIdentityPendingError:
+            return _identity_pending()
         except identities.ArgillaIdentityError:
             return _error("reviewer_not_authorized")
         body = {
@@ -737,15 +765,22 @@ def build_review_queue_router(
     # -- reconcile and reviewer sync (admin) --------------------------------------------------
 
     @router.post(_QUEUE + "/reconcile")
-    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
-    # never run on the event loop.
-    def reconcile(
+    # FTF-LOOP2N-1-F1: its Argilla, OpenBao and DNS calls run on the Argilla handlers' own
+    # bounded threads (was a plain def on the shared threadpool since FTF-LOOP1A).
+    async def reconcile(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         queue_id: uuid.UUID,
         ctx: AuthorizedContext = admin_dependency,
     ) -> JSONResponse:
         del organization_id
+        return await run_argilla_off_loop(_reconcile_off_loop, ctx, project_id, queue_id)
+
+    def _reconcile_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+        queue_id: uuid.UUID,
+    ) -> JSONResponse:
         context = TenantContext.from_authorized_context(ctx)
         try:
             with tenant_scoped_session_for(session_factory, context) as session:
@@ -783,14 +818,20 @@ def build_review_queue_router(
         )
 
     @router.post(_BASE + "/reviewers/sync")
-    # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
-    # never run on the event loop.
-    def sync_reviewers(
+    # FTF-LOOP2N-1-F1: its Argilla, OpenBao and DNS calls run on the Argilla handlers' own
+    # bounded threads (was a plain def on the shared threadpool since FTF-LOOP1A).
+    async def sync_reviewers(
         organization_id: uuid.UUID,
         project_id: uuid.UUID,
         ctx: AuthorizedContext = admin_dependency,
     ) -> JSONResponse:
         del organization_id
+        return await run_argilla_off_loop(_sync_reviewers_off_loop, ctx, project_id)
+
+    def _sync_reviewers_off_loop(
+        ctx: AuthorizedContext,
+        project_id: uuid.UUID,
+    ) -> JSONResponse:
         context = TenantContext.from_authorized_context(ctx)
         openbao_config = openbao_factory()
         try:
@@ -860,6 +901,8 @@ def build_review_queue_router(
             return _error(_argilla_code(exc), progress=counts)
         except SecretManagerError:
             return _error("argilla_credential_unavailable", progress=counts)
+        except identities.ReviewerIdentityPendingError:
+            return _identity_pending(progress=counts)
         return JSONResponse({"scope_id": str(scope_id), **counts})
 
     return router
