@@ -14,6 +14,11 @@ well over that:
       the object -- size, SHA-256, content type -- reading it in Range windows, taking > 10 s;
   R3  the ingestion finalize hash (`_stored_digest`) of the same object: its size and SHA-256,
       also > 10 s.
+  R4  FTF-0501-F4-A: the object is overwritten on the real store between two windows (same size,
+      other bytes): upload finalize rejects it `verification_mismatch` -- not `sha256_mismatch`,
+      the verdict a spliced read would reach -- and the object is deleted;
+  R5  the ingestion hash of an object overwritten between two windows: `extract_mismatch`,
+      never a digest of two versions spliced together.
 
 Boots the compose `s3` service when nothing answers (as test_ftf_0501_direct_upload_s3.py).
 
@@ -77,6 +82,127 @@ class SlowClient(s3.S3Client):
 
     def stream_object_windows(self, bucket: str, key: str, **kw: Any) -> Any:
         return self._slow(super().stream_object_windows(bucket, key, **kw))
+
+
+class OverwritingClient(s3.S3Client):
+    """The real client; once the first Range window (`WINDOW` bytes) has been read, the object is
+    overwritten on the store with `replacement` (same size, other bytes) by a separate multipart
+    upload. Every object here is multipart: SeaweedFS 3.99 answers 412 to If-Match with its own
+    ETag on a single-PUT object of 8 MiB or more, which would fail the windows with no overwrite."""
+
+    replacement: bytes = b""
+
+    def stream_object_windows(self, bucket: str, key: str, **kw: Any) -> Any:
+        read, swapped = 0, False
+        for chunk in super().stream_object_windows(bucket, key, window_bytes=WINDOW, **kw):
+            read += len(chunk)
+            yield chunk
+            if read >= WINDOW and not swapped:
+                swapped = True
+                _store(
+                    s3.S3Client(self._endpoint, self._credentials), bucket, key, self.replacement
+                )
+
+
+WINDOW = 8 * MIB
+SWAP_SIZE = 3 * WINDOW  # three windows
+
+
+def _upload(client: s3.S3Client, bucket: str, key: str, body: bytes) -> tuple[str, list]:
+    """Starts a multipart upload of the session's plan and uploads every part (not completed)."""
+    plan = dos.plan_parts(len(body))
+    upload_id = client.create_multipart_upload(bucket, key, content_type="application/jsonl")
+    tags = []
+    for number in range(1, plan.part_count + 1):
+        start = (number - 1) * plan.part_size_bytes
+        part = body[start : start + plan.part_size_bytes]
+        tags.append((number, client.upload_part(bucket, key, upload_id, number, part)))
+    return upload_id, tags
+
+
+def _store(client: s3.S3Client, bucket: str, key: str, body: bytes) -> None:
+    """A completed multipart object (see OverwritingClient for why never one PUT)."""
+    upload_id, tags = _upload(client, bucket, key, body)
+    client.complete_multipart_upload(bucket, key, upload_id, tags)
+
+
+def overwritten_between_windows(
+    endpoint: Any, credentials: Any, bucket: str, settings: Any
+) -> None:
+    """R4 and R5: a real overwrite between two windows on the real store."""
+    original = _body()[:SWAP_SIZE]
+    replacement = original.replace(b"the record says so", b"THE RECORD SAYS NO")
+    assert len(replacement) == len(original) and replacement != original
+    swapping = OverwritingClient(endpoint, credentials, timeout_seconds=60.0)
+    swapping.replacement = replacement
+    plain = s3.S3Client(endpoint, credentials, timeout_seconds=60.0)
+
+    target = dos.UploadTarget(
+        object_key=f"tenants/{uuid.uuid4()}/projects/{uuid.uuid4()}/uploads/{uuid.uuid4()}/source",
+        declared_size_bytes=len(original),
+        declared_sha256=hashlib.sha256(original).hexdigest(),
+        declared_content_type="application/jsonl",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    _upload(plain, bucket, target.object_key, original)
+    try:
+        outcome: Any = dos.verify_and_complete(swapping, settings, target)
+    except dos.UploadRejection as exc:
+        outcome = exc
+    except Exception as exc:  # noqa: BLE001 -- the check reports it
+        outcome = exc
+    reason = getattr(outcome, "reason", "")
+    check(
+        f"R4 overwritten between two windows: finalize rejects verification_mismatch ({type(outcome).__name__} {reason})",
+        isinstance(outcome, dos.UploadRejection) and reason == "verification_mismatch",
+    )
+    try:
+        plain.head_object(bucket, target.object_key)
+        gone = False
+    except s3.S3Error as exc:
+        gone = exc.status_code == 404
+    check("R4 ... and the rejected object is deleted from the store", gone)
+    if not gone:  # leave nothing behind when the rejection failed to delete it
+        try:
+            plain.delete_object(bucket, target.object_key)
+        except s3.S3Error:
+            pass
+
+    key = f"tenants/{uuid.uuid4()}/extracts/{uuid.uuid4()}/source"
+    _store(plain, bucket, key, original)
+    control = service.IngestionRuntime(
+        storage=SimpleNamespace(bucket=bucket, client=lambda: plain),
+        secret_config=SimpleNamespace(),
+    )
+    try:
+        size, sha = service._stored_digest(control, key, None)
+    except Exception as exc:  # noqa: BLE001
+        size, sha = -1, type(exc).__name__
+    check(
+        f"R5 control: the same object, not overwritten, hashes to its own digest ({size} B)",
+        size == len(original) and sha == hashlib.sha256(original).hexdigest(),
+    )
+    runtime = service.IngestionRuntime(
+        storage=SimpleNamespace(bucket=bucket, client=lambda: swapping),
+        secret_config=SimpleNamespace(),
+    )
+    try:
+        size, sha = service._stored_digest(runtime, key, None)
+        result: Any = f"a digest ({size} B, {sha[:12]})"
+    except service.SourceIngestionError as exc:
+        result = exc.code
+    except Exception as exc:  # noqa: BLE001
+        result = type(exc).__name__
+    check(
+        f"R5 the ingestion hash of an object overwritten between windows: extract_mismatch ({result})",
+        result == "extract_mismatch",
+    )
+    stored = b"".join(plain.stream_object_windows(bucket, key))
+    check("R5 ... the overwrite really landed on the store (premise)", stored == replacement)
+    try:
+        plain.delete_object(bucket, key)
+    except s3.S3Error:
+        pass
 
 
 def _body() -> bytes:
@@ -176,6 +302,11 @@ def main() -> None:
         f"R3 the ingestion hash: size and SHA-256 of the object ({size} B, {took:.1f} s > 10 s)",
         size == len(body) and sha == digest and took > 10,
     )
+
+    try:
+        overwritten_between_windows(endpoint, credentials, bucket, settings)
+    except Exception as exc:  # noqa: BLE001 -- reported, and the cleanup below still runs
+        check(f"R4/R5 ran to the end ({type(exc).__name__} {exc})", False)
 
     # leave nothing behind: both objects are 160 MiB
     for key in (copy, target.object_key):
