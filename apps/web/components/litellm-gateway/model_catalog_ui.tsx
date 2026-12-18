@@ -293,6 +293,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
   } catch {
     // fall through to the generic message below
   }
+  // FTF-LOOP-2-T-W2: a 5xx with no readable code (an HTML or empty 502/504) is the shared server
+  // text, never "request failed" with "check your connection".
+  if (isServerFailure(response.status)) return serverError(response.status, null, locale);
   return uiError(phrase("requestFailedTemplate", locale, { status: response.status }), kind);
 }
 

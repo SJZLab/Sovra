@@ -185,6 +185,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
     return uiError(phrase("compatGatewayUnavailableMessage", locale), kind);
   }
   if (response.status === 404) return uiError(phrase("compatNotFoundMessage", locale), kind);
+  // FTF-LOOP-2-T-W2: any other 5xx with no readable code (an HTML or empty 502/504) is the shared
+  // server text, never "request failed" with "check your connection". A 503 keeps the gateway text.
+  if (isServerFailure(response.status)) return serverError(response.status, null, locale);
   return uiError(phrase("requestFailedTemplate", locale, { status: response.status }), kind);
 }
 

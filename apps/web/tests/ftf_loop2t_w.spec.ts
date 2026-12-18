@@ -29,6 +29,7 @@ import {
 } from "../components/dataset-factory/dataset_mapping_wizard_ui";
 import { DatasetReport } from "../components/dataset-factory/dataset_report_ui";
 import { DatasetReview } from "../components/dataset-factory/dataset_review_ui";
+import { classifyFailure } from "../components/dataset-factory/resumable_dataset_upload_ui";
 import {
   DatasetSourceIngestionPanel,
   ingestionsUrl,
@@ -89,7 +90,10 @@ const AR_SERVER_NEXT = "انتظر دقيقة ثم حاول مرة أخرى.";
 // ---------------------------------------------------------------------------------------------
 // One route-table fetch stub for every screen (real `Response` objects, as the browser gives).
 // ---------------------------------------------------------------------------------------------
-type Rep = { status: number; body?: unknown; headers?: Record<string, string> } | "reject" | "hang";
+type Rep =
+  | { status: number; body?: unknown; headers?: Record<string, string>; raw?: string }
+  | "reject"
+  | "hang";
 interface Route {
   method: string;
   match: (url: string) => boolean;
@@ -140,6 +144,12 @@ function stub(routes: Route[], fallback: Rep = { status: 404, body: { detail: "n
       }
       if (rep === "reject") throw new TypeError("Failed to fetch");
       if (rep === "hang") return new Promise(() => undefined);
+      // A body that is not JSON at all (a proxy's HTML error page).
+      if (rep.raw !== undefined)
+        return new Response(rep.raw, {
+          status: rep.status,
+          headers: { "Content-Type": "text/html" },
+        });
       return new Response(JSON.stringify(rep.body ?? {}), {
         status: rep.status,
         headers: { "Content-Type": "application/json", ...(rep.headers ?? {}) },
@@ -1437,5 +1447,266 @@ describe("(B) a busy database keeps the work going", () => {
     await waitFor(() => screen.getByTestId("role-notice"));
     expect(screen.getByTestId("role-notice").textContent).toBe("Role revoked: Candidate");
     expect(calls.filter((c) => c.method === "POST")).toHaveLength(2);
+  });
+});
+
+// =============================================================================================
+// (W2) the follow-up screens: a 5xx with no readable code, the ingestion panel, the shared
+// target-application texts and the upload screen
+// =============================================================================================
+const EN_UNAVAILABLE = "The service cannot reach its database right now.";
+const AR_UNAVAILABLE = "لا تستطيع الخدمة الوصول إلى قاعدة بياناتها الآن.";
+const HTML_502: Rep = { status: 502, raw: "<html><body>Bad Gateway</body></html>" };
+const CHECK_CONNECTION = "Check your connection";
+
+describe("(W2) a 5xx with no readable code, and the follow-up screens", () => {
+  /** Never the old fallthrough: "request failed (N)" with "Check your connection ...". */
+  function expectNoRequestFailed() {
+    const text = document.body.textContent ?? "";
+    expect(text).not.toContain("request failed");
+    expect(text).not.toContain(CHECK_CONNECTION);
+    expect(text).not.toContain("Bad Gateway");
+  }
+
+  // Revert the no-code 5xx branch of model_catalog_ui.tsx readErrorDetail -> "request failed (502)".
+  test("W2-E15a model catalog: a 502 with an HTML body is the shared server text", async () => {
+    stub([{ method: "GET", match: pathEnds(PROJECTS_PATH), reply: HTML_502 }]);
+    render(
+      createElement(ModelCatalogUI, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        connectionId: CONN,
+        locale: "en",
+      }),
+    );
+    fireEvent.click(screen.getByTestId("load-projects-button"));
+    await waitFor(() => expect(screen.getByTestId("projects-error")).toBeTruthy());
+    expect(screen.getByTestId("projects-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("projects-error").textContent).toBe(EN_SERVER(502));
+    expect(screen.getByTestId("projects-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByText("No projects found")).toBeNull();
+    expectNoRequestFailed();
+  });
+
+  // Revert the no-code 5xx branch of costprofile_schema_ui.tsx readErrorDetail.
+  test("W2-E15b cost profile search: a 502 with an HTML body is the shared server text", async () => {
+    stub([{ method: "GET", match: pathEnds(SEARCH_PATH), reply: HTML_502 }]);
+    render(
+      createElement(CostProfileSearchPanel, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        projectId: PROJECT,
+        locale: "en",
+      }),
+    );
+    await waitFor(() => expect(screen.getByTestId("cost-profile-form-error")).toBeTruthy());
+    expect(screen.getByTestId("cost-profile-form-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("cost-profile-form-error").textContent).toBe(EN_SERVER(502));
+    expect(screen.getByTestId("cost-profile-form-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expectNoRequestFailed();
+  });
+
+  // Revert the no-code 5xx branch of model_to_artifact_mapping_ui.tsx readErrorDetail.
+  test("W2-E15c model-to-artifact mapping: a 502 with an HTML body is the shared server text", async () => {
+    stub([{ method: "GET", match: pathEnds(ARTIFACTS_PATH), reply: HTML_502 }]);
+    render(
+      createElement(ModelToArtifactMappingUI, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        connectionId: CONN,
+        modelName: ALIAS,
+        locale: "en",
+      }),
+    );
+    fireEvent.click(screen.getByTestId("load-artifacts-button"));
+    await waitFor(() => expect(screen.getByTestId("artifacts-error")).toBeTruthy());
+    expect(screen.getByTestId("artifacts-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("artifacts-error").textContent).toBe(EN_SERVER(502));
+    expect(screen.getByTestId("artifacts-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByText("No trainable artifacts")).toBeNull();
+    expectNoRequestFailed();
+  });
+
+  // Revert the no-code 5xx branch of capability_compatibility_ui.tsx readErrorDetail -> red; move
+  // it before the 503 gateway mapping -> the 503 half is red.
+  test("W2-E15d capability compatibility: a 502 with an HTML body is the shared server text; a 503 one keeps the gateway text", async () => {
+    stub([{ method: "GET", match: pathEnds(CAP_PATH), reply: HTML_502 }]);
+    const mountCompat = () =>
+      render(
+        createElement(CapabilityCompatibilityUI, {
+          apiBaseUrl: API,
+          organizationId: ORG,
+          connectionId: CONN,
+          projectId: PROJECT,
+          modelName: ALIAS,
+          locale: "en",
+        }),
+      );
+    mountCompat();
+    fireEvent.click(screen.getByRole("button", { name: "Check compatibility" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    expect(screen.getByRole("alert").textContent).toBe(EN_SERVER(502));
+    expect(screen.getByTestId("compat-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expectNoRequestFailed();
+    cleanup();
+    stub([
+      {
+        method: "GET",
+        match: pathEnds(CAP_PATH),
+        reply: { status: 503, raw: "<html>Service Unavailable</html>" },
+      },
+    ]);
+    mountCompat();
+    fireEvent.click(screen.getByRole("button", { name: "Check compatibility" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    expect(screen.getByRole("alert").textContent).toBe(
+      "The gateway could not be reached, so compatibility could not be determined. No recommendation is made.",
+    );
+    expect(document.body.textContent).not.toContain(EN_SERVER(503));
+  });
+
+  // ------------------------------------------------------------------------- ingestion panel
+  const IORG = "11111111-1111-1111-1111-111111111111";
+  const IPROJ = "22222222-2222-2222-2222-222222222222";
+  const ICONN = "33333333-3333-3333-3333-333333333333";
+  const ING = "44444444-4444-4444-4444-444444444444";
+  const IAPI = "https://api.example";
+  const IBASE = ingestionsUrl(IAPI, IORG, IPROJ, ICONN);
+  const iview = () => ({
+    id: ING,
+    dataset_source_connection_id: ICONN,
+    source_type: "s3",
+    purpose: "training",
+    dataset_name: "tickets",
+    status: "capturing",
+    failure_code: null,
+    last_error: null,
+    snapshot_object_count: 3,
+    snapshot_source_bytes: 1200,
+    parts_stored: 0,
+    extract_bytes_written: 0,
+    stalled_steps: 0,
+    not_before: null,
+    cancel_requested: false,
+    duplicates_dropped: 0,
+    dataset_id: null,
+    dataset_version: null,
+    created_at: "2026-12-09T10:00:00+00:00",
+    completed_at: null,
+  });
+  function mountIngestion(locale: Locale) {
+    render(
+      createElement(DatasetSourceIngestionPanel, {
+        apiBaseUrl: IAPI,
+        organizationId: IORG,
+        projectId: IPROJ,
+        connectionId: ICONN,
+        allowedPurposes: ["training"],
+        locale,
+        stepGapMs: 300,
+        pollMs: 20,
+      }),
+    );
+  }
+
+  // Revert detailText in dataset_source_ingestion_panel_ui.tsx refusalText -> the raw code.
+  test.each([
+    ["en", `${EN_UNAVAILABLE} ${EN_SERVER_NEXT}`],
+    ["ar", `${AR_UNAVAILABLE} ${AR_SERVER_NEXT}`],
+  ] as const)(
+    "W2-E16a ingestion panel: a 503 database_unavailable list load is the shared unavailable text (%s), never the code or an empty list",
+    async (locale, want) => {
+      stub([
+        {
+          method: "GET",
+          match: eq(`${IBASE}?limit=50`),
+          reply: { status: 503, body: { detail: "database_unavailable" } },
+        },
+      ]);
+      mountIngestion(locale);
+      await waitFor(() => expect(screen.getByTestId("ingestion-list-error")).toBeTruthy());
+      expect(screen.getByTestId("ingestion-list-error").getAttribute("role")).toBe("alert");
+      expect(screen.getByTestId("ingestion-list-error").textContent).toBe(want);
+      expect(screen.queryByTestId("ingestion-list-empty")).toBeNull();
+      expect(document.body.textContent).not.toContain("database_unavailable");
+    },
+  );
+
+  // Same revert -> the raw code is the list error.
+  test("W2-E16b ingestion panel: a 500 list load with an unmapped code is the generic shared server text", async () => {
+    stub([{ method: "GET", match: eq(`${IBASE}?limit=50`), reply: W2_500 }]);
+    mountIngestion("en");
+    await waitFor(() => expect(screen.getByTestId("ingestion-list-error")).toBeTruthy());
+    expect(screen.getByTestId("ingestion-list-error").textContent).toBe(EN_SERVER_FULL);
+    expect(screen.queryByTestId("ingestion-list-empty")).toBeNull();
+    expectW2NoCodeNotBusy();
+  });
+
+  // Revert detailText in the step path -> the raw code is the step message.
+  test("W2-E16c ingestion panel: a 500 step with an unmapped code is the generic shared server text, never Completed", async () => {
+    stub([
+      { method: "GET", match: eq(`${IBASE}?limit=50`), reply: ok({ items: [] }) },
+      { method: "POST", match: eq(IBASE), reply: ok(iview(), 201) },
+      { method: "GET", match: eq(`${IBASE}/${ING}`), reply: ok(iview()) },
+      { method: "POST", match: eq(`${IBASE}/${ING}/run`), reply: W2_500 },
+    ]);
+    mountIngestion("en");
+    await waitFor(() => expect(screen.getByTestId("ingestion-list-empty")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("ingestion-dataset-name"), {
+      target: { value: "tickets" },
+    });
+    fireEvent.click(screen.getByTestId("ingestion-start"));
+    await waitFor(
+      () => expect(screen.getByTestId("ingestion-message").textContent).toBe(EN_SERVER_FULL),
+      { timeout: 3000 },
+    );
+    expect(screen.getByTestId("ingestion-message").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("ingestion-state").textContent).not.toBe("Completed");
+    expectW2NoCodeNotBusy();
+  });
+
+  // ------------------------------------------------------------- target-application/common.ts
+  // Revert failureMessage to the busy-only branch (or safeFailureMessage to `detail: null`) ->
+  // "The service had a problem (503)." instead of the unavailable text, red.
+  test.each([
+    ["en", `${EN_UNAVAILABLE} ${EN_SERVER_NEXT}`],
+    ["ar", `${AR_UNAVAILABLE} ${AR_SERVER_NEXT}`],
+  ] as const)(
+    "W2-S4 failureMessage / safeFailureMessage: 503 database_unavailable is the shared unavailable text (%s)",
+    (locale, want) => {
+      const down = { kind: "http", status: 503, detail: "database_unavailable" } as const;
+      expect(failureMessage(down, locale)).toBe(want);
+      expect(safeFailureMessage(down, locale)).toBe(want);
+      expect(failureMessage(down, locale)).not.toContain("database_unavailable");
+    },
+  );
+
+  // ------------------------------------------------------------------------- upload screen
+  // Revert the 5xx branch of resumable_dataset_upload_ui.tsx describeText -> en "request failed
+  // (503) ...", ar the unexpected-answer sentence with the raw code: red. The kind is unchanged.
+  test("W2-E17a upload screen: a 503 database_unavailable is the shared unavailable text in en and ar, still retryable", () => {
+    const f = classifyFailure(503, "database_unavailable");
+    expect(f.kind).toBe("retryable");
+    expect(f.text.en).toBe(`${EN_UNAVAILABLE} ${EN_SERVER_NEXT}`);
+    expect(f.text.ar).toBe(`${AR_UNAVAILABLE} ${AR_SERVER_NEXT}`);
+  });
+  test("W2-E17b upload screen: a 500 with an unmapped code is the generic shared server text, no code, still retryable", () => {
+    const f = classifyFailure(500, W2_CODE);
+    expect(f.kind).toBe("retryable");
+    expect(f.text.en).toBe(EN_SERVER_FULL);
+    expect(f.text.ar).toBe(AR_SERVER_FULL);
+    // A code the screen maps keeps its own words, and its kind (storage_unavailable, 503).
+    const storage = classifyFailure(503, "storage_unavailable");
+    expect(storage.kind).toBe("storage_unavailable");
+    expect(storage.text.en).not.toBe(`${EN_SERVER(503)} ${EN_SERVER_NEXT}`);
+  });
+
+  test("W2-E17c upload screen: a 5xx with no code is the generic shared server text, still retryable; a 4xx with none keeps 'request failed'", () => {
+    const f = classifyFailure(502, null);
+    expect(f.kind).toBe("retryable");
+    expect(f.text.en).toBe(`${EN_SERVER(502)} ${EN_SERVER_NEXT}`);
+    expect(f.text.ar).toBe(`${AR_SERVER(502)} ${AR_SERVER_NEXT}`);
+    expect(String(classifyFailure(400, null).text.en)).toContain("(400)");
+    expect(String(classifyFailure(400, null).text.en)).not.toContain(EN_SERVER_NEXT);
   });
 });

@@ -454,12 +454,24 @@ describe("1301 stale results", () => {
 
 describe("1301 bilingual error text (F26 / N28)", () => {
   test("R3-F26 a 500 with a non-JSON body under ar: the localized request-failed text", async () => {
+    // FTF-LOOP-2-T-W2: a 5xx with no readable code is the shared server text in Arabic; the
+    // localized request-failed text is pinned on a non-5xx non-JSON answer (400).
     stub({ method: "GET", path: SEARCH_PATH, status: 500, malformedJson: true });
     renderCost("ar");
     await waitFor(() => expect(screen.getByTestId("cost-profile-form-error")).toBeTruthy());
-    expect(screen.getByTestId("cost-profile-form-error").textContent).toBe("فشل الطلب (500)");
+    expect(screen.getByTestId("cost-profile-form-error").textContent).toBe(
+      "واجهت الخدمة مشكلة (500).",
+    );
     expect(screen.getByTestId("cost-profile-form-error-recovery").textContent).toBe(
-      "تحقق من اتصالك ثم حاول مرة أخرى. إذا استمر الفشل، تواصل مع المسؤول.",
+      "انتظر دقيقة ثم حاول مرة أخرى.",
+    );
+    cleanup();
+    stub({ method: "GET", path: SEARCH_PATH, status: 400, malformedJson: true });
+    renderCost("ar");
+    await waitFor(() => expect(screen.getByTestId("cost-profile-form-error")).toBeTruthy());
+    expect(screen.getByTestId("cost-profile-form-error").textContent).toBe("فشل الطلب (400)");
+    expect(screen.getByTestId("cost-profile-form-error-recovery").textContent).toBe(
+      "لم يقبل الخادم هذا الطلب. أعد تحميل الصفحة وتحقق مما أدخلته.",
     );
   });
 
@@ -750,12 +762,14 @@ describe("0214 / 0308 / 0309 share the localized network-error text", () => {
   test("every request-level alert in the four components has a recovery step beside it", async () => {
     const recovery =
       "Check your connection and try again. If it keeps failing, contact an administrator.";
+    // FTF-LOOP-2-T-W2: a 5xx with no code is the shared server text, whose next step is this.
+    const serverNext = "Wait a minute, then try again.";
     // 0214: projects, catalog, probe
     stub({ method: "GET", path: PROJECTS_PATH, status: 500, body: {} });
     renderCatalog();
     fireEvent.click(screen.getByTestId("load-projects-button"));
     await waitFor(() => expect(screen.getByTestId("projects-error-recovery")).toBeTruthy());
-    expect(screen.getByTestId("projects-error-recovery").textContent).toBe(recovery);
+    expect(screen.getByTestId("projects-error-recovery").textContent).toBe(serverNext);
     cleanup();
 
     stub(
@@ -768,7 +782,7 @@ describe("0214 / 0308 / 0309 share the localized network-error text", () => {
     fireEvent.click(screen.getByTestId(`project-select-button-${PROJECT}`));
     fireEvent.click(screen.getByTestId("load-catalog-button"));
     await waitFor(() => expect(screen.getByTestId("catalog-error-recovery")).toBeTruthy());
-    expect(screen.getByTestId("catalog-error-recovery").textContent).toBe(recovery);
+    expect(screen.getByTestId("catalog-error-recovery").textContent).toBe(serverNext);
     cleanup();
 
     await loadCatalogReady();
@@ -776,7 +790,7 @@ describe("0214 / 0308 / 0309 share the localized network-error text", () => {
     fireEvent.click(screen.getByTestId(`probe-button-${MODEL_A}`));
     fireEvent.click(screen.getByTestId(`confirm-probe-button-${MODEL_A}`));
     await waitFor(() => expect(screen.getByTestId("probe-error-recovery")).toBeTruthy());
-    expect(screen.getByTestId("probe-error-recovery").textContent).toBe(recovery);
+    expect(screen.getByTestId("probe-error-recovery").textContent).toBe(serverNext);
     cleanup();
 
     // 0308: mapping, artifacts, changes, write
@@ -791,7 +805,7 @@ describe("0214 / 0308 / 0309 share the localized network-error text", () => {
     fireEvent.click(screen.getByTestId("load-changes-button"));
     for (const id of ["mapping-error", "artifacts-error", "changes-error"]) {
       await waitFor(() => expect(screen.getByTestId(`${id}-recovery`)).toBeTruthy());
-      expect(screen.getByTestId(`${id}-recovery`).textContent).toBe(recovery);
+      expect(screen.getByTestId(`${id}-recovery`).textContent).toBe(serverNext);
     }
     cleanup();
 
@@ -807,7 +821,7 @@ describe("0214 / 0308 / 0309 share the localized network-error text", () => {
     renderCompat();
     fireEvent.click(screen.getByRole("button", { name: "Check compatibility" }));
     await waitFor(() => expect(screen.getByTestId("compat-error-recovery")).toBeTruthy());
-    expect(screen.getByTestId("compat-error-recovery").textContent).toBe(recovery);
+    expect(screen.getByTestId("compat-error-recovery").textContent).toBe(serverNext);
     cleanup();
 
     // 1301 (form error)
@@ -824,7 +838,8 @@ describe("0214 / 0308 / 0309 share the localized network-error text", () => {
     fireEvent.click(screen.getByRole("button", { name: "Check compatibility" }));
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
     const alert = screen.getByRole("alert");
-    expect(alert.textContent).toBe("request failed (500)");
+    // FTF-LOOP-2-T-W2: a 5xx with no code is the shared server text.
+    expect(alert.textContent).toBe("The service had a problem (500).");
     const describedBy = alert.getAttribute("aria-describedby");
     expect(describedBy).toBeTruthy();
     expect(document.getElementById(describedBy as string)?.textContent).toContain("try again");
@@ -1799,10 +1814,8 @@ describe("the recovery sentence per status", () => {
       "Too many requests. Wait a moment, then try again.",
       "طلبات كثيرة جدًا. انتظر قليلًا ثم حاول مرة أخرى.",
     ],
-    500: [
-      "Check your connection and try again. If it keeps failing, contact an administrator.",
-      "تحقق من اتصالك ثم حاول مرة أخرى. إذا استمر الفشل، تواصل مع المسؤول.",
-    ],
+    // FTF-LOOP-2-T-W2: a 5xx is the shared server text, with its own next step.
+    500: ["Wait a minute, then try again.", "انتظر دقيقة ثم حاول مرة أخرى."],
   };
   test("R3-F06 401 / 404 / 422 / 429 / 500, en and ar", async () => {
     for (const [status, [en, ar]] of Object.entries(SENTENCES)) {
@@ -1874,6 +1887,38 @@ describe("round 2: pins for the last GREEN faults", () => {
       expect(screen.getByTestId("cost-profile-form-error-recovery").textContent).toBe(VERIFY_EN);
       cleanup();
     }
+  });
+
+  // FTF-LOOP-2-T-W2: a 5xx refresh with a code is the shared server text, but after a write its
+  // recovery stays "check the current state" (Law 17). Drop `recoveryText: undefined` from the
+  // after-write failure in costprofile_schema_ui.tsx -> "Wait a minute, then try again.", red.
+  test("W2-R01b create 201, then the refresh answers 500 with an unmapped code: the shared text, check-the-state recovery", async () => {
+    stub(
+      { method: "GET", path: SEARCH_PATH, body: searchBody({ results: [] }) },
+      { method: "POST", path: COST_BASE, status: 201, body: rate() },
+    );
+    renderCost();
+    await waitFor(() => expect(screen.getByTestId("cost-profile-reload-button")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("cost-profile-label-input"), {
+      target: { value: "My rate" },
+    });
+    fireEvent.change(screen.getByTestId("cost-profile-rate-amount-input"), {
+      target: { value: "0.5" },
+    });
+    fireEvent.change(screen.getByTestId("cost-profile-source-input"), {
+      target: { value: "https://x" },
+    });
+    stub(
+      { method: "GET", path: SEARCH_PATH, status: 500, body: { detail: "w2_unmapped_code" } },
+      { method: "POST", path: COST_BASE, status: 201, body: rate() },
+    );
+    fireEvent.click(screen.getByTestId("cost-profile-submit-button"));
+    await waitFor(() => expect(screen.getByTestId("cost-profile-form-error")).toBeTruthy());
+    expect(screen.getByTestId("cost-profile-form-error").textContent).toBe(
+      "The service had a problem (500).",
+    );
+    expect(screen.getByTestId("cost-profile-form-error-recovery").textContent).toBe(VERIFY_EN);
+    expect(document.body.textContent).not.toContain("w2_unmapped_code");
   });
 
   test("R3-R04 the very first render (before any effect) is 'loading', not 'unknown' with a Reload button", () => {

@@ -15,9 +15,18 @@
 // refusal and failure is the API's typed code, shown as a sentence in the page's language.
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { Button, Dialog, Field, PendingView, rbacText } from "../ui";
+import {
+  Button,
+  Dialog,
+  Field,
+  PendingView,
+  isServerFailure,
+  rbacText,
+  serverFailureText,
+} from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
-import { codeText, t6 } from "./strings_h012_p6";
+import { ERRORS_0501 } from "./strings_0501";
+import { codeText, INGESTION_CODES, t6 } from "./strings_h012_p6";
 import { t5 } from "./strings_h012_p5";
 
 /** The gap between two steps this panel runs, and the re-read interval when it is not driving. */
@@ -125,11 +134,26 @@ export function formatTime(iso: string, locale: Locale): string {
 const formatNumber = (n: number, locale: Locale) =>
   new Intl.NumberFormat(resolveLocale(locale) === "ar" ? "ar" : "en").format(n);
 
+/**
+ * A refusal code in words: an access refusal from the shared map, a code this panel knows in its
+ * own words. FTF-LOOP-2-T-W2: a 5xx whose code the panel does not know is the shared server text
+ * (busy, unavailable or generic) -- never the raw code, which `codeText` would return as is.
+ */
+function detailText(status: number, detail: string, locale: Locale): string {
+  const access = rbacText(detail, locale);
+  if (access !== null) return access;
+  const known = Object.hasOwn(INGESTION_CODES, detail) || Object.hasOwn(ERRORS_0501, detail);
+  if (!known && isServerFailure(status)) {
+    return serverFailureText(status, detail, resolveLocale(locale));
+  }
+  return codeText(detail, locale);
+}
+
 async function refusalText(response: Response, locale: Locale): Promise<string> {
   try {
     const body = await response.json();
     if (body && typeof body.detail === "string") {
-      return rbacText(body.detail, locale) ?? codeText(body.detail, locale);
+      return detailText(response.status, body.detail, locale);
     }
   } catch {
     // fall through
@@ -335,7 +359,7 @@ export function DatasetSourceIngestionPanel({
         setMessage(
           detail === null
             ? phrase("requestFailedRetryable", locale)
-            : (rbacText(detail, locale) ?? codeText(detail, locale)),
+            : detailText(response.status, detail, locale),
         );
         setDriving(false);
       },

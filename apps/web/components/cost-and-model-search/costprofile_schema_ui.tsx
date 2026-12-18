@@ -216,6 +216,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
   } catch {
     // fall through to the generic message below
   }
+  // FTF-LOOP-2-T-W2: a 5xx with no readable code (an HTML or empty 502/504) is the shared server
+  // text, never "request failed" with "check your connection".
+  if (isServerFailure(response.status)) return serverError(response.status, null, locale);
   return uiError(phrase("requestFailedTemplate", locale, { status: response.status }), kind);
 }
 
@@ -353,7 +356,11 @@ export function CostProfileSearchPanel({
     } = identityRef.current;
     setLoading(true);
     setError(null);
-    const failure = (e: UiError): UiError => (afterWrite ? { ...e, kind: "verify-state" } : e);
+    // After a write the refresh failing means "check the current state" -- also for a 5xx, whose
+    // shared server text would otherwise bring its own "wait, then try again" next step
+    // (FTF-LOOP-2-T-W2): the verify-state recovery replaces it.
+    const failure = (e: UiError): UiError =>
+      afterWrite ? { ...e, kind: "verify-state", recoveryText: undefined } : e;
     try {
       const response = await fetch(
         costPerSuccessSearchUrl(currentApiBaseUrl, currentOrganizationId, currentProjectId),
