@@ -79,8 +79,10 @@ def check(criterion_id: str, description: str, condition: bool) -> None:
 
 class StoreComparator:
     """Stands in for the store's `detect_split_leakage_streaming`: the records are collected
-    from the store's verified stream, the in-memory scan and the streaming scan both run on them,
-    and any difference is recorded; the streaming outcome is returned (or raised)."""
+    from the store's verified stream (a refusal raised by that stream propagates), and the
+    in-memory scan and the streaming scan both run on them in this run's private directory; any
+    difference is recorded. The store then gets the real call's own outcome with its own
+    `work_dir` and `processes` (so a work_dir the scan refuses is still refused)."""
 
     def __init__(self, work: Path) -> None:
         self.work = work
@@ -90,24 +92,16 @@ class StoreComparator:
     def __call__(
         self, manifest: Any, records: Any, *, work_dir: Path, processes: int, **kwargs: Any
     ) -> sl.LeakageReport:
-        items = list(records)  # a refusal raised by the store's own stream propagates
+        items = list(records)
         want = proof.outcome(lambda: proof._IN_MEMORY(manifest, items, **kwargs))
-        kept: list[sl.LeakageReport] = []
-
-        def streamed() -> sl.LeakageReport:
-            kept.append(
-                ss.detect_split_leakage_streaming(
-                    manifest, iter(items), work_dir=work_dir, processes=processes, **kwargs
-                )
+        got = proof.outcome(
+            lambda: ss.detect_split_leakage_streaming(
+                manifest, iter(items), work_dir=self.work, processes=processes, **kwargs
             )
-            return kept[0]
-
-        got = proof.outcome(streamed)
+        )
         if got != want:
             self.differences.append(f"{proof.summary(want)} != {proof.summary(got)}")
         self.calls += 1
-        if kept:
-            return kept[0]
         return ss.detect_split_leakage_streaming(
             manifest, iter(items), work_dir=work_dir, processes=processes, **kwargs
         )
