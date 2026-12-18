@@ -418,6 +418,17 @@ def base_identical_suite() -> None:
         "B5 any other unlisted file stays refused beside identical tokenizer files",
         outcome(world(**{"vocab.txt": "a\nb\n"})) == unlisted,
     )
+    for name, content in (
+        ("special_tokens_map.json", json.dumps({"eos_token": "<x>"})),
+        ("vocab.txt", "a\nb\n"),
+    ):
+        fx = world(**{name: content})
+        fx.write("models/base", {name: content})
+        fx.refresh()
+        check(
+            f"B5 an unlisted {name} stays refused even when byte-identical to the base's own",
+            outcome(fx) == unlisted,
+        )
     fx = world(**{"tokenizer.json": None})
     (fx.root / "adapters/tone/tokenizer.json").symlink_to(fx.root / "models/base/tokenizer.json")
     got = outcome(fx)
