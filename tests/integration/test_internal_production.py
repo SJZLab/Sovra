@@ -7619,7 +7619,14 @@ F8_DENIED = [
     ("create", "roles.rbac.authorization.k8s.io", ""),
     ("create", "rolebindings.rbac.authorization.k8s.io", ""),
     ("create", "clusterrolebindings.rbac.authorization.k8s.io", ""),
+    ("escalate", "roles.rbac.authorization.k8s.io", ""),
+    ("bind", "clusterroles.rbac.authorization.k8s.io", ""),
+    ("impersonate", "serviceaccounts", ""),
+    ("create", "validatingadmissionpolicybindings.admissionregistration.k8s.io", ""),
     ("patch", "validatingadmissionpolicybindings.admissionregistration.k8s.io", ""),
+    ("delete", "validatingadmissionpolicybindings.admissionregistration.k8s.io", ""),
+    ("create", "validatingadmissionpolicies.admissionregistration.k8s.io", ""),
+    ("patch", "validatingadmissionpolicies.admissionregistration.k8s.io", ""),
     ("delete", "validatingadmissionpolicies.admissionregistration.k8s.io", ""),
     ("patch", "namespaces", ""),
 ]
@@ -7663,10 +7670,12 @@ def f8_selftest() -> int:
     """Static: f8_granted asks every entry in both scopes (the subresource by flag), reports any
     non-"no" answer, and f8_fault_seen sees a namespaced pod create (FTF-H027-F8 pre-review)."""
 
-    def answering(grant: Callable[[list[str]], bool]) -> Callable[[list[str]], Any]:
+    def answering(
+        grant: Callable[[list[str]], bool], answer: str = "yes\n"
+    ) -> Callable[[list[str]], Any]:
         def runner(args: list[str]) -> subprocess.CompletedProcess[str]:
             asked.append(args)
-            return subprocess.CompletedProcess(args, 0, "yes\n" if grant(args) else "no\n", "")
+            return subprocess.CompletedProcess(args, 0, answer if grant(args) else "no\n", "")
 
         return runner
 
@@ -7689,11 +7698,6 @@ def f8_selftest() -> int:
             lambda a: "--subresource=ephemeralcontainers" in a,
             lambda g: len(g) == 2 and all("pods/ephemeralcontainers" in x for x in g),
         ),
-        (
-            "an unexpected answer counts as granted",
-            lambda a: a[5:7] == ["patch", "namespaces"],
-            lambda g: len(g) == 2,
-        ),
     ]
     for label, grant, judge in cases:
         asked.clear()
@@ -7701,6 +7705,27 @@ def f8_selftest() -> int:
         ok = judge(got) and len(asked) == 2 * len(F8_DENIED)
         print(f"{'ok  ' if ok else 'FAIL'} L28 self-test: {label} {got if not ok else ''}")
         missed += 0 if ok else 1
+    # An error or empty answer is not "no": it counts as granted (fails closed).
+    for answer in ("", "error: the server doesn't have a resource type\n"):
+        asked.clear()
+        got = f8_granted(
+            ["sovra-worker"], answering(lambda a: a[5:7] == ["patch", "namespaces"], answer)
+        )
+        ok = len(got) == 2 and len(asked) == 2 * len(F8_DENIED)
+        print(
+            f"{'ok  ' if ok else 'FAIL'} L28 self-test: answer {answer.strip()!r} counts as granted"
+        )
+        missed += 0 if ok else 1
+    # Every account is asked: the second one's grant is reported.
+    asked.clear()
+    who = "system:serviceaccount:" + NAMESPACE + ":default"
+    got = f8_granted(["sovra-worker", "default"], answering(lambda a: a[-1] == who))
+    ok = len(got) == 2 * len(F8_DENIED) and all(g.startswith("default: ") for g in got)
+    ok = ok and len(asked) == 4 * len(F8_DENIED)
+    print(
+        f"{'ok  ' if ok else 'FAIL'} L28 self-test: every account is asked {got if not ok else ''}"
+    )
+    missed += 0 if ok else 1
     return missed
 
 
