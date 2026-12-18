@@ -616,6 +616,32 @@ def part_e() -> None:
             "database_unavailable",
         ),
     )
+    # FTF-LOOP0-F2: the guard path logs an unreachable database once, by type and SQLSTATE only.
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    keep = _Keep()
+    logging.getLogger("app.db.database_busy").addHandler(keep)
+    try:
+        state["raise"] = op(None)
+        got = call(lenient, "get", f"/organizations/{ORG_A}/things", None)
+        logged = [r.getMessage() for r in records]
+        check(
+            "E",
+            f"the guard logs a refused connection once, without the driver message: {logged}",
+            got.status_code == 503
+            and len(records) == 1
+            and records[0].levelno == logging.WARNING
+            and "_Driver" in logged[0]
+            and "driver error text" not in logged[0],
+        )
+    finally:
+        logging.getLogger("app.db.database_busy").removeHandler(keep)
     for label, exc, code in outages:
         state["raise"] = exc
         for route, method, path, body in routes:

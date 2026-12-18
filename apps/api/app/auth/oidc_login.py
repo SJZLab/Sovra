@@ -89,7 +89,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.auth.oidc_settings import OidcSettings, is_internal_redirect_path
-from app.db.database_busy import DATABASE_UNAVAILABLE, database_outage
+from app.db.database_busy import database_outage, is_database_unavailable
 
 _ALLOWED_ALGS = {"RS256", "ES256"}
 _TXN_COOKIE_NAME = "sovra_oidc_txn"
@@ -622,7 +622,7 @@ def build_oidc_login_router(
                 raise
             path = (
                 LOGIN_DATABASE_UNAVAILABLE_PATH
-                if outage.detail == DATABASE_UNAVAILABLE
+                if is_database_unavailable(exc)
                 else LOGIN_DATABASE_BUSY_PATH
             )
             busy = RedirectResponse(web_front_door_url(settings, path), status_code=303)
