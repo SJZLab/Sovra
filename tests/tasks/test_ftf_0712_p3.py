@@ -35,8 +35,15 @@ The real SeaweedFS run is the publisher slice's integration proof (after FTF-071
              `If-None-Match: *` exactly when asked, the customer key on HEAD and on every Range
              window, and raises on a 412
 
-Criterion ids FTF-0712-P3-KEYS, -SSEC, -WRITEONCE, -READBACK, -BOUNDED, -ERRORS, -PROTOCOL,
--CLIENT. Every fault (applied to a copy of the module, or to the client) must turn it RED.
+  CONSTRUCT  the storage refuses a key that is not 32 bytes and a bucket that is not one, the store
+             a non-UUID organization and a non-positive size, the client has a 60 s timeout, no
+             repr shows the key; the cap is inclusive; `get` holds the object to HEAD's size;
+             `get_to_file` stops a longer stream early, accepts an empty object and never writes
+             over a partial file; a typed error raised while streaming keeps its code
+
+Criterion ids FTF-0712-P3-CONSTRUCT, -KEYS, -SSEC, -WRITEONCE, -READBACK, -BOUNDED, -ERRORS,
+-PROTOCOL, -CLIENT. Every fault (applied to a copy of the module, or to the client) must turn it
+RED.
 Run: uv run python3 tests/tasks/test_ftf_0712_p3.py
 """
 
@@ -122,6 +129,7 @@ class FakeS3:
         self.change_mid_read = False
         self.length_header: str | None = None
         self.largest_chunk = 0
+        self.chunks_yielded = 0
 
     @staticmethod
     def customer_key(headers: Mapping[str, str] | None) -> str | None:
@@ -200,6 +208,7 @@ class FakeS3:
                 raise S3ObjectChanged
             piece = bytes(view[offset : offset + chunk_size])
             self.largest_chunk = max(self.largest_chunk, len(piece))
+            self.chunks_yielded += 1
             yield piece
 
 
@@ -632,7 +641,101 @@ def client_problems(m: Any, client_module: Any = None) -> list[str]:
     return found
 
 
+def construct_problems(m: Any) -> list[str]:
+    """The storage, the store and their refusals at construction; the client they build."""
+    found: list[str] = []
+
+    def refused(label: str, fn: Callable[[], object]) -> None:
+        try:
+            fn()
+        except ValueError:
+            return
+        found.append(f"{label} is accepted")
+
+    refused("a 31-byte customer key", lambda: storage(m, b"k" * 31))
+    refused("a text customer key", lambda: storage(m, "k" * 32))  # type: ignore[arg-type]
+    for bucket in ("A_B", "x", 7):
+        refused(
+            f"the bucket {bucket!r}",
+            functools.partial(
+                m.CheckpointStorage,
+                endpoint=S3Endpoint("http", "localhost", 8333),
+                credentials=S3Credentials("access", "s" * 8),
+                bucket=bucket,
+                sse_c_key=b"k" * 32,
+            ),
+        )
+    refused(
+        "a text organization", lambda: m.S3CheckpointStore(storage(m), str(ORG), client=FakeS3())
+    )
+    for name in ("max_object_bytes", "chunk_bytes", "window_bytes"):
+        refused(f"{name}=0", functools.partial(store_of, m, FakeS3(), **{name: 0}))
+    client = storage(m).client()
+    if type(client).__name__ != "S3Client" or getattr(client, "_timeout", None) != 60.0:
+        found.append("the storage does not build its S3 client with a 60 s timeout")
+    shown = repr(store_of(m, FakeS3()))
+    if BUCKET not in shown or "k" * 8 in shown:
+        found.append(f"the store's repr is {shown!r}")
+    if BUCKET not in repr(storage(m)) or "k" * 8 in repr(storage(m)):
+        found.append("the storage's repr shows the key or hides the bucket")
+    # the cap is inclusive: an object of exactly the cap is written
+    key = f"{prefix_of(m)}/shards/cap"
+    if _code(lambda: store_of(m, FakeS3(), max_object_bytes=3).put(key, b"xyz")) is not None:
+        found.append("an object of exactly the cap is refused")
+    # `get` holds the object to the size HEAD announced, in both directions
+    for label, header in (("longer", "3"), ("shorter", "99")):
+        s3 = FakeS3()
+        s3.objects[(BUCKET, key)] = (b"0123456789", FakeS3.customer_key(storage(m).sse_c_headers()))
+        s3.length_header = header
+        if _code(functools.partial(store_of(m, s3).get, key)) != "download_size_mismatch":
+            found.append(f"get accepts an object {label} than HEAD announced")
+    # `get_to_file`: an empty object of expected size 0; a stream longer than expected stops early;
+    # a partial file already there is never written over
+    s3 = FakeS3()
+    sse = FakeS3.customer_key(storage(m).sse_c_headers())
+    s3.objects[(BUCKET, key)] = (b"", sse)
+    work = Path(tempfile.mkdtemp(dir=SCRATCH.name))
+    empty = hashlib.sha256(b"").hexdigest()
+    if (
+        _code(
+            lambda: store_of(m, s3).get_to_file(
+                key, work / "e", expected_size=0, expected_sha256=empty
+            )
+        )
+        is not None
+    ):  # noqa: E501
+        found.append("an empty object of expected size 0 is refused")
+    s3.objects[(BUCKET, key)] = (b"x" * 10_000, sse)
+    s3.chunks_yielded = 0
+    got = _code(
+        lambda: store_of(m, s3, chunk_bytes=100).get_to_file(
+            key, work / "long", expected_size=150, expected_sha256=empty
+        )
+    )
+    if got != "download_size_mismatch" or s3.chunks_yielded > 3:
+        found.append(f"a longer stream is read to its end ({got}, {s3.chunks_yielded} chunks)")
+    (work / "busy.partial").write_bytes(b"other download")
+    got = _code(
+        lambda: store_of(m, s3).get_to_file(
+            key, work / "busy", expected_size=1, expected_sha256=empty
+        )
+    )  # noqa: E501
+    if (
+        got != "download_target_unavailable"
+        or (work / "busy.partial").read_bytes() != b"other download"
+    ):  # noqa: E501
+        found.append(f"a partial file already there: {got}")
+    # a typed store error raised while streaming keeps its own code
+    failing = FakeS3()
+    failing.objects[(BUCKET, key)] = (b"m", sse)
+    failing.fail["get"] = m.CheckpointStoreError("object_missing")
+    if _code(lambda: store_of(m, failing).get(key)) != "object_missing":
+        found.append("a typed error from the stream loses its code")
+    return found
+
+
 CRITERIA: tuple[tuple[str, Callable[[Any], list[str]]], ...] = (
+    ("FTF-0712-P3-CONSTRUCT", construct_problems),
     ("FTF-0712-P3-KEYS", keys_problems),
     ("FTF-0712-P3-SSEC", ssec_problems),
     ("FTF-0712-P3-WRITEONCE", writeonce_problems),
