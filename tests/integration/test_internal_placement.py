@@ -4601,6 +4601,9 @@ EOF""",
     # Argilla, so it runs last.
     health_live_checks(env)
 
+    # P19 (FTF-H027-F5) the running Temporal server's rendered config has no archival.
+    temporal_archival_live_checks(env)
+
     # P13 (FTF-R008-P2a2b-F1) no start step passes a secret on a command line.
     argv_live_checks(env)
 
@@ -5084,6 +5087,34 @@ def argv_sample(env: dict[str, str], service: str, step: str, opts: tuple[str, .
         timeout=600,
     )
     return (out.stdout + out.stderr).strip()[-400:]
+
+
+def archival_states(rendered: str) -> dict[str, object]:
+    """The archival states of a rendered Temporal config (docker.yaml): cluster and namespace
+    defaults, for history and visibility."""
+    doc = yaml.safe_load(rendered) or {}
+    archival = doc.get("archival") or {}
+    defaults = (doc.get("namespaceDefaults") or {}).get("archival") or {}
+    return {
+        "history": (archival.get("history") or {}).get("state"),
+        "visibility": (archival.get("visibility") or {}).get("state"),
+        "namespace_history": (defaults.get("history") or {}).get("state"),
+        "namespace_visibility": (defaults.get("visibility") or {}).get("state"),
+    }
+
+
+def temporal_archival_live_checks(env: dict[str, str]) -> None:
+    """P19 (FTF-H027-F5, Control-plane ruling 2026-12-18): the running Temporal server's effective
+    config (the docker.yaml its entrypoint rendered from the template start.sh edited) has cluster
+    archival disabled for history and visibility, and the namespace defaults disabled."""
+    out = compose(env, "exec", "-T", "temporal", "cat", "/etc/temporal/config/docker.yaml")
+    states = archival_states(out.stdout) if out.returncode == 0 else {}
+    live_check(
+        "P19",
+        f"the running Temporal server's rendered config has archival disabled, cluster and namespace defaults ({states})",
+        out.returncode == 0 and set(states.values()) == {"disabled"},
+        out.stderr[-400:],
+    )
 
 
 def argv_live_checks(env: dict[str, str]) -> None:
