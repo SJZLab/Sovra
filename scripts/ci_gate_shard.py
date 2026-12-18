@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""GOV-F16: the gate job runs as five legs (a matrix under the one job id `gate`): `core` runs the
+"""GOV-F16: the gate job runs as seven legs (a matrix under the one job id `gate`): `core` runs the
 steps that do not go through ci_gate_step (lint, unit tests, the harness check, the spec and
-exposure gates), and `p1`..`p4` share the per-task proof steps between them. Every proof runs in
-exactly one leg; ci-verdict's `needs: gate` aggregates all five (a failed leg fails `gate`).
+exposure gates), and `p1`..`p6` share the per-task proof steps between them. Every proof runs in
+exactly one leg; ci-verdict's `needs: gate` aggregates all seven (a failed leg fails `gate`).
 
 Three uses:
 
@@ -27,7 +27,7 @@ Three uses:
 
 A step's key is its one tests/...py argument (the same key ci_gate_step decides on), or, for a
 step without exactly one, the whole command. A key missing from the assignment file goes to
-p(1 + sha256(key) mod 4): deterministic, so a new proof always lands in the same leg until the
+p(1 + sha256(key) mod 6): deterministic, so a new proof always lands in the same leg until the
 next rebalance.
 """
 
@@ -44,7 +44,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-PROOF_LEGS = ("p1", "p2", "p3", "p4")
+PROOF_LEGS = ("p1", "p2", "p3", "p4", "p5", "p6")
 SHARDS_FILE = "ci/gate-shards.json"
 WORKFLOW = ".github/workflows/ci.yml"
 DEFAULT_SECONDS = 30.0
@@ -119,7 +119,10 @@ def rebalance(
     workflow_text: str, job_pages: list[dict], legs: tuple[str, ...] = PROOF_LEGS
 ) -> tuple[dict[str, str], dict[str, float]]:
     """(assignment, seconds per leg) from jobs-API pages of full-scope runs."""
-    by_name: dict[str, list[float]] = {}
+    # A sharded run lists every proof step in every leg (about 1 s in the legs that skip it), so a
+    # step's time in one run is its longest time in any of that run's gate legs; across runs,
+    # the median of those.
+    per_run: dict[tuple[object, str], float] = {}
     for page in job_pages:
         for job in page.get("jobs", []):
             if not str(job.get("name", "")).startswith("gate"):
@@ -127,7 +130,11 @@ def rebalance(
             for step in job.get("steps", []):
                 if step.get("started_at") and step.get("completed_at"):
                     took = (_time(step["completed_at"]) - _time(step["started_at"])).total_seconds()
-                    by_name.setdefault(step["name"], []).append(took)
+                    run_step = (job.get("run_id"), step["name"])
+                    per_run[run_step] = max(per_run.get(run_step, 0.0), took)
+    by_name: dict[str, list[float]] = {}
+    for (_run, name), took in per_run.items():
+        by_name.setdefault(name, []).append(took)
     weight: dict[str, float] = {}
     for name, key in gate_steps(workflow_text):
         seconds = statistics.median(by_name[name]) if name in by_name else DEFAULT_SECONDS
@@ -185,7 +192,7 @@ def main(argv: list[str]) -> int:
                 {
                     "about": "GOV-F16: which gate leg runs each proof step; written by "
                     "scripts/ci_gate_shard.py --rebalance from full-scope run timings. A step "
-                    "not listed runs in p(1 + sha256(key) mod 4).",
+                    "not listed runs in p(1 + sha256(key) mod 6).",
                     "legs": list(PROOF_LEGS),
                     "assignment": assignment,
                 },

@@ -3,7 +3,7 @@
 gate can judge the new script with it.
 
 G1 a step's key is its one tests/...py argument, otherwise the whole command;
-G2 the default leg is p(1 + sha256(key)[:8] mod 4), pinned on fixed keys;
+G2 the default leg is p(1 + sha256(key)[:8] mod 6), pinned on fixed keys;
 G3 the leg map: a listed proof leg wins, anything else falls back to the default; an unreadable
    or malformed map is an error;
 G4 the gate job's proof steps are read from ci.yml (and a workflow with no gate job is an error);
@@ -36,7 +36,7 @@ from scripts import ci_gate_step, ci_policy  # noqa: E402
 RESULTS: list[bool] = []
 CI = ROOT / ".github/workflows/ci.yml"
 RUN = 'run: python3 "$RUNNER_TEMP/ci_gate_step.py"'
-PINNED = ["p1", "p2", "p3", "p2", "p2", "p4", "p3", "p3"]
+PINNED = ["p1", "p4", "p3", "p2", "p2", "p6", "p5", "p5"]
 
 
 def check(cid: str, what: str, ok: bool) -> None:
@@ -101,11 +101,11 @@ def main() -> int:
     check("G2", f"the default leg is pinned on fixed keys ({got})", got == PINNED)
     formula = all(
         gsh.default_leg(k)
-        == gsh.PROOF_LEGS[int.from_bytes(hashlib.sha256(k.encode()).digest()[:8], "big") % 4]
+        == gsh.PROOF_LEGS[int.from_bytes(hashlib.sha256(k.encode()).digest()[:8], "big") % 6]
         for k in (f"tests/tasks/k{i}.py" for i in range(64))
     )
     check("G2", "the default leg follows the formula over 64 keys", formula)
-    check("G2", "four proof legs", gsh.PROOF_LEGS == ("p1", "p2", "p3", "p4"))
+    check("G2", "six proof legs", gsh.PROOF_LEGS == ("p1", "p2", "p3", "p4", "p5", "p6"))
 
     # G3
     with tempfile.TemporaryDirectory() as t:
@@ -303,6 +303,7 @@ def main() -> int:
             "jobs": [
                 {
                     "name": "gate (p2)",
+                    "run_id": 7,
                     "steps": [
                         {
                             "name": f"Step{i}",
@@ -322,11 +323,60 @@ def main() -> int:
             ]
         },
     ]
+    # The same run's other legs list every step at about 1 s (they skip it): the longest wins.
+    pages.append(
+        {
+            "jobs": [
+                {
+                    "name": f"gate (p{leg})",
+                    "run_id": 7,
+                    "steps": [
+                        {
+                            "name": f"Step{i}",
+                            "started_at": "2026-01-01T00:00:00Z",
+                            "completed_at": "2026-01-01T00:00:01Z",
+                        }
+                        for i in range(8)
+                    ],
+                }
+                for leg in (1, 3, 4)
+            ]
+        }
+    )
     packed, load = gsh.rebalance(wf, pages)
+    # A second run where Step0 took 600 s and Step1 took 100 s: per step, the median over runs.
+    second = {
+        "jobs": [
+            {
+                "name": "gate (p5)",
+                "run_id": 8,
+                "steps": [
+                    {
+                        "name": "Step0",
+                        "started_at": "2026-01-01T00:00:00Z",
+                        "completed_at": "2026-01-01T00:10:00Z",
+                    },
+                    {
+                        "name": "Step1",
+                        "started_at": "2026-01-01T00:00:00Z",
+                        "completed_at": "2026-01-01T00:01:40Z",
+                    },
+                ],
+            }
+        ]
+    }
+    _, load2 = gsh.rebalance(wf, [*pages, second])
+    check(
+        "G6",
+        f"per step: the longest leg in a run, the median over runs ({sorted(load2.values())})",
+        max(load2.values()) == 500.0  # Step0: median(400, 600)
+        and abs(sum(load2.values()) - sum(load.values())) < 1e-6,  # Step1: median(300, 100) = 200
+        and abs(sum(load2.values()) - sum(load.values()) - 100.0 + 100.0) < 1e-6,
+    )
     check(
         "G6",
         f"longest first onto the least-loaded leg ({load})",
-        sorted(load.values()) == [300.0, 300.0, 330.0, 400.0],
+        sorted(load.values()) == [130.0, 150.0, 150.0, 200.0, 300.0, 400.0],
     )
     check(
         "G6",
@@ -398,7 +448,7 @@ def main() -> int:
             "core runs no proof",
             core.returncode == 0 and "DECIDED" not in core.stdout and "not core" in core.stdout,
         )
-        for shard in (None, "", "p5", "P1", "P2", "CORE", " p2"):
+        for shard in (None, "", "p7", "P1", "P2", "CORE", " p2"):
             ran = run_filter(tmp, shard, str(shards))
             check(
                 "G7",

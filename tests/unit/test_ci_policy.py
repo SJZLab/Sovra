@@ -1688,22 +1688,22 @@ def test_gate_shards_partition_every_proof_step():
     assert sum(legs.count(leg) for leg in gsh.PROOF_LEGS) == len(keys)
 
 
-# p(1 + sha256(key)[:8] mod 4) for tests/tasks/t0.py .. t7.py: a changed formula moves them.
-PINNED_DEFAULTS = ["p1", "p2", "p3", "p2", "p2", "p4", "p3", "p3"]
+# p(1 + sha256(key)[:8] mod 6) for tests/tasks/t0.py .. t7.py: a changed formula moves them.
+PINNED_DEFAULTS = ["p1", "p4", "p3", "p2", "p2", "p6", "p5", "p5"]
 
 
 def test_gate_shard_default_is_deterministic():
     key = "tests/tasks/test_a_new_proof.py"
     assert gsh.default_leg(key) == gsh.default_leg(key)
     digest = hashlib.sha256(key.encode()).digest()
-    assert gsh.default_leg(key) == gsh.PROOF_LEGS[int.from_bytes(digest[:8], "big") % 4]
+    assert gsh.default_leg(key) == gsh.PROOF_LEGS[int.from_bytes(digest[:8], "big") % 6]
     assert gsh.leg_of(key, {}) == gsh.default_leg(key)
     assert gsh.leg_of(key, {key: "p9"}) == gsh.default_leg(key)
     assert {gsh.default_leg(f"tests/tasks/t{i}.py") for i in range(64)} == set(gsh.PROOF_LEGS)
     for i in range(64):
         k = f"tests/tasks/t{i}.py"
         d = hashlib.sha256(k.encode()).digest()
-        assert gsh.default_leg(k) == gsh.PROOF_LEGS[int.from_bytes(d[:8], "big") % 4], k
+        assert gsh.default_leg(k) == gsh.PROOF_LEGS[int.from_bytes(d[:8], "big") % 6], k
     assert [gsh.default_leg(f"tests/tasks/t{i}.py") for i in range(8)] == PINNED_DEFAULTS
 
 
@@ -1714,7 +1714,7 @@ def test_ci_verdict_still_needs_gate_and_gate_is_the_five_leg_matrix():
     assert "gate" in jobs["ci-verdict"]["needs"]
     assert jobs["gate"]["strategy"] == {
         "fail-fast": False,
-        "matrix": {"shard": ["core", "p1", "p2", "p3", "p4"]},
+        "matrix": {"shard": ["core", "p1", "p2", "p3", "p4", "p5", "p6"]},
     }
     assert jobs["gate"]["env"]["SOVRA_GATE_SHARD"] == "${{ matrix.shard }}"
 
@@ -1848,7 +1848,7 @@ def test_gate_shard_rebalance_packs_longest_first():
     ]
     assignment, load = gsh.rebalance(workflow, pages)
     assert set(assignment.values()) == set(gsh.PROOF_LEGS)
-    assert max(load.values()) == 400 and min(load.values()) == 300
+    assert max(load.values()) == 400 and min(load.values()) == 100
     assert gsh.coverage_findings(workflow, assignment) == []
 
 

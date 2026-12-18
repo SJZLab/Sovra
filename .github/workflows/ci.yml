@@ -150,12 +150,12 @@ jobs:
         run: uv run python3 tests/tasks/test_ftf_0904.py
 
   gate:
-    # GOV-F16: five legs (scripts/ci_gate_shard.py); ci-verdict's `needs: gate` aggregates them.
+    # GOV-F16: seven legs (scripts/ci_gate_shard.py); ci-verdict's `needs: gate` aggregates them.
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, p1, p2, p3, p4]
+        shard: [core, p1, p2, p3, p4, p5, p6]
     env:
       SOVRA_GATE_SHARD: ${{ matrix.shard }}
       # Read by scripts/ci_gate_step.py: on a pull request a per-task proof step runs only when the
