@@ -769,8 +769,8 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             context1 = TenantContext(organization_id=org1)
             with tenant_scoped_session_for(
                 sessionmaker(bind=create_engine(app_url)), context1
-            ) as held:
-                lock_gate_rows(held, context1, project, version)
+            ) as gate_locks:
+                lock_gate_rows(gate_locks, context1, project, version)
                 licence_waits = lock_waits(lambda: revoke_licence("700ms"))
                 role_waits = lock_waits(lambda: set_roles(False, "700ms"))
             check(

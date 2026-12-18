@@ -969,12 +969,12 @@ def part_e_binding() -> None:
         sdb.approve_for_serving = weights_resembling
         try:
             sdb.serving_gate(None, CTX, uuid.uuid4(), uuid.uuid4(), ())
-            got = None
+            raised: ServingDeploymentError | None = None
         except ServingDeploymentError as exc:
-            got = exc
+            raised = exc
         check(
             "E: serving_gate -- a code that only resembles not_weight_backed is a refusal, never the adapter fallback",
-            got is resembling and called == ["weights"],
+            raised is resembling and called == ["weights"],
         )
     finally:
         sdb.approve_for_serving, sdb.approve_adapter_for_serving = saved
