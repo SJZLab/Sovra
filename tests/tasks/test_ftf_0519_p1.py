@@ -2156,6 +2156,49 @@ def s_verified_content(world: World) -> None:
         ),
         "F1B-MISMATCH",
     )
+    # Its hashes are checked like any other record's, though it is never scanned or placed.
+    refuses(
+        world,
+        "an excluded record listed with a hash the version does not have",
+        "record_set_mismatch",
+        lambda: world.propose(
+            "v-excl",
+            [excl, d, h],
+            sources=[
+                store.SplitSourceInput(
+                    excl.id,
+                    tuple(
+                        replace(r, record_sha256=other) if r.batch_position == 2 else r
+                        for r in world.records[excl.id]
+                    ),
+                ),
+                world.source(d),
+                world.source(h),
+            ],
+        ),
+        "F1B-MISMATCH",
+    )
+    refuses(
+        world,
+        "an excluded record listed with a normalized hash the version does not have",
+        "record_set_mismatch",
+        lambda: world.propose(
+            "v-excl",
+            [excl, d, h],
+            sources=[
+                store.SplitSourceInput(
+                    excl.id,
+                    tuple(
+                        replace(r, normalized_sha256=other) if r.batch_position == 2 else r
+                        for r in world.records[excl.id]
+                    ),
+                ),
+                world.source(d),
+                world.source(h),
+            ],
+        ),
+        "F1B-MISMATCH",
+    )
     listed = world.propose("v-excl", [excl, d, h])
     placed = {
         r.batch_position
