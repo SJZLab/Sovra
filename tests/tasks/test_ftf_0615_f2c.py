@@ -256,6 +256,13 @@ def part_store_missing() -> None:
             "...while a stored None asked as None is the same run (replayed)",
             _find(w) is not None,
         )
+    with r5.sqlite_world() as w:
+        r5.record(w, run_input(w, compatibility_tuple=tuple(sorted(IDENTITY.items()))))
+        check(
+            "MISSING",
+            "a stored tuple holding exactly the four identity keys and nothing else is the same run (replayed)",
+            _find(w) is not None,
+        )
     check(
         "MISSING",
         "the replay identity is exactly the four keys the runner asks with",
