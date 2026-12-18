@@ -4460,6 +4460,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0710_p1.py
       - name: Prove the owed GPU resume command's judge on real CPU runs (FTF-0709-P1-F2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0709_resume_judge.py
+      - name: FTF-0712-P2 pointer store
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0712_p2.py
       - name: Prove the checkpoint hash manifest and the full-resume eligibility judge (FTF-0713-P1)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0713_p1.py
       - name: Prove the final adapter package built from a publication (FTF-0715-P1)
@@ -6728,6 +6730,8 @@ jobs:
         run: uv sync --all-packages
       - name: Prove the staging record on PostgreSQL 16 as sovra_app (FTF-1008-P1)
         run: uv run --no-sync python3 tests/integration/test_ftf_1008_p1_staging_record.py
+      - name: FTF-0712-P2 checkpoint pointer
+        run: uv run --no-sync python3 tests/integration/test_ftf_0712_p2_pointer.py
 
   csv-import-integration:
     # FTF-0504: the CSV importer (workers/data/csv_importer.py) over PostgreSQL 16 as the
