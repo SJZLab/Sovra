@@ -164,11 +164,18 @@ for signum, sent in list(signals):
     if not sent:
         os.kill(child.pid, signum)
 status = 1
+# FTF-R008-P3a-F1: never a blocking waitpid. A signal that lands after the interpreter's last
+# check and before a blocking waitpid enters the kernel only sets a flag; the call does not return
+# and the child is never told until it exits by itself. Polling bounds that wait: the handler runs
+# at the next bytecode or when the sleep is interrupted, within 50 ms.
 while True:
     try:
-        pid, raw_status = os.waitpid(-1, 0)
+        pid, raw_status = os.waitpid(-1, os.WNOHANG)
     except ChildProcessError:
         break
+    if pid == 0:
+        time.sleep(0.05)
+        continue
     if pid == child.pid:
         status = os.waitstatus_to_exitcode(raw_status)
         child.returncode = status
