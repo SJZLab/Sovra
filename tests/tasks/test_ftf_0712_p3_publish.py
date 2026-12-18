@@ -70,6 +70,8 @@ from workers.training.adapters.axolotl_adapter.checkpoint_manifest import (  # n
     checkpoint_entry,
 )
 
+from app.services.storage_semantics_client import S3Credentials, S3Endpoint  # noqa: E402
+
 PUBLISHER = ROOT / "workers" / "training" / "checkpoint_publisher.py"
 PUBLISHING = ROOT / "workers" / "training" / "checkpoint_publishing.py"
 FAILURES: list[str] = []
@@ -627,6 +629,326 @@ def manifest_problems(pub: Any) -> list[str]:
     return found
 
 
+def snapshot_problems(pub: Any) -> list[str]:
+    """Only a plain directory of plain files is ever published; an empty one is not either."""
+    found: list[str] = []
+    for label, build in (
+        ("a symlinked checkpoint directory", "symlink_dir"),
+        ("a symlink inside the checkpoint", "symlink_file"),
+        ("a subdirectory inside the checkpoint", "subdir"),
+        ("an empty checkpoint directory", "empty"),
+    ):
+        w = World(pub)
+        if build == "symlink_dir":
+            real = write_checkpoint(w.out.parent, 4)
+            (w.out / "checkpoint-4").symlink_to(real, target_is_directory=True)
+        elif build == "empty":
+            (w.out / "checkpoint-4").mkdir()
+        else:
+            d = write_checkpoint(w.out, 4)
+            if build == "symlink_file":
+                (d / "extra.bin").symlink_to(d / "optimizer.pt")
+            else:
+                (d / "nested").mkdir()
+        w.settle()
+        w.settle()
+        if w.pointer.rows or w.store.objects or w.checked:
+            found.append(f"{label} was published or checked")
+        if w.publisher.outcome().status != "NONE":
+            found.append(f"{label}: {w.publisher.outcome()}")
+    return found
+
+
+def gone_problems(pub: Any) -> list[str]:
+    """A file gone while it is hashed or read, or changed while hashed: the step's failure."""
+    found: list[str] = []
+    w = World(pub)
+
+    class Deleting(MemoryStore):
+        def put(self, key: str, data: bytes) -> None:
+            super().put(key, data)
+            target = w.out / "checkpoint-4" / "training_args.bin"
+            if key.endswith("adapter_config.json") and target.exists():
+                target.unlink()
+
+    w.store = w.publisher._store = Deleting()
+    write_checkpoint(w.out, 4)
+    try:
+        w.settle()
+    except Exception as exc:  # noqa: BLE001
+        return [f"a file gone during the upload crashed ({type(exc).__name__})"]
+    if w.pointer.rows or w.publisher.outcome().code != "checkpoint_changed_during_publish":
+        found.append(f"a file gone during the upload: {w.publisher.outcome()}")
+    real_hash = pub._sha256_file
+    for label, action in (
+        ("a file gone while hashed", lambda d: (d / "training_args.bin").unlink()),
+        ("a file grown while hashed", lambda d: (d / "training_args.bin").write_bytes(b"T" * 99)),
+    ):
+        w = World(pub)
+        directory = write_checkpoint(w.out, 4)
+        fired: list[bool] = []
+
+        def hashing(
+            path: Path,
+            a: Callable[[Path], object] = action,
+            fired: list[bool] = fired,
+            directory: Path = directory,
+        ) -> str:
+            if not fired:
+                fired.append(True)
+                a(directory)
+            return real_hash(path)
+
+        pub._sha256_file = hashing
+        try:
+            w.settle()
+        except Exception as exc:  # noqa: BLE001
+            found.append(f"{label}: crashed ({type(exc).__name__})")
+            continue
+        finally:
+            pub._sha256_file = real_hash
+        if w.pointer.rows or w.publisher.outcome().code != "checkpoint_changed_during_publish":
+            found.append(f"{label}: {w.publisher.outcome()}")
+    # the reader's epoch floor; a pointer that raises anything is pointer_unavailable
+    w = World(pub)
+    write_checkpoint(w.out, 4)
+    w.settle()
+    row = w.pointer.rows[0] if w.pointer.rows else None
+    if row is not None:
+        code = _code(
+            lambda: pub.read_through_pointer(
+                store=w.store, manifest_prefix=row["manifest_prefix"],
+                manifest_sha256=row["manifest_sha256"], run_id=str(JOB), min_epoch=4, signing_key=KEY,
+            )
+        )  # fmt: skip
+        if code != "manifest_stale_epoch":
+            found.append(f"a manifest below the epoch floor: {code}")
+
+    class Raising(MemoryPointer):
+        def advance(self, **row: Any) -> None:
+            raise ConnectionError("down")
+
+    r = World(pub, pointer=Raising())
+    write_checkpoint(r.out, 4)
+    try:
+        r.settle()
+    except Exception as exc:  # noqa: BLE001
+        return [*found, f"a raising pointer crashed ({type(exc).__name__})"]
+    if r.publisher.outcome().code != "pointer_unavailable":
+        found.append(f"a raising pointer: {r.publisher.outcome()}")
+    return found
+
+
+def _recording(log: list[Any], answer: Any) -> Callable[..., Any]:
+    """A stand-in that records its first argument and answers `answer`."""
+
+    def call(first: Any, *_rest: Any, **_kw: Any) -> Any:
+        log.append(first)
+        return answer
+
+    return call
+
+
+class _Session:
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+
+    def __enter__(self) -> _Session:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.log.append("closed")
+
+    def commit(self) -> None:
+        self.log.append("commit")
+
+
+def publishing_problems(_pub: Any, cp: Any = None) -> list[str]:
+    """The SQL pointer port, the publisher factory and the environment's success path."""
+    import packages.security.boundary_database as boundary
+    from workers.training.checkpoint_object_store import S3CheckpointStore
+    from workers.training.checkpoint_publisher import PointerRefused as RealPointerRefused
+
+    import app.auth.tenant_isolation_query_guards as guards
+    import app.db.tenant_context as tenant
+    import app.training.checkpoint_pointer_store as store_module
+
+    cp = cp if cp is not None else load(PUBLISHING)
+    found: list[str] = []
+    log: list[str] = []
+    calls: list[dict[str, Any]] = []
+    head_value: list[Any] = [None]
+
+    def head(session: Any, context: Any, job: Any) -> Any:
+        calls.append({"head": job, "org": context.organization_id})
+        return head_value[0]
+
+    def advance(session: Any, context: Any, **kwargs: Any) -> Any:
+        calls.append({"advance": kwargs, "org": context.organization_id})
+        if kwargs["step"] == 99:
+            raise store_module.CheckpointPointerError("stale_epoch")
+        return None
+
+    lease = uuid.uuid4()
+    pointer = cp.SqlCheckpointPointer(
+        lambda: None, organization_id=ORG, project_id=JOB, job_id=ATTEMPT, lease_id=lease,
+        holder_ref="h", fencing_epoch=5, request_id="req-1",
+    )  # fmt: skip
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            _patched(tenant, "tenant_scoped_session_for", lambda f, c: _Session(log))
+        )
+        stack.enter_context(_patched(store_module, "checkpoint_head", head))
+        stack.enter_context(_patched(store_module, "advance_pointer", advance))
+        if pointer.head_sha256() is not None:
+            found.append("no head is not None")
+        head_value[0] = type("H", (), {"manifest_sha256": "f" * 64})()
+        if pointer.head_sha256() != "f" * 64:
+            found.append("the head's sha is not returned")
+        pointer.advance(
+            generation=2,
+            step=8,
+            manifest_prefix="p",
+            manifest_sha256="a" * 64,
+            previous_manifest_sha256="b" * 64,
+        )  # noqa: E501
+        try:
+            pointer.advance(
+                generation=2,
+                step=99,
+                manifest_prefix="p",
+                manifest_sha256="a" * 64,
+                previous_manifest_sha256=None,
+            )  # noqa: E501
+            found.append("a refused pointer write is not raised")
+        except RealPointerRefused as refused:
+            if refused.code != "stale_epoch":
+                found.append(f"a refused pointer write: {refused.code}")
+    sent = [c["advance"] for c in calls if "advance" in c]
+    expected = {
+        "project_id": JOB, "job_id": ATTEMPT, "lease_id": lease, "holder_ref": "h", "fencing_epoch": 5,
+        "generation": 2, "step": 8, "manifest_prefix": "p", "manifest_sha256": "a" * 64,
+        "previous_manifest_sha256": "b" * 64,
+    }  # fmt: skip
+    if not sent or {k: v for k, v in sent[0].items() if k != "actor"} != expected:
+        found.append(f"the pointer write sends {sent[:1]}")
+    elif sent[0]["actor"].request_id != "req-1" or sent[0]["actor"].actor_type != "worker":
+        found.append("the pointer write's actor is not this worker's request")
+    if [c.get("org") for c in calls] != [ORG] * len(calls) or log.count("commit") != 1:
+        found.append(
+            f"the pointer's sessions are not this organization's, or not committed once ({log})"
+        )
+    # the factory hands every value to the publisher, over the real store and pointer
+    storage = load(ROOT / "workers" / "training" / "checkpoint_object_store.py").CheckpointStorage(
+        endpoint=S3Endpoint("http", "localhost", 8333), credentials=S3Credentials("a", "s" * 8),
+        bucket="sovra-checkpoints", sse_c_key=b"k" * 32,
+    )  # fmt: skip
+    publishing = cp.CheckpointPublishing(
+        storage=storage, signing_key=KEY, session_factory=lambda: None, request_id="req-2"
+    )  # noqa: E501
+
+    def entry(step: int, files: Any) -> dict[str, Any]:
+        return {}
+
+    def check_(step: int, directory: Path) -> None:
+        return None
+
+    def alive() -> bool:
+        return True
+
+    out = output()
+    made = publishing.publisher(
+        organization_id=ORG, project_id=JOB, job_id=ATTEMPT, lease_id=lease, holder_ref="h2",
+        fencing_epoch=6, generation=3, attempt_id=JOB, output_directory=out, entry_for=entry,
+        content_check=check_, lease_alive=alive, poll_seconds=7.0,
+    )  # fmt: skip
+    wired = (
+        made._org, made._job, made._attempt, made._generation, made._epoch, made._output,
+        made._entry_for, made._content_check, made._lease_alive, made._poll, made._key,
+    )  # fmt: skip
+    if wired != (ORG, ATTEMPT, JOB, 3, 6, out, entry, check_, alive, 7.0, KEY):
+        found.append(f"the publisher is not built with the run's values ({wired})")
+    if (
+        type(made._store).__name__ != S3CheckpointStore.__name__
+        or made._store._storage is not storage
+    ):
+        found.append("the publisher's store is not the checkpoint bucket's")
+    p = made._pointer
+    if (p._org, p._project, p._job, p._lease, p._holder, p._epoch, p._request_id) != (
+        ORG,
+        JOB,
+        ATTEMPT,
+        lease,
+        "h2",
+        6,
+        "req-2",
+    ):  # noqa: E501
+        found.append("the publisher's pointer is not this lease's")
+    # the environment: whitespace trimmed, port bounds, the success path
+    import base64
+
+    env = {
+        **{
+            var: f" {v} "
+            for var, v in zip(
+                cp.ENV_VARS.values(),
+                ["http", "localhost", "65535", "us-east-1", "a", "s" * 8, "sovra-checkpoints"],
+                strict=True,
+            )
+        },  # noqa: E501
+        cp.SSE_C_KEY_ENV: " " + base64.b64encode(b"k" * 32).decode() + " ",
+        cp.SIGNING_KEY_REF_ENV: " openbao://x ",
+        "SOVRA_DATABASE_URL": " postgresql+psycopg://u@localhost:1/db ",
+    }
+    engines: list[Any] = []
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            _patched(
+                boundary,
+                "create_platform_engine",
+                _recording(engines, object()),
+            )
+        )  # noqa: E501
+        stack.enter_context(
+            _patched(
+                guards, "install_tenant_pool_reset_guard", lambda engine: engines.append("guarded")
+            )
+        )  # noqa: E501
+        got = cp.publishing_from_environment(
+            env, request_id="req-3", resolve_signing_key=lambda e: b"s" * 32
+        )  # noqa: E501
+    if not isinstance(got, cp.CheckpointPublishing):
+        found.append(f"a padded, valid environment is refused ({got})")
+    else:
+        if (got.storage.endpoint.port, got.storage.bucket, got.storage.endpoint.host) != (
+            65535,
+            "sovra-checkpoints",
+            "localhost",
+        ):  # noqa: E501
+            found.append("the storage is not the environment's")
+        if got.signing_key != b"s" * 32 or got.request_id != "req-3" or got.session_factory is None:
+            found.append("the publishing is not built with its key, request and sessions")
+        if engines != ["postgresql+psycopg://u@localhost:1/db", "guarded"]:
+            found.append(f"the database engine is not the environment's, guarded ({engines})")
+    for port in ("0", "65536"):
+        bad = {**env, cp.ENV_VARS["port"]: port}
+        got = cp.publishing_from_environment(
+            bad, request_id="r", resolve_signing_key=lambda e: b"s" * 32
+        )  # noqa: E501
+        if getattr(got, "reason", None) != "object_store_settings_invalid":
+            found.append(f"port {port} is accepted")
+    with contextlib.ExitStack() as stack:
+        import packages.litellm_client.secret_manager_integration as smi
+
+        seen: list[str] = []
+        stack.enter_context(_patched(smi, "resolve_secret_ref", _recording(seen, "x" * 40)))  # noqa: E501
+        stack.enter_context(_patched(smi.OpenBaoConfig, "from_env", staticmethod(lambda e: None)))
+        cp._resolve_signing_key({cp.SIGNING_KEY_REF_ENV: " openbao://x "})
+        if seen != ["openbao://x"]:
+            found.append(f"the signing reference is not trimmed ({seen})")
+    return found
+
+
 def config_problems(_pub: Any, cp: Any = None) -> list[str]:
     import base64
 
@@ -817,6 +1139,9 @@ CRITERIA: tuple[tuple[str, Callable[[Any], list[str]]], ...] = (
     ("FTF-0712-P3-PUB-CONTEXT", context_problems),
     ("FTF-0712-P3-PUB-MANIFEST", manifest_problems),
     ("FTF-0712-P3-PUB-CONFIG", config_problems),
+    ("FTF-0712-P3-PUB-SNAPSHOT", snapshot_problems),
+    ("FTF-0712-P3-PUB-GONE", gone_problems),
+    ("FTF-0712-P3-PUB-PUBLISHING", publishing_problems),
 )
 RUN_CRITERION = ("FTF-0712-P3-PUB-RUN", run_problems)
 
@@ -947,7 +1272,8 @@ def main() -> int:
             if path == PUBLISHER:
                 found = all_problems(load(PUBLISHER, source.replace(old, new)))
             else:
-                found = config_problems(pub, load(PUBLISHING, source.replace(old, new)))
+                faulty = load(PUBLISHING, source.replace(old, new))
+                found = config_problems(pub, faulty) + publishing_problems(pub, faulty)
         check("FTF-0712-P3-PUB-FAULT", f"fault -> RED: {label} ({found[:1]})", bool(found))
     if FAILURES:
         print(f"FTF-0712-P3-PUB: {len(FAILURES)} failure(s)")

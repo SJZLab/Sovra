@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from workers.training import atomic_checkpoints as ac
-from workers.training.checkpoint_object_store import CheckpointStoreError, checkpoint_prefix
+from workers.training.checkpoint_object_store import checkpoint_prefix
 
 __all__ = [
     "CheckpointPublisher",
@@ -141,10 +141,7 @@ class _Shards(Mapping[str, bytes]):
         size, sha = self._files[name]
         if size > self._cap:
             raise _Failed("checkpoint_shard_too_large")
-        try:
-            data = (self._directory / name).read_bytes()
-        except OSError:
-            raise _Failed("checkpoint_changed_during_publish") from None
+        data = (self._directory / name).read_bytes()  # gone: OSError, the step's failure
         if len(data) != size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), sha):
             raise _Failed("checkpoint_changed_during_publish")
         return data
@@ -254,6 +251,9 @@ class CheckpointPublisher:
                     self._publish(step, now)
                 except _Failed as failed:
                     self._fail(failed.code)
+                except OSError:
+                    # a file gone while it was hashed or read (rotated away): the step's failure
+                    self._fail("checkpoint_changed_during_publish")
 
     def _steps(self) -> list[int]:
         try:
@@ -274,12 +274,7 @@ class CheckpointPublisher:
             if _snapshot(directory) != snapshot:
                 raise _Failed("checkpoint_changed_during_publish") from None
             raise _Failed(str(getattr(refused, "code", "partial_checkpoint"))) from None
-        try:
-            files = tuple(
-                (name, size, _sha256_file(directory / name)) for name, size, _t in snapshot
-            )
-        except OSError:
-            raise _Failed("checkpoint_changed_during_publish") from None
+        files = tuple((name, size, _sha256_file(directory / name)) for name, size, _t in snapshot)
         if _snapshot(directory) != snapshot:
             raise _Failed("checkpoint_changed_during_publish")
         entry = self._entry_for(step, files)
@@ -297,8 +292,6 @@ class CheckpointPublisher:
                 checkpoint=entry,
             )
         except ac.CheckpointPublishError as refused:
-            raise _Failed(refused.code) from None
-        except CheckpointStoreError as refused:
             raise _Failed(refused.code) from None
         if _snapshot(directory) != snapshot:
             # rotated or rewritten while it was uploaded: the objects stay as unreferenced
