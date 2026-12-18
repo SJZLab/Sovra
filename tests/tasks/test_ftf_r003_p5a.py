@@ -360,6 +360,7 @@ def record(dataset: uuid.UUID, position: int, normalized: str | None = None) -> 
         group_key=None,
         normalized_sha256=normalized or f"{position:064x}",
         content={"messages": [{"role": "user", "content": f"{dataset}:{position}"}]},
+        record_sha256=f"{position + 1:064x}",
     )
 
 
@@ -697,6 +698,7 @@ def mount_suite() -> None:
         group_key=None,
         normalized_sha256=f"{2:064x}",
         content={"messages": [{"role": "user", "content": spoken}]},
+        record_sha256=f"{3:064x}",
     )
     with patched(store):
         target = data_dir()
