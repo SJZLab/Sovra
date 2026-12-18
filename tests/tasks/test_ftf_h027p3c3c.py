@@ -236,6 +236,20 @@ def dns_problems(helpers: str, production: str, placement: str, runbook: str) ->
 # FTF-H027-J2 / J3: the chart's address rules, compiled from the template and judged in Python.
 UNSPECIFIED = ("0.0.0.0", "::", "::0", "0::", "0:0:0:0:0:0:0:0", "0000::0000", "::0:0")
 SPECIFIED = ("10.96.0.53", "::1", "fd00::53", "0.0.0.1", "100.0.0.0", "::10", "2001:db8::1:53")
+# FTF-H027-J2-F1: IPv4-mapped resolvers, refused in every spelling (the dotted one by the shape).
+MAPPED = (
+    "::ffff:0:0",
+    "::ffff:0000:0000",
+    "::FFFF:0:0",
+    "::ffff:7f00:1",
+    "0:0:0:0:0:ffff:0:0",
+    "0::ffff:a00:1",
+    "0000:0000:0000:0000:0000:ffff:0:0",
+    "::ffff:0.0.0.0",
+)
+NOT_MAPPED = ("fd00::53", "::1", "2001:db8::ffff:1:2", "fd00:ffff::1", "10.96.0.53")
+THIS_NETWORK = ("0.0.0.0/8", "0.0.0.0/32", "0.1.2.3/32", "0.255.255.255/32", "0.128.0.0/9")
+OTHER_NETWORKS = ("1.0.0.0/8", "1.0.0.0/32", "10.0.0.0/8", "255.255.255.255/32")
 NETWORKS = ("10.0.0.0/8", "192.168.1.0/24", "10.20.0.0/16", "255.255.255.255/32", "1.2.3.4/32")
 NOT_NETWORKS = (
     "256.0.0.0/8",
@@ -281,19 +295,56 @@ def address_problems(helpers: str, production: str) -> list[str]:
         cidr = re.compile(network.group(2).replace("\\\\", "\\") % (octet, octet))
         found += [f"network {n!r} refused" for n in NETWORKS if not cidr.search(n)]
         found += [f"network {n!r} admitted" for n in NOT_NETWORKS if cidr.search(n)]
-    span = (
-        "{{- $span := 1 -}}\n"
-        "{{- range until (int (sub 32 $p)) }}{{ $span = mul $span 2 }}{{ end -}}\n"
-        "{{- if lt $ip $span -}}\n"
-        '{{- fail (printf "%s must not contain the unspecified address 0.0.0.0'
+    # J2-F1: every IPv4-mapped resolver is refused (judged on the whole admission: the shape,
+    # the unspecified rule and the mapped rule together).
+    shape = re.search(r'\{\{- \$ip := printf "([^"]+)" \$octet \$octet -\}\}', helpers)
+    octet_rs = re.search(r'\{\{- \$octet := "([^"]+)" -\}\}\n\{\{- \$ip := printf', helpers)
+    mapped = re.search(
+        r'\{\{- range \$servers \}\}\{\{ if regexMatch "([^"]+)" \(toString \.\) \}\}'
+        r'\{\{ fail \(printf "clusterDns\.nameservers must not be an IPv4-mapped address',
+        helpers,
     )
-    if span not in helpers:
-        found.append("sovra.network has no unspecified-network refusal")
+    if not (shape and octet_rs and unspecified and mapped):
+        found.append("the resolver has no IPv4-mapped refusal")
+    else:
+        o = octet_rs.group(1)
+        admit_shape = re.compile(shape.group(1).replace("\\\\", "\\") % (o, o))
+        refuse = [re.compile(r.group(1).replace("\\\\", "\\")) for r in (unspecified, mapped)]
+
+        def admitted(value: str) -> bool:
+            return bool(admit_shape.search(value)) and not any(r.search(value) for r in refuse)
+
+        found += [f"resolver {a!r} admitted (IPv4-mapped)" for a in MAPPED if admitted(a)]
+        found += [f"resolver {a!r} refused" for a in (*SPECIFIED, *NOT_MAPPED) if not admitted(a)]
+    # J2-F1: sovra.network refuses all of 0.0.0.0/8 (the template's bound, judged here).
+    bound = re.search(
+        r"\{\{- if lt \$ip (\d+) -\}\}\n" r'\{\{- fail \(printf "%s must not overlap 0\.0\.0\.0/8',
+        helpers,
+    )
+    if not bound:
+        found.append("sovra.network has no 0.0.0.0/8 refusal")
+    else:
+        limit = int(bound.group(1))
+
+        def refused(cidr: str) -> bool:
+            a, b, c, d = (int(x) for x in cidr.split("/")[0].split("."))
+            return a * 16777216 + b * 65536 + c * 256 + d < limit
+
+        found += [f"network {n!r} admitted (0.0.0.0/8)" for n in THIS_NETWORK if not refused(n)]
+        found += [f"network {n!r} refused" for n in OTHER_NETWORKS if refused(n)]
     rows = '        for value in ("0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0")\n'
     if production.count(rows) != 1:
         found.append("the render refusals lack the unspecified resolver values")
     if '"provided.network=0.0.0.0/8"' not in production:
         found.append("no render row for the network 0.0.0.0/8")
+    if '"provided.network=0.1.2.3/32"' not in production:
+        found.append("no render row for the network 0.1.2.3/32")
+    mapped_rows = (
+        '        for value in ("::ffff:0:0", "::ffff:0000:0000", "::FFFF:7f00:1", '
+        '"0:0:0:0:0:ffff:0:0")\n'
+    )
+    if production.count(mapped_rows) != 1:
+        found.append("the render refusals lack the IPv4-mapped resolver values")
     return found
 
 
@@ -326,8 +377,8 @@ ADDRESS_FAULTS: list[tuple[str, str, str, str]] = [
     ),
     (
         "helpers",
-        "J2: the unspecified network check removed",
-        r"\{\{- if lt \$ip \$span -\}\}",
+        "J2-F1: the 0.0.0.0/8 network check removed",
+        r"\{\{- if lt \$ip 16777216 -\}\}",
         "{{- if false -}}",
     ),
     (
@@ -338,9 +389,27 @@ ADDRESS_FAULTS: list[tuple[str, str, str, str]] = [
     ),
     (
         "helpers",
-        "J2: the unspecified network bound off by one",
-        r"if lt \$ip \$span",
-        "if lt (add $ip 1) $span",
+        "J2-F1: only the unspecified address refused (0.1.2.3/32 accepted)",
+        r"if lt \$ip 16777216",
+        "if lt $ip 1",
+    ),
+    (
+        "helpers",
+        "J2-F1: the IPv4-mapped resolver refusal removed",
+        r'\{\{ if regexMatch "\^\[0:\]\*:\[fF\]\{4\}:"',
+        '{{ if regexMatch "^$"',
+    ),
+    (
+        "helpers",
+        "J2-F1: the mapped refusal case-sensitive (::FFFF: admitted)",
+        r"\[fF\]\{4\}:",
+        "ffff:",
+    ),
+    (
+        "production",
+        "J2-F1: the 0.1.2.3/32 render row dropped",
+        r'"provided\.network=0\.1\.2\.3/32"',
+        '"provided.network=0.1.2.4/32"',
     ),
 ]
 
