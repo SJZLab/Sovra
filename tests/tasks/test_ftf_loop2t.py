@@ -33,6 +33,12 @@ F  FTF-LOOP-2-T-F3: the OIDC sign-in callback (the real router, behind the app's
    (an absolute URL, "//host", a backslash, whitespace or a control character); and a rejected
    ID token is still refused (401) before the lookup.
 
+C  FTF-LOOP0-F2: the real commit-outcome listeners on a real (sqlite, in-memory) engine: a driver
+   error raised by COMMIT is tagged outcome-unknown; the same error raised by a statement, by a
+   rollback after a successful commit, or by a commit on a connection whose commit already
+   finished is not; a non-driver error raised by COMMIT (a cancellation) surfaces as itself,
+   untouched; and the app handler logs the outcome-unknown answer.
+
 The live behaviour (a real row lock, the real create_app() engine, an exhausted pool) is
 tests/integration/test_ftf_loop2t_database_busy.py.
 """
@@ -603,12 +609,150 @@ def part_f() -> None:
             setattr(oidc, n, v)
 
 
+def part_c() -> None:
+    import sqlite3
+
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine("sqlite://")
+    dialect: Any = engine.dialect
+    real_commit, real_rollback = dialect.do_commit, dialect.do_rollback
+    state: dict[str, Any] = {}
+
+    def failing_commit(dbapi_conn: Any) -> None:
+        if "commit" in state:
+            raise state["commit"]
+        real_commit(dbapi_conn)
+
+    def failing_rollback(dbapi_conn: Any) -> None:
+        if "rollback" in state:
+            raise state["rollback"]
+        real_rollback(dbapi_conn)
+
+    dialect.do_commit, dialect.do_rollback = failing_commit, failing_rollback
+
+    def outcome(run: Any) -> Any:
+        try:
+            run()
+            return "returned"
+        except BaseException as caught:  # noqa: BLE001
+            return caught
+
+    def commit_once() -> None:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            conn.commit()
+
+    state.clear()
+    state["commit"] = sqlite3.OperationalError("the connection went away during COMMIT")
+    got = outcome(commit_once)
+    check(
+        "C",
+        f"a driver error raised by COMMIT is tagged outcome-unknown ({type(got).__name__}, "
+        f"{busy.is_commit_outcome_unknown(got)})",
+        busy.is_commit_outcome_unknown(got)
+        and busy.database_outage(got) is not None
+        and busy.database_outage(got).detail == "database_outcome_unknown",  # type: ignore[union-attr]
+    )
+    state.clear()
+
+    def statement_error() -> None:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT * FROM no_such_table"))
+
+    got = outcome(statement_error)
+    check(
+        "C",
+        f"the same kind of error raised by a statement is not tagged ({type(got).__name__})",
+        not busy.is_commit_outcome_unknown(got)
+        and getattr(got, "sovra_commit_outcome_unknown", False) is False,
+    )
+
+    def rollback_after_commit() -> None:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            conn.commit()
+            state["rollback"] = sqlite3.OperationalError("lost during ROLLBACK")
+            conn.execute(text("SELECT 1"))
+            conn.rollback()
+
+    got = outcome(rollback_after_commit)
+    state.clear()
+    check(
+        "C",
+        f"a rollback that fails after a successful commit is not tagged ({type(got).__name__})",
+        isinstance(got, Exception) and getattr(got, "sovra_commit_outcome_unknown", False) is False,
+    )
+
+    def second_commit_ok_then_fail() -> None:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            conn.commit()
+            conn.execute(text("SELECT 2"))
+            state["commit"] = sqlite3.OperationalError("lost during the second COMMIT")
+            conn.commit()
+
+    got = outcome(second_commit_ok_then_fail)
+    state.clear()
+    check(
+        "C",
+        f"a later COMMIT on the same connection that fails is tagged ({type(got).__name__})",
+        busy.is_commit_outcome_unknown(got),
+    )
+
+    class _Cancelled(BaseException):
+        pass
+
+    cancelled = _Cancelled()
+    state["commit"] = cancelled
+    got = outcome(commit_once)
+    state.clear()
+    check(
+        "C",
+        f"a non-driver error raised by COMMIT surfaces as itself ({type(got).__name__})",
+        got is cancelled,
+    )
+    dialect.do_commit, dialect.do_rollback = real_commit, real_rollback
+
+    # The app handler logs its outcome-unknown answer.
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    app = FastAPI()
+    busy.install_database_busy_handler(app)
+    lost = OperationalError(None, None, _Driver("57P01"), connection_invalidated=True)
+    lost.sovra_commit_outcome_unknown = True  # type: ignore[attr-defined]
+
+    @app.get("/lost")
+    def lost_route() -> Any:
+        raise lost
+
+    keep = _Keep()
+    logging.getLogger("app.db.database_busy").addHandler(keep)
+    try:
+        answered = TestClient(app, raise_server_exceptions=False).get("/lost")
+    finally:
+        logging.getLogger("app.db.database_busy").removeHandler(keep)
+    check(
+        "C",
+        f"the app handler logs its outcome-unknown answer ({answered.status_code}, "
+        f"{len(records)} record)",
+        answered.status_code == 503 and len(records) == 1,
+    )
+
+
 def main() -> int:
     part_a()
     part_w()
     part_h()
     part_m()
     part_f()
+    part_c()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

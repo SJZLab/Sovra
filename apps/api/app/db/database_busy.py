@@ -150,18 +150,24 @@ def _commit_started(conn: Connection) -> None:
 
 
 @event.listens_for(Engine, "begin")
-@event.listens_for(Engine, "rollback")
 def _commit_over(conn: Connection) -> None:
+    # Every later statement, and every rollback, follows a new begin on the connection: a mark
+    # left by a finished commit is cleared before anything else can fail on it.
     _COMMITTING.discard(conn)
 
 
 @event.listens_for(Engine, "handle_error")
 def _tag_commit_failure(context: Any) -> None:
-    """A driver error on a connection that is committing (no statement of its own) is tagged, so
-    the classifiers can tell a lost COMMIT from a lost statement."""
+    """A driver error on a connection that is committing is tagged, so the classifiers can tell a
+    lost COMMIT from a lost statement."""
     conn = context.connection
-    if conn is not None and context.statement is None and conn in _COMMITTING:
-        setattr(context.sqlalchemy_exception, _OUTCOME_UNKNOWN, True)
+    wrapped = context.sqlalchemy_exception
+    # A non-driver error (a cancellation, an interpreter exit, a bug in the driver's Python code)
+    # has no SQLAlchemy wrapper: never touch it -- it must surface exactly as raised.
+    if wrapped is None or conn is None:
+        return
+    if conn in _COMMITTING:
+        setattr(wrapped, _OUTCOME_UNKNOWN, True)
         _COMMITTING.discard(conn)
 
 
