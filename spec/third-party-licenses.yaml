@@ -1,0 +1,97 @@
+# FTF-R008-F6 -- the licence of every image and build the internal placements deploy. Each entry
+# names the software, its SPDX licence, the version the placement pins (`pin`, found verbatim in
+# `pinned_in` on the image's own line, or in the build file) and the project's licence file at that
+# version (`source`, which names `version`), read from upstream on 2026-12-18. A reused component
+# (`component`) also matches spec/component-maintenance.yaml. The placement test (S26,
+# tests/integration/inventory_readers.py) compares every inventory entry's `license` with this
+# registry; an image or build missing here, or a pin that no longer matches, is RED.
+#
+# images: an image reference's repository (before `@sha256:`). builds: a `build:` path.
+images:
+  postgres:
+    software: PostgreSQL
+    spdx: PostgreSQL
+    version: "16"
+    pin: "# 16-alpine"
+    pinned_in: infra/internal/compose.yaml
+    source: https://raw.githubusercontent.com/postgres/postgres/REL_16_STABLE/COPYRIGHT
+  python:
+    software: the python base image (the TLS jobs run its /bin/sh and openssl, not python3)
+    spdx: PSF-2.0
+    version: "3.11"
+    pin: "# 3.11-slim"
+    pinned_in: infra/internal/compose.yaml
+    source: https://raw.githubusercontent.com/python/cpython/3.11/LICENSE
+  chrislusf/seaweedfs:
+    software: SeaweedFS
+    spdx: Apache-2.0
+    version: "3.99"
+    pin: "# 3.99"
+    pinned_in: infra/internal/compose.yaml
+    source: https://raw.githubusercontent.com/seaweedfs/seaweedfs/3.99/LICENSE
+  redis:
+    software: Redis (7.4 and later are not BSD-3-Clause; a bump past 7.2 must change this entry)
+    spdx: BSD-3-Clause
+    version: "7.2.13"
+    pin: "# 7.2.13-alpine"
+    pinned_in: infra/internal/compose.yaml
+    source: https://raw.githubusercontent.com/redis/redis/7.2.13/COPYING
+  opensearchproject/opensearch:
+    software: OpenSearch
+    spdx: Apache-2.0
+    version: "2.19.1"
+    pin: "# 2.19.1"
+    pinned_in: infra/internal/compose.yaml
+    source: https://raw.githubusercontent.com/opensearch-project/OpenSearch/2.19.1/LICENSE.txt
+  temporalio/admin-tools:
+    software: Temporal admin tools (temporal server tools, tctl, temporal CLI)
+    spdx: MIT
+    version: "1.24.2"
+    pin: "# 1.24.2-tctl-1.18.1-cli-0.13.2"
+    pinned_in: infra/internal/compose.yaml
+    source: https://raw.githubusercontent.com/temporalio/temporal/v1.24.2/LICENSE
+    also: [https://raw.githubusercontent.com/temporalio/tctl/v1.18.1/LICENSE, https://raw.githubusercontent.com/temporalio/cli/v0.13.2/LICENSE]
+  temporalio/server:
+    component: temporal
+    spdx: MIT
+    version: "1.24.2"
+    pin: "# 1.24.2"
+    pinned_in: infra/internal/compose.yaml
+    source: https://raw.githubusercontent.com/temporalio/temporal/v1.24.2/LICENSE
+  argilla/argilla-server:
+    component: argilla
+    spdx: Apache-2.0
+    version: "2.8.0"
+    pin: "# v2.8.0"
+    pinned_in: infra/internal/compose.yaml
+    source: https://raw.githubusercontent.com/argilla-io/argilla/v2.8.0/LICENSE
+  vllm/vllm-openai:
+    component: vllm
+    spdx: Apache-2.0
+    version: "0.34.0"
+    pin: "# v0.34.0"
+    pinned_in: infra/internal/compose.yaml
+    source: https://raw.githubusercontent.com/vllm-project/vllm/v0.34.0/LICENSE
+builds:
+  infra/internal/openbao:
+    software: OpenBao (built from source)
+    spdx: MPL-2.0
+    version: e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+    pin: OPENBAO_COMMIT=e98dc184344fe84ee4e69965ac3f4217d5b6a45d
+    pinned_in: infra/internal/openbao/Dockerfile
+    source: https://raw.githubusercontent.com/openbao/openbao/e98dc184344fe84ee4e69965ac3f4217d5b6a45d/LICENSE
+  infra/internal/mlflow:
+    component: mlflow
+    spdx: Apache-2.0
+    version: "3.18.0"
+    pin: mlflow==3.18.0
+    pinned_in: infra/internal/mlflow/requirements.txt
+    source: https://raw.githubusercontent.com/mlflow/mlflow/v3.18.0/LICENSE.txt
+  infra/internal/factory:
+    software: the Factory (this repository)
+    spdx: proprietary
+    source: this repository, owner-held; no open-source licence file
+  infra/internal/web:
+    software: the Factory web app (this repository)
+    spdx: proprietary
+    source: this repository, owner-held; no open-source licence file
