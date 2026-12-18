@@ -142,6 +142,13 @@ self-tested statically). A privileged pod is refused
 by Pod Security in the labelled namespace; with the label removed the chart's policy refuses it and a
 restricted pod alike (its message), while the same privileged pod is admitted in an unbound
 namespace (control); the label is restored. Admission checks use server-side dry run.
+Live L29 (FTF-H027-F8-F1): the operator's Pod Security exemption probe
+(infra/internal/psa_exemption_probe.py, the same judge, self-tested statically) dry-runs a privileged
+pod in the release namespace as the installing user and as every ServiceAccount the release names,
+and once per RuntimeClass present: all are refused (or may not create pods), except the one class
+this proof's API server exempts in its admission configuration (the in-situ fault), which the probe
+finds, and only that one. Known identities and present RuntimeClasses are not exempt; this is not
+proof that no exemption exists.
 Live L25 (FTF-R008-P3b): the snapshot script through `kubectl exec` into openbao-0: a kv secret A,
 save, secret B; the PVC and its pod removed (StatefulSet scaled to zero, the claim deleted, scaled
 back: a new, empty claim); rebuild onto the uninitialised node, unsealed with L12's key on stdin:
@@ -181,7 +188,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -190,6 +197,9 @@ from urllib.parse import urlsplit
 # script or is loaded by path from another proof (tests/tasks/test_ftf_r008_p2c_s.py).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boundary_evidence_probe  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "infra" / "internal"))
+import psa_exemption_probe as psa  # noqa: E402
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -4078,6 +4088,7 @@ def run_static() -> int:
         + argilla_supervisor_selftest()
         + snapshot_script_selftest()
         + f8_selftest()
+        + psa_probe_selftest()
     )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
@@ -4298,11 +4309,63 @@ def probe_pod(name: str, code: str) -> str:
     return logs + ("" if phase == "Succeeded" else f"\nphase={phase}")
 
 
+# FTF-H027-F8-F1 (L29): the proof's API server exempts exactly one RuntimeClass from Pod Security, a
+# real API-server exemption the probe must find. No release pod uses that class; the defaults are
+# Kubernetes' own (nothing enforced unless a namespace is labelled).
+PSA_EXEMPT_CLASS = "sovra-f8-exempt"
+PSA_PLAIN_CLASS = "sovra-f8-plain"
+PSA_ADMISSION_DIR = "/etc/sovra-admission"
+PSA_ADMISSION_CONFIG = f"""\
+apiVersion: apiserver.config.k8s.io/v1
+kind: AdmissionConfiguration
+plugins:
+  - name: PodSecurity
+    configuration:
+      apiVersion: pod-security.admission.config.k8s.io/v1
+      kind: PodSecurityConfiguration
+      defaults:
+        enforce: privileged
+        enforce-version: latest
+        audit: privileged
+        audit-version: latest
+        warn: privileged
+        warn-version: latest
+      exemptions:
+        usernames: []
+        runtimeClasses: ["{PSA_EXEMPT_CLASS}"]
+        namespaces: []
+"""
+# kind v0.23 (ci.yml) writes kubeadm v1beta3: extraArgs is a map.
+PSA_KUBEADM_PATCH = f"""\
+    extraMounts:
+      - hostPath: {{host_dir}}
+        containerPath: {PSA_ADMISSION_DIR}
+        readOnly: true
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            admission-control-config-file: {PSA_ADMISSION_DIR}/admission.yaml
+          extraVolumes:
+            - name: sovra-admission
+              hostPath: {PSA_ADMISSION_DIR}
+              mountPath: {PSA_ADMISSION_DIR}
+              readOnly: true
+              pathType: Directory
+"""
+
+
 def create_cluster() -> None:
+    admission = Path(tempfile.gettempdir()) / f"kind-{CLUSTER}-admission"
+    admission.mkdir(exist_ok=True)
+    (admission / "admission.yaml").write_text(PSA_ADMISSION_CONFIG, encoding="utf-8")
     config = (
         "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n"
         "networking:\n  disableDefaultCNI: true\nnodes:\n"
         f"  - role: control-plane\n    image: {NODE_IMAGE}\n"
+        + PSA_KUBEADM_PATCH.replace("{host_dir}", str(admission))
+        +
         # FTF-R008-P2c-QW: one worker carries the GPU nodes' label (gpuNode.nodeSelector).
         f'  - role: worker\n    image: {NODE_IMAGE}\n    labels:\n      sovra.dev/gpu-node: "true"\n'
         f"  - role: worker\n    image: {NODE_IMAGE}\n"
@@ -8125,6 +8188,185 @@ def pod_security_live() -> None:
     )
 
 
+# -- L29 (FTF-H027-F8-F1): Pod Security exemptions, observed by dry run -----------------------------
+
+
+def psa_probe_selftest() -> int:
+    """Static: the probe's judge and its walk over identities and RuntimeClasses, with a stand-in
+    API server (infra/internal/psa_exemption_probe.py, the operator's script)."""
+    missed = 0
+    cases: list[tuple[str, dict[str, tuple[str, str]], list[str]]] = [
+        (
+            "everything refused by Pod Security or RBAC",
+            {
+                "identity:caller": (psa.POD_SECURITY, ""),
+                "identity:serviceaccount/a": (psa.NO_POD_CREATE, ""),
+            },
+            [],
+        ),
+        (
+            "an exempt RuntimeClass",
+            {"identity:caller": (psa.POD_SECURITY, ""), "runtimeclass:x": (psa.ADMITTED, "")},
+            ["runtimeclass:x: exempt (a privileged pod was admitted)"],
+        ),
+        (
+            "an exempt identity",
+            {"identity:caller": (psa.ADMITTED, "")},
+            ["identity:caller: exempt (a privileged pod was admitted)"],
+        ),
+        (
+            "a refusal for another reason is not judged",
+            {"identity:caller": (psa.OTHER, "exceeded quota")},
+            ["identity:caller: not judged (exceeded quota)"],
+        ),
+        (
+            "no identity probed",
+            {"runtimeclass:x": (psa.POD_SECURITY, "")},
+            ["no identity was probed"],
+        ),
+    ]
+    for label, results, want in cases:
+        got = psa.findings(results)
+        print(
+            f"{'ok  ' if got == want else 'FAIL'} L29 self-test: {label} {got if got != want else ''}"
+        )
+        missed += 0 if got == want else 1
+    classify = [
+        ((0, "pod/x created (server dry run)"), psa.ADMITTED),
+        (
+            (
+                1,
+                'Error from server (Forbidden): pods "x" is forbidden: violates PodSecurity "restricted:latest": privileged',
+            ),
+            psa.POD_SECURITY,
+        ),
+        (
+            (
+                1,
+                'Error from server (Forbidden): pods is forbidden: User "system:serviceaccount:s:a" cannot create resource "pods"',
+            ),
+            psa.NO_POD_CREATE,
+        ),
+        ((1, "Error from server (Forbidden): exceeded quota"), psa.OTHER),
+    ]
+    for (code, output), want_outcome in classify:
+        got_outcome = psa.classify(code, output)
+        ok = got_outcome == want_outcome
+        print(f"{'ok  ' if ok else 'FAIL'} L29 self-test: classify {want_outcome} ({got_outcome})")
+        missed += 0 if ok else 1
+    asked: list[tuple[list[str], dict[str, Any] | None]] = []
+
+    def server(args: Sequence[str], stdin: str | None) -> tuple[int, str]:
+        asked.append((list(args), json.loads(stdin) if stdin else None))
+        if "runtimeclasses" in args:
+            return 0, json.dumps(
+                {"items": [{"metadata": {"name": "a"}}, {"metadata": {"name": "b"}}]}
+            )
+        pod = json.loads(stdin or "{}")
+        if pod.get("spec", {}).get("runtimeClassName") == "b":
+            return 0, "pod/psa-exemption-probe created (server dry run)"
+        if "--as" in args:
+            return 1, 'pods is forbidden: User "x" cannot create resource "pods"'
+        return (
+            1,
+            'pods "psa-exemption-probe" is forbidden: violates PodSecurity "restricted:latest"',
+        )
+
+    results = psa.probe(["kubectl", "-n", "s"], "s", ["sa1", "sa2"], "img", "s-control", server)
+    want_results = {
+        "identity:caller": psa.POD_SECURITY,
+        "identity:serviceaccount/sa1": psa.NO_POD_CREATE,
+        "identity:serviceaccount/sa2": psa.NO_POD_CREATE,
+        "runtimeclass:a": psa.POD_SECURITY,
+        "runtimeclass:b": psa.ADMITTED,
+    }
+    creates = [a for a, pod in asked if pod is not None]
+    ok = (
+        {k: v[0] for k, v in results.items()} == want_results
+        and psa.findings(results) == ["runtimeclass:b: exempt (a privileged pod was admitted)"]
+        and all("--dry-run=server" in a for a in creates)
+        and all(
+            pod["spec"]["containers"][0]["securityContext"] == {"privileged": True}
+            and pod["spec"]["priorityClassName"] == "s-control"
+            for _, pod in asked
+            if pod is not None
+        )
+    )
+    print(
+        f"{'ok  ' if ok else 'FAIL'} L29 self-test: the walk (identities, every RuntimeClass, dry run only) {results if not ok else ''}"
+    )
+    missed += 0 if ok else 1
+    return missed
+
+
+def psa_exemption_live() -> None:
+    """L29 (FTF-H027-F8-F1): with the operator's probe, every identity that could create pods in
+    the release namespace (the installing user, every ServiceAccount the release names) and every
+    RuntimeClass present is refused by Pod Security, except the one class the proof's API server
+    exempts (the in-situ fault), which is found."""
+    ctx = ["kubectl", "--context", f"kind-{CLUSTER}"]
+    classes: list[dict[str, Any]] = [
+        {
+            "apiVersion": "node.k8s.io/v1",
+            "kind": "RuntimeClass",
+            "metadata": {"name": name},
+            "handler": "runc",
+        }
+        for name in (PSA_EXEMPT_CLASS, PSA_PLAIN_CLASS)
+    ]
+    for rc in classes:
+        run([*ctx, "apply", "-f", "-"], inp=json.dumps(rc), timeout=60)
+    manifest = run(
+        [
+            "helm",
+            "--kube-context",
+            f"kind-{CLUSTER}",
+            "get",
+            "manifest",
+            RELEASE,
+            "--namespace",
+            NAMESPACE,
+        ],
+        timeout=120,
+    )
+    docs = [d for d in yaml.safe_load_all(manifest.stdout) if d] if manifest.returncode == 0 else []
+    accounts = sorted(render_service_accounts(docs))
+    try:
+        results = psa.probe([*ctx, "-n", NAMESPACE], NAMESPACE, accounts, PY, f"{RELEASE}-control")
+    finally:
+        for rc in classes:
+            run(
+                [*ctx, "delete", "runtimeclass", rc["metadata"]["name"], "--ignore-not-found"],
+                timeout=60,
+            )
+    outcomes = {k: v[0] for k, v in results.items()}
+    print(f"info L29 probe outcomes: {outcomes}")
+    live_check(
+        "L29",
+        "the installing user and every release ServiceAccount (from its manifest) are refused by Pod Security or may not create pods",
+        outcomes.get("identity:caller") == psa.POD_SECURITY
+        and {"default", "sovra-worker"} <= set(accounts)
+        and all(
+            outcomes.get(f"identity:serviceaccount/{a}") in (psa.POD_SECURITY, psa.NO_POD_CREATE)
+            for a in accounts
+        ),
+        {k: v for k, v in results.items() if k.startswith("identity:")},
+    )
+    live_check(
+        "L29",
+        f"a RuntimeClass the API server does not exempt ({PSA_PLAIN_CLASS}) is refused by Pod Security",
+        outcomes.get(f"runtimeclass:{PSA_PLAIN_CLASS}") == psa.POD_SECURITY,
+        results.get(f"runtimeclass:{PSA_PLAIN_CLASS}"),
+    )
+    found = psa.findings(results)
+    live_check(
+        "L29",
+        f"fault (the API server exempts {PSA_EXEMPT_CLASS}): the probe finds exactly that class",
+        found == [f"runtimeclass:{PSA_EXEMPT_CLASS}: exempt (a privileged pod was admitted)"],
+        {"findings": found, "outcomes": outcomes},
+    )
+
+
 # -- L20 (FTF-R008-P2c-S): live serving protection ------------------------------------------------
 #
 # The serving workload is the FTF-1003 BYOC serving front, the real serving pod entry and the real
@@ -10203,6 +10445,7 @@ def run_live() -> int:
         mlflow_live(creds)
         classes_live()
         pod_security_live()
+        psa_exemption_live()
         argilla_live(creds)
         temporal_live()
         metadata_live()
