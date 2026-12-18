@@ -157,8 +157,8 @@ class FakeStore:
         if self.gate_error is not None:
             raise ServingDeploymentError(self.gate_error)
 
-    def tool_calls(self, project_id: Any, model_version_id: Any) -> str:
-        self.calls.append(("tool_calls", (project_id, model_version_id)))
+    def tool_calls(self, project_id: Any, deployment_id: Any) -> str:
+        self.calls.append(("tool_calls", (project_id, deployment_id)))
         return self.tools
 
     def create(self, deployment_id: Any, binding_id: Any) -> Any:
@@ -395,6 +395,13 @@ def part_a_stage() -> None:
         and store.calls[1][1] == (store.project, store.version)
         and store.calls[0][1] == (store.project, store.deployment_id)
         and store.calls[2][1] == (store.deployment_id, store.binding_id),
+    )
+    check(
+        "A: tool calls are read for the deployment itself (its compiled parser, FTF-1006-P2b-A1), "
+        "never by its model version",
+        [args for name, args in store.calls if name == "tool_calls"]
+        == [(store.project, store.deployment_id)]
+        and store.deployment_id != store.version,
     )
 
     for alias in ("sovra-staging/a", "sovra-staging/0", "sovra-staging/acme-1/b.c-d_e", ALIAS):

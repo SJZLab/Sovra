@@ -115,7 +115,7 @@ CREATE TABLE serving_deployments (
   provider_ref VARCHAR(128) NOT NULL, state VARCHAR(16) NOT NULL, failure_code VARCHAR(64),
   created_by VARCHAR(200) NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL, terminated_at DATETIME,
-  engine_key_ref VARCHAR(512))
+  engine_key_ref VARCHAR(512), tool_call_parser VARCHAR(32))
 """
 TRIGGER = """
 CREATE TRIGGER serving_deployments_lifecycle BEFORE UPDATE ON serving_deployments

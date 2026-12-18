@@ -65,6 +65,7 @@ from app.model_versions.model_role_crud import (
 )
 from app.model_versions.model_version_crud import ModelVersionNotFoundError, get_model_version
 from app.model_versions.model_version_schema import ModelVersion
+from app.model_versions.tool_call_parser import TOOL_CALL_PARSERS
 
 __all__ = [
     "ERROR_CODES",
@@ -178,6 +179,9 @@ class ServingDeployment(Base):
     failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # FTF-1006-P3a (0068): the REFERENCE of this deployment's own engine key, never a value
     engine_key_ref: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # FTF-1006-P2b-A1 (0077): the tool-call parser the deployment was COMPILED with (None: no tool
+    # calls, or a row written before 0077); immutable, and what its `tool_calls` status reads
+    tool_call_parser: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_by: Mapped[str] = mapped_column(String(200), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -365,6 +369,7 @@ def create_deployment(
     provider_ref: str,
     deployment_id: uuid.UUID | None = None,
     engine_key_ref: str | None = None,
+    tool_call_parser: str | None = None,
 ) -> ServingDeployment:
     """A new `starting` record. `deployment_id` lets a controller name the record before it
     exists (FTF-1003-P4: the BYOC pod is planned with its deployment's id); a duplicate id is
@@ -378,6 +383,9 @@ def create_deployment(
         raise ServingDeploymentError("invalid_request")
     if engine_key_ref is not None and f"/deployments/{deployment_id}/" not in engine_key_ref:
         # the key is this record's own: its reference names this record's id
+        raise ServingDeploymentError("invalid_request")
+    if tool_call_parser is not None and tool_call_parser not in TOOL_CALL_PARSERS:
+        # FTF-1006-P2b-A1: the compiled parser, one of the pinned names (0077's check, too)
         raise ServingDeploymentError("invalid_request")
     _check_fields(
         deployment_key=deployment_key,
@@ -411,6 +419,7 @@ def create_deployment(
         state=STARTING,
         created_by=actor.actor_id,
         engine_key_ref=engine_key_ref,
+        tool_call_parser=tool_call_parser,
     )
     try:
         with session.begin_nested():
@@ -440,16 +449,18 @@ def create_deployment(
 
 
 def tool_calls_of(
-    session: Session, context: TenantContext, project_id: uuid.UUID, model_version_id: uuid.UUID
+    session: Session, context: TenantContext, project_id: uuid.UUID, deployment_id: uuid.UUID
 ) -> str:
-    """FTF-1006-P2: whether deployments of this model version serve tool calls, from the parser
-    import validation recorded on it: `served`, `not_served` (no parser recorded) or `unknown`
-    (the version is not readable in this tenant and project)."""
+    """FTF-1006-P2: whether this deployment serves tool calls: `served`, `not_served` or `unknown`
+    (the deployment is not readable in this tenant and project). FTF-1006-P2b-A1: read from the
+    parser the deployment was COMPILED with (its own `tool_call_parser`, 0077), never from the
+    model version's record, so a re-validation that rewrites the record cannot flip it without a
+    recompile. A row written before 0077 has no parser and answers `not_served` (no backfill)."""
     try:
-        version = get_model_version(session, context, project_id, model_version_id)
-    except ModelVersionNotFoundError:
+        deployment = get_deployment(session, context, project_id, deployment_id)
+    except ServingDeploymentError:
         return TOOL_CALLS_UNKNOWN
-    return TOOL_CALLS_NOT_SERVED if version.tool_call_parser is None else TOOL_CALLS_SERVED
+    return TOOL_CALLS_NOT_SERVED if deployment.tool_call_parser is None else TOOL_CALLS_SERVED
 
 
 def get_deployment(

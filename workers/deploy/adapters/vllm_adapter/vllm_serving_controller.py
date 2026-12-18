@@ -1054,6 +1054,8 @@ class ServingController:
                 provider_ref=lease.lease_id,
                 deployment_id=deployment_id,
                 engine_key_ref=engine_key_ref,
+                # FTF-1006-P2b-A1: the parser this configuration was compiled with
+                tool_call_parser=compiled.tool_call_parser,
             )
         except ServingDeploymentError as exc:
             # FTF-0802-F1: nothing was started under this lease; the provider still verifies

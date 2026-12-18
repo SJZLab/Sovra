@@ -164,7 +164,7 @@ class RegistrationStore(Protocol):
 
     def live(self, deployment_id: uuid.UUID) -> list[Any]: ...
 
-    def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str: ...
+    def tool_calls(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> str: ...
 
     def residues(self, deployment_id: uuid.UUID) -> list[uuid.UUID]: ...
 
@@ -231,7 +231,8 @@ def register(
     if connection.status != "active":
         return RegistrationOutcome("BLOCKED", "connection_not_active")
     # read before any write: a store that cannot answer leaves no row and no gateway model
-    tool_calls = store.tool_calls(project_id, uuid.UUID(str(deployment.model_version_id)))
+    # FTF-1006-P2b-A1: the deployment's own compiled parser, never its version's record
+    tool_calls = store.tool_calls(project_id, deployment_id)
     binding = store.begin(
         project_id=project_id,
         deployment_id=deployment_id,

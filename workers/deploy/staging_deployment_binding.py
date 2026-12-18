@@ -158,9 +158,9 @@ class SqlStagingStore:
         with self._session() as session:
             serving_gate(session, self._context, project_id, model_version_id, self._approved_roots)
 
-    def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str:
+    def tool_calls(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> str:
         with self._session() as session:
-            return tool_calls_of(session, self._context, project_id, model_version_id)
+            return tool_calls_of(session, self._context, project_id, deployment_id)
 
     def create(self, deployment_id: uuid.UUID, binding_id: uuid.UUID) -> uuid.UUID:
         with self._session() as session:

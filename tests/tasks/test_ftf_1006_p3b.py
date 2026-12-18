@@ -426,8 +426,10 @@ def test_register_probe_passes() -> None:
         calls.log[-1] == ("probe", (BASE, model_id, KEY)),
     )
     check(
-        "the version's tool calls are read for the deployment's own model version",
-        store.tool_call_lookups == [(p3a.PROJECT, uuid.UUID(p3a.Deployment().model_version_id))],
+        # FTF-1006-P2b-A1 (Law 15: by the deployment's model version before): the deployment's
+        # own compiled parser, read by the deployment's id
+        "the tool calls are read for the deployment itself (its compiled parser)",
+        store.tool_call_lookups == [(p3a.PROJECT, p3a.DEPLOYMENT)],
     )
     check(
         "registered once, from registering, with the gateway model id; nothing removed",
@@ -904,7 +906,7 @@ def test_sql_store_tool_calls() -> None:
     finally:
         gb.tenant_scoped_session_for, gb.tool_calls_of = saved
     check(
-        "the SQL store reads the version's tool calls in one session of this organization",
+        "the SQL store reads the deployment's tool calls in one session of this organization",
         value == "served"
         and seen == [("session", org, p3a.PROJECT, version)]
         and opened == [("factory", org)],

@@ -163,6 +163,9 @@ VLLM_SERVING_ERROR_CODES: Final = (
     "serving_value_invalid",
     "telemetry_refused",
     "tool_parser_mismatch",
+    # FTF-1006-P2b-A3: a tool-capable deployment whose output cap cannot hold the tool-call round
+    # trip its readiness probe makes
+    "tool_call_output_cap_too_small",
     "unsafe_weight_format",
     "vllm_config_drifted",
     "vllm_config_rejected",
@@ -857,6 +860,17 @@ def _assemble(
 ) -> CompiledServingInputs:
     if tool_call_parser is not None and tool_call_parser not in TOOL_CALL_PARSERS:
         raise _fail("serving_value_invalid", "tool_call_parser_not_pinned")
+    if tool_call_parser is not None:
+        # FTF-1006-P2b-A3: the readiness probe's round trip asks for `MAX_TOKENS` output tokens
+        # (tool_call_compatibility_validation, the one constant both read): a smaller cap would
+        # truncate it and the deployment could never get ready, so it is refused here, at compile
+        # (imported here: that module imports the controller, which imports this one)
+        from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+            MAX_TOKENS as TOOL_CALL_MIN_OUTPUT_TOKENS,
+        )
+
+        if config["max_output_tokens"] < TOOL_CALL_MIN_OUTPUT_TOKENS:
+            raise _fail("tool_call_output_cap_too_small", "output_cap_below_tool_call_round_trip")
     argv = [
         "--model", str(model_path),
         "--served-model-name", config["served_model_name"],

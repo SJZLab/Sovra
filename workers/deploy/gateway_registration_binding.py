@@ -137,11 +137,11 @@ class SqlRegistrationStore:
         with self._session() as session:
             finish_binding(session, self._context, self._actor, binding_id=binding_id, **fields)
 
-    def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str:
-        """FTF-1006-P3b: `served` / `not_served` for the deployment's model version (its recorded
-        tool-call parser), read in this organization only."""
+    def tool_calls(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> str:
+        """FTF-1006-P3b: `served` / `not_served` for the deployment, read in this organization only
+        (FTF-1006-P2b-A1: from the parser it was compiled with, never its version's record)."""
         with self._session() as session:
-            return tool_calls_of(session, self._context, project_id, model_version_id)
+            return tool_calls_of(session, self._context, project_id, deployment_id)
 
     def binding(self, deployment_id: uuid.UUID, binding_id: uuid.UUID) -> BindingValue | None:
         with self._session() as session:
