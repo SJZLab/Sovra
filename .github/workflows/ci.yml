@@ -3355,6 +3355,21 @@ jobs:
       SOVRA_04A31_GITHUB_PRIVATE_KEY: ${{ secrets.SOVRA_04A31_GITHUB_PRIVATE_KEY }}
       SOVRA_04A31_GITHUB_REPOSITORY: ${{ secrets.SOVRA_04A31_GITHUB_REPOSITORY }}
     steps:
+      - name: Check the owner's GitHub App secrets (none = BLOCKED_EXTERNAL, some = failure)
+        id: github-app-secrets
+        # FTF-04A31-F2: none of the four secrets -> BLOCKED_EXTERNAL in the job summary (the
+        # later steps' own gates skip them); some but not all -> this step fails the job.
+        run: |
+          set=0
+          for value in "$SOVRA_04A31_GITHUB_APP_ID" "$SOVRA_04A31_GITHUB_INSTALLATION_ID" "$SOVRA_04A31_GITHUB_PRIVATE_KEY" "$SOVRA_04A31_GITHUB_REPOSITORY"; do
+            if [ -n "$value" ]; then set=$((set + 1)); fi
+          done
+          if [ "$set" -eq 0 ]; then
+            echo "**BLOCKED_EXTERNAL** FTF-04A31-P1: did not run -- none of the four SOVRA_04A31_GITHUB_* secrets is configured (QUEUE.md Owner actions)." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$set" -ne 4 ]; then
+            echo "::error::MISCONFIGURED FTF-04A31-P1 -- $set of the four SOVRA_04A31_GITHUB_* secrets are set; set all four or none."
+            exit 1
+          fi
       - name: Without the owner's GitHub App secrets the real run is BLOCKED_EXTERNAL
         if: env.SOVRA_04A31_GITHUB_APP_ID == '' || env.SOVRA_04A31_GITHUB_INSTALLATION_ID == '' || env.SOVRA_04A31_GITHUB_PRIVATE_KEY == '' || env.SOVRA_04A31_GITHUB_REPOSITORY == ''
         run: echo "::notice::BLOCKED_EXTERNAL FTF-04A31-P1 -- the owner's GitHub App secrets are not configured; the real private-repository run did not run (QUEUE.md Owner actions)."
@@ -4445,6 +4460,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0715_p3.py
       - name: Prove the registered adapter package materialised, verified, under an approved serving root (FTF-0716-P1)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p1.py
+      - name: Prove the final adapter reloaded on CPU over its verified base, changing the model (FTF-0716-P2)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p2.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
       - name: Prove the template and quantization fingerprint recorded by prepare and held by run and resume (FTF-H014-P2)
@@ -6548,6 +6565,8 @@ jobs:
         run: uv run --no-sync python3 tests/integration/test_ftf_0715_p3_real_run.py
       - name: Prove materialise and serving approval from the verified copy on SeaweedFS and PostgreSQL (FTF-0716-P1)
         run: uv run --no-sync python3 tests/integration/test_ftf_0716_p1_materialise.py
+      - name: Prove a trained adapter reloaded for inference through training-job reload-probe on SeaweedFS and PostgreSQL (FTF-0716-P2)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0716_p2_reload.py
 
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity

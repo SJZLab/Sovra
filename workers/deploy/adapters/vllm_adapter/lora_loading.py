@@ -38,6 +38,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
@@ -57,6 +58,7 @@ from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
 
 __all__ = [
     "LORA_LOADING_ERROR_CODES",
+    "PARITY_DECODING",
     "PARITY_PROMPT",
     "LoraEngineProbe",
     "LoraLoadingPlan",
@@ -76,6 +78,10 @@ LORA_LOADING_ERROR_CODES: Final = (
 # (the routes' outputs must be reproducible to be compared with each other).
 PARITY_PROMPT: Final = "Reply with the single word that names your route."
 _PARITY_MAX_TOKENS: Final = 16
+# Its decoding (FTF-0716-P2 records an adapter's reference answer under exactly these).
+PARITY_DECODING: Final[Mapping[str, int]] = MappingProxyType(
+    {"max_tokens": _PARITY_MAX_TOKENS, "temperature": 0, "seed": 0}
+)
 _NAME: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 # The only files an adapter directory may carry. Anything else (vocabulary, sentencepiece or tekken
 # files, special-token maps, code) could change what the engine tokenizes or renders.
@@ -272,9 +278,7 @@ class LoraEngineProbe:
             {
                 "model": route,
                 "messages": [{"role": "user", "content": PARITY_PROMPT}],
-                "max_tokens": _PARITY_MAX_TOKENS,
-                "temperature": 0,
-                "seed": 0,
+                **PARITY_DECODING,
             }
         ).encode()
         status, raw = self._http(
