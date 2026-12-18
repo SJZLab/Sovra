@@ -186,7 +186,9 @@ class World:
         self.env = env
         self.openbao = openbao
         self.server = server
-        self.storage = MemoryStorage()
+        # The Env's storage: the split store (FTF-0513-F1b) reads a split source's stored version
+        # through it, and the queue reads the same bytes.
+        self.storage = env.memory
         self.client = server.client()
         self.api = rm.ArgillaReviewApi(self.client.transport)
         self.w = env.world("review")
@@ -228,8 +230,10 @@ class World:
         rows: list[dict[str, Any]],
         *,
         report: bool = True,
-        split_records: int = 40,
+        split: bool = False,
     ) -> Any:
+        """`split=True`: the dataset is also a split source, so it gets its own approved mapping
+        and its SourceRecords are the real reader's positions and hashes of these rows."""
         data = jsonl(rows)
         digest = hashlib.sha256(data).hexdigest()
         env, w = self.env, self.w
@@ -267,9 +271,12 @@ class World:
             i=dataset.upload_session_id,
         )
         self.storage.objects[key] = data
-        env.records[dataset.id] = T._records(str(dataset.id), split_records)
+        env.stored_rows[dataset.id] = rows
         if report:
             env.quality(w, dataset)
+        if split:
+            env.approve_mapping(w, dataset)
+            env.read_records(w, dataset)
         return dataset
 
     def create(self, dataset: Any, **overrides: Any) -> store.ReviewQueueRecord:
@@ -612,10 +619,10 @@ def section_create_and_refusals(world: World) -> dict[str, Any]:
     )
 
     # a source of a locked FTF-0519 manifest
-    d_train = world.dataset("split-train", "training", rows_n(40, "st"), split_records=200)
-    d_val = world.dataset("split-val", "validation", rows_n(40, "sv"))
-    d_dev = world.dataset("split-dev", "candidate_development", rows_n(40, "sd"), split_records=8)
-    d_held = world.dataset("split-held", "held_out_evaluation", rows_n(40, "sh"), split_records=8)
+    d_train = world.dataset("split-train", "training", rows_n(200, "st"), split=True)
+    d_val = world.dataset("split-val", "validation", rows_n(40, "sv"), split=True)
+    d_dev = world.dataset("split-dev", "candidate_development", rows_n(8, "sd"), split=True)
+    d_held = world.dataset("split-held", "held_out_evaluation", rows_n(8, "sh"), split=True)
     manifest, error = env.propose(world.w, "campaign", [d_train, d_val, d_dev, d_held])
     check(f"I3: a split manifest proposes ({error!r})", error is None)
     if error is None:

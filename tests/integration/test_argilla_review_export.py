@@ -40,7 +40,6 @@ Run: python3 tests/integration/test_argilla_review_export.py
 from __future__ import annotations
 
 import concurrent.futures
-import dataclasses
 import hashlib
 import importlib.util
 import json
@@ -627,7 +626,6 @@ def section_refusals(world: World, built: dict[str, Any]) -> None:
             i=narrow_ds.upload_session_id,
         )
     ] = data
-    env.records[narrow_ds.id] = T._records(str(narrow_ds.id), 40)
     env.quality(world.w, narrow_ds)
     nq = world.create(narrow_ds)
     world.respond(nq, 0, narrow_ds, built["bob"], "accept")
@@ -663,15 +661,25 @@ def section_law12(world: World, built: dict[str, Any]) -> None:
     for position in range(4):
         world.respond(queue, position, src, bob, "accept")
     w2 = env.world("law12-split")
-    d_train = env.dataset(w2, "l12-train", "training", 40)
+    d_train = env.dataset(w2, "l12-train", "training", 200)
     d_val = env.dataset(w2, "l12-val", "validation", 40)
-    d_dev = env.dataset(w2, "l12-dev", "candidate_development", 40)
-    d_held = env.dataset(w2, "l12-held", "held_out_evaluation", 40)
-    for d, n in ((d_train, 200), (d_val, 40), (d_dev, 8), (d_held, 8)):
-        env.records[d.id] = T._records(str(d.id), n)
-    held = list(env.records[d_held.id])
-    held[0] = dataclasses.replace(held[0], normalized_sha256=hashes[f"{src.id}:0"])
-    env.records[d_held.id] = tuple(held)
+    d_dev = env.dataset(w2, "l12-dev", "candidate_development", 8)
+    # The canary record itself is stored in the held-out source (FTF-0513-F1b: a split record's
+    # hashes are the stored version's own), so its normalized hash is the queued one.
+    d_held = env.dataset(
+        w2,
+        "l12-held",
+        "held_out_evaluation",
+        8,
+        rows=[
+            {"prompt": CANARY, "completion": "sealed"},
+            *(T._row(f"l12-held-{w2.label}", i) for i in range(1, 8)),
+        ],
+    )
+    check(
+        "X5: the stored canary's normalized hash is the queued record's",
+        env.records[d_held.id][0].normalized_sha256 == hashes[f"{src.id}:0"],
+    )
     manifest, error = env.propose(w2, "law12", [d_train, d_val, d_dev, d_held])
     check(f"X5: the split manifest proposes ({error!r})", error is None)
     approved, error = env.approve(w2, manifest)
@@ -709,13 +717,20 @@ def section_law12(world: World, built: dict[str, Any]) -> None:
     h2 = item_hashes(env, q2)
     for position in range(3):
         world.respond(q2, position, src2, bob, "accept")
-    p_train = world.dataset("p-train", "training", P2.rows_n(40, "pt"), split_records=200)
-    p_val = world.dataset("p-val", "validation", P2.rows_n(40, "pv"))
-    p_dev = world.dataset("p-dev", "candidate_development", P2.rows_n(40, "pd"), split_records=8)
-    p_held = world.dataset("p-held", "held_out_evaluation", P2.rows_n(40, "ph"), split_records=8)
-    dev = list(env.records[p_dev.id])
-    dev[0] = dataclasses.replace(dev[0], normalized_sha256=h2[f"{src2.id}:1"])
-    env.records[p_dev.id] = tuple(dev)
+    p_train = world.dataset("p-train", "training", P2.rows_n(200, "pt"), split=True)
+    p_val = world.dataset("p-val", "validation", P2.rows_n(40, "pv"), split=True)
+    # The queued record's own row is stored in the development source (FTF-0513-F1b).
+    p_dev = world.dataset(
+        "p-dev",
+        "candidate_development",
+        [P2.rows_n(3, "l12dev")[1], *P2.rows_n(7, "pd")],
+        split=True,
+    )
+    p_held = world.dataset("p-held", "held_out_evaluation", P2.rows_n(8, "ph"), split=True)
+    check(
+        "X5: the stored development record's normalized hash is the queued record's",
+        env.records[p_dev.id][0].normalized_sha256 == h2[f"{src2.id}:1"],
+    )
     m2, error = env.propose(world.w, "law12-dev", [p_train, p_val, p_dev, p_held])
     check(f"X5: the project's own manifest proposes ({error!r})", error is None)
     a2, error = env.approve(world.w, m2)

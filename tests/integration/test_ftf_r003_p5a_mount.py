@@ -61,7 +61,7 @@ import test_ftf_0519_p1_split_manifests as split_proof  # noqa: E402 -- the real
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.exc import DBAPIError  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
-from test_argilla_review_queue import MemoryStorage, jsonl  # noqa: E402 -- the storage stand-in
+from test_argilla_review_queue import jsonl  # noqa: E402 -- the storage stand-in
 from workers.data import immutable_split_manifest as ism  # noqa: E402
 from workers.data import import_common as ic  # noqa: E402
 from workers.data.immutable_split_manifest import AssignmentRow  # noqa: E402
@@ -74,7 +74,6 @@ from app.auth.tenant_isolation_query_guards import TenantContextError  # noqa: E
 from app.datasets import dataset_mapping_store as mstore  # noqa: E402
 from app.datasets import dataset_split_manifest_store as sstore  # noqa: E402
 from app.datasets import dataset_upload_store as ustore  # noqa: E402
-from app.datasets.dataset_object_source import DatasetObjectStorage  # noqa: E402
 from app.datasets.dataset_record_reader import (  # noqa: E402
     DatasetRecordReadError,
     read_dataset_records,
@@ -137,8 +136,9 @@ class Proof:
 
     def __init__(self, env: split_proof.Env) -> None:
         self.env = env
-        self.storage = MemoryStorage()
-        self.store = DatasetObjectStorage(self.storage, "bucket")
+        # The split store reads the stored versions through the Env's storage (FTF-0513-F1b).
+        self.storage = env.memory
+        self.store = env.storage
         self.tag = uuid.uuid4().hex[:8]
         self.w = env.world(f"p5a-{self.tag}")
         self.keys: dict[uuid.UUID, str] = {}
@@ -256,10 +256,9 @@ class Proof:
             source.append(
                 sstore.SourceRecord(
                     batch_position=record.batch_position,
-                    content=record.content,
-                    # The reader exposes no raw-row hash; the lineage hash is the record's
-                    # canonical content (the mount binds the normalized hash, not this one).
-                    record_sha256=_sha(_canonical(_plain(record.content)).encode()),
+                    # The reader's raw lineage hash (FTF-0513-F1b); the store reads the content
+                    # itself and checks both hashes against the stored version.
+                    record_sha256=record.record_sha256,
                     normalized_sha256=record.normalized_sha256,
                     group_keys=(),
                 )
@@ -271,7 +270,8 @@ class Proof:
         self.val = self.upload("p5a-val", "validation", 20)
         self.dev = self.upload("p5a-dev", "candidate_development", 8)
         self.held = self.upload("p5a-held", "held_out_evaluation", 8)
-        for dataset in (self.train, self.val):
+        # Every source has its own approved mapping: the split store reads each through it.
+        for dataset in (self.train, self.val, self.dev, self.held):
             _, error = self.approve_mapping(self.propose_mapping(dataset), dataset.purpose)
             if error is not None:
                 raise error

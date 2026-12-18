@@ -1327,6 +1327,8 @@ def section_refusals(
                 normalization_version="text-normalization-v1",
                 tokenizer_identity=None,
                 actor=env.admin,
+                storage=env.storage,
+                work_dir=env.work_dir,
             ),
         )
         check(f"a legacy proposal without development is stored: {error!r}", error is None)
