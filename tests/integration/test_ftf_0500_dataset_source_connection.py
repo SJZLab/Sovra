@@ -925,6 +925,96 @@ def _run_checks(migration_url: str, app_password: str) -> None:
         )
         == ("h012-f4-other", ["training"], "internal"),
     )
+    # FTF-H012-F6 (wd5R's F5-A1): a COMMIT that raises AFTER the real server committed (the
+    # connection dropped on the way back) is ambiguous; the route asks a fresh session, finds the
+    # row and keeps its secrets, so the committed connection stays usable (never dead refs)
+    from sqlalchemy.exc import OperationalError as _Dropped
+
+    dropped = {"once": True}
+
+    class _CommitThenDrop(Session):
+        def commit(self) -> None:
+            super().commit()
+            if dropped["once"]:
+                dropped["once"] = False
+                raise _Dropped("COMMIT", {}, Exception("connection lost after commit"))
+
+    dropping = FastAPI()
+    dropping.include_router(
+        build_dataset_source_connection_router(
+            sessionmaker(bind=app_engine, class_=_CommitThenDrop),
+            principal_resolver=fixture.principal_resolver,
+            role_lookup=fixture.role_lookup,
+            secret_manager_config_factory=lambda: bao_config,
+        )
+    )
+    before = _stored_connection_paths(org1_id)
+    with _running_app(dropping) as base_url:
+        r = create(base_url, "h012-f6-committed")
+        listed = json.loads(
+            _request(
+                base_url, "GET", collection_path(org1_id, project1_id), principal=org1_mle
+            ).body
+        )
+    after = _stored_connection_paths(org1_id)
+    listed_committed = [c for c in listed if c.get("display_name") == "h012-f6-committed"]
+    with Session(owner_engine) as session:
+        ref = session.execute(
+            text(
+                "select credential_secret_ref from dataset_source_connections "
+                "where display_name = 'h012-f6-committed'"
+            )
+        ).scalar_one_or_none()
+    resolved = None if ref is None else smi.resolve_secret_ref(ref, config=bao_config)
+    check(
+        "FTF-H012-F6",
+        f"a COMMIT that raised after committing: the answer is the error ({r.status}), the row "
+        f"is there ({rows_named('h012-f6-committed')}), its secrets are kept "
+        f"({sorted(after - before)}) and resolve ({resolved is not None}); listed "
+        f"({len(listed_committed)})",
+        r.status >= 500
+        and not dropped["once"]
+        and len(listed_committed) == 1
+        and rows_named("h012-f6-committed") == 1
+        and len(after - before) == 1
+        and resolved == "h012-f2-credential",
+    )
+    # ... and a COMMIT that fails BEFORE the server committed (other connections exist in the
+    # project): the fresh session reads no such row, so the create's own secrets are removed
+    lost = {"once": True}
+
+    class _CommitLost(Session):
+        def commit(self) -> None:
+            if lost["once"]:
+                lost["once"] = False
+                self.rollback()
+                raise _Dropped("COMMIT", {}, Exception("connection lost before commit"))
+            super().commit()
+
+    losing = FastAPI()
+    losing.include_router(
+        build_dataset_source_connection_router(
+            sessionmaker(bind=app_engine, class_=_CommitLost),
+            principal_resolver=fixture.principal_resolver,
+            role_lookup=fixture.role_lookup,
+            secret_manager_config_factory=lambda: bao_config,
+        )
+    )
+    before = _stored_connection_paths(org1_id)
+    with _running_app(losing) as base_url:
+        r = create(base_url, "h012-f6-not-committed")
+    after = _stored_connection_paths(org1_id)
+    check(
+        "FTF-H012-F6",
+        f"a COMMIT that failed before committing: the answer is the error ({r.status}), no row "
+        f"({rows_named('h012-f6-not-committed')}) and no secret left ({sorted(after - before)}), "
+        f"while other connections exist ({rows_named('prod-support-bucket')})",
+        r.status >= 500
+        and not lost["once"]
+        and rows_named("h012-f6-not-committed") == 0
+        and after == before
+        and rows_named("prod-support-bucket") == 1,
+    )
 
     # -- grant-surface: the restricted sovra_app role cannot DELETE a
     # dataset_source_connections row directly --
