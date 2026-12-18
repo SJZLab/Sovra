@@ -337,9 +337,16 @@ class WorkerPeaks(threading.Thread):
                 except OSError:
                     continue
                 for pid in pids:
+                    # Only a pool worker after its exec. Between fork (vfork) and exec a new
+                    # child still has the parent's memory, so its VmHWM is the parent's RSS
+                    # (a full-scope CI run once read 304 MiB at 200k records that way); the
+                    # resource tracker is not a worker either.
                     try:
+                        argv = Path(f"/proc/{pid}/cmdline").read_bytes()
                         status = Path(f"/proc/{pid}/status").read_text()
                     except OSError:
+                        continue
+                    if b"spawn_main" not in argv or b"--multiprocessing-fork" not in argv:
                         continue
                     for line in status.splitlines():
                         if line.startswith("VmHWM:"):
