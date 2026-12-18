@@ -1510,7 +1510,7 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "Argilla's server started without the supervisor (supervisor removed)",
         _sub(
             "script:argilla/start.sh",
-            '\tSOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            '\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=server python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
             "\texec /bin/bash /home/argilla/start_argilla_server.sh\n",
         ),
         "S22",
@@ -1519,8 +1519,8 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "the worker's Redis URL printed before the worker starts",
         _sub(
             "script:argilla/start.sh",
-            '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
-            '\techo "$ARGILLA_REDIS_URL" >&2\n\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            '\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            '\techo "$ARGILLA_REDIS_URL" >&2\n\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
         ),
         "S22",
     ),
@@ -1528,7 +1528,7 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "Argilla's worker started without the supervisor",
         _sub(
             "script:argilla/start.sh",
-            '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+            '\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
             "\texec python -m argilla_server worker --num-workers 1\n",
         ),
         "S22",
@@ -1571,8 +1571,8 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "a socket timeout on Argilla's compact worker",
         _sub(
             "script:argilla/start.sh",
-            '?socket_connect_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker',
-            '?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker',
+            '?socket_connect_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker',
+            '?socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker',
         ),
         "S22",
     ),

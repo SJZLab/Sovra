@@ -33,7 +33,7 @@ import argilla_log_redaction as redaction  # noqa: E402
 RESULTS: list[bool] = []
 TRAPS = "trap 'on_signal TERM' TERM\ntrap 'on_signal INT' INT\ntrap 'on_signal HUP' HUP\n"
 WORKER_CHECK = (
-    '\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n'
+    '\tstop_if_asked\n\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker python -c "$SOVRA_ARGILLA_SUPERVISOR"\n'
 )
 OWNER = "\tif ! forwarding python - > /dev/null 2>&1 <<'PY'\n"
 

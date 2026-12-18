@@ -19,6 +19,9 @@ trap 'on_signal TERM' TERM
 trap 'on_signal INT' INT
 trap 'on_signal HUP' HUP
 stop_if_asked() { [ -z "$stop" ] || exit $((128 + $(kill -l "$stop"))); }
+# The final exec goes through `env --block-signal=TERM,INT,HUP`: until the supervisor has its
+# handlers (its first statements) and unblocks, a stop to the new PID 1 waits pending instead of
+# being dropped by an interpreter that is still starting (FTF-R008-P3a-F4, S1).
 secret() {
 	local value
 	value=$(cat "/run/secrets/$1")
@@ -283,12 +286,12 @@ PY
 	# HTTPS only: uvicorn reads its settings from UVICORN_* (the upstream script adds --host only).
 	export UVICORN_PORT=6900 UVICORN_SSL_CERTFILE=/etc/sovra/tls/tls.crt UVICORN_SSL_KEYFILE=/etc/sovra/tls/tls.key
 	stop_if_asked
-	SOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"
+	exec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=server python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	;;
 worker)
 	ARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&health_check_interval=10"
 	stop_if_asked
-	SOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"
+	exec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	;;
 *)
 	echo "usage: start.sh server|worker" >&2

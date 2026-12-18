@@ -3669,8 +3669,8 @@ def argilla_redis_bounds_selftest() -> int:
         ),
         (
             "a socket timeout on the worker",
-            '&socket_connect_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker exec',
-            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker exec',
+            '&socket_connect_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker',
+            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker',
         ),
     ):
         hit = old in text and bool(argilla_redis_bounds(text.replace(old, new)))
@@ -3761,7 +3761,7 @@ def argilla_supervisor_selftest() -> int:
         (
             "the worker started without the supervisor",
             text.replace(
-                '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+                '\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
                 "\texec python -m argilla_server worker --num-workers 1\n",
             ),
         ),

@@ -52,8 +52,8 @@ CHILDREN = {
 }
 LAUNCHES = {
     "migrate": '\tforwarding env SOVRA_ARGILLA_CHILD=migrate python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
-    "server": '\tSOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
-    "worker": '\tSOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+    "server": '\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=server python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
+    "worker": '\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker python -c "$SOVRA_ARGILLA_SUPERVISOR"\n',
 }
 # An Argilla process started any other way than through the supervisor.
 UNSUPERVISED = re.compile(r"argilla_server (?:database|worker|server)|start_argilla_server|uvicorn")
@@ -309,20 +309,12 @@ if stop_here:
         time.sleep(HANG_SECONDS)
         sys.exit(0)
 if step is None and os.getpid() == 1 and os.environ.get("FAKE_POST_EXEC_STOP"):
-    # FTF-R008-P3a-F4 (S1): the start script has exec'd the supervisor; a helper stops PID 1 the
-    # moment the supervisor's TERM handler is in place (SigCgt), and logs how long that took.
-    began = time.monotonic()
-    me = os.readlink("/proc/self")  # this process in /proc's (the host's) numbering
-    if os.fork() == 0:
-        while True:
-            with open("/proc/%s/status" % me) as status:
-                caught = next(l for l in status if l.startswith("SigCgt:")).split()[1]
-            if int(caught, 16) & (1 << (signal.SIGTERM - 1)):
-                break
-            time.sleep(0.0005)
-        log("handler-after-ms %d" % ((time.monotonic() - began) * 1000))
-        os.kill(1, signal.SIGTERM)
-        os._exit(0)
+    # FTF-R008-P3a-F4 (S1): the start script has just exec'd the supervisor (this process, PID 1,
+    # before the real interpreter replaces it); a stop arrives now. Unblocked it is dropped (PID 1
+    # with no handler); blocked by the exec's `env --block-signal` it stays pending until the
+    # supervisor has its handlers and unblocks.
+    log("stopped-right-after-exec")
+    os.kill(os.getpid(), signal.SIGTERM)
 if step is None or step == "quote":  # the supervisor itself and the quoting: the real interpreter
     os.execv(os.environ["SOVRA_REAL_PYTHON"], [os.environ["SOVRA_REAL_PYTHON"], *args])
 sys.exit(0)  # every other step succeeds at once
@@ -534,9 +526,9 @@ def replay_findings(script: str, tag: str) -> list[str]:
 
 def post_exec_findings(script: str, tag: str) -> list[str]:
     """FTF-R008-P3a-F4 (S1): a stop that reaches the supervisor right after the start script has
-    exec'd it -- as soon as its handlers are in place, before its other imports, its secrets and
-    its child -- ends the start promptly with 128 + the signal (worker role, a worker that would
-    run 3 s if left alone)."""
+    exec'd it -- before its interpreter has started, let alone installed its handlers -- ends the
+    start promptly with 128 + the signal (worker role, a worker that would run 3 s if left
+    alone): the exec blocks TERM, INT and HUP, so the stop waits for the supervisor's handlers."""
     code, took, steps, logged, _key = start_as_pid1(
         script, "worker", {"FAKE_POST_EXEC_STOP": "1", "FAKE_SLOW_STEP": "worker"}
     )
@@ -545,7 +537,7 @@ def post_exec_findings(script: str, tag: str) -> list[str]:
         code != 128 + signal.SIGTERM
         or took > 2.5
         or "worker-done" in seen
-        or "handler-after-ms" not in seen
+        or "stopped-right-after-exec" not in seen
     ):
         return [
             f"{tag}: a stop right after the supervisor's exec did not end the start promptly "
@@ -561,10 +553,10 @@ def pre_exec_findings(script: str, tag: str) -> list[str]:
     stand-in `python` that says if it was exec'd."""
     found = []
     tails = {
-        "server": ("\tunset USERNAME PASSWORD API_KEY\n", "SOVRA_ARGILLA_CHILD=server exec python"),
+        "server": ("\tunset USERNAME PASSWORD API_KEY\n", "SOVRA_ARGILLA_CHILD=server python"),
         "worker": (
-            "\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker",
-            "SOVRA_ARGILLA_CHILD=worker exec python",
+            "\tstop_if_asked\n\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=worker",
+            "SOVRA_ARGILLA_CHILD=worker python",
         ),
     }
     with tempfile.TemporaryDirectory(prefix="sovra-p3a-f4-") as tmp:
@@ -579,6 +571,7 @@ def pre_exec_findings(script: str, tag: str) -> list[str]:
             end = script.index("\n", script.index(last, start)) + 1
             harness = (
                 "set -euo pipefail\n"
+                + "SOVRA_ARGILLA_SUPERVISOR='print(1)'\n"  # so a fall-through reaches the stub
                 + forwarding_function(script)
                 + "kill -TERM $$\n"
                 + script[start:end]

@@ -22,8 +22,10 @@ F4F (F3 RETURN 1) a stop sent right before the server's (and the worker's) final
     branch tail in a harness -- and removing the server's check is RED, in both copies;
 F4G (S1) the supervisor installs its stop handlers before its other imports (it is PID 1 after
     the exec and drops a stop it has no handler for): static on each copy, the PROGRAM_FAULTS move
-    of the install after the imports RED, and live, a stop sent the moment the handler is in place
-    ends the worker start promptly with 128 + the signal.
+    of the install after the imports RED; and the final exec goes through `env --block-signal=
+    TERM,INT,HUP`, so a stop sent right after the exec (before the interpreter has started) waits
+    pending for the handlers and ends the worker start promptly with 128 + the signal -- the same
+    exec without --block-signal drops it (RED), in both copies.
 F4A, F4B and F4E need root or `sudo -n` (a PID and mount namespace), as P3b's PID-1 proof does.
 """
 
@@ -69,7 +71,8 @@ def main() -> int:
         check("F4C", f"the {where} wait loop ends on 127 ({found})", not found)
         for role in ("server", "worker"):
             line = (
-                f"\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD={role} exec python -c "
+                "\tstop_if_asked\n\texec env --block-signal=TERM,INT,HUP "
+                f"SOVRA_ARGILLA_CHILD={role} python -c "
                 '"$SOVRA_ARGILLA_SUPERVISOR"\n'
             )
             check(
@@ -100,7 +103,9 @@ def main() -> int:
         check("F4E", f"fault '{label}' is RED ({[f[:90] for f in found]})", bool(found))
 
     # F3 RETURN (1): the check right before each exec, live in a harness, RED in both copies.
-    server_check = "\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=server exec"
+    server_check = (
+        "\tstop_if_asked\n\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=server"
+    )
     for where, script in scripts.items():
         found = redaction.pre_exec_findings(script, f"F4F {where}")
         check(
@@ -108,7 +113,9 @@ def main() -> int:
             f"a stop just before the {where} server/worker exec ends the start ({found})",
             not found,
         )
-        broken = script.replace(server_check, "\tSOVRA_ARGILLA_CHILD=server exec")
+        broken = script.replace(
+            server_check, "\texec env --block-signal=TERM,INT,HUP SOVRA_ARGILLA_CHILD=server"
+        )
         found = redaction.pre_exec_findings(broken, "F4F") if broken != script else []
         check(
             "F4F",
@@ -128,6 +135,11 @@ def main() -> int:
         )
         rows = dict(redaction.program_faults(program, "F4G", (label,)))
         check("F4G", f"fault '{label}' is RED in the {where} copy", rows.get(label) is True)
+        unblocked = script.replace("exec env --block-signal=TERM,INT,HUP ", "exec env ")
+        found = redaction.post_exec_findings(unblocked, "F4G") if unblocked != script else []
+        check(
+            "F4G", f"fault 'the {where} exec without --block-signal' is RED ({found})", bool(found)
+        )
         found = redaction.post_exec_findings(script, f"F4G {where}")
         check(
             "F4G",
