@@ -92,6 +92,7 @@ from app.datasets.source_rest import REST_SOURCE_TYPES, validate_rest_source_con
 from app.datasets.source_s3 import S3_SOURCE_TYPES, validate_s3_source_config  # noqa: E402
 from app.db.tenant_context import TenantContext  # noqa: E402
 from app.db.transaction_outcome import (  # noqa: E402
+    Outcome,
     current_transaction_id,
     transaction_outcome,
 )
@@ -358,12 +359,12 @@ def _definitely_uncommitted(
     in progress after the retries, or unknown is False (keep: the backstop sweep owns what is
     left)."""
     outcome = transaction_outcome(fresh_session, connection.transaction_id)
-    if outcome == "unknown":
+    if outcome is Outcome.UNKNOWN:
         _LOGGER.warning(
             "could not tell whether dataset source %s was committed; its secrets are kept",
             connection.connection_id,
         )
-    return outcome == "aborted"
+    return outcome is Outcome.ABORTED
 
 
 def discard_connection_secrets(

@@ -16,18 +16,23 @@ table, so row-level security does not apply to them."""
 
 from __future__ import annotations
 
+import enum
 import logging
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from typing import Literal
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 _LOGGER = logging.getLogger(__name__)
 
-Outcome = Literal["committed", "aborted", "unknown"]
+
+class Outcome(enum.Enum):
+    COMMITTED = "committed"
+    ABORTED = "aborted"
+    UNKNOWN = "unknown"
+
 
 IN_PROGRESS_RETRIES = 3
 IN_PROGRESS_WAIT_SECONDS = 0.2
@@ -38,11 +43,17 @@ _STATUS = text("SELECT pg_xact_status(CAST(CAST(:transaction_id AS text) AS xid8
 def current_transaction_id(session: Session) -> int | None:
     """The id of `session`'s open transaction (`txid_current()`), or None when it cannot be read
     (not PostgreSQL, or the read failed): the caller then never removes anything on a COMMIT
-    error. Called after the transaction has written, so it already has an id."""
+    error. Called after the transaction has written, so it already has an id. The read runs
+    under a SAVEPOINT: a failed statement (a query cancel, a timeout) would otherwise leave the
+    whole transaction aborted, and its COMMIT then rolls back without raising, so the create
+    would answer success for a row never committed. Rolled back to the savepoint, the create's
+    own writes still commit (with no id, so a later COMMIT error keeps its secrets).
+    `txid_current()` inside a savepoint is still the top-level transaction's id."""
     try:
         if session.get_bind().dialect.name != "postgresql":
             return None
-        return int(session.execute(text("SELECT txid_current()")).scalar_one())
+        with session.begin_nested():
+            return int(session.execute(text("SELECT txid_current()")).scalar_one())
     except Exception as exc:  # noqa: BLE001 -- no id: a later COMMIT error keeps everything
         _LOGGER.warning("could not read the transaction id: %s", type(exc).__name__)
         return None
@@ -54,23 +65,23 @@ def transaction_outcome(
     *,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Outcome:
-    """`committed` or `aborted` as `pg_xact_status` reports it from a fresh session; `in
+    """COMMITTED or ABORTED as `pg_xact_status` reports it from a fresh session; `in
     progress` is asked again up to `IN_PROGRESS_RETRIES` times, `IN_PROGRESS_WAIT_SECONDS`
     apart. Anything else is `unknown`: still in progress after that, a NULL status, an error
     (logged by exception class only) or no id."""
     if transaction_id is None:
-        return "unknown"
+        return Outcome.UNKNOWN
     try:
         with fresh_session() as session:
             for attempt in range(IN_PROGRESS_RETRIES + 1):
                 status = session.execute(_STATUS, {"transaction_id": transaction_id}).scalar()
                 if status == "committed":
-                    return "committed"
+                    return Outcome.COMMITTED
                 if status == "aborted":
-                    return "aborted"
+                    return Outcome.ABORTED
                 if status != "in progress" or attempt == IN_PROGRESS_RETRIES:
-                    return "unknown"
+                    return Outcome.UNKNOWN
                 sleep(IN_PROGRESS_WAIT_SECONDS)
     except Exception as exc:  # noqa: BLE001 -- an unknown outcome keeps everything
         _LOGGER.warning("could not read a transaction's status: %s", type(exc).__name__)
-    return "unknown"
+    return Outcome.UNKNOWN

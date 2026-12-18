@@ -76,6 +76,7 @@ from app.auth.resource_authorization import (  # noqa: E402
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped  # noqa: E402
 from app.db.tenant_context import TenantContext  # noqa: E402
 from app.db.transaction_outcome import (  # noqa: E402
+    Outcome,
     current_transaction_id,
     transaction_outcome,
 )
@@ -337,12 +338,12 @@ def _definitely_uncommitted(
     still in progress after the retries, or unknown is False (keep: the backstop sweep owns
     what is left)."""
     outcome = transaction_outcome(fresh_session, connection.transaction_id)
-    if outcome == "unknown":
+    if outcome is Outcome.UNKNOWN:
         _LOGGER.warning(
             "could not tell whether target connection %s was committed; its credential is kept",
             connection.connection_id,
         )
-    return outcome == "aborted"
+    return outcome is Outcome.ABORTED
 
 
 def discard_connection_credential(

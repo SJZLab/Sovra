@@ -1442,7 +1442,9 @@ def outcome_problems() -> list[str]:
 
     def outcome(answers: list[Any], txid: int | None = 7, **kw: Any) -> str:
         log.update(opened=0, queries=[], sleeps=[])
-        return txo.transaction_outcome(scope(list(answers), **kw), txid, sleep=log["sleeps"].append)
+        return txo.transaction_outcome(
+            scope(list(answers), **kw), txid, sleep=log["sleeps"].append
+        ).value
 
     expected_query = (
         "SELECT pg_xact_status(CAST(CAST(:transaction_id AS text) AS xid8))",
@@ -1453,6 +1455,10 @@ def outcome_problems() -> list[str]:
         ("aborted", ["aborted"], {}, "aborted", 1),
         ("a NULL status (too old or wrapped)", [None], {}, "unknown", 1),
         ("an unexpected status", ["sub-committed"], {}, "unknown", 1),
+        # only PostgreSQL's exact words count: anything else is unknown (kept), never coerced
+        ("a status in another case", ["Committed"], {}, "unknown", 1),
+        ("a padded status", [" aborted "], {}, "unknown", 1),
+        ("in progress in another case", ["In Progress"], {}, "unknown", 1),
         ("in progress, then committed", ["in progress", "committed"], {}, "committed", 2),
         ("in progress, then aborted", ["in progress", "in progress", "aborted"], {}, "aborted", 3),
         ("in progress throughout", ["in progress"], {}, "unknown", txo.IN_PROGRESS_RETRIES + 1),
@@ -1481,6 +1487,16 @@ def outcome_problems() -> list[str]:
             def get_bind(self) -> Any:
                 return SimpleNamespace(dialect=SimpleNamespace(name=dialect))
 
+            @contextlib.contextmanager
+            def begin_nested(self) -> Any:  # a SAVEPOINT: released, or rolled back on an error
+                ran.append("SAVEPOINT")
+                try:
+                    yield
+                except BaseException:
+                    ran.append("ROLLBACK TO SAVEPOINT")
+                    raise
+                ran.append("RELEASE SAVEPOINT")
+
             def execute(self, statement: Any) -> Any:
                 ran.append(str(statement))
                 if isinstance(result, Exception):
@@ -1489,30 +1505,41 @@ def outcome_problems() -> list[str]:
 
         return _S(), ran
 
+    read = "SELECT txid_current()"
     session, ran = bound("postgresql")
     got_id = txo.current_transaction_id(session)
-    if got_id != 41 or ran != ["SELECT txid_current()"]:
-        found.append(f"transaction id on PostgreSQL: {got_id} {ran}")
-    session, ran = bound("sqlite")
-    if txo.current_transaction_id(session) is not None or ran:
-        found.append(f"transaction id on another database: read anyway ({ran})")
+    if got_id != 41 or ran != ["SAVEPOINT", read, "RELEASE SAVEPOINT"]:
+        found.append(f"transaction id on PostgreSQL, read under a savepoint: {got_id} {ran}")
+    for other in ("sqlite", "PostgreSQL", " postgresql"):
+        session, ran = bound(other)
+        if txo.current_transaction_id(session) is not None or ran:
+            found.append(f"transaction id on another database ({other!r}): read anyway ({ran})")
     session, ran = bound("postgresql", OperationalError("SELECT", {}, Exception("x")))
-    if txo.current_transaction_id(session) is not None:
-        found.append("transaction id: a failed read is not None")
+    got_id = txo.current_transaction_id(session)
+    if got_id is not None or ran != ["SAVEPOINT", read, "ROLLBACK TO SAVEPOINT"]:
+        found.append(f"transaction id: a failed read is not None, rolled back ({got_id} {ran})")
     return found
 
 
 def _in_progress_as_aborted(
     fresh_session: Any, transaction_id: Any, **_k: Any
-) -> str:  # the fault: a COMMIT still in progress read as not committed
+) -> Any:  # the fault: a COMMIT still in progress read as not committed
     from app.db import transaction_outcome as txo
 
     try:
         with fresh_session() as session:
             status = session.execute(txo._STATUS, {"transaction_id": transaction_id}).scalar()
     except Exception:  # noqa: BLE001 -- as the real one: an error is unknown
-        return "unknown"
-    return "aborted" if status in ("aborted", "in progress") else str(status)
+        return txo.Outcome.UNKNOWN
+    if status in ("aborted", "in progress"):
+        return txo.Outcome.ABORTED
+    return txo.Outcome.COMMITTED if status == "committed" else txo.Outcome.UNKNOWN
+
+
+def _aborted() -> Any:
+    from app.db import transaction_outcome as txo
+
+    return txo.Outcome.ABORTED
 
 
 def outcome_faults() -> list[tuple[str, Callable[[], Callable[[], None]]]]:
@@ -1533,7 +1560,7 @@ def outcome_faults() -> list[tuple[str, Callable[[], Callable[[], None]]]]:
 
     return [
         ("in progress treated as aborted", both("transaction_outcome", _in_progress_as_aborted)),
-        ("the status check skipped", both("transaction_outcome", lambda *a, **k: "aborted")),
+        ("the status check skipped", both("transaction_outcome", lambda *a, **k: _aborted())),
     ]
 
 

@@ -852,6 +852,41 @@ def _run_checks(migration_url: str, app_password: str) -> None:
         and others == 1,
     )
 
+    # -- FTF-H012-F7 (pre-review finding): the transaction id read fails on the server (a query
+    # cancel, a timeout). Under its savepoint only that read is undone: the create still commits
+    # (201, the row there, its credential resolves). Without it the whole transaction is aborted
+    # and its COMMIT rolls back without raising: a 201 for a row never committed --
+    failed_read = {"once": True}
+
+    class _TxidReadFails(Session):
+        def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            if failed_read["once"] and "txid_current" in str(statement):
+                failed_read["once"] = False
+                statement = text("SELECT 1 / 0")
+            return super().execute(statement, *args, **kwargs)
+
+    status, added = ambiguous_create(_TxidReadFails, "h012-f7-id-read-fails")
+    with Session(owner_engine) as session:
+        ref = session.execute(
+            text(
+                "select credential_secret_ref from target_application_connections "
+                "where organization_id = :o and display_name = 'h012-f7-id-read-fails'"
+            ),
+            {"o": org1_id},
+        ).scalar_one_or_none()
+    resolved = None if ref is None else smi.resolve_secret_ref(ref, config=bao_config)
+    check(
+        "FTF-H012-F7",
+        f"target, the transaction id read fails on the server: the create still commits "
+        f"({status}, rows {rows_named('h012-f7-id-read-fails')}, credential {sorted(added)} "
+        f"resolves {resolved is not None})",
+        status == 201
+        and not failed_read["once"]
+        and rows_named("h012-f7-id-read-fails") == 1
+        and len(added) == 1
+        and resolved == "ghs_h012-f6-token",
+    )
+
     # -- FTF-H012-F7 (certifier advisory F6-A1): a COMMIT error while the server is still
     # committing. A real create holds its transaction open in a worker thread while the cleanup
     # asks a fresh session for that transaction's status (`pg_xact_status`). No row is visible
