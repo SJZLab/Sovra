@@ -11782,15 +11782,50 @@ FTF-1007:
   proving_symbol: ''
   proving_test: ''
 FTF-1008:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Staging deployment
-  evidence_hash: ''
-  implementation_state: ABSENT
-  notes: kind=retained_feature; requirements=CAP-12; scenarios=Q07, Q20; deps=FTF-1001, FTF-1005, FTF-1006
-  proof_state: UNPROVEN
-  proving_symbol: ''
-  proving_test: ''
+  evidence_hash: dfc2e970a2ddeb7c52988a3ed51c83c0b49417b4
+  implementation_state: IMPLEMENTED
+  notes: >-
+    kind=retained_feature; requirements=CAP-12; scenarios=Q07, Q20; deps=FTF-1001, FTF-1005,
+    FTF-1006. PROVISIONAL: implemented and L1-proven, every slice certified (L2, slice), the
+    whole-task L2 judgment pending (certifier session_01TEaAUx5tEAKx2anpvk3DfC); not counted. A
+    staging is a served deployment offered as an immutable candidate and qualified by one real smoke
+    through the gateway; it is never a production adoption (approval, canary and production belong
+    to FTF-1101, FTF-1103 and FTF-1104). P1 (PR #1446, merge 39f0419e, migration
+    0073_deployment_stagings on 0068): table deployment_stagings, states created, staging, then
+    qualified, failed or blocked, and qualified to withdrawn; the CHECK admits no approval, canary
+    or production state; identity trigger-immutable and required at insert to be exactly the
+    deployment's and the binding's; at most one live staging per deployment; ENABLE and FORCE
+    row-level security with tenant_isolation, sovra_app SELECT, INSERT and a column-limited UPDATE,
+    never DELETE (apps/api/app/serving/deployment_staging_store.py). P1 was returned once (two test
+    gaps: the terminal-state edges and the live index with a qualified name); the fix FTF-1008-P1-F1
+    was folded into P2. P2 (PR #1450, merge 2fed1ed4): `serving stage` and `serving unstage`
+    (workers/deploy/staging_deployment.py stage_candidate and unstage): the deployment re-read
+    ready, the serving gate re-run, the binding the deployment's, registered and in the
+    Factory-owned namespace `sovra-staging/`, its gateway model id routing to the engine's one base
+    model at the deployment's serving address (else binding_not_recorded_version), ONE bounded
+    uncached smoke through the gateway answered by that entry with no fallback, the tool-call round
+    trip when the version serves tool calls, the evidence SHA-256, and `qualified` committed in one
+    transaction that re-runs the gate; no role, tag or gateway model written. P2-F1 (PR #1456, merge
+    ed9fe893): a stuck staging recovered by `unstage` (failed stage_interrupted), an alias that is
+    only the namespace refused staging_alias_invalid, a blank completion refused. P2-F2 (PR #1477,
+    merge dfc2e970): a tool-call probe outage is BLOCKED gateway_unavailable, never a tool-call
+    verdict; both unregister cases pinned live; a whole stage bounded by a 20-minute monotonic
+    deadline (stage_deadline_exceeded). Live caller: `python -m workers.deploy serving stage`
+    (workers/deploy/__main__.py) -> staging_deployment.stage_candidate. proving_test: the two slice
+    task proofs, the P1 PostgreSQL 16 proof (CI staging-record-integration) and the FTF-1006-P3b
+    live harness on the real pinned LiteLLM proxy and OpenBao, whose rows 9 on are the stage and
+    unstage rows (CI litellm-real-proxy-integration). The real-GPU path (serving start, register an
+    alias under sovra-staging/, stage, qualified) is owed before release under the owner's GPU rule
+    of 2026-12-02 (docs/certifications/gpu-owed.md, FTF-1008 row). Rulings: per-alias inference keys
+    stay in FTF-1104 and FTF-1201; R2, any consumer of a qualified staging calls staging_still_valid
+    at its own commit, goes into FTF-1101's DoD. Follow-up: FTF-1008-T1 (a 408 or 429 on the probe
+    read as unavailable; advisory).
+  proof_state: L1-PROVEN
+  proving_symbol: stage_candidate
+  proving_test: tests/tasks/test_ftf_1008_p1.py, tests/tasks/test_ftf_1008_p2.py, tests/integration/test_ftf_1008_p1_staging_record.py, tests/integration/test_ftf_1006_p3b_tool_call_litellm.py
 FTF-1009:
   certification_state: NONE
   criticality: MUST
