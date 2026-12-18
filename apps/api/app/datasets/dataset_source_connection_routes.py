@@ -93,6 +93,15 @@ DATASET_SOURCE_ROLES: frozenset[Role] = frozenset(
 _COLLECTION_PATH = "/api/v1/organizations/{organization_id}/projects/{project_id}/dataset-sources"
 _ITEM_PATH = _COLLECTION_PATH + "/{connection_id}"
 _DISPLAY_NAME_UNIQUE = "uq_dataset_source_connections_project_id_display_name"
+
+
+def _is_display_name_conflict(exc: IntegrityError) -> bool:
+    """FTF-H012-F3/F4: the project's display-name unique constraint refused the row (as
+    target_application_connection_routes answers it); any other constraint is not a conflict."""
+    diag = getattr(exc.orig, "diag", None)
+    return getattr(diag, "constraint_name", None) == _DISPLAY_NAME_UNIQUE
+
+
 _AUTHORIZE_PATH = _ITEM_PATH + "/authorize"
 
 
@@ -273,8 +282,7 @@ def build_dataset_source_connection_router(
             # FTF-H012-F3: the display name is already used in this project (the unique
             # constraint), as target connection create answers it; the create removed any secret
             # it had stored. Any other constraint is still a server error, never a conflict.
-            diag = getattr(exc.orig, "diag", None)
-            if getattr(diag, "constraint_name", None) == _DISPLAY_NAME_UNIQUE:
+            if _is_display_name_conflict(exc):
                 raise HTTPException(status_code=409, detail="display_name_taken") from exc
             raise
         except DatasetSourceConnectionConfigInvalidError as exc:
@@ -346,9 +354,16 @@ def build_dataset_source_connection_router(
             raise HTTPException(status_code=404, detail="not_found") from exc
         except DatasetSourceConnectionStateError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except IntegrityError as exc:
+            # FTF-H012-F4: a rename to a display name already used in this project, as target
+            # connection edit answers it (FTF-LOOP-F3); nothing was changed. Any other constraint
+            # is still a server error.
+            if _is_display_name_conflict(exc):
+                raise HTTPException(status_code=409, detail="display_name_taken") from exc
+            raise
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)  # 200, JSONResponse's default
 
     @router.delete(_ITEM_PATH)
     async def revoke(
