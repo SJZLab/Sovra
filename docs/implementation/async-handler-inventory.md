@@ -710,3 +710,25 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 **Follow-ups.**
 - FTF-LOOP2N-1-F7 (control-plane ruling): a tighter converge guard, a conditional binding re-check folded into `sync_workspace_membership`'s final UPSERT that undoes the add the way the revoke race does.
 - create_queue and create_export still read the approved mapping from object storage inside their session (`resolve_approved_mapping`). That is a storage peer, not Argilla, and outside this slice.
+
+## FTF-LOOP2N-1-F5: the Argilla gate's slots shared fairly; its 503 says when to retry
+
+**Change.** `run_argilla_off_loop(function, *args, org=..., bulk=...)` (apps/api/app/reviews/argilla_threads.py):
+- One organization holds at most `ARGILLA_ORG_LIMIT` (4) of the 8 slots.
+- The bulk admin handlers hold at most `ARGILLA_BULK_LIMIT` (3): create_queue, create_export, reconcile and sync_reviewers, each of which makes an Argilla call per item or per member. So list_items and respond always have at least 5.
+- One organization's bulk calls hold at most `ARGILLA_ORG_BULK_LIMIT` (2), so another organization always has a bulk slot.
+- The limiters are taken in one fixed order: the organization's bulk limiter, the bulk limiter, the organization's limiter, the gate. All are taken under the single `ARGILLA_CAPACITY_WAIT_S` deadline and released on every path (an `AsyncExitStack`). A per-organization limiter exists only while a request of that organization holds or waits on it.
+- Every `argilla_capacity_exhausted` 503 carries `Retry-After: 5` (`ARGILLA_RETRY_AFTER_S`). The contract states this on every gated route's 503. The copy's next step already says to wait a few seconds.
+- This closes F1's recorded trade-off: eight exports or syncs from one tenant can no longer make every tenant's list_items and respond answer 503.
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2n1_f5.py`:
+  - O: the organization cap.
+  - B: the bulk and organization-bulk caps, and the fixed order (a bulk call waiting on a full gate already holds its bulk tokens).
+  - L: no token leaks after errors or refusals, nor beside a long call that keeps an organization's limiters alive.
+  - H: the header.
+  - S: each handler's `org=` and `bulk=` arguments.
+- `tests/integration/test_ftf_loop2n1_f5_off_loop.py` (real uvicorn, PostgreSQL 16 as sovra_app, OpenBao held):
+  - B: organization A's 2 held bulk calls refuse its 3rd, with `Retry-After: 5`, while organization B's bulk call is served;
+  - O: organization A's 4 held responds refuse its 5th while organization B is served.
+- Law 15: the K cases of FTF-LOOP2N-1 (task and live) and FTF-LOOP2N-1-F1 (live) now fill the 8 slots from two organizations, 4 each, since one organization holds at most 4. F1 live K also asserts the `Retry-After`.

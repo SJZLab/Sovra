@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""FTF-LOOP2N-1-F5 -- the Argilla gate's eight slots shared fairly, and its 503 says when to retry.
+
+O  one organization holds at most ARGILLA_ORG_LIMIT (4) slots: its fifth call answers 503
+   `argilla_capacity_exhausted` at the wait while another organization's call is served.
+B  bulk calls hold at most ARGILLA_BULK_LIMIT (3) slots, one organization's bulk calls at most
+   ARGILLA_ORG_BULK_LIMIT (2): an organization's third bulk call is refused while another
+   organization's bulk call is served; with the three bulk slots held, a further bulk call is
+   refused while an interactive call is served. The limiters are taken in one fixed order (the
+   organization's bulk limiter, the bulk limiter, the organization's limiter, the gate): a bulk
+   call waiting on the gate already holds its bulk tokens.
+L  every token is released on every path (served, refused at the wait, an error inside), and the
+   per-organization limiters exist only while used.
+H  the 503 carries `Retry-After: ARGILLA_RETRY_AFTER_S` (5).
+S  the six review handlers pass their organization, and exactly the four bulk ones (create_queue,
+   create_export, reconcile, sync_reviewers) pass `bulk=True`.
+
+No database required. Run: python3 tests/tasks/test_ftf_loop2n1_f5.py
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import sys
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+
+import anyio  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+
+import app.reviews.argilla_threads as _at  # noqa: E402
+
+CID = "FTF-LOOP2N-1-F5"
+FAILURES: list[str] = []
+at: Any = _at
+WAIT_S = 0.4
+A, B, C, D = (uuid.UUID(int=n) for n in (1, 2, 3, 4))
+
+
+def check(part: str, label: str, ok: object) -> None:
+    print(f"{'ok  ' if ok else 'FAIL'} [{CID} {part}] {label}", flush=True)
+    if not ok:
+        FAILURES.append(f"{part}: {label}")
+
+
+def _tokens() -> dict[str, Any]:
+    return {
+        "gate": at._GATE.borrowed_tokens,
+        "bulk": at._BULK.borrowed_tokens,
+        "orgs": sorted(str(k)[-1] for k in at._ORG),
+        "org_bulk": sorted(str(k)[-1] for k in at._ORG_BULK),
+    }
+
+
+async def _scenario(
+    holders: list[tuple[uuid.UUID, bool]], probes: list[tuple[uuid.UUID, bool]]
+) -> dict[str, Any]:
+    """Start `holders` (each held on its thread until released), then run each probe in turn:
+    'served' when it ran, or the refusal's (status, detail, headers)."""
+    release = threading.Event()
+    started = threading.Semaphore(0)
+
+    def held() -> str:
+        started.release()
+        release.wait(10)
+        return "done"
+
+    out: dict[str, Any] = {"probes": []}
+    async with anyio.create_task_group() as tg:
+
+        async def hold(org: uuid.UUID, bulk: bool) -> None:
+            await at.run_argilla_off_loop(held, org=org, bulk=bulk)
+
+        for org, bulk in holders:
+            tg.start_soon(hold, org, bulk)
+        for _ in holders:
+            await anyio.to_thread.run_sync(started.acquire, limiter=anyio.CapacityLimiter(1))
+        out["while_held"] = _tokens()
+        for org, bulk in probes:
+            try:
+                got = await at.run_argilla_off_loop(lambda: "served", org=org, bulk=bulk)
+            except HTTPException as exc:
+                got = (exc.status_code, exc.detail, exc.headers)
+            out["probes"].append(got)
+        release.set()
+    out["after"] = _tokens()
+    return out
+
+
+REFUSED = (503, "argilla_capacity_exhausted", {"Retry-After": "5"})
+
+
+def main() -> int:
+    saved = at.ARGILLA_CAPACITY_WAIT_S
+    at.ARGILLA_CAPACITY_WAIT_S = WAIT_S
+    clean = {"gate": 0, "bulk": 0, "orgs": [], "org_bulk": []}
+    try:
+        check(
+            "O",
+            f"the limits: org {at.ARGILLA_ORG_LIMIT}, bulk {at.ARGILLA_BULK_LIMIT}, org bulk "
+            f"{at.ARGILLA_ORG_BULK_LIMIT}, Retry-After {at.ARGILLA_RETRY_AFTER_S}",
+            (at.ARGILLA_THREAD_LIMIT, at.ARGILLA_ORG_LIMIT, at.ARGILLA_BULK_LIMIT) == (8, 4, 3)
+            and at.ARGILLA_ORG_BULK_LIMIT == 2
+            and at.ARGILLA_RETRY_AFTER_S == 5
+            and at._BULK.total_tokens == 3,
+        )
+        got = asyncio.run(_scenario([(A, False)] * 4, [(A, False), (B, False)]))
+        check(
+            "O",
+            f"org A holds 4: its 5th {got['probes'][0]}, org B {got['probes'][1]}; held "
+            f"{got['while_held']}; after {got['after']}",
+            got["probes"] == [REFUSED, "served"]
+            and got["while_held"]["gate"] == 4
+            and got["after"] == clean,
+        )
+        got = asyncio.run(_scenario([(A, True)] * 2, [(A, True), (B, True), (A, False)]))
+        check(
+            "B",
+            f"org A holds 2 bulk: its 3rd bulk {got['probes'][0]}, org B bulk "
+            f"{got['probes'][1]}, org A interactive {got['probes'][2]}; held "
+            f"{got['while_held']}; after {got['after']}",
+            got["probes"] == [REFUSED, "served", "served"]
+            and got["while_held"]["bulk"] == 2
+            and got["while_held"]["org_bulk"] == ["1"]
+            and got["after"] == clean,
+        )
+        got = asyncio.run(_scenario([(A, True), (A, True), (B, True)], [(C, True), (C, False)]))
+        check(
+            "B",
+            f"3 bulk slots held (A, A, B): org C bulk {got['probes'][0]}, org C interactive "
+            f"{got['probes'][1]}; held {got['while_held']}; after {got['after']}",
+            got["probes"] == [REFUSED, "served"]
+            and got["while_held"]["bulk"] == 3
+            and got["after"] == clean,
+        )
+
+        async def order_probe() -> dict[str, Any]:
+            release = threading.Event()
+            started = threading.Semaphore(0)
+
+            def held() -> None:
+                started.release()
+                release.wait(10)
+
+            out: dict[str, Any] = {}
+            async with anyio.create_task_group() as tg:
+
+                async def hold(org: uuid.UUID) -> None:
+                    await at.run_argilla_off_loop(held, org=org)
+
+                for n in range(8):
+                    tg.start_soon(hold, uuid.UUID(int=10 + n % 2))
+                for _ in range(8):
+                    await anyio.to_thread.run_sync(
+                        started.acquire, limiter=anyio.CapacityLimiter(1)
+                    )
+
+                async def waiting_bulk() -> None:
+                    try:
+                        await at.run_argilla_off_loop(lambda: None, org=D, bulk=True)
+                        out["bulk"] = "served"
+                    except HTTPException as exc:
+                        out["bulk"] = (exc.status_code, exc.detail)
+
+                tg.start_soon(waiting_bulk)
+                await anyio.sleep(WAIT_S / 2)
+                out["waiting"] = _tokens()
+                await anyio.sleep(WAIT_S)
+                out["refused"] = _tokens()
+                release.set()
+            out["after"] = _tokens()
+            return out
+
+        got = asyncio.run(order_probe())
+        check(
+            "B",
+            f"a bulk call waiting on a full gate already holds its bulk and org-bulk tokens "
+            f"{got['waiting']}; refused {got['bulk']} it holds none {got['refused']}",
+            got["waiting"]["bulk"] == 1
+            and got["waiting"]["org_bulk"] == ["4"]
+            and "4" in got["waiting"]["orgs"]
+            and got["bulk"] == (503, "argilla_capacity_exhausted")
+            and got["refused"]["bulk"] == 0
+            and got["refused"]["org_bulk"] == []
+            and "4" not in got["refused"]["orgs"]
+            and got["after"] == clean,
+        )
+
+        async def errors() -> dict[bool, Any]:
+            def boom() -> None:
+                raise RuntimeError("inside")
+
+            out: dict[bool, Any] = {}
+            for bulk in (False, True):
+                try:
+                    await at.run_argilla_off_loop(boom, org=A, bulk=bulk)
+                    out[bulk] = "returned"
+                except RuntimeError:
+                    out[bulk] = _tokens()
+            return out
+
+        errs = asyncio.run(errors())
+        check(
+            "L",
+            f"an error inside releases every token: {errs}",
+            errs == {False: clean, True: clean},
+        )
+
+        async def kept_alive(bulk: bool) -> dict[str, Any]:
+            """One long call of org A keeps its limiters alive; sequential calls before it must
+            give their tokens back, so the full share is still free to concurrent calls."""
+            release_long = threading.Event()
+            long_started = threading.Event()
+            share = at.ARGILLA_ORG_BULK_LIMIT if bulk else at.ARGILLA_ORG_LIMIT
+
+            def long() -> None:
+                long_started.set()
+                release_long.wait(10)
+
+            out: dict[str, Any] = {}
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(lambda: at.run_argilla_off_loop(long, org=A, bulk=bulk))
+                await anyio.to_thread.run_sync(long_started.wait, limiter=anyio.CapacityLimiter(1))
+                for _ in range(3):
+                    await at.run_argilla_off_loop(lambda: None, org=A, bulk=bulk)
+                refused = 0
+                for _ in range(share - 1):
+                    try:
+                        await at.run_argilla_off_loop(lambda: None, org=A, bulk=bulk)
+                    except HTTPException:
+                        refused += 1
+                out["refused"] = refused
+                release_long.set()
+            out["after"] = _tokens()
+            return out
+
+        for bulk in (False, True):
+            kept = asyncio.run(kept_alive(bulk))
+            check(
+                "L",
+                f"bulk={bulk}: after sequential calls of org A beside a long one, the rest of its "
+                f"share is free ({kept['refused']} refused); after {kept['after']}",
+                kept["refused"] == 0 and kept["after"] == clean,
+            )
+    finally:
+        at.ARGILLA_CAPACITY_WAIT_S = saved
+    part_s()
+    if FAILURES:
+        print(f"{CID} task proof: {len(FAILURES)} failed")
+        return 1
+    print(f"{CID} task proof: all checks passed")
+    return 0
+
+
+def part_s() -> None:
+    expect = {
+        ("review_queue_routes.py", "create_queue"): True,
+        ("review_queue_routes.py", "list_items"): False,
+        ("review_queue_routes.py", "respond"): False,
+        ("review_queue_routes.py", "reconcile"): True,
+        ("review_queue_routes.py", "sync_reviewers"): True,
+        ("review_export_routes.py", "create_export"): True,
+    }
+    for (module, handler), bulk in expect.items():
+        tree = ast.parse((ROOT / "apps/api/app/reviews" / module).read_text())
+        fn = next(
+            (
+                n
+                for n in ast.walk(tree)
+                if isinstance(n, ast.AsyncFunctionDef) and n.name == handler
+            ),
+            None,
+        )
+        calls = [
+            n
+            for n in (ast.walk(fn) if fn is not None else [])
+            if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "run_argilla_off_loop"
+        ]
+        keywords = {k.arg: ast.unparse(k.value) for c in calls for k in c.keywords}
+        check(
+            "S",
+            f"{handler} gates as its organization, bulk={bulk}: {keywords}",
+            len(calls) == 1
+            and keywords.get("org") == "ctx.organization_id"
+            and (keywords.get("bulk") == "True") == bulk
+            and (bulk or "bulk" not in keywords),
+        )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

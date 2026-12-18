@@ -10,10 +10,11 @@ H  one case per handler this slice moves (create_queue, create_export, list_item
    sync_reviewers): the handler's OpenBao peer is HELD at the transport boundary (FTF-LOOP1B2's
    `HeldPeer`), the request reaches it, and meanwhile the other organization is answered within
    IN_FLIGHT_S; once released it fails with its typed code, never a success or a hang.
-K  one bound for all of them: with the wait shortened to CAPACITY_WAIT_S, four held responds and
-   four held create_queue calls fill the eight Argilla threads; a list_items past the bound
-   answers 503 `argilla_capacity_exhausted` at the wait without reaching the peer, while the
-   other organization's project create (the shared default limiter) answers 201.
+K  one bound for all of them: with the wait shortened to CAPACITY_WAIT_S, four held responds of
+   one organization and four held list_items of the other fill the eight Argilla threads (since
+   FTF-LOOP2N-1-F5 one organization holds at most four); a list_items past the bound answers 503
+   `argilla_capacity_exhausted` with Retry-After at the wait without reaching the peer, while a
+   project create (the shared default limiter) answers 201.
 (The F3 race -- two first responds by one reviewer -- is proven by FTF-LOOP2N-1-F4's live proof,
 tests/integration/test_ftf_loop2n1_f4_off_loop.py: the loser now adopts the user, never waits.)
 
@@ -156,6 +157,7 @@ def _run(migration_url: str, app_url: str) -> None:
     app.include_router(build_project_router(factory, **common))
 
     ids = b2._seed(factory, a["org"], a["project"], suffix)
+    ids_b = b2._seed(factory, b["org"], b["project"], suffix + "b")
     with owner.begin() as conn:
         conn.execute(
             text("SELECT set_config('app.current_organization_id', :o, true)"),
@@ -174,6 +176,7 @@ def _run(migration_url: str, app_url: str) -> None:
     queue = f"{reviews}/{ids['queue']}"
     other_read = f"/api/v1/organizations/{b['org']}/projects/{b['project']}/reviews"
     other_create = f"/api/v1/organizations/{b['org']}/projects"
+    queue_b = f"{other_read}/{ids_b['queue']}"
 
     port = 0  # set once the server is up; the helpers below read it at call time
 
@@ -251,7 +254,10 @@ def _run(migration_url: str, app_url: str) -> None:
         try:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 held = [pool.submit(respond, n) for n in range(4)]
-                held += [pool.submit(create_queue) for _ in range(4)]
+                held += [
+                    pool.submit(call, port, "GET", f"{queue_b}/items", subject=b["admin"])
+                    for _ in range(4)
+                ]
                 filled = b2._until(lambda: peer.accepted >= 8, 20)
                 ninth: list[Any] = []
                 nine = threading.Thread(
@@ -278,14 +284,16 @@ def _run(migration_url: str, app_url: str) -> None:
                 released = [f.result(timeout=90) for f in held]
             n9 = ninth[0] if ninth else ("no answer", None, {}, 0.0)
             check(
-                f"K four responds and four create_queue fill the gate ({filled}, {at_ninth} peer "
-                f"connections); list_items past the bound answers {n9[0]} {n9[1]} after "
+                f"K four responds (org A) and four list_items (org B) fill the gate ({filled}, "
+                f"{at_ninth} peer connections); list_items past the bound answers {n9[0]} {n9[1]} "
+                f"(Retry-After {n9[2].get('retry-after')}) after "
                 f"{n9[3]:.2f}s (wait {CAPACITY_WAIT_S}s); the other organization's project "
                 f"create answers {create[0]} in {create[3]:.2f}s",
                 filled
                 and at_ninth == 8
                 and n9[0] == 503
                 and n9[1] == {"detail": "argilla_capacity_exhausted"}
+                and n9[2].get("retry-after") == "5"
                 and CAPACITY_WAIT_S - 0.2 <= n9[3] < CAPACITY_WAIT_S + 3
                 and create[0] == 201
                 and create[3] < IN_FLIGHT_S,

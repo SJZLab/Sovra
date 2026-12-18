@@ -13,9 +13,10 @@ H  one `respond` with its OpenBao peer held: the request reaches the peer, and m
    organization's request is answered within IN_FLIGHT_S; once released the held request fails
    with its typed code (503 `argilla_credential_unavailable`), never a success or a hang.
 K  the bound: with the wait shortened to CAPACITY_WAIT_S for the test, eight held `respond`s fill
-   the Argilla threads; a ninth answers 503 `argilla_capacity_exhausted` once the wait ends (not
-   before it, not a hang); meanwhile the other organization's project create, an off-loop handler
-   on the shared default limiter, answers 201 within IN_FLIGHT_S. Once released, the eight fail
+   the Argilla threads, four from each organization (since FTF-LOOP2N-1-F5 one organization holds
+   at most four); a ninth answers 503 `argilla_capacity_exhausted` once the wait ends (not before
+   it, not a hang); meanwhile the other organization's project create, an off-loop handler on the
+   shared default limiter, answers 201 within IN_FLIGHT_S. Once released, the eight fail
    with their typed code and the next `respond` is served at once.
 
 Also reported, not asserted: how many PostgreSQL connections the held request keeps idle in a
@@ -157,33 +158,46 @@ def _run(migration_url: str, app_url: str) -> None:
     )
     app.include_router(build_project_router(factory, **common))
 
-    ids = b2._seed(factory, a["org"], a["project"], suffix)
-    with owner.begin() as conn:
-        conn.execute(
-            text("SELECT set_config('app.current_organization_id', :o, true)"),
-            {"o": str(a["org"])},
-        )
-        for n in range(10):
+    seeded = {}
+    for org, tag in ((a, ""), (b, "b")):
+        seeded[tag] = b2._seed(factory, org["org"], org["project"], suffix + tag)
+        with owner.begin() as conn:
             conn.execute(
-                text(
-                    "INSERT INTO review_items (organization_id, queue_id, record_id, "
-                    "batch_position, group_id, record_sha256, fields_sha256) VALUES "
-                    "(:o, :q, :r, :n, :h, :h, :h)"
-                ),
-                {"o": a["org"], "q": ids["queue"], "r": f"rec-{n}", "n": n, "h": "0" * 64},
+                text("SELECT set_config('app.current_organization_id', :o, true)"),
+                {"o": str(org["org"])},
             )
+            for n in range(10):
+                conn.execute(
+                    text(
+                        "INSERT INTO review_items (organization_id, queue_id, record_id, "
+                        "batch_position, group_id, record_sha256, fields_sha256) VALUES "
+                        "(:o, :q, :r, :n, :h, :h, :h)"
+                    ),
+                    {
+                        "o": org["org"],
+                        "q": seeded[tag]["queue"],
+                        "r": f"rec-{n}",
+                        "n": n,
+                        "h": "0" * 64,
+                    },
+                )
+    ids = seeded[""]
     responses = (
         f"/api/v1/organizations/{a['org']}/projects/{a['project']}/reviews/{ids['queue']}/responses"
+    )
+    responses_b = (
+        f"/api/v1/organizations/{b['org']}/projects/{b['project']}/reviews/"
+        f"{seeded['b']['queue']}/responses"
     )
     other_read = f"/api/v1/organizations/{b['org']}/projects/{b['project']}/reviews"
     other_create = f"/api/v1/organizations/{b['org']}/projects"
 
-    def respond(n: int, timeout: float = 90) -> tuple[Any, Any, float]:
+    def respond(n: int, timeout: float = 90, org_b: bool = False) -> tuple[Any, Any, float]:
         return b2.request(
             port,
             "POST",
-            responses,
-            subject=a["admin"],
+            responses_b if org_b else responses,
+            subject=b["admin"] if org_b else a["admin"],
             body={"record_id": f"rec-{n}", "decision": "accept", "expected_version": 0},
             timeout=timeout,
         )
@@ -230,7 +244,7 @@ def _run(migration_url: str, app_url: str) -> None:
         routing["argilla_bao"] = peer.port
         try:
             with ThreadPoolExecutor(max_workers=8) as pool:
-                held = [pool.submit(respond, n) for n in range(1, 9)]
+                held = [pool.submit(respond, n, 90, n > 4) for n in range(1, 9)]
                 filled = b2._until(lambda: peer.accepted >= 8, 20)
                 ninth: list[tuple[Any, Any, float]] = []
                 nine = threading.Thread(target=lambda: ninth.append(respond(9, timeout=30)))
@@ -253,8 +267,9 @@ def _run(migration_url: str, app_url: str) -> None:
                 released = [f.result(timeout=90) for f in held]
             n9 = ninth[0] if ninth else ("no answer", None, 0.0)
             check(
-                f"K eight held responds fill the Argilla threads ({filled}, {accepted_at_ninth} "
-                f"peer connections, the ninth never reached it); the ninth answers {n9[0]} "
+                f"K eight held responds (four per organization) fill the Argilla threads "
+                f"({filled}, {accepted_at_ninth} peer connections, the ninth never reached it); "
+                f"the ninth answers {n9[0]} "
                 f"{n9[1]} after {n9[2]:.2f}s (wait {CAPACITY_WAIT_S}s)",
                 filled
                 and accepted_at_ninth == 8

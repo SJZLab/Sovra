@@ -279,15 +279,16 @@ def part_k() -> None:
             async with anyio.create_task_group() as tg:
                 results: list[object] = []
 
-                async def run_one() -> None:
-                    results.append(await at.run_argilla_off_loop(held))
+                # FTF-LOOP2N-1-F5: one organization holds at most 4 slots, so two fill the 8.
+                async def run_one(org: Any) -> None:
+                    results.append(await at.run_argilla_off_loop(held, org=org))
 
-                for _ in range(8):
-                    tg.start_soon(run_one)
+                for n in range(8):
+                    tg.start_soon(run_one, uuid.UUID(int=1 + n % 2))
                 await anyio.to_thread.run_sync(started.wait, limiter=anyio.CapacityLimiter(1))
                 began = time.monotonic()
                 try:
-                    await at.run_argilla_off_loop(held)
+                    await at.run_argilla_off_loop(held, org=uuid.UUID(int=3))
                     out["ninth"] = "ran"
                 except HTTPException as exc:
                     out["ninth"] = (exc.status_code, exc.detail)
@@ -298,7 +299,9 @@ def part_k() -> None:
             out["after"] = at._GATE.borrowed_tokens
             try:
                 with anyio.fail_after(2):
-                    out["next"] = await at.run_argilla_off_loop(lambda: "next")
+                    out["next"] = await at.run_argilla_off_loop(
+                        lambda: "next", org=uuid.UUID(int=3)
+                    )
             except (TimeoutError, HTTPException) as exc:
                 out["next"] = f"not served ({type(exc).__name__})"
 
@@ -307,7 +310,7 @@ def part_k() -> None:
 
             try:
                 with anyio.fail_after(2):
-                    await at.run_argilla_off_loop(boom)
+                    await at.run_argilla_off_loop(boom, org=uuid.UUID(int=3))
             except RuntimeError:
                 out["boom"] = "raised"
             except (TimeoutError, HTTPException) as exc:

@@ -399,7 +399,13 @@ def build_review_queue_router(
         # secret manager, storage) is one call off the loop -- on the Argilla handlers' own
         # bounded threads since FTF-LOOP2N-1-F1.
         return await run_argilla_off_loop(
-            _create_queue_off_loop, ctx, project_id, dataset_id, context
+            _create_queue_off_loop,
+            ctx,
+            project_id,
+            dataset_id,
+            context,
+            org=ctx.organization_id,
+            bulk=True,  # FTF-LOOP2N-1-F5: one Argilla record per item
         )
 
     def _create_queue_off_loop(
@@ -554,7 +560,7 @@ def build_review_queue_router(
         limit = _parse_int(request, "limit", _MAX_ITEMS_LIMIT, 1, _MAX_ITEMS_LIMIT, "invalid_limit")
         after = _parse_int(request, "after_position", -1, 0, 10**9, "invalid_after")
         return await run_argilla_off_loop(
-            _list_items_off_loop, ctx, project_id, queue_id, limit, after
+            _list_items_off_loop, ctx, project_id, queue_id, limit, after, org=ctx.organization_id
         )
 
     def _list_items_off_loop(
@@ -664,7 +670,15 @@ def build_review_queue_router(
         # FTF-LOOP2N-1: only the body read and its type checks run on the loop; the database,
         # DNS, OpenBao and Argilla work is one call on the Argilla handlers' own bounded threads.
         return await run_argilla_off_loop(
-            _respond_off_loop, ctx, project_id, queue_id, record_id, decision, rationale, expected
+            _respond_off_loop,
+            ctx,
+            project_id,
+            queue_id,
+            record_id,
+            decision,
+            rationale,
+            expected,
+            org=ctx.organization_id,
         )
 
     def _respond_off_loop(
@@ -780,7 +794,9 @@ def build_review_queue_router(
         ctx: AuthorizedContext = admin_dependency,
     ) -> JSONResponse:
         del organization_id
-        return await run_argilla_off_loop(_reconcile_off_loop, ctx, project_id, queue_id)
+        return await run_argilla_off_loop(
+            _reconcile_off_loop, ctx, project_id, queue_id, org=ctx.organization_id, bulk=True
+        )
 
     def _reconcile_off_loop(
         ctx: AuthorizedContext,
@@ -833,7 +849,9 @@ def build_review_queue_router(
         ctx: AuthorizedContext = admin_dependency,
     ) -> JSONResponse:
         del organization_id
-        return await run_argilla_off_loop(_sync_reviewers_off_loop, ctx, project_id)
+        return await run_argilla_off_loop(
+            _sync_reviewers_off_loop, ctx, project_id, org=ctx.organization_id, bulk=True
+        )
 
     def _sync_reviewers_off_loop(
         ctx: AuthorizedContext,

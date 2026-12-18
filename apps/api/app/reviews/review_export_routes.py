@@ -806,6 +806,8 @@ def build_review_export_router(
             target_purpose,
             dataset_name,
             context,
+            org=ctx.organization_id,
+            bulk=True,  # FTF-LOOP2N-1-F5: reads every item and response
         )
 
     def _create_export_off_loop(
